@@ -9,6 +9,8 @@ import {
   listSessions,
   postAcp,
   resumeSession,
+  stopSession,
+  deleteSession,
   suspendSession,
   type CreateSessionBody,
 } from "../handlers/sessions.ts";
@@ -38,5 +40,11 @@ export function sessionRoutes(deps: RuntimeDeps) {
     )
     .post("/sessions/:id/resume", async ({ params, set }) =>
       resumeSession(deps.store, params.id, set),
+    )
+    .post("/sessions/:id/stop", async ({ params, set }) =>
+      stopSession(deps.store, params.id, set),
+    )
+    .delete("/sessions/:id", async ({ params, set }) =>
+      deleteSession(deps.store, params.id, set),
     );
 }

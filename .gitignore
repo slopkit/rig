@@ -9,3 +9,4 @@ result-*
 .pre-commit-config.yaml
 agent-tools/
 node_modules/
+.kit-push.json

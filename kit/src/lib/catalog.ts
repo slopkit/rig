@@ -1,6 +1,6 @@
-import { readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { parseSkillDescription, parseStackFromNix } from "./parse.ts";
+import { evalCatalog } from "./nix-eval.ts";
+import { parseSkillDescription } from "./parse.ts";
 
 export type LayerInfo = {
   name: string;
@@ -14,40 +14,29 @@ export type AgentInfo = {
   path: string;
 };
 
-async function subdirs(dir: string): Promise<string[]> {
-  try {
-    const entries = await readdir(dir, { withFileTypes: true });
-    return entries.filter((e) => e.isDirectory()).map((e) => e.name).sort();
-  } catch {
-    return [];
-  }
-}
-
 export async function listLayers(root: string): Promise<LayerInfo[]> {
-  const names = await subdirs(join(root, "layers"));
+  const catalog = await evalCatalog(root);
   const layers: LayerInfo[] = [];
-  for (const name of names) {
-    const path = join(root, "layers", name);
-    const skill = Bun.file(join(path, "SKILL.md"));
-    const description = skill.size
-      ? parseSkillDescription(await skill.text())
-      : "";
-    layers.push({ name, description, path });
+  for (const [name, layer] of Object.entries(catalog.layers)) {
+    let description = layer.description;
+    if (!description) {
+      const skill = Bun.file(join(layer.dir, "SKILL.md"));
+      if (await skill.exists()) {
+        description = parseSkillDescription(await skill.text());
+      }
+    }
+    layers.push({ name, description, path: layer.dir });
   }
-  return layers;
+  return layers.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export async function listAgents(root: string): Promise<AgentInfo[]> {
-  const names = await subdirs(join(root, "agents"));
-  const agents: AgentInfo[] = [];
-  for (const name of names) {
-    const path = join(root, "agents", name);
-    const nixPath = join(path, "default.nix");
-    const nixFile = Bun.file(nixPath);
-    const stack = nixFile.size
-      ? parseStackFromNix(await nixFile.text())
-      : [];
-    agents.push({ name, stack, path });
-  }
-  return agents;
+  const catalog = await evalCatalog(root);
+  return Object.entries(catalog.agents)
+    .map(([name, agent]) => ({
+      name,
+      stack: agent.stack,
+      path: join(root, "agents", name),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }

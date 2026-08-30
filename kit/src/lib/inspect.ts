@@ -1,34 +1,14 @@
 import { join } from "node:path";
-import { readdir } from "node:fs/promises";
-import {
-  highlightLayerNix,
-  highlightSecrets,
-  parseDependsFromNix,
-  parseStackFromNix,
-} from "./parse.ts";
-import { resolveDepends, type LayerDecl } from "./compose.ts";
+import { evalCatalog, evalLayer, evalAgent, type NixLayer } from "./nix-eval.ts";
+import { highlightSecrets } from "./parse.ts";
 
 export async function inspectTarget(root: string, name: string): Promise<void> {
-  const layerDir = join(root, "layers", name);
-  const agentDir = join(root, "agents", name);
+  const catalog = await evalCatalog(root);
 
-  if (await Bun.file(join(layerDir, "default.nix")).exists() || await existsDir(layerDir)) {
-    console.log(`=== layer: ${name} ===`);
-    console.log(`path: layers/${name}`);
-    if (await Bun.file(join(layerDir, "SKILL.md")).exists()) {
-      console.log(`skill: layers/${name}/SKILL.md`);
-    }
-    if (await Bun.file(join(layerDir, "secretspec.toml")).exists()) {
-      console.log(`secretspec: layers/${name}/secretspec.toml`);
-    }
-    const nix = Bun.file(join(layerDir, "default.nix"));
-    if (await nix.exists()) {
-      console.log("--- default.nix (mcp / skills) ---");
-      for (const line of highlightLayerNix(await nix.text())) {
-        console.log(line);
-      }
-    }
-    const secrets = Bun.file(join(layerDir, "secretspec.toml"));
+  if (catalog.layers[name]) {
+    const layer = catalog.layers[name];
+    printLayer(layer);
+    const secrets = Bun.file(join(layer.dir, "secretspec.toml"));
     if (await secrets.exists()) {
       console.log("--- secrets ---");
       for (const line of highlightSecrets(await secrets.text())) {
@@ -38,20 +18,20 @@ export async function inspectTarget(root: string, name: string): Promise<void> {
     return;
   }
 
-  if (await existsDir(agentDir)) {
+  if (catalog.agents[name]) {
+    const agent = await evalAgent(root, name);
     console.log(`=== agent: ${name} ===`);
     console.log(`path: agents/${name}`);
-    if (await Bun.file(join(agentDir, "secretspec.toml")).exists()) {
-      console.log(`secretspec: agents/${name}/secretspec.toml`);
-    }
-    const nix = Bun.file(join(agentDir, "default.nix"));
-    if (await nix.exists()) {
-      console.log(await nix.text());
-    }
-    const secrets = Bun.file(join(agentDir, "secretspec.toml"));
-    if (await secrets.exists()) {
-      console.log("--- secretspec ---");
-      console.log(await secrets.text());
+    console.log(`description: ${agent.description}`);
+    console.log(`stack (declared): ${agent.stackDeclared.join(" → ") || "(none)"}`);
+    console.log(`stack (resolved): ${agent.stack.join(" → ")}`);
+    console.log("layers:");
+    for (const n of agent.stack) {
+      const l = agent.layers[n];
+      if (!l) continue;
+      console.log(
+        `  ${n}: skills=${l.skills.length} mcp=${Object.keys(l.mcp).length} hooks=${l.hooks.length}`,
+      );
     }
     return;
   }
@@ -60,56 +40,40 @@ export async function inspectTarget(root: string, name: string): Promise<void> {
   process.exit(1);
 }
 
+function printLayer(layer: NixLayer): void {
+  console.log(`=== layer: ${layer.name} ===`);
+  console.log(`path: ${layer.dir}`);
+  console.log(`description: ${layer.description}`);
+  console.log(`depends: ${layer.depends.join(", ") || "(none)"}`);
+  console.log(`skills: ${layer.skills.map((s) => s.name).join(", ") || "(none)"}`);
+  console.log(`mcp: ${Object.keys(layer.mcp).join(", ") || "(none)"}`);
+  console.log(
+    `sandbox: allowNet=${layer.sandbox.networkAllow.length} denyNet=${layer.sandbox.networkDeny.length} writeAllow=${layer.sandbox.fsWriteAllow.length}`,
+  );
+  console.log(`files: ${layer.files.map((f) => f.path).join(", ") || "(none)"}`);
+  console.log(`hooks: ${layer.hooks.map((h) => h.id).join(", ") || "(none)"}`);
+  if (layer.secretspec) console.log(`secretspec: ${layer.secretspec}`);
+}
+
+/** Resolved stack for an agent (depends expanded) via Nix eval. */
 export async function stackOf(root: string, name: string): Promise<string[]> {
-  const nixPath = join(root, "agents", name, "default.nix");
-  const file = Bun.file(nixPath);
-  if (!(await file.exists())) {
-    console.error(`error: no agent '${name}'`);
+  try {
+    const agent = await evalAgent(root, name);
+    return agent.stack;
+  } catch (e) {
+    console.error(`error: no agent '${name}': ${String(e)}`);
     process.exit(1);
   }
-  const declared = parseStackFromNix(await file.text());
-  const layers = await loadLayerDecls(root);
-  // Ensure every declared stack layer exists in the map (empty depends ok).
-  for (const n of declared) {
-    layers[n] ??= { depends: [] };
-  }
-  return resolveDepends(layers, declared);
 }
 
-async function loadLayerDecls(root: string): Promise<Record<string, LayerDecl>> {
-  const layersRoot = join(root, "layers");
-  const out: Record<string, LayerDecl> = {};
-  let names: string[] = [];
-  try {
-    names = await readdir(layersRoot);
-  } catch {
-    return out;
-  }
-  for (const name of names) {
-    const nixPath = join(layersRoot, name, "default.nix");
-    const file = Bun.file(nixPath);
-    if (!(await file.exists())) continue;
-    out[name] = { depends: parseDependsFromNix(await file.text()) };
+/** Layer depends map from Nix catalog (for tests / compose helpers). */
+export async function loadLayerDecls(
+  root: string,
+): Promise<Record<string, { depends: string[] }>> {
+  const catalog = await evalCatalog(root);
+  const out: Record<string, { depends: string[] }> = {};
+  for (const [n, layer] of Object.entries(catalog.layers)) {
+    out[n] = { depends: layer.depends };
   }
   return out;
-}
-
-async function existsDir(path: string): Promise<boolean> {
-  try {
-    const stat = await Bun.file(path).stat();
-    // Bun.file on a directory may not work; try readdir via glob
-    void stat;
-  } catch {
-    // fall through
-  }
-  const probe = Bun.file(join(path, "."));
-  try {
-    // Prefer filesystem API
-    const { readdir } = await import("node:fs/promises");
-    await readdir(path);
-    return true;
-  } catch {
-    void probe;
-    return false;
-  }
 }

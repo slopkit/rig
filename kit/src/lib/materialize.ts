@@ -1,24 +1,28 @@
 /**
- * Materialize composed agent artifacts under .agent/
- * (files, skills, mcp.json, secretspec extends, sandbox policy).
+ * Materialize composed agent artifacts by building `modules/agent/materialize.nix`.
+ *
+ * Composition (files, sandbox, skills, mcp, secretspec) happens in Nix.
+ * This module only runs `nix build` and copies the store output to `outDir`.
+ * Optional impure post-steps: GitHub skill fetch.
  */
 import {
-  copyFileSync,
+  existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
   writeFileSync,
-  existsSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { mergeFiles, type FileContribution } from "./files.ts";
-import { mergeSandbox, emptySandbox, type SandboxPolicy, type NetworkAllow } from "./sandbox.ts";
-import {
-  parseFilesFromNix,
-  parseSandboxFromNix,
-  parseSkillsFromNix,
-  parseMcpFromNix,
-  parseSecretspecFromNix,
-} from "./parse.ts";
+import { join } from "node:path";
+import type { SandboxPolicy } from "./sandbox.ts";
+import { fetchGithubSkill as defaultFetchGithubSkill } from "./skills-github.ts";
+
+export type MaterializeOptions = {
+  layerDirs?: Record<string, string>;
+  fetchGithubSkills?: boolean;
+  fetchGithubSkill?: typeof defaultFetchGithubSkill;
+};
 
 export type MaterializeResult = {
   outDir: string;
@@ -27,205 +31,157 @@ export type MaterializeResult = {
   skills: string[];
   mcpServers: string[];
   errors: string[];
+  /** Nix store path that was built. */
+  storePath: string;
 };
 
+function shouldFetchGithub(opts: MaterializeOptions): boolean {
+  if (opts.fetchGithubSkills !== undefined) return opts.fetchGithubSkills;
+  return process.env.KIT_FETCH_GITHUB_SKILLS !== "0";
+}
+
+function materializeNixFile(root: string): string {
+  return join(root, "modules", "agent", "materialize.nix");
+}
+
+/** Copy a nix store output into a user-writable directory (store modes are 0555). */
+function copyStoreToWritable(src: string, dest: string): void {
+  mkdirSync(dest, { recursive: true });
+  for (const ent of readdirSync(src, { withFileTypes: true })) {
+    const from = join(src, ent.name);
+    const to = join(dest, ent.name);
+    if (ent.isDirectory()) copyStoreToWritable(from, to);
+    else writeFileSync(to, readFileSync(from));
+  }
+}
+
+/** Build the agent derivation and return its store path. */
+export async function nixMaterializeBuild(
+  root: string,
+  agentName: string,
+  layerDirs?: Record<string, string>,
+): Promise<string> {
+  const file = materializeNixFile(root);
+  if (!existsSync(file)) {
+    throw new Error(`missing materialize expression: ${file}`);
+  }
+
+  const proc = Bun.spawn(
+    [
+      "nix",
+      "build",
+      "--impure",
+      "--no-link",
+      "--print-out-paths",
+      "-f",
+      file,
+      "--argstr",
+      "root",
+      root,
+      "--argstr",
+      "name",
+      agentName,
+      "--argstr",
+      "layersJson",
+      JSON.stringify(layerDirs ?? {}),
+    ],
+    {
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: {
+        ...process.env,
+        NIX_PATH: process.env.NIX_PATH || "nixpkgs=flake:nixpkgs",
+      },
+    },
+  );
+
+  const stdout = await new Response(proc.stdout).text();
+  const stderr = await new Response(proc.stderr).text();
+  const code = await proc.exited;
+  if (code !== 0) {
+    throw new Error(
+      `nix materialize failed for agent '${agentName}': ${stderr.trim() || stdout.trim() || `exit ${code}`}`,
+    );
+  }
+
+  const storePath = stdout.trim().split(/\s+/).pop();
+  if (!storePath || !existsSync(storePath)) {
+    throw new Error(`nix materialize produced no store path:\n${stdout}\n${stderr}`);
+  }
+  return storePath;
+}
+
+/**
+ * Materialize agent `agentName` into `outDir` via Nix derivation.
+ * Stack/composition come from Nix — not from a hand-built TypeScript merge.
+ */
 export async function materializeAgent(
   root: string,
-  stack: string[],
+  agentName: string,
   outDir: string,
+  opts: MaterializeOptions = {},
 ): Promise<MaterializeResult> {
-  const contributions: FileContribution[] = [];
-  const mergeable = new Set<string>(["AGENTS.md"]);
-  const policies: SandboxPolicy[] = [];
-  const skillsWritten: string[] = [];
-  const mcpMerged: Record<
-    string,
-    { command: string; args: string[]; env?: Record<string, string>; secretsScope?: string }
-  > = {};
-  const secretspecExtends: string[] = [];
   const errors: string[] = [];
+  const storePath = await nixMaterializeBuild(root, agentName, opts.layerDirs);
 
-  mkdirSync(outDir, { recursive: true });
-  const skillsRoot = join(outDir, "skills");
-  mkdirSync(skillsRoot, { recursive: true });
+  if (existsSync(outDir)) {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+  copyStoreToWritable(storePath, outDir);
 
-  for (const layer of stack) {
-    const layerDir = join(root, "layers", layer);
-    const nixPath = join(layerDir, "default.nix");
-    let nixText = "";
-    if (existsSync(nixPath)) {
-      nixText = readFileSync(nixPath, "utf8");
-    }
-
-    const declared = parseFilesFromNix(nixText);
-    for (const f of declared) {
-      if (f.mergeable) mergeable.add(f.path);
-      const abs = join(layerDir, f.source);
-      const srcPath = existsSync(abs) ? abs : join(layerDir, f.path);
-      if (!existsSync(srcPath)) continue;
-      contributions.push({
-        path: f.path,
-        content: readFileSync(srcPath, "utf8"),
-        layer,
-      });
-    }
-
-    const agentsMd = join(layerDir, "AGENTS.md");
-    if (existsSync(agentsMd) && !declared.some((d) => d.path === "AGENTS.md")) {
-      mergeable.add("AGENTS.md");
-      contributions.push({
-        path: "AGENTS.md",
-        content: readFileSync(agentsMd, "utf8"),
-        layer,
-      });
-    }
-
-    policies.push(parseSandboxFromNix(nixText));
-
-    for (const skill of parseSkillsFromNix(nixText)) {
-      const destDir = join(skillsRoot, skill.name);
-      mkdirSync(destDir, { recursive: true });
-      if (skill.path) {
-        const src = join(layerDir, skill.path);
-        if (!existsSync(src)) {
-          errors.push(`skill '${skill.name}' path missing in layer '${layer}': ${skill.path}`);
-          continue;
+  // Optional impure GitHub skill resolution (network) — not part of the pure derivation.
+  if (shouldFetchGithub(opts)) {
+    const fetchSkill = opts.fetchGithubSkill ?? defaultFetchGithubSkill;
+    const skillsRoot = join(outDir, "skills");
+    if (existsSync(skillsRoot)) {
+      for (const name of readdirSync(skillsRoot)) {
+        const refPath = join(skillsRoot, name, "skill-ref.json");
+        if (!existsSync(refPath)) continue;
+        const ref = JSON.parse(readFileSync(refPath, "utf8")) as {
+          repo?: string;
+          skill?: string | null;
+        };
+        if (!ref.repo) continue;
+        try {
+          await fetchSkill(ref.repo, ref.skill ?? undefined, join(skillsRoot, name));
+          writeFileSync(
+            refPath,
+            JSON.stringify({ ...ref, fetched: true }, null, 2) + "\n",
+          );
+        } catch (e) {
+          errors.push(`GitHub skill '${name}' fetch failed (${ref.repo}): ${String(e)}`);
         }
-        const destFile = skill.path.endsWith("SKILL.md") || skill.path.endsWith(".md")
-          ? join(destDir, "SKILL.md")
-          : join(destDir, skill.path);
-        mkdirSync(dirname(destFile), { recursive: true });
-        copyFileSync(src, destFile);
-        skillsWritten.push(skill.name);
-      } else if (skill.repo) {
-        writeFileSync(
-          join(destDir, "skill-ref.json"),
-          JSON.stringify(
-            { repo: skill.repo, skill: skill.skill ?? null, layer, resolve: "npx skills add" },
-            null,
-            2,
-          ) + "\n",
-        );
-        skillsWritten.push(skill.name);
-      }
-    }
-
-    // Convention: SKILL.md in layer dir named after layer if not declared
-    const skillMd = join(layerDir, "SKILL.md");
-    if (existsSync(skillMd) && !parseSkillsFromNix(nixText).some((s) => s.name === layer)) {
-      const hasNamed = parseSkillsFromNix(nixText).length > 0;
-      if (!hasNamed) {
-        const destDir = join(skillsRoot, layer);
-        mkdirSync(destDir, { recursive: true });
-        copyFileSync(skillMd, join(destDir, "SKILL.md"));
-        skillsWritten.push(layer);
-      }
-    }
-
-    Object.assign(mcpMerged, parseMcpFromNix(nixText));
-
-    const secretspecRel = parseSecretspecFromNix(nixText);
-    if (secretspecRel) {
-      const abs = join(layerDir, secretspecRel);
-      if (existsSync(abs)) {
-        // Prefer path relative to monorepo root for extends readability
-        secretspecExtends.push(`../layers/${layer}/${secretspecRel}`);
-        // Also copy fragment beside agent for offline use
-        const copyDest = join(outDir, "secrets", `${layer}.secretspec.toml`);
-        mkdirSync(dirname(copyDest), { recursive: true });
-        copyFileSync(abs, copyDest);
       }
     }
   }
 
-  const merged = mergeFiles(contributions, { mergeable: [...mergeable] });
-  errors.push(...merged.errors);
-  const sandbox = policies.length ? mergeSandbox(policies) : emptySandbox();
+  const stack = JSON.parse(readFileSync(join(outDir, "stack.json"), "utf8")) as {
+    skills?: string[];
+    mcpServers?: string[];
+  };
+  const sandbox = JSON.parse(
+    readFileSync(join(outDir, "sandbox.json"), "utf8"),
+  ) as SandboxPolicy;
 
-  const written: string[] = [];
-  for (const [rel, content] of merged.files) {
-    const dest = join(outDir, rel);
-    mkdirSync(dirname(dest), { recursive: true });
-    writeFileSync(dest, content);
-    written.push(rel);
-  }
-
-  writeFileSync(join(outDir, "sandbox.json"), JSON.stringify(sandbox, null, 2) + "\n");
-  // Enforcement stub for nix backend: policy artifact supervisors/backends consume.
-  writeFileSync(
-    join(outDir, "sandbox.enforce.json"),
-    JSON.stringify(
-      {
-        mode: "default-deny",
-        backend: "nix",
-        note: "Best-effort host controls; Firecracker enforces via guest net/LSM when VMM is wired.",
-        policy: sandbox,
-      },
-      null,
-      2,
-    ) + "\n",
-  );
-  written.push("sandbox.json", "sandbox.enforce.json");
-
-  const mcpServers = Object.keys(mcpMerged);
-  writeFileSync(
-    join(outDir, "mcp.json"),
-    JSON.stringify(
-      {
-        mcpServers: Object.fromEntries(
-          Object.entries(mcpMerged).map(([name, cfg]) => [
-            name,
-            {
-              command: cfg.command,
-              args: cfg.args,
-              env: cfg.env,
-              // secretsScope is kit metadata; clients may ignore
-              secretsScope: cfg.secretsScope,
-            },
-          ]),
-        ),
-      },
-      null,
-      2,
-    ) + "\n",
-  );
-  written.push("mcp.json");
-
-  if (secretspecExtends.length) {
-    writeFileSync(
-      join(outDir, "secretspec.toml"),
-      [
-        "# Generated by kit compose",
-        `extends = [${secretspecExtends.map((p) => JSON.stringify(p)).join(", ")}]`,
-        "",
-      ].join("\n"),
-    );
-    written.push("secretspec.toml");
-  }
-
-  writeFileSync(
-    join(outDir, "stack.json"),
-    JSON.stringify(
-      {
-        stack,
-        skills: skillsWritten,
-        mcpServers,
-        materializedAt: new Date().toISOString(),
-      },
-      null,
-      2,
-    ) + "\n",
-  );
-  written.push("stack.json");
+  const files: string[] = [];
+  const walk = (dir: string, prefix = "") => {
+    for (const ent of readdirSync(dir)) {
+      const abs = join(dir, ent);
+      const rel = prefix ? `${prefix}/${ent}` : ent;
+      if (statSync(abs).isDirectory()) walk(abs, rel);
+      else files.push(rel);
+    }
+  };
+  walk(outDir);
 
   return {
     outDir,
-    files: written,
+    files,
     sandbox,
-    skills: skillsWritten,
-    mcpServers,
+    skills: stack.skills ?? [],
+    mcpServers: stack.mcpServers ?? [],
     errors,
+    storePath,
   };
 }
-
-export type { NetworkAllow, SandboxPolicy };

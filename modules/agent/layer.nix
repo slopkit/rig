@@ -84,10 +84,20 @@
         default = [ ];
         description = "Egress allows: attrs with domain, ip, or cidr keys. Default deny.";
       };
+      network.deny = lib.mkOption {
+        type = lib.types.listOf (lib.types.attrsOf lib.types.str);
+        default = [ ];
+        description = "Egress denies (apply after allows; later layers win on same selector).";
+      };
       fs.writeAllow = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
         description = "Filesystem write allow prefixes/globs. Default deny.";
+      };
+      fs.writeDeny = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Filesystem write denies (later layers win on same path).";
       };
     };
 

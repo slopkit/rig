@@ -33,7 +33,12 @@ async function main(): Promise<void> {
   console.log("\n[1] compose devops");
   const compose = Bun.spawn(
     ["bun", "run", "./kit/src/index.ts", "compose", "devops", "--harness", "opencode"],
-    { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
+    {
+      cwd: ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, KIT_FETCH_GITHUB_SKILLS: "0" },
+    },
   );
   const composeOut = await new Response(compose.stdout).text();
   await compose.exited;
@@ -64,6 +69,22 @@ async function main(): Promise<void> {
   await pull.exited;
   check("pull exit 0", pull.exitCode === 0, pullOut);
   check("pull cache files", existsSync(join(pullOut, "default.nix")));
+
+  const push = Bun.spawn(
+    [
+      "bun",
+      "run",
+      "./kit/src/index.ts",
+      "push",
+      "./layers/gitlab",
+      "local/gitlab@latest",
+    ],
+    { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
+  );
+  const pushOut = (await new Response(push.stdout).text()).trim();
+  await push.exited;
+  check("push exit 0", push.exitCode === 0, pushOut);
+  check("push wrote layer", existsSync(join(ROOT, "layers", "gitlab", ".kit-push.json")));
 
   // 3. Serve runtime
   console.log("\n[3] kit serve");

@@ -56,7 +56,7 @@ See [`runtime/README.md`](./runtime/README.md).
 
 ## Architecture
 
-- **Nix** is the source of truth for layers/agents; OCI is optional export.
+- **Nix** evaluates layers/agents and **materializes** `.agent/` (`modules/agent/kit-eval.nix`, `materialize.nix`). See [`AGENTS.md`](./AGENTS.md) — do not reimplement composition in TypeScript.
 - **kit** never embeds the supervisor — it talks to **runtime** over TLS + API token.
 - Portable hooks materialize for **OpenCode** in v1 (`kit compose --harness opencode`).
 - Full decisions: [`AGENTS.md`](./AGENTS.md). Roadmap: [`docs/superpowers/roadmap.md`](./docs/superpowers/roadmap.md).

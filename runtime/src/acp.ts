@@ -34,6 +34,7 @@ export type AcpBridge = {
 
 export function createAcpBridge(): AcpBridge {
   const queues = new Map<string, AcpUpdate[]>();
+  const workReplayed = new Set<string>();
   return {
     pushUpdate(sessionId, update) {
       const list = queues.get(sessionId) ?? [];
@@ -45,7 +46,9 @@ export function createAcpBridge(): AcpBridge {
       queues.set(sessionId, []);
       return list;
     },
-  };
+    /** @internal test helper */
+    _workReplayed: workReplayed,
+  } as AcpBridge & { _workReplayed: Set<string> };
 }
 
 export async function handleAcpRequest(
@@ -53,6 +56,13 @@ export async function handleAcpRequest(
   session: SessionRecord,
   req: JsonRpcRequest,
 ): Promise<JsonRpcResponse> {
+  if (!req || typeof req !== "object" || typeof (req as JsonRpcRequest).method !== "string") {
+    return {
+      jsonrpc: "2.0",
+      id: (req as JsonRpcRequest)?.id ?? null,
+      error: { code: -32600, message: "Invalid Request: method required" },
+    };
+  }
   const id = req.id ?? null;
 
   switch (req.method) {
@@ -78,7 +88,10 @@ export async function handleAcpRequest(
 
     case "session/new":
     case "session/load": {
-      if (session.work?.prompt) {
+      const replayed = (bridge as AcpBridge & { _workReplayed?: Set<string> })._workReplayed;
+      const already = replayed?.has(session.id);
+      if (session.work?.prompt && !already) {
+        replayed?.add(session.id);
         bridge.pushUpdate(session.id, {
           sessionUpdate: "user_message_chunk",
           content: { type: "text", text: session.work.prompt },

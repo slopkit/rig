@@ -7,6 +7,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { assertSafeSegment, safeJoin } from "./paths-safe.ts";
 
 export type RegistryLayers = { baseUrl: string };
 export type RegistryNix = { cache: string };
@@ -43,14 +44,19 @@ export function parseLayerRef(ref: string): LayerRef {
     tag = ref.slice(at + 1) || "latest";
   }
   const slash = body.indexOf("/");
+  let registry: string;
+  let name: string;
   if (slash === -1) {
-    return { registry: "local", name: body, tag };
+    registry = "local";
+    name = body;
+  } else {
+    registry = body.slice(0, slash);
+    name = body.slice(slash + 1);
   }
-  return {
-    registry: body.slice(0, slash),
-    name: body.slice(slash + 1),
-    tag,
-  };
+  assertSafeSegment("registry", registry);
+  assertSafeSegment("layer name", name);
+  assertSafeSegment("tag", tag);
+  return { registry, name, tag };
 }
 
 /** Minimal TOML subset for kit.toml registries.*.{nix,oci,layers}.* */
@@ -153,7 +159,7 @@ export async function pullLayer(
     );
   }
 
-  const dest = join(cacheDir, parsed.registry, parsed.name, parsed.tag);
+  const dest = safeJoin(cacheDir, parsed.registry, parsed.name, parsed.tag);
   mkdirSync(dest, { recursive: true });
 
   if (baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
@@ -198,6 +204,12 @@ export async function pushLayer(
   }
 
   const dest = join(baseUrl, parsed.name);
+  // Contain published layer under registry baseUrl
+  try {
+    safeJoin(baseUrl, parsed.name);
+  } catch (e) {
+    throw new Error(`refusing to push outside registry root: ${String(e)}`);
+  }
   mkdirSync(dirname(dest), { recursive: true });
   // Replace existing published layer folder.
   if (existsSync(dest)) {
@@ -226,6 +238,8 @@ async function pullHttpLayer(
   tag: string,
   dest: string,
 ): Promise<void> {
+  assertSafeSegment("layer name", name);
+  assertSafeSegment("tag", tag);
   const root = baseUrl.replace(/\/$/, "");
   const manifestUrl = `${root}/${name}/${tag}/manifest.json`;
   const res = await fetch(manifestUrl);
@@ -235,12 +249,17 @@ async function pullHttpLayer(
   const manifest = (await res.json()) as { files?: string[] };
   const files = manifest.files ?? [];
   for (const rel of files) {
-    const url = `${root}/${name}/${tag}/${rel}`;
+    let out: string;
+    try {
+      out = safeJoin(dest, rel);
+    } catch (e) {
+      throw new Error(`manifest file path rejected '${rel}': ${String(e)}`);
+    }
+    const url = `${root}/${name}/${tag}/${rel.split(/[/\\]/).map(encodeURIComponent).join("/")}`;
     const fileRes = await fetch(url);
     if (!fileRes.ok) {
       throw new Error(`failed to fetch ${url}: ${fileRes.status}`);
     }
-    const out = join(dest, rel);
     mkdirSync(dirname(out), { recursive: true });
     await Bun.write(out, await fileRes.arrayBuffer());
   }

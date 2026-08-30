@@ -1,61 +1,43 @@
-import { describe, expect, test, beforeEach, afterEach } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { materializeAgent } from "../../src/lib/materialize.ts";
 
-const ROOT = join(tmpdir(), `kit-materialize-${process.pid}`);
+const ROOT = join(import.meta.dir, "../../..");
 
-describe("materializeAgent", () => {
-  beforeEach(() => {
-    rmSync(ROOT, { recursive: true, force: true });
-    mkdirSync(join(ROOT, "layers", "base"), { recursive: true });
-    mkdirSync(join(ROOT, "layers", "gitlab"), { recursive: true });
-    writeFileSync(join(ROOT, "layers", "base", "AGENTS.md"), "base rules\n");
-    writeFileSync(
-      join(ROOT, "layers", "base", "default.nix"),
-      `
-      agent.layers.base = {
-        files."AGENTS.md" = { source = ./AGENTS.md; mergeable = true; };
-        sandbox.fs.writeAllow = [ "/workspace" ];
+describe("materializeAgent (Nix derivation)", () => {
+  test("builds devops .agent via materialize.nix", async () => {
+    const out = mkdtempSync(join(tmpdir(), "kit-mat-"));
+    try {
+      const result = await materializeAgent(ROOT, "devops", out, {
+        fetchGithubSkills: false,
+      });
+      expect(result.errors).toEqual([]);
+      expect(result.storePath).toContain("kit-agent-devops");
+      expect(existsSync(join(out, "AGENTS.md"))).toBe(true);
+      expect(existsSync(join(out, "mcp.json"))).toBe(true);
+      expect(existsSync(join(out, "sandbox.json"))).toBe(true);
+      expect(existsSync(join(out, "sandbox.enforce.json"))).toBe(true);
+      expect(existsSync(join(out, "secretspec.toml"))).toBe(true);
+      expect(existsSync(join(out, "skills", "gitlab", "SKILL.md"))).toBe(true);
+      const agents = readFileSync(join(out, "AGENTS.md"), "utf8");
+      expect(agents).toContain("kit:layer:gitlab");
+      expect(agents).toContain("kit:layer:github");
+      const sandbox = JSON.parse(readFileSync(join(out, "sandbox.json"), "utf8")) as {
+        networkAllow: { domain: string }[];
+        fsWriteAllow: string[];
       };
-    `,
-    );
-    writeFileSync(join(ROOT, "layers", "gitlab", "AGENTS.md"), "gitlab rules\n");
-    writeFileSync(
-      join(ROOT, "layers", "gitlab", "default.nix"),
-      `
-      agent.layers.gitlab = {
-        files."AGENTS.md" = { source = ./AGENTS.md; mergeable = true; };
-        sandbox = {
-          network.allow = [
-            { domain = "gitlab.com"; }
-          ];
-          fs.writeAllow = [ "/tmp/kit" ];
-        };
+      expect(sandbox.networkAllow.map((n) => n.domain)).toContain("gitlab.com");
+      expect(sandbox.fsWriteAllow).toContain("/workspace");
+      const mcp = JSON.parse(readFileSync(join(out, "mcp.json"), "utf8")) as {
+        mcpServers: Record<string, unknown>;
       };
-    `,
-    );
-  });
-  afterEach(() => {
-    rmSync(ROOT, { recursive: true, force: true });
-  });
-
-  test("writes merged AGENTS.md and sandbox.json under .agent", async () => {
-    const out = join(ROOT, ".agent");
-    const result = await materializeAgent(ROOT, ["base", "gitlab"], out);
-    expect(result.errors).toEqual([]);
-    expect(existsSync(join(out, "AGENTS.md"))).toBe(true);
-    const agents = readFileSync(join(out, "AGENTS.md"), "utf8");
-    expect(agents).toContain("base rules");
-    expect(agents).toContain("gitlab rules");
-    expect(agents.indexOf("base rules")).toBeLessThan(agents.indexOf("gitlab rules"));
-
-    const sandbox = JSON.parse(readFileSync(join(out, "sandbox.json"), "utf8")) as {
-      networkAllow: { domain: string }[];
-      fsWriteAllow: string[];
-    };
-    expect(sandbox.networkAllow.map((n) => n.domain)).toContain("gitlab.com");
-    expect(sandbox.fsWriteAllow.sort()).toEqual(["/tmp/kit", "/workspace"]);
+      expect(mcp.mcpServers.gitlab).toBeTruthy();
+      expect(mcp.mcpServers.github).toBeTruthy();
+      expect(result.skills).toContain("gitlab");
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
   });
 });

@@ -24,7 +24,11 @@ export async function ensureRuntimeEnv(opts: ServeOptions): Promise<{
   key: string;
 }> {
   const port = opts.port ?? Number(process.env.KIT_RUNTIME_PORT || "7443");
-  const token = opts.token ?? process.env.KIT_RUNTIME_TOKEN ?? "dev";
+  let token = opts.token ?? process.env.KIT_RUNTIME_TOKEN;
+  if (!token) {
+    token = crypto.randomUUID().replace(/-/g, "");
+    console.log(`kit serve: generated KIT_RUNTIME_TOKEN=${token}`);
+  }
 
   let cert = process.env.KIT_TLS_CERT;
   let key = process.env.KIT_TLS_KEY;

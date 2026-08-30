@@ -22,4 +22,41 @@ describe("SessionStore", () => {
       store.create({ name: "x", agent: "devops", backend: "nix" }),
     ).rejects.toThrow(/already exists/);
   });
+
+  test("concurrent creates with same name do not duplicate", async () => {
+    const slow = {
+      id: "nix" as const,
+      async create(spec: {
+        id: string;
+        name?: string;
+        agent: string;
+        backend: "nix" | "firecracker";
+      }) {
+        await Bun.sleep(30);
+        return {
+          ...spec,
+          status: "running" as const,
+          createdAt: new Date().toISOString(),
+        };
+      },
+    };
+    const store = new SessionStore({ nix: slow });
+    const results = await Promise.allSettled([
+      store.create({ name: "dup", agent: "devops", backend: "nix" }),
+      store.create({ name: "dup", agent: "devops", backend: "nix" }),
+    ]);
+    const ok = results.filter((r) => r.status === "fulfilled");
+    const bad = results.filter((r) => r.status === "rejected");
+    expect(ok.length).toBe(1);
+    expect(bad.length).toBe(1);
+    expect(store.list().filter((s) => s.name === "dup").length).toBe(1);
+  });
+
+  test("delete removes session", async () => {
+    const store = new SessionStore();
+    const s = await store.create({ name: "gone", agent: "devops", backend: "nix" });
+    await store.delete(s.id);
+    expect(store.get(s.id)).toBeUndefined();
+    expect(store.getByName("gone")).toBeUndefined();
+  });
 });

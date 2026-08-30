@@ -71,7 +71,8 @@ export function openAttachPty(ws: WsLike, session: SessionRecord): void {
     {
       stdin: "pipe",
       stdout: "pipe",
-      stderr: "pipe",
+      // Ignore stderr to avoid unbounded buffering (PTY output is on stdout via script).
+      stderr: "ignore",
       env: {
         ...process.env,
         KIT_SESSION_ID: session.id,

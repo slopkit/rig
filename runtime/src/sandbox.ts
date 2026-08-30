@@ -31,14 +31,34 @@ export function applySandboxPolicy(
 
   if (existsSync(enforcePath)) {
     policyPath = enforcePath;
-    const raw = JSON.parse(readFileSync(enforcePath, "utf8")) as {
-      policy?: unknown;
-      mode?: string;
-    };
-    policy = raw.policy ?? raw;
+    try {
+      const raw = JSON.parse(readFileSync(enforcePath, "utf8")) as {
+        policy?: unknown;
+        mode?: string;
+      };
+      policy = raw.policy ?? raw;
+    } catch (e) {
+      return {
+        mode: "default-deny",
+        backend,
+        policyPath,
+        policy: { error: `invalid sandbox.enforce.json: ${String(e)}` },
+        gaps: ["sandbox policy file unreadable — default deny assumed"],
+      };
+    }
   } else if (existsSync(sandboxPath)) {
     policyPath = sandboxPath;
-    policy = JSON.parse(readFileSync(sandboxPath, "utf8"));
+    try {
+      policy = JSON.parse(readFileSync(sandboxPath, "utf8"));
+    } catch (e) {
+      return {
+        mode: "default-deny",
+        backend,
+        policyPath,
+        policy: { error: `invalid sandbox.json: ${String(e)}` },
+        gaps: ["sandbox policy file unreadable — default deny assumed"],
+      };
+    }
   }
 
   const gaps =

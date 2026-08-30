@@ -105,6 +105,34 @@ export async function resumeSession(
   }
 }
 
+export async function stopSession(
+  store: SessionStore,
+  idOrName: string,
+  set: HandlerSet,
+) {
+  try {
+    return await store.stop(idOrName);
+  } catch (e) {
+    const msg = String(e);
+    set.status = /not found/i.test(msg) ? 404 : 400;
+    return { error: msg };
+  }
+}
+
+export async function deleteSession(
+  store: SessionStore,
+  idOrName: string,
+  set: HandlerSet,
+) {
+  try {
+    return await store.delete(idOrName);
+  } catch (e) {
+    const msg = String(e);
+    set.status = /not found/i.test(msg) ? 404 : 400;
+    return { error: msg };
+  }
+}
+
 export async function postAcp(
   store: SessionStore,
   acp: AcpBridge,
@@ -112,10 +140,18 @@ export async function postAcp(
   body: unknown,
   set: HandlerSet,
 ) {
-  const session = store.get(id);
+  const session = store.get(id) ?? store.getByName(id);
   if (!session) {
     set.status = 404;
     return { error: "not found" };
+  }
+  if (!body || typeof body !== "object" || typeof (body as { method?: unknown }).method !== "string") {
+    set.status = 400;
+    return {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid Request: method required" },
+    };
   }
   return handleAcpRequest(acp, session, body as JsonRpcRequest);
 }

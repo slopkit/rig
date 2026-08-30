@@ -10,11 +10,12 @@ const defaultAcp = createAcpBridge();
 export function createRuntimeApp(opts?: {
   token?: string;
   store?: SessionStore;
+  acp?: ReturnType<typeof createAcpBridge>;
 }): Elysia {
   const deps: RuntimeDeps = {
     token: opts?.token ?? process.env.KIT_RUNTIME_TOKEN ?? "",
-    store: opts?.store ?? defaultStore,
-    acp: defaultAcp,
+    store: opts?.store ?? new SessionStore(),
+    acp: opts?.acp ?? createAcpBridge(),
   };
 
   return new Elysia({

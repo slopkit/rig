@@ -180,28 +180,35 @@ async function main(): Promise<void> {
         console.error("error: compose requires an agent name");
         process.exit(1);
       }
-      const stack = await stackOf(root, agent);
+      const { evalAgent } = await import("./lib/nix-eval.ts");
+      const evaluated = await evalAgent(root, agent);
+      const stack = evaluated.stack;
       const configPath = findKitConfig(root) ?? join(root, "kit.toml");
       const cfg = loadKitConfig(configPath);
       const cache = process.env.KIT_CACHE_DIR ?? defaultCacheDir();
       console.log(`compose ${agent}: ${stack.join(" → ")}`);
+      const layerDirs: Record<string, string> = {};
       for (const layer of stack) {
         const dest = await pullLayer(`local/${layer}@latest`, cfg, cache);
+        layerDirs[layer] = dest;
         console.log(`  ${layer} → ${dest}`);
       }
       const { materializeAgent } = await import("./lib/materialize.ts");
-      const mat = await materializeAgent(root, stack, join(root, ".agent"));
+      const mat = await materializeAgent(root, agent, join(root, ".agent"), {
+        layerDirs,
+        fetchGithubSkills: process.env.KIT_FETCH_GITHUB_SKILLS !== "0",
+      });
       if (mat.errors.length) {
         console.error("materialize errors:");
         for (const e of mat.errors) console.error(`  ${e}`);
         process.exit(1);
       }
       console.log(
-        `  materialized → ${mat.outDir} (files=${mat.files.length} skills=${mat.skills.length} mcp=${mat.mcpServers.length})`,
+        `  materialized → ${mat.outDir} (files=${mat.files.length} skills=${mat.skills.length} mcp=${mat.mcpServers.length}) via Nix`,
       );
       if (harness === "opencode") {
-        const { collectPortableHooks } = await import("./lib/hooks/collect.ts");
-        const hooks = await collectPortableHooks(root, stack);
+        const { collectPortableHooksForAgent } = await import("./lib/hooks/collect.ts");
+        const hooks = await collectPortableHooksForAgent(root, agent, layerDirs);
         const outDir = join(root, ".agent", "harness", "opencode");
         const plugin = materializeOpenCodeHooks(hooks, outDir);
         console.log(`  OpenCode hooks (${hooks.length}) → ${plugin}`);
