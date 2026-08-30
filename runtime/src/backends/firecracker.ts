@@ -2,6 +2,7 @@
  * Firecracker backend — API + status machine.
  * Real VMM requires /dev/kvm. Without it, create still records a stub session
  * (unless KIT_FIRECRACKER_STUB=0) so suspend/resume contracts can be tested.
+ * Stub sessions are `idle` (not `running`) — no guest is executing.
  */
 import { existsSync } from "node:fs";
 import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
@@ -23,16 +24,17 @@ export function createFirecrackerBackend(workspaceRoot = process.cwd()): Backend
         );
       }
       const sandbox = applySandboxPolicy(workspaceRoot, "firecracker");
+      const status = kvm ? "running" : "idle";
       return {
         ...spec,
-        status: "running",
+        status,
         createdAt: new Date().toISOString(),
         attachUrl: `/v1/sessions/${spec.id}/attach`,
         acpUrl: `/v1/sessions/${spec.id}/acp`,
         sandbox,
         error: kvm
           ? "firecracker VMM not fully wired — session recorded on KVM host"
-          : "firecracker VMM stub — no /dev/kvm; status-only session",
+          : "firecracker VMM stub — no /dev/kvm; status-only session (idle)",
       };
     },
     async suspend(session: SessionRecord): Promise<SessionRecord> {
@@ -53,7 +55,10 @@ export function createFirecrackerBackend(workspaceRoot = process.cwd()): Backend
       if (session.status !== "suspended") {
         throw new Error(`cannot resume session in status ${session.status}`);
       }
-      return { ...session, status: "running" };
+      return {
+        ...session,
+        status: kvmAvailable() ? "running" : "idle",
+      };
     },
   };
 }

@@ -65,11 +65,11 @@ export function getSessionByName(store: SessionStore, name: string, set: Handler
 
 export function getAttachInfo(
   store: SessionStore,
-  id: string,
+  idOrName: string,
   origin: string,
   set: HandlerSet,
 ) {
-  const session = store.get(id);
+  const session = store.get(idOrName) ?? store.getByName(idOrName);
   if (!session) {
     set.status = 404;
     return { error: "not found" };

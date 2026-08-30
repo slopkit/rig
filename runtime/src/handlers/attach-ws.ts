@@ -4,7 +4,7 @@ import {
   writeAttachPty,
 } from "../attach.ts";
 import type { SessionStore } from "../sessions.ts";
-import { extractAccessToken } from "../auth.ts";
+import { accessTokenOk, extractAccessToken } from "../auth.ts";
 
 export type AttachWs = {
   send: (data: string | ArrayBuffer | Uint8Array) => unknown;
@@ -20,20 +20,25 @@ export function authorizeAttachUpgrade(
   set: { status: number },
 ) {
   const presented = extractAccessToken(request, new URL(request.url));
-  if (!token || presented !== token) {
+  if (!accessTokenOk(presented, token)) {
     set.status = 401;
     return { error: "unauthorized" };
   }
-  const session = store.get(sessionId);
+  const session = store.get(sessionId) ?? store.getByName(sessionId);
   if (!session) {
     set.status = 404;
     return { error: "not found" };
+  }
+  if (session.status === "stopped" || session.status === "suspended" || session.status === "failed") {
+    set.status = 409;
+    return { error: `cannot attach while session is ${session.status}` };
   }
   return undefined;
 }
 
 export function onAttachOpen(ws: AttachWs, store: SessionStore): void {
-  const session = store.get(ws.data.params.id);
+  const idOrName = ws.data.params.id;
+  const session = store.get(idOrName) ?? store.getByName(idOrName);
   if (!session) {
     ws.close(1008, "session gone");
     return;

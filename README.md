@@ -8,12 +8,13 @@ Three products (see [`AGENTS.md`](./AGENTS.md)):
 | **runtime** | [`runtime/`](./runtime/) | Supervisor + backends (`firecracker`, `nix`, …) |
 | **hub** | [`hub/`](./hub/) | Website — **postponed** (scaffold; see [`hub/AGENTS.md`](./hub/AGENTS.md)) |
 
-Shared Nix definitions: `modules/`, `layers/`, `agents/`.
+Shared Nix: **separate flakes** — engine `modules/agent`, each `layers/*`, each `agents/*`, umbrella root (see [flake ADR](./docs/superpowers/specs/2026-08-30-flake-architecture-adr.md)).
 
 ## Requirements
 
 - [Bun](https://bun.sh) ≥ 1.1
-- Optional: Nix + [devenv](https://devenv.sh) + [secretspec](https://secretspec.dev) for `kit build` / `shell` / `up`
+- [Nix](https://nixos.org) with flakes (composition / `kit compose`)
+- Optional: [devenv](https://devenv.sh) + [secretspec](https://secretspec.dev) for `kit build` / `shell` / `up`
 
 ## Quick start (kit CLI)
 
@@ -24,17 +25,17 @@ bun run kit -- list-layers
 bun run kit -- list-agents
 bun run kit -- inspect gitlab
 bun run kit -- stack devops          # expands depends → base git gitlab github
-bun run kit -- pull local/gitlab@latest
-bun run kit -- push ./layers/gitlab local/gitlab@latest
-bun run kit -- compose devops
-bun run kit -- compose devops --harness opencode   # writes OpenCode hooks plugin
+bun run kit -- compose devops        # nix build ./agents/devops#default -o .agent
+bun run kit -- compose devops --harness opencode
+# or directly:
+nix build ./agents/devops#default -o .agent
+nix flake check
 bun test
-bun run test:nix     # Nix-only: materialize/eval without kit TypeScript
-bun run e2e          # compose → registry → serve → sessions/ACP/attach/suspend
+bun run test:nix     # nix flake check (no Bun in composition)
+bun run e2e
 ```
 
-`test:nix` runs `scripts/test-nix.sh` → `nix build -f modules/agent/tests`. It copies only `modules/`, `layers/`, and `agents/` into a clean tree (no `kit/`, `runtime/`, or `package.json`) and builds agents there. If composition depends on Bun, that check fails.
-Registries: copy or edit [`kit.toml`](./kit.toml) (see [`kit.toml.example`](./kit.toml.example)). Layer refs look like `registry/name@tag` (prefer `@latest`).
+`test:nix` runs `nix flake check` — agent packages and checks must not need the Bun tree.
 
 ## Runtime (supervisor)
 

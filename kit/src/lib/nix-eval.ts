@@ -1,8 +1,9 @@
 /**
- * Single entrypoint for evaluating kit Nix modules.
+ * Single entrypoint for evaluating kit flake outputs.
  *
- * All layer/agent metadata must flow through `nixEval` (or the typed helpers
- * below). Do not regex-parse default.nix anywhere else in the system.
+ * Catalog / layer / agent metadata come from the umbrella flake (`.#kitCatalog`)
+ * or nested agent/layer flakes — never by regex-parsing default.nix.
+ * See docs/superpowers/specs/2026-08-30-flake-architecture-adr.md
  */
 import { join } from "node:path";
 
@@ -11,6 +12,8 @@ export type NixSkill = {
   path: string | null;
   repo: string | null;
   skill: string | null;
+  rev: string | null;
+  hash: string | null;
 };
 
 export type NixMcpServer = {
@@ -50,7 +53,6 @@ export type NixLayer = {
   sandbox: NixSandbox;
   files: NixFile[];
   hooks: NixHook[];
-  /** Absolute directory used for this layer (workspace or cache). */
   dir: string;
 };
 
@@ -58,7 +60,6 @@ export type NixAgent = {
   name: string;
   description: string;
   stackDeclared: string[];
-  /** Depends-expanded stack. */
   stack: string[];
   layers: Record<string, NixLayer>;
 };
@@ -76,111 +77,63 @@ export type NixCatalog = {
   >;
 };
 
-export type NixEvalMode = "catalog" | "layer" | "agent";
-
-export type NixEvalRequest = {
-  root: string;
-  mode: NixEvalMode;
-  name?: string;
-  /** Optional map of layer name → absolute dir (registry cache overrides). */
-  layerDirs?: Record<string, string>;
-};
-
 const cache = new Map<string, unknown>();
 
-function cacheKey(req: NixEvalRequest): string {
-  return JSON.stringify({
-    root: req.root,
-    mode: req.mode,
-    name: req.name ?? "",
-    layerDirs: req.layerDirs ?? {},
-  });
-}
-
-function kitEvalPath(root: string): string {
-  return join(root, "modules", "agent", "kit-eval.nix");
-}
-
-/**
- * Run `nix eval` against `modules/agent/kit-eval.nix` and parse JSON.
- * This is the only supported way to read layer/agent Nix declarations.
- */
-export async function nixEval<T = unknown>(req: NixEvalRequest): Promise<T> {
-  const key = cacheKey(req);
+async function nixEvalJson<T>(root: string, installable: string): Promise<T> {
+  const key = `${root}::${installable}`;
   if (cache.has(key)) return cache.get(key) as T;
 
-  const evalFile = kitEvalPath(req.root);
-  const layersJson = JSON.stringify(req.layerDirs ?? {});
-  const name = req.name ?? "";
-
-  // Build a small attrset call; paths must be Nix paths for imports to resolve.
-  const expr = [
-    `let`,
-    `  root = ${JSON.stringify(req.root)};`,
-    `  fn = import ${JSON.stringify(evalFile)};`,
-    `in fn {`,
-    `  root = /. + root;`,
-    `  mode = ${JSON.stringify(req.mode)};`,
-    `  name = ${JSON.stringify(name)};`,
-    `  layersJson = ${JSON.stringify(layersJson)};`,
-    `}`,
-  ].join("\n");
-
-  const proc = Bun.spawn(
-    ["nix", "eval", "--impure", "--json", "--expr", expr],
-    {
-      cwd: req.root,
-      stdout: "pipe",
-      stderr: "pipe",
-      env: {
-        ...process.env,
-        // Ensure <nixpkgs> resolves when NIX_PATH is empty (Determinate / flakehub).
-        NIX_PATH: process.env.NIX_PATH || "nixpkgs=flake:nixpkgs",
-      },
-    },
-  );
-
+  const proc = Bun.spawn(["nix", "eval", "--json", installable], {
+    cwd: root,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...process.env },
+  });
   const stdout = await new Response(proc.stdout).text();
   const stderr = await new Response(proc.stderr).text();
   const code = await proc.exited;
   if (code !== 0) {
     throw new Error(
-      `nix eval failed (mode=${req.mode}${name ? ` name=${name}` : ""}): ${stderr.trim() || stdout.trim() || `exit ${code}`}`,
+      `nix eval ${installable} failed: ${stderr.trim() || stdout.trim() || `exit ${code}`}`,
     );
   }
-
   let parsed: T;
   try {
     parsed = JSON.parse(stdout) as T;
   } catch (e) {
     throw new Error(`nix eval returned invalid JSON: ${String(e)}\n${stdout.slice(0, 500)}`);
   }
-
   cache.set(key, parsed);
   return parsed;
 }
 
-/** Drop in-process eval cache (tests / after writing layers). */
 export function clearNixEvalCache(): void {
   cache.clear();
 }
 
-export async function evalCatalog(root: string, layerDirs?: Record<string, string>): Promise<NixCatalog> {
-  return nixEval<NixCatalog>({ root, mode: "catalog", layerDirs });
+export async function evalCatalog(root: string): Promise<NixCatalog> {
+  return nixEvalJson<NixCatalog>(root, ".#kitCatalog");
 }
 
-export async function evalLayer(
-  root: string,
-  name: string,
-  layerDirs?: Record<string, string>,
-): Promise<NixLayer> {
-  return nixEval<NixLayer>({ root, mode: "layer", name, layerDirs });
+export async function evalLayer(root: string, name: string): Promise<NixLayer> {
+  const catalog = await evalCatalog(root);
+  const layer = catalog.layers[name];
+  if (!layer) throw new Error(`unknown layer '${name}'`);
+  return layer;
 }
 
-export async function evalAgent(
-  root: string,
-  name: string,
-  layerDirs?: Record<string, string>,
-): Promise<NixAgent> {
-  return nixEval<NixAgent>({ root, mode: "agent", name, layerDirs });
+export async function evalAgent(root: string, name: string): Promise<NixAgent> {
+  const catalog = await evalCatalog(root);
+  const summary = catalog.agents[name];
+  if (!summary) throw new Error(`unknown agent '${name}'`);
+  // Full agent eval: layers from catalog + stack from agent summary.
+  return {
+    ...summary,
+    layers: catalog.layers,
+  };
+}
+
+/** Resolve agent flake path for compose (nested flake). */
+export function agentFlakeRef(root: string, agentName: string): string {
+  return join(root, "agents", agentName);
 }

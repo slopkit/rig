@@ -17,7 +17,7 @@ compose many agents.
 
 - Hosting / orchestrating LLM inference.
 - A web UI or marketplace.
-- Packaging arbitrary remote layer registries (local + flake imports first).
+- ~~Packaging arbitrary remote layer registries (local + flake imports first).~~ → Flake-native layers/agents are the distribution model; see [flake architecture ADR](./2026-08-30-flake-architecture-adr.md).
 
 ## Approaches considered
 

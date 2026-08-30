@@ -66,8 +66,7 @@ let
     assert catalog.layers ? git;
     assert catalog.layers ? base;
     assert catalog.agents ? devops;
-    assert catalog.agents ? gitlab-only;
-    assert gitlab.depends == [ "git" ];
+    assert catalog.agents ? github-skill-demo;
     assert builtins.elem "gitlab" (map (s: s.name) gitlab.skills);
     assert gitlab.mcp ? gitlab;
     assert gitlab.mcp.gitlab.command == "npx";

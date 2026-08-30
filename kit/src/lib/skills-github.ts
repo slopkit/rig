@@ -1,6 +1,8 @@
 /**
- * GitHub skill refs — same model as `npx skills add <repo> [--skill name]`.
- * fetchGithubSkill runs that CLI when available; helpers are pure for tests.
+ * Helpers for GitHub skill *refs* (owner/repo parsing).
+ * Fetching and hashing are owned by Nix (`modules/agent/skill-src.nix` →
+ * `pkgs.fetchFromGitHub` with required `rev` + SRI `hash`). Kit must not
+ * download skills itself.
  */
 
 export type GithubSkillRepo = {
@@ -28,37 +30,4 @@ export function parseGithubSkillRepo(input: string): GithubSkillRepo {
     };
   }
   throw new Error(`invalid GitHub skill repo: ${input}`);
-}
-
-/** Args after `npx` for skills add. */
-export function githubSkillArgs(repo: string, skill?: string): string[] {
-  const parsed = parseGithubSkillRepo(repo);
-  const args = ["skills", "add", parsed.url];
-  if (skill) {
-    args.push("--skill", skill);
-  }
-  return args;
-}
-
-/**
- * Fetch a skill into dest via `npx skills add` (cwd = dest parent).
- * Documents the intended integration; requires network + npx in real use.
- */
-export async function fetchGithubSkill(
-  repo: string,
-  skill: string | undefined,
-  dest: string,
-): Promise<void> {
-  const { mkdirSync } = await import("node:fs");
-  mkdirSync(dest, { recursive: true });
-  const args = githubSkillArgs(repo, skill);
-  const proc = Bun.spawn(["npx", "--yes", ...args], {
-    cwd: dest,
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  const code = await proc.exited;
-  if (code !== 0) {
-    throw new Error(`npx skills add failed for ${repo} (exit ${code})`);
-  }
 }

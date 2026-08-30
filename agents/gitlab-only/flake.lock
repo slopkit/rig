@@ -1,0 +1,80 @@
+{
+  "nodes": {
+    "kit": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "path": "../../modules/agent",
+        "type": "path"
+      },
+      "original": {
+        "path": "../../modules/agent",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "layer-base": {
+      "locked": {
+        "path": "../../layers/base",
+        "type": "path"
+      },
+      "original": {
+        "path": "../../layers/base",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "layer-git": {
+      "locked": {
+        "path": "../../layers/git",
+        "type": "path"
+      },
+      "original": {
+        "path": "../../layers/git",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "layer-gitlab": {
+      "locked": {
+        "path": "../../layers/gitlab",
+        "type": "path"
+      },
+      "original": {
+        "path": "../../layers/gitlab",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1788039129,
+        "narHash": "sha256-pa4Q0qErvCvzCaaUph7Sm37RhR4xvPrYI8Lgz6k85+A=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "d2f67949798825fe853f7c5d0492b8bf016d3f88",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "kit": "kit",
+        "layer-base": "layer-base",
+        "layer-git": "layer-git",
+        "layer-gitlab": "layer-gitlab",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

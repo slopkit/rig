@@ -90,16 +90,10 @@ let
       ROOT="''${AGENTFILE_ROOT:-.}"
       OUT="''${AGENT_DIR:-$ROOT/.agent}"
       AGENT_NAME="''${AGENTFILE_AGENT:-${cfg.name}}"
-      if [ -f "$ROOT/modules/agent/materialize.nix" ]; then
+      if [ -d "$ROOT/agents/$AGENT_NAME" ] && [ -f "$ROOT/agents/$AGENT_NAME/flake.nix" ]; then
         rm -rf "$OUT"
-        nix build --impure \
-          -f "$ROOT/modules/agent/materialize.nix" \
-          --argstr root "$ROOT" \
-          --argstr name "$AGENT_NAME" \
-          --argstr layersJson '{}' \
-          --argstr harness '' \
-          -o "$OUT"
-        echo "Agent '$AGENT_NAME' built → $OUT (via materialize.nix / nix build -o)"
+        nix build "$ROOT/agents/$AGENT_NAME#default" -o "$OUT"
+        echo "Agent '$AGENT_NAME' built → $OUT (via agent flake)"
         exit 0
       fi
 

@@ -1,3 +1,18 @@
+import { timingSafeEqual } from "node:crypto";
+
+/** Constant-time compare for bearer tokens (avoids early-exit length leaks when equal length). */
+function tokensEqual(a: string, b: string): boolean {
+  const aBuf = Buffer.from(a);
+  const bBuf = Buffer.from(b);
+  if (aBuf.length !== bBuf.length) {
+    // Still run a compare against a padded buffer so timing does not short-circuit on length alone.
+    const pad = Buffer.alloc(aBuf.length);
+    timingSafeEqual(aBuf, pad);
+    return false;
+  }
+  return timingSafeEqual(aBuf, bBuf);
+}
+
 export function requireBearer(req: Request, expectedToken: string): Response | null {
   const header = req.headers.get("authorization") || "";
   const match = /^Bearer\s+(.+)$/i.exec(header);
@@ -8,7 +23,7 @@ export function requireBearer(req: Request, expectedToken: string): Response | n
       headers: { "content-type": "application/json" },
     });
   }
-  if (!token || token !== expectedToken) {
+  if (!token || !tokensEqual(token, expectedToken)) {
     return new Response(JSON.stringify({ error: "unauthorized" }), {
       status: 401,
       headers: { "content-type": "application/json" },
@@ -41,4 +56,10 @@ export function bearerGuard(
         ? "server misconfigured: missing KIT_RUNTIME_TOKEN"
         : "unauthorized",
   };
+}
+
+/** Compare access_token query/header to expected (WebSocket path). */
+export function accessTokenOk(token: string | undefined, expected: string): boolean {
+  if (!expected || !token) return false;
+  return tokensEqual(token, expected);
 }

@@ -4,8 +4,12 @@ import { createAcpBridge } from "./acp.ts";
 import type { RuntimeDeps } from "./app/deps.ts";
 import { registerRoutes } from "./routes/index.ts";
 
-const defaultStore = new SessionStore();
-const defaultAcp = createAcpBridge();
+/** Shared deps used by the default app export (avoid orphan singletons). */
+const defaultDeps: RuntimeDeps = {
+  token: process.env.KIT_RUNTIME_TOKEN ?? "",
+  store: new SessionStore(),
+  acp: createAcpBridge(),
+};
 
 export function createRuntimeApp(opts?: {
   token?: string;
@@ -13,9 +17,9 @@ export function createRuntimeApp(opts?: {
   acp?: ReturnType<typeof createAcpBridge>;
 }): Elysia {
   const deps: RuntimeDeps = {
-    token: opts?.token ?? process.env.KIT_RUNTIME_TOKEN ?? "",
-    store: opts?.store ?? new SessionStore(),
-    acp: opts?.acp ?? createAcpBridge(),
+    token: opts?.token ?? defaultDeps.token,
+    store: opts?.store ?? defaultDeps.store,
+    acp: opts?.acp ?? defaultDeps.acp,
   };
 
   return new Elysia({
@@ -30,4 +34,5 @@ export function createRuntimeApp(opts?: {
     });
 }
 
-export { defaultStore as store, defaultAcp as acpBridge };
+export const store = defaultDeps.store;
+export const acpBridge = defaultDeps.acp;

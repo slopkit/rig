@@ -37,7 +37,7 @@ async function main(): Promise<void> {
       cwd: ROOT,
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, KIT_FETCH_GITHUB_SKILLS: "0" },
+      env: { ...process.env },
     },
   );
   const composeOut = await new Response(compose.stdout).text();

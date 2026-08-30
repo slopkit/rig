@@ -20,6 +20,11 @@ export async function attachSession(
 ): Promise<{ output: string }> {
   const client = opts.client ?? runtimeFromEnv();
   const info = await client.attachInfo(idOrName);
+  if (!info.live) {
+    throw new Error(
+      `cannot attach: session status is '${info.status}' (attach requires running or idle)`,
+    );
+  }
   const url = client.attachWsUrl(info.sessionId, info.websocketPath);
 
   const ws = new WebSocket(url, {

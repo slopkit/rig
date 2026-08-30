@@ -8,11 +8,13 @@ export async function inspectTarget(root: string, name: string): Promise<void> {
   if (catalog.layers[name]) {
     const layer = catalog.layers[name];
     printLayer(layer);
-    const secrets = Bun.file(join(layer.dir, "secretspec.toml"));
-    if (await secrets.exists()) {
-      console.log("--- secrets ---");
-      for (const line of highlightSecrets(await secrets.text())) {
-        console.log(line);
+    if (layer.secretspec) {
+      const secrets = Bun.file(layer.secretspec);
+      if (await secrets.exists()) {
+        console.log("--- secrets ---");
+        for (const line of highlightSecrets(await secrets.text())) {
+          console.log(line);
+        }
       }
     }
     return;

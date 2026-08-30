@@ -4,7 +4,7 @@ import { evalAgent, evalLayer, evalCatalog, clearNixEvalCache } from "../../src/
 
 const ROOT = join(import.meta.dir, "../../..");
 
-describe("nixEval (kit-eval.nix)", () => {
+describe("nixEval (flake kitCatalog)", () => {
   test("evalLayer gitlab returns skills, mcp, hooks, sandbox", async () => {
     clearNixEvalCache();
     const layer = await evalLayer(ROOT, "gitlab");
@@ -27,7 +27,14 @@ describe("nixEval (kit-eval.nix)", () => {
   test("evalCatalog lists layers and agents", async () => {
     clearNixEvalCache();
     const catalog = await evalCatalog(ROOT);
-    expect(Object.keys(catalog.layers).sort()).toEqual(["base", "git", "github", "gitlab"]);
+    expect(Object.keys(catalog.layers).sort()).toEqual([
+      "base",
+      "git",
+      "github",
+      "github-skill",
+      "gitlab",
+    ]);
     expect(catalog.agents.devops.stack).toContain("git");
+    expect(catalog.agents["github-skill-demo"]).toBeTruthy();
   });
 });

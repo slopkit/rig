@@ -26,7 +26,7 @@ Usage:
   kit pull <ref>               Pull layer into cache (registry/name@tag)
   kit push <path> <ref>        Publish local layer dir to filesystem registry
   kit compose <agent> [--harness opencode]
-                               Resolve stack, pull layers; optional OpenCode hooks plugin
+                               nix build ./agents/<agent>#… -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
   kit sessions list            List sessions on runtime
   kit sessions get <name|id>   Show a session
@@ -179,23 +179,16 @@ async function main(): Promise<void> {
         console.error("error: compose requires an agent name");
         process.exit(1);
       }
+      if (harness && harness !== "opencode") {
+        console.error(`error: unknown harness '${harness}' (v1 supports: opencode)`);
+        process.exit(1);
+      }
       const { evalAgent } = await import("./lib/nix-eval.ts");
       const evaluated = await evalAgent(root, agent);
-      const stack = evaluated.stack;
-      const configPath = findKitConfig(root) ?? join(root, "kit.toml");
-      const cfg = loadKitConfig(configPath);
-      const cache = process.env.KIT_CACHE_DIR ?? defaultCacheDir();
-      console.log(`compose ${agent}: ${stack.join(" → ")}`);
-      const layerDirs: Record<string, string> = {};
-      for (const layer of stack) {
-        const dest = await pullLayer(`local/${layer}@latest`, cfg, cache);
-        layerDirs[layer] = dest;
-        console.log(`  ${layer} → ${dest}`);
-      }
+      console.log(`compose ${agent}: ${evaluated.stack.join(" → ")} (flake ./agents/${agent})`);
       const { materializeAgent } = await import("./lib/materialize.ts");
       const mat = await materializeAgent(root, agent, join(root, ".agent"), {
-        layerDirs,
-        harness: harness === "opencode" ? "opencode" : "",
+        attr: harness === "opencode" ? "opencode" : "default",
       });
       if (mat.errors.length) {
         console.error("materialize errors:");
@@ -203,7 +196,7 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       console.log(
-        `  materialized → ${mat.outDir} → ${mat.storePath} (files=${mat.files.length} skills=${mat.skills.length} mcp=${mat.mcpServers.length}) via nix build -o`,
+        `  materialized → ${mat.outDir} → ${mat.storePath} (files=${mat.files.length} skills=${mat.skills.length} mcp=${mat.mcpServers.length}) via nix build`,
       );
       if (harness === "opencode") {
         const hookPath = join(root, ".agent", "harness", "opencode", "opencode-kit-hooks.js");
@@ -213,9 +206,6 @@ async function main(): Promise<void> {
           process.exit(1);
         }
         console.log(`  OpenCode hooks → ${hookPath}`);
-      } else if (harness) {
-        console.error(`error: unknown harness '${harness}' (v1 supports: opencode)`);
-        process.exit(1);
       }
       break;
     }

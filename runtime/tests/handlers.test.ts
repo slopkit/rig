@@ -3,12 +3,14 @@ import { SessionStore } from "../src/sessions.ts";
 import { createAcpBridge } from "../src/acp.ts";
 import {
   createSession,
+  getAttachInfo,
   getSessionByName,
   listSessions,
   postAcp,
   resumeSession,
   suspendSession,
 } from "../src/handlers/sessions.ts";
+import { authorizeAttachUpgrade } from "../src/handlers/attach-ws.ts";
 import { healthz } from "../src/handlers/health.ts";
 
 describe("handlers/sessions", () => {
@@ -40,6 +42,53 @@ describe("handlers/sessions", () => {
     const res = await createSession(new SessionStore(), {}, set);
     expect(set.status).toBe(400);
     expect(res).toEqual({ error: "agent is required" });
+  });
+
+  test("getAttachInfo resolves by name; live from status", async () => {
+    const store = new SessionStore();
+    const created = (await createSession(
+      store,
+      { name: "attach-me", agent: "devops", backend: "nix" },
+      { status: 200 },
+    )) as { id: string };
+    const info = getAttachInfo(store, "attach-me", "https://runtime.test", {
+      status: 200,
+    }) as { live: boolean; sessionId: string; status: string };
+    expect(info.live).toBe(true);
+    expect(info.sessionId).toBe(created.id);
+  });
+
+  test("authorizeAttachUpgrade refuses suspended sessions", async () => {
+    const store = new SessionStore();
+    const created = (await createSession(
+      store,
+      { name: "fc-suspend", agent: "devops", backend: "firecracker" },
+      { status: 200 },
+    )) as { id: string };
+    await suspendSession(store, created.id, { status: 200 });
+    const set = { status: 200 };
+    const req = new Request(
+      `https://runtime.test/v1/sessions/${created.id}/attach/ws?access_token=tok`,
+    );
+    const denied = authorizeAttachUpgrade(req, created.id, "tok", store, set);
+    expect(set.status).toBe(409);
+    expect(denied).toEqual({ error: "cannot attach while session is suspended" });
+  });
+
+  test("authorizeAttachUpgrade resolves session by name", async () => {
+    const store = new SessionStore();
+    await createSession(
+      store,
+      { name: "by-name", agent: "devops", backend: "nix" },
+      { status: 200 },
+    );
+    const set = { status: 200 };
+    const req = new Request(
+      "https://runtime.test/v1/sessions/by-name/attach/ws?access_token=tok",
+    );
+    const ok = authorizeAttachUpgrade(req, "by-name", "tok", store, set);
+    expect(ok).toBeUndefined();
+    expect(set.status).toBe(200);
   });
 
   test("postAcp initialize", async () => {

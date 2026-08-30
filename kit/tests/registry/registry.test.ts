@@ -105,6 +105,20 @@ baseUrl = "${FIXTURE}/layers"
     expect(readFileSync(join(dest, "SKILL.md"), "utf8")).toContain("gitlab");
   });
 
+  test("wipes stale cache files on re-pull", async () => {
+    const cacheDir = join(FIXTURE, "cache");
+    const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
+    const dest = await pullLayer("local/gitlab@latest", cfg, cacheDir);
+    writeFileSync(join(dest, "STALE.md"), "should not survive re-pull\n");
+    expect(existsSync(join(dest, "STALE.md"))).toBe(true);
+    // Remove SKILL.md from source so we also prove deletes propagate.
+    rmSync(join(FIXTURE, "layers", "gitlab", "SKILL.md"));
+    await pullLayer("local/gitlab@latest", cfg, cacheDir);
+    expect(existsSync(join(dest, "STALE.md"))).toBe(false);
+    expect(existsSync(join(dest, "SKILL.md"))).toBe(false);
+    expect(existsSync(join(dest, "default.nix"))).toBe(true);
+  });
+
   test("rejects unknown registry", async () => {
     const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
     await expect(pullLayer("missing/gitlab@latest", cfg, join(FIXTURE, "cache"))).rejects.toThrow(

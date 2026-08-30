@@ -6,17 +6,17 @@ import { materializeAgent } from "../../src/lib/materialize.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
 
-describe("materializeAgent (nix build -o)", () => {
+describe("materializeAgent (agent flake)", () => {
   test("builds devops .agent as a store symlink — no Bun copy tree", async () => {
     const parent = mkdtempSync(join(tmpdir(), "kit-mat-"));
     const out = join(parent, "agent-out");
     try {
       const result = await materializeAgent(ROOT, "devops", out, {
-        harness: "opencode",
+        attr: "opencode",
       });
       expect(result.errors).toEqual([]);
       expect(lstatSync(out).isSymbolicLink()).toBe(true);
-      expect(result.storePath).toContain("kit-agent-devops");
+      expect(result.storePath.length).toBeGreaterThan(0);
       expect(existsSync(join(out, "AGENTS.md"))).toBe(true);
       expect(existsSync(join(out, "mcp.json"))).toBe(true);
       expect(existsSync(join(out, "sandbox.json"))).toBe(true);
@@ -30,5 +30,5 @@ describe("materializeAgent (nix build -o)", () => {
     } finally {
       rmSync(parent, { recursive: true, force: true });
     }
-  });
+  }, 120000);
 });

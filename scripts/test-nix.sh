@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# Nix-only composition tests — does not invoke the Bun/kit TypeScript tree.
+# Nix-only composition tests via flake checks (no Bun/kit required).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-export NIX_PATH="${NIX_PATH:-nixpkgs=flake:nixpkgs}"
+echo "==> nix flake check (kit composition without Bun)"
+nix flake check -L
 
-echo "==> kit nix-only tests (composition without Bun/kit)"
-OUT=$(nix build --impure --no-link --print-out-paths \
-  -f "$ROOT/modules/agent/tests/default.nix" \
-  --argstr repo "$ROOT")
-
-echo "OK: $OUT"
-cat "$OUT/results.txt"
+echo "==> sample agent build"
+OUT=$(nix build --no-link --print-out-paths ./agents/devops#default)
+echo "OK devops: $OUT"
+test -f "$OUT/mcp.json"
+test -f "$OUT/skills/gitlab/SKILL.md"

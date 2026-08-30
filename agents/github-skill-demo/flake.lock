@@ -1,0 +1,56 @@
+{
+  "nodes": {
+    "kit": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "path": "../../modules/agent",
+        "type": "path"
+      },
+      "original": {
+        "path": "../../modules/agent",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "layer-github-skill": {
+      "locked": {
+        "path": "../../layers/github-skill",
+        "type": "path"
+      },
+      "original": {
+        "path": "../../layers/github-skill",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1788039129,
+        "narHash": "sha256-pa4Q0qErvCvzCaaUph7Sm37RhR4xvPrYI8Lgz6k85+A=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "d2f67949798825fe853f7c5d0492b8bf016d3f88",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "kit": "kit",
+        "layer-github-skill": "layer-github-skill",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

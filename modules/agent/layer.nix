@@ -22,27 +22,37 @@
         options = {
           name = lib.mkOption {
             type = lib.types.str;
-            description = "Skill directory / display name.";
+            description = "Skill directory / display name under .agent/skills/.";
           };
           path = lib.mkOption {
             type = lib.types.nullOr lib.types.path;
             default = null;
-            description = "Local path to SKILL.md or skill directory.";
+            description = "Local path to SKILL.md or skill directory (preferred when vendored in-layer).";
           };
           repo = lib.mkOption {
             type = lib.types.nullOr lib.types.str;
             default = null;
-            description = "GitHub repo for npx skills add (URL or owner/repo).";
+            description = "GitHub repo (owner/repo or https://github.com/owner/repo). Built via pkgs.fetchFromGitHub.";
           };
           skill = lib.mkOption {
             type = lib.types.nullOr lib.types.str;
             default = null;
-            description = "Optional --skill name within the repo.";
+            description = "Optional subdir inside the repo (skills/<name> or <name>).";
+          };
+          rev = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Git revision (commit SHA or tag). Required when repo is set.";
+          };
+          hash = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "SRI hash for fetchFromGitHub (e.g. sha256-…). Required when repo is set.";
           };
         };
       }));
       default = [ ];
-      description = "Skills contributed by this layer (local path and/or GitHub repo).";
+      description = "Skills contributed by this layer (local path, or pinned GitHub repo).";
     };
 
     mcp = lib.mkOption {

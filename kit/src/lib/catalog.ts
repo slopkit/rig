@@ -1,6 +1,5 @@
 import { join } from "node:path";
 import { evalCatalog } from "./nix-eval.ts";
-import { parseSkillDescription } from "./parse.ts";
 
 export type LayerInfo = {
   name: string;
@@ -16,18 +15,13 @@ export type AgentInfo = {
 
 export async function listLayers(root: string): Promise<LayerInfo[]> {
   const catalog = await evalCatalog(root);
-  const layers: LayerInfo[] = [];
-  for (const [name, layer] of Object.entries(catalog.layers)) {
-    let description = layer.description;
-    if (!description) {
-      const skill = Bun.file(join(layer.dir, "SKILL.md"));
-      if (await skill.exists()) {
-        description = parseSkillDescription(await skill.text());
-      }
-    }
-    layers.push({ name, description, path: layer.dir });
-  }
-  return layers.sort((a, b) => a.name.localeCompare(b.name));
+  return Object.entries(catalog.layers)
+    .map(([name, layer]) => ({
+      name,
+      description: layer.description,
+      path: join(root, "layers", name),
+    }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 export async function listAgents(root: string): Promise<AgentInfo[]> {

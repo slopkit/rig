@@ -32,17 +32,19 @@ export function attachInfo(
   live: boolean;
   note: string;
 } {
+  const live = session.status === "running" || session.status === "idle";
   return {
     mode: "tty",
     status: session.status,
     sessionId: session.id,
     name: session.name,
     websocketPath: `/v1/sessions/${session.id}/attach/ws`,
-    live: true,
-    note:
-      "Open websocketPath with ?access_token=<KIT_RUNTIME_TOKEN> (or Authorization on HTTP upgrade). " +
-      "nix backend: host PTY shell; firecracker: guest PTY (when VMM is wired). " +
-      (baseUrl ? `Base: ${baseUrl}` : ""),
+    live,
+    note: live
+      ? "Open websocketPath with ?access_token=<KIT_RUNTIME_TOKEN> (or Authorization on HTTP upgrade). " +
+        "nix backend: host PTY shell; firecracker: guest PTY (when VMM is wired). " +
+        (baseUrl ? `Base: ${baseUrl}` : "")
+      : `Attach unavailable while session status is '${session.status}'`,
   };
 }
 
@@ -54,6 +56,19 @@ function sendText(ws: WsLike, text: string | Uint8Array): void {
 
 /** Spawn an interactive bash in a PTY via `script`, pipe to the websocket. */
 export function openAttachPty(ws: WsLike, session: SessionRecord): void {
+  if (session.status === "stopped" || session.status === "suspended" || session.status === "failed") {
+    sendText(
+      ws,
+      `\r\n[kit-runtime] refuse attach: session status is '${session.status}'\r\n`,
+    );
+    try {
+      ws.close(1008, `session ${session.status}`);
+    } catch {
+      /* */
+    }
+    return;
+  }
+
   const key = connKey(ws);
   sendText(
     ws,

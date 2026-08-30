@@ -1,0 +1,188 @@
+{
+  "nodes": {
+    "agent-devops": {
+      "inputs": {
+        "kit": [
+          "kit"
+        ],
+        "layer-base": [
+          "layer-base"
+        ],
+        "layer-git": [
+          "layer-git"
+        ],
+        "layer-github": [
+          "layer-github"
+        ],
+        "layer-gitlab": [
+          "layer-gitlab"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "path": "./agents/devops",
+        "type": "path"
+      },
+      "original": {
+        "path": "./agents/devops",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "agent-github-skill-demo": {
+      "inputs": {
+        "kit": [
+          "kit"
+        ],
+        "layer-github-skill": [
+          "layer-github-skill"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "path": "./agents/github-skill-demo",
+        "type": "path"
+      },
+      "original": {
+        "path": "./agents/github-skill-demo",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "agent-gitlab-only": {
+      "inputs": {
+        "kit": [
+          "kit"
+        ],
+        "layer-base": [
+          "layer-base"
+        ],
+        "layer-git": [
+          "layer-git"
+        ],
+        "layer-gitlab": [
+          "layer-gitlab"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "path": "./agents/gitlab-only",
+        "type": "path"
+      },
+      "original": {
+        "path": "./agents/gitlab-only",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "kit": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "path": "./modules/agent",
+        "type": "path"
+      },
+      "original": {
+        "path": "./modules/agent",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "layer-base": {
+      "locked": {
+        "path": "./layers/base",
+        "type": "path"
+      },
+      "original": {
+        "path": "./layers/base",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "layer-git": {
+      "locked": {
+        "path": "./layers/git",
+        "type": "path"
+      },
+      "original": {
+        "path": "./layers/git",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "layer-github": {
+      "locked": {
+        "path": "./layers/github",
+        "type": "path"
+      },
+      "original": {
+        "path": "./layers/github",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "layer-github-skill": {
+      "locked": {
+        "path": "./layers/github-skill",
+        "type": "path"
+      },
+      "original": {
+        "path": "./layers/github-skill",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "layer-gitlab": {
+      "locked": {
+        "path": "./layers/gitlab",
+        "type": "path"
+      },
+      "original": {
+        "path": "./layers/gitlab",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1788039129,
+        "narHash": "sha256-pa4Q0qErvCvzCaaUph7Sm37RhR4xvPrYI8Lgz6k85+A=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "d2f67949798825fe853f7c5d0492b8bf016d3f88",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "agent-devops": "agent-devops",
+        "agent-github-skill-demo": "agent-github-skill-demo",
+        "agent-gitlab-only": "agent-gitlab-only",
+        "kit": "kit",
+        "layer-base": "layer-base",
+        "layer-git": "layer-git",
+        "layer-github": "layer-github",
+        "layer-github-skill": "layer-github-skill",
+        "layer-gitlab": "layer-gitlab",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

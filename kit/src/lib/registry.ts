@@ -160,6 +160,10 @@ export async function pullLayer(
   }
 
   const dest = safeJoin(cacheDir, parsed.registry, parsed.name, parsed.tag);
+  // Wipe so deleted/renamed source files cannot linger across pulls.
+  if (existsSync(dest)) {
+    rmSync(dest, { recursive: true, force: true });
+  }
   mkdirSync(dest, { recursive: true });
 
   if (baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {

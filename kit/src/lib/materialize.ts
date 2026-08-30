@@ -1,17 +1,17 @@
 /**
- * Materialize `.agent/` by running `nix build -o <outDir>`.
+ * Materialize `.agent/` via the agent flake package (ADR flake architecture).
  *
- * No Bun/Node copying of store outputs — Nix owns the build product.
- * See AGENTS.md “Nix builds — do not reimplement in TypeScript”.
+ *   nix build ./agents/<name>#default -o .agent
  */
 import { existsSync, readFileSync, readdirSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { SandboxPolicy } from "./sandbox.ts";
 
 export type MaterializeOptions = {
-  layerDirs?: Record<string, string>;
-  /** Forwarded to materialize.nix (`opencode` writes harness plugin into the drv). */
-  harness?: "" | "opencode";
+  /** Flake attribute; default `default`. Use `opencode` for harness build. */
+  attr?: string;
+  /** Override flake ref (default `./agents/<name>`). */
+  flakeRef?: string;
 };
 
 export type MaterializeResult = {
@@ -21,65 +21,30 @@ export type MaterializeResult = {
   skills: string[];
   mcpServers: string[];
   errors: string[];
-  /** Realized nix store path behind outDir (symlink target). */
   storePath: string;
 };
 
-function materializeNixFile(root: string): string {
-  return join(root, "modules", "agent", "materialize.nix");
-}
-
-/**
- * `nix build -o outDir` — outDir becomes a symlink to the store derivation.
- * Kit must not reconstitute the tree with filesystem copies.
- */
 export async function materializeAgent(
   root: string,
   agentName: string,
   outDir: string,
   opts: MaterializeOptions = {},
 ): Promise<MaterializeResult> {
-  const file = materializeNixFile(root);
-  if (!existsSync(file)) {
-    throw new Error(`missing materialize expression: ${file}`);
-  }
+  const attr = opts.attr ?? "default";
+  const flakeRef = opts.flakeRef ?? `./agents/${agentName}`;
 
-  // `nix build -o` will not replace an existing path.
   if (existsSync(outDir)) {
     rmSync(outDir, { recursive: true, force: true });
   }
 
-  const harness = opts.harness ?? "";
-  const args = [
-    "nix",
-    "build",
-    "--impure",
-    "-f",
-    file,
-    "--argstr",
-    "root",
-    root,
-    "--argstr",
-    "name",
-    agentName,
-    "--argstr",
-    "layersJson",
-    JSON.stringify(opts.layerDirs ?? {}),
-    "--argstr",
-    "harness",
-    harness,
-    "-o",
-    outDir,
-  ];
+  const installable = `${flakeRef}#${attr}`;
+  const args = ["nix", "build", installable, "-o", outDir];
 
   const proc = Bun.spawn(args, {
     cwd: root,
     stdout: "pipe",
     stderr: "pipe",
-    env: {
-      ...process.env,
-      NIX_PATH: process.env.NIX_PATH || "nixpkgs=flake:nixpkgs",
-    },
+    env: { ...process.env },
   });
 
   const stdout = await new Response(proc.stdout).text();
@@ -87,12 +52,12 @@ export async function materializeAgent(
   const code = await proc.exited;
   if (code !== 0) {
     throw new Error(
-      `nix materialize failed for agent '${agentName}': ${stderr.trim() || stdout.trim() || `exit ${code}`}`,
+      `nix build ${installable} failed: ${stderr.trim() || stdout.trim() || `exit ${code}`}`,
     );
   }
 
   if (!existsSync(outDir)) {
-    throw new Error(`nix build -o ${outDir} produced no output`);
+    throw new Error(`nix build ${installable} -o ${outDir} produced no output`);
   }
 
   const storePath = realpathSync(outDir);
