@@ -23,6 +23,14 @@ export type SessionRecord = SessionSpec & {
   acpUrl?: string;
   webUrl?: string;
   error?: string;
+  /** Applied sandbox policy summary (default-deny + grants). */
+  sandbox?: {
+    mode: "default-deny";
+    backend: "nix" | "firecracker";
+    policyPath: string | null;
+    policy: unknown;
+    gaps: string[];
+  };
 };
 
 export interface Backend {

@@ -29,6 +29,7 @@ bun run kit -- push ./layers/gitlab local/gitlab@latest
 bun run kit -- compose devops
 bun run kit -- compose devops --harness opencode   # writes OpenCode hooks plugin
 bun test
+bun run e2e          # compose → registry → serve → sessions/ACP/attach/suspend
 ```
 
 Registries: copy or edit [`kit.toml`](./kit.toml) (see [`kit.toml.example`](./kit.toml.example)). Layer refs look like `registry/name@tag` (prefer `@latest`).

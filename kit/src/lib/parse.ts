@@ -86,6 +86,94 @@ export function parseSandboxFromNix(text: string): {
   return { networkAllow, fsWriteAllow };
 }
 
+/** Parse `skills = [ { name = ".."; path = ./SKILL.md; } ... ];` */
+export function parseSkillsFromNix(
+  text: string,
+): { name: string; path?: string; repo?: string; skill?: string }[] {
+  const block = text.match(/skills\s*=\s*\[([\s\S]*?)\];/);
+  if (!block) return [];
+  const out: { name: string; path?: string; repo?: string; skill?: string }[] = [];
+  const re = /\{\s*([^}]*)\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(block[1])) !== null) {
+    const body = m[1];
+    const name = body.match(/name\s*=\s*"([^"]+)"/)?.[1];
+    if (!name) continue;
+    const pathRaw = body.match(/path\s*=\s*(\.\/[^\s;]+)/)?.[1];
+    const repo = body.match(/repo\s*=\s*"([^"]+)"/)?.[1];
+    const skill = body.match(/skill\s*=\s*"([^"]+)"/)?.[1];
+    out.push({
+      name,
+      path: pathRaw?.replace(/^\.\//, ""),
+      repo,
+      skill,
+    });
+  }
+  return out;
+}
+
+/** Parse `mcp.<server> = { command = ".."; args = [..]; ... };` blocks. */
+export function parseMcpFromNix(text: string): Record<
+  string,
+  { command: string; args: string[]; secretsScope?: string; env?: Record<string, string>; description?: string }
+> {
+  const out: Record<
+    string,
+    { command: string; args: string[]; secretsScope?: string; env?: Record<string, string>; description?: string }
+  > = {};
+  const startRe = /mcp\.([A-Za-z0-9_-]+)\s*=\s*\{/g;
+  let start: RegExpExecArray | null;
+  while ((start = startRe.exec(text)) !== null) {
+    const server = start[1];
+    const bodyStart = start.index + start[0].length;
+    let depth = 1;
+    let i = bodyStart;
+    for (; i < text.length && depth > 0; i++) {
+      const ch = text[i];
+      if (ch === "{") depth++;
+      else if (ch === "}") depth--;
+    }
+    if (depth !== 0) continue;
+    const body = text.slice(bodyStart, i - 1);
+    const command = body.match(/command\s*=\s*"([^"]+)"/)?.[1];
+    if (!command) continue;
+    const argsBlock = body.match(/args\s*=\s*\[([^\]]*)\]/)?.[1] ?? "";
+    const args = [...argsBlock.matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+    const secretsScope = body.match(/secretsScope\s*=\s*"([^"]+)"/)?.[1];
+    const description = body.match(/description\s*=\s*"([^"]+)"/)?.[1];
+    const env: Record<string, string> = {};
+    const envMatch = body.match(/env\s*=\s*\{/);
+    if (envMatch && envMatch.index !== undefined) {
+      const envBodyStart = envMatch.index + envMatch[0].length;
+      let ed = 1;
+      let j = envBodyStart;
+      for (; j < body.length && ed > 0; j++) {
+        if (body[j] === "{") ed++;
+        else if (body[j] === "}") ed--;
+      }
+      const envBlock = body.slice(envBodyStart, j - 1);
+      for (const em of envBlock.matchAll(/([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]*)"/g)) {
+        env[em[1]] = em[2];
+      }
+    }
+    out[server] = {
+      command,
+      args,
+      secretsScope,
+      description,
+      env: Object.keys(env).length ? env : undefined,
+    };
+  }
+  return out;
+}
+
+/** Parse `secretspec = ./secretspec.toml;` */
+export function parseSecretspecFromNix(text: string): string | null {
+  const m = text.match(/secretspec\s*=\s*(\.\/[^\s;]+)/);
+  return m?.[1]?.replace(/^\.\//, "") ?? null;
+}
+
+
 /** Lines matching MCP / skills / secretspec knobs in a layer default.nix. */
 export function highlightLayerNix(text: string): string[] {
   return text

@@ -32,7 +32,7 @@ Usage:
   kit sessions list            List sessions on runtime
   kit sessions get <name|id>   Show a session
   kit sessions suspend|resume <name|id>
-  kit attach <name|id> [--script 'cmd;…']
+  kit attach <name|id> [--script 'cmd;…'] [--supervisor URL]
                                Attach to session PTY over WSS (interactive TTY)
   kit build [<profile>]        Materialize .agent/ via devenv (default: devops)
   kit shell [<profile>]        Enter devenv shell with profile (default: devops)
@@ -196,7 +196,9 @@ async function main(): Promise<void> {
         for (const e of mat.errors) console.error(`  ${e}`);
         process.exit(1);
       }
-      console.log(`  materialized → ${mat.outDir} (${mat.files.join(", ")})`);
+      console.log(
+        `  materialized → ${mat.outDir} (files=${mat.files.length} skills=${mat.skills.length} mcp=${mat.mcpServers.length})`,
+      );
       if (harness === "opencode") {
         const { collectPortableHooks } = await import("./lib/hooks/collect.ts");
         const hooks = await collectPortableHooks(root, stack);
@@ -214,13 +216,16 @@ async function main(): Promise<void> {
       break;
     }
     case "attach": {
-      const target = args[0];
-      if (!target) {
+      const { value: supervisor, rest: afterSup } = takeFlag(args, "--supervisor");
+      const { value: scriptFlag, rest: afterScript } = takeFlag(afterSup, "--script");
+      const target = afterScript[0] ?? args[0];
+      if (!target || target.startsWith("--")) {
         console.error("error: attach requires a session name or id");
         process.exit(1);
       }
-      const { value: scriptFlag, rest } = takeFlag(args.slice(1), "--script");
-      void rest;
+      if (supervisor) {
+        process.env.KIT_RUNTIME_URL = supervisor;
+      }
       const { attachSession } = await import("./lib/attach.ts");
       if (scriptFlag) {
         const lines = scriptFlag.split(";").map((s) => s.trim()).filter(Boolean);

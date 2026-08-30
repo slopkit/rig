@@ -8,7 +8,8 @@
     "test": "bun test kit/tests runtime/tests",
     "test:kit": "bun test kit/tests",
     "runtime": "bun run ./runtime/src/server.ts",
-    "gen-dev-certs": "bun run ./scripts/gen-dev-certs.ts"
+    "gen-dev-certs": "bun run ./scripts/gen-dev-certs.ts",
+    "e2e": "bun run ./scripts/e2e-verify.ts"
   },
   "engines": {
     "bun": ">=1.1.0"

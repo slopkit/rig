@@ -1,28 +1,38 @@
-import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
-
 /**
- * Firecracker backend — API + status machine stub.
- * Real VMM (jailer, snapshot, balloon) is not wired yet; sessions are recorded
- * so suspend/resume contracts can be exercised. Set KIT_FIRECRACKER_STUB=0 to
- * refuse create.
+ * Firecracker backend — API + status machine.
+ * Real VMM requires /dev/kvm. Without it, create still records a stub session
+ * (unless KIT_FIRECRACKER_STUB=0) so suspend/resume contracts can be tested.
  */
-export function createFirecrackerBackend(): Backend {
+import { existsSync } from "node:fs";
+import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
+import { applySandboxPolicy } from "../sandbox.ts";
+
+function kvmAvailable(): boolean {
+  return existsSync("/dev/kvm");
+}
+
+export function createFirecrackerBackend(workspaceRoot = process.cwd()): Backend {
   const allowStub = process.env.KIT_FIRECRACKER_STUB !== "0";
   return {
     id: "firecracker",
     async create(spec: SessionSpec): Promise<SessionRecord> {
-      if (!allowStub) {
+      const kvm = kvmAvailable();
+      if (!kvm && !allowStub) {
         throw new Error(
-          "firecracker backend refused (KIT_FIRECRACKER_STUB=0) — use backend=nix or wire VMM",
+          "firecracker backend refused: no /dev/kvm and KIT_FIRECRACKER_STUB=0",
         );
       }
+      const sandbox = applySandboxPolicy(workspaceRoot, "firecracker");
       return {
         ...spec,
         status: "running",
         createdAt: new Date().toISOString(),
         attachUrl: `/v1/sessions/${spec.id}/attach`,
         acpUrl: `/v1/sessions/${spec.id}/acp`,
-        error: "firecracker VMM stub — no microVM started",
+        sandbox,
+        error: kvm
+          ? "firecracker VMM not fully wired — session recorded on KVM host"
+          : "firecracker VMM stub — no /dev/kvm; status-only session",
       };
     },
     async suspend(session: SessionRecord): Promise<SessionRecord> {
@@ -32,17 +42,18 @@ export function createFirecrackerBackend(): Backend {
       return {
         ...session,
         status: "suspended",
-        error: session.error ?? "firecracker VMM stub — status-only suspend",
+        error:
+          session.error ??
+          (kvmAvailable()
+            ? "firecracker suspend stub — snapshot API not wired"
+            : "firecracker VMM stub — status-only suspend"),
       };
     },
     async resume(session: SessionRecord): Promise<SessionRecord> {
       if (session.status !== "suspended") {
         throw new Error(`cannot resume session in status ${session.status}`);
       }
-      return {
-        ...session,
-        status: "running",
-      };
+      return { ...session, status: "running" };
     },
   };
 }

@@ -1,16 +1,19 @@
 import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
+import { applySandboxPolicy } from "../sandbox.ts";
 
 /** Debug backend: records sessions without MicroVM (no RAM suspend). */
-export function createNixBackend(): Backend {
+export function createNixBackend(workspaceRoot = process.cwd()): Backend {
   return {
     id: "nix",
     async create(spec: SessionSpec): Promise<SessionRecord> {
+      const sandbox = applySandboxPolicy(workspaceRoot, "nix");
       return {
         ...spec,
         status: "running",
         createdAt: new Date().toISOString(),
         attachUrl: `/v1/sessions/${spec.id}/attach`,
         acpUrl: `/v1/sessions/${spec.id}/acp`,
+        sandbox,
       };
     },
     async suspend(session: SessionRecord): Promise<SessionRecord> {

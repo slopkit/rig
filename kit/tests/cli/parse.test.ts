@@ -4,6 +4,9 @@ import {
   parseSkillDescription,
   parseDependsFromNix,
   parseHooksFromNix,
+  parseSkillsFromNix,
+  parseMcpFromNix,
+  parseSecretspecFromNix,
 } from "../../src/lib/parse.ts";
 
 describe("parseStackFromNix", () => {
@@ -43,5 +46,51 @@ describe("parseSkillDescription", () => {
   test("reads frontmatter description", () => {
     const md = `---\nname: x\ndescription: Hello world\n---\n\n# Hi\n`;
     expect(parseSkillDescription(md)).toBe("Hello world");
+  });
+});
+
+describe("parseSkillsFromNix", () => {
+  test("parses local and github skill entries", () => {
+    const nix = `
+      skills = [
+        { name = "gitlab"; path = ./SKILL.md; }
+        { name = "find-skills"; repo = "vercel-labs/skills"; skill = "find-skills"; }
+      ];
+    `;
+    expect(parseSkillsFromNix(nix)).toEqual([
+      { name: "gitlab", path: "SKILL.md", repo: undefined, skill: undefined },
+      {
+        name: "find-skills",
+        path: undefined,
+        repo: "vercel-labs/skills",
+        skill: "find-skills",
+      },
+    ]);
+  });
+});
+
+describe("parseMcpFromNix", () => {
+  test("parses mcp server blocks", () => {
+    const nix = `
+      mcp.gitlab = {
+        command = "npx";
+        args = [ "-y" "pkg" ];
+        secretsScope = "gitlab";
+        env = { GITLAB_API_URL = "https://gitlab.com/api/v4"; };
+      };
+    `;
+    const mcp = parseMcpFromNix(nix);
+    expect(mcp.gitlab.command).toBe("npx");
+    expect(mcp.gitlab.args).toEqual(["-y", "pkg"]);
+    expect(mcp.gitlab.secretsScope).toBe("gitlab");
+    expect(mcp.gitlab.env?.GITLAB_API_URL).toBe("https://gitlab.com/api/v4");
+  });
+});
+
+describe("parseSecretspecFromNix", () => {
+  test("parses relative secretspec path", () => {
+    expect(parseSecretspecFromNix(`secretspec = ./secretspec.toml;`)).toBe(
+      "secretspec.toml",
+    );
   });
 });
