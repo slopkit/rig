@@ -54,6 +54,7 @@ Rules for agents and humans:
 2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), add or extend a Nix derivation under `modules/agent/`. `kit compose` runs `nix build -o <dir>`; it must **not** `cp` from the nix store into a hand-made tree.
 3. **Thin CLI** — TypeScript may orchestrate (args, registries, `nix build`/`nix eval`, talking to **runtime**). It must not become the place where layer merge semantics live or where build products are reconstituted.
 4. **Why** — one composition semantics (module system), cacheable builds, no drift between “what devenv sees” and “what kit materializes,” and no fragile text munging of Nix.
+5. **Nix-only tests** — composition/materialize must be proven by [`modules/agent/tests`](./modules/agent/tests) (`nix build -f modules/agent/tests` / `bun run test:nix` → `scripts/test-nix.sh`). Those tests build from a **clean root** that excludes `kit/` and `runtime/`; if image/env build needs Bun, they fail.
 
 When tempted to “just parse the nix in TS,” “merge files in the CLI,” or “copy the store path into `.agent` with Bun,” stop and extend the Nix side instead.
 

@@ -29,9 +29,11 @@ bun run kit -- push ./layers/gitlab local/gitlab@latest
 bun run kit -- compose devops
 bun run kit -- compose devops --harness opencode   # writes OpenCode hooks plugin
 bun test
+bun run test:nix     # Nix-only: materialize/eval without kit TypeScript
 bun run e2e          # compose → registry → serve → sessions/ACP/attach/suspend
 ```
 
+`test:nix` runs `scripts/test-nix.sh` → `nix build -f modules/agent/tests`. It copies only `modules/`, `layers/`, and `agents/` into a clean tree (no `kit/`, `runtime/`, or `package.json`) and builds agents there. If composition depends on Bun, that check fails.
 Registries: copy or edit [`kit.toml`](./kit.toml) (see [`kit.toml.example`](./kit.toml.example)). Layer refs look like `registry/name@tag` (prefer `@latest`).
 
 ## Runtime (supervisor)
