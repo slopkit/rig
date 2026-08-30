@@ -4,6 +4,7 @@
   imports = [
     ./modules/agent
     ./layers/base
+    ./layers/git
     ./layers/gitlab
     ./layers/github
   ];
@@ -65,10 +66,7 @@
   '';
 
   enterShell = ''
+    export KIT_ROOT="$PWD"
     export AGENTFILE_ROOT="$PWD"
-    if [ -f agents/devops/secretspec.toml ] && [ ! -f secretspec.toml ]; then
-      # Convenience symlink for secretspec CLI at repo root when missing.
-      true
-    fi
   '';
 }

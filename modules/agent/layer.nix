@@ -11,6 +11,12 @@
       description = "Human-readable description of this layer.";
     };
 
+    depends = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Layer names that must be enabled/ordered before this layer.";
+    };
+
     skills = lib.mkOption {
       type = lib.types.listOf (lib.types.submodule ({ ... }: {
         options = {
@@ -19,13 +25,24 @@
             description = "Skill directory / display name.";
           };
           path = lib.mkOption {
-            type = lib.types.path;
-            description = "Path to a SKILL.md file or skill directory.";
+            type = lib.types.nullOr lib.types.path;
+            default = null;
+            description = "Local path to SKILL.md or skill directory.";
+          };
+          repo = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "GitHub repo for npx skills add (URL or owner/repo).";
+          };
+          skill = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Optional --skill name within the repo.";
           };
         };
       }));
       default = [ ];
-      description = "Skills contributed by this layer.";
+      description = "Skills contributed by this layer (local path and/or GitHub repo).";
     };
 
     mcp = lib.mkOption {
@@ -38,17 +55,14 @@
           args = lib.mkOption {
             type = lib.types.listOf lib.types.str;
             default = [ ];
-            description = "Arguments passed to the MCP command.";
           };
           secretsScope = lib.mkOption {
             type = lib.types.nullOr lib.types.str;
             default = null;
-            description = "SecretSpec scope to inject when launching this MCP.";
           };
           env = lib.mkOption {
             type = lib.types.attrsOf lib.types.str;
             default = { };
-            description = "Non-secret environment variables for the MCP process.";
           };
           description = lib.mkOption {
             type = lib.types.str;
@@ -57,16 +71,44 @@
         };
       }));
       default = { };
-      description = "MCP servers contributed by this layer (run as devenv processes).";
     };
 
     secretspec = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "Path to this layer's secretspec.toml fragment (for extends).";
     };
 
-    # Extra devenv configuration applied when the layer is enabled.
+    sandbox = {
+      network.allow = lib.mkOption {
+        type = lib.types.listOf (lib.types.attrsOf lib.types.str);
+        default = [ ];
+        description = "Egress allows: attrs with domain, ip, or cidr keys. Default deny.";
+      };
+      fs.writeAllow = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Filesystem write allow prefixes/globs. Default deny.";
+      };
+    };
+
+    files = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule ({ ... }: {
+        options = {
+          source = lib.mkOption {
+            type = lib.types.path;
+            description = "Source file content path.";
+          };
+          mergeable = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "If true, concatenate with other layers (e.g. AGENTS.md).";
+          };
+        };
+      }));
+      default = { };
+      description = "Files to materialize; non-mergeable path conflicts error unless identical.";
+    };
+
     module = lib.mkOption {
       type = lib.types.deferredModule;
       default = { };

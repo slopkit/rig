@@ -1,9 +1,10 @@
-# GitLab layer — skill, MCP, and secrets for GitLab-backed agents.
+# GitLab layer — skill, MCP, secrets, sandbox, depends on git.
 { lib, pkgs, ... }:
 {
   agent.layers.gitlab = {
     enable = lib.mkDefault false;
     description = "GitLab forge integration: workflow skill, MCP server, and GITLAB_* secrets.";
+    depends = [ "git" ];
 
     skills = [
       {
@@ -14,17 +15,28 @@
 
     mcp.gitlab = {
       description = "GitLab Model Context Protocol server (stdio).";
-      # Placeholder package — swap for your preferred GitLab MCP implementation.
       command = "npx";
       args = [ "-y" "@modelcontextprotocol/server-gitlab" ];
       secretsScope = "gitlab";
       env = {
-        # Non-secret defaults; tokens come from secretspec scope `gitlab`.
         GITLAB_API_URL = "https://gitlab.com/api/v4";
       };
     };
 
     secretspec = ./secretspec.toml;
+
+    sandbox = {
+      network.allow = [
+        { domain = "gitlab.com"; }
+        { domain = "*.gitlab.com"; }
+      ];
+      fs.writeAllow = [ "/workspace" ];
+    };
+
+    files."AGENTS.md" = {
+      source = ./AGENTS.md;
+      mergeable = true;
+    };
 
     module = {
       packages = [ pkgs.glab ];

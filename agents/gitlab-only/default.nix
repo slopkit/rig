@@ -7,6 +7,7 @@
     stack = [ "base" "gitlab" ];
     layers = {
       base.enable = true;
+      git.enable = true;
       gitlab.enable = true;
       github.enable = false;
     };
