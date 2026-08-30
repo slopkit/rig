@@ -59,7 +59,9 @@ let
 
   skillsManifest = map (s: {
     inherit (s) name layer;
-    path = toString s.path;
+    path = if s.path == null then null else toString s.path;
+    repo = s.repo;
+    skill = s.skill;
   }) allSkills;
 
   mcpManifest = lib.mapAttrs

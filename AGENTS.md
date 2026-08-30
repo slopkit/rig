@@ -23,8 +23,9 @@ kit compose/pull/push  ──►  named registries  ◄──  hub (browse/publi
 ```
 
 - **Remote layer fetch** is core for **`kit`** (registry client) from day one.
-- **Hub website** is its own project (can ship after CLI + runtime; still first-class, not an afterthought).
+- **Hub** is a **first-class product** with its own design (`docs/superpowers/specs/2026-08-30-hub-design.md`) and plan — equal to kit and runtime, not a later bolt-on.
 - **`kit` does not embed the supervisor**; it calls **runtime** over TLS + API token (local runtime optional for debug).
+- **Hub does not run agents**; it browses/publishes registry UX and points install flows at `kit`.
 
 ## Product shape (cross-cutting)
 
