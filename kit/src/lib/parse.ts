@@ -19,6 +19,26 @@ export function parseDependsFromNix(text: string): string[] {
   return [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 }
 
+/**
+ * Parse portable hooks from a layer default.nix.
+ * Expects attrs like:
+ *   hooks = [
+ *     { id = "tool.before"; command = "echo hi"; }
+ *   ];
+ */
+export function parseHooksFromNix(text: string): { id: string; command: string }[] {
+  const block = text.match(/hooks\s*=\s*\[([\s\S]*?)\];/);
+  if (!block) return [];
+  const hooks: { id: string; command: string }[] = [];
+  const re =
+    /\{\s*id\s*=\s*"([^"]+)"\s*;\s*command\s*=\s*"([^"]*)"\s*;\s*\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(block[1])) !== null) {
+    hooks.push({ id: m[1], command: m[2] });
+  }
+  return hooks;
+}
+
 /** Lines matching MCP / skills / secretspec knobs in a layer default.nix. */
 export function highlightLayerNix(text: string): string[] {
   return text

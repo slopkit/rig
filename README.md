@@ -35,11 +35,17 @@ Registries: copy or edit [`kit.toml`](./kit.toml) (see [`kit.toml.example`](./ki
 ## Runtime (supervisor)
 
 ```bash
-# TLS required — generate a local cert pair, then:
-export KIT_TLS_CERT=./certs/dev.crt
-export KIT_TLS_KEY=./certs/dev.key
-export KIT_RUNTIME_TOKEN=dev-token
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout /tmp/kit-key.pem -out /tmp/kit-cert.pem -days 365 -subj /CN=localhost
+
+export KIT_TLS_CERT=/tmp/kit-cert.pem KIT_TLS_KEY=/tmp/kit-key.pem
+export KIT_RUNTIME_TOKEN=dev
 bun run runtime
+
+# other terminal:
+export KIT_RUNTIME_URL=https://127.0.0.1:7443 KIT_RUNTIME_TOKEN=dev KIT_RUNTIME_INSECURE_TLS=1
+bun run kit -- sessions create --agent devops --name demo --prompt "hello"
+bun run kit -- attach demo
 ```
 
 See [`runtime/README.md`](./runtime/README.md).

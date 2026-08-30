@@ -109,6 +109,23 @@
       description = "Files to materialize; non-mergeable path conflicts error unless identical.";
     };
 
+    hooks = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule ({ ... }: {
+        options = {
+          id = lib.mkOption {
+            type = lib.types.str;
+            description = "Portable hook id (session.start, tool.before, …).";
+          };
+          command = lib.mkOption {
+            type = lib.types.str;
+            description = "Shell command to run for this hook.";
+          };
+        };
+      }));
+      default = [ ];
+      description = "Portable hooks materialized per harness (v1: OpenCode).";
+    };
+
     module = lib.mkOption {
       type = lib.types.deferredModule;
       default = { };

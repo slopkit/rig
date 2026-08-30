@@ -14,6 +14,7 @@ import {
   pullLayer,
 } from "./lib/registry.ts";
 import { materializeOpenCodeHooks } from "./lib/hooks/opencode.ts";
+import { runtimeFromEnv } from "./lib/runtime-client.ts";
 
 const USAGE = `kit — layered agent compositions (Nix modules + devenv + secretspec)
 
@@ -25,13 +26,18 @@ Usage:
   kit pull <ref>               Pull layer into cache (registry/name@tag)
   kit compose <agent> [--harness opencode]
                                Resolve stack, pull layers; optional OpenCode hooks plugin
+  kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
+  kit sessions list            List sessions on runtime
+  kit sessions get <name|id>   Show a session
+  kit attach <name|id>         Show attach info for a runtime session (TTY PTY stub)
   kit build [<profile>]        Materialize .agent/ via devenv (default: devops)
   kit shell [<profile>]        Enter devenv shell with profile (default: devops)
   kit up [<profile>]           Start MCP processes for profile (default: devops)
   kit secrets <agent>          secretspec check for an agent manifest
   kit help                     Show this help
 
-Refs prefer name@latest. Config: kit.toml (see kit.toml.example). See AGENTS.md.
+Runtime: KIT_RUNTIME_URL (default https://127.0.0.1:7443), KIT_RUNTIME_TOKEN,
+         KIT_RUNTIME_INSECURE_TLS=1 for self-signed. Refs: name@latest. See AGENTS.md.
 `;
 
 function pad(name: string, width = 16): string {
@@ -165,23 +171,30 @@ async function main(): Promise<void> {
         console.log(`  ${layer} → ${dest}`);
       }
       if (harness === "opencode") {
-        // Placeholder hooks until layers declare portable hooks in Nix; demonstrates materializer path.
+        const { collectPortableHooks } = await import("./lib/hooks/collect.ts");
+        const hooks = await collectPortableHooks(root, stack);
         const outDir = join(root, ".agent", "harness", "opencode");
-        const plugin = materializeOpenCodeHooks(
-          [
-            {
-              id: "tool.before",
-              command: "true",
-              layer: stack[stack.length - 1] ?? agent,
-            },
-          ],
-          outDir,
-        );
-        console.log(`  OpenCode hooks → ${plugin}`);
+        const plugin = materializeOpenCodeHooks(hooks, outDir);
+        console.log(`  OpenCode hooks (${hooks.length}) → ${plugin}`);
       } else if (harness) {
         console.error(`error: unknown harness '${harness}' (v1 supports: opencode)`);
         process.exit(1);
       }
+      break;
+    }
+    case "sessions": {
+      await handleSessions(args);
+      break;
+    }
+    case "attach": {
+      const target = args[0];
+      if (!target) {
+        console.error("error: attach requires a session name or id");
+        process.exit(1);
+      }
+      const client = runtimeFromEnv();
+      const info = await client.attachInfo(target);
+      console.log(JSON.stringify(info, null, 2));
       break;
     }
     case "help":
@@ -197,3 +210,51 @@ async function main(): Promise<void> {
 }
 
 await main();
+
+async function handleSessions(args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  const client = runtimeFromEnv();
+  switch (sub) {
+    case "list": {
+      const sessions = await client.list();
+      if (sessions.length === 0) {
+        console.log("(no sessions)");
+        return;
+      }
+      for (const s of sessions) {
+        console.log(`${s.id}  ${s.name ?? "-"}  ${s.agent}  ${s.backend}  ${s.status}`);
+      }
+      break;
+    }
+    case "get": {
+      const id = rest[0];
+      if (!id) {
+        console.error("error: sessions get requires name or id");
+        process.exit(1);
+      }
+      console.log(JSON.stringify(await client.get(id), null, 2));
+      break;
+    }
+    case "create": {
+      const agent = takeFlag(rest, "--agent");
+      const name = takeFlag(agent.rest, "--name");
+      const backend = takeFlag(name.rest, "--backend");
+      const prompt = takeFlag(backend.rest, "--prompt");
+      if (!agent.value) {
+        console.error("error: sessions create requires --agent");
+        process.exit(1);
+      }
+      const session = await client.createSession({
+        agent: agent.value,
+        name: name.value,
+        backend: (backend.value as "nix" | "firecracker" | undefined) ?? "nix",
+        work: prompt.value ? { prompt: prompt.value } : undefined,
+      });
+      console.log(JSON.stringify(session, null, 2));
+      break;
+    }
+    default:
+      console.error("usage: kit sessions create|list|get …");
+      process.exit(1);
+  }
+}

@@ -38,6 +38,13 @@
       mergeable = true;
     };
 
+    hooks = [
+      {
+        id = "tool.before";
+        command = "echo kit-hook:gitlab-tool-before";
+      }
+    ];
+
     module = {
       packages = [ pkgs.glab ];
       scripts.gitlab-status.exec = ''

@@ -2,7 +2,45 @@
 
 Supervisor and execution backends for kit agents (`firecracker`, `nix`, …).
 
-- TLS HTTP API (sessions, attach, ACP)
+- **TLS HTTP API** — sessions, attach info, ACP JSON-RPC bridge
 - Does **not** live inside the `kit` CLI — `kit` is a client
 
-See `AGENTS.md` and `docs/superpowers/plans/2026-08-30-kit-v1-foundation.md`.
+## Local run
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout /tmp/kit-key.pem -out /tmp/kit-cert.pem -days 365 -subj /CN=localhost
+
+export KIT_TLS_CERT=/tmp/kit-cert.pem
+export KIT_TLS_KEY=/tmp/kit-key.pem
+export KIT_RUNTIME_TOKEN=dev
+export KIT_RUNTIME_PORT=7443
+
+bun run runtime
+```
+
+## API (Bearer token)
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/healthz` | Unauthenticated |
+| POST | `/v1/sessions` | `{ name?, agent, backend?, work? }` |
+| GET | `/v1/sessions` | List |
+| GET | `/v1/sessions/:id` | By id |
+| GET | `/v1/sessions/by-name/:name` | By name |
+| GET | `/v1/sessions/:id/attach` | Attach info (TTY PTY stub) |
+| POST | `/v1/sessions/:id/acp` | ACP JSON-RPC (`initialize`, `session/new`, `session/prompt`, …) |
+
+## kit client
+
+```bash
+export KIT_RUNTIME_URL=https://127.0.0.1:7443
+export KIT_RUNTIME_TOKEN=dev
+export KIT_RUNTIME_INSECURE_TLS=1
+
+bun run kit -- sessions create --agent devops --name review-mr-42 --prompt "review"
+bun run kit -- sessions list
+bun run kit -- attach review-mr-42
+```
+
+See root `AGENTS.md`.

@@ -3,6 +3,7 @@ import {
   parseStackFromNix,
   parseSkillDescription,
   parseDependsFromNix,
+  parseHooksFromNix,
 } from "../../src/lib/parse.ts";
 
 describe("parseStackFromNix", () => {
@@ -20,6 +21,21 @@ describe("parseDependsFromNix", () => {
 
   test("returns empty when missing", () => {
     expect(parseDependsFromNix("skills = [];")).toEqual([]);
+  });
+});
+
+describe("parseHooksFromNix", () => {
+  test("extracts portable hooks", () => {
+    const nix = `
+      hooks = [
+        { id = "tool.before"; command = "echo hi"; }
+        { id = "session.start"; command = "true"; }
+      ];
+    `;
+    expect(parseHooksFromNix(nix)).toEqual([
+      { id: "tool.before", command: "echo hi" },
+      { id: "session.start", command: "true" },
+    ]);
   });
 });
 

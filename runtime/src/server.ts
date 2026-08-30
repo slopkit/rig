@@ -8,6 +8,12 @@
  */
 import { SessionStore } from "./sessions.ts";
 import { requireBearer } from "./auth.ts";
+import {
+  attachInfo,
+  createAcpBridge,
+  handleAcpRequest,
+  type JsonRpcRequest,
+} from "./acp.ts";
 
 const token = process.env.KIT_RUNTIME_TOKEN || "";
 const port = Number(process.env.KIT_RUNTIME_PORT || "7443");
@@ -15,9 +21,15 @@ const certPath = process.env.KIT_TLS_CERT;
 const keyPath = process.env.KIT_TLS_KEY;
 
 const store = new SessionStore();
+const acpBridge = createAcpBridge();
 
 async function handler(req: Request): Promise<Response> {
   const url = new URL(req.url);
+
+  if (req.method === "GET" && url.pathname === "/healthz") {
+    return Response.json({ ok: true, service: "kit-runtime" });
+  }
+
   const unauthorized = requireBearer(req, token);
   if (unauthorized) return unauthorized;
 
@@ -39,6 +51,10 @@ async function handler(req: Request): Promise<Response> {
     }
   }
 
+  if (req.method === "GET" && url.pathname === "/v1/sessions") {
+    return Response.json({ sessions: store.list() });
+  }
+
   if (req.method === "GET" && url.pathname.startsWith("/v1/sessions/by-name/")) {
     const name = decodeURIComponent(url.pathname.slice("/v1/sessions/by-name/".length));
     const session = store.getByName(name);
@@ -46,15 +62,27 @@ async function handler(req: Request): Promise<Response> {
     return Response.json(session);
   }
 
+  const acpMatch = /^\/v1\/sessions\/([^/]+)\/acp$/.exec(url.pathname);
+  if (acpMatch && req.method === "POST") {
+    const session = store.get(acpMatch[1]);
+    if (!session) return Response.json({ error: "not found" }, { status: 404 });
+    const rpc = (await req.json()) as JsonRpcRequest;
+    const result = await handleAcpRequest(acpBridge, session, rpc);
+    return Response.json(result);
+  }
+
+  const attachMatch = /^\/v1\/sessions\/([^/]+)\/attach$/.exec(url.pathname);
+  if (attachMatch && req.method === "GET") {
+    const session = store.get(attachMatch[1]);
+    if (!session) return Response.json({ error: "not found" }, { status: 404 });
+    return Response.json(attachInfo(session, url.origin));
+  }
+
   const idMatch = /^\/v1\/sessions\/([^/]+)$/.exec(url.pathname);
   if (req.method === "GET" && idMatch) {
     const session = store.get(idMatch[1]);
     if (!session) return Response.json({ error: "not found" }, { status: 404 });
     return Response.json(session);
-  }
-
-  if (req.method === "GET" && url.pathname === "/healthz") {
-    return Response.json({ ok: true, service: "kit-runtime" });
   }
 
   return Response.json({ error: "not found" }, { status: 404 });
@@ -86,4 +114,4 @@ if (import.meta.main) {
   console.log(`kit runtime listening on https://127.0.0.1:${server.port}`);
 }
 
-export { handler, store };
+export { handler, store, acpBridge };
