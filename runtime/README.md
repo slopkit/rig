@@ -5,6 +5,18 @@ Supervisor and execution backends for kit agents (`firecracker`, `nix`, …).
 - **Elysia** HTTPS API — sessions, attach WebSocket PTY, ACP JSON-RPC
 - Does **not** live inside the `kit` CLI — `kit` is a client
 
+### Source layout
+
+```
+runtime/src/
+  server.ts           # entry: TLS listen
+  app.ts              # createRuntimeApp()
+  routes/             # Elysia route modules (HTTP/WS wiring)
+  handlers/           # handlers called by routes
+  sessions.ts         # session store
+  acp.ts attach.ts auth.ts backends/
+```
+
 ## Local run
 
 ```bash

@@ -1,0 +1,42 @@
+import { Elysia } from "elysia";
+import type { RuntimeDeps } from "../app/deps.ts";
+import { bearerGuard } from "../auth.ts";
+import {
+  createSession,
+  getAttachInfo,
+  getSessionById,
+  getSessionByName,
+  listSessions,
+  postAcp,
+  resumeSession,
+  suspendSession,
+  type CreateSessionBody,
+} from "../handlers/sessions.ts";
+
+/** Authenticated `/v1` session HTTP routes. */
+export function sessionRoutes(deps: RuntimeDeps) {
+  return new Elysia({ name: "sessions", prefix: "/v1" })
+    .onBeforeHandle(({ request, set }) => bearerGuard(request, deps.token, set))
+    .post("/sessions", async ({ body, set }) =>
+      createSession(deps.store, body as CreateSessionBody, set),
+    )
+    .get("/sessions", () => listSessions(deps.store))
+    .get("/sessions/by-name/:name", ({ params, set }) =>
+      getSessionByName(deps.store, params.name, set),
+    )
+    .get("/sessions/:id", ({ params, set }) =>
+      getSessionById(deps.store, params.id, set),
+    )
+    .get("/sessions/:id/attach", ({ params, request, set }) =>
+      getAttachInfo(deps.store, params.id, new URL(request.url).origin, set),
+    )
+    .post("/sessions/:id/acp", async ({ params, body, set }) =>
+      postAcp(deps.store, deps.acp, params.id, body, set),
+    )
+    .post("/sessions/:id/suspend", async ({ params, set }) =>
+      suspendSession(deps.store, params.id, set),
+    )
+    .post("/sessions/:id/resume", async ({ params, set }) =>
+      resumeSession(deps.store, params.id, set),
+    );
+}

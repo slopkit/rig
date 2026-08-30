@@ -16,3 +16,29 @@ export function requireBearer(req: Request, expectedToken: string): Response | n
   }
   return null;
 }
+
+/** Bearer header or ?access_token= / ?token= (WebSocket upgrades). */
+export function extractAccessToken(req: Request, url: URL): string | undefined {
+  const header = req.headers.get("authorization") || "";
+  const match = /^Bearer\s+(.+)$/i.exec(header);
+  if (match?.[1]) return match[1].trim();
+  const q = url.searchParams.get("access_token") || url.searchParams.get("token");
+  return q?.trim() || undefined;
+}
+
+/** Elysia beforeHandle helper — returns error body or undefined. */
+export function bearerGuard(
+  request: Request,
+  expectedToken: string,
+  set: { status: number },
+): { error: string } | undefined {
+  const unauthorized = requireBearer(request, expectedToken);
+  if (!unauthorized) return undefined;
+  set.status = unauthorized.status;
+  return {
+    error:
+      unauthorized.status === 500
+        ? "server misconfigured: missing KIT_RUNTIME_TOKEN"
+        : "unauthorized",
+  };
+}
