@@ -2,14 +2,23 @@
  * Host-side PTY attach for the `nix` backend (and future guests).
  * Uses `script` to allocate a real PTY and relays bytes over WebSocket.
  */
-import type { ServerWebSocket } from "bun";
 import type { SessionRecord } from "./backends/types.ts";
 
-export type AttachSocketData = {
-  sessionId: string;
-  proc?: ReturnType<typeof Bun.spawn>;
-  ready?: boolean;
+type WsLike = {
+  send: (data: string | ArrayBuffer | Uint8Array) => unknown;
+  close: (code?: number, reason?: string) => unknown;
+  data?: { id?: string; params?: { id?: string } };
 };
+
+type PtyProc = ReturnType<typeof Bun.spawn>;
+
+/** Key by Elysia connection id when available (WeakMap breaks across wrapped ws refs). */
+const procs = new Map<string, PtyProc>();
+const ready = new Map<string, boolean>();
+
+function connKey(ws: WsLike): string {
+  return ws.data?.id ?? ws.data?.params?.id ?? "unknown";
+}
 
 export function attachInfo(
   session: SessionRecord,
@@ -37,17 +46,21 @@ export function attachInfo(
   };
 }
 
-/** Spawn an interactive bash in a PTY via `script`, pipe to the websocket. */
-export function openAttachPty(
-  ws: ServerWebSocket<AttachSocketData>,
-  session: SessionRecord,
-): void {
-  const banner =
-    `\r\n[kit-runtime] attach ${session.name ?? session.id} ` +
-    `(agent=${session.agent} backend=${session.backend})\r\n`;
-  ws.send(banner);
+function sendText(ws: WsLike, text: string | Uint8Array): void {
+  const payload =
+    typeof text === "string" ? text : Buffer.from(text).toString("utf8");
+  ws.send(payload);
+}
 
-  // Quiet typescript PTY wrapper; force line-buffered-ish bash without profiles.
+/** Spawn an interactive bash in a PTY via `script`, pipe to the websocket. */
+export function openAttachPty(ws: WsLike, session: SessionRecord): void {
+  const key = connKey(ws);
+  sendText(
+    ws,
+    `\r\n[kit-runtime] attach ${session.name ?? session.id} ` +
+      `(agent=${session.agent} backend=${session.backend})\r\n`,
+  );
+
   const proc = Bun.spawn(
     [
       "script",
@@ -65,16 +78,14 @@ export function openAttachPty(
         KIT_SESSION_NAME: session.name ?? "",
         KIT_AGENT: session.agent,
         TERM: process.env.TERM || "xterm-256color",
-        // Avoid pager hangs
         PAGER: "cat",
         GIT_PAGER: "cat",
       },
     },
   );
-  ws.data.proc = proc;
-  ws.data.ready = true;
-  // Signal client that stdin is live (do not put probe tokens in user commands).
-  ws.send("[kit-runtime] pty ready\r\n");
+  procs.set(key, proc);
+  ready.set(key, true);
+  sendText(ws, "[kit-runtime] pty ready\r\n");
 
   const pump = async (stream: ReadableStream<Uint8Array> | null) => {
     if (!stream) return;
@@ -85,7 +96,7 @@ export function openAttachPty(
         if (done) break;
         if (value?.byteLength) {
           try {
-            ws.send(value);
+            sendText(ws, value);
           } catch {
             break;
           }
@@ -96,36 +107,46 @@ export function openAttachPty(
     }
   };
   void pump(proc.stdout);
-  // Do not pump stderr — `script` mirrors the PTY on stdout; pumping both
-  // duplicates every byte to the client.
 
   void proc.exited.then((code) => {
     try {
-      ws.send(`\r\n[kit-runtime] shell exited (${code})\r\n`);
+      sendText(ws, `\r\n[kit-runtime] shell exited (${code})\r\n`);
       ws.close(1000, "shell exited");
     } catch {
       /* already closed */
+    } finally {
+      procs.delete(key);
+      ready.delete(key);
     }
   });
 }
 
 export function writeAttachPty(
-  ws: ServerWebSocket<AttachSocketData>,
-  message: string | Buffer | ArrayBuffer,
+  ws: WsLike,
+  message: string | Buffer | ArrayBuffer | Uint8Array | unknown,
 ): void {
-  const proc = ws.data.proc;
-  if (!proc?.stdin || !ws.data.ready) return;
+  const key = connKey(ws);
+  const proc = procs.get(key);
+  if (!proc?.stdin || !ready.get(key)) return;
+
   let data: string;
   if (typeof message === "string") data = message;
   else if (message instanceof Buffer) data = message.toString("utf8");
-  else data = Buffer.from(message).toString("utf8");
+  else if (message instanceof Uint8Array) data = Buffer.from(message).toString("utf8");
+  else if (message instanceof ArrayBuffer) data = Buffer.from(message).toString("utf8");
+  else if (message && typeof message === "object") {
+    // Elysia may JSON-parse; recover raw text if possible
+    data = JSON.stringify(message);
+  } else data = String(message ?? "");
+
   proc.stdin.write(data);
   const sink = proc.stdin as { flush?: () => number | void };
   sink.flush?.();
 }
 
-export function closeAttachPty(ws: ServerWebSocket<AttachSocketData>): void {
-  const proc = ws.data.proc;
+export function closeAttachPty(ws: WsLike): void {
+  const key = connKey(ws);
+  const proc = procs.get(key);
   if (!proc) return;
   try {
     proc.stdin?.end();
@@ -137,6 +158,10 @@ export function closeAttachPty(ws: ServerWebSocket<AttachSocketData>): void {
   } catch {
     /* */
   }
-  ws.data.proc = undefined;
-  ws.data.ready = false;
+  procs.delete(key);
+  ready.delete(key);
 }
+
+export type AttachSocketData = {
+  sessionId: string;
+};

@@ -2,7 +2,7 @@
 
 Supervisor and execution backends for kit agents (`firecracker`, `nix`, …).
 
-- **TLS HTTP API** — sessions, attach info, ACP JSON-RPC bridge
+- **Elysia** HTTPS API — sessions, attach WebSocket PTY, ACP JSON-RPC
 - Does **not** live inside the `kit` CLI — `kit` is a client
 
 ## Local run
