@@ -42,19 +42,25 @@ We use **Nix for evaluation and materialization on purpose**. Nix is good at
 reproducible composition, dependency closure, and store-backed builds. That is
 not an implementation detail of `kit` — it is an architectural constraint.
 
+**Flake architecture (ADR):** layers and agents are **standalone flakes** with a fixed
+`kitLayers` / `kitAgent` output contract; the kit engine flake owns `lib.evalKit` /
+`lib.materializeAgent`. Local examples and remote repos are the same kind of input.
+See [`docs/superpowers/specs/2026-08-30-flake-architecture-adr.md`](./docs/superpowers/specs/2026-08-30-flake-architecture-adr.md).
+Compose via `nix build <agent-flake>#default -o .agent` — not impure `--argstr root`.
+
 | Concern | Owner | Not allowed |
 |---|---|---|
-| Read layer/agent declarations (`depends`, skills, MCP, sandbox, files, hooks, secretspec, stack) | **`nix eval`** via [`modules/agent/kit-eval.nix`](./modules/agent/kit-eval.nix) (single wrapper: `kit/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix` |
-| Compose + materialize `.agent/` (merged files, sandbox policy, skills, `mcp.json`, secretspec extends, stack metadata, OpenCode hooks) | **Nix derivation** [`modules/agent/materialize.nix`](./modules/agent/materialize.nix) via `nix build -o .agent` | Reimplementing merge/build logic in TypeScript; **copying store outputs with Bun/Node** |
-| Registry pull/push, runtime HTTP/ACP/attach CLI, impure network extras (optional GitHub `npx skills add` into a **cache**, then re-build) | **`kit` (Bun)** | Embedding a second composition engine; treating `.agent/` as something the CLI assembles file-by-file |
+| Read layer/agent declarations (`depends`, skills, MCP, sandbox, files, hooks, secretspec, stack) | **`nix eval`** via kit flake `lib.evalKit` (wrapper: `kit/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix`; scanning a workspace tree as the API |
+| Compose + materialize `.agent/` (merged files, sandbox policy, skills, `mcp.json`, secretspec extends, stack metadata, OpenCode hooks) | **Nix derivation** via kit flake `lib.materializeAgent` / agent flake `packages.default` | Reimplementing merge/build in TypeScript; **copying store outputs with Bun/Node**; Bun-fetched skills |
+| Registry pull/push (flake refs + locks), runtime HTTP/ACP/attach CLI | **`kit` (Bun)** | Embedding a second composition engine; injecting absolute cache dirs into materialize |
 
 Rules for agents and humans:
 
 1. **One eval path** — every feature that needs Nix module data goes through the shared `nixEval` / `kit-eval.nix` entrypoint (or imports that same expression). Do not add a second parser.
-2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), add or extend a Nix derivation under `modules/agent/`. `kit compose` runs `nix build -o <dir>`; it must **not** `cp` from the nix store into a hand-made tree.
-3. **Thin CLI** — TypeScript may orchestrate (args, registries, `nix build`/`nix eval`, talking to **runtime**). It must not become the place where layer merge semantics live or where build products are reconstituted.
-4. **Why** — one composition semantics (module system), cacheable builds, no drift between “what devenv sees” and “what kit materializes,” and no fragile text munging of Nix.
-5. **Nix-only tests** — composition/materialize must be proven by [`modules/agent/tests`](./modules/agent/tests) (`nix build -f modules/agent/tests` / `bun run test:nix` → `scripts/test-nix.sh`). Those tests build from a **clean root** that excludes `kit/` and `runtime/`; if image/env build needs Bun, they fail.
+2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), extend the kit flake / agent flake. `kit compose` runs `nix build <agent-flake>#default -o <dir>`; it must **not** `cp` from the nix store into a hand-made tree.
+3. **Thin CLI** — TypeScript may orchestrate (args, registries as flake refs, `nix build`/`nix eval`, talking to **runtime**). It must not become the place where layer merge semantics live or where build products are reconstituted.
+4. **Why** — one composition semantics (module system + flakes), cacheable builds, local and remote layers/agents interchangeable, no drift between devenv and materialize, no fragile text munging of Nix.
+5. **Nix-only tests** — composition/materialize must be proven by flake `checks` / [`modules/agent/tests`](./modules/agent/tests) (`bun run test:nix`). Those tests must not depend on `kit/` or `runtime/` Bun trees.
 
 When tempted to “just parse the nix in TS,” “merge files in the CLI,” or “copy the store path into `.agent` with Bun,” stop and extend the Nix side instead.
 
@@ -171,10 +177,19 @@ Layers are the unit of composition. Agents are ordered stacks. Later layers over
 A skill entry is either:
 
 - **Local** — path to `SKILL.md` or skill directory in the layer.
-- **GitHub repo** — same model as `npx skills add <repo> [--skill <name>]`, e.g.:
-  - `https://github.com/vercel-labs/skills` with `skill = "find-skills"`
-  - shorthand `vercel-labs/skills` + optional skill name  
-  Resolved at pull/build (CLI-compatible with the skills ecosystem / skills.sh index); pin commit/ref in a lockfile when possible.
+- **GitHub repo** — pinned with **`rev` + SRI `hash`** (`sha256-…`), resolved by Nix via `pkgs.fetchFromGitHub` in [`modules/agent/skill-src.nix`](./modules/agent/skill-src.nix) during `materialize.nix`. Optional `skill` selects a subdirectory (`skills/<name>` or `<name>`). Example:
+
+```nix
+skills = [{
+  name = "find-skills";
+  repo = "vercel-labs/skills";
+  skill = "find-skills";
+  rev = "435076e78988e1e6ec40d00b0b1d76bdbbc5419a";
+  hash = "sha256-qD+gGPYjgbArf1Nz5rtlJVCS/2KNTuspag/B079l014=";
+}];
+```
+
+If the repo contents at that rev change, the hash no longer matches and the Nix build fails. Kit does **not** run `npx skills add` or pass skill paths into Nix.
 
 Local and GitHub skills compose the same way in the stack.
 

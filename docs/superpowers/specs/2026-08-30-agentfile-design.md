@@ -95,7 +95,7 @@ Canonical copy for agents: **`AGENTS.md`** at repo root.
 ### Skills
 
 - Local path to `SKILL.md` / skill dir, **or**
-- **GitHub repository** in the `npx skills add` sense, e.g. `https://github.com/vercel-labs/skills` with optional `skill = "find-skills"`. Shorthand `owner/repo` allowed. Fetch/pin at pull/build.
+- **GitHub repository** via `pkgs.fetchFromGitHub`: `repo` + required **`rev`** + SRI **`hash`** (`sha256-…`), optional `skill` subdirectory. Nix validates the tree hash; kit does not fetch skills.
 
 ### Sandbox (default deny)
 
