@@ -69,12 +69,39 @@ export class RuntimeClient {
     return body.sessions;
   }
 
-  async attachInfo(idOrName: string): Promise<unknown> {
+  async attachInfo(idOrName: string): Promise<{
+    mode: string;
+    status: string;
+    sessionId: string;
+    name?: string;
+    websocketPath: string;
+    live?: boolean;
+    note?: string;
+  }> {
     const session = await this.get(idOrName);
     const path = session.attachUrl ?? `/v1/sessions/${session.id}/attach`;
     const res = await this.request(path);
     if (!res.ok) throw new Error(`attach failed: ${res.status}`);
-    return res.json();
+    return (await res.json()) as {
+      mode: string;
+      status: string;
+      sessionId: string;
+      name?: string;
+      websocketPath: string;
+      live?: boolean;
+      note?: string;
+    };
+  }
+
+  /** Open attach WebSocket URL for a session. */
+  attachWsUrl(sessionId: string, websocketPath: string): string {
+    const base = this.opts.baseUrl.replace(/^http/i, "ws").replace(/\/$/, "");
+    const path = websocketPath.startsWith("/") ? websocketPath : `/${websocketPath}`;
+    return `${base}${path}?access_token=${encodeURIComponent(this.opts.token)}`;
+  }
+
+  get insecureTls(): boolean {
+    return !!this.opts.insecureTls;
   }
 
   async acp(idOrName: string, rpc: unknown): Promise<unknown> {

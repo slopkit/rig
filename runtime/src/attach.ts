@@ -96,7 +96,8 @@ export function openAttachPty(
     }
   };
   void pump(proc.stdout);
-  void pump(proc.stderr);
+  // Do not pump stderr — `script` mirrors the PTY on stdout; pumping both
+  // duplicates every byte to the client.
 
   void proc.exited.then((code) => {
     try {

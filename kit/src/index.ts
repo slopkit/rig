@@ -29,7 +29,8 @@ Usage:
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
   kit sessions list            List sessions on runtime
   kit sessions get <name|id>   Show a session
-  kit attach <name|id>         Show attach info for a runtime session (TTY PTY stub)
+  kit attach <name|id> [--script 'cmd;…']
+                               Attach to session PTY over WSS (interactive TTY)
   kit build [<profile>]        Materialize .agent/ via devenv (default: devops)
   kit shell [<profile>]        Enter devenv shell with profile (default: devops)
   kit up [<profile>]           Start MCP processes for profile (default: devops)
@@ -192,9 +193,23 @@ async function main(): Promise<void> {
         console.error("error: attach requires a session name or id");
         process.exit(1);
       }
-      const client = runtimeFromEnv();
-      const info = await client.attachInfo(target);
-      console.log(JSON.stringify(info, null, 2));
+      const { value: scriptFlag, rest } = takeFlag(args.slice(1), "--script");
+      void rest;
+      const { attachSession } = await import("./lib/attach.ts");
+      if (scriptFlag) {
+        const lines = scriptFlag.split(";").map((s) => s.trim()).filter(Boolean);
+        const { output } = await attachSession(target, {
+          scriptLines: [...lines, "exit"],
+          timeoutMs: 15000,
+        });
+        process.stdout.write(output);
+      } else if (!process.stdin.isTTY) {
+        const info = await runtimeFromEnv().attachInfo(target);
+        console.log(JSON.stringify(info, null, 2));
+        console.error("hint: run in a TTY for interactive attach, or pass --script 'printf hi'");
+      } else {
+        await attachSession(target);
+      }
       break;
     }
     case "help":

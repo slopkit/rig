@@ -9,11 +9,17 @@
 import { SessionStore } from "./sessions.ts";
 import { requireBearer } from "./auth.ts";
 import {
-  attachInfo,
   createAcpBridge,
   handleAcpRequest,
   type JsonRpcRequest,
 } from "./acp.ts";
+import {
+  attachInfo,
+  closeAttachPty,
+  openAttachPty,
+  writeAttachPty,
+  type AttachSocketData,
+} from "./attach.ts";
 
 const token = process.env.KIT_RUNTIME_TOKEN || "";
 const port = Number(process.env.KIT_RUNTIME_PORT || "7443");
@@ -23,11 +29,35 @@ const keyPath = process.env.KIT_TLS_KEY;
 const store = new SessionStore();
 const acpBridge = createAcpBridge();
 
-async function handler(req: Request): Promise<Response> {
+export function extractAccessToken(req: Request, url: URL): string | undefined {
+  const header = req.headers.get("authorization") || "";
+  const match = /^Bearer\s+(.+)$/i.exec(header);
+  if (match?.[1]) return match[1].trim();
+  const q = url.searchParams.get("access_token") || url.searchParams.get("token");
+  return q?.trim() || undefined;
+}
+
+async function handler(
+  req: Request,
+  server: { upgrade: (req: Request, opts: { data: AttachSocketData }) => boolean },
+): Promise<Response | undefined> {
   const url = new URL(req.url);
 
   if (req.method === "GET" && url.pathname === "/healthz") {
     return Response.json({ ok: true, service: "kit-runtime" });
+  }
+
+  const wsMatch = /^\/v1\/sessions\/([^/]+)\/attach\/ws$/.exec(url.pathname);
+  if (wsMatch && req.method === "GET") {
+    const presented = extractAccessToken(req, url);
+    if (!token || presented !== token) {
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    }
+    const session = store.get(wsMatch[1]);
+    if (!session) return Response.json({ error: "not found" }, { status: 404 });
+    const ok = server.upgrade(req, { data: { sessionId: session.id } });
+    if (ok) return undefined;
+    return new Response("WebSocket upgrade failed", { status: 400 });
   }
 
   const unauthorized = requireBearer(req, token);
@@ -102,13 +132,31 @@ if (import.meta.main) {
     process.exit(1);
   }
 
-  const server = Bun.serve({
+  const server = Bun.serve<AttachSocketData>({
     port,
     tls: {
       cert: Bun.file(certPath),
       key: Bun.file(keyPath),
     },
-    fetch: handler,
+    fetch(req, srv) {
+      return handler(req, srv);
+    },
+    websocket: {
+      open(ws) {
+        const session = store.get(ws.data.sessionId);
+        if (!session) {
+          ws.close(1008, "session gone");
+          return;
+        }
+        openAttachPty(ws, session);
+      },
+      message(ws, message) {
+        writeAttachPty(ws, message);
+      },
+      close(ws) {
+        closeAttachPty(ws);
+      },
+    },
   });
 
   console.log(`kit runtime listening on https://127.0.0.1:${server.port}`);

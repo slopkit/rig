@@ -137,23 +137,3 @@ export async function handleAcpRequest(
       };
   }
 }
-
-export function attachInfo(session: SessionRecord, baseUrl?: string): {
-  mode: "tty";
-  status: string;
-  sessionId: string;
-  name?: string;
-  websocketPath: string;
-  note: string;
-} {
-  return {
-    mode: "tty",
-    status: session.status,
-    sessionId: session.id,
-    name: session.name,
-    websocketPath: `/v1/sessions/${session.id}/attach/ws`,
-    note:
-      "PTY relay is stubbed; clients should poll this endpoint or open websocketPath when the bridge is enabled. " +
-      (baseUrl ? `Base: ${baseUrl}` : ""),
-  };
-}
