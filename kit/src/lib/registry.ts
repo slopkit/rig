@@ -6,7 +6,7 @@
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { assertSafeSegment, safeJoin } from "./paths-safe.ts";
 
 export type RegistryLayers = { baseUrl: string };
@@ -210,6 +210,24 @@ export async function pushLayer(
   } catch (e) {
     throw new Error(`refusing to push outside registry root: ${String(e)}`);
   }
+
+  const srcResolved = resolve(sourceDir);
+  const destResolved = resolve(dest);
+  if (srcResolved === destResolved) {
+    throw new Error(
+      `refusing to push: source and destination are the same path (${srcResolved})`,
+    );
+  }
+  // Also refuse if dest is inside src (would delete source mid-copy) or vice versa.
+  if (
+    destResolved.startsWith(srcResolved + sep) ||
+    srcResolved.startsWith(destResolved + sep)
+  ) {
+    throw new Error(
+      `refusing to push: source and destination overlap (${srcResolved} vs ${destResolved})`,
+    );
+  }
+
   mkdirSync(dirname(dest), { recursive: true });
   // Replace existing published layer folder.
   if (existsSync(dest)) {
@@ -279,6 +297,9 @@ function copyDir(src: string, dest: string): void {
 }
 
 export function findKitConfig(cwd: string): string | null {
+  if (process.env.KIT_CONFIG && existsSync(process.env.KIT_CONFIG)) {
+    return process.env.KIT_CONFIG;
+  }
   let dir = cwd;
   for (let i = 0; i < 12; i++) {
     const candidate = join(dir, "kit.toml");

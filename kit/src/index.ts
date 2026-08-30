@@ -14,7 +14,6 @@ import {
   pullLayer,
   pushLayer,
 } from "./lib/registry.ts";
-import { materializeOpenCodeHooks } from "./lib/hooks/opencode.ts";
 import { runtimeFromEnv } from "./lib/runtime-client.ts";
 
 const USAGE = `kit — layered agent compositions (Nix modules + devenv + secretspec)
@@ -196,7 +195,7 @@ async function main(): Promise<void> {
       const { materializeAgent } = await import("./lib/materialize.ts");
       const mat = await materializeAgent(root, agent, join(root, ".agent"), {
         layerDirs,
-        fetchGithubSkills: process.env.KIT_FETCH_GITHUB_SKILLS !== "0",
+        harness: harness === "opencode" ? "opencode" : "",
       });
       if (mat.errors.length) {
         console.error("materialize errors:");
@@ -204,14 +203,16 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       console.log(
-        `  materialized → ${mat.outDir} (files=${mat.files.length} skills=${mat.skills.length} mcp=${mat.mcpServers.length}) via Nix`,
+        `  materialized → ${mat.outDir} → ${mat.storePath} (files=${mat.files.length} skills=${mat.skills.length} mcp=${mat.mcpServers.length}) via nix build -o`,
       );
       if (harness === "opencode") {
-        const { collectPortableHooksForAgent } = await import("./lib/hooks/collect.ts");
-        const hooks = await collectPortableHooksForAgent(root, agent, layerDirs);
-        const outDir = join(root, ".agent", "harness", "opencode");
-        const plugin = materializeOpenCodeHooks(hooks, outDir);
-        console.log(`  OpenCode hooks (${hooks.length}) → ${plugin}`);
+        const hookPath = join(root, ".agent", "harness", "opencode", "opencode-kit-hooks.js");
+        const { existsSync } = await import("node:fs");
+        if (!existsSync(hookPath)) {
+          console.error(`error: expected OpenCode hooks at ${hookPath}`);
+          process.exit(1);
+        }
+        console.log(`  OpenCode hooks → ${hookPath}`);
       } else if (harness) {
         console.error(`error: unknown harness '${harness}' (v1 supports: opencode)`);
         process.exit(1);

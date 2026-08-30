@@ -70,6 +70,15 @@ async function main(): Promise<void> {
   check("pull exit 0", pull.exitCode === 0, pullOut);
   check("pull cache files", existsSync(join(pullOut, "default.nix")));
 
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const pushRegistry = join(ROOT, ".kit", "e2e-push-registry");
+  rmSync(pushRegistry, { recursive: true, force: true });
+  mkdirSync(pushRegistry, { recursive: true });
+  const pushToml = join(ROOT, ".kit", "e2e-kit.toml");
+  writeFileSync(
+    pushToml,
+    `[registries.local]\n[registries.local.layers]\nbaseUrl = "${pushRegistry}"\n`,
+  );
   const push = Bun.spawn(
     [
       "bun",
@@ -79,12 +88,25 @@ async function main(): Promise<void> {
       "./layers/gitlab",
       "local/gitlab@latest",
     ],
-    { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
+    {
+      cwd: ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, KIT_CONFIG: pushToml },
+    },
   );
   const pushOut = (await new Response(push.stdout).text()).trim();
+  const pushErr = await new Response(push.stderr).text();
   await push.exited;
-  check("push exit 0", push.exitCode === 0, pushOut);
-  check("push wrote layer", existsSync(join(ROOT, "layers", "gitlab", ".kit-push.json")));
+  check("push exit 0", push.exitCode === 0, pushOut || pushErr);
+  check(
+    "push wrote layer",
+    existsSync(join(pushRegistry, "gitlab", "default.nix")),
+  );
+  check(
+    "push did not clobber source",
+    existsSync(join(ROOT, "layers", "gitlab", "default.nix")),
+  );
 
   // 3. Serve runtime
   console.log("\n[3] kit serve");

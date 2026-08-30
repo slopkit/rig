@@ -55,4 +55,19 @@ baseUrl = "https://layers.example/kit"
       pushLayer(join(FIXTURE, "src", "mylayer"), "remote/mylayer@latest", cfg),
     ).rejects.toThrow(/http/i);
   });
+
+  test("rejects push when source equals destination", async () => {
+    writeFileSync(
+      join(FIXTURE, "kit.toml"),
+      `
+[registries.local]
+[registries.local.layers]
+baseUrl = "${FIXTURE}/src"
+`,
+    );
+    const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
+    await expect(
+      pushLayer(join(FIXTURE, "src", "mylayer"), "local/mylayer@latest", cfg),
+    ).rejects.toThrow(/same path|overlap/i);
+  });
 });

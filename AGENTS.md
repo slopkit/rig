@@ -45,17 +45,17 @@ not an implementation detail of `kit` — it is an architectural constraint.
 | Concern | Owner | Not allowed |
 |---|---|---|
 | Read layer/agent declarations (`depends`, skills, MCP, sandbox, files, hooks, secretspec, stack) | **`nix eval`** via [`modules/agent/kit-eval.nix`](./modules/agent/kit-eval.nix) (single wrapper: `kit/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix` |
-| Compose + materialize `.agent/` (merged files, sandbox policy, skills, `mcp.json`, secretspec extends, stack metadata) | **Nix derivation** [`modules/agent/materialize.nix`](./modules/agent/materialize.nix) | Reimplementing merge/build logic in TypeScript |
-| Registry pull/push, runtime HTTP/ACP/attach CLI, impure extras (e.g. optional GitHub `npx skills add`, OpenCode hook plugin write) | **`kit` (Bun)** | Embedding a second composition engine |
+| Compose + materialize `.agent/` (merged files, sandbox policy, skills, `mcp.json`, secretspec extends, stack metadata, OpenCode hooks) | **Nix derivation** [`modules/agent/materialize.nix`](./modules/agent/materialize.nix) via `nix build -o .agent` | Reimplementing merge/build logic in TypeScript; **copying store outputs with Bun/Node** |
+| Registry pull/push, runtime HTTP/ACP/attach CLI, impure network extras (optional GitHub `npx skills add` into a **cache**, then re-build) | **`kit` (Bun)** | Embedding a second composition engine; treating `.agent/` as something the CLI assembles file-by-file |
 
 Rules for agents and humans:
 
 1. **One eval path** — every feature that needs Nix module data goes through the shared `nixEval` / `kit-eval.nix` entrypoint (or imports that same expression). Do not add a second parser.
-2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), add or extend a Nix derivation under `modules/agent/`. `kit compose` shells out to `nix build`; it must not grow a parallel materialize implementation.
-3. **Thin CLI** — TypeScript may orchestrate (args, registries, copying store output to `.agent/`, talking to **runtime**). It must not become the place where layer merge semantics live.
+2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), add or extend a Nix derivation under `modules/agent/`. `kit compose` runs `nix build -o <dir>`; it must **not** `cp` from the nix store into a hand-made tree.
+3. **Thin CLI** — TypeScript may orchestrate (args, registries, `nix build`/`nix eval`, talking to **runtime**). It must not become the place where layer merge semantics live or where build products are reconstituted.
 4. **Why** — one composition semantics (module system), cacheable builds, no drift between “what devenv sees” and “what kit materializes,” and no fragile text munging of Nix.
 
-When tempted to “just parse the nix in TS” or “merge files in the CLI,” stop and extend the Nix side instead.
+When tempted to “just parse the nix in TS,” “merge files in the CLI,” or “copy the store path into `.agent` with Bun,” stop and extend the Nix side instead.
 
 ## Repo layout (monorepo)
 

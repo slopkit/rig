@@ -91,15 +91,15 @@ let
       OUT="''${AGENT_DIR:-$ROOT/.agent}"
       AGENT_NAME="''${AGENTFILE_AGENT:-${cfg.name}}"
       if [ -f "$ROOT/modules/agent/materialize.nix" ]; then
-        STORE=$(nix build --impure --no-link --print-out-paths \
+        rm -rf "$OUT"
+        nix build --impure \
           -f "$ROOT/modules/agent/materialize.nix" \
           --argstr root "$ROOT" \
           --argstr name "$AGENT_NAME" \
-          --argstr layersJson '{}')
-        rm -rf "$OUT"
-        mkdir -p "$(dirname "$OUT")"
-        cp -a "$STORE" "$OUT"
-        echo "Agent '$AGENT_NAME' built → $OUT (via materialize.nix)"
+          --argstr layersJson '{}' \
+          --argstr harness '' \
+          -o "$OUT"
+        echo "Agent '$AGENT_NAME' built → $OUT (via materialize.nix / nix build -o)"
         exit 0
       fi
 
