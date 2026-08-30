@@ -7,7 +7,8 @@
     "kit": "bun run ./kit/src/index.ts",
     "test": "bun test kit/tests runtime/tests",
     "test:kit": "bun test kit/tests",
-    "runtime": "bun run ./runtime/src/server.ts"
+    "runtime": "bun run ./runtime/src/server.ts",
+    "gen-dev-certs": "bun run ./scripts/gen-dev-certs.ts"
   },
   "engines": {
     "bun": ">=1.1.0"

@@ -1,6 +1,7 @@
 .direnv/
 .devenv/
 .agent/
+.kit/
 .env
 result
 result-*

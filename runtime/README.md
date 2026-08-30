@@ -20,14 +20,15 @@ runtime/src/
 ## Local run
 
 ```bash
-openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout /tmp/kit-key.pem -out /tmp/kit-cert.pem -days 365 -subj /CN=localhost
+# From monorepo root — preferred
+bun run kit -- serve
 
-export KIT_TLS_CERT=/tmp/kit-cert.pem
-export KIT_TLS_KEY=/tmp/kit-key.pem
+# Or generate certs + run runtime package directly
+bun run scripts/gen-dev-certs.ts
+export KIT_TLS_CERT=.kit/certs/dev.crt
+export KIT_TLS_KEY=.kit/certs/dev.key
 export KIT_RUNTIME_TOKEN=dev
 export KIT_RUNTIME_PORT=7443
-
 bun run runtime
 ```
 

@@ -38,6 +38,7 @@ Usage:
   kit shell [<profile>]        Enter devenv shell with profile (default: devops)
   kit up [<profile>]           Start MCP processes for profile (default: devops)
   kit secrets <agent>          secretspec check for an agent manifest
+  kit serve [--port N]         Start local runtime (auto-generates TLS certs)
   kit help                     Show this help
 
 Runtime: KIT_RUNTIME_URL (default https://127.0.0.1:7443), KIT_RUNTIME_TOKEN,
@@ -235,6 +236,17 @@ async function main(): Promise<void> {
       } else {
         await attachSession(target);
       }
+      break;
+    }
+    case "serve": {
+      const { value: portFlag, rest } = takeFlag(args, "--port");
+      void rest;
+      const { serveRuntime } = await import("./lib/serve.ts");
+      await serveRuntime({
+        root,
+        port: portFlag ? Number(portFlag) : undefined,
+        replace: true,
+      });
       break;
     }
     case "help":
