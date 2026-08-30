@@ -12,6 +12,7 @@ import {
   findKitConfig,
   loadKitConfig,
   pullLayer,
+  pushLayer,
 } from "./lib/registry.ts";
 import { materializeOpenCodeHooks } from "./lib/hooks/opencode.ts";
 import { runtimeFromEnv } from "./lib/runtime-client.ts";
@@ -24,6 +25,7 @@ Usage:
   kit inspect <name>           Show layer or agent metadata
   kit stack <agent>            Print layer stack for an agent
   kit pull <ref>               Pull layer into cache (registry/name@tag)
+  kit push <path> <ref>        Publish local layer dir to filesystem registry
   kit compose <agent> [--harness opencode]
                                Resolve stack, pull layers; optional OpenCode hooks plugin
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
@@ -153,6 +155,20 @@ async function main(): Promise<void> {
       const cfg = loadKitConfig(configPath);
       const cache = process.env.KIT_CACHE_DIR ?? defaultCacheDir();
       const dest = await pullLayer(ref, cfg, cache);
+      console.log(dest);
+      break;
+    }
+    case "push": {
+      const src = args[0];
+      const ref = args[1];
+      if (!src || !ref) {
+        console.error("error: push requires <layer-dir> <registry/name@tag>");
+        process.exit(1);
+      }
+      const configPath = findKitConfig(root) ?? join(root, "kit.toml");
+      const cfg = loadKitConfig(configPath);
+      const sourceDir = src.startsWith("/") ? src : join(process.cwd(), src);
+      const dest = await pushLayer(sourceDir, ref, cfg);
       console.log(dest);
       break;
     }

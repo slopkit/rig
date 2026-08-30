@@ -22,3 +22,7 @@ baseUrl = "./layers"
 # Remote pull expects:
 #   GET {baseUrl}/{name}/{tag}/manifest.json  → { "files": ["default.nix", "SKILL.md", ...] }
 #   GET {baseUrl}/{name}/{tag}/{file}
+#
+# Push (filesystem registries only):
+#   kit push ./layers/gitlab local/gitlab@latest
+#   → copies into {layers.baseUrl}/gitlab/ and writes .kit-push.json

@@ -4,7 +4,7 @@
  * Refs: `registry/name@tag` (tag defaults to `latest`). Bare `name@tag` uses registry `local`.
  * Local/file registries use `registries.<name>.layers.baseUrl` as a directory of layer folders.
  */
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -166,6 +166,57 @@ export async function pullLayer(
     copyDir(src, dest);
   }
 
+  return dest;
+}
+
+/**
+ * Publish a local layer directory to a named filesystem registry.
+ * Layout matches pull: `{layers.baseUrl}/{name}/`. Tag is recorded in `.kit-push.json`.
+ * HTTP(S) registries are not supported for push in this slice.
+ */
+export async function pushLayer(
+  sourceDir: string,
+  ref: string,
+  cfg: KitConfig,
+): Promise<string> {
+  const parsed = parseLayerRef(ref);
+  const reg = cfg.registries[parsed.registry];
+  if (!reg) {
+    throw new Error(`unknown registry '${parsed.registry}'`);
+  }
+  const baseUrl = reg.layers?.baseUrl;
+  if (!baseUrl) {
+    throw new Error(`registry '${parsed.registry}' has no layers.baseUrl`);
+  }
+  if (baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
+    throw new Error(
+      `push to http(s) registry '${parsed.registry}' is not implemented — use a filesystem layers.baseUrl`,
+    );
+  }
+  if (!existsSync(sourceDir) || !statSync(sourceDir).isDirectory()) {
+    throw new Error(`layer source not found: ${sourceDir}`);
+  }
+
+  const dest = join(baseUrl, parsed.name);
+  mkdirSync(dirname(dest), { recursive: true });
+  // Replace existing published layer folder.
+  if (existsSync(dest)) {
+    rmSync(dest, { recursive: true, force: true });
+  }
+  copyDir(sourceDir, dest);
+  writeFileSync(
+    join(dest, ".kit-push.json"),
+    JSON.stringify(
+      {
+        registry: parsed.registry,
+        name: parsed.name,
+        tag: parsed.tag,
+        pushedAt: new Date().toISOString(),
+      },
+      null,
+      2,
+    ) + "\n",
+  );
   return dest;
 }
 

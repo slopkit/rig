@@ -25,6 +25,7 @@ bun run kit -- list-agents
 bun run kit -- inspect gitlab
 bun run kit -- stack devops          # expands depends → base git gitlab github
 bun run kit -- pull local/gitlab@latest
+bun run kit -- push ./layers/gitlab local/gitlab@latest
 bun run kit -- compose devops
 bun run kit -- compose devops --harness opencode   # writes OpenCode hooks plugin
 bun test
