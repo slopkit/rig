@@ -1,0 +1,13 @@
+{
+  "name": "@kit/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "kit": "./src/index.ts"
+  },
+  "scripts": {
+    "kit": "bun run ./src/index.ts",
+    "test": "bun test"
+  }
+}

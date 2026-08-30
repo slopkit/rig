@@ -1,0 +1,9 @@
+.direnv/
+.devenv/
+.agent/
+.env
+result
+result-*
+*.qcow2
+.pre-commit-config.yaml
+agent-tools/

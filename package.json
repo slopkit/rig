@@ -1,0 +1,15 @@
+{
+  "name": "kit-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": ["kit", "runtime"],
+  "scripts": {
+    "kit": "bun run ./kit/src/index.ts",
+    "test": "bun test kit/tests runtime/tests",
+    "test:kit": "bun test kit/tests",
+    "runtime": "bun run ./runtime/src/server.ts"
+  },
+  "engines": {
+    "bun": ">=1.1.0"
+  }
+}

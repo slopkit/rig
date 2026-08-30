@@ -1,0 +1,37 @@
+# GitHub layer — skill, MCP, and secrets for GitHub-backed agents.
+{ lib, pkgs, ... }:
+{
+  agent.layers.github = {
+    enable = lib.mkDefault false;
+    description = "GitHub forge integration: workflow skill, MCP server, and GITHUB_* secrets.";
+
+    skills = [
+      {
+        name = "github";
+        path = ./SKILL.md;
+      }
+    ];
+
+    mcp.github = {
+      description = "GitHub Model Context Protocol server (stdio).";
+      command = "npx";
+      args = [ "-y" "@modelcontextprotocol/server-github" ];
+      secretsScope = "github";
+      env = { };
+    };
+
+    secretspec = ./secretspec.toml;
+
+    module = {
+      packages = [ pkgs.gh ];
+      scripts.github-status.exec = ''
+        echo "GitHub layer active"
+        echo "  MCP scope: github"
+        echo "  skill: layers/github/SKILL.md"
+        if command -v gh >/dev/null 2>&1; then
+          gh --version 2>/dev/null | head -1 || true
+        fi
+      '';
+    };
+  };
+}

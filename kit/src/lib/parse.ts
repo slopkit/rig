@@ -1,0 +1,31 @@
+/** Extract YAML frontmatter `description:` from a SKILL.md. */
+export function parseSkillDescription(text: string): string {
+  const match = text.match(/^description:\s*(.+)$/m);
+  return match?.[1]?.trim() ?? "";
+}
+
+/** Parse `stack = [ "a" "b" ];` from an agent default.nix. */
+export function parseStackFromNix(text: string): string[] {
+  const match = text.match(/stack\s*=\s*\[\s*([^\]]*)\]/);
+  if (!match) return [];
+  const inner = match[1];
+  return [...inner.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+}
+
+/** Lines matching MCP / skills / secretspec knobs in a layer default.nix. */
+export function highlightLayerNix(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line, i) => ({ line, n: i + 1 }))
+    .filter(({ line }) => /mcp\.|skills\s*=|secretspec\s*=|description\s*=/.test(line))
+    .map(({ line, n }) => `${n}:${line}`);
+}
+
+/** Secret declaration / scope headers from secretspec.toml. */
+export function highlightSecrets(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line, i) => ({ line, n: i + 1 }))
+    .filter(({ line }) => /^[A-Z][A-Z0-9_]*\s*=/.test(line) || /^\[scopes/.test(line))
+    .map(({ line, n }) => `${n}:${line}`);
+}

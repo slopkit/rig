@@ -1,0 +1,215 @@
+# AGENTS.md — architectural choices for kit
+
+Guidance for humans and coding agents working in this repository.
+Product decisions live here when they constrain implementation; details and
+backlog live under `docs/superpowers/`.
+
+## Three projects
+
+This system is **at least three products**. Keep boundaries clear — do not conflate them in one binary or one deployable.
+
+| Project | Responsibility | Talks to |
+|---|---|---|
+| **`kit` (CLI)** | Author, inspect, compose, pull/push layers & agents; local `compose` / materialize; talk to registries and to a running runtime | registries, **runtime** API, local Nix/devenv |
+| **`runtime`** | Supervisor + session lifecycle + backends (`firecracker`, `nix`, …); TLS API; ACP bridge; attach PTY; sandbox enforcement; suspend/resume | Firecracker/KVM or nix; clients via API |
+| **`hub` (website)** | Browse/search/publish agents & layers; docs; install one-liners; human-facing registry UX | registry backend / artifacts |
+
+Shared **definitions** (Nix modules, example `layers/`, `agents/`, SecretSpec fragments) are inputs consumed by `kit` and baked/run by `runtime` — not a fourth product, but a shared package of schemas/modules.
+
+```
+kit compose/pull/push  ──►  named registries  ◄──  hub (browse/publish UX)
+         │                         │
+         └────────►  runtime API (sessions, attach, ACP)
+```
+
+- **Remote layer fetch** is core for **`kit`** (registry client) from day one.
+- **Hub website** is its own project (can ship after CLI + runtime; still first-class, not an afterthought).
+- **`kit` does not embed the supervisor**; it calls **runtime** over TLS + API token (local runtime optional for debug).
+
+## Product shape (cross-cutting)
+
+- **Layers** compose skills, MCP, secrets, packages, configs, sandbox policy, hooks, and layer dependencies.
+- **Nix is the source of truth**; OCI images are an optional export of the same build.
+- **Named registries** may expose nix binary-cache and/or OCI transports under one name.
+- **ACP** is the streaming API for editors/CI (full agentic context). **AG-UI** is deferred (roadmap).
+- **`kit attach`** targets a **runtime** session’s harness UI (incl. remote).
+- Active harness for hook materialization in v1: **OpenCode** (others on roadmap).
+
+## Repo layout (monorepo)
+
+Prefer a **monorepo** with three project roots (shared modules alongside):
+
+```
+kit/                 # CLI (Bun) — this plan’s primary focus first
+runtime/             # supervisor + backends (separate package/process)
+hub/                 # website (separate app; own plan)
+modules/ agent layers agents/   # shared Nix definitions + examples
+docs/superpowers/
+```
+
+Do not put supervisor code under `kit/`. Do not put hub UI under `runtime/`.
+
+## Runtime backends (split; pluggable)
+
+Backends are a **first-class seam**. The **runtime** project never assumes one VMM.
+
+| Backend id | Role | Memory suspend (Postgres hot) | Platforms (v1) |
+|---|---|---|---|
+| **`firecracker`** | Production sandbox microVM | **Yes** (Firecracker snapshot) | Linux/KVM |
+| **`nix`** | Raw Nix / devenv on the host (or thin jail) | **No** | Linux (dev focus); faster iteration / debug |
+| *future* | `qemu`, `quicksand`, OCI **`container`**, … | Per backend (container = **no** RAM resume) | See roadmap — **not locked** |
+
+- Select via **config default** and/or **CLI/API** (`--backend firecracker|nix`).
+- Same agent definition and (where applicable) same guest rootfs contract; only the runtime changes.
+- Cross-platform MicroVM options (`qemu` / `quicksand` / …) are **deferred and unlocked** — `docs/superpowers/roadmap.md`.
+
+## Sessions
+
+- Sessions have a stable **id** and an optional unique **name**.
+- Names are first-class addresses: `kit attach review-mr-42`, API `/v1/sessions/by-name/review-mr-42`, etc.
+- **Create may include initial work** in one request (no create-then-message round trip required):
+
+  `POST /v1/sessions { name?, agent, backend, work?: { prompt | event }, … }`
+
+- Idle policy may **suspend** (`firecracker`) or leave warm (`nix`).
+- CI and webhooks **attach** to named/id sessions; they do not spawn ad-hoc runtimes outside the supervisor.
+
+### Auth & transport
+
+- All supervisor API and attach/ACP endpoints: **TLS (SSL) required**.
+- Auth: **API token** (Bearer / basic token header) is enough for v1. No OIDC requirement in v1.
+
+### Harness surfaces: TTY and web
+
+An agent implementation may expose:
+
+- **`tty`** — interactive harness terminal (primary for `kit attach`).
+- **`web`** — browser UI for the harness/session.
+
+Both should be possible. **Roadmap (not v1):** when only web is running, TTY attach shows the web URL; when only TTY is available, the web surface shows a **web shell**. v1 may ship whichever surface the agent provides without the cross-fallback.
+
+### Warm vs cold
+
+- **Public / global templates:** start **cold** (no shared warm RAM snapshot of untrusted globals).
+- After an agent is started with its initial config, the supervisor **may warm** that session (and policy-allowed derivatives) — e.g. snapshot after boot+config for faster resume.
+
+### Registry addressing
+
+- Artifacts may carry **any tags**.
+- Prefer **`name@latest`** as the default moving tag; content digests remain the source of truth for pulls when pinned.
+
+## Supervisor deployment
+
+### Can the supervisor run in a container?
+
+**Yes, with limits:**
+
+- **API / control plane only** (schedule, session metadata, auth): fine as a normal container.
+- **Supervisor that launches Firecracker**: needs a **privileged** (or carefully capped) container on a **KVM host**: `/dev/kvm`, NET_ADMIN (TAP), cgroup access — same as E2B-style orchestrators. Often run as a **host systemd service** or privileged DaemonSet instead of a vanilla Deployment.
+- Firecracker **cannot** nest inside another Firecracker guest (no `/dev/kvm` in guest by design).
+
+### Firecracker on Kubernetes?
+
+Not a single “turn on Firecracker” core module. Practical paths:
+
+1. **Our supervisor on KVM nodes** (privileged pod / static pods / bare metal agents) — we own lifecycle + snapshots (preferred for durable suspend).
+2. **Kata Containers (`kata-fc`)** — K8s RuntimeClass; Firecracker as VMM behind container UX; good isolation, **not** the same as our first-class snapshot API unless we integrate carefully.
+3. **firecracker-containerd** — containerd → Firecracker; more plumbing, still not “stock kubelet feature.”
+
+### Fallback: OCI containers (no memory resume)
+
+**Roadmap (unlocked):** optional backend `container` — Docker/Podman/stock K8s pods.
+Easy on clusters without KVM; **must not** claim Firecracker-style RAM suspend. See `docs/superpowers/roadmap.md`.
+
+### Kubernetes + Firecracker
+
+**Roadmap (unlocked):** no stock kubelet Firecracker flag. Options to evaluate later:
+(1) supervisor on KVM nodes, (2) Kata `kata-fc`, (3) firecracker-containerd.
+Details in `docs/superpowers/roadmap.md`.
+
+## Remote `kit attach`
+
+`kit attach <name|id>` must work from a **remote machine**, not only localhost.
+
+- Supervisor exposes an authenticated **attach endpoint** (WebSocket or SSH gateway) that relays a **PTY** to the session’s harness UI (tmux/PTY inside guest or host-side for `nix` backend).
+- CLI: `kit attach review-mr-42 --supervisor https://workers.example.com` (API token over TLS).
+- ACP remains the structured stream for editors/CI; attach remains the **interactive harness** path (TTY; web per agent — see Sessions).
+
+## Layers (capability model)
+
+Layers are the unit of composition. Agents are ordered stacks. Later layers override earlier ones unless a path is **mergeable**.
+
+### Capabilities
+
+`depends`, `skills`, `packages`, `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `services`, `processes`, `hooks`, plus `module` escape hatch.
+
+### Skills
+
+A skill entry is either:
+
+- **Local** — path to `SKILL.md` or skill directory in the layer.
+- **GitHub repo** — same model as `npx skills add <repo> [--skill <name>]`, e.g.:
+  - `https://github.com/vercel-labs/skills` with `skill = "find-skills"`
+  - shorthand `vercel-labs/skills` + optional skill name  
+  Resolved at pull/build (CLI-compatible with the skills ecosystem / skills.sh index); pin commit/ref in a lockfile when possible.
+
+Local and GitHub skills compose the same way in the stack.
+
+### Sandbox (default deny)
+
+Each layer may declare **sandbox** policy. **Default for an agent runtime: nothing is allowed** until layers (or the agent) grant it.
+
+| Policy | Default | Layer grants |
+|---|---|---|
+| **Egress network** | Deny all | Allow by **domain**, **IP**, or **subnet** (CIDR) |
+| **Filesystem writes** | Deny all (except runtime-managed ephemeral paths the supervisor defines) | Allow writes only under listed **paths** (globs or prefixes) |
+
+Merge across the stack: **union of allow rules** from enabled layers — **later layers may widen** (add allows). An agent may set additional allows. Explicit **deny** lists (if present) apply after allows; later stack entries win on conflicting deny/allow for the same selector. Build fails on malformed selectors.
+
+Enforcement is backend-specific (Firecracker net + guest LSM/landlock / supervisor proxy; `nix` backend uses the best available host controls and must document gaps). No grant ⇒ no access.
+
+Example (`gitlab` layer):
+
+```nix
+sandbox = {
+  network.allow = [
+    { domain = "gitlab.com"; }
+    { domain = "*.gitlab.com"; }
+    { cidr = "…"; }  # optional self-hosted
+  ];
+  fs.writeAllow = [
+    "/workspace"
+    "/tmp/kit-*"
+  ];
+};
+```
+
+### Files
+
+- **Default:** same destination path from two layers → **build error**, unless byte-identical (then OK, once).
+- **Mergeable paths** (configurable; defaults include `AGENTS.md`): concatenate in **stack order** (base → later), with clear separators / provenance headers.
+- Non-mergeable conflicts with differing content always fail the build.
+
+### Hooks module (cross-harness)
+
+Layers declare **portable** hooks (`session.start|idle|end`, `prompt.submit`, `tool.before|after`, `permission.ask`, …).  
+A **hooks materializer** writes harness-native files:
+
+- **v1:** **OpenCode** plugins (`tool.execute.before`, `event` / `session.*`, etc.).
+- **Roadmap:** Claude Code, Cursor, VS Code agents, Windsurf, Pi, Codex — see roadmap + `docs/superpowers/research/2026-08-30-harness-hooks.md`.
+
+### Remote layers (v1 — core)
+
+Fetching layers from a **named registry** is required from day one (not deferred). Local paths and registry refs both resolve into the same layer graph (`kit pull` / build-time fetch + cache). Hub UI may come later; **registry client + cache** are in v1.
+
+## Secrets
+
+- SecretSpec per layer (`extends` + scopes); inject at process start; do not bake tokens into rootfs/snapshots without encryption + policy.
+
+## Doc index
+
+| Doc | Purpose |
+|---|---|
+| `docs/superpowers/specs/2026-08-30-agentfile-design.md` | Evolving design |
+| `docs/superpowers/roadmap.md` | Deferred / unlocked features |
+| `docs/superpowers/research/` | Protocol, suspend, MicroVM notes |

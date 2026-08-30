@@ -1,0 +1,9 @@
+inputs:
+  nixpkgs:
+    url: github:cachix/devenv-nixpkgs/rolling
+
+secretspec:
+  enable: true
+  # Omit provider so each secret / machine can choose its own route.
+  # For local demos without a keyring: devenv --secretspec-provider dotenv
+  profile: development

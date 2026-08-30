@@ -1,0 +1,104 @@
+# Future features & planning backlog
+
+Not in v1 scope. Park ideas here so the core design stays focused.
+When promoting an item, move it into a dated design spec under `docs/superpowers/specs/`.
+
+Status key: **deferred** = planned later; **unlocked** = options under consideration, no choice made.
+
+---
+
+## Projects & delivery
+
+Three products: **`kit`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website). See `AGENTS.md`.
+
+| Project | Focus | Notes |
+|---|---|---|
+| **kit** | Compose, pull/push, registry client, materialize, call runtime | Implement first |
+| **runtime** | Sessions, TLS API, backends, attach/ACP | Separate package/process |
+| **hub** | Browse/search/publish UX | Own plan; first-class product |
+
+## Registry (kit client) & hub website
+
+**kit:** registry **client** — named registries, pull/cache (nix and/or OCI). Remote layer fetch from day one.
+
+**hub project** (separate plan, not “deferred forever”):
+
+- [ ] Hub website — browse/search agents & layers, docs, install one-liners.
+- [ ] Registry backend we host (auth, ACLs, publish) if not only Cachix/GHCR.
+- [ ] Signing & provenance — sigstore/cosign; nix sig keys.
+- [ ] Mirror / multi-registry sync.
+
+## Harness hook adapters (deferred)
+
+v1 materializes portable layer hooks for **OpenCode** only. Research: `research/2026-08-30-harness-hooks.md`.
+
+- [ ] Claude Code (`.claude/settings.json` hooks)
+- [ ] Cursor hooks
+- [ ] VS Code agent hooks
+- [ ] Windsurf Cascade
+- [ ] Pi extensions
+- [ ] Codex hooks.json / adapters
+
+## Additional / alternate runtime backends (deferred, **unlocked**)
+
+v1 implements **`firecracker`** + **`nix`** only (see `AGENTS.md`). Nothing below is locked.
+
+| Option | Platforms | Durable RAM suspend | Notes |
+|---|---|---|---|
+| **QEMU** | Win / Linux / macOS | Yes | Leading 3-OS MicroVM option |
+| **Microsoft Quicksand** | Win / Linux / macOS | In-session RAM yes; persistent save = disk-only | Python API; laptop UX |
+| **`container` (OCI)** | Anywhere containers run | **No** | Fallback on stock K8s; no pretend parity with Firecracker suspend |
+| **Kata `kata-fc`** | Linux K8s + KVM | Via Kata/FC — integrate carefully | K8s RuntimeClass path to Firecracker |
+| **libkrun** | Linux + macOS (Apple Silicon) | Snapshot emerging | No Windows |
+| **Cloud Hypervisor** | Mostly Linux | Snapshot + migration | Migration/hotplug/GPU escape hatch |
+
+Research: `research/2026-08-30-microvm-choice.md`, `research/2026-08-30-suspend-resume.md`.
+
+- [ ] Pick Win/macOS (or 3-OS) backend when needed.
+- [ ] Keep guest/agent contract stable across backends.
+
+### Container backend fallback (deferred, **unlocked**)
+
+Optional runtime backend id: **`container`** (Docker / Podman / stock K8s pods).
+
+- [ ] Implement `container` backend for clusters **without** KVM / Firecracker.
+- [ ] Run the same agent stack (harness + layer services) inside an OCI container/pod.
+- [ ] **Hard constraint:** no Firecracker-style durable RAM suspend — stop/restart **reboots** in-guest services (e.g. Postgres). APIs must not advertise memory resume for this backend.
+- [ ] Document capability matrix: `firecracker` = suspend/resume; `nix` / `container` = no RAM suspend.
+
+### Kubernetes + Firecracker (deferred, **unlocked**)
+
+There is **no** stock kubelet “Firecracker module.” Integration options (pick later; none locked):
+
+- [ ] **(1) Supervisor on KVM nodes** — privileged DaemonSet / static pods / bare-metal agents with `/dev/kvm`; we own lifecycle + **our** Firecracker snapshots (best fit for durable suspend).
+- [ ] **(2) Kata Containers `kata-fc`** — RuntimeClass with Firecracker as VMM; container-shaped UX; integrate carefully with our session/snapshot model.
+- [ ] **(3) firecracker-containerd** — containerd → Firecracker shim; more plumbing between CRI and microVMs.
+- [ ] Compare (1)–(3) for ops cost, snapshot fidelity, and density; choose when we need cluster-native deploy.
+
+## Supervisor & sessions (beyond MVP)
+
+- [ ] Multi-tenant supervisor fleet / autoscaling workers.
+- [ ] Session search, retention policies, audit export.
+- [ ] **Audit log** — append-only session/tool/access audit (roadmap; not v1).
+- [ ] Webhook ingress packs as installable layers (GitLab notes, Slack, Linear) — productized.
+- [ ] **TTY ↔ web harness fallback** — if only web is up, TTY attach shows URL; if only TTY is up, web UI shows web shell.
+
+## Protocols & clients
+
+- [ ] Native ACP remote transport once the Streamable HTTP/WebSocket RFD stabilizes (drop custom bridge if possible).
+- [ ] **AG-UI** façade for non-editor UIs (hub dashboard, Slack/Teams) — ACP remains the coding-agent streaming API.
+- [ ] A2A agent cards for cross-org agent delegation (not editor attach).
+
+## Authoring UX
+
+- [ ] Thin TOML/YAML layer frontend that compiles to Nix modules.
+- [ ] Layer test harness (`kit test-layer gitlab`).
+- [ ] Visual layer graph (depends / stack).
+
+## Runtime (Linux / Firecracker focus for now)
+
+- [ ] Warm-pool of **session-derived** snapshots (after initial config) — not shared public/global warm templates.
+- [ ] Spot / ephemeral backends with session resume across hosts.
+- [ ] **Firecracker** suspend/resume (`kit suspend` / `kit resume`) — Linux/KVM workers; relative session dirs; post-resume clock/network hooks. See `research/2026-08-30-microvm-choice.md`.
+- [ ] Diff/incremental memory snapshots + UFFD page streaming for large agents.
+- [ ] Cloud Hypervisor only if migration/hotplug/GPU forced (unlocked escape hatch).
