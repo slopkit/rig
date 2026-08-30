@@ -29,6 +29,7 @@ Usage:
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
   kit sessions list            List sessions on runtime
   kit sessions get <name|id>   Show a session
+  kit sessions suspend|resume <name|id>
   kit attach <name|id> [--script 'cmd;…']
                                Attach to session PTY over WSS (interactive TTY)
   kit build [<profile>]        Materialize .agent/ via devenv (default: devops)
@@ -171,6 +172,14 @@ async function main(): Promise<void> {
         const dest = await pullLayer(`local/${layer}@latest`, cfg, cache);
         console.log(`  ${layer} → ${dest}`);
       }
+      const { materializeAgent } = await import("./lib/materialize.ts");
+      const mat = await materializeAgent(root, stack, join(root, ".agent"));
+      if (mat.errors.length) {
+        console.error("materialize errors:");
+        for (const e of mat.errors) console.error(`  ${e}`);
+        process.exit(1);
+      }
+      console.log(`  materialized → ${mat.outDir} (${mat.files.join(", ")})`);
       if (harness === "opencode") {
         const { collectPortableHooks } = await import("./lib/hooks/collect.ts");
         const hooks = await collectPortableHooks(root, stack);
@@ -248,6 +257,17 @@ async function handleSessions(args: string[]): Promise<void> {
         process.exit(1);
       }
       console.log(JSON.stringify(await client.get(id), null, 2));
+      break;
+    }
+    case "suspend":
+    case "resume": {
+      const id = rest[0];
+      if (!id) {
+        console.error(`error: sessions ${sub} requires name or id`);
+        process.exit(1);
+      }
+      const session = sub === "suspend" ? await client.suspend(id) : await client.resume(id);
+      console.log(JSON.stringify(session, null, 2));
       break;
     }
     case "create": {

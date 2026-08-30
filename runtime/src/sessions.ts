@@ -54,4 +54,30 @@ export class SessionStore {
   list(): SessionRecord[] {
     return [...this.byId.values()];
   }
+
+  async suspend(idOrName: string): Promise<SessionRecord> {
+    const session = this.resolve(idOrName);
+    const backend = this.backends[session.backend];
+    if (!backend.suspend) throw new Error(`backend '${session.backend}' cannot suspend`);
+    const next = await backend.suspend(session);
+    this.byId.set(session.id, next);
+    return next;
+  }
+
+  async resume(idOrName: string): Promise<SessionRecord> {
+    const session = this.resolve(idOrName);
+    const backend = this.backends[session.backend];
+    if (!backend.resume) throw new Error(`backend '${session.backend}' cannot resume`);
+    const next = await backend.resume(session);
+    this.byId.set(session.id, next);
+    return next;
+  }
+
+  private resolve(idOrName: string): SessionRecord {
+    const byId = this.byId.get(idOrName);
+    if (byId) return byId;
+    const byName = this.getByName(idOrName);
+    if (byName) return byName;
+    throw new Error(`session not found: ${idOrName}`);
+  }
 }

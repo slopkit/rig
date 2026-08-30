@@ -108,6 +108,30 @@ async function handler(
     return Response.json(attachInfo(session, url.origin));
   }
 
+  const suspendMatch = /^\/v1\/sessions\/([^/]+)\/suspend$/.exec(url.pathname);
+  if (suspendMatch && req.method === "POST") {
+    try {
+      const session = await store.suspend(suspendMatch[1]);
+      return Response.json(session);
+    } catch (e) {
+      const msg = String(e);
+      const status = /not found/i.test(msg) ? 404 : 400;
+      return Response.json({ error: msg }, { status });
+    }
+  }
+
+  const resumeMatch = /^\/v1\/sessions\/([^/]+)\/resume$/.exec(url.pathname);
+  if (resumeMatch && req.method === "POST") {
+    try {
+      const session = await store.resume(resumeMatch[1]);
+      return Response.json(session);
+    } catch (e) {
+      const msg = String(e);
+      const status = /not found/i.test(msg) ? 404 : 400;
+      return Response.json({ error: msg }, { status });
+    }
+  }
+
   const idMatch = /^\/v1\/sessions\/([^/]+)$/.exec(url.pathname);
   if (req.method === "GET" && idMatch) {
     const session = store.get(idMatch[1]);

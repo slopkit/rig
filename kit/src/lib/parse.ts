@@ -39,6 +39,53 @@ export function parseHooksFromNix(text: string): { id: string; command: string }
   return hooks;
 }
 
+/** Parse `files."path" = { source = ./x; mergeable = true; };` declarations. */
+export function parseFilesFromNix(
+  text: string,
+): { path: string; source: string; mergeable: boolean }[] {
+  const out: { path: string; source: string; mergeable: boolean }[] = [];
+  const re =
+    /files\."([^"]+)"\s*=\s*\{([^}]*)\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const path = m[1];
+    const body = m[2];
+    const sourceMatch = body.match(/source\s*=\s*(\.\/[^\s;]+)/);
+    const source = sourceMatch?.[1]?.replace(/^\.\//, "") ?? path;
+    const mergeable = /mergeable\s*=\s*true/.test(body);
+    out.push({ path, source, mergeable });
+  }
+  return out;
+}
+
+/** Parse sandbox network.allow + fs.writeAllow from layer nix. */
+export function parseSandboxFromNix(text: string): {
+  networkAllow: { domain?: string; ip?: string; cidr?: string }[];
+  fsWriteAllow: string[];
+} {
+  const networkAllow: { domain?: string; ip?: string; cidr?: string }[] = [];
+  const fsWriteAllow: string[] = [];
+
+  for (const m of text.matchAll(/\{\s*domain\s*=\s*"([^"]+)"\s*;\s*\}/g)) {
+    networkAllow.push({ domain: m[1] });
+  }
+  for (const m of text.matchAll(/\{\s*ip\s*=\s*"([^"]+)"\s*;\s*\}/g)) {
+    networkAllow.push({ ip: m[1] });
+  }
+  for (const m of text.matchAll(/\{\s*cidr\s*=\s*"([^"]+)"\s*;\s*\}/g)) {
+    networkAllow.push({ cidr: m[1] });
+  }
+
+  const fsBlock = text.match(/fs\.writeAllow\s*=\s*\[([^\]]*)\]/);
+  if (fsBlock) {
+    for (const m of fsBlock[1].matchAll(/"([^"]+)"/g)) {
+      fsWriteAllow.push(m[1]);
+    }
+  }
+
+  return { networkAllow, fsWriteAllow };
+}
+
 /** Lines matching MCP / skills / secretspec knobs in a layer default.nix. */
 export function highlightLayerNix(text: string): string[] {
   return text

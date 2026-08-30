@@ -28,6 +28,8 @@ bun run runtime
 | GET | `/v1/sessions` | List |
 | GET | `/v1/sessions/:id` | By id |
 | GET | `/v1/sessions/by-name/:name` | By name |
+| POST | `/v1/sessions/:id/suspend` | Suspend (`nix` → idle; `firecracker` stub → suspended) |
+| POST | `/v1/sessions/:id/resume` | Resume |
 | GET | `/v1/sessions/:id/attach` | Attach info (`live`, `websocketPath`) |
 | GET | `/v1/sessions/:id/attach/ws` | **WebSocket PTY** (`?access_token=` or Bearer) |
 | POST | `/v1/sessions/:id/acp` | ACP JSON-RPC (`initialize`, `session/new`, `session/prompt`, …) |

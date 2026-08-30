@@ -111,6 +111,20 @@ export class RuntimeClient {
     if (!res.ok) throw new Error(`acp failed: ${res.status}`);
     return res.json();
   }
+
+  async suspend(idOrName: string): Promise<RuntimeSession> {
+    const session = await this.get(idOrName);
+    const res = await this.request(`/v1/sessions/${session.id}/suspend`, { method: "POST" });
+    if (!res.ok) throw new Error(`suspend failed: ${res.status} ${await res.text()}`);
+    return (await res.json()) as RuntimeSession;
+  }
+
+  async resume(idOrName: string): Promise<RuntimeSession> {
+    const session = await this.get(idOrName);
+    const res = await this.request(`/v1/sessions/${session.id}/resume`, { method: "POST" });
+    if (!res.ok) throw new Error(`resume failed: ${res.status} ${await res.text()}`);
+    return (await res.json()) as RuntimeSession;
+  }
 }
 
 export function runtimeFromEnv(): RuntimeClient {
