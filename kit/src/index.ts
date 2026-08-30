@@ -13,6 +13,7 @@ import {
   loadKitConfig,
   pullLayer,
 } from "./lib/registry.ts";
+import { materializeOpenCodeHooks } from "./lib/hooks/opencode.ts";
 
 const USAGE = `kit — layered agent compositions (Nix modules + devenv + secretspec)
 
@@ -22,7 +23,8 @@ Usage:
   kit inspect <name>           Show layer or agent metadata
   kit stack <agent>            Print layer stack for an agent
   kit pull <ref>               Pull layer into cache (registry/name@tag)
-  kit compose <agent>          Resolve stack + pull local layer deps into cache
+  kit compose <agent> [--harness opencode]
+                               Resolve stack, pull layers; optional OpenCode hooks plugin
   kit build [<profile>]        Materialize .agent/ via devenv (default: devops)
   kit shell [<profile>]        Enter devenv shell with profile (default: devops)
   kit up [<profile>]           Start MCP processes for profile (default: devops)
@@ -34,6 +36,19 @@ Refs prefer name@latest. Config: kit.toml (see kit.toml.example). See AGENTS.md.
 
 function pad(name: string, width = 16): string {
   return name.length >= width ? name : name + " ".repeat(width - name.length);
+}
+
+function takeFlag(args: string[], name: string): { value: string | undefined; rest: string[] } {
+  const out: string[] = [];
+  let value: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === name && args[i + 1]) {
+      value = args[++i];
+      continue;
+    }
+    out.push(args[i]);
+  }
+  return { value, rest: out };
 }
 
 async function main(): Promise<void> {
@@ -134,7 +149,8 @@ async function main(): Promise<void> {
       break;
     }
     case "compose": {
-      const agent = args[0];
+      const { value: harness, rest } = takeFlag(args, "--harness");
+      const agent = rest[0];
       if (!agent) {
         console.error("error: compose requires an agent name");
         process.exit(1);
@@ -147,6 +163,24 @@ async function main(): Promise<void> {
       for (const layer of stack) {
         const dest = await pullLayer(`local/${layer}@latest`, cfg, cache);
         console.log(`  ${layer} → ${dest}`);
+      }
+      if (harness === "opencode") {
+        // Placeholder hooks until layers declare portable hooks in Nix; demonstrates materializer path.
+        const outDir = join(root, ".agent", "harness", "opencode");
+        const plugin = materializeOpenCodeHooks(
+          [
+            {
+              id: "tool.before",
+              command: "true",
+              layer: stack[stack.length - 1] ?? agent,
+            },
+          ],
+          outDir,
+        );
+        console.log(`  OpenCode hooks → ${plugin}`);
+      } else if (harness) {
+        console.error(`error: unknown harness '${harness}' (v1 supports: opencode)`);
+        process.exit(1);
       }
       break;
     }

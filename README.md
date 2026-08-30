@@ -10,15 +10,43 @@ Three products (see [`AGENTS.md`](./AGENTS.md)):
 
 Shared Nix definitions: `modules/`, `layers/`, `agents/`.
 
+## Requirements
+
+- [Bun](https://bun.sh) ≥ 1.1
+- Optional: Nix + [devenv](https://devenv.sh) + [secretspec](https://secretspec.dev) for `kit build` / `shell` / `up`
+
 ## Quick start (kit CLI)
 
 ```bash
+bun install          # workspace: kit + runtime
+bun run kit -- help
 bun run kit -- list-layers
 bun run kit -- list-agents
 bun run kit -- inspect gitlab
-bun run kit -- stack devops
+bun run kit -- stack devops          # expands depends → base git gitlab github
+bun run kit -- pull local/gitlab@latest
+bun run kit -- compose devops
+bun run kit -- compose devops --harness opencode   # writes OpenCode hooks plugin
 bun test
 ```
 
-Architecture and decisions: [`AGENTS.md`](./AGENTS.md).  
-Plan: [`docs/superpowers/plans/2026-08-30-kit-v1-foundation.md`](./docs/superpowers/plans/2026-08-30-kit-v1-foundation.md).
+Registries: copy or edit [`kit.toml`](./kit.toml) (see [`kit.toml.example`](./kit.toml.example)). Layer refs look like `registry/name@tag` (prefer `@latest`).
+
+## Runtime (supervisor)
+
+```bash
+# TLS required — generate a local cert pair, then:
+export KIT_TLS_CERT=./certs/dev.crt
+export KIT_TLS_KEY=./certs/dev.key
+export KIT_RUNTIME_TOKEN=dev-token
+bun run runtime
+```
+
+See [`runtime/README.md`](./runtime/README.md).
+
+## Architecture
+
+- **Nix** is the source of truth for layers/agents; OCI is optional export.
+- **kit** never embeds the supervisor — it talks to **runtime** over TLS + API token.
+- Portable hooks materialize for **OpenCode** in v1 (`kit compose --harness opencode`).
+- Full decisions: [`AGENTS.md`](./AGENTS.md). Roadmap: [`docs/superpowers/roadmap.md`](./docs/superpowers/roadmap.md).
