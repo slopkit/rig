@@ -1,9 +1,12 @@
 import { join } from "node:path";
+import { readdir } from "node:fs/promises";
 import {
   highlightLayerNix,
   highlightSecrets,
+  parseDependsFromNix,
   parseStackFromNix,
 } from "./parse.ts";
+import { resolveDepends, type LayerDecl } from "./compose.ts";
 
 export async function inspectTarget(root: string, name: string): Promise<void> {
   const layerDir = join(root, "layers", name);
@@ -64,7 +67,31 @@ export async function stackOf(root: string, name: string): Promise<string[]> {
     console.error(`error: no agent '${name}'`);
     process.exit(1);
   }
-  return parseStackFromNix(await file.text());
+  const declared = parseStackFromNix(await file.text());
+  const layers = await loadLayerDecls(root);
+  // Ensure every declared stack layer exists in the map (empty depends ok).
+  for (const n of declared) {
+    layers[n] ??= { depends: [] };
+  }
+  return resolveDepends(layers, declared);
+}
+
+async function loadLayerDecls(root: string): Promise<Record<string, LayerDecl>> {
+  const layersRoot = join(root, "layers");
+  const out: Record<string, LayerDecl> = {};
+  let names: string[] = [];
+  try {
+    names = await readdir(layersRoot);
+  } catch {
+    return out;
+  }
+  for (const name of names) {
+    const nixPath = join(layersRoot, name, "default.nix");
+    const file = Bun.file(nixPath);
+    if (!(await file.exists())) continue;
+    out[name] = { depends: parseDependsFromNix(await file.text()) };
+  }
+  return out;
 }
 
 async function existsDir(path: string): Promise<boolean> {

@@ -2,10 +2,17 @@
 /**
  * kit — layered agent compositions (Nix modules + devenv + secretspec + supervisor)
  */
+import { join } from "node:path";
 import { resolveRoot } from "./lib/root.ts";
 import { listAgents, listLayers } from "./lib/catalog.ts";
 import { inspectTarget, stackOf } from "./lib/inspect.ts";
 import { runDevenv, runSecretsCheck } from "./lib/devenv.ts";
+import {
+  defaultCacheDir,
+  findKitConfig,
+  loadKitConfig,
+  pullLayer,
+} from "./lib/registry.ts";
 
 const USAGE = `kit — layered agent compositions (Nix modules + devenv + secretspec)
 
@@ -14,13 +21,15 @@ Usage:
   kit list-agents              List agent compositions
   kit inspect <name>           Show layer or agent metadata
   kit stack <agent>            Print layer stack for an agent
+  kit pull <ref>               Pull layer into cache (registry/name@tag)
+  kit compose <agent>          Resolve stack + pull local layer deps into cache
   kit build [<profile>]        Materialize .agent/ via devenv (default: devops)
   kit shell [<profile>]        Enter devenv shell with profile (default: devops)
   kit up [<profile>]           Start MCP processes for profile (default: devops)
   kit secrets <agent>          secretspec check for an agent manifest
   kit help                     Show this help
 
-See AGENTS.md for architecture. More commands (compose, pull, serve) land in v1 foundation.
+Refs prefer name@latest. Config: kit.toml (see kit.toml.example). See AGENTS.md.
 `;
 
 function pad(name: string, width = 16): string {
@@ -109,6 +118,36 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       await runSecretsCheck(root, agent);
+      break;
+    }
+    case "pull": {
+      const ref = args[0];
+      if (!ref) {
+        console.error("error: pull requires a layer ref (registry/name@tag)");
+        process.exit(1);
+      }
+      const configPath = findKitConfig(root) ?? join(root, "kit.toml");
+      const cfg = loadKitConfig(configPath);
+      const cache = process.env.KIT_CACHE_DIR ?? defaultCacheDir();
+      const dest = await pullLayer(ref, cfg, cache);
+      console.log(dest);
+      break;
+    }
+    case "compose": {
+      const agent = args[0];
+      if (!agent) {
+        console.error("error: compose requires an agent name");
+        process.exit(1);
+      }
+      const stack = await stackOf(root, agent);
+      const configPath = findKitConfig(root) ?? join(root, "kit.toml");
+      const cfg = loadKitConfig(configPath);
+      const cache = process.env.KIT_CACHE_DIR ?? defaultCacheDir();
+      console.log(`compose ${agent}: ${stack.join(" → ")}`);
+      for (const layer of stack) {
+        const dest = await pullLayer(`local/${layer}@latest`, cfg, cache);
+        console.log(`  ${layer} → ${dest}`);
+      }
       break;
     }
     case "help":

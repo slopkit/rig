@@ -12,6 +12,13 @@ export function parseStackFromNix(text: string): string[] {
   return [...inner.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 }
 
+/** Parse `depends = [ "a" "b" ];` from a layer default.nix. */
+export function parseDependsFromNix(text: string): string[] {
+  const match = text.match(/depends\s*=\s*\[\s*([^\]]*)\]/);
+  if (!match) return [];
+  return [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+}
+
 /** Lines matching MCP / skills / secretspec knobs in a layer default.nix. */
 export function highlightLayerNix(text: string): string[] {
   return text

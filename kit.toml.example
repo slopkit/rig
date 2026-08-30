@@ -1,0 +1,24 @@
+# kit — named registries
+#
+# Layer refs: registry/name@tag  (prefer name@latest; digests later)
+# Bare name@tag resolves against the `local` registry.
+#
+# Copy to kit.toml at the monorepo root (or project root) and adjust paths/URLs.
+
+[registries.local]
+# Directory of layer folders (each <name>/ with default.nix, …)
+[registries.local.layers]
+baseUrl = "./layers"
+
+# Example remote named registry (http(s) layer index + optional nix/OCI)
+# [registries.kit]
+# [registries.kit.nix]
+# cache = "https://cache.example.org/kit"
+# [registries.kit.oci]
+# repo = "ghcr.io/example/kit"
+# [registries.kit.layers]
+# baseUrl = "https://layers.example.org/kit"
+#
+# Remote pull expects:
+#   GET {baseUrl}/{name}/{tag}/manifest.json  → { "files": ["default.nix", "SKILL.md", ...] }
+#   GET {baseUrl}/{name}/{tag}/{file}
