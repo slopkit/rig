@@ -28,7 +28,8 @@ bun run runtime
 | GET | `/v1/sessions` | List |
 | GET | `/v1/sessions/:id` | By id |
 | GET | `/v1/sessions/by-name/:name` | By name |
-| GET | `/v1/sessions/:id/attach` | Attach info (TTY PTY stub) |
+| GET | `/v1/sessions/:id/attach` | Attach info (`live`, `websocketPath`) |
+| GET | `/v1/sessions/:id/attach/ws` | **WebSocket PTY** (`?access_token=` or Bearer) |
 | POST | `/v1/sessions/:id/acp` | ACP JSON-RPC (`initialize`, `session/new`, `session/prompt`, …) |
 
 ## kit client
@@ -40,7 +41,8 @@ export KIT_RUNTIME_INSECURE_TLS=1
 
 bun run kit -- sessions create --agent devops --name review-mr-42 --prompt "review"
 bun run kit -- sessions list
-bun run kit -- attach review-mr-42
+bun run kit -- attach review-mr-42                    # interactive TTY
+bun run kit -- attach review-mr-42 --script "uname -a"  # non-interactive
 ```
 
 See root `AGENTS.md`.
