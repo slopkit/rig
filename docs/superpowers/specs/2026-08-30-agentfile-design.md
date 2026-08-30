@@ -66,9 +66,9 @@ Canonical copy for agents: **`AGENTS.md`** at repo root.
 | Topic | Decision |
 |---|---|
 | Definition | Nix modules + devenv + secretspec; Nix source of truth; OCI optional export |
-| Projects | **`kit`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website) — monorepo, separate boundaries |
+| Projects | **`kit`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website, **postponed** — scaffold + `hub/AGENTS.md`) |
 | CLI | `kit` — does not embed runtime; calls runtime over TLS + token |
-| Registries | Named registries (nix +/or OCI); **remote layer fetch in v1** (core); **hub** = separate website product (own design) |
+| Registries | Named registries (nix +/or OCI); **remote layer fetch in v1** (core); **hub** website deferred (roadmap) |
 | Layers | depends, skills (local **or GitHub repo** via skills CLI model), packages, mcp, secrets, env, files, **sandbox**, hooks, … |
 | Sandbox | **Default deny**; egress allow by domain/IP/CIDR; write allow by path; **union of allows — later layers may widen** |
 | Files | Conflicts = error unless identical; **mergeable** paths (e.g. `AGENTS.md`) concat in stack order |
