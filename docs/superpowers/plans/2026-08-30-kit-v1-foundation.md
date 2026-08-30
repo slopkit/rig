@@ -2,11 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Establish the **three-project** monorepo boundary and ship **`kit` CLI** v1 foundation (compose, registry client, materialize). Scaffold **`runtime`** as a separate package (TLS API stub + `nix` backend). **`hub`** is a peer product — see hub design + hub plan (not inlined here).
+**Goal:** Establish the **three-project** monorepo boundary and ship **`kit` CLI** v1 foundation (compose, registry client, materialize). Scaffold **`runtime`** as a separate package (TLS API stub + `nix` backend). **`hub`** is postponed: directory scaffold + `hub/AGENTS.md` only (roadmap).
 
-**Architecture:** `kit` never embeds the supervisor; it calls `runtime` over TLS + API token. Shared Nix `modules/` + `layers/` + `agents/` feed kit and runtime. Hub is the human registry UX (own app, own plan).
+**Architecture:** `kit` never embeds the supervisor; it calls `runtime` over TLS + API token. Shared Nix `modules/` + `layers/` + `agents/` feed kit and runtime. Hub website is deferred (see roadmap).
 
-**Tech Stack:** Bun/TypeScript (`kit`, `runtime`), Nix/devenv/secretspec; hub = Next.js (see hub design).
+**Tech Stack:** Bun/TypeScript (`kit`, `runtime`), Nix/devenv/secretspec. Hub stack TBD when unblocked.
 
 ## Global Constraints
 

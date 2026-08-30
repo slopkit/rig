@@ -1,0 +1,4 @@
+# Hub scaffold
+
+This package root is reserved for the hub website. Implementation is **postponed**
+(see `AGENTS.md`). A real `package.json` / app framework will land with the hub plan.

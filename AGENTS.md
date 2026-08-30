@@ -22,10 +22,10 @@ kit compose/pull/push  ──►  named registries  ◄──  hub (browse/publi
          └────────►  runtime API (sessions, attach, ACP)
 ```
 
-- **Remote layer fetch** is core for **`kit`** (registry client) from day one.
-- **Hub** is a **first-class product** with its own design (`docs/superpowers/specs/2026-08-30-hub-design.md`) and plan — equal to kit and runtime, not a later bolt-on.
+- **Remote layer fetch** is core for **`kit`** (registry client) from day one (does not require hub).
+- **Hub** is a **first-class product** but **postponed**: scaffold at `hub/` with [`hub/AGENTS.md`](./hub/AGENTS.md); design draft + roadmap item — do not implement the website in current foundation work.
 - **`kit` does not embed the supervisor**; it calls **runtime** over TLS + API token (local runtime optional for debug).
-- **Hub does not run agents**; it browses/publishes registry UX and points install flows at `kit`.
+- **Hub does not run agents**; when built, it browses/publishes registry UX and points install flows at `kit`.
 
 ## Product shape (cross-cutting)
 
@@ -43,7 +43,7 @@ Prefer a **monorepo** with three project roots (shared modules alongside):
 ```
 kit/                 # CLI (Bun) — this plan’s primary focus first
 runtime/             # supervisor + backends (separate package/process)
-hub/                 # website (separate app; own plan)
+hub/                 # website (postponed; scaffold + hub/AGENTS.md)
 modules/ agent layers agents/   # shared Nix definitions + examples
 docs/superpowers/
 ```

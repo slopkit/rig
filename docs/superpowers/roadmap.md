@@ -9,24 +9,31 @@ Status key: **deferred** = planned later; **unlocked** = options under considera
 
 ## Projects & delivery
 
-Three products: **`kit`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website). See `AGENTS.md`.
+Three products: **`kit`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website). See root `AGENTS.md`.
 
 | Project | Focus | Notes |
 |---|---|---|
-| **kit** | Compose, pull/push, registry client, materialize, call runtime | Implement first |
-| **runtime** | Sessions, TLS API, backends, attach/ACP | Separate package/process |
-| **hub** | Browse/search/publish UX | Own plan; first-class product |
+| **kit** | Compose, pull/push, registry client, materialize, call runtime | Active — implement now |
+| **runtime** | Sessions, TLS API, backends, attach/ACP | Active — separate package/process |
+| **hub** | Browse/search/publish UX | **Postponed** — scaffold only (`hub/`); see below |
 
-## Registry (kit client) & hub website
+## Hub website (**deferred**)
 
-**kit:** registry **client** — named registries, pull/cache (nix and/or OCI). Remote layer fetch from day one.
+Human-facing registry site. Product boundary and purpose: [`hub/AGENTS.md`](../../hub/AGENTS.md).
+Design draft: [`specs/2026-08-30-hub-design.md`](./specs/2026-08-30-hub-design.md).
 
-**hub project** (separate plan, not “deferred forever”):
+Do **not** build the Next.js (or other) app until this item is promoted off the roadmap.
 
 - [ ] Hub website — browse/search agents & layers, docs, install one-liners.
+- [ ] Hub implementation plan under `docs/superpowers/plans/`.
+- [ ] Align hub catalog model with kit registry client entry shape.
 - [ ] Registry backend we host (auth, ACLs, publish) if not only Cachix/GHCR.
 - [ ] Signing & provenance — sigstore/cosign; nix sig keys.
 - [ ] Mirror / multi-registry sync.
+
+## Registry (kit client)
+
+**kit:** registry **client** — named registries, pull/cache (nix and/or OCI). Remote layer fetch from day one (independent of hub UI).
 
 ## Harness hook adapters (deferred)
 

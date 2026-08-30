@@ -1,15 +1,8 @@
-# Hub (website)
+# Hub
 
-**Third product** in this monorepo — peer to [`kit/`](../kit/) (CLI) and [`runtime/`](../runtime/) (supervisor).
+Third product in this monorepo: the **kit registry website**.
 
-Human-facing registry: browse, search, publish, install one-liners for layers and agents.
+**Status: postponed** — directory scaffold only. See [`AGENTS.md`](./AGENTS.md) for purpose and boundaries.
 
-| This project does | This project does not |
-|---|---|
-| Catalog UX + install copy | Run agent sessions |
-| Talk to registry indexes | Embed Firecracker / Nix supervisor |
-| Own its deployable web app | Live inside the `kit` binary |
-
-Design: [`docs/superpowers/specs/2026-08-30-hub-design.md`](../docs/superpowers/specs/2026-08-30-hub-design.md).
-
-App scaffold lands after that design is approved and the hub implementation plan is written. Until then this directory marks the product boundary.
+Design (for when work resumes): [`docs/superpowers/specs/2026-08-30-hub-design.md`](../docs/superpowers/specs/2026-08-30-hub-design.md).  
+Roadmap: [`docs/superpowers/roadmap.md`](../docs/superpowers/roadmap.md).

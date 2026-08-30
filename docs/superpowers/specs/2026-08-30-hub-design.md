@@ -1,5 +1,8 @@
 # Hub — kit registry website
 
+> **Status: postponed.** Scaffold only under `hub/` (see [`hub/AGENTS.md`](../../../hub/AGENTS.md)).
+> Tracked on [`roadmap.md`](../roadmap.md). Do not implement until promoted off the roadmap.
+
 ## Problem
 
 `kit` can pull/push layers and agents against named registries. Humans still need a

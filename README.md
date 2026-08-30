@@ -6,7 +6,7 @@ Three products (see [`AGENTS.md`](./AGENTS.md)):
 |---|---|---|
 | **kit** | [`kit/`](./kit/) | CLI — compose, pull/push, materialize, call runtime |
 | **runtime** | [`runtime/`](./runtime/) | Supervisor + backends (`firecracker`, `nix`, …) |
-| **hub** | [`hub/`](./hub/) | Website — browse/publish (own plan) |
+| **hub** | [`hub/`](./hub/) | Website — **postponed** (scaffold; see [`hub/AGENTS.md`](./hub/AGENTS.md)) |
 
 Shared Nix definitions: `modules/`, `layers/`, `agents/`.
 
