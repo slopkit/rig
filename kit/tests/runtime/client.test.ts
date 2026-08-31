@@ -25,12 +25,17 @@ describe("generateDevCerts", () => {
 
 describe("RuntimeClient", () => {
   test("builds authorized requests against a mock fetch", async () => {
-    const calls: { url: string; auth?: string | null }[] = [];
+    const calls: { url: string; auth?: string | null; method?: string; body?: unknown }[] = [];
     const original = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const headers = new Headers(init?.headers);
-      calls.push({ url, auth: headers.get("authorization") });
+      calls.push({
+        url,
+        auth: headers.get("authorization"),
+        method: init?.method,
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : init?.body,
+      });
       return new Response(
         JSON.stringify({
           id: "abc",
@@ -50,10 +55,22 @@ describe("RuntimeClient", () => {
         token: "secret",
         insecureTls: true,
       });
-      const s = await client.createSession({ agent: "devops", name: "n1", work: { prompt: "hi" } });
+      const s = await client.createSession({
+        agent: "devops",
+        name: "n1",
+        work: { prompt: "hi" },
+        workdir: { kind: "clone", url: "https://example.com/repo.git", ref: "main" },
+      });
       expect(s.id).toBe("abc");
       expect(calls[0].url).toBe("https://runtime.example/v1/sessions");
       expect(calls[0].auth).toBe("Bearer secret");
+      expect(calls[0].method).toBe("POST");
+      expect(calls[0].body).toEqual({
+        agent: "devops",
+        name: "n1",
+        work: { prompt: "hi" },
+        workdir: { kind: "clone", url: "https://example.com/repo.git", ref: "main" },
+      });
     } finally {
       globalThis.fetch = original;
     }

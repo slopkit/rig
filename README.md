@@ -14,7 +14,7 @@ Shared Nix: **separate flakes** — engine `modules/agent`, each `layers/*`, eac
 
 - [Bun](https://bun.sh) ≥ 1.1
 - [Nix](https://nixos.org) with flakes (composition / `kit compose`)
-- Optional: [devenv](https://devenv.sh) + [secretspec](https://secretspec.dev) for `kit build` / `shell` / `up`
+- Optional: [devenv](https://devenv.sh) + [secretspec](https://secretspec.dev) for `kit build` / `devenv` / `up`
 
 ## Quick start (kit CLI)
 
@@ -40,9 +40,9 @@ bun run kit -- compose unslop-sample --harness opencode
 export DEEPSEEK_API_KEY=sk-...   # required
 bash scripts/run-unslop-sample.sh
 
-# devenv shell for an agent profile (layer packages on PATH)
-bun run kit -- shell unslop          # alias → unslop-sample
-bun run kit -- shell unslop-sample
+# Host devenv shell for an agent profile (layer packages on PATH)
+bun run kit -- devenv unslop          # alias → unslop-sample
+bun run kit -- devenv unslop-sample
 ```
 
 `test:nix` runs `nix flake check` — agent packages and checks must not need the Bun tree.
@@ -54,8 +54,14 @@ runtime if needed. Connection details go to `$XDG_CONFIG_HOME/kit/runtime.json`
 (default `~/.config/kit/runtime.json`):
 
 ```bash
-bun run kit -- sessions create --agent unslop-sample --name unslop --prompt "hello"
+# Choose one workdir mode; clone also accepts --workdir-ref <ref>.
+bun run kit -- sessions create --agent unslop-sample --name unslop \
+  --workdir-host "$PWD" --prompt "hello"
+# Alternatives:
+#   --workdir-clone https://example.com/project.git --workdir-ref main
+#   --workdir-persistent unslop-project
 bun run kit -- sessions list
+bun run kit -- shell unslop
 bun run kit -- attach unslop
 
 # optional: foreground supervisor

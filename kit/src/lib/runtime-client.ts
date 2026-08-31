@@ -5,6 +5,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+export type WorkdirSpec =
+  | { kind: "host"; path: string }
+  | { kind: "clone"; url: string; ref?: string }
+  | { kind: "persistent"; name: string };
+
 export type RuntimeSession = {
   id: string;
   name?: string;
@@ -14,6 +19,12 @@ export type RuntimeSession = {
   attachUrl?: string;
   acpUrl?: string;
   work?: { prompt?: string; event?: unknown };
+  workdir?: WorkdirSpec;
+  fs?: {
+    homeDir: string;
+    workdirHostPath: string;
+    rootStorePath: string;
+  };
 };
 
 export type RuntimeClientOptions = {
@@ -115,6 +126,7 @@ export class RuntimeClient {
     agent: string;
     backend?: "nix" | "firecracker";
     work?: { prompt?: string };
+    workdir?: WorkdirSpec;
   }): Promise<RuntimeSession> {
     const res = await this.request("/v1/sessions", {
       method: "POST",

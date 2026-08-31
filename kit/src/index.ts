@@ -14,7 +14,7 @@ import {
   pullLayer,
   pushLayer,
 } from "./lib/registry.ts";
-import { runtimeFromEnv } from "./lib/runtime-client.ts";
+import { runtimeFromEnv, type WorkdirSpec } from "./lib/runtime-client.ts";
 
 const USAGE = `kit — layered agent compositions (Nix modules + devenv + secretspec)
 
@@ -28,6 +28,8 @@ Usage:
   kit compose <agent> [--harness opencode]
                                nix build .#agents-<agent>[-opencode] -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
+                      [--workdir-host <path> | --workdir-clone <url> |
+                       --workdir-persistent <name>] [--workdir-ref <ref>]
                                Auto-starts kit serve in the background if needed
   kit sessions list            List sessions on runtime
   kit sessions get <name|id>   Show a session
@@ -35,7 +37,8 @@ Usage:
   kit attach <name|id> [--script 'cmd;…'] [--supervisor URL]
                                Attach to session PTY over WSS (interactive TTY)
   kit build [<profile>]        Materialize .agent/ via devenv (default: devops)
-  kit shell [<profile>]        Enter devenv shell with profile (default: devops)
+  kit shell <name|id>          Enter a session shell in its root and workdir
+  kit devenv [<profile>]       Enter host devenv shell with profile (default: devops)
   kit up [<profile>]           Start MCP processes for profile (default: devops)
   kit secrets <agent>          secretspec check for an agent manifest
   kit serve [--port N]         Start local runtime in the foreground (TLS + token=dev)
@@ -122,6 +125,19 @@ async function main(): Promise<void> {
       break;
     }
     case "shell": {
+      const id = args[0];
+      if (!id) {
+        console.error("error: kit shell requires a session name or id");
+        process.exit(1);
+      }
+      const { ensureRuntimeBackground } = await import("./lib/serve.ts");
+      await ensureRuntimeBackground({ root });
+      const session = await runtimeFromEnv().get(id);
+      const { enterSessionShell } = await import("./lib/session-shell.ts");
+      await enterSessionShell(session);
+      break;
+    }
+    case "devenv": {
       const profile = args[0] ?? "devops";
       await runDevenv(
         root,
@@ -340,9 +356,37 @@ async function handleSessions(args: string[]): Promise<void> {
       const name = takeFlag(agent.rest, "--name");
       const backend = takeFlag(name.rest, "--backend");
       const prompt = takeFlag(backend.rest, "--prompt");
+      const host = takeFlag(prompt.rest, "--workdir-host");
+      const clone = takeFlag(host.rest, "--workdir-clone");
+      const persistent = takeFlag(clone.rest, "--workdir-persistent");
+      const ref = takeFlag(persistent.rest, "--workdir-ref");
       if (!agent.value) {
         console.error("error: sessions create requires --agent");
         process.exit(1);
+      }
+      const workdirKinds = [host.value, clone.value, persistent.value].filter(
+        (value): value is string => value !== undefined,
+      );
+      if (workdirKinds.length > 1) {
+        console.error(
+          "error: sessions create accepts exactly one of --workdir-host, --workdir-clone, or --workdir-persistent",
+        );
+        process.exit(1);
+      }
+      if (ref.value && !clone.value) {
+        console.error("error: --workdir-ref requires --workdir-clone");
+        process.exit(1);
+      }
+      let workdir: WorkdirSpec | undefined;
+      if (host.value) workdir = { kind: "host", path: host.value };
+      else if (clone.value) {
+        workdir = {
+          kind: "clone",
+          url: clone.value,
+          ...(ref.value ? { ref: ref.value } : {}),
+        };
+      } else if (persistent.value) {
+        workdir = { kind: "persistent", name: persistent.value };
       }
       const session = await withRuntime(() =>
         client.createSession({
@@ -350,6 +394,7 @@ async function handleSessions(args: string[]): Promise<void> {
           name: name.value,
           backend: (backend.value as "nix" | "firecracker" | undefined) ?? "nix",
           work: prompt.value ? { prompt: prompt.value } : undefined,
+          workdir,
         }),
       );
       console.log(JSON.stringify(session, null, 2));

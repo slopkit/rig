@@ -1,0 +1,114 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import {
+  enterSessionShell,
+  sessionShellArgs,
+} from "../../src/lib/session-shell.ts";
+
+const previousKitBwrap = process.env.KIT_BWRAP;
+const CLI = join(import.meta.dir, "../../src/index.ts");
+
+afterEach(() => {
+  if (previousKitBwrap === undefined) delete process.env.KIT_BWRAP;
+  else process.env.KIT_BWRAP = previousKitBwrap;
+});
+
+describe("session shell", () => {
+  test("usage distinguishes session shell from host devenv", () => {
+    const result = Bun.spawnSync(["bun", "run", CLI, "help"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    expect(result.exitCode).toBe(0);
+    const output = result.stdout.toString();
+    expect(output).toContain("kit shell <name|id>");
+    expect(output).toContain("kit devenv [<profile>]");
+    expect(output).not.toContain("kit shell [<profile>]");
+  });
+
+  test("requires a session name before starting the runtime", () => {
+    const result = Bun.spawnSync(["bun", "run", CLI, "shell"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.toString()).toContain(
+      "error: kit shell requires a session name or id",
+    );
+  });
+
+  test("builds interactive bash argv from the runtime session filesystem", () => {
+    process.env.KIT_BWRAP = "/custom/bin/bwrap";
+
+    expect(
+      sessionShellArgs({
+        id: "s1",
+        agent: "devops",
+        backend: "nix",
+        status: "running",
+        fs: {
+          rootStorePath: "/nix/store/abc-root",
+          homeDir: "/data/sessions/s1/home",
+          workdirHostPath: "/host/project",
+        },
+      }),
+    ).toEqual([
+      "/custom/bin/bwrap",
+      "--ro-bind",
+      "/nix/store/abc-root",
+      "/",
+      "--dir",
+      "/home",
+      "--dir",
+      "/home/agent",
+      "--dir",
+      "/tmp",
+      "--dir",
+      "/dev",
+      "--dir",
+      "/proc",
+      "--dir",
+      "/nix",
+      "--dir",
+      "/nix/store",
+      "--ro-bind",
+      "/nix/store",
+      "/nix/store",
+      "--bind",
+      "/data/sessions/s1/home",
+      "/home/agent",
+      "--dir",
+      "/home/agent/workdir",
+      "--bind",
+      "/host/project",
+      "/home/agent/workdir",
+      "--dev",
+      "/dev",
+      "--proc",
+      "/proc",
+      "--chdir",
+      "/home/agent/workdir",
+      "--setenv",
+      "HOME",
+      "/home/agent",
+      "--setenv",
+      "PATH",
+      "/bin:/usr/bin",
+      "/bin/bash",
+      "-i",
+    ]);
+  });
+
+  test("rejects sessions without a prepared filesystem", async () => {
+    expect(
+      enterSessionShell({
+        id: "legacy",
+        agent: "devops",
+        backend: "nix",
+        status: "running",
+      }),
+    ).rejects.toThrow("session legacy has no prepared filesystem");
+  });
+});
