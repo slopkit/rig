@@ -1,6 +1,9 @@
 import { existsSync } from "node:fs";
 import type { SessionStore } from "../sessions.ts";
-import type { WorkdirSpec } from "../session-fs.ts";
+import {
+  parseWorkdirSpec,
+  type WorkdirSpec,
+} from "../session-fs.ts";
 import {
   handleAcpRequest,
   type AcpBridge,
@@ -22,24 +25,40 @@ export type HandlerSet = {
 
 export async function createSession(
   store: SessionStore,
-  body: CreateSessionBody,
+  body: unknown,
   set: HandlerSet,
 ) {
-  if (!body?.agent) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
     set.status = 400;
     return { error: "agent is required" };
   }
-  if (body.workdir?.kind === "host" && !existsSync(body.workdir.path)) {
+
+  const candidate = body as Record<string, unknown>;
+  if (typeof candidate.agent !== "string" || !candidate.agent) {
     set.status = 400;
-    return { error: `host workdir does not exist: ${body.workdir.path}` };
+    return { error: "agent is required" };
   }
+
+  const workdir = candidate.workdir === undefined
+    ? undefined
+    : parseWorkdirSpec(candidate.workdir);
+  if (candidate.workdir !== undefined && !workdir) {
+    set.status = 400;
+    return { error: "invalid workdir" };
+  }
+
+  if (workdir?.kind === "host" && !existsSync(workdir.path)) {
+    set.status = 400;
+    return { error: `host workdir does not exist: ${workdir.path}` };
+  }
+
   try {
     const session = await store.create({
-      name: body.name,
-      agent: body.agent,
-      backend: body.backend,
-      work: body.work,
-      workdir: body.workdir,
+      name: candidate.name as CreateSessionBody["name"],
+      agent: candidate.agent,
+      backend: candidate.backend as CreateSessionBody["backend"],
+      work: candidate.work as CreateSessionBody["work"],
+      workdir,
     });
     set.status = 201;
     return session;

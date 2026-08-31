@@ -12,7 +12,6 @@ import {
   stopSession,
   deleteSession,
   suspendSession,
-  type CreateSessionBody,
 } from "../handlers/sessions.ts";
 
 /** Authenticated `/v1` session HTTP routes. */
@@ -20,7 +19,7 @@ export function sessionRoutes(deps: RuntimeDeps) {
   return new Elysia({ name: "sessions", prefix: "/v1" })
     .onBeforeHandle(({ request, set }) => bearerGuard(request, deps.token, set))
     .post("/sessions", async ({ body, set }) =>
-      createSession(deps.store, body as CreateSessionBody, set),
+      createSession(deps.store, body, set),
     )
     .get("/sessions", () => listSessions(deps.store))
     .get("/sessions/by-name/:name", ({ params, set }) =>
