@@ -18,6 +18,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
   ssh-keygen -t ed25519 -N "" -f "$KEY_DIR/id_ed25519" -C "kit-unslop-sample" >/dev/null
   {
     echo "# Local secrets for unslop-sample (do not commit)"
+    echo "# Exported env vars win over values in this file."
     echo "DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}"
     echo "GIT_SSH_PRIVATE_KEY<<KIT_SSH_EOF"
     cat "$KEY_DIR/id_ed25519"
@@ -27,7 +28,18 @@ if [[ ! -f "$ENV_FILE" ]]; then
   echo "    public key → $KEY_DIR/id_ed25519.pub"
 fi
 
-# Load dotenv-style + bash heredoc vars without breaking on PEM newlines.
+# Load dotenv-style + bash heredoc vars. Already-exported non-empty values win
+# (so `export DEEPSEEK_API_KEY=…` is not clobbered by an empty line in the file).
+set_from_file() {
+  local var="$1" val="$2"
+  local cur="${!var-}"
+  if [[ -n "$cur" ]]; then
+    return 0
+  fi
+  printf -v "$var" '%s' "$val"
+  export "$var"
+}
+
 while IFS= read -r line || [[ -n "$line" ]]; do
   [[ -z "$line" || "$line" =~ ^# ]] && continue
   if [[ "$line" == *'<<'* ]]; then
@@ -38,30 +50,29 @@ while IFS= read -r line || [[ -n "$line" ]]; do
       [[ "$hline" == "$end" ]] && break
       body+="$hline"$'\n'
     done
-    printf -v "$var" '%s' "$body"
-    export "$var"
+    set_from_file "$var" "$body"
   elif [[ "$line" == *=* ]]; then
     var="${line%%=*}"
     val="${line#*=}"
-    # strip optional surrounding quotes
     val="${val#\"}"
     val="${val%\"}"
-    printf -v "$var" '%s' "$val"
-    export "$var"
+    set_from_file "$var" "$val"
   fi
 done < "$ENV_FILE"
 
 if [[ -z "${DEEPSEEK_API_KEY:-}" || "${DEEPSEEK_API_KEY}" == sk-PLACEHOLDER* ]]; then
   echo "error: DEEPSEEK_API_KEY is missing or still a placeholder." >&2
-  echo "  export DEEPSEEK_API_KEY=sk-... and re-run, or edit $ENV_FILE" >&2
+  echo "  export DEEPSEEK_API_KEY=sk-... && bash scripts/run-unslop-sample.sh" >&2
+  echo "  or put the key in $ENV_FILE" >&2
   exit 1
 fi
 if [[ -z "${GIT_SSH_PRIVATE_KEY:-}" ]]; then
-  echo "error: GIT_SSH_PRIVATE_KEY is empty in $ENV_FILE" >&2
+  echo "error: GIT_SSH_PRIVATE_KEY is empty (export it or set it in $ENV_FILE)." >&2
   exit 1
 fi
 export DEEPSEEK_API_KEY GIT_SSH_PRIVATE_KEY
 
+echo "==> secrets: DEEPSEEK_API_KEY set (${#DEEPSEEK_API_KEY} chars), GIT_SSH_PRIVATE_KEY set"
 echo "==> SSH setup from secret"
 eval "$(bash "$AGENT_OUT/bin/kit-ssh-setup" | tail -n 2)"
 
