@@ -7,6 +7,9 @@ import { bwrapEnterArgs } from "../src/bwrap.ts";
 
 describe("bwrapEnterArgs", () => {
   test("builds argv with session root binds and command", () => {
+    const previousKitBwrap = process.env.KIT_BWRAP;
+    process.env.KIT_BWRAP = "/custom/bin/bwrap";
+
     const argv = bwrapEnterArgs({
       rootStorePath: "/nix/store/abc-root",
       homeDir: "/data/sessions/s1/home",
@@ -14,45 +17,67 @@ describe("bwrapEnterArgs", () => {
       command: ["/bin/bash", "-i"],
     });
 
-    expect(argv[0]).toBe("bwrap");
-    expect(argv).toEqual([
-      "bwrap",
-      "--ro-bind",
-      "/nix/store/abc-root",
-      "/",
-      "--bind",
-      "/data/sessions/s1/home",
-      "/home/agent",
-      "--bind",
-      "/host/project",
-      "/home/agent/workdir",
-      "--dev",
-      "/dev",
-      "--proc",
-      "/proc",
-      "--chdir",
-      "/home/agent/workdir",
-      "--setenv",
-      "HOME",
-      "/home/agent",
-      "--setenv",
-      "PATH",
-      "/bin:/usr/bin",
-      "/bin/bash",
-      "-i",
-    ]);
+    try {
+      expect(argv).toEqual([
+        "/custom/bin/bwrap",
+        "--ro-bind",
+        "/nix/store/abc-root",
+        "/",
+        "--dir",
+        "/home",
+        "--dir",
+        "/home/agent",
+        "--dir",
+        "/tmp",
+        "--dir",
+        "/dev",
+        "--dir",
+        "/proc",
+        "--dir",
+        "/nix",
+        "--dir",
+        "/nix/store",
+        "--ro-bind",
+        "/nix/store",
+        "/nix/store",
+        "--bind",
+        "/data/sessions/s1/home",
+        "/home/agent",
+        "--dir",
+        "/home/agent/workdir",
+        "--bind",
+        "/host/project",
+        "/home/agent/workdir",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--chdir",
+        "/home/agent/workdir",
+        "--setenv",
+        "HOME",
+        "/home/agent",
+        "--setenv",
+        "PATH",
+        "/bin:/usr/bin",
+        "/bin/bash",
+        "-i",
+      ]);
+    } finally {
+      if (previousKitBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousKitBwrap;
+    }
   });
 
   test("integration: HOME and pwd inside bwrap when available", () => {
-    const bwrap = Bun.which("bwrap");
+    const bwrap = process.env.KIT_BWRAP || Bun.which("bwrap");
     if (!bwrap) return;
 
-    const root = Bun.which("bash")?.replace(/\/bin\/bash$/, "") ?? "/";
     const home = mkdtempSync(join(tmpdir(), "kit-bwrap-home-"));
     const workdir = mkdtempSync(join(tmpdir(), "kit-bwrap-wd-"));
 
     const argv = bwrapEnterArgs({
-      rootStorePath: root,
+      rootStorePath: "/",
       homeDir: home,
       workdirHostPath: workdir,
       command: ["/bin/bash", "-c", "echo $HOME; pwd"],

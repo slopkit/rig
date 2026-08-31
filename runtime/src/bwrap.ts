@@ -5,14 +5,35 @@ export function bwrapEnterArgs(opts: {
   command: string[];
   clearEnv?: boolean;
 }): string[] {
+  const bwrap = process.env.KIT_BWRAP || Bun.which("bwrap") || "bwrap";
+
   return [
-    "bwrap",
+    bwrap,
     "--ro-bind",
     opts.rootStorePath,
     "/",
+    "--dir",
+    "/home",
+    "--dir",
+    "/home/agent",
+    "--dir",
+    "/tmp",
+    "--dir",
+    "/dev",
+    "--dir",
+    "/proc",
+    "--dir",
+    "/nix",
+    "--dir",
+    "/nix/store",
+    "--ro-bind",
+    "/nix/store",
+    "/nix/store",
     "--bind",
     opts.homeDir,
     "/home/agent",
+    "--dir",
+    "/home/agent/workdir",
     "--bind",
     opts.workdirHostPath,
     "/home/agent/workdir",

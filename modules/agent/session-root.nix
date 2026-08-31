@@ -11,9 +11,24 @@
 let
   stackLayers = map (n: agent.layers.${n}) agent.stack;
   allPackages = lib.unique (lib.concatMap (l: l.packages) stackLayers);
+  rootEnv = pkgs.buildEnv {
+    name = "kit-agent-${agent.name}-root-env";
+    paths = allPackages ++ [
+      pkgs.bashInteractive
+      pkgs.coreutils
+      pkgs.bubblewrap
+      pkgs.util-linux
+    ];
+    pathsToLink = [ "/bin" "/usr" "/lib" "/etc" ];
+  };
 in
-pkgs.buildEnv {
-  name = "kit-agent-${agent.name}-root";
-  paths = allPackages ++ [ pkgs.bashInteractive pkgs.coreutils pkgs.bubblewrap ];
-  pathsToLink = [ "/bin" "/usr" "/lib" "/etc" ];
-}
+pkgs.runCommand "kit-agent-${agent.name}-root" { } ''
+  mkdir -p "$out"
+  cp -a ${rootEnv}/. "$out/"
+  mkdir -p \
+    "$out/home/agent" \
+    "$out/tmp" \
+    "$out/dev" \
+    "$out/proc" \
+    "$out/nix/store"
+  ''
