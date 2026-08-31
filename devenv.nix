@@ -5,6 +5,7 @@
     ./modules/agent
     ./layers/base
     ./layers/shell
+    ./layers/shell/devenv.nix
     ./layers/git
     ./layers/git-ssh
     ./layers/gitlab

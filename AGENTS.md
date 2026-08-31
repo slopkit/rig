@@ -170,7 +170,7 @@ Layers are the unit of composition. Agents are ordered stacks. Later layers over
 
 ### Capabilities
 
-`depends`, `skills`, `packages` (Nix pkgs → devenv PATH and materialize `.agent/packages` + `runtime.json` `path` for `kit attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported — use `packages`/`scripts` to avoid config↔imports recursion). The `shell` layer contributes `bashInteractive` via `packages` (no separate shell field).
+`depends`, `skills`, `packages` (Nix pkgs → devenv PATH, session root, and materialize `.agent/packages` + `runtime.json` `path` for `kit attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`; other devenv options (`languages.*`, etc.) live in a layer's `devenv.nix` with `config = lib.mkIf config.agent.layers.<name>.enable { … }`, imported only from root `devenv.nix` (static import — never `imports = config.…`). The `shell` layer contributes `bashInteractive` + `python311` on `packages` and demonstrates `languages.python` via `mkIf` in `layers/shell/devenv.nix`.
 
 ### Skills
 

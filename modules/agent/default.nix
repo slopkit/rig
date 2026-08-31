@@ -2,6 +2,11 @@
 #
 # Eval/materialize live in the kit engine flake (`./lib.nix`, `./materialize.nix`).
 # Do not reimplement those in TypeScript (see root AGENTS.md / flake ADR).
+#
+# Layer `packages` / `scripts` are unioned here when a layer is enabled.
+# Other devenv options (languages.*, env, processes, …) come from each layer
+# file's top-level `config = lib.mkIf config.agent.layers.<name>.enable { … }`
+# (static imports in devenv.nix — never `imports = config.…`).
 { lib, config, pkgs, ... }:
 let
   cfg = config.agent;

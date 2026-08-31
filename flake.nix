@@ -180,6 +180,7 @@
           } ''
             set -euo pipefail
             [ -e "$root/bin/bash" ] || [ -e "$root/usr/bin/bash" ]
+            [ -e "$root/bin/python3" ] || [ -e "$root/usr/bin/python3" ]
             touch "$out"
           '';
 

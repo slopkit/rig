@@ -152,11 +152,15 @@
       description = ''
         Nix packages contributed by this layer. Used for:
         - devenv PATH when the layer is enabled
+        - session root (`session-root.nix`): unioned into the FHS-ish bwrap `/`
         - materialize: unioned into `.agent/packages` + `runtime.json` `path`
           so `kit attach` PTY gets the same tools (include bashInteractive for
           a store-backed attach shell).
         Collected in modules/agent (not via conditional imports — that causes
         infinite recursion with config-dependent imports).
+
+        Language/toolchain modules (e.g. `languages.python`) must also list
+        their binaries here until session-root reads devenv-eval `config.packages`.
       '';
     };
 
@@ -176,8 +180,25 @@
       default = { };
       description = ''
         Escape hatch: extra devenv module. Not auto-imported (would recurse on
-        config). Prefer `packages` / `scripts` / first-class options.
+        config). Prefer top-level `config = lib.mkIf …` in the layer file.
       '';
     };
   };
+
+  # Layer files contribute devenv options via a sibling `devenv.nix` (or `config`
+  # in the layer module when only imported from devenv). Never dynamic imports:
+  #
+  #   # layers/mylayer/devenv.nix — imported only from root devenv.nix
+  #   { config, lib, ... }:
+  #   {
+  #     config = lib.mkIf config.agent.layers.mylayer.enable {
+  #       languages.python.enable = true;
+  #       languages.python.version = "3.11";
+  #     };
+  #   }
+  #
+  # Put binaries on `agent.layers.<name>.packages` for session-root / materialize.
+  # kit `evalKit` imports `default.nix` only (no devenv option schema). Static
+  # import in devenv.nix; never `imports = lib.mkIf …` or `imports = config.…`.
+  # First-class `packages` / `scripts` are unioned in modules/agent/default.nix.
 }
