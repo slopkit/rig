@@ -12,10 +12,11 @@ import {
 } from "../src/handlers/sessions.ts";
 import { authorizeAttachUpgrade } from "../src/handlers/attach-ws.ts";
 import { healthz } from "../src/handlers/health.ts";
+import { createTestNixBackend } from "./test-backends.ts";
 
 describe("handlers/sessions", () => {
   test("createSession + list + suspend/resume", async () => {
-    const store = new SessionStore();
+    const store = new SessionStore({ nix: createTestNixBackend() });
     const set = { status: 200 };
     const created = await createSession(
       store,
@@ -45,7 +46,7 @@ describe("handlers/sessions", () => {
   });
 
   test("getAttachInfo resolves by name; live from status", async () => {
-    const store = new SessionStore();
+    const store = new SessionStore({ nix: createTestNixBackend() });
     const created = (await createSession(
       store,
       { name: "attach-me", agent: "devops", backend: "nix" },
@@ -76,7 +77,7 @@ describe("handlers/sessions", () => {
   });
 
   test("authorizeAttachUpgrade resolves session by name", async () => {
-    const store = new SessionStore();
+    const store = new SessionStore({ nix: createTestNixBackend() });
     await createSession(
       store,
       { name: "by-name", agent: "devops", backend: "nix" },
@@ -92,7 +93,7 @@ describe("handlers/sessions", () => {
   });
 
   test("postAcp initialize", async () => {
-    const store = new SessionStore();
+    const store = new SessionStore({ nix: createTestNixBackend() });
     const acp = createAcpBridge();
     const set = { status: 200 };
     const session = (await createSession(

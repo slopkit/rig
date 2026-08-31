@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { SessionStore } from "../src/sessions.ts";
+import { createTestNixBackend } from "./test-backends.ts";
 
 describe("SessionStore suspend/resume", () => {
   test("nix suspend goes idle; resume returns running", async () => {
-    const store = new SessionStore();
+    const store = new SessionStore({ nix: createTestNixBackend() });
     const s = await store.create({ name: "n1", agent: "devops", backend: "nix" });
     const suspended = await store.suspend(s.id);
     expect(suspended.status).toBe("idle");

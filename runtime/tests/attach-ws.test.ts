@@ -24,6 +24,7 @@ describe("attach websocket", () => {
         KIT_TLS_KEY: KEY,
         KIT_RUNTIME_TOKEN: TOKEN,
         KIT_RUNTIME_PORT: String(PORT),
+        KIT_DATA_DIR: join(DIR, "data"),
       },
       stdout: "pipe",
       stderr: "pipe",
@@ -51,7 +52,11 @@ describe("attach websocket", () => {
         authorization: `Bearer ${TOKEN}`,
         "content-type": "application/json",
       },
-      body: JSON.stringify({ name: "attach-demo", agent: "devops", backend: "nix" }),
+      body: JSON.stringify({
+        name: "attach-demo",
+        agent: "unslop-sample",
+        backend: "nix",
+      }),
       tls: { rejectUnauthorized: false },
     });
     expect(created.status).toBe(201);

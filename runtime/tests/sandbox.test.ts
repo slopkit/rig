@@ -11,6 +11,8 @@ describe("applySandboxPolicy", () => {
   beforeAll(() => {
     rmSync(ROOT, { recursive: true, force: true });
     mkdirSync(join(ROOT, ".agent"), { recursive: true });
+    mkdirSync(join(ROOT, "outputs", "materialize"), { recursive: true });
+    mkdirSync(join(ROOT, "outputs", "root"), { recursive: true });
     writeFileSync(
       join(ROOT, ".agent", "sandbox.enforce.json"),
       JSON.stringify({
@@ -39,7 +41,13 @@ describe("applySandboxPolicy", () => {
   });
 
   test("nix create attaches sandbox summary", async () => {
-    const backend = createNixBackend(ROOT);
+    const backend = createNixBackend({
+      workspaceRoot: ROOT,
+      resolveOutputs: async () => ({
+        materialize: join(ROOT, "outputs", "materialize"),
+        root: join(ROOT, "outputs", "root"),
+      }),
+    });
     const session = await backend.create({
       id: "s1",
       agent: "devops",

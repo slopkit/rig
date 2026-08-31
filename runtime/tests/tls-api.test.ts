@@ -26,6 +26,7 @@ describe("runtime TLS API", () => {
           KIT_TLS_KEY: KEY,
           KIT_RUNTIME_TOKEN: TOKEN,
           KIT_RUNTIME_PORT: String(PORT),
+          KIT_DATA_DIR: join(DIR, "data"),
         },
         stdout: "pipe",
         stderr: "pipe",
@@ -59,7 +60,7 @@ describe("runtime TLS API", () => {
       headers,
       body: JSON.stringify({
         name: "tls-smoke",
-        agent: "devops",
+        agent: "unslop-sample",
         backend: "nix",
         work: { prompt: "hello" },
       }),

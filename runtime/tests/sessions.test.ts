@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { SessionStore } from "../src/sessions.ts";
+import { createTestNixBackend } from "./test-backends.ts";
 
 describe("SessionStore", () => {
   test("create with name and work; lookup by name", async () => {
-    const store = new SessionStore();
+    const store = new SessionStore({ nix: createTestNixBackend() });
     const s = await store.create({
       name: "review-mr-42",
       agent: "devops",
@@ -16,7 +17,7 @@ describe("SessionStore", () => {
   });
 
   test("duplicate names fail", async () => {
-    const store = new SessionStore();
+    const store = new SessionStore({ nix: createTestNixBackend() });
     await store.create({ name: "x", agent: "devops", backend: "nix" });
     await expect(
       store.create({ name: "x", agent: "devops", backend: "nix" }),
@@ -53,7 +54,7 @@ describe("SessionStore", () => {
   });
 
   test("delete removes session", async () => {
-    const store = new SessionStore();
+    const store = new SessionStore({ nix: createTestNixBackend() });
     const s = await store.create({ name: "gone", agent: "devops", backend: "nix" });
     await store.delete(s.id);
     expect(store.get(s.id)).toBeUndefined();
