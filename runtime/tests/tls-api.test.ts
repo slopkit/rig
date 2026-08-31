@@ -114,6 +114,7 @@ describe("runtime TLS API", () => {
 
     proc.kill();
     await proc.exited;
+    await $`chmod -R u+w ${join(DIR, "data")}`.quiet();
     rmSync(DIR, { recursive: true, force: true });
   }, 20000);
 });
