@@ -49,3 +49,18 @@ sandbox.
   root, and the root does not contain `script`. The attach wiring is covered
   with injected argv validation, but an actual generated-root attach needs
   those Task 2/4 filesystem/runtime gaps fixed before it can work end to end.
+
+## Critical finding resolution (2026-08-31)
+
+- `bwrapEnterArgs` now resolves `KIT_BWRAP`, then `Bun.which("bwrap")`, creates
+  required mount-point directories in argv order, and exposes `/nix/store`.
+- The generated root now includes `util-linux` plus placeholders for
+  `/home/agent`, `/tmp`, `/dev`, `/proc`, and `/nix/store`.
+- `nix build .#agents-unslop-sample-root --print-out-paths --no-link`:
+  `/nix/store/msbpkmkivc2q47vzr1vzxlzjvpb4lfjf-kit-agent-unslop-sample-root`.
+- Requested focused suite: 6 pass, 0 fail.
+- Real bubblewrap smoke against that root: 2 pass, 0 fail. The active
+  integration assertion ran `echo "$HOME"; pwd; command -v script; test -f
+  "$HOME/stack.json"` and verified `/home/agent`, `/home/agent/workdir`, and
+  `/bin/script`.
+- Commits: `2f986b2`, `9e9331e`, `674d1a1`.
