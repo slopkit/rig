@@ -109,8 +109,11 @@
       packages = forAllSystems (system: {
         agents-devops = agentDevops.packages.${system}.default;
         agents-devops-opencode = agentDevops.packages.${system}.opencode;
+        agents-devops-root = agentDevops.packages.${system}.root;
         agents-gitlab-only = agentGitlabOnly.packages.${system}.default;
+        agents-gitlab-only-root = agentGitlabOnly.packages.${system}.root;
         agents-github-skill-demo = agentGithubSkill.packages.${system}.default;
+        agents-github-skill-demo-root = agentGithubSkill.packages.${system}.root;
         agents-unslop-sample = agentUnslop.packages.${system}.default;
         agents-unslop-sample-opencode = agentUnslop.packages.${system}.opencode;
         agents-unslop-sample-root = agentUnslop.packages.${system}.root;
@@ -121,10 +124,24 @@
           pkgs = nixpkgs.legacyPackages.${system};
           devops = agentDevops.packages.${system}.default;
           devopsOc = agentDevops.packages.${system}.opencode;
+          devopsRoot = agentDevops.packages.${system}.root;
           gitlabOnly = agentGitlabOnly.packages.${system}.default;
+          gitlabOnlyRoot = agentGitlabOnly.packages.${system}.root;
           ghSkill = agentGithubSkill.packages.${system}.default;
+          ghSkillRoot = agentGithubSkill.packages.${system}.root;
           unslopOc = agentUnslop.packages.${system}.opencode;
           unslopRoot = agentUnslop.packages.${system}.root;
+
+          # Every session root must be enterable by bwrap: /bin/bash plus the
+          # writable mount points session-root.nix pre-creates.
+          checkRootEnterable = name: root: pkgs.runCommand "check-${name}-root" { inherit root; } ''
+            set -euo pipefail
+            [ -x "$root/bin/bash" ]
+            for d in home/agent tmp dev proc nix/store; do
+              [ -d "$root/$d" ] || { echo "missing $d in $root"; exit 1; }
+            done
+            touch "$out"
+          '';
         in
         {
           devops = pkgs.runCommand "check-agent-devops"
@@ -183,6 +200,10 @@
             [ -e "$root/bin/python3" ] || [ -e "$root/usr/bin/python3" ]
             touch "$out"
           '';
+
+          devops-root = checkRootEnterable "agent-devops" devopsRoot;
+          gitlab-only-root = checkRootEnterable "agent-gitlab-only" gitlabOnlyRoot;
+          github-skill-demo-root = checkRootEnterable "agent-github-skill-demo" ghSkillRoot;
 
           unslop-sample-opencode = pkgs.runCommand "check-unslop-sample-opencode"
             {
