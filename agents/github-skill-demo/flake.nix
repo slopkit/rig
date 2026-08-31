@@ -1,24 +1,24 @@
 {
   description = "kit agent: github-skill-demo — sha256-pinned GitHub skill";
 
+  # Monorepo: import kit + layers (avoid path: flake inputs / mutable locks).
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  inputs.kit.url = "path:../../modules/agent";
-  inputs.kit.inputs.nixpkgs.follows = "nixpkgs";
-  inputs.layer-github-skill.url = "path:../../layers/github-skill";
 
   outputs =
     { self
     , nixpkgs
-    , kit
-    , layer-github-skill
     }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       layerModules = [
-        layer-github-skill.kitLayers."github-skill"
+        (import ../../layers/github-skill/default.nix)
       ];
       agentModule = import ./default.nix;
+      materialize = { pkgs, harness }:
+        (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).materializeAgent {
+          inherit layerModules agentModule harness;
+        };
     in
     {
       kitAgent = {
@@ -30,10 +30,7 @@
       packages = forAllSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system};
         in {
-          default = kit.lib.materializeAgent {
-            inherit pkgs layerModules agentModule;
-            harness = "";
-          };
+          default = materialize { inherit pkgs; harness = ""; };
         }
       );
     };

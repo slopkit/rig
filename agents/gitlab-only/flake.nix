@@ -1,30 +1,26 @@
 {
   description = "kit agent: gitlab-only — GitLab-focused stack";
 
+  # Monorepo: import kit + layers (avoid path: flake inputs / mutable locks).
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  inputs.kit.url = "path:../../modules/agent";
-  inputs.kit.inputs.nixpkgs.follows = "nixpkgs";
-  inputs.layer-base.url = "path:../../layers/base";
-  inputs.layer-git.url = "path:../../layers/git";
-  inputs.layer-gitlab.url = "path:../../layers/gitlab";
 
   outputs =
     { self
     , nixpkgs
-    , kit
-    , layer-base
-    , layer-git
-    , layer-gitlab
     }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       layerModules = [
-        layer-base.kitLayers.base
-        layer-git.kitLayers.git
-        layer-gitlab.kitLayers.gitlab
+        (import ../../layers/base/default.nix)
+        (import ../../layers/git/default.nix)
+        (import ../../layers/gitlab/default.nix)
       ];
       agentModule = import ./default.nix;
+      materialize = { pkgs, harness }:
+        (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).materializeAgent {
+          inherit layerModules agentModule harness;
+        };
     in
     {
       kitAgent = {
@@ -36,10 +32,7 @@
       packages = forAllSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system};
         in {
-          default = kit.lib.materializeAgent {
-            inherit pkgs layerModules agentModule;
-            harness = "";
-          };
+          default = materialize { inherit pkgs; harness = ""; };
         }
       );
     };

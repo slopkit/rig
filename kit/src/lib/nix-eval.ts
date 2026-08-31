@@ -83,12 +83,17 @@ async function nixEvalJson<T>(root: string, installable: string): Promise<T> {
   const key = `${root}::${installable}`;
   if (cache.has(key)) return cache.get(key) as T;
 
-  const proc = Bun.spawn(["nix", "eval", "--json", installable], {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...process.env },
-  });
+  // --no-*-lock-file: monorepo path inputs must not trigger lock rewrites
+  // (git+file:// + mutable path locks → NixOS/nix#12320).
+  const proc = Bun.spawn(
+    ["nix", "eval", "--json", "--no-update-lock-file", "--no-write-lock-file", installable],
+    {
+      cwd: root,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env },
+    },
+  );
   const stdout = await new Response(proc.stdout).text();
   const stderr = await new Response(proc.stderr).text();
   const code = await proc.exited;

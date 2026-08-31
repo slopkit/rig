@@ -1,7 +1,11 @@
 /**
- * Materialize `.agent/` via the agent flake package (ADR flake architecture).
+ * Materialize `.agent/` via the monorepo umbrella package (ADR flake architecture).
  *
- *   nix build ./agents/<name>#default -o .agent
+ *   nix build .#agents-<name> -o .agent
+ *   nix build .#agents-<name>-opencode -o .agent
+ *
+ * Uses the root flake (nixpkgs-only lock) so composition does not depend on
+ * relative path: flake inputs, which become mutable locks under git+file://.
  */
 import { existsSync, readFileSync, readdirSync, lstatSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -10,7 +14,10 @@ import type { SandboxPolicy } from "./sandbox.ts";
 export type MaterializeOptions = {
   /** Flake attribute; default `default`. Use `opencode` for harness build. */
   attr?: string;
-  /** Override flake ref (default `./agents/<name>`). */
+  /**
+   * Override flake installable (default monorepo `.#agents-<name>` /
+   * `.#agents-<name>-opencode`).
+   */
   flakeRef?: string;
 };
 
@@ -24,6 +31,13 @@ export type MaterializeResult = {
   storePath: string;
 };
 
+/** Map agent name + attr → root flake package installable. */
+export function monorepoAgentInstallable(agentName: string, attr = "default"): string {
+  if (attr === "opencode") return `.#agents-${agentName}-opencode`;
+  if (attr === "default") return `.#agents-${agentName}`;
+  return `./agents/${agentName}#${attr}`;
+}
+
 export async function materializeAgent(
   root: string,
   agentName: string,
@@ -31,14 +45,23 @@ export async function materializeAgent(
   opts: MaterializeOptions = {},
 ): Promise<MaterializeResult> {
   const attr = opts.attr ?? "default";
-  const flakeRef = opts.flakeRef ?? `./agents/${agentName}`;
+  const installable = opts.flakeRef
+    ? `${opts.flakeRef}#${attr}`
+    : monorepoAgentInstallable(agentName, attr);
 
   if (existsSync(outDir)) {
     rmSync(outDir, { recursive: true, force: true });
   }
 
-  const installable = `${flakeRef}#${attr}`;
-  const args = ["nix", "build", installable, "-o", outDir];
+  const args = [
+    "nix",
+    "build",
+    "--no-update-lock-file",
+    "--no-write-lock-file",
+    installable,
+    "-o",
+    outDir,
+  ];
 
   const proc = Bun.spawn(args, {
     cwd: root,

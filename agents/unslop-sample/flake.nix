@@ -1,36 +1,29 @@
 {
   description = "kit agent: unslop-sample — OpenCode + DeepSeek + unslop + git SSH";
 
+  # Monorepo agents import kit + layers (no path: flake inputs — those become
+  # mutable locks under git+file://). Published remotes should use github:/git inputs.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-  inputs.kit.url = "path:../../modules/agent";
-  inputs.kit.inputs.nixpkgs.follows = "nixpkgs";
-  inputs.layer-base.url = "path:../../layers/base";
-  inputs.layer-git.url = "path:../../layers/git";
-  inputs.layer-git-ssh.url = "path:../../layers/git-ssh";
-  inputs.layer-unslop.url = "path:../../layers/unslop";
-  inputs.layer-deepseek.url = "path:../../layers/deepseek";
 
   outputs =
     { self
     , nixpkgs
-    , kit
-    , layer-base
-    , layer-git
-    , layer-git-ssh
-    , layer-unslop
-    , layer-deepseek
     }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       layerModules = [
-        layer-base.kitLayers.base
-        layer-git.kitLayers.git
-        layer-git-ssh.kitLayers."git-ssh"
-        layer-unslop.kitLayers.unslop
-        layer-deepseek.kitLayers.deepseek
+        (import ../../layers/base/default.nix)
+        (import ../../layers/git/default.nix)
+        (import ../../layers/git-ssh/default.nix)
+        (import ../../layers/unslop/default.nix)
+        (import ../../layers/deepseek/default.nix)
       ];
       agentModule = import ./default.nix;
+      materialize = { pkgs, harness }:
+        (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).materializeAgent {
+          inherit layerModules agentModule harness;
+        };
     in
     {
       kitAgent = {
@@ -42,14 +35,8 @@
       packages = forAllSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system};
         in {
-          default = kit.lib.materializeAgent {
-            inherit pkgs layerModules agentModule;
-            harness = "";
-          };
-          opencode = kit.lib.materializeAgent {
-            inherit pkgs layerModules agentModule;
-            harness = "opencode";
-          };
+          default = materialize { inherit pkgs; harness = ""; };
+          opencode = materialize { inherit pkgs; harness = "opencode"; };
         }
       );
     };

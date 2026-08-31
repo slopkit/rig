@@ -17,6 +17,14 @@ The first implementation called Nix with `--impure` and an absolute workspace `r
 
 We need one model where **bundled examples and third-party remotes are the same kind of thing**.
 
+## Decision addendum (2026-08-31): monorepo locks
+
+Relative `path:./…` flake inputs become **mutable locks**. When Nix resolves a git checkout as `git+file://…` and rewrites `flake.lock`, some Nix versions fail with `lock file contains mutable lock` ([NixOS/nix#12320](https://github.com/NixOS/nix/issues/12320)).
+
+**In this monorepo:** the umbrella and example agent flakes take **only `nixpkgs`** as a flake input. Engine, layers, and sibling modules are **`import`ed** from the checkout. Standalone `layers/*/flake.nix` and `agents/*/flake.nix` remain for the output contract; published remotes should use `github:` / `git:` inputs (content-addressed), not relative `path:`.
+
+Compose materializes via root packages (`nix build .#agents-<name>[-opencode]`), not nested path-input flakes.
+
 ## Decision
 
 **All Nix composition is flake-native.** Layers and agents are **standalone flakes** with a fixed output contract. The composition engine is a **kit flake** (library + materialize). The monorepo root is an **umbrella** that re-exports bundled flakes for convenience. Remote consumers pull layer/agent flakes by URL the same way they pull local `path:` flakes.
@@ -131,8 +139,9 @@ Forbidden:
 Preferred compose shape:
 
 ```bash
+nix build .#agents-devops -o .agent
 nix build ./agents/devops#default -o .agent
-# or
+# or remote:
 nix build github:example/kit-agent-devops#default -o .agent
 ```
 

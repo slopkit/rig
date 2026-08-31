@@ -26,7 +26,7 @@ Usage:
   kit pull <ref>               Resolve layer flake → cache flake-ref.json (registry/name@tag)
   kit push <flake-dir> <ref>   Publish layer flake + lock to filesystem registry
   kit compose <agent> [--harness opencode]
-                               nix build ./agents/<agent>#… -o .agent
+                               nix build .#agents-<agent>[-opencode] -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
   kit sessions list            List sessions on runtime
   kit sessions get <name|id>   Show a session
@@ -185,7 +185,7 @@ async function main(): Promise<void> {
       }
       const { evalAgent } = await import("./lib/nix-eval.ts");
       const evaluated = await evalAgent(root, agent);
-      console.log(`compose ${agent}: ${evaluated.stack.join(" → ")} (flake ./agents/${agent})`);
+      console.log(`compose ${agent}: ${evaluated.stack.join(" → ")} (flake .#agents-${agent})`);
       const { materializeAgent } = await import("./lib/materialize.ts");
       const mat = await materializeAgent(root, agent, join(root, ".agent"), {
         attr: harness === "opencode" ? "opencode" : "default",

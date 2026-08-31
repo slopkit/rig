@@ -25,10 +25,11 @@ bun run kit -- list-layers
 bun run kit -- list-agents
 bun run kit -- inspect gitlab
 bun run kit -- stack devops          # expands depends → base git gitlab github
-bun run kit -- compose devops        # nix build ./agents/devops#default -o .agent
+bun run kit -- compose devops        # nix build .#agents-devops -o .agent
 bun run kit -- compose devops --harness opencode
 # or directly:
-nix build ./agents/devops#default -o .agent
+nix build .#agents-devops -o .agent
+nix build .#agents-unslop-sample-opencode -o .agent
 nix flake check
 bun test
 bun run test:nix     # nix flake check (no Bun in composition)

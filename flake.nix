@@ -1,109 +1,76 @@
 {
-  description = "kit monorepo umbrella — re-exports engine, layers, and agents as flakes";
+  description = "kit monorepo umbrella — re-exports engine, layers, and agents";
 
+  # Only remote inputs here. Relative path: flake inputs become mutable locks when
+  # Nix resolves this tree as git+file:// (see NixOS/nix#12320). Monorepo layers /
+  # agents / engine are imported from the checkout instead.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-
-  inputs.kit.url = "path:./modules/agent";
-  inputs.kit.inputs.nixpkgs.follows = "nixpkgs";
-
-  inputs.layer-base.url = "path:./layers/base";
-  inputs.layer-git.url = "path:./layers/git";
-  inputs.layer-gitlab.url = "path:./layers/gitlab";
-  inputs.layer-github.url = "path:./layers/github";
-  inputs.layer-github-skill.url = "path:./layers/github-skill";
-  inputs.layer-git-ssh.url = "path:./layers/git-ssh";
-  inputs.layer-unslop.url = "path:./layers/unslop";
-  inputs.layer-deepseek.url = "path:./layers/deepseek";
-
-  inputs.agent-devops.url = "path:./agents/devops";
-  inputs.agent-devops.inputs.nixpkgs.follows = "nixpkgs";
-  inputs.agent-devops.inputs.kit.follows = "kit";
-  inputs.agent-devops.inputs.layer-base.follows = "layer-base";
-  inputs.agent-devops.inputs.layer-git.follows = "layer-git";
-  inputs.agent-devops.inputs.layer-gitlab.follows = "layer-gitlab";
-  inputs.agent-devops.inputs.layer-github.follows = "layer-github";
-
-  inputs.agent-gitlab-only.url = "path:./agents/gitlab-only";
-  inputs.agent-gitlab-only.inputs.nixpkgs.follows = "nixpkgs";
-  inputs.agent-gitlab-only.inputs.kit.follows = "kit";
-  inputs.agent-gitlab-only.inputs.layer-base.follows = "layer-base";
-  inputs.agent-gitlab-only.inputs.layer-git.follows = "layer-git";
-  inputs.agent-gitlab-only.inputs.layer-gitlab.follows = "layer-gitlab";
-
-  inputs.agent-github-skill-demo.url = "path:./agents/github-skill-demo";
-  inputs.agent-github-skill-demo.inputs.nixpkgs.follows = "nixpkgs";
-  inputs.agent-github-skill-demo.inputs.kit.follows = "kit";
-  inputs.agent-github-skill-demo.inputs.layer-github-skill.follows = "layer-github-skill";
-
-  inputs.agent-unslop-sample.url = "path:./agents/unslop-sample";
-  inputs.agent-unslop-sample.inputs.nixpkgs.follows = "nixpkgs";
-  inputs.agent-unslop-sample.inputs.kit.follows = "kit";
-  inputs.agent-unslop-sample.inputs.layer-base.follows = "layer-base";
-  inputs.agent-unslop-sample.inputs.layer-git.follows = "layer-git";
-  inputs.agent-unslop-sample.inputs.layer-git-ssh.follows = "layer-git-ssh";
-  inputs.agent-unslop-sample.inputs.layer-unslop.follows = "layer-unslop";
-  inputs.agent-unslop-sample.inputs.layer-deepseek.follows = "layer-deepseek";
 
   outputs =
     { self
     , nixpkgs
-    , kit
-    , layer-base
-    , layer-git
-    , layer-gitlab
-    , layer-github
-    , layer-github-skill
-    , layer-git-ssh
-    , layer-unslop
-    , layer-deepseek
-    , agent-devops
-    , agent-gitlab-only
-    , agent-github-skill-demo
-    , agent-unslop-sample
     }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
 
+      # Engine flake outputs (self unused by engine).
+      engine = (import ./modules/agent/flake.nix).outputs {
+        self = ./modules/agent;
+        inherit nixpkgs;
+      };
+
+      layerOut = path: (import (path + "/flake.nix")).outputs { self = path; };
+
       kitLayers = {
-        base = layer-base.kitLayers.base;
-        git = layer-git.kitLayers.git;
-        gitlab = layer-gitlab.kitLayers.gitlab;
-        github = layer-github.kitLayers.github;
-        "github-skill" = layer-github-skill.kitLayers."github-skill";
-        "git-ssh" = layer-git-ssh.kitLayers."git-ssh";
-        unslop = layer-unslop.kitLayers.unslop;
-        deepseek = layer-deepseek.kitLayers.deepseek;
+        base = (layerOut ./layers/base).kitLayers.base;
+        git = (layerOut ./layers/git).kitLayers.git;
+        gitlab = (layerOut ./layers/gitlab).kitLayers.gitlab;
+        github = (layerOut ./layers/github).kitLayers.github;
+        "github-skill" = (layerOut ./layers/github-skill).kitLayers."github-skill";
+        "git-ssh" = (layerOut ./layers/git-ssh).kitLayers."git-ssh";
+        unslop = (layerOut ./layers/unslop).kitLayers.unslop;
+        deepseek = (layerOut ./layers/deepseek).kitLayers.deepseek;
       };
 
       kitLayerMeta = {
-        base = layer-base.kitLayerMeta.base;
-        git = layer-git.kitLayerMeta.git;
-        gitlab = layer-gitlab.kitLayerMeta.gitlab;
-        github = layer-github.kitLayerMeta.github;
-        "github-skill" = layer-github-skill.kitLayerMeta."github-skill";
-        "git-ssh" = layer-git-ssh.kitLayerMeta."git-ssh";
-        unslop = layer-unslop.kitLayerMeta.unslop;
-        deepseek = layer-deepseek.kitLayerMeta.deepseek;
+        base = (layerOut ./layers/base).kitLayerMeta.base;
+        git = (layerOut ./layers/git).kitLayerMeta.git;
+        gitlab = (layerOut ./layers/gitlab).kitLayerMeta.gitlab;
+        github = (layerOut ./layers/github).kitLayerMeta.github;
+        "github-skill" = (layerOut ./layers/github-skill).kitLayerMeta."github-skill";
+        "git-ssh" = (layerOut ./layers/git-ssh).kitLayerMeta."git-ssh";
+        unslop = (layerOut ./layers/unslop).kitLayerMeta.unslop;
+        deepseek = (layerOut ./layers/deepseek).kitLayerMeta.deepseek;
       };
 
+      agentOut = path: (import (path + "/flake.nix")).outputs {
+        self = path;
+        inherit nixpkgs;
+      };
+
+      agentDevops = agentOut ./agents/devops;
+      agentGitlabOnly = agentOut ./agents/gitlab-only;
+      agentGithubSkill = agentOut ./agents/github-skill-demo;
+      agentUnslop = agentOut ./agents/unslop-sample;
+
       kitAgents = {
-        devops = agent-devops.kitAgent;
-        gitlab-only = agent-gitlab-only.kitAgent;
-        github-skill-demo = agent-github-skill-demo.kitAgent;
-        unslop-sample = agent-unslop-sample.kitAgent;
+        devops = agentDevops.kitAgent;
+        gitlab-only = agentGitlabOnly.kitAgent;
+        github-skill-demo = agentGithubSkill.kitAgent;
+        unslop-sample = agentUnslop.kitAgent;
       };
 
       kitCatalogFor = system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          engine = kit.lib.forPkgs pkgs;
+          eng = engine.lib.forPkgs pkgs;
           allLayerModules = builtins.attrValues kitLayers;
-          layers = engine.evalKit {
+          layers = eng.evalKit {
             layerModules = allLayerModules;
             mode = "layers";
           };
-          evalAgent = amod: engine.evalKit {
+          evalAgent = amod: eng.evalKit {
             layerModules = allLayerModules;
             agentModules = [ amod ];
             mode = "agent";
@@ -132,28 +99,28 @@
         };
     in
     {
-      inherit (kit) kitModules lib;
+      inherit (engine) kitModules lib;
       inherit kitLayers kitLayerMeta kitAgents;
 
       kitCatalog = kitCatalogFor "x86_64-linux";
 
       packages = forAllSystems (system: {
-        agents-devops = agent-devops.packages.${system}.default;
-        agents-devops-opencode = agent-devops.packages.${system}.opencode;
-        agents-gitlab-only = agent-gitlab-only.packages.${system}.default;
-        agents-github-skill-demo = agent-github-skill-demo.packages.${system}.default;
-        agents-unslop-sample = agent-unslop-sample.packages.${system}.default;
-        agents-unslop-sample-opencode = agent-unslop-sample.packages.${system}.opencode;
+        agents-devops = agentDevops.packages.${system}.default;
+        agents-devops-opencode = agentDevops.packages.${system}.opencode;
+        agents-gitlab-only = agentGitlabOnly.packages.${system}.default;
+        agents-github-skill-demo = agentGithubSkill.packages.${system}.default;
+        agents-unslop-sample = agentUnslop.packages.${system}.default;
+        agents-unslop-sample-opencode = agentUnslop.packages.${system}.opencode;
       });
 
       checks = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          devops = agent-devops.packages.${system}.default;
-          devopsOc = agent-devops.packages.${system}.opencode;
-          gitlabOnly = agent-gitlab-only.packages.${system}.default;
-          ghSkill = agent-github-skill-demo.packages.${system}.default;
-          unslopOc = agent-unslop-sample.packages.${system}.opencode;
+          devops = agentDevops.packages.${system}.default;
+          devopsOc = agentDevops.packages.${system}.opencode;
+          gitlabOnly = agentGitlabOnly.packages.${system}.default;
+          ghSkill = agentGithubSkill.packages.${system}.default;
+          unslopOc = agentUnslop.packages.${system}.opencode;
         in
         {
           devops = pkgs.runCommand "check-agent-devops"

@@ -1,65 +1,5 @@
 {
   "nodes": {
-    "kit": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "path": "../../modules/agent",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../modules/agent",
-        "type": "path"
-      },
-      "parent": []
-    },
-    "layer-base": {
-      "locked": {
-        "path": "../../layers/base",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../layers/base",
-        "type": "path"
-      },
-      "parent": []
-    },
-    "layer-git": {
-      "locked": {
-        "path": "../../layers/git",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../layers/git",
-        "type": "path"
-      },
-      "parent": []
-    },
-    "layer-github": {
-      "locked": {
-        "path": "../../layers/github",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../layers/github",
-        "type": "path"
-      },
-      "parent": []
-    },
-    "layer-gitlab": {
-      "locked": {
-        "path": "../../layers/gitlab",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../layers/gitlab",
-        "type": "path"
-      },
-      "parent": []
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1788039129,
@@ -78,11 +18,6 @@
     },
     "root": {
       "inputs": {
-        "kit": "kit",
-        "layer-base": "layer-base",
-        "layer-git": "layer-git",
-        "layer-github": "layer-github",
-        "layer-gitlab": "layer-gitlab",
         "nixpkgs": "nixpkgs"
       }
     }

@@ -1,76 +1,5 @@
 {
   "nodes": {
-    "kit": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "path": "../../modules/agent",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../modules/agent",
-        "type": "path"
-      },
-      "parent": []
-    },
-    "layer-base": {
-      "locked": {
-        "path": "../../layers/base",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../layers/base",
-        "type": "path"
-      },
-      "parent": []
-    },
-    "layer-deepseek": {
-      "locked": {
-        "path": "../../layers/deepseek",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../layers/deepseek",
-        "type": "path"
-      },
-      "parent": []
-    },
-    "layer-git": {
-      "locked": {
-        "path": "../../layers/git",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../layers/git",
-        "type": "path"
-      },
-      "parent": []
-    },
-    "layer-git-ssh": {
-      "locked": {
-        "path": "../../layers/git-ssh",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../layers/git-ssh",
-        "type": "path"
-      },
-      "parent": []
-    },
-    "layer-unslop": {
-      "locked": {
-        "path": "../../layers/unslop",
-        "type": "path"
-      },
-      "original": {
-        "path": "../../layers/unslop",
-        "type": "path"
-      },
-      "parent": []
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1788039129,
@@ -89,12 +18,6 @@
     },
     "root": {
       "inputs": {
-        "kit": "kit",
-        "layer-base": "layer-base",
-        "layer-deepseek": "layer-deepseek",
-        "layer-git": "layer-git",
-        "layer-git-ssh": "layer-git-ssh",
-        "layer-unslop": "layer-unslop",
         "nixpkgs": "nixpkgs"
       }
     }
