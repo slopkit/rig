@@ -113,6 +113,7 @@
         agents-github-skill-demo = agentGithubSkill.packages.${system}.default;
         agents-unslop-sample = agentUnslop.packages.${system}.default;
         agents-unslop-sample-opencode = agentUnslop.packages.${system}.opencode;
+        agents-unslop-sample-root = agentUnslop.packages.${system}.root;
       });
 
       checks = forAllSystems (system:
@@ -123,6 +124,7 @@
           gitlabOnly = agentGitlabOnly.packages.${system}.default;
           ghSkill = agentGithubSkill.packages.${system}.default;
           unslopOc = agentUnslop.packages.${system}.opencode;
+          unslopRoot = agentUnslop.packages.${system}.root;
         in
         {
           devops = pkgs.runCommand "check-agent-devops"
@@ -172,6 +174,14 @@
               grep -q 'fetchFromGitHub' "$ghSkill/skills/find-skills/skill-ref.json"
               touch "$out"
             '';
+
+          unslop-sample-root = pkgs.runCommand "check-unslop-sample-root" {
+            root = unslopRoot;
+          } ''
+            set -euo pipefail
+            [ -e "$root/bin/bash" ] || [ -e "$root/usr/bin/bash" ]
+            touch "$out"
+          '';
 
           unslop-sample-opencode = pkgs.runCommand "check-unslop-sample-opencode"
             {

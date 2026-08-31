@@ -125,4 +125,18 @@ rec {
       };
       inherit harness;
     };
+
+  /** Build session root store path (layer packages merged for bwrap bind). */
+  sessionRootAgent =
+    { layerModules
+    , agentModule
+    }:
+    import ./session-root.nix {
+      inherit pkgs lib;
+      agent = evalKit {
+        inherit layerModules;
+        agentModules = [ agentModule ];
+        mode = "agent";
+      };
+    };
 }

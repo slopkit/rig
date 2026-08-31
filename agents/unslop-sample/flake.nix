@@ -25,6 +25,10 @@
         (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).materializeAgent {
           inherit layerModules agentModule harness;
         };
+      sessionRoot = { pkgs }:
+        (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).sessionRootAgent {
+          inherit layerModules agentModule;
+        };
     in
     {
       kitAgent = {
@@ -38,6 +42,7 @@
         in {
           default = materialize { inherit pkgs; harness = ""; };
           opencode = materialize { inherit pkgs; harness = "opencode"; };
+          root = sessionRoot { inherit pkgs; };
         }
       );
     };
