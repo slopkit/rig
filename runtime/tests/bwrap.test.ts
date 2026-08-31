@@ -122,6 +122,9 @@ describe("bwrapEnterArgs", () => {
   });
 
   test("integration: enters a generated root with home content and script", () => {
+    // beforeEach installs a fake binary for the argv tests; this one needs real bwrap.
+    restore("KIT_BWRAP", previousKitBwrap);
+    restore("TERM", previousTerm);
     const bwrap = process.env.KIT_BWRAP || Bun.which("bwrap");
     const root = process.env.KIT_BWRAP_TEST_ROOT;
     if (!bwrap || !root) return;
