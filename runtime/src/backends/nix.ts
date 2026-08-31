@@ -1,14 +1,46 @@
 import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
 import { applySandboxPolicy } from "../sandbox.ts";
+import { prepareSessionFs } from "../session-fs.ts";
 
 /** Debug backend: records sessions without MicroVM (no RAM suspend). */
-export function createNixBackend(workspaceRoot = process.cwd()): Backend {
+export function createNixBackend(
+  opts:
+    | {
+        workspaceRoot?: string;
+        resolveOutputs?: (
+          agent: string,
+        ) => Promise<{ materialize: string; root: string }>;
+      }
+    | string = {},
+): Backend {
+  const workspaceRoot =
+    typeof opts === "string"
+      ? opts
+      : opts.workspaceRoot ?? process.cwd();
+  const resolveOutputs =
+    typeof opts === "string" || opts.resolveOutputs === undefined
+      ? (agent: string) => resolveAgentOutputs(workspaceRoot, agent)
+      : opts.resolveOutputs;
+
   return {
     id: "nix",
     async create(spec: SessionSpec): Promise<SessionRecord> {
+      const workdir = spec.workdir ?? {
+        kind: "persistent" as const,
+        name: spec.id,
+      };
+      const outputs = await resolveOutputs(spec.agent);
+      const fs = await prepareSessionFs({
+        sessionId: spec.id,
+        workdir,
+        rootStorePath: outputs.root,
+        materializeStorePath: outputs.materialize,
+      });
       const sandbox = applySandboxPolicy(workspaceRoot, "nix");
       return {
         ...spec,
+        workdir,
+        fs,
         status: "running",
         createdAt: new Date().toISOString(),
         attachUrl: `/v1/sessions/${spec.id}/attach`,
@@ -32,5 +64,41 @@ export function createNixBackend(workspaceRoot = process.cwd()): Backend {
     async stop(session: SessionRecord): Promise<SessionRecord> {
       return { ...session, status: "stopped" };
     },
+  };
+}
+
+async function resolveAgentOutputs(
+  workspaceRoot: string,
+  agent: string,
+): Promise<{ materialize: string; root: string }> {
+  const build = async (attribute: string): Promise<string> => {
+    const proc = Bun.spawn(
+      [
+        "nix",
+        "build",
+        `${workspaceRoot}#${attribute}`,
+        "--print-out-paths",
+        "--no-link",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const [exit, stdout, stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    if (exit !== 0) {
+      throw new Error(`nix build ${attribute} failed: ${stderr.trim()}`);
+    }
+    const outputPath = stdout.trim().split(/\s+/)[0];
+    if (!outputPath) {
+      throw new Error(`nix build ${attribute} produced no output path`);
+    }
+    return outputPath;
+  };
+
+  return {
+    materialize: await build(`agents-${agent}`),
+    root: await build(`agents-${agent}-root`),
   };
 }
