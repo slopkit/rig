@@ -1,11 +1,16 @@
 /** Pluggable execution backends for the runtime supervisor. */
 
+import type { WorkdirSpec } from "../session-fs.ts";
+
+export type { WorkdirSpec };
+
 export type SessionSpec = {
   id: string;
   name?: string;
   agent: string;
   backend: "firecracker" | "nix";
   work?: { prompt?: string; event?: unknown };
+  workdir?: WorkdirSpec;
 };
 
 export type SessionStatus =
@@ -30,6 +35,11 @@ export type SessionRecord = SessionSpec & {
     policyPath: string | null;
     policy: unknown;
     gaps: string[];
+  };
+  fs?: {
+    homeDir: string;
+    workdirHostPath: string;
+    rootStorePath: string;
   };
 };
 
