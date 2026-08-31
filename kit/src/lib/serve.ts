@@ -3,10 +3,15 @@
  * Ensures TLS certs exist unless KIT_TLS_* already set.
  * Writes `$XDG_CONFIG_HOME/kit/runtime.json` so clients need no env vars.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, openSync, closeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { generateDevCerts, defaultCertDir } from "../../../scripts/gen-dev-certs.ts";
-import { runtimeConnectPath, type RuntimeConnectFile } from "./runtime-client.ts";
+import {
+  defaultConfigDir,
+  runtimeConnectPath,
+  runtimeFromEnv,
+  type RuntimeConnectFile,
+} from "./runtime-client.ts";
 
 export type ServeOptions = {
   root: string;
@@ -18,6 +23,14 @@ export type ServeOptions = {
 };
 
 let testProc: ReturnType<typeof Bun.spawn> | undefined;
+
+export function runtimePidPath(): string {
+  return join(defaultConfigDir(), "runtime.pid");
+}
+
+export function runtimeLogPath(): string {
+  return join(defaultConfigDir(), "runtime.log");
+}
 
 export async function ensureRuntimeEnv(opts: ServeOptions): Promise<{
   env: NodeJS.ProcessEnv;
@@ -68,6 +81,93 @@ export async function ensureRuntimeEnv(opts: ServeOptions): Promise<{
   };
 }
 
+async function probeHealth(url: string, insecureTls: boolean): Promise<boolean> {
+  try {
+    const res = await fetch(`${url.replace(/\/$/, "")}/healthz`, {
+      // @ts-expect-error Bun tls
+      tls: insecureTls ? { rejectUnauthorized: false } : undefined,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function waitHealthy(
+  url: string,
+  insecureTls: boolean,
+  timeoutMs = 10000,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await probeHealth(url, insecureTls)) return true;
+    await Bun.sleep(50);
+  }
+  return false;
+}
+
+/**
+ * Ensure a local runtime is reachable. If not, start one in the background
+ * (detached), write XDG config + pid/log, and wait until /healthz is OK.
+ */
+export async function ensureRuntimeBackground(opts: {
+  root: string;
+  port?: number;
+  token?: string;
+  certDir?: string;
+}): Promise<{ started: boolean; url: string; connectPath: string }> {
+  const existing = runtimeFromEnv();
+  if (await probeHealth(existing.baseUrl, existing.insecureTls)) {
+    return { started: false, url: existing.baseUrl, connectPath: runtimeConnectPath() };
+  }
+
+  const { env, port, token, connect, connectPath } = await ensureRuntimeEnv({
+    root: opts.root,
+    port: opts.port,
+    token: opts.token,
+    certDir: opts.certDir,
+  });
+
+  // Re-check after writing config (another process may have won the race).
+  if (await probeHealth(connect.url, true)) {
+    return { started: false, url: connect.url, connectPath };
+  }
+
+  const serverEntry = join(opts.root, "runtime", "src", "server.ts");
+  mkdirSync(defaultConfigDir(), { recursive: true, mode: 0o700 });
+  const logPath = runtimeLogPath();
+  const pidPath = runtimePidPath();
+  const logFd = openSync(logPath, "a");
+
+  const proc = Bun.spawn(["bun", "run", serverEntry], {
+    cwd: opts.root,
+    env,
+    stdin: "ignore",
+    stdout: logFd,
+    stderr: logFd,
+  });
+  closeSync(logFd);
+  writeFileSync(pidPath, `${proc.pid}\n`, { mode: 0o600 });
+  proc.unref();
+
+  console.error(`kit: starting runtime in background → ${connect.url}`);
+  console.error(`  pid ${proc.pid}  log ${logPath}  config ${connectPath}`);
+
+  const ok = await waitHealthy(connect.url, true, 12000);
+  if (!ok) {
+    try {
+      proc.kill();
+    } catch {
+      /* ignore */
+    }
+    throw new Error(
+      `kit: background runtime did not become healthy (see ${logPath})`,
+    );
+  }
+
+  return { started: true, url: connect.url, connectPath };
+}
+
 export async function serveRuntime(opts: ServeOptions): Promise<void> {
   const { env, port, cert, token, connect, connectPath } = await ensureRuntimeEnv(opts);
   const serverEntry = join(opts.root, "runtime", "src", "server.ts");
@@ -87,26 +187,18 @@ export async function serveRuntime(opts: ServeOptions): Promise<void> {
   });
 
   if (opts.replace !== false) {
+    writeFileSync(runtimePidPath(), `${proc.pid}\n`, { mode: 0o600 });
     const code = await proc.exited;
     process.exit(code);
   }
 
   testProc = proc;
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`https://127.0.0.1:${port}/healthz`, {
-        // @ts-expect-error Bun tls
-        tls: { rejectUnauthorized: false },
-      });
-      if (res.ok) return;
-    } catch {
-      await Bun.sleep(50);
-    }
+  const ok = await waitHealthy(`https://127.0.0.1:${port}`, true, 8000);
+  if (!ok) {
+    proc.kill();
+    testProc = undefined;
+    throw new Error("kit serve: runtime did not become healthy");
   }
-  proc.kill();
-  testProc = undefined;
-  throw new Error("kit serve: runtime did not become healthy");
 }
 
 export function stopTestServe(): void {

@@ -28,6 +28,7 @@ Usage:
   kit compose <agent> [--harness opencode]
                                nix build .#agents-<agent>[-opencode] -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
+                               Auto-starts kit serve in the background if needed
   kit sessions list            List sessions on runtime
   kit sessions get <name|id>   Show a session
   kit sessions suspend|resume <name|id>
@@ -37,12 +38,13 @@ Usage:
   kit shell [<profile>]        Enter devenv shell with profile (default: devops)
   kit up [<profile>]           Start MCP processes for profile (default: devops)
   kit secrets <agent>          secretspec check for an agent manifest
-  kit serve [--port N]         Start local runtime (TLS certs + token=dev)
+  kit serve [--port N]         Start local runtime in the foreground (TLS + token=dev)
   kit help                     Show this help
 
 Runtime defaults (local): KIT_RUNTIME_URL=https://127.0.0.1:7443,
   KIT_RUNTIME_TOKEN=dev, insecure TLS on for localhost.
-  `kit serve` writes $XDG_CONFIG_HOME/kit/runtime.json for clients.
+  kit serve writes $XDG_CONFIG_HOME/kit/runtime.json for clients.
+  sessions create starts serve in the background if needed.
 `;
 
 function pad(name: string, width = 16): string {
@@ -269,6 +271,19 @@ await main();
 
 async function handleSessions(args: string[]): Promise<void> {
   const [sub, ...rest] = args;
+  const root = resolveRoot();
+
+  // sessions create (and other session cmds) auto-start a background runtime.
+  if (sub === "create" || sub === "list" || sub === "get" || sub === "suspend" || sub === "resume") {
+    const { ensureRuntimeBackground } = await import("./lib/serve.ts");
+    try {
+      await ensureRuntimeBackground({ root });
+    } catch (e) {
+      console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    }
+  }
+
   const client = runtimeFromEnv();
   const withRuntime = async <T>(fn: () => Promise<T>): Promise<T> => {
     try {
@@ -279,7 +294,7 @@ async function handleSessions(args: string[]): Promise<void> {
         /SELF_SIGNED|self.?signed|CERT|certificate/i.test(msg)
           ? "\nhint: pull latest kit — localhost self-signed certs are accepted automatically"
           : /fetch|ECONNREFUSED|connection|Failed to connect|Unable to connect|Network/i.test(msg)
-            ? "\nhint: start the local runtime with `bun run kit -- serve` (then retry; no env needed)"
+            ? "\nhint: run `bun run kit -- serve` or retry sessions create (auto-starts runtime)"
             : "";
       console.error(`error: ${msg}${hint}`);
       process.exit(1);

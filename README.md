@@ -45,29 +45,21 @@ bash scripts/run-unslop-sample.sh
 
 ## Runtime (supervisor)
 
-Local DX is zero-config after serve — connection details go to
-`$XDG_CONFIG_HOME/kit/runtime.json` (default `~/.config/kit/runtime.json`):
+Local DX is zero-config. `sessions create` / `list` / … auto-start a background
+runtime if needed. Connection details go to `$XDG_CONFIG_HOME/kit/runtime.json`
+(default `~/.config/kit/runtime.json`):
 
 ```bash
-# terminal 1
-bun run kit -- serve
-
-# terminal 2 (reads XDG config; defaults token=dev + insecure TLS on localhost)
 bun run kit -- sessions create --agent unslop-sample --name unslop --prompt "hello"
 bun run kit -- sessions list
 bun run kit -- attach unslop
+
+# optional: foreground supervisor
+bun run kit -- serve
 ```
 
 Optional overrides: `KIT_RUNTIME_URL`, `KIT_RUNTIME_TOKEN`, `KIT_RUNTIME_INSECURE_TLS=0`,
-`KIT_CONFIG_DIR` / `XDG_CONFIG_HOME`.
-
-```bash
-# Manual runtime (same defaults)
-bun run scripts/gen-dev-certs.ts
-export KIT_TLS_CERT=.kit/certs/dev.crt KIT_TLS_KEY=.kit/certs/dev.key
-export KIT_RUNTIME_TOKEN=dev
-bun run runtime
-```
+`KIT_CONFIG_DIR` / `XDG_CONFIG_HOME`. Logs: `$XDG_CONFIG_HOME/kit/runtime.log`.
 
 ## Architecture
 

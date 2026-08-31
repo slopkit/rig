@@ -180,3 +180,60 @@ describe("kit serve", () => {
     expect(connectPath).toBe(join(XDG, "kit", "runtime.json"));
   });
 });
+
+describe("ensureRuntimeBackground", () => {
+  const CERT_DIR = join(tmpdir(), `kit-bg-certs-${process.pid}`);
+  const ROOT = join(import.meta.dir, "../../..");
+  const XDG = join(tmpdir(), `kit-bg-xdg-${process.pid}`);
+  const port = 19643 + (process.pid % 200);
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+
+  beforeEach(() => {
+    rmSync(XDG, { recursive: true, force: true });
+    mkdirSync(XDG, { recursive: true });
+    process.env.XDG_CONFIG_HOME = XDG;
+    delete process.env.KIT_CONFIG_DIR;
+    delete process.env.KIT_RUNTIME_CONNECT;
+    delete process.env.KIT_RUNTIME_URL;
+    delete process.env.KIT_RUNTIME_TOKEN;
+    delete process.env.KIT_RUNTIME_PORT;
+  });
+
+  afterAll(() => {
+    // Best-effort cleanup of background runtime started by the test
+    try {
+      const pidFile = join(XDG, "kit", "runtime.pid");
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (pid > 0) process.kill(pid);
+      }
+    } catch {
+      /* ignore */
+    }
+    rmSync(CERT_DIR, { recursive: true, force: true });
+    rmSync(XDG, { recursive: true, force: true });
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+  });
+
+  test("starts background runtime when none is up", async () => {
+    const { ensureRuntimeBackground } = await import("../../src/lib/serve.ts");
+    process.env.KIT_RUNTIME_PORT = String(port);
+    const r = await ensureRuntimeBackground({
+      root: ROOT,
+      port,
+      certDir: CERT_DIR,
+    });
+    expect(r.started).toBe(true);
+    expect(r.url).toBe(`https://127.0.0.1:${port}`);
+    expect(existsSync(join(XDG, "kit", "runtime.json"))).toBe(true);
+    expect(existsSync(join(XDG, "kit", "runtime.pid"))).toBe(true);
+
+    const again = await ensureRuntimeBackground({ root: ROOT, port, certDir: CERT_DIR });
+    expect(again.started).toBe(false);
+
+    const client = runtimeFromEnv();
+    const sessions = await client.list();
+    expect(Array.isArray(sessions)).toBe(true);
+  }, 20000);
+});
