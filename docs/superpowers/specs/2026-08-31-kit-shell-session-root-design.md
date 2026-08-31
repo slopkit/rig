@@ -1,9 +1,9 @@
 # Design: `kit shell` session root (devenv + bwrap)
 
-**Status:** Draft — pending review  
+**Status:** Accepted  
 **Date:** 2026-08-31  
 **Deciders:** kit maintainers  
-**Related:** [flake ADR](./2026-08-30-flake-architecture-adr.md), root [`AGENTS.md`](../../../AGENTS.md)
+**Related:** [flake ADR](./2026-08-30-flake-architecture-adr.md), root [`AGENTS.md`](../../../AGENTS.md), [implementation plan](../plans/2026-08-31-session-shell-root.md)
 
 ## Problem
 
@@ -142,10 +142,12 @@ Rename of “dev shell on monorepo” (if kept) is a small follow-up (`kit deven
 3. Kit CLI: `shell` → session bwrap enter; `attach` → PTY in same root; workdir flags on `sessions create`.
 4. Tests: layout contract; shell + attach both see `/home/agent/workdir`, `$HOME`, and in-root toolchains; host monorepo not visible unless host-attached workdir.
 
-## Open points (resolve in implementation plan)
+## Open points
 
-- Exact `sessions create` flag names and API JSON for workdir kinds.
-- Concrete on-disk path layout for the shared home volume on the `nix` backend (must stay isomorphic to the future Firecracker disk/volume mapping).
+Resolved in [`../plans/2026-08-31-session-shell-root.md`](../plans/2026-08-31-session-shell-root.md):
+
+- Workdir API: `workdir.kind` = `host` | `clone` | `persistent` (+ CLI flags).
+- Nix home volume: `$KIT_DATA_DIR/sessions/<id>/home` (FC-isomorphic).
 
 ## Success criteria
 
