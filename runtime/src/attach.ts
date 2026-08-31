@@ -10,6 +10,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SessionRecord } from "./backends/types.ts";
+import { bwrapEnterArgs } from "./bwrap.ts";
 
 type WsLike = {
   send: (data: string | ArrayBuffer | Uint8Array) => unknown;
@@ -139,36 +140,51 @@ export function openAttachPty(
       `)\r\n`,
   );
 
-  // `script -c` runs `$SHELL -c <cmd>`. Set SHELL via `env` so fish/nu/zsh
-  // login shells are not used to parse the bootstrap (nu rejects bash syntax).
-  const proc = Bun.spawn(
-    [
-      "env",
-      `SHELL=${shell}`,
-      `PATH=${pathEnv}`,
-      "PS1=kit> ",
-      `KIT_SESSION_ID=${session.id}`,
-      `KIT_SESSION_NAME=${session.name ?? ""}`,
-      `KIT_AGENT=${session.agent}`,
-      `TERM=${process.env.TERM || "xterm-256color"}`,
-      "PAGER=cat",
-      "GIT_PAGER=cat",
-      "script",
-      "-qfc",
-      'exec "$SHELL" --noprofile --norc -i',
-      "/dev/null",
-    ],
-    {
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "ignore",
-      env: {
-        ...process.env,
-        SHELL: shell,
-        ...(pathEnv ? { PATH: pathEnv } : {}),
-      },
+  // `script -c` runs `$SHELL -c <cmd>`. Set SHELL in the spawned environment
+  // so fish/nu/zsh login shells are not used to parse the bootstrap.
+  const interactiveShell = [
+    "script",
+    "-qfc",
+    'exec "$SHELL" --noprofile --norc -i',
+    "/dev/null",
+  ];
+  const command = session.fs
+    ? bwrapEnterArgs({
+        rootStorePath: session.fs.rootStorePath,
+        homeDir: session.fs.homeDir,
+        workdirHostPath: session.fs.workdirHostPath,
+        command: interactiveShell,
+      })
+    : [
+        "env",
+        `SHELL=${shell}`,
+        `PATH=${pathEnv}`,
+        "PS1=kit> ",
+        `KIT_SESSION_ID=${session.id}`,
+        `KIT_SESSION_NAME=${session.name ?? ""}`,
+        `KIT_AGENT=${session.agent}`,
+        `TERM=${process.env.TERM || "xterm-256color"}`,
+        "PAGER=cat",
+        "GIT_PAGER=cat",
+        ...interactiveShell,
+      ];
+  const proc = Bun.spawn(command, {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "ignore",
+    env: {
+      ...process.env,
+      SHELL: shell,
+      PS1: "kit> ",
+      KIT_SESSION_ID: session.id,
+      KIT_SESSION_NAME: session.name ?? "",
+      KIT_AGENT: session.agent,
+      TERM: process.env.TERM || "xterm-256color",
+      PAGER: "cat",
+      GIT_PAGER: "cat",
+      ...(pathEnv ? { PATH: pathEnv } : {}),
     },
-  );
+  });
   procs.set(key, proc);
   ready.set(key, true);
   sendText(ws, "[kit-runtime] pty ready\r\n");

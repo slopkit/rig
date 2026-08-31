@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { $ } from "bun";
+import { createRuntimeApp } from "../src/app.ts";
+import type { Backend } from "../src/backends/types.ts";
+import { SessionStore } from "../src/sessions.ts";
 
 const DIR = join(tmpdir(), `kit-attach-ws-${process.pid}`);
 const CERT = join(DIR, "cert.pem");
@@ -11,23 +14,64 @@ const TOKEN = "attach-ws-token";
 const PORT = 18443 + (process.pid % 500);
 
 describe("attach websocket", () => {
-  test("relays shell I/O for nix session over wss", async () => {
+  test("enters the session filesystem for a nix session over wss", async () => {
     mkdirSync(DIR, { recursive: true });
+    const homeDir = join(DIR, "home");
+    const workdirHostPath = join(DIR, "workdir");
+    const binDir = join(DIR, "bin");
+    mkdirSync(homeDir, { recursive: true });
+    mkdirSync(workdirHostPath, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(join(homeDir, "stack.json"), '{"name":"attach-test"}');
+    const fakeBwrap = join(binDir, "bwrap");
+    writeFileSync(
+      fakeBwrap,
+      `#!/bin/bash
+set -euo pipefail
+[[ "$*" == *"--ro-bind / /"* ]]
+[[ "$*" == *"--bind $KIT_TEST_HOME /home/agent"* ]]
+[[ "$*" == *"--bind $KIT_TEST_WORKDIR /home/agent/workdir"* ]]
+test -f "$KIT_TEST_HOME/stack.json"
+IFS= read -r _
+printf '/home/agent\\n/home/agent/workdir\\n'
+`,
+    );
+    chmodSync(fakeBwrap, 0o755);
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+    process.env.KIT_TEST_HOME = homeDir;
+    process.env.KIT_TEST_WORKDIR = workdirHostPath;
+
     const gen = await $`openssl req -x509 -newkey rsa:2048 -nodes -keyout ${KEY} -out ${CERT} -days 1 -subj /CN=localhost`.quiet();
     expect(gen.exitCode).toBe(0);
 
-    const proc = Bun.spawn(["bun", "run", join(import.meta.dir, "../src/server.ts")], {
-      cwd: join(import.meta.dir, "../.."),
-      env: {
-        ...process.env,
-        KIT_TLS_CERT: CERT,
-        KIT_TLS_KEY: KEY,
-        KIT_RUNTIME_TOKEN: TOKEN,
-        KIT_RUNTIME_PORT: String(PORT),
-        KIT_DATA_DIR: join(DIR, "data"),
+    const backend: Backend = {
+      id: "nix",
+      async create(spec) {
+        return {
+          ...spec,
+          status: "running",
+          createdAt: new Date().toISOString(),
+          attachUrl: `/v1/sessions/${spec.id}/attach`,
+          fs: {
+            rootStorePath: "/",
+            homeDir,
+            workdirHostPath,
+          },
+        };
       },
-      stdout: "pipe",
-      stderr: "pipe",
+    };
+    const app = createRuntimeApp({
+      token: TOKEN,
+      store: new SessionStore({ nix: backend }),
+    });
+    app.listen({
+      hostname: "127.0.0.1",
+      port: PORT,
+      tls: {
+        cert: Bun.file(CERT),
+        key: Bun.file(KEY),
+      },
     });
 
     let ready = false;
@@ -90,12 +134,9 @@ describe("attach websocket", () => {
         const all = chunks.join("");
         if (!sent && all.includes("[kit-runtime] pty ready")) {
           sent = true;
-          // Marker must not appear only as substring of the typed command in a
-          // way that fools clients — use a token distinct from the argv spelling.
-          ws.send("echo ATTACH_PROBE_42\n");
-          ws.send("exit\n");
+          ws.send("echo $HOME; pwd; test -f $HOME/stack.json; exit\n");
         }
-        if (all.includes("ATTACH_PROBE_42") && all.includes("[kit-runtime] shell exited")) {
+        if (all.includes("[kit-runtime] shell exited")) {
           clearTimeout(t);
           resolve();
         }
@@ -106,7 +147,7 @@ describe("attach websocket", () => {
       };
       ws.onclose = () => {
         const all = chunks.join("");
-        if (all.includes("ATTACH_PROBE_42") && all.includes("shell exited")) {
+        if (all.includes("shell exited")) {
           clearTimeout(t);
           resolve();
         }
@@ -114,17 +155,19 @@ describe("attach websocket", () => {
     });
 
     const all = chunks.join("");
-    // Output line from echo, not merely the typed command (command also contains the token).
-    expect(all).toContain("ATTACH_PROBE_42");
-    expect(all).toContain("[kit-runtime] shell exited");
+    expect(all).toContain("/home/agent");
+    expect(all).toContain("/home/agent/workdir");
+    expect(all).toContain("[kit-runtime] shell exited (0)");
     try {
       ws.close();
     } catch {
       /* already closed */
     }
-    proc.kill();
-    await proc.exited;
-    await $`chmod -R u+w ${join(DIR, "data")}`.quiet();
+    await app.stop();
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    delete process.env.KIT_TEST_HOME;
+    delete process.env.KIT_TEST_WORKDIR;
     rmSync(DIR, { recursive: true, force: true });
   }, 20000);
 });
