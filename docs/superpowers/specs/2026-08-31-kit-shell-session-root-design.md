@@ -26,7 +26,7 @@ Today `kit shell [<profile>]` enters a **devenv shell on the host checkout**: la
 
 - Implementing the real Firecracker VMM / block devices in this slice (layout and persistence *model* must match what FC will use later).
 - Hub / registry publishing of roots.
-- Keeping “devenv shell on monorepo” as the meaning of `kit shell` (may be renamed, e.g. `kit devenv`, in a follow-up).
+- Keeping “devenv shell on monorepo” as the meaning of `kit shell` (renamed to **`kit devenv`** — see Relationship to current commands).
 
 ## Decisions (locked)
 
@@ -133,7 +133,7 @@ Attach PTY uses the **same** session root and home/workdir mounts as `kit shell`
 | `kit attach` | **Same session root** as `kit shell` (this milestone) |
 | devenv profiles in `devenv.nix` | Authoring/eval surface for agent envs; activation runs **in-root**, not as host `devenv shell` for sessions |
 
-Rename of “dev shell on monorepo” (if kept) is a small follow-up (`kit devenv` or docs-only).
+Host devenv profile shell is **`kit devenv [<profile>]`** (former `kit shell [<profile>]`).
 
 ## Implementation sketch (not a plan)
 
@@ -142,12 +142,17 @@ Rename of “dev shell on monorepo” (if kept) is a small follow-up (`kit deven
 3. Kit CLI: `shell` → session bwrap enter; `attach` → PTY in same root; workdir flags on `sessions create`.
 4. Tests: layout contract; shell + attach both see `/home/agent/workdir`, `$HOME`, and in-root toolchains; host monorepo not visible unless host-attached workdir.
 
-## Open points
+## Resolved API
 
-Resolved in [`../plans/2026-08-31-session-shell-root.md`](../plans/2026-08-31-session-shell-root.md):
+See [`../plans/2026-08-31-session-shell-root.md`](../plans/2026-08-31-session-shell-root.md) for the full implementation plan. Locked choices:
 
-- Workdir API: `workdir.kind` = `host` | `clone` | `persistent` (+ CLI flags).
-- Nix home volume: `$KIT_DATA_DIR/sessions/<id>/home` (FC-isomorphic).
+| Topic | Resolution |
+|---|---|
+| Workdir on create | `workdir.kind` = `host` \| `clone` \| `persistent`; CLI flags `--workdir-host`, `--workdir-clone` (+ `--workdir-ref`), `--workdir-persistent`; default `{ kind: "persistent", name: "<session-id>" }` |
+| Session FS record | `SessionRecord.fs` = `{ homeDir, workdirHostPath, rootStorePath }` |
+| On-disk layout | `$KIT_DATA_DIR/sessions/<id>/{home,workdir}` + `root-path` file (FC-isomorphic home volume) |
+| Enter | Shared `bwrapEnterArgs` for `kit shell`, `kit attach`, and in-root processes; `KIT_BWRAP` overrides bubblewrap binary |
+| Host devenv | `kit devenv [<profile>]` — not session-scoped |
 
 ## Success criteria
 

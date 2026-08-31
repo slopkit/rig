@@ -54,22 +54,30 @@ runtime if needed. Connection details go to `$XDG_CONFIG_HOME/kit/runtime.json`
 (default `~/.config/kit/runtime.json`):
 
 ```bash
-# Choose one workdir mode; clone also accepts --workdir-ref <ref>.
+# Choose exactly one workdir mode; clone also accepts --workdir-ref <ref>.
 bun run kit -- sessions create --agent unslop-sample --name unslop \
   --workdir-host "$PWD" --prompt "hello"
 # Alternatives:
 #   --workdir-clone https://example.com/project.git --workdir-ref main
 #   --workdir-persistent unslop-project
 bun run kit -- sessions list
+
+# Enter the session root ($HOME=/home/agent, cwd /home/agent/workdir) via bubblewrap:
 bun run kit -- shell unslop
+
+# Attach opens a PTY in the same session root (not host checkout PATH):
 bun run kit -- attach unslop
 
 # optional: foreground supervisor
 bun run kit -- serve
 ```
 
+Session shell and attach require **bubblewrap** on PATH (or set `KIT_BWRAP=/path/to/bwrap`).
+For local agent authoring on the host checkout, use `kit devenv [<profile>]` instead of
+`kit shell`.
+
 Optional overrides: `KIT_RUNTIME_URL`, `KIT_RUNTIME_TOKEN`, `KIT_RUNTIME_INSECURE_TLS=0`,
-`KIT_CONFIG_DIR` / `XDG_CONFIG_HOME`. Logs: `$XDG_CONFIG_HOME/kit/runtime.log`.
+`KIT_CONFIG_DIR` / `XDG_CONFIG_HOME`, `KIT_BWRAP`. Logs: `$XDG_CONFIG_HOME/kit/runtime.log`.
 
 ## Architecture
 

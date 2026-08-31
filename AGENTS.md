@@ -103,6 +103,20 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 - Idle policy may **suspend** (`firecracker`) or leave warm (`nix`).
 - CI and webhooks **attach** to named/id sessions; they do not spawn ad-hoc runtimes outside the supervisor.
 
+### Session filesystem (`nix` backend)
+
+On `sessions create`, the runtime prepares a per-session volume tree and records mounts on the session:
+
+- **On disk:** `$KIT_DATA_DIR/sessions/<id>/home` (persisted `$HOME`), `workdir/` (clone/persistent kinds), `root-path` (Nix store path of the devenv-evaluated root), `meta.json`.
+- **Inside the root** (bubblewrap today; Firecracker guest later): `/` = devenv-evaluated env; `$HOME=/home/agent` with materialized agent files at the home root (no `.agent` wrapper); cwd `/home/agent/workdir` (bind of host path, clone, or persistent volume).
+- **Workdir kinds:** `host` (bind host path), `clone` (`url` + optional `ref`), `persistent` (named dir under `$KIT_DATA_DIR/workdirs/<name>`). Default if omitted: `{ kind: "persistent", name: "<session-id>" }`. CLI: `--workdir-host`, `--workdir-clone`, `--workdir-persistent`, `--workdir-ref` (clone only).
+- **`kit shell <session>`** — requires an existing session; enters its root/home/workdir locally via the same `bwrapEnterArgs` mounts as the runtime (interactive `/bin/bash -i`).
+- **`kit attach <session>`** — PTY spawn uses the **same session root** this milestone (not host `$SHELL` / checkout `.agent` PATH). `KIT_ATTACH_SHELL` remains a debug escape hatch only.
+- **`kit devenv [<profile>]`** — host devenv shell for authoring on the monorepo checkout (former `kit shell [<profile>]`).
+- **Enter helper:** `KIT_BWRAP` overrides the bubblewrap binary; otherwise `bwrap` on PATH is used. Layer processes (MCP, etc.) start inside the same root.
+
+Spec: [`docs/superpowers/specs/2026-08-31-kit-shell-session-root-design.md`](./docs/superpowers/specs/2026-08-31-kit-shell-session-root-design.md).
+
 ### Auth & transport
 
 - All supervisor API and attach/ACP endpoints: **TLS (SSL) required**.
@@ -160,7 +174,7 @@ Details in `docs/superpowers/roadmap.md`.
 
 `kit attach <name|id>` must work from a **remote machine**, not only localhost.
 
-- Supervisor exposes an authenticated **attach endpoint** (WebSocket or SSH gateway) that relays a **PTY** to the session’s harness UI (tmux/PTY inside guest or host-side for `nix` backend).
+- Supervisor exposes an authenticated **attach endpoint** (WebSocket or SSH gateway) that relays a **PTY** to the session’s harness UI (inside the session root via bwrap on `nix`, guest on `firecracker`).
 - CLI: `kit attach review-mr-42 --supervisor https://workers.example.com` (API token over TLS).
 - ACP remains the structured stream for editors/CI; attach remains the **interactive harness** path (TTY; web per agent — see Sessions).
 
