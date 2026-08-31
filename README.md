@@ -39,6 +39,10 @@ bun run e2e
 bun run kit -- compose unslop-sample --harness opencode
 export DEEPSEEK_API_KEY=sk-...   # required
 bash scripts/run-unslop-sample.sh
+
+# devenv shell for an agent profile (layer packages on PATH)
+bun run kit -- shell unslop          # alias → unslop-sample
+bun run kit -- shell unslop-sample
 ```
 
 `test:nix` runs `nix flake check` — agent packages and checks must not need the Bun tree.
