@@ -12,8 +12,6 @@
       }
     ];
 
-    module = {
-      packages = [ pkgs.curl pkgs.jq ];
-    };
+    packages = [ pkgs.curl pkgs.jq ];
   };
 }

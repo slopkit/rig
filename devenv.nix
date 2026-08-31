@@ -1,12 +1,17 @@
 { pkgs, lib, config, ... }:
 {
-  # Agentfile core + layer catalogs (not yet enabled).
+  # Agentfile core + layer catalogs (define agent.layers.*; packages applied when enabled).
   imports = [
     ./modules/agent
     ./layers/base
+    ./layers/shell
     ./layers/git
+    ./layers/git-ssh
     ./layers/gitlab
     ./layers/github
+    ./layers/github-skill
+    ./layers/unslop
+    ./layers/deepseek
   ];
 
   packages = [
@@ -23,12 +28,19 @@
 
   # Profiles = Docker-like layer activation / agent compositions.
   #   devenv --profile devops shell
-  #   devenv --profile gitlab --profile github up
+  #   bun run kit -- shell unslop-sample
   profiles = {
     base.module = {
       agent.layers.base.enable = true;
       agent.stack = [ "base" ];
       agent.name = "base";
+    };
+
+    shell.module = {
+      agent.layers.base.enable = true;
+      agent.layers.shell.enable = true;
+      agent.stack = [ "base" "shell" ];
+      agent.name = "shell";
     };
 
     gitlab.module = {
@@ -55,6 +67,15 @@
 
     gitlab-only.module = {
       imports = [ ./agents/gitlab-only ];
+    };
+
+    unslop-sample.module = {
+      imports = [ ./agents/unslop-sample ];
+    };
+
+    # Alias for shorter `kit shell unslop`
+    unslop = {
+      extends = [ "unslop-sample" ];
     };
   };
 

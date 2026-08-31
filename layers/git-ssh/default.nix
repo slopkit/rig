@@ -21,8 +21,6 @@
       source = ./AGENTS.md;
       mergeable = true;
     };
-    module = {
-      packages = [ pkgs.git pkgs.openssh ];
-    };
+    packages = [ pkgs.git pkgs.openssh ];
   };
 }

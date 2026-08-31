@@ -146,10 +146,44 @@
       description = "Portable hooks materialized per harness (v1: OpenCode).";
     };
 
+    shell = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = ''
+        Absolute path to the interactive shell for `kit attach` PTY.
+        Later layers in the stack override earlier ones. Materialized to
+        `.agent/runtime.json` for the runtime supervisor.
+      '';
+    };
+
+    packages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = ''
+        Nix packages contributed to the devenv shell when this layer is enabled.
+        Collected in modules/agent (not via conditional imports — that causes
+        infinite recursion with config-dependent imports).
+      '';
+    };
+
+    scripts = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule ({ ... }: {
+        options.exec = lib.mkOption {
+          type = lib.types.str;
+          description = "Script body for devenv scripts.<name>.exec";
+        };
+      }));
+      default = { };
+      description = "devenv scripts contributed when this layer is enabled.";
+    };
+
     module = lib.mkOption {
       type = lib.types.deferredModule;
       default = { };
-      description = "Additional devenv module merged when this layer is enabled.";
+      description = ''
+        Escape hatch: extra devenv module. Not auto-imported (would recurse on
+        config). Prefer `packages` / `scripts` / first-class options.
+      '';
     };
   };
 }

@@ -36,16 +36,15 @@
       mergeable = true;
     };
 
-    module = {
-      packages = [ pkgs.gh ];
-      scripts.github-status.exec = ''
-        echo "GitHub layer active"
-        echo "  MCP scope: github"
-        echo "  skill: layers/github/SKILL.md"
-        if command -v gh >/dev/null 2>&1; then
-          gh --version 2>/dev/null | head -1 || true
-        fi
-      '';
-    };
+    packages = [ pkgs.gh ];
+
+    scripts.github-status.exec = ''
+      echo "GitHub layer active"
+      echo "  MCP scope: github"
+      echo "  skill: layers/github/SKILL.md"
+      if command -v gh >/dev/null 2>&1; then
+        gh --version 2>/dev/null | head -1 || true
+      fi
+    '';
   };
 }

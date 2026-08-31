@@ -170,7 +170,7 @@ Layers are the unit of composition. Agents are ordered stacks. Later layers over
 
 ### Capabilities
 
-`depends`, `skills`, `packages`, `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `services`, `processes`, `hooks`, plus `module` escape hatch.
+`depends`, `skills`, `packages` (Nix pkgs → devenv), `shell` (attach PTY binary), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported — use `packages`/`scripts` to avoid config↔imports recursion).
 
 ### Skills
 

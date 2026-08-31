@@ -18,8 +18,6 @@
       fs.writeAllow = [ "/workspace" ];
     };
 
-    module = {
-      packages = [ pkgs.git ];
-    };
+    packages = [ pkgs.git ];
   };
 }

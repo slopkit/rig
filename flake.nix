@@ -24,6 +24,7 @@
 
       kitLayers = {
         base = (layerOut ./layers/base).kitLayers.base;
+        shell = (layerOut ./layers/shell).kitLayers.shell;
         git = (layerOut ./layers/git).kitLayers.git;
         gitlab = (layerOut ./layers/gitlab).kitLayers.gitlab;
         github = (layerOut ./layers/github).kitLayers.github;
@@ -35,6 +36,7 @@
 
       kitLayerMeta = {
         base = (layerOut ./layers/base).kitLayerMeta.base;
+        shell = (layerOut ./layers/shell).kitLayerMeta.shell;
         git = (layerOut ./layers/git).kitLayerMeta.git;
         gitlab = (layerOut ./layers/gitlab).kitLayerMeta.gitlab;
         github = (layerOut ./layers/github).kitLayerMeta.github;
@@ -183,8 +185,11 @@
               [ -f "$unslopOc/harness/opencode/opencode-kit-hooks.js" ]
               [ -f "$unslopOc/bin/kit-ssh-setup" ]
               [ -f "$unslopOc/secretspec.toml" ]
+              [ -f "$unslopOc/runtime.json" ]
               jq -e '.provider.deepseek' "$unslopOc/opencode.json" >/dev/null
               jq -e '.stack | index("unslop")' "$unslopOc/stack.json" >/dev/null
+              jq -e '.stack | index("shell")' "$unslopOc/stack.json" >/dev/null
+              jq -e '.shell | test("bash")' "$unslopOc/runtime.json" >/dev/null
               touch "$out"
             '';
 

@@ -145,11 +145,10 @@ let
   };
 in
 {
+  # Only static imports — never branch imports on `config` (infinite recursion).
   imports = [
     (import ./options.nix { inherit lib; })
-  ] ++ lib.mapAttrsToList
-    (_: layer: layer.module)
-    enabledLayers;
+  ];
 
   config = {
     env = {
@@ -160,14 +159,29 @@ in
       AGENT_MCP_CONFIG = "${cfg.dir}/mcp.json";
     };
 
-    packages = [
-      buildScript
-      inspectScript
-      pkgs.jq
-    ];
+    # Layer packages (first-class) + kit helper scripts.
+    packages = lib.mkMerge (
+      [
+        [
+          buildScript
+          inspectScript
+          pkgs.jq
+        ]
+      ]
+      ++ map (layer: layer.packages) orderedLayers
+    );
 
-    scripts.agentfile-build.exec = "agentfile-build";
-    scripts.agentfile-inspect.exec = "agentfile-inspect";
+    scripts = lib.mkMerge (
+      [
+        {
+          agentfile-build.exec = "agentfile-build";
+          agentfile-inspect.exec = "agentfile-inspect";
+        }
+      ]
+      ++ map
+        (layer: lib.mapAttrs (_: s: { inherit (s) exec; }) layer.scripts)
+        orderedLayers
+    );
 
     processes = mcpProcesses;
 

@@ -1,7 +1,12 @@
 /**
  * Host-side PTY attach for the `nix` backend (and future guests).
  * Uses `script` to allocate a real PTY and relays bytes over WebSocket.
+ *
+ * Shell comes from (in order): KIT_ATTACH_SHELL, `.agent/runtime.json` (layer
+ * `shell` option), then `/bin/bash`.
  */
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { SessionRecord } from "./backends/types.ts";
 
 type WsLike = {
@@ -18,6 +23,23 @@ const ready = new Map<string, boolean>();
 
 function connKey(ws: WsLike): string {
   return ws.data?.id ?? ws.data?.params?.id ?? "unknown";
+}
+
+/** Resolve attach shell from env or agent materialize output. */
+export function resolveAttachShell(workspaceRoot = process.cwd()): string {
+  if (process.env.KIT_ATTACH_SHELL && process.env.KIT_ATTACH_SHELL.length > 0) {
+    return process.env.KIT_ATTACH_SHELL;
+  }
+  const runtimePath = join(workspaceRoot, ".agent", "runtime.json");
+  if (existsSync(runtimePath)) {
+    try {
+      const raw = JSON.parse(readFileSync(runtimePath, "utf8")) as { shell?: unknown };
+      if (typeof raw.shell === "string" && raw.shell.length > 0) return raw.shell;
+    } catch {
+      /* ignore malformed */
+    }
+  }
+  return "/bin/bash";
 }
 
 export function attachInfo(
@@ -54,8 +76,12 @@ function sendText(ws: WsLike, text: string | Uint8Array): void {
   ws.send(payload);
 }
 
-/** Spawn an interactive bash in a PTY via `script`, pipe to the websocket. */
-export function openAttachPty(ws: WsLike, session: SessionRecord): void {
+/** Spawn an interactive shell in a PTY via `script`, pipe to the websocket. */
+export function openAttachPty(
+  ws: WsLike,
+  session: SessionRecord,
+  workspaceRoot = process.cwd(),
+): void {
   if (session.status === "stopped" || session.status === "suspended" || session.status === "failed") {
     sendText(
       ws,
@@ -70,15 +96,15 @@ export function openAttachPty(ws: WsLike, session: SessionRecord): void {
   }
 
   const key = connKey(ws);
+  const shell = resolveAttachShell(workspaceRoot);
   sendText(
     ws,
     `\r\n[kit-runtime] attach ${session.name ?? session.id} ` +
-      `(agent=${session.agent} backend=${session.backend})\r\n`,
+      `(agent=${session.agent} backend=${session.backend} shell=${shell})\r\n`,
   );
 
   // `script -c` runs `$SHELL -c <cmd>`. Set SHELL via `env` so fish/nu/zsh
   // login shells are not used to parse the bootstrap (nu rejects bash syntax).
-  const shell = process.env.KIT_ATTACH_SHELL || "/bin/bash";
   const proc = Bun.spawn(
     [
       "env",
@@ -98,7 +124,6 @@ export function openAttachPty(ws: WsLike, session: SessionRecord): void {
     {
       stdin: "pipe",
       stdout: "pipe",
-      // Ignore stderr to avoid unbounded buffering (PTY output is on stdout via script).
       stderr: "ignore",
       env: process.env,
     },
@@ -155,7 +180,6 @@ export function writeAttachPty(
   else if (message instanceof Uint8Array) data = Buffer.from(message).toString("utf8");
   else if (message instanceof ArrayBuffer) data = Buffer.from(message).toString("utf8");
   else if (message && typeof message === "object") {
-    // Elysia may JSON-parse; recover raw text if possible
     data = JSON.stringify(message);
   } else data = String(message ?? "");
 

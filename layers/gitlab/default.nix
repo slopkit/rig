@@ -45,16 +45,15 @@
       }
     ];
 
-    module = {
-      packages = [ pkgs.glab ];
-      scripts.gitlab-status.exec = ''
-        echo "GitLab layer active"
-        echo "  MCP scope: gitlab"
-        echo "  skill: layers/gitlab/SKILL.md"
-        if command -v glab >/dev/null 2>&1; then
-          glab version 2>/dev/null || true
-        fi
-      '';
-    };
+    packages = [ pkgs.glab ];
+
+    scripts.gitlab-status.exec = ''
+      echo "GitLab layer active"
+      echo "  MCP scope: gitlab"
+      echo "  skill: layers/gitlab/SKILL.md"
+      if command -v glab >/dev/null 2>&1; then
+        glab version 2>/dev/null || true
+      fi
+    '';
   };
 }

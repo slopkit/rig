@@ -35,10 +35,14 @@ describe("nixEval (flake kitCatalog)", () => {
       "github",
       "github-skill",
       "gitlab",
+      "shell",
       "unslop",
     ]);
+    expect(catalog.layers.shell.shell).toContain("/bin/bash");
+    expect(catalog.layers.git.packages.some((p) => p.includes("git"))).toBe(true);
     expect(catalog.agents.devops.stack).toContain("git");
     expect(catalog.agents["github-skill-demo"]).toBeTruthy();
+    expect(catalog.agents["unslop-sample"].stack).toContain("shell");
     expect(catalog.agents["unslop-sample"].stack).toContain("unslop");
   });
 });

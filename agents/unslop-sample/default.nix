@@ -1,12 +1,13 @@
-# Sample agent: unslop + DeepSeek OpenCode + git over SSH.
+# Sample agent: unslop + DeepSeek OpenCode + git over SSH + attach shell.
 { lib, ... }:
 {
   agent = {
     name = "unslop-sample";
     description = "OpenCode + DeepSeek + pstack unslop + git/SSH secrets.";
-    stack = [ "base" "git" "git-ssh" "unslop" "deepseek" ];
+    stack = [ "base" "shell" "git" "git-ssh" "unslop" "deepseek" ];
     layers = {
       base.enable = true;
+      shell.enable = true;
       git.enable = true;
       "git-ssh".enable = true;
       unslop.enable = true;

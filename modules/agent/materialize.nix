@@ -98,6 +98,18 @@ let
 
   sandbox = mergeSandbox stackLayers;
 
+  # Last non-null layer.shell in stack order wins.
+  attachShell =
+    lib.foldl'
+      (cur: layer: if layer.shell != null then layer.shell else cur)
+      null
+      stackLayers;
+
+  runtimeJson = builtins.toJSON (
+    { }
+    // lib.optionalAttrs (attachShell != null) { shell = attachShell; }
+  );
+
   # Collect file contributions in stack order.
   contributions = lib.concatMap
     (layer:
@@ -359,6 +371,8 @@ pkgs.runCommand "kit-agent-${name}"
       stack = agent.stack;
       harness = harness;
     })} > "$out/agent.json"
+
+    printf '%s\n' ${lib.escapeShellArg runtimeJson} > "$out/runtime.json"
 
     ${lib.optionalString (harness == "opencode") ''
       mkdir -p "$out/harness/opencode"

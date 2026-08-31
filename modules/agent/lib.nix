@@ -47,7 +47,9 @@ let
 
   exportLayer = n: l: {
     name = n;
-    inherit (l) description depends enable;
+    inherit (l) description depends enable shell;
+    packages = map toString l.packages;
+    scripts = lib.mapAttrs (_: s: { inherit (s) exec; }) l.scripts;
     skills = map exportSkill l.skills;
     mcp = lib.mapAttrs exportMcp l.mcp;
     secretspec = if l.secretspec == null then null else toString l.secretspec;
