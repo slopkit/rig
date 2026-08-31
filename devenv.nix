@@ -28,8 +28,9 @@
   };
 
   # Profiles = Docker-like layer activation / agent compositions.
+  # Profiles select a host devenv shell; `kit shell` enters a runtime session root.
   #   devenv --profile devops shell
-  #   bun run kit -- shell unslop-sample
+  #   bun run kit -- devenv unslop-sample
   profiles = {
     base.module = {
       agent.layers.base.enable = true;
@@ -74,7 +75,7 @@
       imports = [ ./agents/unslop-sample ];
     };
 
-    # Alias for shorter `kit shell unslop`
+    # Alias for shorter `kit devenv unslop`
     unslop = {
       extends = [ "unslop-sample" ];
     };
