@@ -29,12 +29,16 @@ describe("nixEval (flake kitCatalog)", () => {
     const catalog = await evalCatalog(ROOT);
     expect(Object.keys(catalog.layers).sort()).toEqual([
       "base",
+      "deepseek",
       "git",
+      "git-ssh",
       "github",
       "github-skill",
       "gitlab",
+      "unslop",
     ]);
     expect(catalog.agents.devops.stack).toContain("git");
     expect(catalog.agents["github-skill-demo"]).toBeTruthy();
+    expect(catalog.agents["unslop-sample"].stack).toContain("unslop");
   });
 });

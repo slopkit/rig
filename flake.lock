@@ -81,6 +81,40 @@
       },
       "parent": []
     },
+    "agent-unslop-sample": {
+      "inputs": {
+        "kit": [
+          "kit"
+        ],
+        "layer-base": [
+          "layer-base"
+        ],
+        "layer-deepseek": [
+          "layer-deepseek"
+        ],
+        "layer-git": [
+          "layer-git"
+        ],
+        "layer-git-ssh": [
+          "layer-git-ssh"
+        ],
+        "layer-unslop": [
+          "layer-unslop"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "path": "./agents/unslop-sample",
+        "type": "path"
+      },
+      "original": {
+        "path": "./agents/unslop-sample",
+        "type": "path"
+      },
+      "parent": []
+    },
     "kit": {
       "inputs": {
         "nixpkgs": [
@@ -108,6 +142,17 @@
       },
       "parent": []
     },
+    "layer-deepseek": {
+      "locked": {
+        "path": "./layers/deepseek",
+        "type": "path"
+      },
+      "original": {
+        "path": "./layers/deepseek",
+        "type": "path"
+      },
+      "parent": []
+    },
     "layer-git": {
       "locked": {
         "path": "./layers/git",
@@ -115,6 +160,17 @@
       },
       "original": {
         "path": "./layers/git",
+        "type": "path"
+      },
+      "parent": []
+    },
+    "layer-git-ssh": {
+      "locked": {
+        "path": "./layers/git-ssh",
+        "type": "path"
+      },
+      "original": {
+        "path": "./layers/git-ssh",
         "type": "path"
       },
       "parent": []
@@ -152,6 +208,17 @@
       },
       "parent": []
     },
+    "layer-unslop": {
+      "locked": {
+        "path": "./layers/unslop",
+        "type": "path"
+      },
+      "original": {
+        "path": "./layers/unslop",
+        "type": "path"
+      },
+      "parent": []
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1788039129,
@@ -173,12 +240,16 @@
         "agent-devops": "agent-devops",
         "agent-github-skill-demo": "agent-github-skill-demo",
         "agent-gitlab-only": "agent-gitlab-only",
+        "agent-unslop-sample": "agent-unslop-sample",
         "kit": "kit",
         "layer-base": "layer-base",
+        "layer-deepseek": "layer-deepseek",
         "layer-git": "layer-git",
+        "layer-git-ssh": "layer-git-ssh",
         "layer-github": "layer-github",
         "layer-github-skill": "layer-github-skill",
         "layer-gitlab": "layer-gitlab",
+        "layer-unslop": "layer-unslop",
         "nixpkgs": "nixpkgs"
       }
     }
