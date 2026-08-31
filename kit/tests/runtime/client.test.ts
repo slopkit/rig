@@ -108,21 +108,31 @@ describe("kit serve", () => {
   const XDG = join(tmpdir(), `kit-serve-xdg-${process.pid}`);
   const port = 19443 + (process.pid % 200);
   const prevXdg = process.env.XDG_CONFIG_HOME;
+  const prevDataDir = process.env.KIT_DATA_DIR;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    if (existsSync(join(XDG, "data"))) {
+      await Bun.spawn(["chmod", "-R", "u+w", join(XDG, "data")]).exited;
+    }
     rmSync(XDG, { recursive: true, force: true });
     mkdirSync(XDG, { recursive: true });
     process.env.XDG_CONFIG_HOME = XDG;
+    process.env.KIT_DATA_DIR = join(XDG, "data");
     delete process.env.KIT_CONFIG_DIR;
     delete process.env.KIT_RUNTIME_CONNECT;
   });
 
-  afterAll(() => {
+  afterAll(async () => {
     stopTestServe();
+    if (existsSync(join(XDG, "data"))) {
+      await Bun.spawn(["chmod", "-R", "u+w", join(XDG, "data")]).exited;
+    }
     rmSync(CERT_DIR, { recursive: true, force: true });
     rmSync(XDG, { recursive: true, force: true });
     if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = prevXdg;
+    if (prevDataDir === undefined) delete process.env.KIT_DATA_DIR;
+    else process.env.KIT_DATA_DIR = prevDataDir;
   });
 
   test("writes XDG runtime.json and accepts sessions without client env", async () => {
@@ -161,7 +171,7 @@ describe("kit serve", () => {
     expect(Array.isArray(sessions)).toBe(true);
 
     const created = await client.createSession({
-      agent: "devops",
+      agent: "unslop-sample",
       name: `dx-${process.pid}`,
       work: { prompt: "hi" },
     });
