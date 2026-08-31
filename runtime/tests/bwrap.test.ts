@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bwrapEnterArgs } from "../src/bwrap.ts";
@@ -69,19 +69,24 @@ describe("bwrapEnterArgs", () => {
     }
   });
 
-  test("integration: HOME and pwd inside a generated root when available", () => {
+  test("integration: enters a generated root with home content and script", () => {
     const bwrap = process.env.KIT_BWRAP || Bun.which("bwrap");
     const root = process.env.KIT_BWRAP_TEST_ROOT;
     if (!bwrap || !root) return;
 
     const home = mkdtempSync(join(tmpdir(), "kit-bwrap-home-"));
     const workdir = mkdtempSync(join(tmpdir(), "kit-bwrap-wd-"));
+    writeFileSync(join(home, "stack.json"), "{}\n");
 
     const argv = bwrapEnterArgs({
       rootStorePath: root,
       homeDir: home,
       workdirHostPath: workdir,
-      command: ["/bin/bash", "-c", "echo $HOME; pwd"],
+      command: [
+        "/bin/bash",
+        "-c",
+        'echo "$HOME"; pwd; command -v script; test -f "$HOME/stack.json"',
+      ],
     });
 
     const result = spawnSync(argv[0], argv.slice(1), { encoding: "utf8" });
@@ -89,5 +94,6 @@ describe("bwrapEnterArgs", () => {
     const lines = result.stdout.trim().split("\n");
     expect(lines[0]).toBe("/home/agent");
     expect(lines[1]).toBe("/home/agent/workdir");
+    expect(lines[2]).toBe("/bin/script");
   });
 });
