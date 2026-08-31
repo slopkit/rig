@@ -1,72 +1,124 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bwrapEnterArgs } from "../src/bwrap.ts";
 
-describe("bwrapEnterArgs", () => {
-  test("builds argv with session root binds and command", () => {
-    const previousKitBwrap = process.env.KIT_BWRAP;
-    process.env.KIT_BWRAP = "/custom/bin/bwrap";
+const BINDS = [
+  "--ro-bind",
+  "/nix/store/abc-root",
+  "/",
+  "--dir",
+  "/home",
+  "--dir",
+  "/home/agent",
+  "--dir",
+  "/tmp",
+  "--dir",
+  "/dev",
+  "--dir",
+  "/proc",
+  "--dir",
+  "/nix",
+  "--dir",
+  "/nix/store",
+  "--ro-bind",
+  "/nix/store",
+  "/nix/store",
+  "--bind",
+  "/data/sessions/s1/home",
+  "/home/agent",
+  "--dir",
+  "/home/agent/workdir",
+  "--bind",
+  "/host/project",
+  "/home/agent/workdir",
+  "--dev",
+  "/dev",
+  "--proc",
+  "/proc",
+  "--chdir",
+  "/home/agent/workdir",
+  "--setenv",
+  "HOME",
+  "/home/agent",
+  "--setenv",
+  "PATH",
+  "/bin:/usr/bin",
+];
 
+const session = {
+  rootStorePath: "/nix/store/abc-root",
+  homeDir: "/data/sessions/s1/home",
+  workdirHostPath: "/host/project",
+  command: ["/bin/bash", "-i"],
+};
+
+describe("bwrapEnterArgs", () => {
+  let previousKitBwrap: string | undefined;
+  let previousKeepEnv: string | undefined;
+  let previousTerm: string | undefined;
+
+  beforeEach(() => {
+    previousKitBwrap = process.env.KIT_BWRAP;
+    previousKeepEnv = process.env.KIT_BWRAP_KEEP_ENV;
+    previousTerm = process.env.TERM;
+    process.env.KIT_BWRAP = "/custom/bin/bwrap";
+    process.env.TERM = "xterm-kitty";
+    delete process.env.KIT_BWRAP_KEEP_ENV;
+  });
+
+  afterEach(() => {
+    restore("KIT_BWRAP", previousKitBwrap);
+    restore("KIT_BWRAP_KEEP_ENV", previousKeepEnv);
+    restore("TERM", previousTerm);
+  });
+
+  test("builds argv with session root binds and command", () => {
+    expect(bwrapEnterArgs({ ...session, clearEnv: false })).toEqual([
+      "/custom/bin/bwrap",
+      ...BINDS,
+      "/bin/bash",
+      "-i",
+    ]);
+  });
+
+  test("clears the host environment by default and sets a minimal one", () => {
+    expect(bwrapEnterArgs(session)).toEqual([
+      "/custom/bin/bwrap",
+      "--clearenv",
+      ...BINDS,
+      "--setenv",
+      "TERM",
+      "xterm-kitty",
+      "/bin/bash",
+      "-i",
+    ]);
+  });
+
+  test("passes declared env through --setenv instead of the host env", () => {
     const argv = bwrapEnterArgs({
-      rootStorePath: "/nix/store/abc-root",
-      homeDir: "/data/sessions/s1/home",
-      workdirHostPath: "/host/project",
-      command: ["/bin/bash", "-i"],
+      ...session,
+      clearEnv: true,
+      env: { KIT_SESSION_ID: "s1", GITLAB_API_URL: "https://gitlab.com/api/v4" },
     });
 
-    try {
-      expect(argv).toEqual([
-        "/custom/bin/bwrap",
-        "--ro-bind",
-        "/nix/store/abc-root",
-        "/",
-        "--dir",
-        "/home",
-        "--dir",
-        "/home/agent",
-        "--dir",
-        "/tmp",
-        "--dir",
-        "/dev",
-        "--dir",
-        "/proc",
-        "--dir",
-        "/nix",
-        "--dir",
-        "/nix/store",
-        "--ro-bind",
-        "/nix/store",
-        "/nix/store",
-        "--bind",
-        "/data/sessions/s1/home",
-        "/home/agent",
-        "--dir",
-        "/home/agent/workdir",
-        "--bind",
-        "/host/project",
-        "/home/agent/workdir",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--chdir",
-        "/home/agent/workdir",
-        "--setenv",
-        "HOME",
-        "/home/agent",
-        "--setenv",
-        "PATH",
-        "/bin:/usr/bin",
-        "/bin/bash",
-        "-i",
-      ]);
-    } finally {
-      if (previousKitBwrap === undefined) delete process.env.KIT_BWRAP;
-      else process.env.KIT_BWRAP = previousKitBwrap;
-    }
+    expect(argv).toContain("--clearenv");
+    expect(argv.join(" ")).toContain("--setenv KIT_SESSION_ID s1");
+    expect(argv.join(" ")).toContain(
+      "--setenv GITLAB_API_URL https://gitlab.com/api/v4",
+    );
+    expect(argv.slice(-2)).toEqual(["/bin/bash", "-i"]);
+  });
+
+  test("KIT_BWRAP_KEEP_ENV=1 keeps the host environment for debugging", () => {
+    process.env.KIT_BWRAP_KEEP_ENV = "1";
+
+    const argv = bwrapEnterArgs({ ...session, clearEnv: true });
+
+    expect(argv).not.toContain("--clearenv");
+    expect(argv).toEqual(["/custom/bin/bwrap", ...BINDS, "/bin/bash", "-i"]);
   });
 
   test("integration: enters a generated root with home content and script", () => {
@@ -82,18 +134,30 @@ describe("bwrapEnterArgs", () => {
       rootStorePath: root,
       homeDir: home,
       workdirHostPath: workdir,
+      env: { KIT_SESSION_ID: "integration" },
       command: [
         "/bin/bash",
         "-c",
-        'echo "$HOME"; pwd; command -v script; test -f "$HOME/stack.json"',
+        'echo "$HOME"; pwd; command -v script; echo "$KIT_SESSION_ID"; ' +
+          'echo "${KIT_BWRAP_SECRET_PROBE:-unset}"; test -f "$HOME/stack.json"',
       ],
     });
 
-    const result = spawnSync(argv[0], argv.slice(1), { encoding: "utf8" });
+    const result = spawnSync(argv[0], argv.slice(1), {
+      encoding: "utf8",
+      env: { ...process.env, KIT_BWRAP_SECRET_PROBE: "leaked" },
+    });
     expect(result.status).toBe(0);
     const lines = result.stdout.trim().split("\n");
     expect(lines[0]).toBe("/home/agent");
     expect(lines[1]).toBe("/home/agent/workdir");
     expect(lines[2]).toBe("/bin/script");
+    expect(lines[3]).toBe("integration");
+    expect(lines[4]).toBe("unset");
   });
 });
+
+function restore(key: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[key];
+  else process.env[key] = value;
+}

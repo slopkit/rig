@@ -45,20 +45,34 @@ export async function startSessionProcesses(
         throw new Error(`invalid MCP server config: ${name}`);
       }
 
+      // Declared `env` goes through bwrap --setenv, not the host environment:
+      // with --clearenv this is the only way the server sees its config, and
+      // nothing else from the host leaks into it.
       const argv = bwrapEnterArgs({
         ...session.fs,
         command: [server.command, ...(server.args ?? [])],
+        clearEnv: true,
+        ...(server.env ? { env: server.env } : {}),
       });
       const child = Bun.spawn(argv, {
         stdin: "ignore",
         stdout: "ignore",
         stderr: "ignore",
-        ...(server.env
-          ? { env: { ...process.env, ...server.env } }
-          : {}),
       });
       pids.add(child.pid);
       child.unref();
+
+      void child.exited.then((code) => {
+        // A dead MCP server must not take the session down, but it must not
+        // die silently either.
+        if (code !== 0) {
+          console.error(
+            `[kit-runtime] MCP server '${name}' for session ${session.id} ` +
+              `exited with code ${code}`,
+          );
+        }
+        pids.delete(child.pid);
+      });
     }
   } catch (error) {
     terminatePids(pids);

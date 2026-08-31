@@ -11,6 +11,14 @@ export function sessionShellArgs(session: RuntimeSession): string[] {
     homeDir: session.fs.homeDir,
     workdirHostPath: session.fs.workdirHostPath,
     command: ["/bin/bash", "-i"],
+    clearEnv: true,
+    env: {
+      SHELL: "/bin/bash",
+      PS1: "kit> ",
+      KIT_SESSION_ID: session.id,
+      KIT_SESSION_NAME: session.name ?? "",
+      KIT_AGENT: session.agent,
+    },
   });
 }
 

@@ -6,11 +6,14 @@ import {
 } from "../../src/lib/session-shell.ts";
 
 const previousKitBwrap = process.env.KIT_BWRAP;
+const previousTerm = process.env.TERM;
 const CLI = join(import.meta.dir, "../../src/index.ts");
 
 afterEach(() => {
   if (previousKitBwrap === undefined) delete process.env.KIT_BWRAP;
   else process.env.KIT_BWRAP = previousKitBwrap;
+  if (previousTerm === undefined) delete process.env.TERM;
+  else process.env.TERM = previousTerm;
 });
 
 describe("session shell", () => {
@@ -41,6 +44,7 @@ describe("session shell", () => {
 
   test("builds interactive bash argv from the runtime session filesystem", () => {
     process.env.KIT_BWRAP = "/custom/bin/bwrap";
+    process.env.TERM = "xterm-kitty";
 
     expect(
       sessionShellArgs({
@@ -56,6 +60,7 @@ describe("session shell", () => {
       }),
     ).toEqual([
       "/custom/bin/bwrap",
+      "--clearenv",
       "--ro-bind",
       "/nix/store/abc-root",
       "/",
@@ -96,6 +101,24 @@ describe("session shell", () => {
       "--setenv",
       "PATH",
       "/bin:/usr/bin",
+      "--setenv",
+      "TERM",
+      "xterm-kitty",
+      "--setenv",
+      "SHELL",
+      "/bin/bash",
+      "--setenv",
+      "PS1",
+      "kit> ",
+      "--setenv",
+      "KIT_SESSION_ID",
+      "s1",
+      "--setenv",
+      "KIT_SESSION_NAME",
+      "",
+      "--setenv",
+      "KIT_AGENT",
+      "devops",
       "/bin/bash",
       "-i",
     ]);

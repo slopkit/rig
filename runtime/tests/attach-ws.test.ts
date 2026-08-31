@@ -38,7 +38,10 @@ printf '/home/agent\\n/home/agent/workdir\\n'
     );
     chmodSync(fakeBwrap, 0o755);
     const previousPath = process.env.PATH;
+    const previousBwrap = process.env.KIT_BWRAP;
     process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+    // Pin the stub: an ambient KIT_BWRAP would otherwise run real bubblewrap.
+    process.env.KIT_BWRAP = fakeBwrap;
     process.env.KIT_TEST_HOME = homeDir;
     process.env.KIT_TEST_WORKDIR = workdirHostPath;
 
@@ -166,6 +169,8 @@ printf '/home/agent\\n/home/agent/workdir\\n'
     await app.stop();
     if (previousPath === undefined) delete process.env.PATH;
     else process.env.PATH = previousPath;
+    if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+    else process.env.KIT_BWRAP = previousBwrap;
     delete process.env.KIT_TEST_HOME;
     delete process.env.KIT_TEST_WORKDIR;
     rmSync(DIR, { recursive: true, force: true });

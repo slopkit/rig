@@ -47,6 +47,7 @@ describe("session processes", () => {
       (() =>
         ({
           pid: 4242,
+          exited: new Promise<number>(() => {}),
           unref: () => {
             unrefCalled = true;
           },
@@ -91,6 +92,7 @@ describe("session processes", () => {
       (() =>
         ({
           pid: 4343,
+          exited: new Promise<number>(() => {}),
           unref: () => {},
         }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
     );
@@ -102,6 +104,90 @@ describe("session processes", () => {
 
       expect(kill).toHaveBeenCalledWith(4343, "SIGTERM");
     } finally {
+      spawn.mockRestore();
+      kill.mockRestore();
+    }
+  });
+
+  test("passes declared MCP env through bwrap instead of the host environment", async () => {
+    const session = makeSession(tempRoot);
+    writeFileSync(
+      join(session.fs!.homeDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          gitlab: {
+            command: "/bin/mcp-gitlab",
+            args: [],
+            env: { GITLAB_API_URL: "https://gitlab.com/api/v4" },
+          },
+        },
+      }),
+    );
+
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() =>
+        ({
+          pid: 4545,
+          exited: new Promise<number>(() => {}),
+          unref: () => {},
+        }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
+    );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+
+    try {
+      await startSessionProcesses(session);
+
+      const [argv, options] = spawn.mock.calls[0]! as [
+        string[],
+        { env?: Record<string, string> },
+      ];
+      expect(argv).toContain("--clearenv");
+      expect(argv.join(" ")).toContain(
+        "--setenv GITLAB_API_URL https://gitlab.com/api/v4",
+      );
+      expect(options.env).toBeUndefined();
+    } finally {
+      await stopSessionProcesses(session);
+      spawn.mockRestore();
+      kill.mockRestore();
+    }
+  });
+
+  test("logs an MCP server that exits non-zero without failing the session", async () => {
+    const session = makeSession(tempRoot);
+    writeFileSync(
+      join(session.fs!.homeDir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: { flaky: { command: "/bin/mcp-flaky", args: [] } },
+      }),
+    );
+
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() =>
+        ({
+          pid: 4646,
+          exited: Promise.resolve(7),
+          unref: () => {},
+        }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
+    );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+    const errors: string[] = [];
+    const consoleError = spyOn(console, "error").mockImplementation(
+      ((message: string) => {
+        errors.push(String(message));
+      }) as typeof console.error,
+    );
+
+    try {
+      await startSessionProcesses(session);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(errors.join("\n")).toContain("MCP server 'flaky'");
+      expect(errors.join("\n")).toContain("exited with code 7");
+    } finally {
+      consoleError.mockRestore();
+      await stopSessionProcesses(session);
       spawn.mockRestore();
       kill.mockRestore();
     }
@@ -124,6 +210,7 @@ describe("session processes", () => {
       (() =>
         ({
           pid: 4444,
+          exited: new Promise<number>(() => {}),
           unref: () => {},
         }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
     );

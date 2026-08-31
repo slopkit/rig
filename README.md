@@ -76,8 +76,12 @@ Session shell and attach require **bubblewrap** on PATH (or set `KIT_BWRAP=/path
 For local agent authoring on the host checkout, use `kit devenv [<profile>]` instead of
 `kit shell`.
 
+Session processes run with `--clearenv`, so the host environment (tokens, agent sockets)
+stays out of the sandbox. Set `KIT_BWRAP_KEEP_ENV=1` to keep it while debugging.
+
 Optional overrides: `KIT_RUNTIME_URL`, `KIT_RUNTIME_TOKEN`, `KIT_RUNTIME_INSECURE_TLS=0`,
-`KIT_CONFIG_DIR` / `XDG_CONFIG_HOME`, `KIT_BWRAP`. Logs: `$XDG_CONFIG_HOME/kit/runtime.log`.
+`KIT_CONFIG_DIR` / `XDG_CONFIG_HOME`, `KIT_BWRAP`, `KIT_BWRAP_KEEP_ENV`.
+Logs: `$XDG_CONFIG_HOME/kit/runtime.log`.
 
 ## Architecture
 
