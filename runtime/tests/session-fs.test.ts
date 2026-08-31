@@ -1,5 +1,13 @@
 import { describe, expect, test, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { kitDataDir, sessionFsLayout, prepareSessionFs } from "../src/session-fs.ts";
@@ -39,5 +47,43 @@ describe("session-fs", () => {
     expect(existsSync(join(prepared.homeDir, "workdir"))).toBe(false);
     expect(prepared.workdirHostPath).toBe(hostWd);
     expect(readFileSync(sessionFsLayout("s1").rootPathFile, "utf8").trim()).toBe(root);
+  });
+
+  test("prepareSessionFs leaves the home writable after a read-only store copy", async () => {
+    const mat = mkdtempSync(join(tmpdir(), "mat-"));
+    mkdirSync(join(mat, "skills", "demo"), { recursive: true });
+    writeFileSync(join(mat, "skills", "demo", "SKILL.md"), "# demo");
+    writeFileSync(join(mat, "mcp.json"), "{}");
+    // Mimic /nix/store permissions: read-only files inside read-only dirs.
+    chmodSync(join(mat, "skills", "demo", "SKILL.md"), 0o444);
+    chmodSync(join(mat, "mcp.json"), 0o444);
+    chmodSync(join(mat, "skills", "demo"), 0o555);
+    chmodSync(join(mat, "skills"), 0o555);
+
+    const hostWd = mkdtempSync(join(tmpdir(), "wd-"));
+    const root = mkdtempSync(join(tmpdir(), "root-"));
+    try {
+      const prepared = await prepareSessionFs({
+        sessionId: "writable",
+        workdir: { kind: "host", path: hostWd },
+        rootStorePath: root,
+        materializeStorePath: mat,
+      });
+
+      writeFileSync(join(prepared.homeDir, ".bash_history"), "echo hi\n");
+      writeFileSync(join(prepared.homeDir, "mcp.json"), '{"mcpServers":{}}');
+      writeFileSync(join(prepared.homeDir, "skills", "demo", "SKILL.md"), "# edited");
+      writeFileSync(join(prepared.homeDir, "skills", "demo", "notes.md"), "scratch");
+
+      expect(readFileSync(join(prepared.homeDir, "skills", "demo", "SKILL.md"), "utf8")).toBe(
+        "# edited",
+      );
+    } finally {
+      chmodSync(join(mat, "skills"), 0o755);
+      chmodSync(join(mat, "skills", "demo"), 0o755);
+      rmSync(mat, { recursive: true, force: true });
+      rmSync(hostWd, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

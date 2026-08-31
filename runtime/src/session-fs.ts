@@ -1,7 +1,10 @@
 import {
+  chmodSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  readdirSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -75,6 +78,20 @@ export function sessionFsLayout(sessionId: string): SessionFsLayout {
   };
 }
 
+/**
+ * Nix store trees are copied in read-only (0444/0555); the session home is the
+ * agent's writable `$HOME`, so restore owner write on every copied entry.
+ */
+function makeWritable(path: string): void {
+  const stats = lstatSync(path);
+  if (stats.isSymbolicLink()) return;
+
+  chmodSync(path, stats.mode | 0o200);
+  if (!stats.isDirectory()) return;
+
+  for (const entry of readdirSync(path)) makeWritable(join(path, entry));
+}
+
 async function prepareWorkdir(
   workdir: WorkdirSpec,
   layout: SessionFsLayout,
@@ -127,6 +144,7 @@ export async function prepareSessionFs(input: {
   mkdirSync(layout.homeDir, { recursive: true });
 
   cpSync(input.materializeStorePath, layout.homeDir, { recursive: true });
+  makeWritable(layout.homeDir);
   writeFileSync(layout.rootPathFile, input.rootStorePath, "utf8");
 
   const workdirHostPath = await prepareWorkdir(input.workdir, layout);
