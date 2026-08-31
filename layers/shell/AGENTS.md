@@ -1,5 +1,6 @@
 # Shell layer — bash for attach.
 
-Sets `agent.layers.shell.shell` to a Nix store bash. Materialized as
-`.agent/runtime.json` for the supervisor. Prefer this over host `$SHELL`
-(nu/fish break `script -c` bootstrap).
+Contributes `bashInteractive` via first-class `packages`. Materialize unions
+layer packages into `.agent/packages` and writes `path` in
+`.agent/runtime.json`. The runtime attach PTY prepends that `path` and uses
+`bash` from it (not host `$SHELL` — nu/fish break `script -c` bootstrap).

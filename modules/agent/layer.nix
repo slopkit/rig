@@ -146,21 +146,15 @@
       description = "Portable hooks materialized per harness (v1: OpenCode).";
     };
 
-    shell = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = ''
-        Absolute path to the interactive shell for `kit attach` PTY.
-        Later layers in the stack override earlier ones. Materialized to
-        `.agent/runtime.json` for the runtime supervisor.
-      '';
-    };
-
     packages = lib.mkOption {
       type = lib.types.listOf lib.types.package;
       default = [ ];
       description = ''
-        Nix packages contributed to the devenv shell when this layer is enabled.
+        Nix packages contributed by this layer. Used for:
+        - devenv PATH when the layer is enabled
+        - materialize: unioned into `.agent/packages` + `runtime.json` `path`
+          so `kit attach` PTY gets the same tools (include bashInteractive for
+          a store-backed attach shell).
         Collected in modules/agent (not via conditional imports — that causes
         infinite recursion with config-dependent imports).
       '';

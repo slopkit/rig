@@ -170,7 +170,7 @@ Layers are the unit of composition. Agents are ordered stacks. Later layers over
 
 ### Capabilities
 
-`depends`, `skills`, `packages` (Nix pkgs → devenv), `shell` (attach PTY binary), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported — use `packages`/`scripts` to avoid config↔imports recursion).
+`depends`, `skills`, `packages` (Nix pkgs → devenv PATH and materialize `.agent/packages` + `runtime.json` `path` for `kit attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported — use `packages`/`scripts` to avoid config↔imports recursion). The `shell` layer contributes `bashInteractive` via `packages` (no separate shell field).
 
 ### Skills
 

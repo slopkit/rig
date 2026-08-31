@@ -47,7 +47,6 @@ export type NixLayer = {
   description: string;
   depends: string[];
   enable: boolean;
-  shell: string | null;
   packages: string[];
   scripts: Record<string, { exec: string }>;
   skills: NixSkill[];

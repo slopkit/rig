@@ -186,10 +186,13 @@
               [ -f "$unslopOc/bin/kit-ssh-setup" ]
               [ -f "$unslopOc/secretspec.toml" ]
               [ -f "$unslopOc/runtime.json" ]
+              [ -L "$unslopOc/packages" ] || [ -d "$unslopOc/packages" ]
               jq -e '.provider.deepseek' "$unslopOc/opencode.json" >/dev/null
               jq -e '.stack | index("unslop")' "$unslopOc/stack.json" >/dev/null
               jq -e '.stack | index("shell")' "$unslopOc/stack.json" >/dev/null
-              jq -e '.shell | test("bash")' "$unslopOc/runtime.json" >/dev/null
+              jq -e '.path | test("/bin$")' "$unslopOc/runtime.json" >/dev/null
+              test -x "$(jq -r .path "$unslopOc/runtime.json")/bash"
+              test -x "$(jq -r .path "$unslopOc/runtime.json")/git"
               touch "$out"
             '';
 

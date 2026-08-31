@@ -1,11 +1,10 @@
 {
-  description = "kit layer: shell — attach PTY interactive shell";
-  outputs = { self, ... }: {
+  description = "kit layer: shell — bashInteractive for attach PTY via packages";
+  outputs = { self }: {
     kitLayers.shell = import ./default.nix;
     kitLayerMeta.shell = {
       name = "shell";
-      description = "Interactive shell for kit attach PTY.";
-      depends = [ ];
+      description = "Interactive bash for kit attach (packages → materialize PATH).";
     };
   };
 }

@@ -98,16 +98,22 @@ let
 
   sandbox = mergeSandbox stackLayers;
 
-  # Last non-null layer.shell in stack order wins.
-  attachShell =
-    lib.foldl'
-      (cur: layer: if layer.shell != null then layer.shell else cur)
-      null
-      stackLayers;
+  # Union of layer packages (stack order, unique) → env for attach PATH.
+  allPackages = lib.unique (lib.concatMap (l: l.packages) stackLayers);
+  packagesEnv =
+    if allPackages == [ ] then null
+    else
+      pkgs.buildEnv {
+        name = "kit-agent-${name}-packages";
+        paths = allPackages;
+        pathsToLink = [ "/bin" ];
+      };
 
   runtimeJson = builtins.toJSON (
     { }
-    // lib.optionalAttrs (attachShell != null) { shell = attachShell; }
+    // lib.optionalAttrs (packagesEnv != null) {
+      path = "${packagesEnv}/bin";
+    }
   );
 
   # Collect file contributions in stack order.
@@ -373,6 +379,9 @@ pkgs.runCommand "kit-agent-${name}"
     })} > "$out/agent.json"
 
     printf '%s\n' ${lib.escapeShellArg runtimeJson} > "$out/runtime.json"
+    ${lib.optionalString (packagesEnv != null) ''
+      ln -s ${packagesEnv} "$out/packages"
+    ''}
 
     ${lib.optionalString (harness == "opencode") ''
       mkdir -p "$out/harness/opencode"

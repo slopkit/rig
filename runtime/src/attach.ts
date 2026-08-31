@@ -2,8 +2,10 @@
  * Host-side PTY attach for the `nix` backend (and future guests).
  * Uses `script` to allocate a real PTY and relays bytes over WebSocket.
  *
- * Shell comes from (in order): KIT_ATTACH_SHELL, `.agent/runtime.json` (layer
- * `shell` option), then `/bin/bash`.
+ * Env comes from (in order):
+ * - `KIT_ATTACH_SHELL` / `KIT_ATTACH_PATH` overrides
+ * - `.agent/runtime.json` from materialize (`path` = union of layer packages)
+ * - fallback shell `/bin/bash` with host PATH
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -25,21 +27,49 @@ function connKey(ws: WsLike): string {
   return ws.data?.id ?? ws.data?.params?.id ?? "unknown";
 }
 
-/** Resolve attach shell from env or agent materialize output. */
-export function resolveAttachShell(workspaceRoot = process.cwd()): string {
-  if (process.env.KIT_ATTACH_SHELL && process.env.KIT_ATTACH_SHELL.length > 0) {
-    return process.env.KIT_ATTACH_SHELL;
-  }
+export type AttachRuntime = {
+  /** Absolute path to interactive shell binary. */
+  shell: string;
+  /** Prepended to PATH (materialized layer packages bin). */
+  pathPrefix: string | null;
+};
+
+function readRuntimeJson(workspaceRoot: string): { path?: string } {
   const runtimePath = join(workspaceRoot, ".agent", "runtime.json");
-  if (existsSync(runtimePath)) {
-    try {
-      const raw = JSON.parse(readFileSync(runtimePath, "utf8")) as { shell?: unknown };
-      if (typeof raw.shell === "string" && raw.shell.length > 0) return raw.shell;
-    } catch {
-      /* ignore malformed */
-    }
+  if (!existsSync(runtimePath)) return {};
+  try {
+    return JSON.parse(readFileSync(runtimePath, "utf8")) as { path?: string };
+  } catch {
+    return {};
   }
-  return "/bin/bash";
+}
+
+/** Resolve attach shell + PATH prefix from env or agent materialize output. */
+export function resolveAttachRuntime(workspaceRoot = process.cwd()): AttachRuntime {
+  const fromEnvPath =
+    process.env.KIT_ATTACH_PATH && process.env.KIT_ATTACH_PATH.length > 0
+      ? process.env.KIT_ATTACH_PATH
+      : null;
+  const runtime = readRuntimeJson(workspaceRoot);
+  const pathPrefix =
+    fromEnvPath ??
+    (typeof runtime.path === "string" && runtime.path.length > 0 ? runtime.path : null);
+
+  if (process.env.KIT_ATTACH_SHELL && process.env.KIT_ATTACH_SHELL.length > 0) {
+    return { shell: process.env.KIT_ATTACH_SHELL, pathPrefix };
+  }
+
+  if (pathPrefix) {
+    const bash = join(pathPrefix, "bash");
+    if (existsSync(bash)) return { shell: bash, pathPrefix };
+  }
+
+  return { shell: "/bin/bash", pathPrefix };
+}
+
+/** @deprecated Prefer resolveAttachRuntime — kept for callers that only need the binary. */
+export function resolveAttachShell(workspaceRoot = process.cwd()): string {
+  return resolveAttachRuntime(workspaceRoot).shell;
 }
 
 export function attachInfo(
@@ -96,11 +126,17 @@ export function openAttachPty(
   }
 
   const key = connKey(ws);
-  const shell = resolveAttachShell(workspaceRoot);
+  const { shell, pathPrefix } = resolveAttachRuntime(workspaceRoot);
+  const pathEnv = pathPrefix
+    ? `${pathPrefix}:${process.env.PATH ?? "/usr/bin:/bin"}`
+    : process.env.PATH;
+
   sendText(
     ws,
     `\r\n[kit-runtime] attach ${session.name ?? session.id} ` +
-      `(agent=${session.agent} backend=${session.backend} shell=${shell})\r\n`,
+      `(agent=${session.agent} backend=${session.backend} shell=${shell}` +
+      (pathPrefix ? ` path=${pathPrefix}` : "") +
+      `)\r\n`,
   );
 
   // `script -c` runs `$SHELL -c <cmd>`. Set SHELL via `env` so fish/nu/zsh
@@ -109,6 +145,7 @@ export function openAttachPty(
     [
       "env",
       `SHELL=${shell}`,
+      `PATH=${pathEnv}`,
       "PS1=kit> ",
       `KIT_SESSION_ID=${session.id}`,
       `KIT_SESSION_NAME=${session.name ?? ""}`,
@@ -125,7 +162,11 @@ export function openAttachPty(
       stdin: "pipe",
       stdout: "pipe",
       stderr: "ignore",
-      env: process.env,
+      env: {
+        ...process.env,
+        SHELL: shell,
+        ...(pathEnv ? { PATH: pathEnv } : {}),
+      },
     },
   );
   procs.set(key, proc);

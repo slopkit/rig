@@ -1,4 +1,4 @@
-# Sample agent: unslop + DeepSeek OpenCode + git over SSH + attach shell.
+# Sample agent: unslop + DeepSeek OpenCode + git over SSH + attach packages (bash).
 { lib, ... }:
 {
   agent = {
