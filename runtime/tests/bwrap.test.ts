@@ -69,15 +69,16 @@ describe("bwrapEnterArgs", () => {
     }
   });
 
-  test("integration: HOME and pwd inside bwrap when available", () => {
+  test("integration: HOME and pwd inside a generated root when available", () => {
     const bwrap = process.env.KIT_BWRAP || Bun.which("bwrap");
-    if (!bwrap) return;
+    const root = process.env.KIT_BWRAP_TEST_ROOT;
+    if (!bwrap || !root) return;
 
     const home = mkdtempSync(join(tmpdir(), "kit-bwrap-home-"));
     const workdir = mkdtempSync(join(tmpdir(), "kit-bwrap-wd-"));
 
     const argv = bwrapEnterArgs({
-      rootStorePath: "/",
+      rootStorePath: root,
       homeDir: home,
       workdirHostPath: workdir,
       command: ["/bin/bash", "-c", "echo $HOME; pwd"],

@@ -25,6 +25,7 @@ in
 pkgs.runCommand "kit-agent-${agent.name}-root" { } ''
   mkdir -p "$out"
   cp -a ${rootEnv}/. "$out/"
+  chmod u+w "$out"
   mkdir -p \
     "$out/home/agent" \
     "$out/tmp" \
