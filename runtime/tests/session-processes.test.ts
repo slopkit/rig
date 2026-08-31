@@ -52,6 +52,7 @@ describe("session processes", () => {
           },
         }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
     );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
 
     try {
       await startSessionProcesses(session);
@@ -59,17 +60,20 @@ describe("session processes", () => {
       expect(spawn).toHaveBeenCalledTimes(1);
       const argv = spawn.mock.calls[0]![0] as string[];
       expect(argv[0]).toBe("/test/bin/bwrap");
-      expect(argv).toContainAllValues([
-        "--bind",
-        session.fs!.homeDir,
-        "/home/agent",
-      ]);
+      const homeBind = argv.findIndex(
+        (arg, index) =>
+          arg === "--bind" &&
+          argv[index + 1] === session.fs!.homeDir &&
+          argv[index + 2] === "/home/agent",
+      );
+      expect(homeBind).toBeGreaterThan(-1);
       expect(argv.slice(-2)).toEqual(["/bin/mcp-smoke", "--stdio"]);
       expect(argv).not.toEqual(["/bin/mcp-smoke", "--stdio"]);
       expect(unrefCalled).toBe(true);
     } finally {
-      spawn.mockRestore();
       await stopSessionProcesses(session);
+      spawn.mockRestore();
+      kill.mockRestore();
     }
   });
 
