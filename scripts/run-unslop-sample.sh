@@ -51,8 +51,8 @@ while IFS= read -r line || [[ -n "$line" ]]; do
   fi
 done < "$ENV_FILE"
 
-if [[ -z "${DEEPSEEK_API_KEY:-}" ]]; then
-  echo "error: DEEPSEEK_API_KEY is empty." >&2
+if [[ -z "${DEEPSEEK_API_KEY:-}" || "${DEEPSEEK_API_KEY}" == sk-PLACEHOLDER* ]]; then
+  echo "error: DEEPSEEK_API_KEY is missing or still a placeholder." >&2
   echo "  export DEEPSEEK_API_KEY=sk-... and re-run, or edit $ENV_FILE" >&2
   exit 1
 fi
