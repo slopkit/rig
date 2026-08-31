@@ -1,6 +1,10 @@
 import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
 import { applySandboxPolicy } from "../sandbox.ts";
 import { prepareSessionFs } from "../session-fs.ts";
+import {
+  startSessionProcesses,
+  stopSessionProcesses,
+} from "../session-processes.ts";
 
 /** Debug backend: records sessions without MicroVM (no RAM suspend). */
 export function createNixBackend(
@@ -37,7 +41,7 @@ export function createNixBackend(
         materializeStorePath: outputs.materialize,
       });
       const sandbox = applySandboxPolicy(workspaceRoot, "nix");
-      return {
+      const session: SessionRecord = {
         ...spec,
         workdir,
         fs,
@@ -47,6 +51,8 @@ export function createNixBackend(
         acpUrl: `/v1/sessions/${spec.id}/acp`,
         sandbox,
       };
+      await startSessionProcesses(session);
+      return session;
     },
     async suspend(session: SessionRecord): Promise<SessionRecord> {
       if (session.status !== "running" && session.status !== "idle") {
@@ -62,6 +68,7 @@ export function createNixBackend(
       return { ...session, status: "running" };
     },
     async stop(session: SessionRecord): Promise<SessionRecord> {
+      await stopSessionProcesses(session);
       return { ...session, status: "stopped" };
     },
   };
