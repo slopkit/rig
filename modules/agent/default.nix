@@ -1,9 +1,7 @@
 # Agent composition module (devenv integration).
 #
-# Layer/agent *metadata eval* and *.agent materialize* live in:
-#   ./kit-eval.nix   — nix eval JSON export (kit CLI)
-#   ./materialize.nix — Nix derivation for .agent/
-# Do not reimplement those in TypeScript (see root AGENTS.md).
+# Eval/materialize live in the kit engine flake (`./lib.nix`, `./materialize.nix`).
+# Do not reimplement those in TypeScript (see root AGENTS.md / flake ADR).
 { lib, config, pkgs, ... }:
 let
   cfg = config.agent;

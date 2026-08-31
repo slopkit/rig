@@ -7,6 +7,8 @@ import {
   parseLayerRef,
   pullLayer,
   defaultCacheDir,
+  FLAKE_REF_FILE,
+  readFlakeRef,
 } from "../../src/lib/registry.ts";
 
 const FIXTURE = join(tmpdir(), `kit-registry-test-${process.pid}`);
@@ -80,9 +82,18 @@ baseUrl = "https://layers.example/kit"
 describe("pullLayer", () => {
   beforeEach(() => {
     rmSync(FIXTURE, { recursive: true, force: true });
-    mkdirSync(join(FIXTURE, "layers", "gitlab"), { recursive: true });
-    writeFileSync(join(FIXTURE, "layers", "gitlab", "default.nix"), "{ ... }: {}\n");
-    writeFileSync(join(FIXTURE, "layers", "gitlab", "SKILL.md"), "# gitlab\n");
+    mkdirSync(join(FIXTURE, "layers", "demo"), { recursive: true });
+    writeFileSync(
+      join(FIXTURE, "layers", "demo", "flake.nix"),
+      `{
+  description = "kit layer: demo";
+  outputs = { self, ... }: {
+    kitLayers.demo = { ... }: { agent.layers.demo = { enable = true; description = "demo"; }; };
+    kitLayerMeta.demo = { name = "demo"; description = "demo"; depends = []; };
+  };
+}
+`,
+    );
     writeFileSync(
       join(FIXTURE, "kit.toml"),
       `
@@ -96,32 +107,32 @@ baseUrl = "${FIXTURE}/layers"
     rmSync(FIXTURE, { recursive: true, force: true });
   });
 
-  test("copies local path refs into cache", async () => {
+  test("caches flake-ref.json (no source tree copy)", async () => {
     const cacheDir = join(FIXTURE, "cache");
     const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
-    const dest = await pullLayer("local/gitlab@latest", cfg, cacheDir);
-    expect(dest).toBe(join(cacheDir, "local", "gitlab", "latest"));
-    expect(existsSync(join(dest, "default.nix"))).toBe(true);
-    expect(readFileSync(join(dest, "SKILL.md"), "utf8")).toContain("gitlab");
+    const dest = await pullLayer("local/demo@latest", cfg, cacheDir);
+    expect(dest).toBe(join(cacheDir, "local", "demo", "latest"));
+    expect(existsSync(join(dest, FLAKE_REF_FILE))).toBe(true);
+    expect(existsSync(join(dest, "flake.nix"))).toBe(false);
+    const rec = readFlakeRef(dest)!;
+    expect(rec.kind).toBe("flake");
+    expect(rec.url).toContain("path:");
+    expect(rec.locked.narHash || rec.locked.path).toBeTruthy();
   });
 
   test("wipes stale cache files on re-pull", async () => {
     const cacheDir = join(FIXTURE, "cache");
     const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
-    const dest = await pullLayer("local/gitlab@latest", cfg, cacheDir);
-    writeFileSync(join(dest, "STALE.md"), "should not survive re-pull\n");
-    expect(existsSync(join(dest, "STALE.md"))).toBe(true);
-    // Remove SKILL.md from source so we also prove deletes propagate.
-    rmSync(join(FIXTURE, "layers", "gitlab", "SKILL.md"));
-    await pullLayer("local/gitlab@latest", cfg, cacheDir);
+    const dest = await pullLayer("local/demo@latest", cfg, cacheDir);
+    writeFileSync(join(dest, "STALE.md"), "gone\n");
+    await pullLayer("local/demo@latest", cfg, cacheDir);
     expect(existsSync(join(dest, "STALE.md"))).toBe(false);
-    expect(existsSync(join(dest, "SKILL.md"))).toBe(false);
-    expect(existsSync(join(dest, "default.nix"))).toBe(true);
+    expect(existsSync(join(dest, FLAKE_REF_FILE))).toBe(true);
   });
 
   test("rejects unknown registry", async () => {
     const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
-    await expect(pullLayer("missing/gitlab@latest", cfg, join(FIXTURE, "cache"))).rejects.toThrow(
+    await expect(pullLayer("missing/demo@latest", cfg, join(FIXTURE, "cache"))).rejects.toThrow(
       /unknown registry/i,
     );
   });

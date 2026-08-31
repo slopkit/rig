@@ -167,13 +167,13 @@ nix build github:example/kit-agent-devops#default -o .agent
 - First-time compose requires flake evaluation (and network for remote inputs).
 - Migration: replace impure TS wrappers; update devenv profiles to consume flake/module outputs; retire filesystem discovery in `kit-eval.nix`.
 
-**Migration notes (implementation follow-up)**
+**Migration notes (implementation follow-up)** — done:
 
-1. Add kit + nested layer/agent flakes with the contracts above.
-2. Rewrite `kit-eval` / `materialize` to take explicit modules (no `root` scan).
-3. Point `kit compose` / `nix-eval.ts` / `materialize.ts` at flake outputs; delete `--impure --argstr root`.
-4. Express GitHub skills only via `repo`+`rev`+SRI `hash` in layer modules.
-5. Registry: store flake refs + locks; stop treating bare dir copies as materialize inputs.
+1. Kit + nested layer/agent flakes with the contracts above.
+2. `lib.evalKit` / `materializeAgent` take explicit modules (no `root` scan); legacy `kit-eval.nix` removed.
+3. `kit compose` / `nix-eval.ts` / `materialize.ts` use flake outputs; no `--impure --argstr root`.
+4. GitHub skills only via `repo`+`rev`+SRI `hash` in layer modules.
+5. Registry stores `flake-ref.json` (url + lock); pull does not inject directory trees into materialize.
 
 ## References
 

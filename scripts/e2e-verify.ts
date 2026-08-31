@@ -68,7 +68,14 @@ async function main(): Promise<void> {
   const pullOut = (await new Response(pull.stdout).text()).trim();
   await pull.exited;
   check("pull exit 0", pull.exitCode === 0, pullOut);
-  check("pull cache files", existsSync(join(pullOut, "default.nix")));
+  check(
+    "pull flake-ref.json",
+    existsSync(join(pullOut, "flake-ref.json")),
+  );
+  check(
+    "pull did not copy layer tree",
+    !existsSync(join(pullOut, "default.nix")),
+  );
 
   const { mkdirSync, writeFileSync } = await import("node:fs");
   const pushRegistry = join(ROOT, ".kit", "e2e-push-registry");
@@ -100,8 +107,12 @@ async function main(): Promise<void> {
   await push.exited;
   check("push exit 0", push.exitCode === 0, pushOut || pushErr);
   check(
-    "push wrote layer",
-    existsSync(join(pushRegistry, "gitlab", "default.nix")),
+    "push wrote flake-ref",
+    existsSync(join(pushRegistry, "gitlab", "latest", "flake-ref.json")),
+  );
+  check(
+    "push wrote flake.nix",
+    existsSync(join(pushRegistry, "gitlab", "latest", "flake.nix")),
   );
   check(
     "push did not clobber source",

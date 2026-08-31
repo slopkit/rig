@@ -59,7 +59,8 @@ See [`runtime/README.md`](./runtime/README.md).
 
 ## Architecture
 
-- **Nix** evaluates layers/agents and **materializes** `.agent/` (`modules/agent/kit-eval.nix`, `materialize.nix`). See [`AGENTS.md`](./AGENTS.md) — do not reimplement composition in TypeScript.
+- **Nix** evaluates layers/agents and **materializes** `.agent/` (kit flake `lib.evalKit` / `lib.materializeAgent`). See [`AGENTS.md`](./AGENTS.md) and the [flake ADR](./docs/superpowers/specs/2026-08-30-flake-architecture-adr.md) — do not reimplement composition in TypeScript.
+- **Registry** stores flake refs + locks (`flake-ref.json`); pull does not copy trees into materialize.
 - **kit** never embeds the supervisor — it talks to **runtime** over TLS + API token.
 - Portable hooks materialize for **OpenCode** in v1 (`kit compose --harness opencode`).
 - Full decisions: [`AGENTS.md`](./AGENTS.md). Roadmap: [`docs/superpowers/roadmap.md`](./docs/superpowers/roadmap.md).

@@ -3,14 +3,16 @@
 # Layer refs: registry/name@tag  (prefer name@latest; digests later)
 # Bare name@tag resolves against the `local` registry.
 #
-# Copy to kit.toml at the monorepo root (or project root) and adjust paths/URLs.
+# Entries are **flakes** (flake-ref.json + lock). Compose does not consume
+# copied trees — see docs/superpowers/specs/2026-08-30-flake-architecture-adr.md
 
 [registries.local]
-# Directory of layer folders (each <name>/ with default.nix, …)
+# Directory of layer flakes (each <name>/ with flake.nix) and/or
+# published <name>/<tag>/flake-ref.json entries.
 [registries.local.layers]
 baseUrl = "./layers"
 
-# Example remote named registry (http(s) layer index + optional nix/OCI)
+# Example remote named registry
 # [registries.kit]
 # [registries.kit.nix]
 # cache = "https://cache.example.org/kit"
@@ -20,9 +22,9 @@ baseUrl = "./layers"
 # baseUrl = "https://layers.example.org/kit"
 #
 # Remote pull expects:
-#   GET {baseUrl}/{name}/{tag}/manifest.json  → { "files": ["default.nix", "SKILL.md", ...] }
-#   GET {baseUrl}/{name}/{tag}/{file}
+#   GET {baseUrl}/{name}/{tag}/flake-ref.json
+#     → { "kind": "flake", "url": "github:… / path:…", "locked": { "narHash": "…" }, … }
 #
 # Push (filesystem registries only):
 #   kit push ./layers/gitlab local/gitlab@latest
-#   → copies into {layers.baseUrl}/gitlab/ and writes .kit-push.json
+#   → copies the flake into {baseUrl}/gitlab/latest/ and writes flake-ref.json (locked)

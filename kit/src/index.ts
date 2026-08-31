@@ -23,8 +23,8 @@ Usage:
   kit list-agents              List agent compositions
   kit inspect <name>           Show layer or agent metadata
   kit stack <agent>            Print layer stack for an agent
-  kit pull <ref>               Pull layer into cache (registry/name@tag)
-  kit push <path> <ref>        Publish local layer dir to filesystem registry
+  kit pull <ref>               Resolve layer flake → cache flake-ref.json (registry/name@tag)
+  kit push <flake-dir> <ref>   Publish layer flake + lock to filesystem registry
   kit compose <agent> [--harness opencode]
                                nix build ./agents/<agent>#… -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]

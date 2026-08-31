@@ -1,5 +1,4 @@
-# Pure agent option declarations (no devenv config).
-# Shared by devenv integration (`default.nix`) and `kit-eval.nix`.
+# Shared by devenv integration (`default.nix`) and kit engine `lib.evalKit`.
 { lib }:
 let
   layerType = import ./layer.nix { inherit lib; };

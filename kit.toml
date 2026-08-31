@@ -1,4 +1,4 @@
-# Local registry for this monorepo — layers live under ./layers
+# Local registry — layer flakes under ./layers (each has flake.nix)
 [registries.local]
 [registries.local.layers]
 baseUrl = "./layers"

@@ -1,76 +1,101 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
+import { mkdirSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { parseLayerRef, pullLayer, type KitConfig } from "../../src/lib/registry.ts";
-import { safeJoin, assertSafeSegment } from "../../src/lib/paths-safe.ts";
+import { assertSafeSegment, safeJoin } from "../../src/lib/paths-safe.ts";
+import {
+  parseLayerRef,
+  pullLayer,
+  type KitConfig,
+  FLAKE_REF_FILE,
+} from "../../src/lib/registry.ts";
 
 describe("path safety", () => {
   test("assertSafeSegment rejects traversal", () => {
-    expect(() => assertSafeSegment("layer name", "../../etc")).toThrow(/invalid/);
-    expect(() => parseLayerRef("local/../../outside@latest")).toThrow(/invalid/);
+    expect(() => assertSafeSegment("x", "..")).toThrow();
+    expect(() => assertSafeSegment("x", "a/b")).toThrow();
   });
 
   test("safeJoin rejects .. segments", () => {
-    const root = "/tmp/kit-safe-root";
-    expect(() => safeJoin(root, "../../etc/passwd")).toThrow(/escapes/);
+    expect(() => safeJoin("/tmp/base", "..", "etc")).toThrow();
   });
 
-  test("HTTP pull rejects escaping manifest paths", async () => {
+  test("HTTP pull rejects non-flake-ref payloads", async () => {
     const cache = join(tmpdir(), `kit-http-pull-${process.pid}`);
     rmSync(cache, { recursive: true, force: true });
     mkdirSync(cache, { recursive: true });
 
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("manifest.json")) {
-        return new Response(JSON.stringify({ files: ["../../../pwned.txt"] }), {
+      const u = String(input);
+      if (u.endsWith(`/${FLAKE_REF_FILE}`)) {
+        return new Response(JSON.stringify({ files: ["../../pwned.txt"] }), {
           status: 200,
         });
       }
-      return new Response("pwn", { status: 200 });
+      return new Response("nope", { status: 404 });
     }) as typeof fetch;
 
-    const cfg: KitConfig = {
-      registries: {
-        remote: { layers: { baseUrl: "https://example.test/layers" } },
-      },
-    };
     try {
+      const cfg: KitConfig = {
+        registries: {
+          remote: { layers: { baseUrl: "https://example.test/layers" } },
+        },
+      };
       await expect(pullLayer("remote/demo@latest", cfg, cache)).rejects.toThrow(
-        /rejected|escapes/,
+        /invalid|flake/i,
       );
       expect(existsSync(join(cache, "pwned.txt"))).toBe(false);
-      expect(existsSync("/tmp/pwned.txt")).toBe(false);
     } finally {
       globalThis.fetch = originalFetch;
       rmSync(cache, { recursive: true, force: true });
     }
   });
 
-  test("HTTP pull writes allowed relative files", async () => {
+  test("HTTP pull accepts flake-ref.json url", async () => {
     const cache = join(tmpdir(), `kit-http-ok-${process.pid}`);
     rmSync(cache, { recursive: true, force: true });
     mkdirSync(cache, { recursive: true });
 
+    // Use a real local path flake so metadata succeeds after HTTP returns the url.
+    const layer = join(cache, "upstream");
+    mkdirSync(layer, { recursive: true });
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(
+      join(layer, "flake.nix"),
+      `{ description = "t"; outputs = { self }: { kitLayers.t = { ... }: {}; }; }\n`,
+    );
+
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("manifest.json")) {
-        return new Response(JSON.stringify({ files: ["default.nix"] }), { status: 200 });
+      const u = String(input);
+      if (u.includes(FLAKE_REF_FILE)) {
+        return new Response(
+          JSON.stringify({
+            kind: "flake",
+            url: `path:${layer}`,
+            locked: {},
+            registry: "remote",
+            name: "demo",
+            tag: "latest",
+            resolvedAt: new Date().toISOString(),
+          }),
+          { status: 200 },
+        );
       }
-      return new Response("{ }", { status: 200 });
+      return new Response("no", { status: 404 });
     }) as typeof fetch;
 
-    const cfg: KitConfig = {
-      registries: {
-        remote: { layers: { baseUrl: "https://example.test/layers" } },
-      },
-    };
     try {
-      const dest = await pullLayer("remote/demo@latest", cfg, cache);
-      expect(readFileSync(join(dest, "default.nix"), "utf8")).toBe("{ }");
+      const cfg: KitConfig = {
+        registries: {
+          remote: { layers: { baseUrl: "https://example.test/layers" } },
+        },
+      };
+      const dest = await pullLayer("remote/demo@latest", cfg, join(cache, "out"));
+      expect(existsSync(join(dest, FLAKE_REF_FILE))).toBe(true);
+      const body = readFileSync(join(dest, FLAKE_REF_FILE), "utf8");
+      expect(body).toContain("path:");
     } finally {
       globalThis.fetch = originalFetch;
       rmSync(cache, { recursive: true, force: true });

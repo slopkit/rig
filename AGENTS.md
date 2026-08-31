@@ -52,15 +52,15 @@ Compose via `nix build <agent-flake>#default -o .agent` — not impure `--argstr
 |---|---|---|
 | Read layer/agent declarations (`depends`, skills, MCP, sandbox, files, hooks, secretspec, stack) | **`nix eval`** via kit flake `lib.evalKit` (wrapper: `kit/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix`; scanning a workspace tree as the API |
 | Compose + materialize `.agent/` (merged files, sandbox policy, skills, `mcp.json`, secretspec extends, stack metadata, OpenCode hooks) | **Nix derivation** via kit flake `lib.materializeAgent` / agent flake `packages.default` | Reimplementing merge/build in TypeScript; **copying store outputs with Bun/Node**; Bun-fetched skills |
-| Registry pull/push (flake refs + locks), runtime HTTP/ACP/attach CLI | **`kit` (Bun)** | Embedding a second composition engine; injecting absolute cache dirs into materialize |
+| Registry pull/push (**flake refs + locks**), runtime HTTP/ACP/attach CLI | **`kit` (Bun)** | Embedding a second composition engine; injecting absolute cache dirs into materialize; treating registry pull as a source-tree copy for builds |
 
 Rules for agents and humans:
 
-1. **One eval path** — every feature that needs Nix module data goes through the shared `nixEval` / `kit-eval.nix` entrypoint (or imports that same expression). Do not add a second parser.
+1. **One eval path** — every feature that needs Nix module data goes through kit flake `lib.evalKit` (wrapper: `kit/src/lib/nix-eval.ts` → `nix eval .#kitCatalog`). Do not add a second parser.
 2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), extend the kit flake / agent flake. `kit compose` runs `nix build <agent-flake>#default -o <dir>`; it must **not** `cp` from the nix store into a hand-made tree.
 3. **Thin CLI** — TypeScript may orchestrate (args, registries as flake refs, `nix build`/`nix eval`, talking to **runtime**). It must not become the place where layer merge semantics live or where build products are reconstituted.
 4. **Why** — one composition semantics (module system + flakes), cacheable builds, local and remote layers/agents interchangeable, no drift between devenv and materialize, no fragile text munging of Nix.
-5. **Nix-only tests** — composition/materialize must be proven by flake `checks` / [`modules/agent/tests`](./modules/agent/tests) (`bun run test:nix`). Those tests must not depend on `kit/` or `runtime/` Bun trees.
+5. **Nix-only tests** — composition/materialize must be proven by flake `checks` (`bun run test:nix` → `nix flake check`). Those checks must not depend on `kit/` or `runtime/` Bun trees.
 
 When tempted to “just parse the nix in TS,” “merge files in the CLI,” or “copy the store path into `.agent` with Bun,” stop and extend the Nix side instead.
 
@@ -238,7 +238,7 @@ A **hooks materializer** writes harness-native files:
 
 ### Remote layers (v1 — core)
 
-Fetching layers from a **named registry** is required from day one (not deferred). Local paths and registry refs both resolve into the same layer graph (`kit pull` / build-time fetch + cache). Hub UI may come later; **registry client + cache** are in v1.
+Fetching layers from a **named registry** is required from day one (not deferred). Registry entries are **flake refs + locks** (`flake-ref.json` with `url` and `narHash` / rev). `kit pull` caches the ref; it does not feed directory copies into materialize. Local paths and remote flakes compose identically as flake inputs. Hub UI may come later; **registry client + flake lock cache** are in v1.
 
 ## Secrets
 

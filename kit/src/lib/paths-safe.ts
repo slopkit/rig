@@ -7,7 +7,7 @@ const SEGMENT_OK = /^[A-Za-z0-9._-]+$/;
 
 /** Single path segment for registry/layer/tag names (no slashes or `..`). */
 export function assertSafeSegment(kind: string, value: string): void {
-  if (!value || !SEGMENT_OK.test(value)) {
+  if (!value || value === "." || value === ".." || !SEGMENT_OK.test(value)) {
     throw new Error(
       `invalid ${kind} '${value}' — use letters, digits, . _ - only (no path separators)`,
     );

@@ -2,7 +2,7 @@
  * Non-Nix text helpers only.
  *
  * Layer/agent Nix declarations are evaluated exclusively via
- * `kit/src/lib/nix-eval.ts` → `modules/agent/kit-eval.nix`.
+ * `kit/src/lib/nix-eval.ts` → flake `.#kitCatalog` / `lib.evalKit`.
  * Do not add regex parsers for default.nix here.
  */
 
