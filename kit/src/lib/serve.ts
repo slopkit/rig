@@ -1,9 +1,12 @@
 /**
  * Start kit runtime (Elysia supervisor) as a child process.
  * Ensures TLS certs exist unless KIT_TLS_* already set.
+ * Writes `$XDG_CONFIG_HOME/kit/runtime.json` so clients need no env vars.
  */
-import { join } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { generateDevCerts, defaultCertDir } from "../../../scripts/gen-dev-certs.ts";
+import { runtimeConnectPath, type RuntimeConnectFile } from "./runtime-client.ts";
 
 export type ServeOptions = {
   root: string;
@@ -22,13 +25,12 @@ export async function ensureRuntimeEnv(opts: ServeOptions): Promise<{
   token: string;
   cert: string;
   key: string;
+  connect: RuntimeConnectFile;
+  connectPath: string;
 }> {
   const port = opts.port ?? Number(process.env.KIT_RUNTIME_PORT || "7443");
-  let token = opts.token ?? process.env.KIT_RUNTIME_TOKEN;
-  if (!token) {
-    token = crypto.randomUUID().replace(/-/g, "");
-    console.log(`kit serve: generated KIT_RUNTIME_TOKEN=${token}`);
-  }
+  // Stable local default — clients use the same fallback (no token copying).
+  const token = opts.token ?? process.env.KIT_RUNTIME_TOKEN ?? "dev";
 
   let cert = process.env.KIT_TLS_CERT;
   let key = process.env.KIT_TLS_KEY;
@@ -38,11 +40,24 @@ export async function ensureRuntimeEnv(opts: ServeOptions): Promise<{
     key = paths.key;
   }
 
+  const connect: RuntimeConnectFile = {
+    url: `https://127.0.0.1:${port}`,
+    token,
+    insecureTls: true,
+    port,
+  };
+
+  const connectPath = runtimeConnectPath();
+  mkdirSync(dirname(connectPath), { recursive: true, mode: 0o700 });
+  writeFileSync(connectPath, `${JSON.stringify(connect, null, 2)}\n`, { mode: 0o600 });
+
   return {
     port,
     token,
     cert,
     key,
+    connect,
+    connectPath,
     env: {
       ...process.env,
       KIT_TLS_CERT: cert,
@@ -54,11 +69,14 @@ export async function ensureRuntimeEnv(opts: ServeOptions): Promise<{
 }
 
 export async function serveRuntime(opts: ServeOptions): Promise<void> {
-  const { env, port, cert } = await ensureRuntimeEnv(opts);
+  const { env, port, cert, token, connect, connectPath } = await ensureRuntimeEnv(opts);
   const serverEntry = join(opts.root, "runtime", "src", "server.ts");
 
-  console.log(`kit serve → https://127.0.0.1:${port}`);
+  console.log(`kit serve → ${connect.url}`);
   console.log(`  cert: ${cert}`);
+  console.log(`  token: ${token}`);
+  console.log(`  config: ${connectPath}`);
+  console.log(`  clients: bun run kit -- sessions list   # no env needed`);
 
   const proc = Bun.spawn(["bun", "run", serverEntry], {
     cwd: opts.root,

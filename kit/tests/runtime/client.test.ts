@@ -1,5 +1,27 @@
-import { describe, expect, test } from "bun:test";
-import { RuntimeClient } from "../../src/lib/runtime-client.ts";
+import { describe, expect, test, afterAll, beforeEach, afterEach } from "bun:test";
+import { existsSync, rmSync, readFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { generateDevCerts } from "../../../scripts/gen-dev-certs.ts";
+import {
+  RuntimeClient,
+  runtimeFromEnv,
+  runtimeConnectPath,
+  defaultConfigDir,
+} from "../../src/lib/runtime-client.ts";
+import { serveRuntime, stopTestServe, ensureRuntimeEnv } from "../../src/lib/serve.ts";
+
+describe("generateDevCerts", () => {
+  const CERT_DIR = join(tmpdir(), `kit-certs-gen-${process.pid}`);
+  afterAll(() => rmSync(CERT_DIR, { recursive: true, force: true }));
+
+  test("writes cert and key pem files", async () => {
+    rmSync(CERT_DIR, { recursive: true, force: true });
+    const paths = await generateDevCerts(CERT_DIR);
+    expect(existsSync(paths.cert)).toBe(true);
+    expect(existsSync(paths.key)).toBe(true);
+  });
+});
 
 describe("RuntimeClient", () => {
   test("builds authorized requests against a mock fetch", async () => {
@@ -35,5 +57,126 @@ describe("RuntimeClient", () => {
     } finally {
       globalThis.fetch = original;
     }
+  });
+});
+
+describe("XDG config paths", () => {
+  const prev = {
+    xdg: process.env.XDG_CONFIG_HOME,
+    kit: process.env.KIT_CONFIG_DIR,
+    connect: process.env.KIT_RUNTIME_CONNECT,
+  };
+  const base = join(tmpdir(), `kit-xdg-${process.pid}`);
+
+  beforeEach(() => {
+    rmSync(base, { recursive: true, force: true });
+    mkdirSync(base, { recursive: true });
+    process.env.XDG_CONFIG_HOME = base;
+    delete process.env.KIT_CONFIG_DIR;
+    delete process.env.KIT_RUNTIME_CONNECT;
+  });
+
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+    if (prev.xdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prev.xdg;
+    if (prev.kit === undefined) delete process.env.KIT_CONFIG_DIR;
+    else process.env.KIT_CONFIG_DIR = prev.kit;
+    if (prev.connect === undefined) delete process.env.KIT_RUNTIME_CONNECT;
+    else process.env.KIT_RUNTIME_CONNECT = prev.connect;
+  });
+
+  test("defaultConfigDir uses XDG_CONFIG_HOME/kit", () => {
+    expect(defaultConfigDir()).toBe(join(base, "kit"));
+    expect(runtimeConnectPath()).toBe(join(base, "kit", "runtime.json"));
+  });
+
+  test("runtimeFromEnv defaults when no config file", () => {
+    delete process.env.KIT_RUNTIME_URL;
+    delete process.env.KIT_RUNTIME_TOKEN;
+    delete process.env.KIT_RUNTIME_INSECURE_TLS;
+    const c = runtimeFromEnv();
+    expect(c.token).toBe("dev");
+    expect(c.insecureTls).toBe(true);
+    expect(c.baseUrl).toBe("https://127.0.0.1:7443");
+  });
+});
+
+describe("kit serve", () => {
+  const CERT_DIR = join(tmpdir(), `kit-certs-${process.pid}`);
+  const ROOT = join(import.meta.dir, "../../..");
+  const XDG = join(tmpdir(), `kit-serve-xdg-${process.pid}`);
+  const port = 19443 + (process.pid % 200);
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+
+  beforeEach(() => {
+    rmSync(XDG, { recursive: true, force: true });
+    mkdirSync(XDG, { recursive: true });
+    process.env.XDG_CONFIG_HOME = XDG;
+    delete process.env.KIT_CONFIG_DIR;
+    delete process.env.KIT_RUNTIME_CONNECT;
+  });
+
+  afterAll(() => {
+    stopTestServe();
+    rmSync(CERT_DIR, { recursive: true, force: true });
+    rmSync(XDG, { recursive: true, force: true });
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+  });
+
+  test("writes XDG runtime.json and accepts sessions without client env", async () => {
+    delete process.env.KIT_TLS_CERT;
+    delete process.env.KIT_TLS_KEY;
+    delete process.env.KIT_RUNTIME_TOKEN;
+    delete process.env.KIT_RUNTIME_URL;
+    delete process.env.KIT_RUNTIME_INSECURE_TLS;
+
+    await serveRuntime({
+      root: ROOT,
+      port,
+      token: "serve-test-token",
+      replace: false,
+      certDir: CERT_DIR,
+    });
+
+    const connectPath = join(XDG, "kit", "runtime.json");
+    expect(runtimeConnectPath()).toBe(connectPath);
+    expect(existsSync(connectPath)).toBe(true);
+    const connect = JSON.parse(readFileSync(connectPath, "utf8")) as {
+      url: string;
+      token: string;
+      insecureTls: boolean;
+    };
+    expect(connect.url).toBe(`https://127.0.0.1:${port}`);
+    expect(connect.token).toBe("serve-test-token");
+    expect(connect.insecureTls).toBe(true);
+
+    const client = runtimeFromEnv();
+    expect(client.token).toBe("serve-test-token");
+    expect(client.insecureTls).toBe(true);
+    expect(client.baseUrl).toBe(`https://127.0.0.1:${port}`);
+
+    const sessions = await client.list();
+    expect(Array.isArray(sessions)).toBe(true);
+
+    const created = await client.createSession({
+      agent: "devops",
+      name: `dx-${process.pid}`,
+      work: { prompt: "hi" },
+    });
+    expect(created.name).toBe(`dx-${process.pid}`);
+  }, 20000);
+
+  test("ensureRuntimeEnv defaults token to dev", async () => {
+    delete process.env.KIT_RUNTIME_TOKEN;
+    const { token, connect, connectPath } = await ensureRuntimeEnv({
+      root: ROOT,
+      port: port + 1,
+      certDir: CERT_DIR,
+    });
+    expect(token).toBe("dev");
+    expect(connect.token).toBe("dev");
+    expect(connectPath).toBe(join(XDG, "kit", "runtime.json"));
   });
 });

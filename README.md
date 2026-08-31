@@ -45,23 +45,29 @@ bash scripts/run-unslop-sample.sh
 
 ## Runtime (supervisor)
 
-```bash
-# Option A — kit serve (auto-generates .kit/certs, default token=dev)
-bun run kit -- serve --port 17443
+Local DX is zero-config after serve — connection details go to
+`$XDG_CONFIG_HOME/kit/runtime.json` (default `~/.config/kit/runtime.json`):
 
-# Option B — manual
+```bash
+# terminal 1
+bun run kit -- serve
+
+# terminal 2 (reads XDG config; defaults token=dev + insecure TLS on localhost)
+bun run kit -- sessions create --agent unslop-sample --name unslop --prompt "hello"
+bun run kit -- sessions list
+bun run kit -- attach unslop
+```
+
+Optional overrides: `KIT_RUNTIME_URL`, `KIT_RUNTIME_TOKEN`, `KIT_RUNTIME_INSECURE_TLS=0`,
+`KIT_CONFIG_DIR` / `XDG_CONFIG_HOME`.
+
+```bash
+# Manual runtime (same defaults)
 bun run scripts/gen-dev-certs.ts
 export KIT_TLS_CERT=.kit/certs/dev.crt KIT_TLS_KEY=.kit/certs/dev.key
 export KIT_RUNTIME_TOKEN=dev
 bun run runtime
-
-# client:
-export KIT_RUNTIME_URL=https://127.0.0.1:17443 KIT_RUNTIME_TOKEN=dev KIT_RUNTIME_INSECURE_TLS=1
-bun run kit -- sessions create --agent devops --name demo --prompt "hello"
-bun run kit -- attach demo
 ```
-
-See [`runtime/README.md`](./runtime/README.md).
 
 ## Architecture
 

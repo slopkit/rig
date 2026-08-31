@@ -1,6 +1,10 @@
 /**
  * HTTPS client for kit runtime supervisor.
  */
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 export type RuntimeSession = {
   id: string;
   name?: string;
@@ -19,8 +23,60 @@ export type RuntimeClientOptions = {
   insecureTls?: boolean;
 };
 
+export type RuntimeConnectFile = {
+  url: string;
+  token: string;
+  insecureTls?: boolean;
+  port?: number;
+};
+
+/** XDG config dir for kit (`$XDG_CONFIG_HOME/kit` or `~/.config/kit`). */
+export function defaultConfigDir(): string {
+  if (process.env.KIT_CONFIG_DIR && process.env.KIT_CONFIG_DIR.length > 0) {
+    return process.env.KIT_CONFIG_DIR;
+  }
+  const xdg = process.env.XDG_CONFIG_HOME;
+  const base = xdg && xdg.length > 0 ? xdg : join(homedir(), ".config");
+  return join(base, "kit");
+}
+
+/** Path where `kit serve` writes connection details for local clients. */
+export function runtimeConnectPath(): string {
+  if (process.env.KIT_RUNTIME_CONNECT && process.env.KIT_RUNTIME_CONNECT.length > 0) {
+    return process.env.KIT_RUNTIME_CONNECT;
+  }
+  return join(defaultConfigDir(), "runtime.json");
+}
+
+export function readRuntimeConnectFile(): RuntimeConnectFile | null {
+  const path = runtimeConnectPath();
+  if (!existsSync(path)) return null;
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as RuntimeConnectFile;
+  } catch {
+    return null;
+  }
+}
+
+function isLocalHost(hostname: string): boolean {
+  return (
+    hostname === "127.0.0.1" ||
+    hostname === "localhost" ||
+    hostname === "::1" ||
+    hostname === "[::1]"
+  );
+}
+
 export class RuntimeClient {
-  constructor(private opts: RuntimeClientOptions) {}
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly insecureTls: boolean;
+
+  constructor(private opts: RuntimeClientOptions) {
+    this.baseUrl = opts.baseUrl;
+    this.token = opts.token;
+    this.insecureTls = !!opts.insecureTls;
+  }
 
   private async request(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
@@ -28,12 +84,30 @@ export class RuntimeClient {
     if (init.body && !headers.has("content-type")) {
       headers.set("content-type", "application/json");
     }
-    return fetch(`${this.opts.baseUrl.replace(/\/$/, "")}${path}`, {
-      ...init,
-      headers,
-      // @ts-expect-error Bun/node tls option
-      tls: this.opts.insecureTls ? { rejectUnauthorized: false } : undefined,
-    });
+    const url = `${this.opts.baseUrl.replace(/\/$/, "")}${path}`;
+    try {
+      return await fetch(url, {
+        ...init,
+        headers,
+        // Bun: accept local self-signed certs from `kit serve`
+        // @ts-expect-error Bun tls option
+        tls: this.opts.insecureTls ? { rejectUnauthorized: false } : undefined,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/SELF_SIGNED|self.?signed|CERT|certificate/i.test(msg)) {
+        throw new Error(
+          `${msg}\nhint: local serve uses a self-signed cert — this client should set insecure TLS automatically for localhost. ` +
+            `Try: export KIT_RUNTIME_INSECURE_TLS=1`,
+        );
+      }
+      if (/ECONNREFUSED|Failed to connect|Unable to connect|fetch failed/i.test(msg)) {
+        throw new Error(
+          `${msg}\nhint: is runtime up? Run \`bun run kit -- serve\` in another terminal.`,
+        );
+      }
+      throw e;
+    }
   }
 
   async createSession(input: {
@@ -100,10 +174,6 @@ export class RuntimeClient {
     return `${base}${path}?access_token=${encodeURIComponent(this.opts.token)}`;
   }
 
-  get insecureTls(): boolean {
-    return !!this.opts.insecureTls;
-  }
-
   async acp(idOrName: string, rpc: unknown): Promise<unknown> {
     const session = await this.get(idOrName);
     const path = session.acpUrl ?? `/v1/sessions/${session.id}/acp`;
@@ -127,14 +197,34 @@ export class RuntimeClient {
   }
 }
 
+/**
+ * Resolve runtime connection:
+ *   1. env (KIT_RUNTIME_*)
+ *   2. `$XDG_CONFIG_HOME/kit/runtime.json` from `kit serve`
+ *   3. localhost defaults (url + token=dev + insecure TLS)
+ */
 export function runtimeFromEnv(): RuntimeClient {
-  const baseUrl = process.env.KIT_RUNTIME_URL || "https://127.0.0.1:7443";
-  const token = process.env.KIT_RUNTIME_TOKEN || "";
-  if (!token) {
-    throw new Error("KIT_RUNTIME_TOKEN is required to talk to runtime");
+  const file = readRuntimeConnectFile();
+  const baseUrl =
+    process.env.KIT_RUNTIME_URL || file?.url || "https://127.0.0.1:7443";
+  const token = process.env.KIT_RUNTIME_TOKEN || file?.token || "dev";
+
+  let host = "";
+  try {
+    host = new URL(baseUrl).hostname;
+  } catch {
+    host = "";
   }
-  const insecure =
+  const local = isLocalHost(host);
+
+  const insecureExplicit =
     process.env.KIT_RUNTIME_INSECURE_TLS === "1" ||
-    process.env.KIT_RUNTIME_INSECURE_TLS === "true";
-  return new RuntimeClient({ baseUrl, token, insecureTls: insecure });
+    process.env.KIT_RUNTIME_INSECURE_TLS === "true" ||
+    file?.insecureTls === true;
+  const insecureOff =
+    process.env.KIT_RUNTIME_INSECURE_TLS === "0" ||
+    process.env.KIT_RUNTIME_INSECURE_TLS === "false";
+  const insecureTls = insecureOff ? false : insecureExplicit || local;
+
+  return new RuntimeClient({ baseUrl, token, insecureTls });
 }

@@ -37,11 +37,12 @@ Usage:
   kit shell [<profile>]        Enter devenv shell with profile (default: devops)
   kit up [<profile>]           Start MCP processes for profile (default: devops)
   kit secrets <agent>          secretspec check for an agent manifest
-  kit serve [--port N]         Start local runtime (auto-generates TLS certs)
+  kit serve [--port N]         Start local runtime (TLS certs + token=dev)
   kit help                     Show this help
 
-Runtime: KIT_RUNTIME_URL (default https://127.0.0.1:7443), KIT_RUNTIME_TOKEN,
-         KIT_RUNTIME_INSECURE_TLS=1 for self-signed. Refs: name@latest. See AGENTS.md.
+Runtime defaults (local): KIT_RUNTIME_URL=https://127.0.0.1:7443,
+  KIT_RUNTIME_TOKEN=dev, insecure TLS on for localhost.
+  `kit serve` writes $XDG_CONFIG_HOME/kit/runtime.json for clients.
 `;
 
 function pad(name: string, width = 16): string {
@@ -269,9 +270,24 @@ await main();
 async function handleSessions(args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   const client = runtimeFromEnv();
+  const withRuntime = async <T>(fn: () => Promise<T>): Promise<T> => {
+    try {
+      return await fn();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      const hint =
+        /SELF_SIGNED|self.?signed|CERT|certificate/i.test(msg)
+          ? "\nhint: pull latest kit — localhost self-signed certs are accepted automatically"
+          : /fetch|ECONNREFUSED|connection|Failed to connect|Unable to connect|Network/i.test(msg)
+            ? "\nhint: start the local runtime with `bun run kit -- serve` (then retry; no env needed)"
+            : "";
+      console.error(`error: ${msg}${hint}`);
+      process.exit(1);
+    }
+  };
   switch (sub) {
     case "list": {
-      const sessions = await client.list();
+      const sessions = await withRuntime(() => client.list());
       if (sessions.length === 0) {
         console.log("(no sessions)");
         return;
@@ -287,7 +303,7 @@ async function handleSessions(args: string[]): Promise<void> {
         console.error("error: sessions get requires name or id");
         process.exit(1);
       }
-      console.log(JSON.stringify(await client.get(id), null, 2));
+      console.log(JSON.stringify(await withRuntime(() => client.get(id)), null, 2));
       break;
     }
     case "suspend":
@@ -297,7 +313,10 @@ async function handleSessions(args: string[]): Promise<void> {
         console.error(`error: sessions ${sub} requires name or id`);
         process.exit(1);
       }
-      const session = sub === "suspend" ? await client.suspend(id) : await client.resume(id);
+      const session =
+        sub === "suspend"
+          ? await withRuntime(() => client.suspend(id))
+          : await withRuntime(() => client.resume(id));
       console.log(JSON.stringify(session, null, 2));
       break;
     }
@@ -310,12 +329,14 @@ async function handleSessions(args: string[]): Promise<void> {
         console.error("error: sessions create requires --agent");
         process.exit(1);
       }
-      const session = await client.createSession({
-        agent: agent.value,
-        name: name.value,
-        backend: (backend.value as "nix" | "firecracker" | undefined) ?? "nix",
-        work: prompt.value ? { prompt: prompt.value } : undefined,
-      });
+      const session = await withRuntime(() =>
+        client.createSession({
+          agent: agent.value!,
+          name: name.value,
+          backend: (backend.value as "nix" | "firecracker" | undefined) ?? "nix",
+          work: prompt.value ? { prompt: prompt.value } : undefined,
+        }),
+      );
       console.log(JSON.stringify(session, null, 2));
       break;
     }
