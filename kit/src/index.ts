@@ -134,7 +134,12 @@ async function main(): Promise<void> {
       await ensureRuntimeBackground({ root });
       const session = await runtimeFromEnv().get(id);
       const { enterSessionShell } = await import("./lib/session-shell.ts");
-      await enterSessionShell(session);
+      try {
+        await enterSessionShell(session);
+      } catch (e) {
+        console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+        process.exit(1);
+      }
       break;
     }
     case "devenv": {

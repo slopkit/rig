@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   enterSessionShell,
@@ -133,5 +135,77 @@ describe("session shell", () => {
         status: "running",
       }),
     ).rejects.toThrow("session legacy has no prepared filesystem");
+  });
+
+  test("refuses sessions that are not live, like attach does", () => {
+    for (const status of ["stopped", "failed", "suspended"]) {
+      expect(() =>
+        sessionShellArgs({
+          id: "s1",
+          name: "review",
+          agent: "devops",
+          backend: "nix",
+          status,
+          fs: {
+            rootStorePath: "/nix/store/abc-root",
+            homeDir: "/data/sessions/s1/home",
+            workdirHostPath: "/host/project",
+          },
+        }),
+      ).toThrow(`session review status is '${status}'`);
+    }
+  });
+
+  test("points suspended sessions at resume", () => {
+    expect(() =>
+      sessionShellArgs({
+        id: "s1",
+        agent: "devops",
+        backend: "nix",
+        status: "suspended",
+        fs: {
+          rootStorePath: "/nix/store/abc-root",
+          homeDir: "/data/sessions/s1/home",
+          workdirHostPath: "/host/project",
+        },
+      }),
+    ).toThrow("kit sessions resume s1");
+  });
+
+  test("idle sessions stay enterable", () => {
+    expect(
+      sessionShellArgs({
+        id: "s1",
+        agent: "devops",
+        backend: "nix",
+        status: "idle",
+        fs: {
+          rootStorePath: "/nix/store/abc-root",
+          homeDir: "/data/sessions/s1/home",
+          workdirHostPath: "/host/project",
+        },
+      }).slice(-2),
+    ).toEqual(["/bin/bash", "-i"]);
+  });
+
+  test("names the missing path when the session filesystem is gone", async () => {
+    const present = mkdtempSync(join(tmpdir(), "kit-shell-fs-"));
+    try {
+      expect(
+        enterSessionShell({
+          id: "s1",
+          agent: "devops",
+          backend: "nix",
+          status: "running",
+          fs: {
+            rootStorePath: present,
+            homeDir: join(present, "gone-home"),
+            workdirHostPath: present,
+          },
+        }),
+      ).rejects.toThrow(`home missing at ${join(present, "gone-home")}`);
+    } finally {
+      rmSync(present, { recursive: true, force: true });
+    }
   });
 });
