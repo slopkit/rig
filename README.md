@@ -33,6 +33,11 @@ nix flake check
 bun test
 bun run test:nix     # nix flake check (no Bun in composition)
 bun run e2e
+
+# Sample agent: pstack unslop + OpenCode + DeepSeek + git/SSH secrets
+bun run kit -- compose unslop-sample --harness opencode
+export DEEPSEEK_API_KEY=sk-...   # required
+bash scripts/run-unslop-sample.sh
 ```
 
 `test:nix` runs `nix flake check` — agent packages and checks must not need the Bun tree.
