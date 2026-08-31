@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { describe, expect, test, beforeEach, afterEach, spyOn } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -10,7 +10,13 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { kitDataDir, sessionFsLayout, prepareSessionFs } from "../src/session-fs.ts";
+import {
+  assertSafeCloneRef,
+  assertSafeCloneUrl,
+  kitDataDir,
+  prepareSessionFs,
+  sessionFsLayout,
+} from "../src/session-fs.ts";
 
 describe("session-fs", () => {
   let data: string;
@@ -85,5 +91,107 @@ describe("session-fs", () => {
       rmSync(hostWd, { recursive: true, force: true });
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  describe("clone workdir argument safety", () => {
+    test("rejects urls git would read as options or unknown transports", () => {
+      for (const url of [
+        "--upload-pack=touch /tmp/pwned",
+        "-u touch /tmp/pwned",
+        "--config=core.sshCommand=touch /tmp/pwned",
+        "ext::sh -c 'touch /tmp/pwned'",
+        "javascript://evil",
+        "",
+        "https://example.com/a repo.git",
+      ]) {
+        expect(() => assertSafeCloneUrl(url)).toThrow();
+      }
+    });
+
+    test("accepts the supported transports", () => {
+      for (const url of [
+        "https://example.com/org/repo.git",
+        "http://example.com/org/repo.git",
+        "ssh://git@example.com/org/repo.git",
+        "git://example.com/org/repo.git",
+        "git+ssh://git@example.com/org/repo.git",
+        "file:///srv/git/repo.git",
+        "git@example.com:org/repo.git",
+      ]) {
+        expect(() => assertSafeCloneUrl(url)).not.toThrow();
+      }
+    });
+
+    test("rejects refs that look like options", () => {
+      expect(() => assertSafeCloneRef("--upload-pack=touch /tmp/pwned")).toThrow(
+        "looks like an option",
+      );
+      expect(() => assertSafeCloneRef("main")).not.toThrow();
+    });
+
+    test("prepareSessionFs refuses a malicious clone url without spawning git", async () => {
+      const mat = mkdtempSync(join(tmpdir(), "mat-"));
+      const root = mkdtempSync(join(tmpdir(), "root-"));
+      const spawn = spyOn(Bun, "spawn");
+
+      try {
+        await expect(
+          prepareSessionFs({
+            sessionId: "evil",
+            workdir: {
+              kind: "clone",
+              url: "--upload-pack=touch /tmp/kit-pwned",
+            },
+            rootStorePath: root,
+            materializeStorePath: mat,
+          }),
+        ).rejects.toThrow("looks like an option");
+        expect(spawn).not.toHaveBeenCalled();
+      } finally {
+        spawn.mockRestore();
+        rmSync(mat, { recursive: true, force: true });
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    test("clone argv separates options from positionals with --", async () => {
+      const mat = mkdtempSync(join(tmpdir(), "mat-"));
+      const root = mkdtempSync(join(tmpdir(), "root-"));
+      const spawn = spyOn(Bun, "spawn").mockImplementation(
+        (() =>
+          ({
+            exited: Promise.resolve(0),
+            stderr: new Response("").body,
+          }) as unknown as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
+      );
+
+      try {
+        await prepareSessionFs({
+          sessionId: "clone",
+          workdir: {
+            kind: "clone",
+            url: "https://example.com/org/repo.git",
+            ref: "main",
+          },
+          rootStorePath: root,
+          materializeStorePath: mat,
+        });
+
+        const argv = spawn.mock.calls[0]![0] as string[];
+        expect(argv).toEqual([
+          "git",
+          "clone",
+          "--branch",
+          "main",
+          "--",
+          "https://example.com/org/repo.git",
+          ".",
+        ]);
+      } finally {
+        spawn.mockRestore();
+        rmSync(mat, { recursive: true, force: true });
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
   });
 });

@@ -92,6 +92,61 @@ function makeWritable(path: string): void {
   for (const entry of readdirSync(path)) makeWritable(join(path, entry));
 }
 
+const CLONE_URL_SCHEMES = new Set([
+  "http",
+  "https",
+  "ssh",
+  "git",
+  "git+ssh",
+  "file",
+]);
+
+/** `[user@]host:path` — git's scp-like remote syntax, which has no scheme. */
+const SCP_LIKE_URL = /^[A-Za-z0-9._~-]+(@[A-Za-z0-9._-]+)?:(?!\/\/)[^\s]+$/;
+
+/**
+ * A clone URL reaches `git` as argv, so anything git could read as an option
+ * (`--upload-pack=…`, `--config=…`) is remote command execution on the host.
+ * Callers must also pass `--` before positionals; this only vets the value.
+ */
+export function assertSafeCloneUrl(url: string): void {
+  if (url.startsWith("-")) {
+    throw new Error(`refusing clone url that looks like an option: ${url}`);
+  }
+  if (url.length === 0 || /\s/.test(url)) {
+    throw new Error(`invalid clone url: ${JSON.stringify(url)}`);
+  }
+
+  const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):\/\//.exec(url);
+  if (schemeMatch) {
+    const scheme = schemeMatch[1]!.toLowerCase();
+    if (!CLONE_URL_SCHEMES.has(scheme)) {
+      throw new Error(
+        `unsupported clone url scheme '${scheme}' ` +
+          `(allowed: ${[...CLONE_URL_SCHEMES].join(", ")})`,
+      );
+    }
+    return;
+  }
+
+  if (!SCP_LIKE_URL.test(url)) {
+    throw new Error(
+      `unsupported clone url '${url}' ` +
+        `(expected ${[...CLONE_URL_SCHEMES].join("://, ")}:// or [user@]host:path)`,
+    );
+  }
+}
+
+/** Refs also become argv, and `--branch` is not the only way git reads them. */
+export function assertSafeCloneRef(ref: string): void {
+  if (ref.startsWith("-")) {
+    throw new Error(`refusing clone ref that looks like an option: ${ref}`);
+  }
+  if (ref.length === 0 || /\s/.test(ref)) {
+    throw new Error(`invalid clone ref: ${JSON.stringify(ref)}`);
+  }
+}
+
 async function prepareWorkdir(
   workdir: WorkdirSpec,
   layout: SessionFsLayout,
@@ -109,9 +164,13 @@ async function prepareWorkdir(
       return workdirHostPath;
     }
     case "clone": {
+      assertSafeCloneUrl(workdir.url);
+      if (workdir.ref !== undefined) assertSafeCloneRef(workdir.ref);
+
       mkdirSync(layout.workdirDir, { recursive: true });
-      const args = ["clone", workdir.url, "."];
+      const args = ["clone"];
       if (workdir.ref) args.push("--branch", workdir.ref);
+      args.push("--", workdir.url, ".");
       const proc = Bun.spawn(["git", ...args], {
         cwd: layout.workdirDir,
         stdout: "pipe",
