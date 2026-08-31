@@ -115,6 +115,7 @@ On `sessions create`, the runtime prepares a per-session volume tree and records
 - **`kit devenv [<profile>]`** — host devenv shell for authoring on the monorepo checkout (former `kit shell [<profile>]`).
 - **Enter helper:** `KIT_BWRAP` overrides the bubblewrap binary; otherwise `bwrap` on PATH is used. Layer processes (MCP, etc.) start inside the same root.
 - **Environment isolation:** `bwrapEnterArgs` passes `--clearenv` by default, so `kit shell`, attach and session processes see only `HOME`, `PATH`, `TERM` and explicitly declared variables (MCP `env` arrives via `--setenv`) — host tokens and agent sockets never cross into the session. `KIT_BWRAP_KEEP_ENV=1` keeps the host environment for debugging.
+- **Layer processes:** MCP servers spawn detached inside the session root. A server that exits non-zero is logged (`[kit-runtime] MCP server '<name>' … exited with code N`) and dropped — it never fails an already-created session. Restart is not implemented.
 - **Root packages:** every agent flake exposes a `root` package (`lib.sessionRootAgent`), re-exported by the umbrella flake as `agents-<name>-root`. The runtime `nix` backend builds `agents-<name>` and `agents-<name>-root` for any agent, so a missing `root` output breaks session create for that agent.
 
 Spec: [`docs/superpowers/specs/2026-08-31-kit-shell-session-root-design.md`](./docs/superpowers/specs/2026-08-31-kit-shell-session-root-design.md).

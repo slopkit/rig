@@ -40,7 +40,11 @@ export async function startSessionProcesses(
         !server.command ||
         (server.args !== undefined &&
           (!Array.isArray(server.args) ||
-            server.args.some((arg) => typeof arg !== "string")))
+            server.args.some((arg) => typeof arg !== "string"))) ||
+        (server.env !== undefined &&
+          (typeof server.env !== "object" ||
+            server.env === null ||
+            Object.values(server.env).some((value) => typeof value !== "string")))
       ) {
         throw new Error(`invalid MCP server config: ${name}`);
       }
