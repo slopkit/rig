@@ -76,11 +76,14 @@ export function openAttachPty(ws: WsLike, session: SessionRecord): void {
       `(agent=${session.agent} backend=${session.backend})\r\n`,
   );
 
+  // `script -c` runs `$SHELL -c <cmd>`. Force bash so fish/nu/zsh login shells
+  // do not parse the bootstrap (nu rejects `export`).
+  const bash = process.env.KIT_ATTACH_SHELL || "/bin/bash";
   const proc = Bun.spawn(
     [
       "script",
       "-qfc",
-      "export PS1='kit> '; exec bash --noprofile --norc -i",
+      `${bash} --noprofile --norc -i`,
       "/dev/null",
     ],
     {
@@ -90,6 +93,8 @@ export function openAttachPty(ws: WsLike, session: SessionRecord): void {
       stderr: "ignore",
       env: {
         ...process.env,
+        SHELL: bash,
+        PS1: "kit> ",
         KIT_SESSION_ID: session.id,
         KIT_SESSION_NAME: session.name ?? "",
         KIT_AGENT: session.agent,
