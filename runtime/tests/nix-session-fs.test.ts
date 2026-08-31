@@ -117,4 +117,45 @@ describe("nix session filesystem", () => {
     });
     expect(resolved).toBe(false);
   });
+
+  test("handler rejects malformed workdir specs before resolving outputs", async () => {
+    const malformedWorkdirs = [
+      { kind: "unsupported" },
+      { kind: "host" },
+      { kind: "host", path: tempRoot, extra: true },
+      { kind: "clone" },
+      { kind: "clone", url: "https://example.com/repo.git", ref: 42 },
+      { kind: "clone", url: "https://example.com/repo.git", extra: true },
+      { kind: "persistent" },
+      { kind: "persistent", name: "shared", extra: true },
+    ];
+
+    for (const workdir of malformedWorkdirs) {
+      let resolved = false;
+      const store = new SessionStore({
+        nix: createNixBackend({
+          workspaceRoot: tempRoot,
+          resolveOutputs: async () => {
+            resolved = true;
+            throw new Error("outputs should not be resolved");
+          },
+        }),
+      });
+      const set = { status: 200 };
+
+      const result = await createSession(
+        store,
+        {
+          agent: "test-agent",
+          backend: "nix",
+          workdir: workdir as never,
+        },
+        set,
+      );
+
+      expect(set.status).toBe(400);
+      expect(result).toEqual({ error: "invalid workdir" });
+      expect(resolved).toBe(false);
+    }
+  });
 });
