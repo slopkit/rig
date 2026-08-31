@@ -76,14 +76,23 @@ export function openAttachPty(ws: WsLike, session: SessionRecord): void {
       `(agent=${session.agent} backend=${session.backend})\r\n`,
   );
 
-  // `script -c` runs `$SHELL -c <cmd>`. Force bash so fish/nu/zsh login shells
-  // do not parse the bootstrap (nu rejects `export`).
-  const bash = process.env.KIT_ATTACH_SHELL || "/bin/bash";
+  // `script -c` runs `$SHELL -c <cmd>`. Set SHELL via `env` so fish/nu/zsh
+  // login shells are not used to parse the bootstrap (nu rejects bash syntax).
+  const shell = process.env.KIT_ATTACH_SHELL || "/bin/bash";
   const proc = Bun.spawn(
     [
+      "env",
+      `SHELL=${shell}`,
+      "PS1=kit> ",
+      `KIT_SESSION_ID=${session.id}`,
+      `KIT_SESSION_NAME=${session.name ?? ""}`,
+      `KIT_AGENT=${session.agent}`,
+      `TERM=${process.env.TERM || "xterm-256color"}`,
+      "PAGER=cat",
+      "GIT_PAGER=cat",
       "script",
       "-qfc",
-      `${bash} --noprofile --norc -i`,
+      'exec "$SHELL" --noprofile --norc -i',
       "/dev/null",
     ],
     {
@@ -91,17 +100,7 @@ export function openAttachPty(ws: WsLike, session: SessionRecord): void {
       stdout: "pipe",
       // Ignore stderr to avoid unbounded buffering (PTY output is on stdout via script).
       stderr: "ignore",
-      env: {
-        ...process.env,
-        SHELL: bash,
-        PS1: "kit> ",
-        KIT_SESSION_ID: session.id,
-        KIT_SESSION_NAME: session.name ?? "",
-        KIT_AGENT: session.agent,
-        TERM: process.env.TERM || "xterm-256color",
-        PAGER: "cat",
-        GIT_PAGER: "cat",
-      },
+      env: process.env,
     },
   );
   procs.set(key, proc);
