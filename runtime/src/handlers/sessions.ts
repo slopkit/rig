@@ -1,4 +1,6 @@
+import { existsSync } from "node:fs";
 import type { SessionStore } from "../sessions.ts";
+import type { WorkdirSpec } from "../session-fs.ts";
 import {
   handleAcpRequest,
   type AcpBridge,
@@ -11,6 +13,7 @@ export type CreateSessionBody = {
   agent?: string;
   backend?: "nix" | "firecracker";
   work?: { prompt?: string; event?: unknown };
+  workdir?: WorkdirSpec;
 };
 
 export type HandlerSet = {
@@ -26,12 +29,17 @@ export async function createSession(
     set.status = 400;
     return { error: "agent is required" };
   }
+  if (body.workdir?.kind === "host" && !existsSync(body.workdir.path)) {
+    set.status = 400;
+    return { error: `host workdir does not exist: ${body.workdir.path}` };
+  }
   try {
     const session = await store.create({
       name: body.name,
       agent: body.agent,
       backend: body.backend,
       work: body.work,
+      workdir: body.workdir,
     });
     set.status = 201;
     return session;

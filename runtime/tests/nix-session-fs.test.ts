@@ -9,6 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createNixBackend } from "../src/backends/nix.ts";
+import { createSession } from "../src/handlers/sessions.ts";
 import { SessionStore } from "../src/sessions.ts";
 
 describe("nix session filesystem", () => {
@@ -57,5 +58,63 @@ describe("nix session filesystem", () => {
     });
     expect(session.fs?.rootStorePath).toBe(root);
     expect(existsSync(join(session.fs!.homeDir, "stack.json"))).toBe(true);
+  });
+
+  test("create preserves an explicit workdir", async () => {
+    const materialize = join(tempRoot, "materialize");
+    const root = join(tempRoot, "root");
+    mkdirSync(materialize, { recursive: true });
+    mkdirSync(root, { recursive: true });
+
+    const store = new SessionStore({
+      nix: createNixBackend({
+        workspaceRoot: tempRoot,
+        resolveOutputs: async () => ({ materialize, root }),
+      }),
+    });
+
+    const session = await store.create({
+      agent: "test-agent",
+      backend: "nix",
+      workdir: { kind: "persistent", name: "shared-workdir" },
+    });
+
+    expect(session.workdir).toEqual({
+      kind: "persistent",
+      name: "shared-workdir",
+    });
+    expect(session.fs?.workdirHostPath).toBe(
+      join(process.env.KIT_DATA_DIR!, "workdirs", "shared-workdir"),
+    );
+  });
+
+  test("handler rejects a missing host workdir before resolving outputs", async () => {
+    let resolved = false;
+    const store = new SessionStore({
+      nix: createNixBackend({
+        workspaceRoot: tempRoot,
+        resolveOutputs: async () => {
+          resolved = true;
+          throw new Error("outputs should not be resolved");
+        },
+      }),
+    });
+    const set = { status: 200 };
+
+    const result = await createSession(
+      store,
+      {
+        agent: "test-agent",
+        backend: "nix",
+        workdir: { kind: "host", path: join(tempRoot, "missing") },
+      },
+      set,
+    );
+
+    expect(set.status).toBe(400);
+    expect(result).toEqual({
+      error: `host workdir does not exist: ${join(tempRoot, "missing")}`,
+    });
+    expect(resolved).toBe(false);
   });
 });

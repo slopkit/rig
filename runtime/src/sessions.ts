@@ -23,6 +23,7 @@ export class SessionStore {
     agent: string;
     backend?: "nix" | "firecracker";
     work?: SessionSpec["work"];
+    workdir?: SessionSpec["workdir"];
   }): Promise<SessionRecord> {
     const backendId = input.backend ?? "nix";
     const backend = this.backends[backendId];
@@ -43,6 +44,7 @@ export class SessionStore {
       agent: input.agent,
       backend: backendId,
       work: input.work,
+      workdir: input.workdir,
     };
     try {
       const record = await backend.create(spec);
