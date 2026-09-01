@@ -136,7 +136,7 @@ On `session create`, the runtime prepares a per-session volume tree and records 
 - **On disk:** `$RIG_DATA_DIR/sessions/<id>/home` (persisted `$HOME`), `workdir/` (clone/persistent kinds), `root-path` (Nix store path of the devenv-evaluated root), `meta.json`.
 - **Inside the root** (bubblewrap today; Firecracker guest later): `/` = devenv-evaluated env; `$HOME=/home/agent` with materialized agent files at the home root (no `.agent` wrapper); cwd `/home/agent/workdir` (bind of host path, clone, or persistent volume).
 - **Workdir kinds:** `host` (bind host path), `clone` (`url` + optional `ref`), `persistent` (named dir under `$RIG_DATA_DIR/workdirs/<name>`). Default if omitted: `{ kind: "persistent", name: "<session-id>" }`. CLI: `--workdir-host`, `--workdir-clone`, `--workdir-persistent`, `--workdir-ref` (clone only). Clone URLs and refs are argv for `git`, so the runtime rejects leading `-`, restricts transports to `http(s)`, `ssh`, `git`, `git+ssh`, `file` (or scp-like `[user@]host:path`), and passes `--` before positionals.
-- **`rig shell <session>`** — requires an existing session; enters its root/home/workdir locally via the same `bwrapEnterArgs` mounts as the runtime (interactive `/bin/bash -i`). Refused for `stopped` / `failed` / `suspended` sessions, matching attach.
+- **`rig shell <session>`** — attaches to the session PTY; the **supervisor** runs `bwrapEnterArgs` (interactive `/bin/bash -i`). Same `--supervisor` / `RIG_RUNTIME_URL` as `rig attach`. Refused for `stopped` / `failed` / `suspended` sessions. Do not bwrap relay `/data` paths on the laptop.
 - **`rig attach <session>`** — PTY spawn uses the **same session root** this milestone (not host `$SHELL` / checkout `.agent` PATH). `RIG_ATTACH_SHELL` remains a debug escape hatch only.
 - **Enter helper:** `RIG_BWRAP` overrides the bubblewrap binary; otherwise `bwrap` on PATH is used. Layer processes (MCP, etc.) start inside the same root.
 - **Environment isolation:** `bwrapEnterArgs` passes `--clearenv` by default, so `rig shell`, attach and session processes see only `HOME`, `PATH`, `TERM` and explicitly declared variables (MCP `env` arrives via `--setenv`) — host tokens and agent sockets never cross into the session. `RIG_BWRAP_KEEP_ENV=1` keeps the host environment for debugging.
@@ -315,3 +315,14 @@ Fetching layers from a **named registry** is required from day one (not deferred
 | [`docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md`](./docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md) | Native skills + harness modules |
 | `docs/superpowers/roadmap.md` | Deferred / unlocked features |
 | `docs/superpowers/research/` | Protocol, suspend, MicroVM notes |
+
+## Learned User Preferences
+
+- Pin the slopkit/push deploy catalog component to `@main`, not `@latest`.
+- Keep the `nixos/nix` runtime image and install Bun 1.4 with the official installer; do not switch to Debian or use `nixpkgs.bun`.
+
+## Learned Workspace Facts
+
+- Remote relay hostname is `https://rig-runtime.slopkit.dev` (not nested `relay.rig.slopkit.dev`; `*.slopkit.dev` does not cover two extra labels).
+- `rig shell` should start the session shell on the supervisor and attach from the local machine (`--supervisor` / `RIG_RUNTIME_URL`); do not bwrap into relay `/data` paths on the laptop.
+- GitLab project is `gitlab.techtailors.net/slopkit/rig`; this repo replaces the previous relay.

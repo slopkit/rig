@@ -192,7 +192,7 @@ export async function openAttachPty(
     ...(useNativePty ? { terminal: { cols: 80, rows: 24 } } : {}),
     stdin: "pipe",
     stdout: "pipe",
-    stderr: "ignore",
+    stderr: "pipe",
     env: session.fs
       ? {
           ...process.env,
@@ -223,9 +223,11 @@ export async function openAttachPty(
       /* closed */
     }
   };
-  void pump(proc.stdout);
+  const stdoutDone = pump(proc.stdout);
+  const stderrDone = pump(proc.stderr);
 
-  void proc.exited.then((code) => {
+  void proc.exited.then(async (code) => {
+    await Promise.all([stdoutDone, stderrDone]);
     try {
       sendText(ws, `\r\n[rig-runtime] shell exited (${code})\r\n`);
       ws.close(1000, "shell exited");

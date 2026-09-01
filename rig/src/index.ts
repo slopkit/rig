@@ -50,7 +50,8 @@ Usage:
   rig session suspend|resume <name|id> [--supervisor URL]
   rig attach <name|id> [--script 'cmd;…'] [--supervisor URL]
                                Attach to session PTY over WSS (interactive TTY)
-  rig shell <name|id>          Enter a session shell in its root and workdir
+  rig shell <name|id> [--supervisor URL]
+                               Attach to the session shell; the supervisor runs bwrap
   rig secrets <agent>          secretspec check for an agent manifest
   rig runtime start [--port N] [--foreground|-f]
                                Start local runtime in the background (TLS + token=dev);
@@ -131,17 +132,30 @@ async function main(): Promise<void> {
       break;
     }
     case "shell": {
-      const id = args[0];
-      if (!id) {
+      const { value: supervisor, rest: afterSup } = takeFlag(args, "--supervisor");
+      const id = afterSup[0];
+      if (!id || id.startsWith("--")) {
         console.error("error: rig shell requires a session name or id");
         process.exit(1);
       }
-      const { ensureRuntimeBackground } = await import("./lib/serve.ts");
-      await ensureRuntimeBackground({ root });
-      const session = await runtimeFromEnv().get(id);
-      const { enterSessionShell } = await import("./lib/session-shell.ts");
+      if (supervisor) {
+        process.env.RIG_RUNTIME_URL = supervisor;
+        process.env.KIT_RUNTIME_URL = supervisor;
+      }
+      const target = runtimeFromEnv().baseUrl;
+      if (!supervisor && isLocalRuntimeUrl(target)) {
+        const { ensureRuntimeBackground } = await import("./lib/serve.ts");
+        await ensureRuntimeBackground({ root });
+      }
+      const { attachSession } = await import("./lib/attach.ts");
       try {
-        await enterSessionShell(session);
+        if (!process.stdin.isTTY) {
+          const info = await runtimeFromEnv().attachInfo(id);
+          console.log(JSON.stringify(info, null, 2));
+          console.error("hint: run in a TTY to attach the session shell");
+        } else {
+          await attachSession(id);
+        }
       } catch (e) {
         console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
         process.exit(1);

@@ -168,4 +168,76 @@ printf '/home/agent\\n/home/agent/workdir\\n'
       rmSync(root, { recursive: true, force: true });
     }
   }, 10000);
+
+  test("forwards sandbox stderr onto the attach stream", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kit-attach-stderr-"));
+    const homeDir = join(root, "home");
+    const workdirHostPath = join(root, "workdir");
+    const binDir = join(root, "bin");
+    mkdirSync(homeDir);
+    mkdirSync(workdirHostPath);
+    mkdirSync(binDir);
+    const fakeBwrap = join(binDir, "bwrap");
+    writeFileSync(
+      fakeBwrap,
+      `#!/bin/sh
+printf 'bwrap: /bin/bash: No such file or directory\\n' >&2
+exit 1
+`,
+    );
+    chmodSync(fakeBwrap, 0o755);
+
+    const previousBwrap = process.env.KIT_BWRAP;
+    const previousPath = process.env.PATH;
+    process.env.KIT_BWRAP = fakeBwrap;
+    process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+    process.env.KIT_ATTACH_NO_TERMINAL = "1";
+    process.env.RIG_ATTACH_NO_TERMINAL = "1";
+    try {
+      const chunks: string[] = [];
+      let resolveClosed!: () => void;
+      const closed = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
+      });
+      const ws = {
+        data: { id: "attach-stderr-test" },
+        send(data: string | ArrayBuffer | Uint8Array) {
+          chunks.push(
+            typeof data === "string" ? data : Buffer.from(data).toString("utf8"),
+          );
+        },
+        close() {
+          resolveClosed();
+        },
+      };
+      const session: SessionRecord = {
+        id: "session-stderr",
+        agent: "test-agent",
+        backend: "nix",
+        status: "running",
+        createdAt: new Date().toISOString(),
+        fs: { rootStorePath: "/", homeDir, workdirHostPath },
+      };
+
+      await openAttachPty(ws, session, root);
+      await Promise.race([
+        closed,
+        Bun.sleep(5000).then(() => {
+          throw new Error("attach stderr timeout");
+        }),
+      ]);
+
+      const output = chunks.join("");
+      expect(output).toContain("bwrap: /bin/bash: No such file or directory");
+      expect(output).toContain("[rig-runtime] shell exited (1)");
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      delete process.env.KIT_ATTACH_NO_TERMINAL;
+      delete process.env.RIG_ATTACH_NO_TERMINAL;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 10000);
 });

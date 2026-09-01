@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -48,6 +48,96 @@ describe("session shell", () => {
     expect(result.stderr.toString()).toContain(
       "error: rig shell requires a session name or id",
     );
+  });
+
+  test("shell --supervisor attaches via the remote runtime instead of local bwrap", async () => {
+    const xdg = join(tmpdir(), `kit-shell-supervisor-${process.pid}`);
+    rmSync(xdg, { recursive: true, force: true });
+    mkdirSync(xdg, { recursive: true });
+
+    const paths = {
+      attach: 0,
+      session: 0,
+    };
+    const mock = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/healthz") {
+          return Response.json({
+            ok: true,
+            service: "rig-runtime",
+            version: "0.0.0-mock",
+          });
+        }
+        if (path === "/v1/sessions/latest" || path === "/v1/sessions/by-name/latest") {
+          paths.session += 1;
+          return Response.json({
+            id: "remote-latest",
+            name: "latest",
+            agent: "deepwriter",
+            backend: "nix",
+            status: "running",
+            attachUrl: "/v1/sessions/remote-latest/attach",
+            fs: {
+              rootStorePath: "/data/images/missing-root",
+              homeDir: "/data/sessions/missing/home",
+              workdirHostPath: "/data/sessions/missing/workdir",
+            },
+          });
+        }
+        if (path === "/v1/sessions/remote-latest/attach") {
+          paths.attach += 1;
+          return Response.json({
+            mode: "tty",
+            status: "running",
+            sessionId: "remote-latest",
+            name: "latest",
+            websocketPath: "/v1/sessions/remote-latest/attach/ws",
+            live: true,
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const env = { ...process.env };
+    delete env.RIG_RUNTIME_URL;
+    delete env.KIT_RUNTIME_URL;
+    delete env.RIG_CONFIG_DIR;
+    delete env.KIT_CONFIG_DIR;
+    env.XDG_CONFIG_HOME = xdg;
+    env.RIG_RUNTIME_TOKEN = "test-token";
+
+    const proc = Bun.spawn(
+      [
+        "bun",
+        "run",
+        CLI,
+        "shell",
+        "latest",
+        "--supervisor",
+        `http://127.0.0.1:${mock.port}`,
+      ],
+      { stdout: "pipe", stderr: "pipe", stdin: "pipe", env },
+    );
+    proc.stdin.end();
+
+    const [exitCode, stdout, stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    mock.stop(true);
+    rmSync(xdg, { recursive: true, force: true });
+
+    expect(stderr).not.toContain("filesystem is incomplete");
+    expect(stderr).not.toContain("starting runtime");
+    expect(paths.session).toBeGreaterThan(0);
+    expect(paths.attach).toBeGreaterThan(0);
+    expect(stdout).toContain("remote-latest");
+    expect(exitCode).toBe(0);
   });
 
   test("builds interactive bash argv from the runtime session filesystem", () => {
@@ -221,6 +311,8 @@ describe("session shell", () => {
   });
 
   test("idle sessions stay enterable", () => {
+    process.env.RIG_BWRAP = "/custom/bin/bwrap";
+    delete process.env.KIT_BWRAP;
     expect(
       sessionShellArgs({
         id: "s1",
