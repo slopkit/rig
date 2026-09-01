@@ -27,8 +27,9 @@ Usage:
                                bare name@tag walks ~/.config/kit/config.toml repositories
   kit publish <image>          Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
   kit card serve [--port N]    Preview repo / agent / layer business cards locally
-  kit push <dir> <ref>         Filesystem registry (local/name@tag) or image repo
-                               (repo.slopkit.dev/deepwriter, s3://…/agents/name@tag)
+  kit push <image> [path]      Publish to an image repo or filesystem registry.
+                               Image: repo.slopkit.dev/deepthinker:latest
+                               Path optional — cwd is searched for agent/layer config.
   kit compose <agent> [--harness opencode|claude]
                                nix build .#agents-<agent>[-opencode] -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
@@ -75,6 +76,7 @@ function takeFlag(args: string[], name: string): { value: string | undefined; re
 }
 
 async function main(): Promise<void> {
+  const startCwd = process.cwd();
   const root = resolveRoot();
   process.chdir(root);
 
@@ -224,16 +226,16 @@ async function main(): Promise<void> {
       break;
     }
     case "push": {
-      const src = args[0];
-      const ref = args[1];
-      if (!src || !ref) {
-        console.error("error: push requires <dir> <ref>");
+      const ref = args[0];
+      const pathArg = args[1];
+      if (!ref) {
+        console.error("error: push requires <image> [path]");
         process.exit(1);
       }
       const configPath = findKitConfig(root) ?? join(root, "kit.toml");
       const cfg = loadKitConfig(configPath);
-      const sourceDir = src.startsWith("/") ? src : join(process.cwd(), src);
-      const { formatImageRef, isImageRepoRef, resolvePushImage } = await import("./lib/image-ref.ts");
+      const { formatImageRef, isImageRepoRef } = await import("./lib/image-ref.ts");
+      const { findPushSource, resolvePushImage } = await import("./lib/push-source.ts");
       let namedRegistry = false;
       if (isImageRepoRef(ref)) {
         try {
@@ -244,7 +246,12 @@ async function main(): Promise<void> {
         }
       }
       if (isImageRepoRef(ref) && !namedRegistry) {
-        const imageRef = resolvePushImage(sourceDir, ref, root);
+        const imageRef = resolvePushImage({
+          dest: ref,
+          path: pathArg,
+          cwd: startCwd,
+          kitRoot: root,
+        });
         const { publishImage } = await import("./lib/publish.ts");
         const result = await publishImage(root, formatImageRef(imageRef));
         console.log(
@@ -252,7 +259,15 @@ async function main(): Promise<void> {
         );
         break;
       }
-      const dest = await pushLayer(sourceDir, ref, cfg);
+      const parsed = parseLayerRef(ref);
+      const source = findPushSource({
+        cwd: startCwd,
+        path: pathArg,
+        imageName: parsed.name,
+        kitRoot: root,
+        kindHint: "layer",
+      });
+      const dest = await pushLayer(source.dir, ref, cfg);
       console.log(dest);
       break;
     }

@@ -56,8 +56,8 @@ layers, no devenv `profiles`. Agent toolchains live in session roots
 [`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md).
 
 **S3 image repos:** `kit publish s3://bucket[/prefix]/{agents|layers}/name@tag` or
-`kit push agents/<name>/ repo.slopkit.dev/<name>` (host-style, kind from the source dir)
-uploads content-addressed NARs (`nars/<sha256>.nar`) plus business cards and a repo home
+`kit push repo.slopkit.dev/<name>:latest` (optional path; otherwise cwd is searched for
+agent/layer config) uploads content-addressed NARs (`nars/<sha256>.nar`) plus business cards and a repo home
 page. The same layer version is stored **once** (dedup by `narHash`) and reused
 when multiple agents pull it. Push credentials come from the **secretspec SDK**
 (`scopes.s3`). Pull is anonymous. Bare `name@tag` walks `repositories` in the

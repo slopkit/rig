@@ -34,5 +34,5 @@ baseUrl = "./layers"
 #     → { "kind": "flake", "url": "github:… / path:…", "locked": { "narHash": "…" }, … }
 #
 # Push (filesystem registries only):
-#   kit push ./layers/gitlab local/gitlab@latest
+#   kit push local/gitlab@latest ./layers/gitlab
 #   → copies the flake into {baseUrl}/gitlab/latest/ and writes flake-ref.json (locked)

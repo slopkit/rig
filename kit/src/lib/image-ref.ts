@@ -1,4 +1,3 @@
-import { relative, resolve } from "node:path";
 import { assertSafeSegment } from "./paths-safe.ts";
 
 export type ImageKind = "agent" | "layer";
@@ -102,32 +101,6 @@ export function parseImageRef(
     );
   }
   return { repo: fallbackRepo.replace(/\/$/, ""), kind: "agent", name: body, tag };
-}
-
-/** Infer agent vs layer from `agents/<name>` or `layers/<name>` under the kit root. */
-export function inferKindFromSource(
-  root: string,
-  sourceDir: string,
-): { kind: ImageKind; name: string } {
-  const rel = relative(resolve(root), resolve(sourceDir)).replaceAll("\\", "/");
-  const parts = rel.split("/").filter(Boolean);
-  if (parts[0] === "agents" && parts[1]) return { kind: "agent", name: parts[1] };
-  if (parts[0] === "layers" && parts[1]) return { kind: "layer", name: parts[1] };
-  throw new Error(
-    `cannot infer image kind from '${sourceDir}' — expected agents/<name> or layers/<name> under the kit root`,
-  );
-}
-
-/** Build the image ref for `kit push <dir> host/name[:tag]`. */
-export function resolvePushImage(sourceDir: string, dest: string, root: string): ImageRef {
-  const { kind, name } = inferKindFromSource(root, sourceDir);
-  const ref = parseImageRef(dest, undefined, kind);
-  if (ref.name !== name) {
-    throw new Error(
-      `push source '${name}' does not match image name '${ref.name}' (${dest})`,
-    );
-  }
-  return ref;
 }
 
 export function formatImageRef(ref: ImageRef): string {
