@@ -4,8 +4,10 @@
 agent-tools/
 .devenv/
 .direnv/
+# Local secrets (secretspec dotenv). Keep .env.example tracked.
 .env
-.env.unslop-sample
+.env.*
+!.env.example
 .kit/
 .kit-push.json
 .kit/tools/
