@@ -7,8 +7,9 @@
  * Uses the root flake (nixpkgs-only lock) so composition does not depend on
  * relative path: flake inputs, which become mutable locks under git+file://.
  */
-import { existsSync, readFileSync, readdirSync, lstatSync, realpathSync, rmSync } from "node:fs";
+import { realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { $ } from "bun";
 import type { SandboxPolicy } from "./sandbox.ts";
 
 export type MaterializeOptions = {
@@ -49,59 +50,41 @@ export async function materializeAgent(
     ? `${opts.flakeRef}#${attr}`
     : monorepoAgentInstallable(agentName, attr);
 
-  if (existsSync(outDir)) {
+  if (await Bun.file(outDir).exists()) {
     rmSync(outDir, { recursive: true, force: true });
   }
 
-  const args = [
-    "nix",
-    "build",
-    "--no-update-lock-file",
-    "--no-write-lock-file",
-    installable,
-    "-o",
-    outDir,
-  ];
-
-  const proc = Bun.spawn(args, {
-    cwd: root,
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...process.env },
-  });
-
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  const code = await proc.exited;
-  if (code !== 0) {
+  const result = await $`nix build --no-update-lock-file --no-write-lock-file ${installable} -o ${outDir}`
+    .cwd(root)
+    .quiet()
+    .nothrow();
+  if (result.exitCode !== 0) {
+    const stderr = result.stderr.toString().trim();
+    const stdout = result.stdout.toString().trim();
     throw new Error(
-      `nix build ${installable} failed: ${stderr.trim() || stdout.trim() || `exit ${code}`}`,
+      `nix build ${installable} failed: ${stderr || stdout || `exit ${result.exitCode}`}`,
     );
   }
 
-  if (!existsSync(outDir)) {
+  if (!(await Bun.file(join(outDir, "stack.json")).exists())) {
     throw new Error(`nix build ${installable} -o ${outDir} produced no output`);
   }
 
   const storePath = realpathSync(outDir);
-  const stack = JSON.parse(readFileSync(join(outDir, "stack.json"), "utf8")) as {
+  const stack = JSON.parse(await Bun.file(join(outDir, "stack.json")).text()) as {
     skills?: string[];
     mcpServers?: string[];
   };
   const sandbox = JSON.parse(
-    readFileSync(join(outDir, "sandbox.json"), "utf8"),
+    await Bun.file(join(outDir, "sandbox.json")).text(),
   ) as SandboxPolicy;
 
   const files: string[] = [];
-  const walk = (dir: string, prefix = "") => {
-    for (const ent of readdirSync(dir)) {
-      const abs = join(dir, ent);
-      const rel = prefix ? `${prefix}/${ent}` : ent;
-      if (lstatSync(abs).isDirectory()) walk(abs, rel);
-      else files.push(rel);
-    }
-  };
-  walk(outDir);
+  const glob = new Bun.Glob("**/*");
+  for await (const rel of glob.scan({ cwd: outDir, onlyFiles: true })) {
+    files.push(rel);
+  }
+  files.sort();
 
   return {
     outDir,

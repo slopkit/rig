@@ -43,7 +43,13 @@ export function onAttachOpen(ws: AttachWs, store: SessionStore): void {
     ws.close(1008, "session gone");
     return;
   }
-  openAttachPty(ws, session);
+  void openAttachPty(ws, session).catch(() => {
+    try {
+      ws.close(1011, "attach failed");
+    } catch {
+      /* */
+    }
+  });
 }
 
 export function onAttachMessage(ws: AttachWs, message: unknown): void {

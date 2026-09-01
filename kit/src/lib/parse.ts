@@ -5,11 +5,13 @@
  * `kit/src/lib/nix-eval.ts` → flake `.#kitCatalog` / `lib.evalKit`.
  * Do not add regex parsers for default.nix here.
  */
+import matter from "gray-matter";
 
-/** Extract YAML frontmatter `description:` from a SKILL.md. */
+/** Extract YAML frontmatter `description` from a SKILL.md. */
 export function parseSkillDescription(text: string): string {
-  const match = text.match(/^description:\s*(.+)$/m);
-  return match?.[1]?.trim() ?? "";
+  const { data } = matter(text);
+  const desc = data.description;
+  return typeof desc === "string" ? desc.trim() : "";
 }
 
 /** Secret declaration / scope headers from secretspec.toml. */

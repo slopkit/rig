@@ -10,46 +10,13 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-export type WorkdirSpec =
-  | { kind: "host"; path: string }
-  | { kind: "clone"; url: string; ref?: string }
-  | { kind: "persistent"; name: string };
+import { workdirSpecSchema, type WorkdirSpec } from "./schemas.ts";
+
+export type { WorkdirSpec };
 
 export function parseWorkdirSpec(value: unknown): WorkdirSpec | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return undefined;
-  }
-
-  const candidate = value as Record<string, unknown>;
-  const keys = Object.keys(candidate);
-
-  switch (candidate.kind) {
-    case "host":
-      return keys.length === 2 &&
-        keys.every((key) => key === "kind" || key === "path") &&
-        typeof candidate.path === "string"
-        ? { kind: "host", path: candidate.path }
-        : undefined;
-    case "clone":
-      return (keys.length === 2 || keys.length === 3) &&
-        keys.every((key) => key === "kind" || key === "url" || key === "ref") &&
-        typeof candidate.url === "string" &&
-        (candidate.ref === undefined || typeof candidate.ref === "string")
-        ? {
-            kind: "clone",
-            url: candidate.url,
-            ...(candidate.ref === undefined ? {} : { ref: candidate.ref }),
-          }
-        : undefined;
-    case "persistent":
-      return keys.length === 2 &&
-        keys.every((key) => key === "kind" || key === "name") &&
-        typeof candidate.name === "string"
-        ? { kind: "persistent", name: candidate.name }
-        : undefined;
-    default:
-      return undefined;
-  }
+  const result = workdirSpecSchema.safeParse(value);
+  return result.success ? result.data : undefined;
 }
 
 export type SessionFsLayout = {

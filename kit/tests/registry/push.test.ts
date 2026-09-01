@@ -44,7 +44,7 @@ baseUrl = "${FIXTURE}/registry"
   });
 
   test("publishes flake + flake-ref.json into registry", async () => {
-    const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
+    const cfg = await loadKitConfig(join(FIXTURE, "kit.toml"));
     const dest = await pushLayer(
       join(FIXTURE, "src", "mylayer"),
       "local/mylayer@v1",
@@ -53,13 +53,13 @@ baseUrl = "${FIXTURE}/registry"
     expect(dest).toBe(join(FIXTURE, "registry", "mylayer", "v1"));
     expect(existsSync(join(dest, "flake.nix"))).toBe(true);
     expect(existsSync(join(dest, FLAKE_REF_FILE))).toBe(true);
-    const rec = readFlakeRef(dest)!;
+    const rec = (await readFlakeRef(dest))!;
     expect(rec.kind).toBe("flake");
     expect(rec.locked.narHash || rec.locked.path).toBeTruthy();
 
     const cached = await pullLayer("local/mylayer@v1", cfg, join(FIXTURE, "cache"));
     expect(existsSync(join(cached, FLAKE_REF_FILE))).toBe(true);
-    expect(readFlakeRef(cached)!.url).toContain("path:");
+    expect((await readFlakeRef(cached))!.url).toContain("path:");
   });
 
   test("rejects http registries", async () => {
@@ -71,7 +71,7 @@ baseUrl = "${FIXTURE}/registry"
 baseUrl = "https://layers.example/kit"
 `,
     );
-    const cfg = loadKitConfig(join(FIXTURE, "remote.toml"));
+    const cfg = await loadKitConfig(join(FIXTURE, "remote.toml"));
     await expect(
       pushLayer(join(FIXTURE, "src", "mylayer"), "remote/mylayer@latest", cfg),
     ).rejects.toThrow(/http/i);
@@ -80,14 +80,14 @@ baseUrl = "https://layers.example/kit"
   test("rejects non-flake source", async () => {
     mkdirSync(join(FIXTURE, "src", "nofake"), { recursive: true });
     writeFileSync(join(FIXTURE, "src", "nofake", "default.nix"), "{ ... }: {}\n");
-    const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
+    const cfg = await loadKitConfig(join(FIXTURE, "kit.toml"));
     await expect(
       pushLayer(join(FIXTURE, "src", "nofake"), "local/nofake@latest", cfg),
     ).rejects.toThrow(/flake/i);
   });
 
   test("rejects push when source equals destination", async () => {
-    const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
+    const cfg = await loadKitConfig(join(FIXTURE, "kit.toml"));
     // First publish, then try to push the published path onto itself.
     const dest = await pushLayer(
       join(FIXTURE, "src", "mylayer"),

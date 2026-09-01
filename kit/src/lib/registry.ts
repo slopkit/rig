@@ -7,18 +7,11 @@
  * `nix flake metadata --json`, and caches `flake-ref.json` (url + locked narHash/rev).
  * Compose uses agent flakes; registry entries are flake inputs, not `layersJson` dirs.
  */
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { cpSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
+import { $ } from "bun";
+import { parse as parseToml } from "smol-toml";
 import { assertSafeSegment, safeJoin } from "./paths-safe.ts";
 
 export type RegistryLayers = { baseUrl: string };
@@ -93,13 +86,27 @@ export function parseLayerRef(ref: string): LayerRef {
   return { registry, name, tag };
 }
 
-/** Minimal TOML subset for kit.toml registries.*.{nix,oci,layers}.* */
-export function loadKitConfig(path: string): KitConfig {
-  if (!existsSync(path)) {
+function normalizeKitConfig(raw: unknown): KitConfig {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { registries: {} };
+  }
+  const registries = (raw as { registries?: unknown }).registries;
+  if (!registries || typeof registries !== "object" || Array.isArray(registries)) {
+    return { registries: {} };
+  }
+  return { registries: registries as Record<string, RegistryDecl> };
+}
+
+export function parseKitToml(text: string): KitConfig {
+  return normalizeKitConfig(parseToml(text));
+}
+
+export async function loadKitConfig(path: string): Promise<KitConfig> {
+  const file = Bun.file(path);
+  if (!(await file.exists())) {
     throw new Error(`kit config not found: ${path}`);
   }
-  const text = readFileSync(path, "utf8");
-  const cfg = parseKitToml(text);
+  const cfg = parseKitToml(await file.text());
   const baseDir = dirname(path);
   for (const reg of Object.values(cfg.registries)) {
     const url = reg.layers?.baseUrl;
@@ -110,79 +117,17 @@ export function loadKitConfig(path: string): KitConfig {
   return cfg;
 }
 
-export function parseKitToml(text: string): KitConfig {
-  const registries: Record<string, RegistryDecl> = {};
-  let section: string[] = [];
-
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.replace(/#.*$/, "").trim();
-    if (!line) continue;
-
-    const header = line.match(/^\[([^\]]+)\]$/);
-    if (header) {
-      section = header[1].split(".").map((s) => s.trim());
-      ensureSection(registries, section);
-      continue;
-    }
-
-    const kv = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(.*)$/);
-    if (!kv || section.length === 0) continue;
-    applyKv(registries, section, kv[1], unquote(kv[2].trim()));
-  }
-
-  return { registries };
-}
-
-function ensureSection(registries: Record<string, RegistryDecl>, section: string[]): void {
-  if (section[0] !== "registries" || !section[1]) return;
-  registries[section[1]] ??= {};
-}
-
-function applyKv(
-  registries: Record<string, RegistryDecl>,
-  section: string[],
-  key: string,
-  value: string,
-): void {
-  if (section[0] !== "registries" || !section[1]) return;
-  const name = section[1];
-  const reg = (registries[name] ??= {});
-  const kind = section[2];
-  if (kind === "layers" && key === "baseUrl") {
-    reg.layers = { baseUrl: value };
-  } else if (kind === "nix" && key === "cache") {
-    reg.nix = { cache: value };
-  } else if (kind === "oci" && key === "repo") {
-    reg.oci = { repo: value };
-  }
-}
-
-function unquote(v: string): string {
-  if (
-    (v.startsWith('"') && v.endsWith('"')) ||
-    (v.startsWith("'") && v.endsWith("'"))
-  ) {
-    return v.slice(1, -1);
-  }
-  return v;
-}
-
 /** Run `nix flake metadata --json` and extract lock fields. */
 export async function flakeMetadata(url: string, cwd?: string): Promise<FlakeLockInfo> {
-  const proc = Bun.spawn(["nix", "flake", "metadata", "--json", url], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  const code = await proc.exited;
-  if (code !== 0) {
+  const result = await $`nix flake metadata --json ${url}`.cwd(cwd).quiet().nothrow();
+  if (result.exitCode !== 0) {
+    const stderr = result.stderr.toString().trim();
+    const stdout = result.stdout.toString().trim();
     throw new Error(
-      `nix flake metadata failed for ${url}: ${stderr.trim() || stdout.trim() || `exit ${code}`}`,
+      `nix flake metadata failed for ${url}: ${stderr || stdout || `exit ${result.exitCode}`}`,
     );
   }
-  const meta = JSON.parse(stdout) as {
+  const meta = JSON.parse(result.stdout.toString()) as {
     url?: string;
     path?: string;
     lastModified?: number;
@@ -207,17 +152,18 @@ export async function flakeMetadata(url: string, cwd?: string): Promise<FlakeLoc
   };
 }
 
-function writeFlakeRef(destDir: string, record: FlakeRefRecord): string {
+async function writeFlakeRef(destDir: string, record: FlakeRefRecord): Promise<string> {
   mkdirSync(destDir, { recursive: true });
   const path = join(destDir, FLAKE_REF_FILE);
-  writeFileSync(path, JSON.stringify(record, null, 2) + "\n");
+  await Bun.write(path, `${JSON.stringify(record, null, 2)}\n`);
   return destDir;
 }
 
-export function readFlakeRef(dir: string): FlakeRefRecord | null {
+export async function readFlakeRef(dir: string): Promise<FlakeRefRecord | null> {
   const path = join(dir, FLAKE_REF_FILE);
-  if (!existsSync(path)) return null;
-  return JSON.parse(readFileSync(path, "utf8")) as FlakeRefRecord;
+  const file = Bun.file(path);
+  if (!(await file.exists())) return null;
+  return JSON.parse(await file.text()) as FlakeRefRecord;
 }
 
 /**
@@ -251,11 +197,11 @@ export async function pullLayer(
   if (baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {
     flakeUrl = await pullHttpFlakeRef(baseUrl, parsed.name, parsed.tag);
   } else {
-    flakeUrl = resolveLocalFlakeUrl(baseUrl, parsed.name, parsed.tag);
+    flakeUrl = await resolveLocalFlakeUrl(baseUrl, parsed.name, parsed.tag);
   }
 
   const locked = await flakeMetadata(flakeUrl);
-  writeFlakeRef(dest, {
+  await writeFlakeRef(dest, {
     kind: "flake",
     url: flakeUrl,
     locked,
@@ -267,27 +213,25 @@ export async function pullLayer(
   return dest;
 }
 
-function resolveLocalFlakeUrl(baseUrl: string, name: string, tag: string): string {
-  // Published tag dir: {base}/{name}/{tag}/flake-ref.json or flake.nix
+async function resolveLocalFlakeUrl(baseUrl: string, name: string, tag: string): Promise<string> {
   const tagged = join(baseUrl, name, tag);
   const taggedRef = join(tagged, FLAKE_REF_FILE);
-  if (existsSync(taggedRef)) {
-    const rec = JSON.parse(readFileSync(taggedRef, "utf8")) as FlakeRefRecord;
+  if (await Bun.file(taggedRef).exists()) {
+    const rec = JSON.parse(await Bun.file(taggedRef).text()) as FlakeRefRecord;
     if (rec.url) return rec.url;
   }
-  if (existsSync(join(tagged, "flake.nix"))) {
+  if (await Bun.file(join(tagged, "flake.nix")).exists()) {
     return `path:${resolve(tagged)}`;
   }
 
-  // Live layer flake: {base}/{name}/flake.nix (monorepo ./layers/<name>)
   const live = join(baseUrl, name);
-  if (existsSync(join(live, "flake.nix"))) {
+  if (await Bun.file(join(live, "flake.nix")).exists()) {
     return `path:${resolve(live)}`;
   }
 
   const liveRef = join(live, FLAKE_REF_FILE);
-  if (existsSync(liveRef)) {
-    const rec = JSON.parse(readFileSync(liveRef, "utf8")) as FlakeRefRecord;
+  if (await Bun.file(liveRef).exists()) {
+    const rec = JSON.parse(await Bun.file(liveRef).text()) as FlakeRefRecord;
     if (rec.url) return rec.url;
   }
 
@@ -348,11 +292,10 @@ export async function pushLayer(
   if (existsSync(dest)) {
     rmSync(dest, { recursive: true, force: true });
   }
-  // Self-contained registry entry: copy the flake tree, then lock that path.
-  copyDir(srcResolved, dest);
+  cpSync(srcResolved, dest, { recursive: true });
   const flakeUrl = `path:${destResolved}`;
   const locked = await flakeMetadata(flakeUrl);
-  writeFlakeRef(dest, {
+  await writeFlakeRef(dest, {
     kind: "flake",
     url: flakeUrl,
     locked,
@@ -386,28 +329,14 @@ async function pullHttpFlakeRef(
   return rec.url;
 }
 
-function copyDir(src: string, dest: string): void {
-  mkdirSync(dest, { recursive: true });
-  for (const entry of readdirSync(src, { withFileTypes: true })) {
-    // Skip nested flake.lock noise from other checkouts? Keep flake.lock — needed for reproducibility.
-    const from = join(src, entry.name);
-    const to = join(dest, entry.name);
-    if (entry.isDirectory()) {
-      copyDir(from, to);
-    } else if (entry.isFile()) {
-      copyFileSync(from, to);
-    }
-  }
-}
-
-export function findKitConfig(cwd: string): string | null {
-  if (process.env.KIT_CONFIG && existsSync(process.env.KIT_CONFIG)) {
+export async function findKitConfig(cwd: string): Promise<string | null> {
+  if (process.env.KIT_CONFIG && (await Bun.file(process.env.KIT_CONFIG).exists())) {
     return process.env.KIT_CONFIG;
   }
   let dir = cwd;
   for (let i = 0; i < 12; i++) {
     const candidate = join(dir, "kit.toml");
-    if (existsSync(candidate)) return candidate;
+    if (await Bun.file(candidate).exists()) return candidate;
     const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;

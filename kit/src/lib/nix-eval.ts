@@ -5,6 +5,7 @@
  * or nested agent/layer flakes — never by regex-parsing default.nix.
  * See docs/superpowers/specs/2026-08-30-flake-architecture-adr.md
  */
+import { $ } from "bun";
 import { join } from "node:path";
 
 export type NixSkill = {
@@ -85,25 +86,18 @@ async function nixEvalJson<T>(root: string, installable: string): Promise<T> {
   const key = `${root}::${installable}`;
   if (cache.has(key)) return cache.get(key) as T;
 
-  // --no-*-lock-file: monorepo path inputs must not trigger lock rewrites
-  // (git+file:// + mutable path locks → NixOS/nix#12320).
-  const proc = Bun.spawn(
-    ["nix", "eval", "--json", "--no-update-lock-file", "--no-write-lock-file", installable],
-    {
-      cwd: root,
-      stdout: "pipe",
-      stderr: "pipe",
-      env: { ...process.env },
-    },
-  );
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  const code = await proc.exited;
-  if (code !== 0) {
+  const result = await $`nix eval --json --no-update-lock-file --no-write-lock-file ${installable}`
+    .cwd(root)
+    .quiet()
+    .nothrow();
+  if (result.exitCode !== 0) {
+    const stderr = result.stderr.toString().trim();
+    const stdout = result.stdout.toString().trim();
     throw new Error(
-      `nix eval ${installable} failed: ${stderr.trim() || stdout.trim() || `exit ${code}`}`,
+      `nix eval ${installable} failed: ${stderr || stdout || `exit ${result.exitCode}`}`,
     );
   }
+  const stdout = result.stdout.toString();
   let parsed: T;
   try {
     parsed = JSON.parse(stdout) as T;
@@ -133,7 +127,6 @@ export async function evalAgent(root: string, name: string): Promise<NixAgent> {
   const catalog = await evalCatalog(root);
   const summary = catalog.agents[name];
   if (!summary) throw new Error(`unknown agent '${name}'`);
-  // Full agent eval: layers from catalog + stack from agent summary.
   return {
     ...summary,
     layers: catalog.layers,

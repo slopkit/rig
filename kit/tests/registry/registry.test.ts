@@ -53,7 +53,7 @@ describe("loadKitConfig", () => {
     rmSync(FIXTURE, { recursive: true, force: true });
   });
 
-  test("parses registries with layers baseUrl", () => {
+  test("parses registries with layers baseUrl", async () => {
     const path = join(FIXTURE, "kit.toml");
     writeToml(
       path,
@@ -71,7 +71,7 @@ repo = "ghcr.io/example/kit"
 baseUrl = "https://layers.example/kit"
 `,
     );
-    const cfg = loadKitConfig(path);
+    const cfg = await loadKitConfig(path);
     expect(cfg.registries.local?.layers?.baseUrl).toBe(`${FIXTURE}/layers`);
     expect(cfg.registries.kit?.nix?.cache).toBe("https://cache.example/kit");
     expect(cfg.registries.kit?.oci?.repo).toBe("ghcr.io/example/kit");
@@ -109,12 +109,12 @@ baseUrl = "${FIXTURE}/layers"
 
   test("caches flake-ref.json (no source tree copy)", async () => {
     const cacheDir = join(FIXTURE, "cache");
-    const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
+    const cfg = await loadKitConfig(join(FIXTURE, "kit.toml"));
     const dest = await pullLayer("local/demo@latest", cfg, cacheDir);
     expect(dest).toBe(join(cacheDir, "local", "demo", "latest"));
     expect(existsSync(join(dest, FLAKE_REF_FILE))).toBe(true);
     expect(existsSync(join(dest, "flake.nix"))).toBe(false);
-    const rec = readFlakeRef(dest)!;
+    const rec = (await readFlakeRef(dest))!;
     expect(rec.kind).toBe("flake");
     expect(rec.url).toContain("path:");
     expect(rec.locked.narHash || rec.locked.path).toBeTruthy();
@@ -122,7 +122,7 @@ baseUrl = "${FIXTURE}/layers"
 
   test("wipes stale cache files on re-pull", async () => {
     const cacheDir = join(FIXTURE, "cache");
-    const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
+    const cfg = await loadKitConfig(join(FIXTURE, "kit.toml"));
     const dest = await pullLayer("local/demo@latest", cfg, cacheDir);
     writeFileSync(join(dest, "STALE.md"), "gone\n");
     await pullLayer("local/demo@latest", cfg, cacheDir);
@@ -131,7 +131,7 @@ baseUrl = "${FIXTURE}/layers"
   });
 
   test("rejects unknown registry", async () => {
-    const cfg = loadKitConfig(join(FIXTURE, "kit.toml"));
+    const cfg = await loadKitConfig(join(FIXTURE, "kit.toml"));
     await expect(pullLayer("missing/demo@latest", cfg, join(FIXTURE, "cache"))).rejects.toThrow(
       /unknown registry/i,
     );

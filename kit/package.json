@@ -9,5 +9,12 @@
   "scripts": {
     "kit": "bun run ./src/index.ts",
     "test": "bun test"
+  },
+  "dependencies": {
+    "citty": "^0.2.2",
+    "gray-matter": "^4.0.3",
+    "selfsigned": "^5.5.0",
+    "smol-toml": "^1.8.0",
+    "wait-on": "^9.1.0"
   }
 }

@@ -1,15 +1,13 @@
 import { existsSync } from "node:fs";
 import type { SessionStore } from "../sessions.ts";
-import {
-  parseWorkdirSpec,
-  type WorkdirSpec,
-} from "../session-fs.ts";
+import type { WorkdirSpec } from "../session-fs.ts";
 import {
   handleAcpRequest,
   type AcpBridge,
   type JsonRpcRequest,
 } from "../acp.ts";
 import { attachInfo } from "../attach.ts";
+import { createSessionBodySchema } from "../schemas.ts";
 
 export type CreateSessionBody = {
   name?: string;
@@ -28,37 +26,30 @@ export async function createSession(
   body: unknown,
   set: HandlerSet,
 ) {
-  if (!body || typeof body !== "object" || Array.isArray(body)) {
+  const parsed = createSessionBodySchema.safeParse(body);
+  if (!parsed.success) {
     set.status = 400;
+    const missingAgent = parsed.error.issues.some((issue) => issue.path[0] === "agent");
+    if (missingAgent) return { error: "agent is required" };
+    if (parsed.error.issues.some((issue) => issue.path[0] === "workdir")) {
+      return { error: "invalid workdir" };
+    }
     return { error: "agent is required" };
   }
 
-  const candidate = body as Record<string, unknown>;
-  if (typeof candidate.agent !== "string" || !candidate.agent) {
+  const candidate = parsed.data;
+  if (candidate.workdir?.kind === "host" && !existsSync(candidate.workdir.path)) {
     set.status = 400;
-    return { error: "agent is required" };
-  }
-
-  const workdir = candidate.workdir === undefined
-    ? undefined
-    : parseWorkdirSpec(candidate.workdir);
-  if (candidate.workdir !== undefined && !workdir) {
-    set.status = 400;
-    return { error: "invalid workdir" };
-  }
-
-  if (workdir?.kind === "host" && !existsSync(workdir.path)) {
-    set.status = 400;
-    return { error: `host workdir does not exist: ${workdir.path}` };
+    return { error: `host workdir does not exist: ${candidate.workdir.path}` };
   }
 
   try {
     const session = await store.create({
-      name: candidate.name as CreateSessionBody["name"],
+      name: candidate.name,
       agent: candidate.agent,
-      backend: candidate.backend as CreateSessionBody["backend"],
-      work: candidate.work as CreateSessionBody["work"],
-      workdir,
+      backend: candidate.backend,
+      work: candidate.work,
+      workdir: candidate.workdir,
     });
     set.status = 201;
     return session;
@@ -171,14 +162,6 @@ export async function postAcp(
   if (!session) {
     set.status = 404;
     return { error: "not found" };
-  }
-  if (!body || typeof body !== "object" || typeof (body as { method?: unknown }).method !== "string") {
-    set.status = 400;
-    return {
-      jsonrpc: "2.0",
-      id: null,
-      error: { code: -32600, message: "Invalid Request: method required" },
-    };
   }
   return handleAcpRequest(acp, session, body as JsonRpcRequest);
 }
