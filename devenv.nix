@@ -1,9 +1,7 @@
-{ pkgs, lib, config, ... }:
-{
-  # Project devenv: monorepo DX only (Bun, git, kit CLI).
-  # Layer catalogs are imported so profiles can enable them — none are on by default.
-  # Agents are selected with `--profile` / `kit devenv <profile>`, not bare `devenv shell`.
-  imports = [
+{ pkgs, lib, ... }:
+let
+  # Agent host-devenv only — never imported by the project root shell.
+  agentImports = [
     ./modules/agent
     ./layers/base
     ./layers/shell
@@ -16,32 +14,30 @@
     ./layers/unslop
     ./layers/deepseek
   ];
-
+in
+{
+  # Project devenv: monorepo DX only (Bun, git, kit CLI).
+  # No agent modules or layers here — those load via --profile / kit devenv <name>.
   packages = [
     pkgs.git
     pkgs.nodejs_22
     pkgs.bun
   ];
 
-  # No agent composition at the project root.
-  agent = {
-    name = lib.mkDefault "scratch";
-    description = lib.mkDefault "Project devenv (no agent layers). Use --profile or kit devenv <name>.";
-    stack = lib.mkDefault [ ];
-  };
-
-  # Profiles = agent compositions for host devenv (packages/languages on PATH).
+  # Profiles = agent compositions for host devenv (layer packages on PATH).
   # Session roots use `kit shell <session>` instead.
   #   devenv --profile devops shell
   #   kit devenv unslop-sample
   profiles = {
     base.module = {
+      imports = agentImports;
       agent.layers.base.enable = true;
       agent.stack = [ "base" ];
       agent.name = "base";
     };
 
     shell.module = {
+      imports = agentImports;
       agent.layers.base.enable = true;
       agent.layers.shell.enable = true;
       agent.stack = [ "base" "shell" ];
@@ -49,6 +45,7 @@
     };
 
     gitlab.module = {
+      imports = agentImports;
       agent.layers.base.enable = true;
       agent.layers.gitlab.enable = true;
       agent.stack = [ "base" "gitlab" ];
@@ -56,6 +53,7 @@
     };
 
     github.module = {
+      imports = agentImports;
       agent.layers.base.enable = true;
       agent.layers.github.enable = true;
       agent.stack = [ "base" "github" ];
@@ -65,20 +63,24 @@
     devops = {
       extends = [ "base" "gitlab" "github" ];
       module = {
-        imports = [ ./agents/devops ];
+        imports = agentImports ++ [ ./agents/devops ];
       };
     };
 
     gitlab-only.module = {
-      imports = [ ./agents/gitlab-only ];
+      imports = agentImports ++ [ ./agents/gitlab-only ];
     };
 
     unslop-sample.module = {
-      imports = [ ./agents/unslop-sample ];
+      imports = agentImports ++ [ ./agents/unslop-sample ];
     };
 
     unslop = {
       extends = [ "unslop-sample" ];
+    };
+
+    github-skill-demo.module = {
+      imports = agentImports ++ [ ./agents/github-skill-demo ];
     };
   };
 
