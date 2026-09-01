@@ -89,7 +89,9 @@ kit runtime status
 kit runtime stop
 ```
 
-Inside `devenv shell`, `kit` is on PATH / aliased to `bun run kit --`.
+Bare `devenv shell` is monorepo DX only (Bun, git, kit) — agent layers are not
+imported there. Use `kit devenv <profile>` / `devenv --profile … shell` for an
+agent host env. Inside either shell, `kit` is on PATH / aliased to `bun run kit --`.
 
 Session processes run with `--clearenv`, so the host environment (tokens, agent sockets)
 stays out of the sandbox. Set `KIT_BWRAP_KEEP_ENV=1` to keep it while debugging.
