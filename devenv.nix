@@ -1,4 +1,30 @@
 { pkgs, ... }:
+let
+  # Pin to the Bun this repo is developed against (Cloud Agent / local: 1.4.0).
+  # devenv-nixpkgs rolling still ships 1.3.13; override the official release zips.
+  bunVersion = "1.4.0";
+  bunSources = {
+    "aarch64-darwin" = pkgs.fetchurl {
+      url = "https://github.com/oven-sh/bun/releases/download/bun-v${bunVersion}/bun-darwin-aarch64.zip";
+      hash = "sha256-xmnpf2Fk4cluBwF0jbmN+ndJKQjL2DlMdVcTSnNd44E=";
+    };
+    "aarch64-linux" = pkgs.fetchurl {
+      url = "https://github.com/oven-sh/bun/releases/download/bun-v${bunVersion}/bun-linux-aarch64.zip";
+      hash = "sha256-SxozLuhhmD65O8/m93D/+U4+MbLDiL2uo8jtNeWO7Q4=";
+    };
+    "x86_64-linux" = pkgs.fetchurl {
+      url = "https://github.com/oven-sh/bun/releases/download/bun-v${bunVersion}/bun-linux-x64-baseline.zip";
+      hash = "sha256-GE+0WV8NQBohfPfHjBvEMLqDMU2reouUgFurv3+nCX8=";
+    };
+  };
+  bun = pkgs.bun.overrideAttrs (prev: {
+    version = bunVersion;
+    src = bunSources.${pkgs.stdenv.hostPlatform.system};
+    passthru = prev.passthru // {
+      sources = bunSources;
+    };
+  });
+in
 {
   # Project devenv: monorepo DX only (Bun, git, kit CLI).
   # ADR: docs/adr/2026-09-01-root-devenv-dx-only-adr.md
@@ -6,9 +32,12 @@
   packages = [
     pkgs.git
     pkgs.nodejs_22
-    pkgs.bun
+    bun
     pkgs.direnv
   ];
+
+  languages.javascript.bun.enable = true;
+  languages.javascript.bun.package = bun;
 
   # `kit` on PATH → same as `bun run kit -- …`
   scripts.kit.exec = ''

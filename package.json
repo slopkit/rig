@@ -13,6 +13,6 @@
     "gen-dev-certs": "bun run ./scripts/gen-dev-certs.ts"
   },
   "engines": {
-    "bun": ">=1.1.0"
+    "bun": ">=1.4.0"
   }
 }

@@ -12,7 +12,7 @@ Shared Nix: **separate flakes** — engine `modules/agent`, each `layers/*`, eac
 
 ## Requirements
 
-- [Bun](https://bun.sh) ≥ 1.1
+- [Bun](https://bun.sh) 1.4.0 (pinned in [`devenv.nix`](./devenv.nix))
 - [Nix](https://nixos.org) with flakes (composition / `kit compose`)
 - Optional: [devenv](https://devenv.sh) for monorepo DX (`devenv shell` / direnv)
 - Optional: [secretspec](https://secretspec.dev) for agent secret manifests (`kit secrets`) and S3 publish credentials (`scopes.s3`)
