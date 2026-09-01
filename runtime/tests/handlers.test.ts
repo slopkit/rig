@@ -12,6 +12,7 @@ import {
 } from "../src/handlers/sessions.ts";
 import { authorizeAttachUpgrade } from "../src/handlers/attach-ws.ts";
 import { healthz } from "../src/handlers/health.ts";
+import { RUNTIME_VERSION } from "../src/version.ts";
 import { createTestNixBackend } from "./test-backends.ts";
 
 describe("handlers/sessions", () => {
@@ -117,7 +118,7 @@ describe("handlers/health", () => {
     expect(healthz()).toEqual({
       ok: true,
       service: "kit-runtime",
-      capabilities: ["session-fs"],
+      version: RUNTIME_VERSION,
     });
   });
 });

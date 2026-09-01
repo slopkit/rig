@@ -20,9 +20,7 @@ import {
   runtimeFromEnv,
   type RuntimeConnectFile,
 } from "./runtime-client.ts";
-
-/** Capabilities the current kit CLI expects from a local background runtime. */
-const REQUIRED_CAPABILITIES = ["session-fs"] as const;
+import { RUNTIME_VERSION } from "../../../runtime/src/version.ts";
 
 export type ServeOptions = {
   root: string;
@@ -94,8 +92,13 @@ export async function ensureRuntimeEnv(opts: ServeOptions): Promise<{
 
 type HealthPayload = {
   ok?: boolean;
-  capabilities?: string[];
+  version?: string;
 };
+
+/** True when /healthz reports this checkout's runtime version. */
+export function runtimeMatchesCli(health: HealthPayload | null): boolean {
+  return health?.version === RUNTIME_VERSION;
+}
 
 async function fetchHealth(
   url: string,
@@ -119,12 +122,6 @@ async function fetchHealth(
 
 async function probeHealth(url: string, insecureTls: boolean): Promise<boolean> {
   return (await fetchHealth(url, insecureTls)) !== null;
-}
-
-function hasRequiredCapabilities(health: HealthPayload | null): boolean {
-  if (!health) return false;
-  const caps = health.capabilities ?? [];
-  return REQUIRED_CAPABILITIES.every((c) => caps.includes(c));
 }
 
 /** Best-effort stop of a local background runtime (pid file). */
@@ -203,12 +200,13 @@ export async function ensureRuntimeBackground(opts: {
 }): Promise<{ started: boolean; url: string; connectPath: string }> {
   const existing = runtimeFromEnv();
   const existingHealth = await fetchHealth(existing.baseUrl, existing.insecureTls);
-  if (existingHealth && hasRequiredCapabilities(existingHealth)) {
+  if (existingHealth && runtimeMatchesCli(existingHealth)) {
     return { started: false, url: existing.baseUrl, connectPath: runtimeConnectPath() };
   }
-  if (existingHealth && !hasRequiredCapabilities(existingHealth)) {
+  if (existingHealth && !runtimeMatchesCli(existingHealth)) {
     console.error(
-      "kit: background runtime is missing session-fs support — restarting it",
+      `kit: background runtime version ${existingHealth.version ?? "(none)"} ` +
+        `≠ ${RUNTIME_VERSION} — restarting it`,
     );
     stopBackgroundRuntime();
     // Give the old listener a moment to release the port.
@@ -224,13 +222,13 @@ export async function ensureRuntimeBackground(opts: {
 
   // Re-check after writing config (another process may have won the race).
   const raced = await fetchHealth(connect.url, true);
-  if (raced && hasRequiredCapabilities(raced)) {
+  if (raced && runtimeMatchesCli(raced)) {
     return { started: false, url: connect.url, connectPath };
   }
-  if (raced && !hasRequiredCapabilities(raced)) {
+  if (raced && !runtimeMatchesCli(raced)) {
     console.error(
-      "kit: runtime on port is stale (no session-fs) — stop it and retry " +
-        `(pid file: ${runtimePidPath()})`,
+      `kit: runtime on port is stale (version ${raced.version ?? "(none)"}, ` +
+        `want ${RUNTIME_VERSION}) — stop it and retry (pid file: ${runtimePidPath()})`,
     );
     stopBackgroundRuntime();
     await Bun.sleep(200);

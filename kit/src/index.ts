@@ -46,7 +46,7 @@ Usage:
                                --foreground keeps it attached to this terminal
   kit runtime restart          Stop background runtime (if any) and start a fresh one
   kit runtime stop             Stop background runtime
-  kit runtime status           Show whether local runtime is up (+ capabilities)
+  kit runtime status           Show whether local runtime is up (+ version)
   kit help                     Show this help
 
 Runtime defaults (local): KIT_RUNTIME_URL=https://127.0.0.1:7443,
@@ -391,13 +391,11 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
         const body = (await res.json()) as {
           ok?: boolean;
           service?: string;
-          capabilities?: string[];
+          version?: string;
         };
         console.log(`runtime: up ${client.baseUrl}`);
         console.log(`  service: ${body.service ?? "?"}`);
-        console.log(
-          `  capabilities: ${(body.capabilities ?? []).join(", ") || "(none)"}`,
-        );
+        console.log(`  version: ${body.version ?? "(none)"}`);
       } catch (e) {
         console.log(
           `runtime: down (${client.baseUrl}) — ${e instanceof Error ? e.message : String(e)}`,

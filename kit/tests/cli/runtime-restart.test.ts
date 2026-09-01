@@ -67,8 +67,9 @@ describe("kit runtime restart", () => {
       tls: { rejectUnauthorized: false },
     });
     expect(health.ok).toBe(true);
-    const body = (await health.json()) as { capabilities?: string[] };
-    expect(body.capabilities).toContain("session-fs");
+    const { RUNTIME_VERSION } = await import("../../../runtime/src/version.ts");
+    const body = (await health.json()) as { version?: string };
+    expect(body.version).toBe(RUNTIME_VERSION);
   }, 30000);
   test("runtime start defaults to background and exits", async () => {
     process.env.KIT_RUNTIME_PORT = String(port + 1);
