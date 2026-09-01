@@ -1,5 +1,5 @@
 include:
-  - component: $CI_SERVER_FQDN/slopkit/push/deploy@latest
+  - component: $CI_SERVER_FQDN/slopkit/push/deploy@main
     inputs:
       deploy_nix: deploy.nix
       push_root_domain: slopkit.dev
