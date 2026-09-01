@@ -14,13 +14,14 @@ RUN curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERS
  && rm -rf /tmp/bun.zip /tmp/bun-linux-x64-baseline
 
 ENV USER=root
-RUN curl -L https://nixos.org/nix/install | sh -s -- --no-daemon
-ENV PATH="/root/.nix-profile/bin:/usr/local/bin:${PATH}"
 RUN mkdir -p /etc/nix \
  && printf '%s\n' \
       'experimental-features = nix-command flakes' \
       'filter-syscalls = false' \
-      > /etc/nix/nix.conf
+      'build-users-group =' \
+      > /etc/nix/nix.conf \
+ && curl -L https://nixos.org/nix/install | sh -s -- --no-daemon
+ENV PATH="/root/.nix-profile/bin:/usr/local/bin:${PATH}"
 
 WORKDIR /app
 
