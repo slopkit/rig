@@ -138,6 +138,25 @@ describe("session shell", () => {
     ]);
   });
 
+  test("injects secretspec values into the sandbox env", () => {
+    process.env.KIT_BWRAP = "/custom/bin/bwrap";
+    const argv = sessionShellArgs(
+      {
+        id: "s1",
+        agent: "unslop-sample",
+        backend: "nix",
+        status: "running",
+        fs: {
+          rootStorePath: "/nix/store/abc-root",
+          homeDir: "/data/sessions/s1/home",
+          workdirHostPath: "/host/project",
+        },
+      },
+      { DEEPSEEK_API_KEY: "sk-test" },
+    );
+    expect(argv.join(" ")).toContain("--setenv DEEPSEEK_API_KEY sk-test");
+  });
+
   test("rejects sessions without a prepared filesystem", async () => {
     expect(
       enterSessionShell({

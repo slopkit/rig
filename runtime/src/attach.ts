@@ -9,6 +9,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadAgentSecretsSync } from "../../kit/src/lib/session-secrets.ts";
 import type { SessionRecord } from "./backends/types.ts";
 import { bwrapEnterArgs } from "./bwrap.ts";
 
@@ -148,6 +149,12 @@ export function openAttachPty(
     'exec "$SHELL" --noprofile --norc -i',
     "/dev/null",
   ];
+  let secretEnv: Record<string, string> = {};
+  try {
+    secretEnv = loadAgentSecretsSync(workspaceRoot, session.agent).values;
+  } catch {
+    secretEnv = {};
+  }
   const command = session.fs
     ? bwrapEnterArgs({
         rootStorePath: session.fs.rootStorePath,
@@ -163,6 +170,7 @@ export function openAttachPty(
           KIT_AGENT: session.agent,
           PAGER: "cat",
           GIT_PAGER: "cat",
+          ...secretEnv,
         },
       })
     : [

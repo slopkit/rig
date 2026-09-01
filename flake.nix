@@ -256,6 +256,7 @@
               [ -f "$unslopOc/runtime.json" ]
               [ -L "$unslopOc/packages" ] || [ -d "$unslopOc/packages" ]
               jq -e '.provider.deepseek' "$unslopOc/opencode.json" >/dev/null
+              jq -e '.provider.deepseek.apiType == "chat-completions"' "$unslopOc/opencode.json" >/dev/null
               jq -e '.stack | index("unslop")' "$unslopOc/stack.json" >/dev/null
               jq -e '.stack | index("shell")' "$unslopOc/stack.json" >/dev/null
               jq -e '.path | test("/bin$")' "$unslopOc/runtime.json" >/dev/null
