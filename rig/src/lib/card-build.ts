@@ -130,7 +130,7 @@ export function runCommandsFor(kind: "agent" | "layer", name: string, image: str
   }
   return [
     { label: "Pull", command: `rig pull ${image}` },
-    { label: "Create a session", command: `rig sessions create --agent ${name} --workdir-host "$PWD"` },
+    { label: "Create a session", command: `rig session create --agent ${name} --workdir-host "$PWD"` },
     { label: "Open a shell", command: `rig shell ${name}` },
   ];
 }

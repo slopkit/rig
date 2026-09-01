@@ -68,11 +68,11 @@ bun run rig -- pull deepwriter@0.1.0   # walks ~/.config/rig/config.toml reposit
 bun run rig -- card serve --port 43191
 ```
 
-Agent and layer pages include breadcrumbs back to the repo index, a central `rig pull` / `rig sessions create` / `rig shell` block, published tags with dates, and a per-layer breakdown (skills, secrets, hooks, packages, MCP, sandbox).
+Agent and layer pages include breadcrumbs back to the repo index, a central `rig pull` / `rig session create` / `rig shell` block, published tags with dates, and a per-layer breakdown (skills, secrets, hooks, packages, MCP, sandbox).
 
 ## Runtime (supervisor)
 
-Local DX is zero-config. `sessions create` / `list` / … auto-start a background
+Local DX is zero-config. `session create` / `list` / … auto-start a background
 runtime if needed. Connection details go to `$XDG_CONFIG_HOME/rig/runtime.json`
 (default `~/.config/rig/runtime.json`):
 
@@ -80,11 +80,11 @@ runtime if needed. Connection details go to `$XDG_CONFIG_HOME/rig/runtime.json`
 # Choose exactly one workdir mode; clone also accepts --workdir-ref <ref>.
 # Default name is the exact --agent (`deepwriter`), then deepwriter-alpha, …
 # then deepwriter-alpha-alpha, deepwriter-alpha-bravo, …
-bun run rig -- sessions create --agent deepwriter --workdir-host "$PWD" --prompt "hello"
+bun run rig -- session create --agent deepwriter --workdir-host "$PWD" --prompt "hello"
 # Alternatives:
 #   --workdir-clone https://example.com/project.git --workdir-ref main
 #   --workdir-persistent deepwriter-project
-bun run rig -- sessions list
+bun run rig -- session list
 
 # Enter the session root ($HOME=/home/agent, cwd /home/agent/workdir) via bubblewrap:
 # layer packages are on PATH (git, opencode, bash, … for deepwriter).

@@ -31,6 +31,9 @@ describe("session shell", () => {
     expect(result.exitCode).toBe(0);
     const output = result.stdout.toString();
     expect(output).toContain("rig shell <name|id>");
+    expect(output).toContain("rig session create");
+    expect(output).toContain("rig session list");
+    expect(output).not.toContain("rig sessions");
     expect(output).not.toContain("kit devenv");
     expect(output).not.toContain("rig shell [<profile>]");
   });
@@ -214,7 +217,7 @@ describe("session shell", () => {
           workdirHostPath: "/host/project",
         },
       }),
-    ).toThrow("rig sessions resume s1");
+    ).toThrow("rig session resume s1");
   });
 
   test("idle sessions stay enterable", () => {

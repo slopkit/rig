@@ -131,7 +131,7 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 
 ### Session filesystem (`nix` backend)
 
-On `sessions create`, the runtime prepares a per-session volume tree and records mounts on the session:
+On `session create`, the runtime prepares a per-session volume tree and records mounts on the session:
 
 - **On disk:** `$RIG_DATA_DIR/sessions/<id>/home` (persisted `$HOME`), `workdir/` (clone/persistent kinds), `root-path` (Nix store path of the devenv-evaluated root), `meta.json`.
 - **Inside the root** (bubblewrap today; Firecracker guest later): `/` = devenv-evaluated env; `$HOME=/home/agent` with materialized agent files at the home root (no `.agent` wrapper); cwd `/home/agent/workdir` (bind of host path, clone, or persistent volume).

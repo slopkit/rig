@@ -106,7 +106,7 @@ function agentCard(): ArtifactCard {
     defaultModel: "deepseek/deepseek-chat",
     runCommands: [
       { label: "Pull", command: "rig pull https://repo.slopkit.dev/agents/deepwriter@latest" },
-      { label: "Create a session", command: 'rig sessions create --agent deepwriter --workdir-host "$PWD"' },
+      { label: "Create a session", command: 'rig session create --agent deepwriter --workdir-host "$PWD"' },
       { label: "Open a shell", command: "rig shell deepwriter" },
     ],
     narHash: "sha256-agentxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx=",
@@ -158,7 +158,7 @@ describe("card HTML links", () => {
     expect(html).toContain("deepwriter@latest");
     expect(html).toContain("OpenCode + DeepSeek + pstack unslop + git/SSH secrets.");
     expect(html).toContain("rig pull https://repo.slopkit.dev/agents/deepwriter@latest");
-    expect(html).toContain("rig sessions create --agent deepwriter --workdir-host &quot;$PWD&quot;");
+    expect(html).toContain("rig session create --agent deepwriter --workdir-host &quot;$PWD&quot;");
     expect(html).toContain("rig shell deepwriter");
     expect(html).toContain("Pull and run");
     expect(html).toContain("Published versions");
@@ -216,7 +216,7 @@ describe("card HTML links", () => {
     expect(html).toContain('href="../../index.html#layers"');
     expect(html).toContain("rig pull https://repo.slopkit.dev/layers/github@latest");
     expect(html).toContain("rig inspect github");
-    expect(html).not.toContain("sessions create");
+    expect(html).not.toContain("session create");
     expect(html).toContain("gh-2.67.0");
     expect(html).toContain("https://repo.slopkit.dev/layers/git@latest");
   });

@@ -15,7 +15,7 @@ export function assertSessionShellAvailable(session: RuntimeSession): void {
   if (UNAVAILABLE_STATUSES.has(session.status)) {
     const hint =
       session.status === "suspended"
-        ? `run \`rig sessions resume ${label(session)}\` first`
+        ? `run \`rig session resume ${label(session)}\` first`
         : "start a new session";
     throw new Error(
       `refusing rig shell: session ${label(session)} status is ` +
@@ -28,7 +28,7 @@ export function assertSessionShellAvailable(session: RuntimeSession): void {
       `session ${label(session)} has no prepared filesystem — ` +
         "recreate it after restarting the runtime " +
         "(`kill $(cat \"$XDG_CONFIG_HOME/rig/runtime.pid\" 2>/dev/null || cat ~/.config/rig/runtime.pid)`; " +
-        "then `rig sessions create …` again). " +
+        "then `rig session create …` again). " +
         "Older runtimes omit `fs` on create.",
     );
   }

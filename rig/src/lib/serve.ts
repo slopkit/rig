@@ -270,7 +270,7 @@ export async function serveRuntime(opts: ServeOptions): Promise<void> {
   console.log(`  cert: ${cert}`);
   console.log(`  token: ${token}`);
   console.log(`  config: ${connectPath}`);
-  console.log(`  clients: bun run rig -- sessions list   # no env needed`);
+  console.log(`  clients: bun run rig -- session list   # no env needed`);
 
   const proc = Bun.spawn(["bun", "run", serverEntry], {
     cwd: opts.root,

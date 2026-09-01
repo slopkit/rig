@@ -2,7 +2,7 @@
 /**
  * End-to-end verification of SlopKit Rig (excl. postponed hub / roadmap).
  *
- * Proves: compose materialize → serve → sessions create/work → ACP →
+ * Proves: compose materialize → serve → session create/work → ACP →
  * attach PTY → suspend/resume → pull/push registry.
  *
  * Exit 0 on success; non-zero with failing step names otherwise.
@@ -155,7 +155,7 @@ async function main(): Promise<void> {
       "bun",
       "run",
       "./rig/src/index.ts",
-      "sessions",
+      "session",
       "create",
       "--agent",
       "devops",
@@ -170,7 +170,7 @@ async function main(): Promise<void> {
   );
   const createOut = await new Response(create.stdout).text();
   await create.exited;
-  check("sessions create", create.exitCode === 0, createOut.slice(0, 120));
+  check("session create", create.exitCode === 0, createOut.slice(0, 120));
   const session = JSON.parse(createOut.replace(/^\$[^\n]*\n/, "").trim() || createOut) as {
     id?: string;
     status?: string;
@@ -216,7 +216,7 @@ async function main(): Promise<void> {
   check("attach PTY", attach.exitCode === 0 && attachOut.includes("E2E_ATTACH_OK"), attachOut.slice(-200));
 
   const sus = Bun.spawn(
-    ["bun", "run", "./rig/src/index.ts", "sessions", "suspend", "e2e-demo"],
+    ["bun", "run", "./rig/src/index.ts", "session", "suspend", "e2e-demo"],
     { cwd: ROOT, env, stdout: "pipe", stderr: "pipe" },
   );
   const susOut = await new Response(sus.stdout).text();
@@ -224,7 +224,7 @@ async function main(): Promise<void> {
   check("suspend idle", sus.exitCode === 0 && susOut.includes('"idle"'));
 
   const res = Bun.spawn(
-    ["bun", "run", "./rig/src/index.ts", "sessions", "resume", "e2e-demo"],
+    ["bun", "run", "./rig/src/index.ts", "session", "resume", "e2e-demo"],
     { cwd: ROOT, env, stdout: "pipe", stderr: "pipe" },
   );
   const resOut = await new Response(res.stdout).text();

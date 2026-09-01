@@ -55,8 +55,8 @@ export RIG_RUNTIME_URL=https://127.0.0.1:7443
 export RIG_RUNTIME_TOKEN=dev
 export RIG_RUNTIME_INSECURE_TLS=1
 
-bun run rig -- sessions create --agent devops --prompt "review"   # name: devops, then devops-alpha, …
-bun run rig -- sessions list
+bun run rig -- session create --agent devops --prompt "review"   # name: devops, then devops-alpha, …
+bun run rig -- session list
 bun run rig -- attach review-mr-42                    # interactive TTY
 bun run rig -- attach review-mr-42 --script "uname -a"  # non-interactive
 ```

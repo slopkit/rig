@@ -3,7 +3,7 @@
  *
  * Words are the NATO phonetic alphabet (alpha…zulu). That set is already
  * muscle memory for radio / ops, has a single canonical order, and stays
- * short in `kit sessions list` — unlike prestige titles (king, warrior)
+ * short in `rig session list` — unlike prestige titles (king, warrior)
  * which have no agreed sequence.
  *
  * After zulu, another word is appended in the same order:

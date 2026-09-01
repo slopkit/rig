@@ -33,14 +33,14 @@ Usage:
                                Path optional — cwd is searched for agent/layer config.
   rig compose <agent> [--harness opencode|claude]
                                nix build .#agents-<agent>[-opencode] -o .agent
-  rig sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
+  rig session create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
                                default --name is the image (exact --agent), then -alpha … -zulu, then -alpha-alpha
                       [--workdir-host <path> | --workdir-clone <url> |
                        --workdir-persistent <name>] [--workdir-ref <ref>]
                                Auto-starts the runtime in the background if needed
-  rig sessions list            List sessions on runtime
-  rig sessions get <name|id>   Show a session
-  rig sessions suspend|resume <name|id>
+  rig session list             List sessions on runtime
+  rig session get <name|id>    Show a session
+  rig session suspend|resume <name|id>
   rig attach <name|id> [--script 'cmd;…'] [--supervisor URL]
                                Attach to session PTY over WSS (interactive TTY)
   rig shell <name|id>          Enter a session shell in its root and workdir
@@ -56,7 +56,7 @@ Usage:
 Runtime defaults (local): RIG_RUNTIME_URL=https://127.0.0.1:7443,
   RIG_RUNTIME_TOKEN=dev, insecure TLS on for localhost.
   rig runtime start writes $XDG_CONFIG_HOME/rig/runtime.json for clients.
-  sessions create starts the runtime in the background if needed.
+  session create starts the runtime in the background if needed.
 `;
 
 function pad(name: string, width = 16): string {
@@ -317,7 +317,7 @@ async function main(): Promise<void> {
       }
       break;
     }
-    case "sessions": {
+    case "session": {
       await handleSessions(args);
       break;
     }
@@ -464,7 +464,7 @@ async function handleSessions(args: string[]): Promise<void> {
   if (sub === "create") {
     const peek = takeFlag(rest, "--agent");
     if (!peek.value) {
-      console.error("error: sessions create requires --agent");
+      console.error("error: session create requires --agent");
       process.exit(1);
     }
     const { evalCatalog } = await import("./lib/nix-eval.ts");
@@ -485,7 +485,7 @@ async function handleSessions(args: string[]): Promise<void> {
     }
   }
 
-  // sessions create (and other session cmds) auto-start a background runtime.
+  // session create (and other session cmds) auto-start a background runtime.
   if (sub === "create" || sub === "list" || sub === "get" || sub === "suspend" || sub === "resume") {
     const { ensureRuntimeBackground } = await import("./lib/serve.ts");
     try {
@@ -506,7 +506,7 @@ async function handleSessions(args: string[]): Promise<void> {
         /SELF_SIGNED|self.?signed|CERT|certificate/i.test(msg)
           ? "\nhint: pull latest rig — localhost self-signed certs are accepted automatically"
           : /fetch|ECONNREFUSED|connection|Failed to connect|Unable to connect|Network/i.test(msg)
-            ? "\nhint: run `bun run rig -- runtime start` or retry sessions create (auto-starts runtime)"
+            ? "\nhint: run `bun run rig -- runtime start` or retry session create (auto-starts runtime)"
             : "";
       console.error(`error: ${msg}${hint}`);
       process.exit(1);
@@ -527,7 +527,7 @@ async function handleSessions(args: string[]): Promise<void> {
     case "get": {
       const id = rest[0];
       if (!id) {
-        console.error("error: sessions get requires name or id");
+        console.error("error: session get requires name or id");
         process.exit(1);
       }
       console.log(JSON.stringify(await withRuntime(() => client.get(id)), null, 2));
@@ -537,7 +537,7 @@ async function handleSessions(args: string[]): Promise<void> {
     case "resume": {
       const id = rest[0];
       if (!id) {
-        console.error(`error: sessions ${sub} requires name or id`);
+        console.error(`error: session ${sub} requires name or id`);
         process.exit(1);
       }
       const session =
@@ -557,7 +557,7 @@ async function handleSessions(args: string[]): Promise<void> {
       const persistent = takeFlag(clone.rest, "--workdir-persistent");
       const ref = takeFlag(persistent.rest, "--workdir-ref");
       if (!agent.value) {
-        console.error("error: sessions create requires --agent");
+        console.error("error: session create requires --agent");
         process.exit(1);
       }
       const agentName = createAgentName ?? agent.value;
@@ -566,7 +566,7 @@ async function handleSessions(args: string[]): Promise<void> {
       );
       if (workdirKinds.length > 1) {
         console.error(
-          "error: sessions create accepts exactly one of --workdir-host, --workdir-clone, or --workdir-persistent",
+          "error: session create accepts exactly one of --workdir-host, --workdir-clone, or --workdir-persistent",
         );
         process.exit(1);
       }
@@ -599,7 +599,7 @@ async function handleSessions(args: string[]): Promise<void> {
       break;
     }
     default:
-      console.error("usage: rig sessions create|list|get …");
+      console.error("usage: rig session create|list|get …");
       process.exit(1);
   }
 }
