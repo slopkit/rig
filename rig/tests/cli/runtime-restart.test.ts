@@ -4,17 +4,31 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runtimeFromEnv } from "../../src/lib/runtime-client.ts";
 
+function listenPort(): number {
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch() {
+      return new Response("ok");
+    },
+  });
+  const port = server.port;
+  server.stop(true);
+  return port;
+}
+
 describe("rig runtime restart", () => {
   const CERT_DIR = join(tmpdir(), `kit-restart-certs-${process.pid}`);
   const ROOT = join(import.meta.dir, "../../..");
   const XDG = join(tmpdir(), `kit-restart-xdg-${process.pid}`);
-  const port = 19743 + (process.pid % 200);
+  let port = 0;
   const prevXdg = process.env.XDG_CONFIG_HOME;
 
   beforeEach(() => {
     rmSync(XDG, { recursive: true, force: true });
     mkdirSync(XDG, { recursive: true });
     process.env.XDG_CONFIG_HOME = XDG;
+    port = listenPort();
     delete process.env.KIT_CONFIG_DIR;
     delete process.env.RIG_CONFIG_DIR;
     delete process.env.KIT_RUNTIME_CONNECT;
@@ -47,7 +61,9 @@ describe("rig runtime restart", () => {
     const { ensureRuntimeBackground, restartRuntimeBackground } = await import(
       "../../src/lib/serve.ts"
     );
+    process.env.RIG_RUNTIME_PORT = String(port);
     process.env.KIT_RUNTIME_PORT = String(port);
+    process.env.RIG_RUNTIME_URL = `https://127.0.0.1:${port}`;
     await ensureRuntimeBackground({ root: ROOT, port, certDir: CERT_DIR });
     const firstPid = Number(
       readFileSync(join(XDG, "rig", "runtime.pid"), "utf8").trim(),
@@ -77,15 +93,18 @@ describe("rig runtime restart", () => {
     expect(body.version).toBe(RUNTIME_VERSION);
   }, 30000);
   test("runtime start defaults to background and exits", async () => {
-    process.env.KIT_RUNTIME_PORT = String(port + 1);
+    const startPort = listenPort();
+    process.env.KIT_RUNTIME_PORT = String(startPort);
+    process.env.RIG_RUNTIME_PORT = String(startPort);
     const proc = Bun.spawn(
-      ["bun", "run", "./rig/src/index.ts", "runtime", "start", "--port", String(port + 1)],
+      ["bun", "run", "./rig/src/index.ts", "runtime", "start", "--port", String(startPort)],
       {
         cwd: ROOT,
         env: {
           ...process.env,
           XDG_CONFIG_HOME: XDG,
-          KIT_RUNTIME_PORT: String(port + 1),
+          RIG_RUNTIME_PORT: String(startPort),
+          KIT_RUNTIME_PORT: String(startPort),
         },
         stdout: "pipe",
         stderr: "pipe",

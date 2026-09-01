@@ -105,7 +105,7 @@ describe("splitS3Repo / public URL", () => {
   test("splits bucket and prefix", () => {
     expect(splitS3Repo("s3://my-bucket/kit/v1")).toEqual({
       bucket: "my-bucket",
-      bucketPrefix: "rig/v1",
+      bucketPrefix: "kit/v1",
     });
   });
 

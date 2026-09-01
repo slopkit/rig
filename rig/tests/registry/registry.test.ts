@@ -42,7 +42,7 @@ function writeToml(path: string, body: string): void {
 
 describe("parseLayerRef", () => {
   test("parses registry/name@tag", () => {
-    expect(parseLayerRef("rig/gitlab@latest")).toEqual({
+    expect(parseLayerRef("kit/gitlab@latest")).toEqual({
       registry: "kit",
       name: "gitlab",
       tag: "latest",
@@ -50,7 +50,7 @@ describe("parseLayerRef", () => {
   });
 
   test("defaults tag to latest", () => {
-    expect(parseLayerRef("rig/gitlab")).toEqual({
+    expect(parseLayerRef("kit/gitlab")).toEqual({
       registry: "kit",
       name: "gitlab",
       tag: "latest",

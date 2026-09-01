@@ -235,7 +235,7 @@ describe("ensureRuntimeBackground", () => {
   const CERT_DIR = join(tmpdir(), `kit-bg-certs-${process.pid}`);
   const ROOT = join(import.meta.dir, "../../..");
   const XDG = join(tmpdir(), `kit-bg-xdg-${process.pid}`);
-  const port = 19643 + (process.pid % 200);
+  let port = 0;
   const prevXdg = process.env.XDG_CONFIG_HOME;
 
   beforeEach(() => {
@@ -252,6 +252,15 @@ describe("ensureRuntimeBackground", () => {
     delete process.env.RIG_RUNTIME_TOKEN;
     delete process.env.KIT_RUNTIME_PORT;
     delete process.env.RIG_RUNTIME_PORT;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        return new Response("ok");
+      },
+    });
+    port = server.port;
+    server.stop(true);
   });
 
   afterAll(() => {

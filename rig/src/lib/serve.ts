@@ -193,9 +193,10 @@ export async function ensureRuntimeBackground(opts: {
   certDir?: string;
 }): Promise<{ started: boolean; url: string; connectPath: string }> {
   const existing = runtimeFromEnv();
-  const existingHealth = await fetchHealth(existing.baseUrl, existing.insecureTls);
+  const probeUrl = opts.port ? `https://127.0.0.1:${opts.port}` : existing.baseUrl;
+  const existingHealth = await fetchHealth(probeUrl, existing.insecureTls);
   if (existingHealth && runtimeMatchesCli(existingHealth)) {
-    return { started: false, url: existing.baseUrl, connectPath: runtimeConnectPath() };
+    return { started: false, url: probeUrl, connectPath: runtimeConnectPath() };
   }
   if (existingHealth && !runtimeMatchesCli(existingHealth)) {
     console.error(
