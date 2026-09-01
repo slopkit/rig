@@ -6,6 +6,7 @@
  * See docs/adr/2026-08-30-flake-architecture-adr.md
  */
 import { join } from "node:path";
+import { resolveAgentName } from "./resolve-agent.ts";
 
 export type NixSkill = {
   name: string;
@@ -131,7 +132,8 @@ export async function evalLayer(root: string, name: string): Promise<NixLayer> {
 
 export async function evalAgent(root: string, name: string): Promise<NixAgent> {
   const catalog = await evalCatalog(root);
-  const summary = catalog.agents[name];
+  const resolved = resolveAgentName(name, Object.values(catalog.agents));
+  const summary = catalog.agents[resolved.name];
   if (!summary) throw new Error(`unknown agent '${name}'`);
   // Full agent eval: layers from catalog + stack from agent summary.
   return {

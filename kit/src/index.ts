@@ -30,6 +30,7 @@ Usage:
   kit compose <agent> [--harness opencode]
                                nix build .#agents-<agent>[-opencode] -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
+                               name, unique prefix (unslop → unslop-sample), or unique layer
                       [--workdir-host <path> | --workdir-clone <url> |
                        --workdir-persistent <name>] [--workdir-ref <ref>]
                                Auto-starts the runtime in the background if needed
@@ -139,8 +140,13 @@ async function main(): Promise<void> {
         console.error("error: secrets requires an agent name");
         process.exit(1);
       }
+      const { evalAgent } = await import("./lib/nix-eval.ts");
       const { runSecretsCheck } = await import("./lib/devenv.ts");
-      await runSecretsCheck(root, agent);
+      const resolved = await evalAgent(root, agent);
+      if (resolved.name !== agent) {
+        console.error(`note: ${agent} → ${resolved.name}`);
+      }
+      await runSecretsCheck(root, resolved.name);
       break;
     }
     case "publish": {
@@ -244,9 +250,13 @@ async function main(): Promise<void> {
       }
       const { evalAgent } = await import("./lib/nix-eval.ts");
       const evaluated = await evalAgent(root, agent);
-      console.log(`compose ${agent}: ${evaluated.stack.join(" → ")} (flake .#agents-${agent})`);
+      const agentName = evaluated.name;
+      if (agentName !== agent) {
+        console.error(`note: ${agent} → ${agentName}`);
+      }
+      console.log(`compose ${agentName}: ${evaluated.stack.join(" → ")} (flake .#agents-${agentName})`);
       const { materializeAgent } = await import("./lib/materialize.ts");
-      const mat = await materializeAgent(root, agent, join(root, ".agent"), {
+      const mat = await materializeAgent(root, agentName, join(root, ".agent"), {
         attr: harness === "opencode" ? "opencode" : "default",
       });
       if (mat.errors.length) {
@@ -412,6 +422,30 @@ async function handleSessions(args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   const root = resolveRoot();
 
+  let createAgentName: string | undefined;
+  if (sub === "create") {
+    const peek = takeFlag(rest, "--agent");
+    if (!peek.value) {
+      console.error("error: sessions create requires --agent");
+      process.exit(1);
+    }
+    const { evalCatalog } = await import("./lib/nix-eval.ts");
+    const { resolveAgentName } = await import("./lib/resolve-agent.ts");
+    try {
+      const resolved = resolveAgentName(
+        peek.value,
+        Object.values((await evalCatalog(root)).agents),
+      );
+      if (resolved.aliasedFrom) {
+        console.error(`note: --agent ${resolved.aliasedFrom} → ${resolved.name}`);
+      }
+      createAgentName = resolved.name;
+    } catch (e) {
+      console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    }
+  }
+
   // sessions create (and other session cmds) auto-start a background runtime.
   if (sub === "create" || sub === "list" || sub === "get" || sub === "suspend" || sub === "resume") {
     const { ensureRuntimeBackground } = await import("./lib/serve.ts");
@@ -487,6 +521,7 @@ async function handleSessions(args: string[]): Promise<void> {
         console.error("error: sessions create requires --agent");
         process.exit(1);
       }
+      const agentName = createAgentName ?? agent.value;
       const workdirKinds = [host.value, clone.value, persistent.value].filter(
         (value): value is string => value !== undefined,
       );
@@ -513,7 +548,7 @@ async function handleSessions(args: string[]): Promise<void> {
       }
       const session = await withRuntime(() =>
         client.createSession({
-          agent: agent.value!,
+          agent: agentName,
           name: name.value,
           backend: (backend.value as "nix" | "firecracker" | undefined) ?? "nix",
           work: prompt.value ? { prompt: prompt.value } : undefined,

@@ -17,6 +17,13 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(layer.secretspec).toContain("secretspec.toml");
   });
 
+  test("evalAgent resolves unique prefix unslop → unslop-sample", async () => {
+    clearNixEvalCache();
+    const agent = await evalAgent(ROOT, "unslop");
+    expect(agent.name).toBe("unslop-sample");
+    expect(agent.stack).toContain("unslop");
+  });
+
   test("evalAgent devops expands depends into stack", async () => {
     clearNixEvalCache();
     const agent = await evalAgent(ROOT, "devops");

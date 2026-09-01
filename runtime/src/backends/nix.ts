@@ -1,3 +1,5 @@
+import { evalCatalog } from "../../../kit/src/lib/nix-eval.ts";
+import { resolveAgentName } from "../../../kit/src/lib/resolve-agent.ts";
 import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
 import { applySandboxPolicy } from "../sandbox.ts";
 import { prepareSessionFs } from "../session-fs.ts";
@@ -104,8 +106,11 @@ async function resolveAgentOutputs(
     return outputPath;
   };
 
+  const catalog = await evalCatalog(workspaceRoot);
+  const resolved = resolveAgentName(agent, Object.values(catalog.agents));
+  const name = resolved.name;
   return {
-    materialize: await build(`agents-${agent}`),
-    root: await build(`agents-${agent}-root`),
+    materialize: await build(`agents-${name}`),
+    root: await build(`agents-${name}-root`),
   };
 }
