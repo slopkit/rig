@@ -172,6 +172,12 @@
             for d in home/agent tmp dev proc nix/store; do
               [ -d "$root/$d" ] || { echo "missing $d in $root"; exit 1; }
             done
+            # Published NARs unpack off-store; /bin/bash must resolve inside
+            # $root/nix/store, not only the builder's /nix/store.
+            bash_link=$(readlink "$root/bin/bash")
+            store_name=$(basename "$(dirname "$(dirname "$bash_link")")")
+            [ -x "$root/nix/store/$store_name/bin/bash" ] \
+              || { echo "bash closure missing at $root/nix/store/$store_name"; exit 1; }
             touch "$out"
           '';
         in

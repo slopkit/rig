@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bwrapEnterArgs, hostCommandOverlay, resolveBwrap } from "../src/bwrap.ts";
@@ -97,9 +97,24 @@ describe("bwrapEnterArgs", () => {
     restore("TERM", previousTerm);
   });
 
+  test("binds an embedded nix/store from the session root instead of the host", () => {
+    const root = mkdtempSync(join(tmpdir(), "kit-bwrap-embedded-"));
+    const store = join(root, "nix", "store", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash");
+    mkdirSync(store, { recursive: true });
+    writeFileSync(join(store, "bash"), "");
+    const argv = bwrapEnterArgs({
+      ...session,
+      rootStorePath: root,
+    });
+    const embedded = join(root, "nix", "store");
+    const i = argv.indexOf(embedded);
+    expect(i).toBeGreaterThan(0);
+    expect(argv.slice(i - 1, i + 2)).toEqual(["--ro-bind", embedded, "/nix/store"]);
+  });
+
   test("overlays the host shell so a dangling root /bin/bash still runs", () => {
     expect(SHELL_OVERLAY[0]).toBe("--ro-bind");
-    expect(SHELL_OVERLAY[2]).toBe("/bin/bash");
+    expect(SHELL_OVERLAY[1]).toBe(SHELL_OVERLAY[2]);
     const argv = bwrapEnterArgs(session);
     expect(argv.slice(-5, -2)).toEqual(SHELL_OVERLAY);
   });
@@ -109,7 +124,7 @@ describe("bwrapEnterArgs", () => {
       "/custom/bin/bwrap",
       ...BINDS,
       ...SHELL_OVERLAY,
-      "/bin/bash",
+      SHELL_OVERLAY[1] ?? "/bin/bash",
       "-i",
     ]);
   });
@@ -123,7 +138,7 @@ describe("bwrapEnterArgs", () => {
       "TERM",
       "xterm-kitty",
       ...SHELL_OVERLAY,
-      "/bin/bash",
+      SHELL_OVERLAY[1] ?? "/bin/bash",
       "-i",
     ]);
   });
@@ -140,7 +155,7 @@ describe("bwrapEnterArgs", () => {
     expect(argv.join(" ")).toContain(
       "--setenv GITLAB_API_URL https://gitlab.com/api/v4",
     );
-    expect(argv.slice(-2)).toEqual(["/bin/bash", "-i"]);
+    expect(argv.slice(-2)).toEqual([SHELL_OVERLAY[1] ?? "/bin/bash", "-i"]);
   });
 
   test("RIG_BWRAP_KEEP_ENV=1 keeps the host environment for debugging", () => {
@@ -153,7 +168,7 @@ describe("bwrapEnterArgs", () => {
       "/custom/bin/bwrap",
       ...BINDS,
       ...SHELL_OVERLAY,
-      "/bin/bash",
+      SHELL_OVERLAY[1] ?? "/bin/bash",
       "-i",
     ]);
   });

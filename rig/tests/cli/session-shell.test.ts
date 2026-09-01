@@ -241,7 +241,7 @@ describe("session shell", () => {
       "KIT_AGENT",
       "devops",
       ...hostCommandOverlay(["/bin/bash"]),
-      "/bin/bash",
+      hostCommandOverlay(["/bin/bash"])[1] ?? "/bin/bash",
       "-i",
     ]);
   });
@@ -327,7 +327,7 @@ describe("session shell", () => {
           workdirHostPath: "/host/project",
         },
       }).slice(-2),
-    ).toEqual(["/bin/bash", "-i"]);
+    ).toEqual([hostCommandOverlay(["/bin/bash"])[1] ?? "/bin/bash", "-i"]);
   });
 
   test("names the missing path when the session filesystem is gone", async () => {

@@ -9,7 +9,7 @@ import {
   websiteUrl,
 } from "../../src/lib/image-ref.ts";
 import { parseRepositoryList } from "../../src/lib/registry.ts";
-import { formatPublishLine } from "../../src/lib/publish.ts";
+import { formatPublishLine, formatPushBytes } from "../../src/lib/publish.ts";
 
 describe("parseImageRef", () => {
   test("parses s3 agent image", () => {
@@ -165,6 +165,14 @@ repositories = [
 ]
 `);
     expect(list).toEqual(["https://a.example", "s3://b"]);
+  });
+});
+
+describe("formatPushBytes", () => {
+  test("prints human sizes for NAR progress", () => {
+    expect(formatPushBytes(512)).toBe("512 B");
+    expect(formatPushBytes(1536)).toBe("1.5 KiB");
+    expect(formatPushBytes(754 * 1024 * 1024)).toBe("754.0 MiB");
   });
 });
 

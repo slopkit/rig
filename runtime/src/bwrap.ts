@@ -1,4 +1,5 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 
 /** Bind the host command over a dangling store symlink in the session root. */
 export function hostCommandOverlay(command: string[]): string[] {
@@ -8,15 +9,26 @@ export function hostCommandOverlay(command: string[]): string[] {
   const source = existsSync(requested) ? requested : Bun.which(name);
   if (!source) return [];
   try {
-    return ["--ro-bind", realpathSync(source), requested];
+    const resolved = realpathSync(source);
+    return ["--ro-bind", resolved, resolved];
   } catch {
-    return ["--ro-bind", source, requested];
+    return ["--ro-bind", source, source];
   }
 }
 
 /** Set when the sandbox should keep the host environment for debugging. */
 export function bwrapKeepHostEnv(): boolean {
   return process.env.RIG_BWRAP_KEEP_ENV === "1" || process.env.KIT_BWRAP_KEEP_ENV === "1";
+}
+
+/** Bind the session root's copied closure when present; otherwise the host store. */
+export function nixStoreBind(rootStorePath: string): string[] {
+  const embedded = join(rootStorePath, "nix", "store");
+  const useEmbedded =
+    existsSync(embedded) &&
+    readdirSync(embedded).some((name) => name.includes("-"));
+  const source = useEmbedded ? embedded : "/nix/store";
+  return ["--ro-bind", source, "/nix/store"];
 }
 
 /** Host bubblewrap binary (`RIG_BWRAP` / `KIT_BWRAP` or `bwrap` on PATH). */
@@ -47,6 +59,11 @@ export function bwrapEnterArgs(opts: {
 }): string[] {
   const bwrap = resolveBwrap();
   const clearEnv = (opts.clearEnv ?? true) && !bwrapKeepHostEnv();
+  const overlay = hostCommandOverlay(opts.command);
+  const command =
+    overlay.length === 3
+      ? [overlay[1], ...opts.command.slice(1)]
+      : opts.command;
 
   return [
     bwrap,
@@ -69,9 +86,7 @@ export function bwrapEnterArgs(opts: {
     "/nix",
     "--dir",
     "/nix/store",
-    "--ro-bind",
-    "/nix/store",
-    "/nix/store",
+    ...nixStoreBind(opts.rootStorePath),
     "--bind",
     opts.homeDir,
     "/home/agent",
@@ -112,7 +127,7 @@ export function bwrapEnterArgs(opts: {
       key,
       value,
     ]),
-    ...hostCommandOverlay(opts.command),
-    ...opts.command,
+    ...overlay,
+    ...command,
   ];
 }

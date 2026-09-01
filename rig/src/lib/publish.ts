@@ -45,6 +45,19 @@ export function formatPublishLine(result: PublishResult): string {
   return `published ${dest} narHash=${result.narHash} nar=${result.uploadedNar ? "uploaded" : "deduped"} layers=${result.layersPublished.join(",") || "(none new)"}`;
 }
 
+export function formatPushBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
+}
+
+export type PublishLogger = (message: string) => void;
+
+export function defaultPublishLog(message: string): void {
+  console.error(`rig: ${message}`);
+}
+
 async function loadCatalog(client: S3Client, repo: string): Promise<RepoCatalog> {
   const raw = await s3ReadText(client, catalogKey(repo));
   if (!raw) return emptyCatalog(repo);
@@ -60,13 +73,20 @@ async function putNarOnce(
   client: S3Client,
   repo: string,
   bytes: Uint8Array,
+  log: PublishLogger,
+  label: string,
 ): Promise<{ narHash: string; uploaded: boolean }> {
+  const size = formatPushBytes(bytes.byteLength);
+  log(`hashing ${label} (${size})`);
   const narHash = sha256Nar(bytes);
   const key = narObjectKey(repo, narHash);
   if (await s3Exists(client, key)) {
+    log(`${label}: already published (${size})`);
     return { narHash, uploaded: false };
   }
+  log(`${label}: uploading ${size}`);
   await s3Write(client, key, bytes, "application/x-nix-nar");
+  log(`${label}: uploaded`);
   return { narHash, uploaded: true };
 }
 
@@ -109,13 +129,23 @@ export async function publishLayerImage(opts: {
   name: string;
   tag: string;
   catalog: RepoCatalog;
+  log?: PublishLogger;
 }): Promise<{ ref: ImageRef; narHash: string; uploadedNar: boolean; card: ArtifactCard }> {
+  const log = opts.log ?? defaultPublishLog;
+  log(`layer ${opts.name}: evaluating`);
   const layer = await evalLayer(opts.root, opts.name);
   const source = existsSync(join(opts.root, "layers", opts.name))
     ? join(opts.root, "layers", opts.name)
     : layer.dir;
+  log(`layer ${opts.name}: dumping NAR`);
   const bytes = await dumpNar(source);
-  const { narHash, uploaded } = await putNarOnce(opts.client, opts.repo, bytes);
+  const { narHash, uploaded } = await putNarOnce(
+    opts.client,
+    opts.repo,
+    bytes,
+    log,
+    `layer ${opts.name}`,
+  );
   const ref: ImageRef = { repo: opts.repo, kind: "layer", name: opts.name, tag: opts.tag };
   const versions = versionsFor(opts.catalog, "layer", opts.name);
   const version: CardVersion = {
@@ -134,6 +164,7 @@ export async function publishLayerImage(opts: {
     sizeBytes: bytes.byteLength,
     versions: nextVersions,
   });
+  log(`layer ${opts.name}: writing card`);
   await writeCardObjects(opts.client, opts.root, ref, card);
   upsertCatalogEntry(opts.catalog, catalogEntryFromCard(card));
   return { ref, narHash, uploadedNar: uploaded, card };
@@ -143,10 +174,14 @@ export async function publishImage(
   root: string,
   image: string,
   client?: S3Client,
+  log: PublishLogger = defaultPublishLog,
 ): Promise<PublishResult> {
   const ref = parseImageRef(image);
+  log(`push ${formatImageRef(ref)}`);
+  if (!client) log("loading S3 credentials");
   const creds = client ? null : await loadS3Credentials(root);
   const s3 = client ?? s3ClientForRepo(ref.repo, creds!);
+  log(`loading catalog from ${ref.repo}`);
   const catalog = await loadCatalog(s3, ref.repo);
   const layersPublished: string[] = [];
 
@@ -158,7 +193,9 @@ export async function publishImage(
       name: ref.name,
       tag: ref.tag,
       catalog,
+      log,
     });
+    log("writing catalog");
     await writeRepoHome(s3, root, catalog);
     return {
       image: formatImageRef(published.ref),
@@ -169,6 +206,7 @@ export async function publishImage(
     };
   }
 
+  log(`evaluating agent ${ref.name}`);
   const nixCatalog = await evalCatalog(root);
   const agent = await evalAgent(root, ref.name);
   const layerRefs = [];
@@ -183,17 +221,22 @@ export async function publishImage(
       name: layerName,
       tag: ref.tag,
       catalog,
+      log,
     });
     layerRefs.push(layerRef(ref.repo, layerName, ref.tag, published.narHash));
     if (published.uploadedNar) layersPublished.push(layerName);
   }
 
+  log(`building agents-${ref.name}-root`);
   const storePath = await nixBuild(`${root}#agents-${ref.name}-root`);
+  log("dumping session root NAR");
   const bytes = await dumpNar(storePath);
-  const { narHash, uploaded } = await putNarOnce(s3, ref.repo, bytes);
+  const { narHash, uploaded } = await putNarOnce(s3, ref.repo, bytes, log, "session root");
+  log(`building agents-${ref.name}`);
   const materializePath = await nixBuild(`${root}#agents-${ref.name}`);
+  log("dumping materialize NAR");
   const materializeBytes = await dumpNar(materializePath);
-  const materialize = await putNarOnce(s3, ref.repo, materializeBytes);
+  const materialize = await putNarOnce(s3, ref.repo, materializeBytes, log, "materialize");
   const sizeBytes = (await pathClosureSize(storePath)) || bytes.byteLength;
   const versions = versionsFor(catalog, "agent", ref.name);
   const version: CardVersion = {
@@ -216,8 +259,10 @@ export async function publishImage(
     layerRefs,
     versions: nextVersions,
   });
+  log("writing card");
   await writeCardObjects(s3, root, ref, card);
   upsertCatalogEntry(catalog, catalogEntryFromCard(card));
+  log("writing catalog");
   await writeRepoHome(s3, root, catalog);
   return {
     image: formatImageRef(ref),

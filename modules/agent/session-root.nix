@@ -2,7 +2,8 @@
 # Called via lib.sessionRootAgent (flake); do not invoke with --argstr root.
 #
 # Uses buildEnv (not buildFHSEnv) so the derivation is a plain store tree with
-# /bin/bash suitable for --ro-bind root / in session bwrap.
+# /bin/bash. Copies the package closure into $out/nix/store so a published NAR
+# still has a working shell after unpack (dump-path of a symlink farm is not enough).
 #
 { pkgs
 , lib
@@ -21,11 +22,16 @@ let
     ];
     pathsToLink = [ "/bin" "/usr" "/lib" "/etc" ];
   };
+  closure = pkgs.closureInfo { rootPaths = [ rootEnv ]; };
 in
 pkgs.runCommand "kit-agent-${agent.name}-root" { } ''
-  mkdir -p "$out"
+  mkdir -p "$out/nix/store"
+  while read -r path; do
+    [ -n "$path" ] || continue
+    cp -a "$path" "$out/nix/store/"
+  done < ${closure}/store-paths
   cp -a ${rootEnv}/. "$out/"
-  chmod u+w "$out"
+  chmod -R u+w "$out"
   mkdir -p \
     "$out/home/agent" \
     "$out/tmp" \

@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { SecretSpec } from "secretspec";
 import type { S3Credentials } from "./s3-repo.ts";
@@ -12,10 +13,12 @@ function secretValue(
 
 /** S3 push credentials from the secretspec SDK (`scopes.s3`). Never reads process.env. */
 export async function loadS3Credentials(root: string): Promise<S3Credentials> {
+  const dotenv = join(root, ".env");
   const resolved = await SecretSpec.builder()
     .withPath(join(root, "secretspec.toml"))
     .withScope("s3")
-    .withProfile("development")
+    .withProfile("default")
+    .withProvider(existsSync(dotenv) ? `dotenv://${dotenv}` : "keyring")
     .withReason("rig publish NAR to S3")
     .loadAsync();
 
