@@ -1,6 +1,9 @@
 /**
- * Load agent secrets for session enter (kit shell / attach).
+ * Load agent secrets for session enter / create.
  * Uses the secretspec SDK — never process.env for values.
+ *
+ * Values come from dotenv then the env provider. Requiredness comes from
+ * each layer's **default** profile (development is soft for devenv DX).
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -8,49 +11,79 @@ import { SecretSpec } from "secretspec";
 
 export type AgentSecrets = {
   values: Record<string, string>;
+  /** Declared secrets with no usable value (any profile). */
   missing: string[];
+  /** Layer `profiles.default` required secrets that are still empty. */
+  missingRequired: string[];
 };
 
 export function agentSecretspecPath(repoRoot: string, agent: string): string {
   return join(repoRoot, "agents", agent, "secretspec.toml");
 }
 
-function loadFromProvider(path: string, provider: string): AgentSecrets {
+function dotenvProvider(repoRoot: string): string {
+  const envFile = [join(repoRoot, ".env"), join(process.cwd(), ".env")].find((p) =>
+    existsSync(p),
+  );
+  return envFile ? `dotenv://${envFile}` : "dotenv";
+}
+
+function collectValues(
+  secrets: Record<string, { get(): string | null }>,
+): { values: Record<string, string>; missing: string[] } {
+  const values: Record<string, string> = {};
+  const missing: string[] = [];
+  for (const [name, secret] of Object.entries(secrets)) {
+    const value = secret.get();
+    if (value && value.length > 0) values[name] = value;
+    else missing.push(name);
+  }
+  return { values, missing };
+}
+
+function loadValues(path: string, provider: string): { values: Record<string, string>; missing: string[] } {
   const resolved = SecretSpec.builder()
     .withPath(path)
     .withProfile("development")
     .withProvider(provider)
-    .withReason("kit session enter")
+    .withReason("kit session secrets")
     .load();
-
   try {
-    const values: Record<string, string> = {};
-    const missing: string[] = [];
-    for (const [name, secret] of Object.entries(resolved.secrets)) {
-      const value = secret.get();
-      if (value && value.length > 0) values[name] = value;
-      else missing.push(name);
-    }
-    return { values, missing };
+    return collectValues(resolved.secrets);
   } finally {
     resolved.dispose();
   }
 }
 
+/** Names marked `required = true` on the layer default profile. */
+export function requiredSecretNames(path: string): string[] {
+  const report = SecretSpec.builder()
+    .withPath(path)
+    .withProfile("default")
+    .withNoValues(true)
+    .withReason("kit session required-secrets check")
+    .report();
+  return report.secrets.filter((s) => s.required).map((s) => s.name).sort();
+}
+
 export function loadAgentSecretsSync(repoRoot: string, agent: string): AgentSecrets {
   const path = agentSecretspecPath(repoRoot, agent);
-  if (!existsSync(path)) return { values: {}, missing: [] };
+  if (!existsSync(path)) {
+    return { values: {}, missing: [], missingRequired: [] };
+  }
 
-  const envFile = [join(repoRoot, ".env"), join(process.cwd(), ".env")].find((p) =>
-    existsSync(p),
-  );
-  const dotenv = loadFromProvider(path, envFile ? `dotenv://${envFile}` : "dotenv");
-  if (dotenv.missing.length === 0) return dotenv;
+  const dotenv = loadValues(path, dotenvProvider(repoRoot));
+  let values = dotenv.values;
+  let missing = dotenv.missing;
+  if (missing.length > 0) {
+    const fromEnv = loadValues(path, "env");
+    values = { ...fromEnv.values, ...dotenv.values };
+    missing = dotenv.missing.filter((name) => !values[name]);
+  }
 
-  const fromEnv = loadFromProvider(path, "env");
-  const values = { ...fromEnv.values, ...dotenv.values };
-  const missing = dotenv.missing.filter((name) => !values[name]);
-  return { values, missing };
+  const required = requiredSecretNames(path);
+  const missingRequired = required.filter((name) => !values[name]);
+  return { values, missing, missingRequired };
 }
 
 export async function loadAgentSecrets(
@@ -60,13 +93,24 @@ export async function loadAgentSecrets(
   return loadAgentSecretsSync(repoRoot, agent);
 }
 
-/** DeepSeek's 401 text when the key is missing or the request hits the wrong API. */
-export const DEEPSEEK_GOVERNOR_HINT =
-  'DEEPSEEK_API_KEY is empty — DeepSeek returns "Unauthorized: Authentication Fails (governor)". ' +
-  "Copy .env.example to .env and set a key from https://platform.deepseek.com";
+/** Extra context when a well-known provider fails without its key. */
+const SECRET_HINTS: Record<string, string> = {
+  DEEPSEEK_API_KEY:
+    'DeepSeek returns "Unauthorized: Authentication Fails (governor)" without this key',
+};
 
-export function assertDeepseekKey(secrets: AgentSecrets): void {
-  if (secrets.missing.includes("DEEPSEEK_API_KEY")) {
-    throw new Error(DEEPSEEK_GOVERNOR_HINT);
-  }
+export function formatMissingRequired(names: string[]): string {
+  const hints = names
+    .map((name) => SECRET_HINTS[name])
+    .filter((h): h is string => Boolean(h));
+  return (
+    `missing required secrets: ${names.join(", ")} — ` +
+    "copy .env.example to .env (or export them) for the layers on this agent" +
+    (hints.length ? `. ${hints.join("; ")}` : "")
+  );
+}
+
+export function assertRequiredSecrets(secrets: AgentSecrets): void {
+  if (secrets.missingRequired.length === 0) return;
+  throw new Error(formatMissingRequired(secrets.missingRequired));
 }

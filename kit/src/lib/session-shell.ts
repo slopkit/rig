@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { bwrapEnterArgs } from "../../../runtime/src/bwrap.ts";
 import type { RuntimeSession } from "./runtime-client.ts";
-import { assertDeepseekKey, loadAgentSecrets } from "./session-secrets.ts";
+import { assertRequiredSecrets, loadAgentSecrets } from "./session-secrets.ts";
 import { resolveRoot } from "./root.ts";
 
 /** Statuses with no live root to enter — same set attach refuses. */
@@ -78,10 +78,11 @@ function assertSessionPathsExist(session: RuntimeSession): void {
 }
 
 export async function enterSessionShell(session: RuntimeSession): Promise<void> {
-  const secrets = await loadAgentSecrets(resolveRoot(), session.agent);
-  assertDeepseekKey(secrets);
-  const argv = sessionShellArgs(session, secrets.values);
+  assertSessionShellAvailable(session);
   assertSessionPathsExist(session);
+  const secrets = await loadAgentSecrets(resolveRoot(), session.agent);
+  assertRequiredSecrets(secrets);
+  const argv = sessionShellArgs(session, secrets.values);
   const proc = Bun.spawn(argv, {
     stdin: "inherit",
     stdout: "inherit",

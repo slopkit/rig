@@ -38,9 +38,8 @@ bun run test:nix     # nix flake check (no Bun in composition)
 bun run e2e
 
 # Sample agent: pstack unslop + OpenCode + DeepSeek + git/SSH secrets
-# Put DEEPSEEK_API_KEY in .env (copy .env.example). kit shell injects it —
-# a host `export` is dropped by --clearenv; DeepSeek then returns
-# "Unauthorized: Authentication Fails (governor)".
+# Required layer secrets (secretspec profiles.default) must be in .env.
+# kit injects them into the session; --clearenv drops a host-only export.
 bun run kit -- compose unslop-sample --harness opencode
 bash scripts/run-unslop-sample.sh
 ```

@@ -440,6 +440,10 @@ async function handleSessions(args: string[]): Promise<void> {
         console.error(`note: --agent ${resolved.aliasedFrom} → ${resolved.name}`);
       }
       createAgentName = resolved.name;
+      const { assertRequiredSecrets, loadAgentSecretsSync } = await import(
+        "./lib/session-secrets.ts"
+      );
+      assertRequiredSecrets(loadAgentSecretsSync(root, resolved.name));
     } catch (e) {
       console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
       process.exit(1);
