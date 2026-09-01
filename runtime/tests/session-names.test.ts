@@ -30,9 +30,12 @@ describe("allocateSessionName", () => {
     ).toBe("unslop-charlie");
   });
 
-  test("after zulu, repeats with a generation suffix", () => {
+  test("after zulu, appends another NATO word", () => {
     const taken = ["unslop", ...SESSION_NAME_SERIES.map((w) => `unslop-${w}`)];
-    expect(allocateSessionName("unslop", taken)).toBe("unslop-alpha-2");
+    expect(allocateSessionName("unslop", taken)).toBe("unslop-alpha-alpha");
+    expect(
+      allocateSessionName("unslop", [...taken, "unslop-alpha-alpha"]),
+    ).toBe("unslop-alpha-bravo");
   });
 
   test("skips holes so a freed name is reused in order", () => {

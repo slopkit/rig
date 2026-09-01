@@ -6,7 +6,8 @@
  * short in `kit sessions list` — unlike prestige titles (king, warrior)
  * which have no agreed sequence.
  *
- * After zulu, the same list repeats with a generation suffix: unslop-alpha-2.
+ * After zulu, another word is appended in the same order:
+ * unslop-alpha-alpha, unslop-alpha-bravo, … unslop-zulu-zulu, then three words.
  */
 export const SESSION_NAME_SERIES = [
   "alpha",
@@ -50,18 +51,31 @@ export function imageNameBase(raw: string): string {
   return leaf;
 }
 
+function* sessionNameCandidates(base: string): Generator<string> {
+  yield base;
+  for (let depth = 1; ; depth++) {
+    const n = SESSION_NAME_SERIES.length;
+    const total = n ** depth;
+    for (let i = 0; i < total; i++) {
+      const words: string[] = [];
+      let x = i;
+      for (let d = 0; d < depth; d++) {
+        words.push(SESSION_NAME_SERIES[x % n]);
+        x = Math.floor(x / n);
+      }
+      yield `${base}-${words.reverse().join("-")}`;
+    }
+  }
+}
+
 export function allocateSessionName(
   image: string,
   taken: ReadonlySet<string> | Iterable<string>,
 ): string {
   const base = imageNameBase(image);
   const used = taken instanceof Set ? taken : new Set(taken);
-  if (!used.has(base)) return base;
-  for (let gen = 1; ; gen++) {
-    const suffix = gen === 1 ? "" : `-${gen}`;
-    for (const word of SESSION_NAME_SERIES) {
-      const candidate = `${base}-${word}${suffix}`;
-      if (!used.has(candidate)) return candidate;
-    }
+  for (const candidate of sessionNameCandidates(base)) {
+    if (!used.has(candidate)) return candidate;
   }
+  throw new Error(`could not allocate a session name for '${base}'`);
 }

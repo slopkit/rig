@@ -30,7 +30,7 @@ Usage:
   kit compose <agent> [--harness opencode]
                                nix build .#agents-<agent>[-opencode] -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
-                               default --name is the image (unslop), then unslop-alpha, -bravo, …
+                               default --name is the image (unslop), then -alpha … -zulu, then -alpha-alpha
                       [--workdir-host <path> | --workdir-clone <url> |
                        --workdir-persistent <name>] [--workdir-ref <ref>]
                                Auto-starts the runtime in the background if needed
