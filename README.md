@@ -15,6 +15,7 @@ Shared Nix: **separate flakes** — engine `modules/agent`, each `layers/*`, eac
 - [Bun](https://bun.sh) ≥ 1.1
 - [Nix](https://nixos.org) with flakes (composition / `kit compose`)
 - Optional: [devenv](https://devenv.sh) + [secretspec](https://secretspec.dev) for `kit build` / `devenv` / `up`
+- Optional: [direnv](https://direnv.net) for automatic project-shell activation (see below)
 
 ## Quick start (kit CLI)
 
@@ -92,6 +93,20 @@ kit runtime stop
 Bare `devenv shell` is monorepo DX only (Bun, git, kit) — agent layers are not
 imported there. Use `kit devenv <profile>` / `devenv --profile … shell` for an
 agent host env. Inside either shell, `kit` is on PATH / aliased to `bun run kit --`.
+
+## Direnv
+
+[`.envrc`](./.envrc) loads the **project** devenv when you `cd` into the repo
+(still no agent layers). Requires [direnv](https://direnv.net) with its shell
+hook, and [devenv](https://devenv.sh) on `PATH`.
+
+```bash
+# once per clone (after reviewing .envrc)
+direnv allow
+```
+
+Agent host env stays explicit: `kit devenv <profile>` (or edit `.envrc` to
+`use devenv --profile <name>` temporarily).
 
 Session processes run with `--clearenv`, so the host environment (tokens, agent sockets)
 stays out of the sandbox. Set `KIT_BWRAP_KEEP_ENV=1` to keep it while debugging.

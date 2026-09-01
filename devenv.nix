@@ -22,6 +22,7 @@ in
     pkgs.git
     pkgs.nodejs_22
     pkgs.bun
+    pkgs.direnv
   ];
 
   # Profiles = agent compositions for host devenv (layer packages on PATH).
