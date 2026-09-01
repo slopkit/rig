@@ -97,6 +97,7 @@ export function requiredSecretNames(path: string): string[] {
   const report = SecretSpec.builder()
     .withPath(path)
     .withProfile("default")
+    .withProvider("env")
     .withNoValues(true)
     .withReason("rig session required-secrets check")
     .report();
