@@ -9,7 +9,7 @@ RUN set -eu \
       'experimental-features = nix-command flakes' \
       'filter-syscalls = false' \
       >> /etc/nix/nix.conf \
- && nix-env -iA nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl nixpkgs.unzip nixpkgs.patchelf \
+ && nix-env -iA nixpkgs.bashInteractive nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl nixpkgs.unzip nixpkgs.patchelf \
  && set -o pipefail \
  && curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}" \
  && INTERP="$(patchelf --print-interpreter "$(command -v nix)")" \

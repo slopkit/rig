@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { hostCommandOverlay } from "../../../runtime/src/bwrap.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -239,6 +240,7 @@ describe("session shell", () => {
       "--setenv",
       "KIT_AGENT",
       "devops",
+      ...hostCommandOverlay(["/bin/bash"]),
       "/bin/bash",
       "-i",
     ]);

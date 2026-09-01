@@ -1,3 +1,19 @@
+import { existsSync, realpathSync } from "node:fs";
+
+/** Bind the host command over a dangling store symlink in the session root. */
+export function hostCommandOverlay(command: string[]): string[] {
+  const requested = command[0];
+  if (!requested?.startsWith("/")) return [];
+  const name = requested.slice(requested.lastIndexOf("/") + 1);
+  const source = existsSync(requested) ? requested : Bun.which(name);
+  if (!source) return [];
+  try {
+    return ["--ro-bind", realpathSync(source), requested];
+  } catch {
+    return ["--ro-bind", source, requested];
+  }
+}
+
 /** Set when the sandbox should keep the host environment for debugging. */
 export function bwrapKeepHostEnv(): boolean {
   return process.env.RIG_BWRAP_KEEP_ENV === "1" || process.env.KIT_BWRAP_KEEP_ENV === "1";
@@ -96,6 +112,7 @@ export function bwrapEnterArgs(opts: {
       key,
       value,
     ]),
+    ...hostCommandOverlay(opts.command),
     ...opts.command,
   ];
 }

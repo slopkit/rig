@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bwrapEnterArgs, resolveBwrap } from "../src/bwrap.ts";
+import { bwrapEnterArgs, hostCommandOverlay, resolveBwrap } from "../src/bwrap.ts";
 
 const BINDS = [
   "--ro-bind",
@@ -60,6 +60,8 @@ const BINDS = [
   "/home/agent/.local/share",
 ];
 
+const SHELL_OVERLAY = hostCommandOverlay(["/bin/bash"]);
+
 const session = {
   rootStorePath: "/nix/store/abc-root",
   homeDir: "/data/sessions/s1/home",
@@ -95,10 +97,18 @@ describe("bwrapEnterArgs", () => {
     restore("TERM", previousTerm);
   });
 
+  test("overlays the host shell so a dangling root /bin/bash still runs", () => {
+    expect(SHELL_OVERLAY[0]).toBe("--ro-bind");
+    expect(SHELL_OVERLAY[2]).toBe("/bin/bash");
+    const argv = bwrapEnterArgs(session);
+    expect(argv.slice(-5, -2)).toEqual(SHELL_OVERLAY);
+  });
+
   test("builds argv with session root binds and command", () => {
     expect(bwrapEnterArgs({ ...session, clearEnv: false })).toEqual([
       "/custom/bin/bwrap",
       ...BINDS,
+      ...SHELL_OVERLAY,
       "/bin/bash",
       "-i",
     ]);
@@ -112,6 +122,7 @@ describe("bwrapEnterArgs", () => {
       "--setenv",
       "TERM",
       "xterm-kitty",
+      ...SHELL_OVERLAY,
       "/bin/bash",
       "-i",
     ]);
@@ -138,7 +149,13 @@ describe("bwrapEnterArgs", () => {
     const argv = bwrapEnterArgs({ ...session, clearEnv: true });
 
     expect(argv).not.toContain("--clearenv");
-    expect(argv).toEqual(["/custom/bin/bwrap", ...BINDS, "/bin/bash", "-i"]);
+    expect(argv).toEqual([
+      "/custom/bin/bwrap",
+      ...BINDS,
+      ...SHELL_OVERLAY,
+      "/bin/bash",
+      "-i",
+    ]);
   });
 
   test("resolveBwrap errors when RIG_BWRAP is unset and bwrap is not on PATH", () => {
