@@ -1,27 +1,19 @@
-FROM debian:bookworm-slim
+FROM nixos/nix:2.28.3
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git unzip xz-utils sudo bubblewrap \
-    && rm -rf /var/lib/apt/lists/*
+RUN printf '%s\n' \
+      'experimental-features = nix-command flakes' \
+      'filter-syscalls = false' \
+      >> /etc/nix/nix.conf \
+ && nix-env -iA nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.unzip
 
-# Baseline Bun — the omega VM has no AVX2 (nixpkgs.bun SIGILL).
+# Baseline Bun — nixpkgs.bun is AVX2-only and SIGILL on the omega VM.
 ARG BUN_VERSION=1.4.0
 RUN curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64-baseline.zip" \
       -o /tmp/bun.zip \
  && unzip -q /tmp/bun.zip -d /tmp \
- && mv /tmp/bun-linux-x64-baseline/bun /usr/local/bin/bun \
+ && mv /tmp/bun-linux-x64-baseline/bun /bin/bun \
  && chmod +x /usr/local/bin/bun \
  && rm -rf /tmp/bun.zip /tmp/bun-linux-x64-baseline
-
-ENV USER=root
-RUN mkdir -p /etc/nix \
- && printf '%s\n' \
-      'experimental-features = nix-command flakes' \
-      'filter-syscalls = false' \
-      'build-users-group =' \
-      > /etc/nix/nix.conf \
- && curl -L https://nixos.org/nix/install | sh -s -- --no-daemon
-ENV PATH="/root/.nix-profile/bin:/usr/local/bin:${PATH}"
 
 WORKDIR /app
 
