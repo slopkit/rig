@@ -92,8 +92,8 @@ async function main(): Promise<void> {
       "run",
       "./kit/src/index.ts",
       "push",
-      "./layers/gitlab",
       "local/gitlab@latest",
+      "./layers/gitlab",
     ],
     {
       cwd: ROOT,
