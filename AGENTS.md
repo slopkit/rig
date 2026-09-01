@@ -108,6 +108,12 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 - Same agent definition and (where applicable) same guest rootfs contract; only the runtime changes.
 - Cross-platform MicroVM options (`qemu` / `quicksand` / …) are **deferred and unlocked** — `docs/superpowers/roadmap.md`.
 
+## Runtime version (supervisor contract)
+
+`GET /healthz` and `kit runtime status` report `{ ok, service, version }` — **not** a capabilities list. Kit starts or recycles a background supervisor when that `version` does not match this checkout (`runtime/package.json` → `RUNTIME_VERSION` in `runtime/src/version.ts`). A mismatch prints `kit: background runtime version … ≠ … — restarting it`.
+
+**When the supervisor HTTP/API/attach contract changes, bump `runtime/package.json` `version`.** That is how already-running background processes get replaced. Do not reintroduce capability negotiation.
+
 ## Sessions
 
 - Sessions have a stable **id** and an optional unique **name**.
