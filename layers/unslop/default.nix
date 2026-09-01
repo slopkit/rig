@@ -1,8 +1,8 @@
 # Layer: unslop skill from backnotprop/pstack (pinned rev + sha256).
-{ ... }:
+{ lib, ... }:
 {
   agent.layers.unslop = {
-    enable = true;
+    enable = lib.mkDefault false;
     description = "pstack unslop — cut AI tells from writing (fetchFromGitHub pin).";
     skills = [
       {

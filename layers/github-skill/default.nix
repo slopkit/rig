@@ -1,8 +1,8 @@
 # Example layer: GitHub skill pinned by rev + sha256 (Nix fetchFromGitHub).
-{ ... }:
+{ lib, ... }:
 {
   agent.layers."github-skill" = {
-    enable = true;
+    enable = lib.mkDefault false;
     description = "Pinned GitHub skill via pkgs.fetchFromGitHub (rev + sha256).";
     skills = [
       {

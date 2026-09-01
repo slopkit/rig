@@ -1,6 +1,8 @@
 { pkgs, lib, config, ... }:
 {
-  # Agentfile core + layer catalogs (define agent.layers.*; packages applied when enabled).
+  # Project devenv: monorepo DX only (Bun, git, kit CLI).
+  # Layer catalogs are imported so profiles can enable them — none are on by default.
+  # Agents are selected with `--profile` / `kit devenv <profile>`, not bare `devenv shell`.
   imports = [
     ./modules/agent
     ./layers/base
@@ -21,15 +23,15 @@
     pkgs.bun
   ];
 
-  # Default agent identity when no profile selects a composition.
+  # No agent composition at the project root.
   agent = {
     name = lib.mkDefault "scratch";
-    description = lib.mkDefault "Empty stack — activate a profile (devops, gitlab, github) or enable layers.";
+    description = lib.mkDefault "Project devenv (no agent layers). Use --profile or kit devenv <name>.";
     stack = lib.mkDefault [ ];
   };
 
-  # Profiles = Docker-like layer activation / agent compositions.
-  # Profiles select a host devenv shell; `kit shell` enters a runtime session root.
+  # Profiles = agent compositions for host devenv (packages/languages on PATH).
+  # Session roots use `kit shell <session>` instead.
   #   devenv --profile devops shell
   #   kit devenv unslop-sample
   profiles = {
@@ -60,7 +62,6 @@
       agent.name = "github";
     };
 
-    # Full composed agent (extends layer profiles).
     devops = {
       extends = [ "base" "gitlab" "github" ];
       module = {
@@ -76,13 +77,12 @@
       imports = [ ./agents/unslop-sample ];
     };
 
-    # Alias for shorter `kit devenv unslop`
     unslop = {
       extends = [ "unslop-sample" ];
     };
   };
 
-  # `kit` on PATH → same as `bun run kit -- …` (forwards argv).
+  # `kit` on PATH → same as `bun run kit -- …`
   scripts.kit.exec = ''
     exec bun run ${./kit/src/index.ts} "$@"
   '';
@@ -93,7 +93,6 @@
   enterShell = ''
     export KIT_ROOT="$PWD"
     export AGENTFILE_ROOT="$PWD"
-    # Shell alias for interactive use (scripts.kit covers non-interactive PATH).
     alias kit='bun run kit --'
   '';
 }
