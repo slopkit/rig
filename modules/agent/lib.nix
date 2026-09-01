@@ -47,7 +47,7 @@ let
 
   exportLayer = n: l: {
     name = n;
-    inherit (l) description depends enable;
+    inherit (l) description depends enable image;
     packages = map toString l.packages;
     scripts = lib.mapAttrs (_: s: { inherit (s) exec; }) l.scripts;
     skills = map exportSkill l.skills;
@@ -105,7 +105,9 @@ rec {
       name = cfg.name;
       description = cfg.description;
       stackDeclared = cfg.stack;
-      stack = resolveDepends layersExport cfg.stack;
+      stack = resolveDepends layersExport (
+        if layersExport ? base then lib.unique ([ "base" ] ++ cfg.stack) else cfg.stack
+      );
       layers = layersExport;
     }
     else throw "evalKit: unknown mode '${mode}' (layers|layer|agent)";

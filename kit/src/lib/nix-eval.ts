@@ -46,6 +46,7 @@ export type NixHook = {
 export type NixLayer = {
   name: string;
   description: string;
+  image: string | null;
   depends: string[];
   enable: boolean;
   packages: string[];

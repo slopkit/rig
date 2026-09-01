@@ -12,10 +12,28 @@ export type ImageRef = {
 
 const KIND_SEG = { agents: "agent", layers: "layer" } as const;
 
-/** Parse `s3://…/agents/name@tag`, `https://…/layers/name@tag`, or `name@tag`. */
+/** Parse `s3://…/agents/name@tag`, `https://…/layers/name@tag`, `host/name:tag`, or `name@tag`. */
 export function parseImageRef(raw: string, fallbackRepo?: string): ImageRef {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("empty image name");
+
+  if (!/^s3:\/\//i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
+    const hostLayer = trimmed.match(
+      /^([A-Za-z0-9.-]+\.[A-Za-z0-9.-]+)\/([A-Za-z0-9._-]+)(?::([A-Za-z0-9._-]+))?$/,
+    );
+    if (hostLayer) {
+      const name = hostLayer[2];
+      const tag = hostLayer[3] ?? "latest";
+      assertSafeSegment("image name", name);
+      assertSafeSegment("tag", tag);
+      return {
+        repo: `https://${hostLayer[1]}`,
+        kind: "layer",
+        name,
+        tag,
+      };
+    }
+  }
 
   const at = trimmed.lastIndexOf("@");
   let body = trimmed;

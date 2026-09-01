@@ -199,7 +199,7 @@ Details in `docs/superpowers/roadmap.md`.
 
 ## Layers (capability model)
 
-Layers are the unit of composition. Agents are ordered stacks. Later layers override earlier ones unless a path is **mergeable**.
+Layers are the unit of composition. Agents are ordered stacks. Later layers override earlier ones unless a path is **mergeable**. Every agent stack starts with **base** (`repo.slopkit.dev/base:latest`); agents do not list it.
 
 ### Capabilities
 

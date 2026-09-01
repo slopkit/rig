@@ -30,7 +30,7 @@
       kitAgent = {
         name = "gitlab-only";
         description = "GitLab-focused agent without GitHub layer.";
-        stack = [ "base" "gitlab" ];
+        stack = [ "gitlab" ];
       };
 
       packages = forAllSystems (system:

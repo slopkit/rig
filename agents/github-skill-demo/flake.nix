@@ -12,6 +12,7 @@
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       layerModules = [
+        (import ../../layers/base/default.nix)
         (import ../../layers/github-skill/default.nix)
       ];
       agentModule = import ./default.nix;

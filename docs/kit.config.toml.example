@@ -12,6 +12,6 @@
 # Tried in order until a card + NAR is found.
 
 repositories = [
-  "https://kit-cache.example.com",
+  "https://repo.slopkit.dev",
   "s3://my-kit-cache",
 ]

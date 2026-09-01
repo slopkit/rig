@@ -6,7 +6,7 @@ description: Core conventions for Agentfile-composed agents — layered skills, 
 # Agentfile base
 
 You are running inside an **Agentfile** environment: capabilities arrive as ordered layers
-(base → service packs → agent-specific overlays), similar to Docker image layers or Nix modules.
+(`repo.slopkit.dev/base:latest` → service packs → agent-specific overlays), similar to Docker image layers or Nix modules.
 
 ## Rules
 

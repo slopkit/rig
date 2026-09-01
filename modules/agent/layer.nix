@@ -11,6 +11,12 @@
       description = "Human-readable description of this layer.";
     };
 
+    image = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Canonical published image (host/name:tag), if any.";
+    };
+
     depends = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];

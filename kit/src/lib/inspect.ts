@@ -46,6 +46,7 @@ function printLayer(layer: NixLayer): void {
   console.log(`=== layer: ${layer.name} ===`);
   console.log(`path: ${layer.dir}`);
   console.log(`description: ${layer.description}`);
+  if (layer.image) console.log(`image: ${layer.image}`);
   console.log(`depends: ${layer.depends.join(", ") || "(none)"}`);
   console.log(`skills: ${layer.skills.map((s) => s.name).join(", ") || "(none)"}`);
   console.log(`mcp: ${Object.keys(layer.mcp).join(", ") || "(none)"}`);

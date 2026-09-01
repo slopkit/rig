@@ -31,7 +31,7 @@
       kitAgent = {
         name = "devops";
         description = "Cross-forge devops agent: GitLab and GitHub skills, MCP, and secrets.";
-        stack = [ "base" "gitlab" "github" ];
+        stack = [ "gitlab" "github" ];
       };
 
       packages = forAllSystems (system:

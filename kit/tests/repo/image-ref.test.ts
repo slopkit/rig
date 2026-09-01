@@ -17,11 +17,13 @@ describe("parseImageRef", () => {
     });
   });
 
-  test("parses https layer image", () => {
-    const ref = parseImageRef("https://cache.example.com/layers/gitlab@latest");
-    expect(ref.kind).toBe("layer");
-    expect(ref.name).toBe("gitlab");
-    expect(ref.repo).toBe("https://cache.example.com");
+  test("parses host/name:tag as an https layer image", () => {
+    expect(parseImageRef("repo.slopkit.dev/base:latest")).toEqual({
+      repo: "https://repo.slopkit.dev",
+      kind: "layer",
+      name: "base",
+      tag: "latest",
+    });
   });
 
   test("bare name needs fallback repo", () => {

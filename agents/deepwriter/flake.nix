@@ -34,7 +34,7 @@
       kitAgent = {
         name = "deepwriter";
         description = "OpenCode + DeepSeek + pstack unslop + git/SSH secrets.";
-        stack = [ "base" "shell" "git" "git-ssh" "unslop" "deepseek" ];
+        stack = [ "shell" "git" "git-ssh" "unslop" "deepseek" ];
       };
 
       packages = forAllSystems (system:

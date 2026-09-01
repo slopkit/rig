@@ -22,6 +22,7 @@ describe("nixEval (flake kitCatalog)", () => {
     const agent = await evalAgent(ROOT, "deepwriter");
     expect(agent.name).toBe("deepwriter");
     expect(agent.stack).toContain("unslop");
+    expect(agent.stack[0]).toBe("base");
     await expect(evalAgent(ROOT, "unslop")).rejects.toThrow(/unknown agent 'unslop'/);
   });
 
@@ -29,7 +30,7 @@ describe("nixEval (flake kitCatalog)", () => {
     clearNixEvalCache();
     const agent = await evalAgent(ROOT, "devops");
     expect(agent.stack).toEqual(["base", "git", "gitlab", "github"]);
-    expect(agent.stackDeclared).toEqual(["base", "gitlab", "github"]);
+    expect(agent.stackDeclared).toEqual(["gitlab", "github"]);
   });
 
   test("evalCatalog lists layers and agents", async () => {
@@ -50,7 +51,11 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(catalog.layers.git.packages.some((p) => p.includes("git"))).toBe(true);
     expect(catalog.layers.deepseek.packages.some((p) => p.includes("opencode"))).toBe(true);
     expect(catalog.agents.devops.stack).toContain("git");
+    expect(catalog.agents.devops.stack[0]).toBe("base");
     expect(catalog.agents["github-skill-demo"]).toBeTruthy();
+    expect(catalog.agents["github-skill-demo"].stack[0]).toBe("base");
+    expect(catalog.agents["github-skill-demo"].stack).toContain("github-skill");
+    expect(catalog.layers.base.image).toBe("repo.slopkit.dev/base:latest");
     expect(catalog.agents.deepwriter.stack).toContain("shell");
     expect(catalog.agents.deepwriter.stack).toContain("unslop");
   });

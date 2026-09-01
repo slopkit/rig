@@ -4,9 +4,8 @@
   agent = {
     name = "deepwriter";
     description = "OpenCode + DeepSeek + pstack unslop + git/SSH secrets.";
-    stack = [ "base" "shell" "git" "git-ssh" "unslop" "deepseek" ];
+    stack = [ "shell" "git" "git-ssh" "unslop" "deepseek" ];
     layers = {
-      base.enable = true;
       shell.enable = true;
       git.enable = true;
       "git-ssh".enable = true;
