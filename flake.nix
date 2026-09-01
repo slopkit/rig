@@ -125,7 +125,7 @@
               set -euo pipefail
               cd "${./.}"
               image="''${KIT_IMAGE:-s3://''${KIT_S3_BUCKET:?set KIT_S3_BUCKET or KIT_IMAGE}/agents/${name}@''${KIT_TAG:-latest}}"
-              exec bun run ${./kit/src/index.ts} publish "$image"
+              exec bun run ./kit/src/index.ts publish "$image"
             '';
           };
         in

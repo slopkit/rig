@@ -39,17 +39,17 @@ in
   languages.javascript.bun.enable = true;
   languages.javascript.bun.package = bun;
 
-  # `kit` on PATH → same as `bun run kit -- …`
+  # Run the checkout sources. `${./kit/src/index.ts}` would copy *only* that
+  # file into the Nix store, and Bun then fails on `./lib/root.ts`.
   scripts.kit.exec = ''
-    exec bun run ${./kit/src/index.ts} "$@"
+    exec bun run "$DEVENV_ROOT/kit/src/index.ts" "$@"
   '';
   scripts.agentfile.exec = ''
-    exec bun run ${./kit/src/index.ts} "$@"
+    exec bun run "$DEVENV_ROOT/kit/src/index.ts" "$@"
   '';
 
   enterShell = ''
-    export KIT_ROOT="$PWD"
-    export AGENTFILE_ROOT="$PWD"
-    alias kit='bun run kit --'
+    export KIT_ROOT="$DEVENV_ROOT"
+    export AGENTFILE_ROOT="$DEVENV_ROOT"
   '';
 }

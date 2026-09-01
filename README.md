@@ -106,7 +106,7 @@ kit runtime stop
 
 Bare `devenv shell` / direnv is monorepo DX only (Bun, git, kit) — no agent layers.
 Agent tools live in the session root: `kit compose` then `kit shell` / `kit attach`.
-Inside devenv, `kit` is on PATH / aliased to `bun run kit --`.
+Inside devenv, `kit` is on PATH and runs `$DEVENV_ROOT/kit/src/index.ts` (same as `bun run kit --`).
 
 ## Direnv
 
