@@ -123,6 +123,7 @@ export class RuntimeClient {
 
   async createSession(input: {
     name?: string;
+    image?: string;
     agent: string;
     backend?: "nix" | "firecracker";
     work?: { prompt?: string };

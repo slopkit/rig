@@ -74,8 +74,8 @@ runtime if needed. Connection details go to `$XDG_CONFIG_HOME/kit/runtime.json`
 
 ```bash
 # Choose exactly one workdir mode; clone also accepts --workdir-ref <ref>.
-bun run kit -- sessions create --agent unslop-sample --name unslop \
-  --workdir-host "$PWD" --prompt "hello"
+# Default name is the image (`unslop`), then unslop-alpha, unslop-bravo, …
+bun run kit -- sessions create --agent unslop --workdir-host "$PWD" --prompt "hello"
 # Alternatives:
 #   --workdir-clone https://example.com/project.git --workdir-ref main
 #   --workdir-persistent unslop-project

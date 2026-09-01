@@ -13,6 +13,8 @@ import { attachInfo } from "../attach.ts";
 
 export type CreateSessionBody = {
   name?: string;
+  /** Requested image token for default session names (`unslop` → unslop, unslop-alpha, …). */
+  image?: string;
   agent?: string;
   backend?: "nix" | "firecracker";
   work?: { prompt?: string; event?: unknown };
@@ -54,7 +56,12 @@ export async function createSession(
 
   try {
     const session = await store.create({
-      name: candidate.name as CreateSessionBody["name"],
+      name: typeof candidate.name === "string" && candidate.name
+        ? candidate.name
+        : undefined,
+      image: typeof candidate.image === "string" && candidate.image
+        ? candidate.image
+        : undefined,
       agent: candidate.agent,
       backend: candidate.backend as CreateSessionBody["backend"],
       work: candidate.work as CreateSessionBody["work"],

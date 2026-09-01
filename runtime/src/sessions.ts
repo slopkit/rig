@@ -1,6 +1,7 @@
 import type { Backend, SessionRecord, SessionSpec } from "./backends/types.ts";
 import { createNixBackend } from "./backends/nix.ts";
 import { createFirecrackerBackend } from "./backends/firecracker.ts";
+import { allocateSessionName } from "./session-names.ts";
 
 function newId(): string {
   return crypto.randomUUID();
@@ -20,6 +21,8 @@ export class SessionStore {
 
   async create(input: {
     name?: string;
+    /** Image / requested agent token used when `name` is omitted (`unslop`). */
+    image?: string;
     agent: string;
     backend?: "nix" | "firecracker";
     work?: SessionSpec["work"];
@@ -31,16 +34,19 @@ export class SessionStore {
 
     const id = newId();
     // Reserve name synchronously before any await to prevent concurrent duplicates.
-    if (input.name) {
-      if (this.byName.has(input.name)) {
-        throw new Error(`session name already exists: ${input.name}`);
+    let name = input.name;
+    if (name) {
+      if (this.byName.has(name)) {
+        throw new Error(`session name already exists: ${name}`);
       }
-      this.byName.set(input.name, id);
+    } else {
+      name = allocateSessionName(input.image ?? input.agent, this.byName.keys());
     }
+    this.byName.set(name, id);
 
     const spec: SessionSpec = {
       id,
-      name: input.name,
+      name,
       agent: input.agent,
       backend: backendId,
       work: input.work,
@@ -51,7 +57,7 @@ export class SessionStore {
       this.byId.set(id, record);
       return record;
     } catch (e) {
-      if (input.name) this.byName.delete(input.name);
+      this.byName.delete(name);
       throw e;
     }
   }

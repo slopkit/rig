@@ -53,6 +53,23 @@ describe("SessionStore", () => {
     expect(store.list().filter((s) => s.name === "dup").length).toBe(1);
   });
 
+  test("omitted name is the image, then NATO series", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    const a = await store.create({ image: "unslop", agent: "unslop-sample", backend: "nix" });
+    const b = await store.create({ image: "unslop", agent: "unslop-sample", backend: "nix" });
+    const c = await store.create({ image: "unslop", agent: "unslop-sample", backend: "nix" });
+    expect(a.name).toBe("unslop");
+    expect(b.name).toBe("unslop-alpha");
+    expect(c.name).toBe("unslop-bravo");
+    expect(store.getByName("unslop-alpha")?.id).toBe(b.id);
+  });
+
+  test("falls back to agent when image is omitted", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    const s = await store.create({ agent: "devops", backend: "nix" });
+    expect(s.name).toBe("devops");
+  });
+
   test("delete removes session", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     const s = await store.create({ name: "gone", agent: "devops", backend: "nix" });
