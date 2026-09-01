@@ -22,7 +22,13 @@ export function assertSessionShellAvailable(session: RuntimeSession): void {
   }
 
   if (!session.fs) {
-    throw new Error(`session ${label(session)} has no prepared filesystem`);
+    throw new Error(
+      `session ${label(session)} has no prepared filesystem — ` +
+        "recreate it after restarting the runtime " +
+        "(`kill $(cat \"$XDG_CONFIG_HOME/kit/runtime.pid\" 2>/dev/null || cat ~/.config/kit/runtime.pid)`; " +
+        "then `kit sessions create …` again). " +
+        "Older runtimes omit `fs` on create.",
+    );
   }
 }
 

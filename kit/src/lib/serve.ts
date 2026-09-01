@@ -3,7 +3,15 @@
  * Ensures TLS certs exist unless KIT_TLS_* already set.
  * Writes `$XDG_CONFIG_HOME/kit/runtime.json` so clients need no env vars.
  */
-import { mkdirSync, writeFileSync, openSync, closeSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  writeFileSync,
+  openSync,
+  closeSync,
+  readFileSync,
+  unlinkSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { generateDevCerts, defaultCertDir } from "../../../scripts/gen-dev-certs.ts";
 import {
@@ -12,6 +20,9 @@ import {
   runtimeFromEnv,
   type RuntimeConnectFile,
 } from "./runtime-client.ts";
+
+/** Capabilities the current kit CLI expects from a local background runtime. */
+const REQUIRED_CAPABILITIES = ["session-fs"] as const;
 
 export type ServeOptions = {
   root: string;
@@ -81,15 +92,60 @@ export async function ensureRuntimeEnv(opts: ServeOptions): Promise<{
   };
 }
 
-async function probeHealth(url: string, insecureTls: boolean): Promise<boolean> {
+type HealthPayload = {
+  ok?: boolean;
+  capabilities?: string[];
+};
+
+async function fetchHealth(
+  url: string,
+  insecureTls: boolean,
+): Promise<HealthPayload | null> {
   try {
     const res = await fetch(`${url.replace(/\/$/, "")}/healthz`, {
       // @ts-expect-error Bun tls
       tls: insecureTls ? { rejectUnauthorized: false } : undefined,
     });
-    return res.ok;
+    if (!res.ok) return null;
+    try {
+      return (await res.json()) as HealthPayload;
+    } catch {
+      return { ok: true };
+    }
   } catch {
-    return false;
+    return null;
+  }
+}
+
+async function probeHealth(url: string, insecureTls: boolean): Promise<boolean> {
+  return (await fetchHealth(url, insecureTls)) !== null;
+}
+
+function hasRequiredCapabilities(health: HealthPayload | null): boolean {
+  if (!health) return false;
+  const caps = health.capabilities ?? [];
+  return REQUIRED_CAPABILITIES.every((c) => caps.includes(c));
+}
+
+/** Best-effort stop of a local background runtime (pid file). */
+export function stopBackgroundRuntime(): void {
+  const pidPath = runtimePidPath();
+  if (!existsSync(pidPath)) return;
+  try {
+    const pid = Number(readFileSync(pidPath, "utf8").trim());
+    if (pid > 0) {
+      try {
+        process.kill(pid);
+      } catch {
+        /* already dead */
+      }
+    }
+  } finally {
+    try {
+      unlinkSync(pidPath);
+    } catch {
+      /* */
+    }
   }
 }
 
@@ -117,8 +173,17 @@ export async function ensureRuntimeBackground(opts: {
   certDir?: string;
 }): Promise<{ started: boolean; url: string; connectPath: string }> {
   const existing = runtimeFromEnv();
-  if (await probeHealth(existing.baseUrl, existing.insecureTls)) {
+  const existingHealth = await fetchHealth(existing.baseUrl, existing.insecureTls);
+  if (existingHealth && hasRequiredCapabilities(existingHealth)) {
     return { started: false, url: existing.baseUrl, connectPath: runtimeConnectPath() };
+  }
+  if (existingHealth && !hasRequiredCapabilities(existingHealth)) {
+    console.error(
+      "kit: background runtime is missing session-fs support — restarting it",
+    );
+    stopBackgroundRuntime();
+    // Give the old listener a moment to release the port.
+    await Bun.sleep(200);
   }
 
   const { env, port, token, connect, connectPath } = await ensureRuntimeEnv({
@@ -129,8 +194,17 @@ export async function ensureRuntimeBackground(opts: {
   });
 
   // Re-check after writing config (another process may have won the race).
-  if (await probeHealth(connect.url, true)) {
+  const raced = await fetchHealth(connect.url, true);
+  if (raced && hasRequiredCapabilities(raced)) {
     return { started: false, url: connect.url, connectPath };
+  }
+  if (raced && !hasRequiredCapabilities(raced)) {
+    console.error(
+      "kit: runtime on port is stale (no session-fs) — stop it and retry " +
+        `(pid file: ${runtimePidPath()})`,
+    );
+    stopBackgroundRuntime();
+    await Bun.sleep(200);
   }
 
   const serverEntry = join(opts.root, "runtime", "src", "server.ts");

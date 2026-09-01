@@ -114,6 +114,10 @@ describe("handlers/sessions", () => {
 
 describe("handlers/health", () => {
   test("healthz payload", () => {
-    expect(healthz()).toEqual({ ok: true, service: "kit-runtime" });
+    expect(healthz()).toEqual({
+      ok: true,
+      service: "kit-runtime",
+      capabilities: ["session-fs"],
+    });
   });
 });
