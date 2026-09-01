@@ -17,13 +17,14 @@ export type PullResult = {
   image: string;
   card: ArtifactCard;
   narPath: string;
+  materializeNarPath?: string;
   fetched: string[];
   reused: string[];
 };
 
 export function resolveImageName(raw: string, cfg: KitConfig, kind?: ImageKind): ImageRef[] {
   try {
-    return [parseImageRef(raw)];
+    return [parseImageRef(raw, undefined, kind ?? "layer")];
   } catch {
     // bare name@tag — try configured repositories
   }
@@ -113,10 +114,22 @@ export async function pullImage(
   mkdirSync(cacheDir, { recursive: true });
   writeFileSync(join(cacheDir, `${card.kind}-${card.name}-${card.tag}.card.json`), JSON.stringify(card, null, 2));
 
+  let materializeNarPath: string | undefined;
+  if (card.materializeNarHash) {
+    materializeNarPath = await ensureNar(
+      ref.repo,
+      card.materializeNarHash,
+      cacheDir,
+      fetched,
+      reused,
+    );
+  }
+
   return {
     image: formatImageRef(ref),
     card,
     narPath,
+    materializeNarPath,
     fetched,
     reused,
   };

@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
 
 export async function dumpNar(path: string): Promise<Uint8Array> {
   const proc = Bun.spawn(["nix", "nar", "dump-path", path], {
@@ -14,6 +15,23 @@ export async function dumpNar(path: string): Promise<Uint8Array> {
     throw new Error(`nix nar dump-path failed: ${stderr.trim() || `exit ${code}`}`);
   }
   return new Uint8Array(stdout);
+}
+
+/** Unpack a `nix nar dump-path` archive. `dest` must not already exist. */
+export async function unpackNar(narPath: string, dest: string): Promise<void> {
+  mkdirSync(dirname(dest), { recursive: true });
+  const proc = Bun.spawn(["nix-store", "--restore", dest], {
+    stdin: Bun.file(narPath),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stderr).text(),
+  ]);
+  if (code !== 0) {
+    throw new Error(`nix-store --restore failed: ${stderr.trim() || `exit ${code}`}`);
+  }
 }
 
 export async function nixBuild(installable: string): Promise<string> {

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   formatImageRef,
+  isSessionImageRef,
   objectPrefix,
   parseImageRef,
   publicObjectUrl,
@@ -194,5 +195,20 @@ describe("formatPublishLine", () => {
     ).toBe(
       "published https://my-bucket.s3.amazonaws.com/agents/deepwriter@latest image=s3://my-bucket/agents/deepwriter@latest narHash=sha256-abc nar=deduped layers=(none new)",
     );
+  });
+});
+
+describe("isSessionImageRef", () => {
+  test("accepts repo URLs and name@tag", () => {
+    expect(isSessionImageRef("https://repo.slopkit.dev/agents/deepwriter@latest")).toBe(true);
+    expect(isSessionImageRef("repo.slopkit.dev/deepwriter:latest")).toBe(true);
+    expect(isSessionImageRef("s3://bucket/agents/deepwriter@1")).toBe(true);
+    expect(isSessionImageRef("deepwriter@latest")).toBe(true);
+  });
+
+  test("rejects catalog names", () => {
+    expect(isSessionImageRef("deepwriter")).toBe(false);
+    expect(isSessionImageRef("devops")).toBe(false);
+    expect(isSessionImageRef("nope")).toBe(false);
   });
 });

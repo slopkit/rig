@@ -37,7 +37,9 @@ Usage:
                                Path optional — cwd is searched for agent/layer config.
   rig compose <agent> [--harness opencode|claude]
                                nix build .#agents-<agent>[-opencode] -o .agent
-  rig session create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
+  rig session create --agent <name|image> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
+                               name is a catalog agent; image is host/name:tag, https://…/agents/name@tag,
+                               or name@tag (walks ~/.config/rig/config.toml repositories)
                                default --name is the image (exact --agent), then -alpha … -zulu, then -alpha-alpha
                       [--workdir-host <path> | --workdir-clone <url> |
                        --workdir-persistent <name>] [--workdir-ref <ref>]
@@ -482,21 +484,26 @@ async function handleSessions(args: string[]): Promise<void> {
       console.error("error: session create requires --agent");
       process.exit(1);
     }
-    const { evalCatalog } = await import("./lib/nix-eval.ts");
-    const { resolveAgentName } = await import("./lib/resolve-agent.ts");
-    try {
-      const resolved = resolveAgentName(
-        peek.value,
-        Object.values((await evalCatalog(root)).agents),
-      );
-      createAgentName = resolved.name;
-      const { assertRequiredSecrets, loadAgentSecretsSync } = await import(
-        "./lib/session-secrets.ts"
-      );
-      assertRequiredSecrets(loadAgentSecretsSync(root, resolved.name));
-    } catch (e) {
-      console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
-      process.exit(1);
+    const { isSessionImageRef } = await import("./lib/image-ref.ts");
+    if (isSessionImageRef(peek.value)) {
+      createAgentName = peek.value;
+    } else {
+      const { evalCatalog } = await import("./lib/nix-eval.ts");
+      const { resolveAgentName } = await import("./lib/resolve-agent.ts");
+      try {
+        const resolved = resolveAgentName(
+          peek.value,
+          Object.values((await evalCatalog(root)).agents),
+        );
+        createAgentName = resolved.name;
+        const { assertRequiredSecrets, loadAgentSecretsSync } = await import(
+          "./lib/session-secrets.ts"
+        );
+        assertRequiredSecrets(loadAgentSecretsSync(root, resolved.name));
+      } catch (e) {
+        console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+        process.exit(1);
+      }
     }
   }
 

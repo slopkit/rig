@@ -22,6 +22,14 @@ export function isImageRepoRef(raw: string): boolean {
   return new RegExp(`^${HOST}/`).test(trimmed);
 }
 
+/** `--agent` that should pull from a registry instead of the workspace catalog. */
+export function isSessionImageRef(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (isImageRepoRef(trimmed)) return true;
+  return /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$/.test(trimmed);
+}
+
 function withHttps(repo: string): string {
   if (repo.startsWith("s3://") || /^https?:\/\//i.test(repo)) return repo.replace(/\/$/, "");
   if (new RegExp(`^${HOST}$`).test(repo) || new RegExp(`^${HOST}/`).test(repo)) {

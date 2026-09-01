@@ -1,5 +1,7 @@
+import { isSessionImageRef } from "../../../rig/src/lib/image-ref.ts";
 import { evalCatalog } from "../../../rig/src/lib/nix-eval.ts";
 import { resolveAgentName } from "../../../rig/src/lib/resolve-agent.ts";
+import { resolveImageOutputs } from "../image-outputs.ts";
 import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
 import { applySandboxPolicy } from "../sandbox.ts";
 import { prepareSessionFs } from "../session-fs.ts";
@@ -80,6 +82,9 @@ async function resolveAgentOutputs(
   workspaceRoot: string,
   agent: string,
 ): Promise<{ materialize: string; root: string }> {
+  if (isSessionImageRef(agent)) {
+    return resolveImageOutputs(agent);
+  }
   const build = async (attribute: string): Promise<string> => {
     const proc = Bun.spawn(
       [

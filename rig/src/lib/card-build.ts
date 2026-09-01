@@ -206,6 +206,7 @@ export function buildAgentCard(opts: {
   catalog: NixCatalog;
   tag: string;
   narHash: string;
+  materializeNarHash?: string;
   storePath?: string;
   sizeBytes: number;
   layerRefs: CardLayerRef[];
@@ -263,6 +264,7 @@ export function buildAgentCard(opts: {
     defaultModel,
     runCommands: runCommandsFor("agent", opts.agent.name, image),
     narHash: opts.narHash,
+    materializeNarHash: opts.materializeNarHash,
     storePath: opts.storePath,
     sizeBytes: opts.sizeBytes,
     sizeMiB: bytesToMiB(opts.sizeBytes),

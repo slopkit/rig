@@ -191,6 +191,9 @@ export async function publishImage(
   const storePath = await nixBuild(`${root}#agents-${ref.name}-root`);
   const bytes = await dumpNar(storePath);
   const { narHash, uploaded } = await putNarOnce(s3, ref.repo, bytes);
+  const materializePath = await nixBuild(`${root}#agents-${ref.name}`);
+  const materializeBytes = await dumpNar(materializePath);
+  const materialize = await putNarOnce(s3, ref.repo, materializeBytes);
   const sizeBytes = (await pathClosureSize(storePath)) || bytes.byteLength;
   const versions = versionsFor(catalog, "agent", ref.name);
   const version: CardVersion = {
@@ -207,6 +210,7 @@ export async function publishImage(
     catalog: nixCatalog,
     tag: ref.tag,
     narHash,
+    materializeNarHash: materialize.narHash,
     storePath,
     sizeBytes,
     layerRefs,

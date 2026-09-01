@@ -77,4 +77,76 @@ describe("session --supervisor", () => {
     expect(stdout).toContain("relay-demo");
     expect(stderr).not.toContain("starting runtime");
   });
+
+  test("session create posts a remote image ref without resolving the local catalog", async () => {
+    rmSync(XDG, { recursive: true, force: true });
+    mkdirSync(XDG, { recursive: true });
+
+    let posted: { agent?: string; image?: string } | undefined;
+    const mock = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/healthz") {
+          return Response.json({
+            ok: true,
+            service: "rig-runtime",
+            version: "0.0.0-mock",
+          });
+        }
+        if (path === "/v1/sessions" && req.method === "POST") {
+          posted = (await req.json()) as { agent?: string; image?: string };
+          return Response.json(
+            {
+              id: "img-1",
+              name: "deepwriter",
+              agent: posted.agent,
+              backend: "nix",
+              status: "running",
+            },
+            { status: 201 },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const env = { ...process.env };
+    delete env.RIG_RUNTIME_URL;
+    delete env.KIT_RUNTIME_URL;
+    delete env.RIG_CONFIG_DIR;
+    delete env.KIT_CONFIG_DIR;
+    env.XDG_CONFIG_HOME = XDG;
+    env.RIG_RUNTIME_TOKEN = "test-token";
+
+    const image = "repo.slopkit.dev/agents/deepwriter:latest";
+    const proc = Bun.spawn(
+      [
+        "bun",
+        "run",
+        CLI,
+        "session",
+        "create",
+        "--agent",
+        image,
+        "--supervisor",
+        `http://127.0.0.1:${mock.port}`,
+      ],
+      { stdout: "pipe", stderr: "pipe", env },
+    );
+
+    const [exitCode, stdout, stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    mock.stop(true);
+
+    expect(stderr).not.toContain("unknown agent");
+    expect(exitCode).toBe(0);
+    expect(posted?.agent).toBe(image);
+    expect(posted?.image).toBe(image);
+    expect(stdout).toContain("img-1");
+  });
 });

@@ -89,6 +89,8 @@ export type ArtifactCard = {
   defaultModel?: string | null;
   runCommands?: CardRunCommand[];
   narHash?: string;
+  /** NAR of the materialized `.agent` home tree, when published. */
+  materializeNarHash?: string;
   storePath?: string;
   sizeBytes: number;
   sizeMiB: number;
