@@ -30,7 +30,7 @@ function withHttps(repo: string): string {
   throw new Error(`image repo must be s3:// or https:// (got '${repo}')`);
 }
 
-/** Parse `s3://…/agents/name@tag`, `https://…/layers/name@tag`, `host/name:tag`, or `name@tag`. */
+/** Parse `s3://…/agents/name@tag`, `https://…/agents/name/tag/`, `host/name:tag`, or `name@tag`. */
 export function parseImageRef(
   raw: string,
   fallbackRepo?: string,
@@ -38,6 +38,22 @@ export function parseImageRef(
 ): ImageRef {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("empty image name");
+
+  const normalized = trimmed.replace(/\/$/, "");
+  const lastAt = normalized.lastIndexOf("@");
+  const atIsTag = lastAt > 0 && !normalized.slice(lastAt).includes("/");
+  if (!atIsTag) {
+    const slashKind = normalized.match(/\/(agents|layers)\/([^/]+)\/([^/]+)$/);
+    if (slashKind) {
+      const kind = KIND_SEG[slashKind[1] as keyof typeof KIND_SEG];
+      const name = slashKind[2];
+      const tag = slashKind[3];
+      assertSafeSegment("image name", name);
+      assertSafeSegment("tag", tag);
+      const repo = withHttps(normalized.slice(0, slashKind.index).replace(/\/$/, ""));
+      return { repo, kind, name, tag };
+    }
+  }
 
   if (!/^s3:\/\//i.test(trimmed) && !/^https?:\/\//i.test(trimmed)) {
     const hostKind = trimmed.match(
@@ -104,6 +120,7 @@ export function parseImageRef(
 }
 
 export function formatImageRef(ref: ImageRef): string {
+  if (/^https?:\/\//i.test(ref.repo)) return websiteUrl(ref);
   const kindDir = ref.kind === "agent" ? "agents" : "layers";
   return `${ref.repo.replace(/\/$/, "")}/${kindDir}/${ref.name}@${ref.tag}`;
 }
@@ -115,12 +132,12 @@ export function objectPrefix(ref: Pick<ImageRef, "repo" | "kind" | "name" | "tag
   return `${base}${kindDir}/${ref.name}/${ref.tag}`;
 }
 
-/** Browser URL for the card (`…/agents/name/tag/`). `formatImageRef` `@` is pull identity, not an S3 key. */
+/** Browser URL for the card (`…/agents/name/tag/`). Same string as `formatImageRef` for https repos. */
 export function websiteUrl(ref: Pick<ImageRef, "repo" | "kind" | "name" | "tag">): string {
   return publicObjectUrl(ref.repo, `${objectPrefix(ref)}/index.html`).replace(/index\.html$/, "");
 }
 
-/** Object key matching GET of `formatImageRef` on a custom-domain website (`agents/name@tag`). */
+/** Legacy `@` object key (`agents/name@tag`) so old printed image refs still open in a browser. */
 export function imageAliasKey(ref: Pick<ImageRef, "repo" | "kind" | "name" | "tag">): string {
   const { bucketPrefix } = splitS3Repo(ref.repo);
   const kindDir = ref.kind === "agent" ? "agents" : "layers";

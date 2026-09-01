@@ -58,8 +58,7 @@ bun run kit -- publish s3://my-bucket/agents/deepwriter@0.1.0
 bun run kit -- push repo.slopkit.dev/deepwriter:latest
 # bun run kit -- push repo.slopkit.dev/deepwriter:latest ./agents/deepwriter
 # also: nix run .#publish-agents-deepwriter   # KIT_S3_BUCKET or KIT_IMAGE
-# website: https://repo.slopkit.dev/agents/deepwriter/latest/
-# image (kit pull): https://repo.slopkit.dev/agents/deepwriter@latest
+# website = image: https://repo.slopkit.dev/agents/deepwriter/latest/
 
 # Shared layer NARs are stored once by sha256 (nars/<hash>.nar).
 bun run kit -- pull s3://my-bucket/agents/deepwriter@0.1.0

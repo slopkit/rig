@@ -29,9 +29,9 @@ import { loadS3Credentials } from "./secretspec-s3.ts";
 import { s3ClientForRepo } from "./s3-repo.ts";
 
 export type PublishResult = {
-  /** Kit pull identity (`https://host/agents/name@tag`). */
+  /** Kit image identity. For https repos this is the website path (`…/agents/name/tag/`). */
   image: string;
-  /** Browser URL for the card (`https://host/agents/name/tag/`). */
+  /** Browser URL for the card. Equal to `image` when the repo is https. */
   website: string;
   narHash: string;
   uploadedNar: boolean;
@@ -39,7 +39,10 @@ export type PublishResult = {
 };
 
 export function formatPublishLine(result: PublishResult): string {
-  return `published ${result.website} image=${result.image} narHash=${result.narHash} nar=${result.uploadedNar ? "uploaded" : "deduped"} layers=${result.layersPublished.join(",") || "(none new)"}`;
+  const dest = result.website === result.image
+    ? result.website
+    : `${result.website} image=${result.image}`;
+  return `published ${dest} narHash=${result.narHash} nar=${result.uploadedNar ? "uploaded" : "deduped"} layers=${result.layersPublished.join(",") || "(none new)"}`;
 }
 
 async function loadCatalog(client: S3Client, repo: string): Promise<RepoCatalog> {

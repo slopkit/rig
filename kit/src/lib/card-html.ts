@@ -306,7 +306,7 @@ export function renderRepoHome(catalog: RepoCatalog): string {
       <article class="bento-cell cell-cmd">
         <i data-lucide="terminal" class="cell-icon"></i>
         <p class="label">Pull an agent</p>
-        <pre>kit pull ${Bun.escapeHTML(catalog.repo)}/agents/&lt;name&gt;@latest</pre>
+        <pre>kit pull ${Bun.escapeHTML(catalog.repo)}/agents/&lt;name&gt;/latest/</pre>
       </article>
     </div>`;
   return page(`kit repo · ${catalog.repo}`, body);
