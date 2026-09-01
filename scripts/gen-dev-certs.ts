@@ -6,9 +6,9 @@
  *
  * Defaults to `.kit/certs/` under the monorepo root (or cwd).
  */
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { $ } from "bun";
+import { generate } from "selfsigned";
 
 export type CertPaths = { cert: string; key: string; dir: string };
 
@@ -23,14 +23,17 @@ export async function generateDevCerts(
   mkdirSync(outDir, { recursive: true });
   const cert = join(outDir, "dev.crt");
   const key = join(outDir, "dev.key");
-  if (!opts?.force && existsSync(cert) && existsSync(key)) {
+  if (!opts?.force && (await Bun.file(cert).exists()) && (await Bun.file(key).exists())) {
     return { cert, key, dir: outDir };
   }
   const days = opts?.days ?? 365;
-  const result = await $`openssl req -x509 -newkey rsa:2048 -nodes -keyout ${key} -out ${cert} -days ${days} -subj /CN=localhost`.quiet();
-  if (result.exitCode !== 0) {
-    throw new Error(`openssl failed: ${result.stderr.toString()}`);
-  }
+  const pems = await generate([{ name: "commonName", value: "localhost" }], {
+    days,
+    keySize: 2048,
+    algorithm: "sha256",
+  });
+  await Bun.write(cert, pems.cert);
+  await Bun.write(key, pems.private);
   return { cert, key, dir: outDir };
 }
 

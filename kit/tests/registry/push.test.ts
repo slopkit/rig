@@ -61,13 +61,13 @@ baseUrl = "${FIXTURE}/registry"
     expect(dest).toBe(join(FIXTURE, "registry", "mylayer", "v1"));
     expect(existsSync(join(dest, "flake.nix"))).toBe(true);
     expect(existsSync(join(dest, FLAKE_REF_FILE))).toBe(true);
-    const rec = readFlakeRef(dest)!;
+    const rec = (await readFlakeRef(dest))!;
     expect(rec.kind).toBe("flake");
     expect(rec.locked.narHash || rec.locked.path).toBeTruthy();
 
     const cached = await pullLayer("local/mylayer@v1", cfg, join(FIXTURE, "cache"));
     expect(existsSync(join(cached, FLAKE_REF_FILE))).toBe(true);
-    expect(readFlakeRef(cached)!.url).toContain("path:");
+    expect((await readFlakeRef(cached))!.url).toContain("path:");
   });
 
   test("rejects http registries", async () => {

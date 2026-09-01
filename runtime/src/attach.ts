@@ -1,17 +1,17 @@
 /**
  * Host-side PTY attach for the `nix` backend (and future guests).
- * Uses `script` to allocate a real PTY and relays bytes over WebSocket.
+ * Uses Bun's native PTY (`Bun.spawn({ terminal })`) and relays bytes over WebSocket.
  *
  * Env comes from (in order):
  * - `KIT_ATTACH_SHELL` / `KIT_ATTACH_PATH` overrides
  * - `.agent/runtime.json` from materialize (`path` = union of layer packages)
  * - fallback shell `/bin/bash` with host PATH
  */
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadAgentSecretsSync } from "../../kit/src/lib/session-secrets.ts";
 import type { SessionRecord } from "./backends/types.ts";
 import { bwrapEnterArgs } from "./bwrap.ts";
+import { bytesToUtf8 } from "./bytes.ts";
 
 type WsLike = {
   send: (data: string | ArrayBuffer | Uint8Array) => unknown;
@@ -21,7 +21,6 @@ type WsLike = {
 
 type PtyProc = ReturnType<typeof Bun.spawn>;
 
-/** Key by Elysia connection id when available (WeakMap breaks across wrapped ws refs). */
 const procs = new Map<string, PtyProc>();
 const ready = new Map<string, boolean>();
 
@@ -30,29 +29,29 @@ function connKey(ws: WsLike): string {
 }
 
 export type AttachRuntime = {
-  /** Absolute path to interactive shell binary. */
   shell: string;
-  /** Prepended to PATH (materialized layer packages bin). */
   pathPrefix: string | null;
 };
 
-function readRuntimeJson(workspaceRoot: string): { path?: string } {
+async function readRuntimeJson(workspaceRoot: string): Promise<{ path?: string }> {
   const runtimePath = join(workspaceRoot, ".agent", "runtime.json");
-  if (!existsSync(runtimePath)) return {};
+  const file = Bun.file(runtimePath);
+  if (!(await file.exists())) return {};
   try {
-    return JSON.parse(readFileSync(runtimePath, "utf8")) as { path?: string };
+    return JSON.parse(await file.text()) as { path?: string };
   } catch {
     return {};
   }
 }
 
-/** Resolve attach shell + PATH prefix from env or agent materialize output. */
-export function resolveAttachRuntime(workspaceRoot = process.cwd()): AttachRuntime {
+export async function resolveAttachRuntime(
+  workspaceRoot = process.cwd(),
+): Promise<AttachRuntime> {
   const fromEnvPath =
     process.env.KIT_ATTACH_PATH && process.env.KIT_ATTACH_PATH.length > 0
       ? process.env.KIT_ATTACH_PATH
       : null;
-  const runtime = readRuntimeJson(workspaceRoot);
+  const runtime = await readRuntimeJson(workspaceRoot);
   const pathPrefix =
     fromEnvPath ??
     (typeof runtime.path === "string" && runtime.path.length > 0 ? runtime.path : null);
@@ -63,15 +62,15 @@ export function resolveAttachRuntime(workspaceRoot = process.cwd()): AttachRunti
 
   if (pathPrefix) {
     const bash = join(pathPrefix, "bash");
-    if (existsSync(bash)) return { shell: bash, pathPrefix };
+    if (await Bun.file(bash).exists()) return { shell: bash, pathPrefix };
   }
 
   return { shell: "/bin/bash", pathPrefix };
 }
 
 /** @deprecated Prefer resolveAttachRuntime — kept for callers that only need the binary. */
-export function resolveAttachShell(workspaceRoot = process.cwd()): string {
-  return resolveAttachRuntime(workspaceRoot).shell;
+export async function resolveAttachShell(workspaceRoot = process.cwd()): Promise<string> {
+  return (await resolveAttachRuntime(workspaceRoot)).shell;
 }
 
 export function attachInfo(
@@ -103,17 +102,16 @@ export function attachInfo(
 }
 
 function sendText(ws: WsLike, text: string | Uint8Array): void {
-  const payload =
-    typeof text === "string" ? text : Buffer.from(text).toString("utf8");
+  const payload = typeof text === "string" ? text : bytesToUtf8(text);
   ws.send(payload);
 }
 
-/** Spawn an interactive shell in a PTY via `script`, pipe to the websocket. */
-export function openAttachPty(
+/** Spawn an interactive shell in a Bun-native PTY, pipe to the websocket. */
+export async function openAttachPty(
   ws: WsLike,
   session: SessionRecord,
   workspaceRoot = process.cwd(),
-): void {
+): Promise<void> {
   if (session.status === "stopped" || session.status === "suspended" || session.status === "failed") {
     sendText(
       ws,
@@ -128,7 +126,7 @@ export function openAttachPty(
   }
 
   const key = connKey(ws);
-  const { shell, pathPrefix } = resolveAttachRuntime(workspaceRoot);
+  const { shell, pathPrefix } = await resolveAttachRuntime(workspaceRoot);
   const pathEnv = pathPrefix
     ? `${pathPrefix}:${process.env.PATH ?? "/usr/bin:/bin"}`
     : process.env.PATH;
@@ -141,29 +139,35 @@ export function openAttachPty(
       `)\r\n`,
   );
 
-  // `script -c` runs `$SHELL -c <cmd>`. Set SHELL in the spawned environment
-  // so fish/nu/zsh login shells are not used to parse the bootstrap.
-  const interactiveShell = [
-    "script",
-    "-qfc",
-    'exec "$SHELL" --noprofile --norc -i',
-    "/dev/null",
-  ];
+  const shellArgs = [shell, "--noprofile", "--norc", "-i"];
   let secretEnv: Record<string, string> = {};
   try {
     secretEnv = loadAgentSecretsSync(workspaceRoot, session.agent).values;
   } catch {
     secretEnv = {};
   }
+  const sessionEnv = {
+    SHELL: shell,
+    PS1: "kit> ",
+    KIT_SESSION_ID: session.id,
+    KIT_SESSION_NAME: session.name ?? "",
+    KIT_AGENT: session.agent,
+    TERM: process.env.TERM || "xterm-256color",
+    PAGER: "cat",
+    GIT_PAGER: "cat",
+    ...(pathEnv ? { PATH: pathEnv } : {}),
+    ...secretEnv,
+  };
+
   const command = session.fs
     ? bwrapEnterArgs({
         rootStorePath: session.fs.rootStorePath,
         homeDir: session.fs.homeDir,
         workdirHostPath: session.fs.workdirHostPath,
-        command: interactiveShell,
+        command: shellArgs,
         clearEnv: true,
         env: {
-          SHELL: "/bin/bash",
+          SHELL: shell,
           PS1: "kit> ",
           KIT_SESSION_ID: session.id,
           KIT_SESSION_NAME: session.name ?? "",
@@ -173,35 +177,20 @@ export function openAttachPty(
           ...secretEnv,
         },
       })
-    : [
-        "env",
-        `SHELL=${shell}`,
-        `PATH=${pathEnv}`,
-        "PS1=kit> ",
-        `KIT_SESSION_ID=${session.id}`,
-        `KIT_SESSION_NAME=${session.name ?? ""}`,
-        `KIT_AGENT=${session.agent}`,
-        `TERM=${process.env.TERM || "xterm-256color"}`,
-        "PAGER=cat",
-        "GIT_PAGER=cat",
-        ...interactiveShell,
-      ];
+    : shellArgs;
+
+  const useNativePty = process.env.KIT_ATTACH_NO_TERMINAL !== "1";
   const proc = Bun.spawn(command, {
+    ...(useNativePty ? { terminal: { cols: 80, rows: 24 } } : {}),
     stdin: "pipe",
     stdout: "pipe",
     stderr: "ignore",
-    env: {
-      ...process.env,
-      SHELL: shell,
-      PS1: "kit> ",
-      KIT_SESSION_ID: session.id,
-      KIT_SESSION_NAME: session.name ?? "",
-      KIT_AGENT: session.agent,
-      TERM: process.env.TERM || "xterm-256color",
-      PAGER: "cat",
-      GIT_PAGER: "cat",
-      ...(pathEnv ? { PATH: pathEnv } : {}),
-    },
+    env: session.fs
+      ? {
+          ...process.env,
+          ...sessionEnv,
+        }
+      : sessionEnv,
   });
   procs.set(key, proc);
   ready.set(key, true);
@@ -249,15 +238,7 @@ export function writeAttachPty(
   const proc = procs.get(key);
   if (!proc?.stdin || !ready.get(key)) return;
 
-  let data: string;
-  if (typeof message === "string") data = message;
-  else if (message instanceof Buffer) data = message.toString("utf8");
-  else if (message instanceof Uint8Array) data = Buffer.from(message).toString("utf8");
-  else if (message instanceof ArrayBuffer) data = Buffer.from(message).toString("utf8");
-  else if (message && typeof message === "object") {
-    data = JSON.stringify(message);
-  } else data = String(message ?? "");
-
+  const data = bytesToUtf8(message);
   proc.stdin.write(data);
   const sink = proc.stdin as { flush?: () => number | void };
   sink.flush?.();

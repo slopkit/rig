@@ -1,15 +1,11 @@
 /**
  * Interactive (or scripted) attach to a runtime session PTY over WebSocket.
- *
- * Script mode must NOT treat echoed input as success (e.g. matching KIT_ATTACH_OK
- * inside the typed command). Completion is shell-exited / websocket close only.
  */
+import { bytesToUtf8 } from "./bytes.ts";
 import { runtimeFromEnv, type RuntimeClient } from "./runtime-client.ts";
 
 export type AttachOptions = {
-  /** If set, send these lines then exit (for tests / non-TTY). */
   scriptLines?: string[];
-  /** Max ms to wait for script mode */
   timeoutMs?: number;
   client?: RuntimeClient;
 };
@@ -79,14 +75,10 @@ export async function attachSession(
           }
         });
       }
-      // Script lines wait until "pty ready" so we do not race shell startup.
     };
 
     ws.onmessage = (ev) => {
-      const chunk =
-        typeof ev.data === "string"
-          ? ev.data
-          : Buffer.from(ev.data as ArrayBuffer).toString("utf8");
+      const chunk = bytesToUtf8(ev.data);
       output += chunk;
       if (!opts.scriptLines) {
         process.stdout.write(chunk);
@@ -96,7 +88,6 @@ export async function attachSession(
         startScript();
       }
 
-      // Only complete on real shell teardown — never on echoed command text.
       if (opts.scriptLines && output.includes("[kit-runtime] shell exited")) {
         clearTimeout(timeout);
         try {

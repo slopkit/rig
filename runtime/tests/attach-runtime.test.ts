@@ -18,7 +18,7 @@ import {
 import type { SessionRecord } from "../src/backends/types.ts";
 
 describe("resolveAttachRuntime", () => {
-  test("uses materialized packages path and bash from it", () => {
+  test("uses materialized packages path and bash from it", async () => {
     const root = mkdtempSync(join(tmpdir(), "kit-attach-"));
     try {
       const bin = join(root, "pkg-bin");
@@ -36,10 +36,10 @@ describe("resolveAttachRuntime", () => {
       delete process.env.KIT_ATTACH_SHELL;
       delete process.env.KIT_ATTACH_PATH;
       try {
-        const r = resolveAttachRuntime(root);
+        const r = await resolveAttachRuntime(root);
         expect(r.pathPrefix).toBe(bin);
         expect(r.shell).toBe(bash);
-        expect(resolveAttachShell(root)).toBe(bash);
+        expect(await resolveAttachShell(root)).toBe(bash);
       } finally {
         if (prevShell !== undefined) process.env.KIT_ATTACH_SHELL = prevShell;
         else delete process.env.KIT_ATTACH_SHELL;
@@ -51,7 +51,7 @@ describe("resolveAttachRuntime", () => {
     }
   });
 
-  test("falls back to /bin/bash without runtime.json", () => {
+  test("falls back to /bin/bash without runtime.json", async () => {
     const root = mkdtempSync(join(tmpdir(), "kit-attach-empty-"));
     try {
       const prevShell = process.env.KIT_ATTACH_SHELL;
@@ -59,7 +59,7 @@ describe("resolveAttachRuntime", () => {
       delete process.env.KIT_ATTACH_SHELL;
       delete process.env.KIT_ATTACH_PATH;
       try {
-        const r = resolveAttachRuntime(root);
+        const r = await resolveAttachRuntime(root);
         expect(r.pathPrefix).toBeNull();
         expect(r.shell).toBe("/bin/bash");
       } finally {
@@ -106,6 +106,7 @@ printf '/home/agent\\n/home/agent/workdir\\n'
     process.env.PATH = `${binDir}:${previousPath ?? ""}`;
     // Pin the stub: an ambient KIT_BWRAP would otherwise run real bubblewrap.
     process.env.KIT_BWRAP = fakeBwrap;
+    process.env.KIT_ATTACH_NO_TERMINAL = "1";
     process.env.KIT_EXPECTED_SHELL = debugShell;
     process.env.KIT_TEST_HOME = homeDir;
     process.env.KIT_TEST_WORKDIR = workdirHostPath;
@@ -136,7 +137,7 @@ printf '/home/agent\\n/home/agent/workdir\\n'
         fs: { rootStorePath: "/", homeDir, workdirHostPath },
       };
 
-      openAttachPty(ws, session, root);
+      await openAttachPty(ws, session, root);
       writeAttachPty(
         ws,
         "echo $HOME; pwd; test -f $HOME/stack.json; exit\n",
@@ -160,6 +161,7 @@ printf '/home/agent\\n/home/agent/workdir\\n'
       else process.env.PATH = previousPath;
       if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
       else process.env.KIT_BWRAP = previousBwrap;
+      delete process.env.KIT_ATTACH_NO_TERMINAL;
       delete process.env.KIT_EXPECTED_SHELL;
       delete process.env.KIT_TEST_HOME;
       delete process.env.KIT_TEST_WORKDIR;

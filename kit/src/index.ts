@@ -416,7 +416,7 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
       break;
     }
     case "stop": {
-      stopBackgroundRuntime();
+      await stopBackgroundRuntime();
       console.log(`runtime stop requested (pid file ${runtimePidPath()})`);
       break;
     }

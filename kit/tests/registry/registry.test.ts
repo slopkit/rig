@@ -132,7 +132,7 @@ baseUrl = "${FIXTURE}/layers"
     expect(dest).toBe(join(cacheDir, "local", "demo", "latest"));
     expect(existsSync(join(dest, FLAKE_REF_FILE))).toBe(true);
     expect(existsSync(join(dest, "flake.nix"))).toBe(false);
-    const rec = readFlakeRef(dest)!;
+    const rec = (await readFlakeRef(dest))!;
     expect(rec.kind).toBe("flake");
     expect(rec.url).toContain("path:");
     expect(rec.locked.narHash || rec.locked.path).toBeTruthy();

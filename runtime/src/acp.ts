@@ -5,7 +5,9 @@
  *
  * @see docs/superpowers/research/2026-08-30-agent-streaming-protocols.md
  */
+import { JSONRPCServer, JSONRPCErrorCode } from "json-rpc-2.0";
 import type { SessionRecord } from "./backends/types.ts";
+import { jsonRpcRequestSchema } from "./schemas.ts";
 
 export type JsonRpcRequest = {
   jsonrpc: "2.0";
@@ -32,6 +34,8 @@ export type AcpBridge = {
   pushUpdate(sessionId: string, update: unknown): void;
 };
 
+type AcpBridgeInternal = AcpBridge & { _workReplayed: Set<string> };
+
 export function createAcpBridge(): AcpBridge {
   const queues = new Map<string, AcpUpdate[]>();
   const workReplayed = new Set<string>();
@@ -46,9 +50,87 @@ export function createAcpBridge(): AcpBridge {
       queues.set(sessionId, []);
       return list;
     },
-    /** @internal test helper */
     _workReplayed: workReplayed,
-  } as AcpBridge & { _workReplayed: Set<string> };
+  };
+}
+
+function createAcpServer(bridge: AcpBridgeInternal, session: SessionRecord): JSONRPCServer {
+  const server = new JSONRPCServer();
+
+  server.addMethod("initialize", async () => ({
+    protocolVersion: 1,
+    agentCapabilities: {
+      loadSession: true,
+      promptCapabilities: { image: false, audio: false, embeddedContext: true },
+    },
+    agentInfo: {
+      name: "kit-runtime",
+      version: "0.1.0",
+      sessionId: session.id,
+      agent: session.agent,
+      backend: session.backend,
+    },
+  }));
+
+  const replaySessionWork = () => {
+    const already = bridge._workReplayed.has(session.id);
+    if (session.work?.prompt && !already) {
+      bridge._workReplayed.add(session.id);
+      bridge.pushUpdate(session.id, {
+        sessionUpdate: "user_message_chunk",
+        content: { type: "text", text: session.work.prompt },
+      });
+      bridge.pushUpdate(session.id, {
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: `[kit-runtime/${session.backend}] session ${session.name ?? session.id} ready for agent '${session.agent}'.`,
+        },
+      });
+    }
+  };
+
+  server.addMethod("session/new", async () => {
+    replaySessionWork();
+    return {
+      sessionId: session.id,
+      name: session.name,
+      agent: session.agent,
+      updates: bridge.drainUpdates(session.id).map((u) => u.update),
+    };
+  });
+
+  server.addMethod("session/load", async () => {
+    replaySessionWork();
+    return {
+      sessionId: session.id,
+      name: session.name,
+      agent: session.agent,
+      updates: bridge.drainUpdates(session.id).map((u) => u.update),
+    };
+  });
+
+  server.addMethod("session/prompt", async (params) => {
+    bridge.pushUpdate(session.id, {
+      sessionUpdate: "user_message_chunk",
+      content: (params as { prompt?: unknown } | undefined)?.prompt ?? null,
+    });
+    bridge.pushUpdate(session.id, {
+      sessionUpdate: "agent_message_chunk",
+      content: {
+        type: "text",
+        text: "[kit-runtime] prompt accepted (harness bridge stub — no model yet).",
+      },
+    });
+    return {
+      stopReason: "end_turn",
+      updates: bridge.drainUpdates(session.id).map((u) => u.update),
+    };
+  });
+
+  server.addMethod("session/cancel", async () => null);
+
+  return server;
 }
 
 export async function handleAcpRequest(
@@ -56,97 +138,23 @@ export async function handleAcpRequest(
   session: SessionRecord,
   req: JsonRpcRequest,
 ): Promise<JsonRpcResponse> {
-  if (!req || typeof req !== "object" || typeof (req as JsonRpcRequest).method !== "string") {
+  const parsed = jsonRpcRequestSchema.safeParse(req);
+  if (!parsed.success) {
     return {
       jsonrpc: "2.0",
       id: (req as JsonRpcRequest)?.id ?? null,
-      error: { code: -32600, message: "Invalid Request: method required" },
+      error: { code: JSONRPCErrorCode.InvalidRequest, message: "Invalid Request" },
     };
   }
-  const id = req.id ?? null;
 
-  switch (req.method) {
-    case "initialize":
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          protocolVersion: 1,
-          agentCapabilities: {
-            loadSession: true,
-            promptCapabilities: { image: false, audio: false, embeddedContext: true },
-          },
-          agentInfo: {
-            name: "kit-runtime",
-            version: "0.1.0",
-            sessionId: session.id,
-            agent: session.agent,
-            backend: session.backend,
-          },
-        },
-      };
-
-    case "session/new":
-    case "session/load": {
-      const replayed = (bridge as AcpBridge & { _workReplayed?: Set<string> })._workReplayed;
-      const already = replayed?.has(session.id);
-      if (session.work?.prompt && !already) {
-        replayed?.add(session.id);
-        bridge.pushUpdate(session.id, {
-          sessionUpdate: "user_message_chunk",
-          content: { type: "text", text: session.work.prompt },
-        });
-        bridge.pushUpdate(session.id, {
-          sessionUpdate: "agent_message_chunk",
-          content: {
-            type: "text",
-            text: `[kit-runtime/${session.backend}] session ${session.name ?? session.id} ready for agent '${session.agent}'.`,
-          },
-        });
-      }
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          sessionId: session.id,
-          name: session.name,
-          agent: session.agent,
-          updates: bridge.drainUpdates(session.id).map((u) => u.update),
-        },
-      };
-    }
-
-    case "session/prompt": {
-      const params = (req.params ?? {}) as { prompt?: unknown };
-      bridge.pushUpdate(session.id, {
-        sessionUpdate: "user_message_chunk",
-        content: params.prompt ?? null,
-      });
-      bridge.pushUpdate(session.id, {
-        sessionUpdate: "agent_message_chunk",
-        content: {
-          type: "text",
-          text: "[kit-runtime] prompt accepted (harness bridge stub — no model yet).",
-        },
-      });
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          stopReason: "end_turn",
-          updates: bridge.drainUpdates(session.id).map((u) => u.update),
-        },
-      };
-    }
-
-    case "session/cancel":
-      return { jsonrpc: "2.0", id, result: null };
-
-    default:
-      return {
-        jsonrpc: "2.0",
-        id,
-        error: { code: -32601, message: `Method not found: ${req.method}` },
-      };
+  const server = createAcpServer(bridge as AcpBridgeInternal, session);
+  const response = await server.receive(parsed.data);
+  if (response === null) {
+    return {
+      jsonrpc: "2.0",
+      id: parsed.data.id ?? null,
+      error: { code: JSONRPCErrorCode.InvalidRequest, message: "Invalid Request" },
+    };
   }
+  return response as JsonRpcResponse;
 }
