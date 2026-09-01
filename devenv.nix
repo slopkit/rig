@@ -1,4 +1,4 @@
-{ pkgs, ... }:
+{ pkgs, lib, ... }:
 let
   # Pin to the Bun this repo is developed against (Cloud Agent / local: 1.4.0).
   # devenv-nixpkgs rolling still ships 1.3.13; override the official release zips.
@@ -34,7 +34,7 @@ in
     pkgs.nodejs_22
     bun
     pkgs.direnv
-  ];
+  ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.bubblewrap ];
 
   languages.javascript.bun.enable = true;
   languages.javascript.bun.package = bun;
@@ -51,5 +51,8 @@ in
   enterShell = ''
     export KIT_ROOT="$DEVENV_ROOT"
     export AGENTFILE_ROOT="$DEVENV_ROOT"
+    ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+      export KIT_BWRAP="${lib.getExe pkgs.bubblewrap}"
+    ''}
   '';
 }

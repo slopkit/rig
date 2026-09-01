@@ -92,7 +92,7 @@ bun run kit -- runtime start
 # bun run kit -- runtime start --foreground
 ```
 
-Session shell and attach require **bubblewrap** on PATH (or set `KIT_BWRAP=/path/to/bwrap`).
+Session shell and attach require **bubblewrap** on the host (`kit shell` / attach run `bwrap` outside the session). `devenv shell` / direnv puts `bwrap` on PATH and sets `KIT_BWRAP`. Override with `KIT_BWRAP=/path/to/bwrap`.
 
 Restart a stale background supervisor:
 
@@ -104,7 +104,7 @@ kit runtime status
 kit runtime stop
 ```
 
-Bare `devenv shell` / direnv is monorepo DX only (Bun, git, kit) — no agent layers.
+Bare `devenv shell` / direnv is monorepo DX only (Bun, git, kit, bubblewrap) — no agent layers.
 Agent tools live in the session root: `kit compose` then `kit shell` / `kit attach`.
 Inside devenv, `kit` is on PATH and runs `$DEVENV_ROOT/kit/src/index.ts` (same as `bun run kit --`).
 

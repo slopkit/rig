@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bwrapEnterArgs } from "../src/bwrap.ts";
+import { bwrapEnterArgs, resolveBwrap } from "../src/bwrap.ts";
 
 const BINDS = [
   "--ro-bind",
@@ -131,6 +131,17 @@ describe("bwrapEnterArgs", () => {
 
     expect(argv).not.toContain("--clearenv");
     expect(argv).toEqual(["/custom/bin/bwrap", ...BINDS, "/bin/bash", "-i"]);
+  });
+
+  test("resolveBwrap errors when KIT_BWRAP is unset and bwrap is not on PATH", () => {
+    delete process.env.KIT_BWRAP;
+    const previousPath = process.env.PATH;
+    process.env.PATH = "";
+    try {
+      expect(() => resolveBwrap()).toThrow(/KIT_BWRAP/);
+    } finally {
+      restore("PATH", previousPath);
+    }
   });
 
   test("integration: enters a generated root with home content and script", () => {

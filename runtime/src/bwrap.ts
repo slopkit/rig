@@ -3,6 +3,18 @@ export function bwrapKeepHostEnv(): boolean {
   return process.env.KIT_BWRAP_KEEP_ENV === "1";
 }
 
+/** Host bubblewrap binary (`KIT_BWRAP` or `bwrap` on PATH). */
+export function resolveBwrap(): string {
+  if (process.env.KIT_BWRAP && process.env.KIT_BWRAP.length > 0) {
+    return process.env.KIT_BWRAP;
+  }
+  const found = Bun.which("bwrap");
+  if (found) return found;
+  throw new Error(
+    'bubblewrap (bwrap) is not on PATH — install it (devenv includes pkgs.bubblewrap) or set KIT_BWRAP=/path/to/bwrap',
+  );
+}
+
 export function bwrapEnterArgs(opts: {
   rootStorePath: string;
   homeDir: string;
@@ -18,7 +30,7 @@ export function bwrapEnterArgs(opts: {
   /** Extra variables to set inside the sandbox (values are literal). */
   env?: Record<string, string>;
 }): string[] {
-  const bwrap = process.env.KIT_BWRAP || Bun.which("bwrap") || "bwrap";
+  const bwrap = resolveBwrap();
   const clearEnv = (opts.clearEnv ?? true) && !bwrapKeepHostEnv();
 
   return [
