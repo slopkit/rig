@@ -22,6 +22,12 @@ describe("materializeAgent (agent flake)", () => {
       expect(existsSync(join(out, "sandbox.json"))).toBe(true);
       expect(existsSync(join(out, "skills", "gitlab", "SKILL.md"))).toBe(true);
       expect(
+        existsSync(join(out, ".config", "opencode", "skills", "gitlab", "SKILL.md")),
+      ).toBe(true);
+      expect(
+        existsSync(join(out, ".agents", "skills", "gitlab", "SKILL.md")),
+      ).toBe(true);
+      expect(
         existsSync(join(out, "harness", "opencode", "opencode-kit-hooks.js")),
       ).toBe(true);
       const agents = readFileSync(join(out, "AGENTS.md"), "utf8");

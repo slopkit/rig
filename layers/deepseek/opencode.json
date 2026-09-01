@@ -16,5 +16,6 @@
       }
     }
   },
-  "plugin": ["./harness/opencode/opencode-kit-hooks.js"]
+  "plugin": ["./harness/opencode/opencode-kit-hooks.js"],
+  "skills": ["~/skills"]
 }

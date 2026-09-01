@@ -249,6 +249,8 @@
             ''
               set -euo pipefail
               [ -f "$deepwriterOc/skills/unslop/SKILL.md" ]
+              [ -f "$deepwriterOc/.config/opencode/skills/unslop/SKILL.md" ]
+              [ -f "$deepwriterOc/.agents/skills/unslop/SKILL.md" ]
               [ -f "$deepwriterOc/opencode.json" ]
               [ -f "$deepwriterOc/harness/opencode/opencode-kit-hooks.js" ]
               [ -f "$deepwriterOc/bin/kit-ssh-setup" ]
@@ -257,6 +259,7 @@
               [ -L "$deepwriterOc/packages" ] || [ -d "$deepwriterOc/packages" ]
               jq -e '.provider.deepseek' "$deepwriterOc/opencode.json" >/dev/null
               jq -e '.provider.deepseek.apiType == "chat-completions"' "$deepwriterOc/opencode.json" >/dev/null
+              jq -e '.skills | index("~/skills")' "$deepwriterOc/opencode.json" >/dev/null
               jq -e '.stack | index("unslop")' "$deepwriterOc/stack.json" >/dev/null
               jq -e '.stack | index("shell")' "$deepwriterOc/stack.json" >/dev/null
               jq -e '.path | test("/bin$")' "$deepwriterOc/runtime.json" >/dev/null

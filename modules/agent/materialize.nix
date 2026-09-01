@@ -364,6 +364,12 @@ pkgs.runCommand "kit-agent-${name}"
     ${secretCopies}
     ${fileWrites}
 
+    ${lib.optionalString (skillCopies != [ ]) ''
+      mkdir -p "$out/.config/opencode" "$out/.agents"
+      ln -sfn ../../skills "$out/.config/opencode/skills"
+      ln -sfn ../skills "$out/.agents/skills"
+    ''}
+
     printf '%s\n' ${lib.escapeShellArg mcpJson} > "$out/mcp.json"
     printf '%s\n' ${lib.escapeShellArg sandboxJson} > "$out/sandbox.json"
     printf '%s\n' ${lib.escapeShellArg enforceJson} > "$out/sandbox.enforce.json"
