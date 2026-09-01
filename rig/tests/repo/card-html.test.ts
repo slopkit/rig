@@ -14,15 +14,18 @@ const catalog: RepoCatalog = {
       image: "https://repo.slopkit.dev/agents/deepwriter@latest",
       avatarUrl: "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.svg",
       sizeBytes: 12 * 1024 * 1024,
-      pulls: 0,
+      pulls: 420,
       versions: [
         {
           tag: "latest",
           publishedAt: "2026-09-01T00:00:00.000Z",
           sizeBytes: 12 * 1024 * 1024,
-          pulls: 0,
+          pulls: 420,
         },
       ],
+      stack: ["shell", "unslop", "deepseek"],
+      skills: ["unslop"],
+      packages: ["opencode-1.18.25"],
     },
   ],
   layers: [
@@ -30,12 +33,21 @@ const catalog: RepoCatalog = {
       kind: "layer",
       name: "base",
       latest: "latest",
-      description: "b",
+      description: "Shared agent runtime: jq, curl, and agentfile conventions.",
       image: "https://repo.slopkit.dev/layers/base@latest",
       avatarUrl: "https://repo.slopkit.dev/layers/base@latest/avatar.svg",
-      sizeBytes: 1,
-      pulls: 0,
-      versions: [],
+      sizeBytes: 256 * 1024,
+      pulls: 12,
+      versions: [
+        {
+          tag: "latest",
+          publishedAt: "2026-09-01T00:00:00.000Z",
+          sizeBytes: 256 * 1024,
+          pulls: 12,
+        },
+      ],
+      packages: ["curl-8.21.0-bin", "jq-1.8.2-bin"],
+      skills: ["agentfile-base"],
     },
   ],
 };
@@ -133,11 +145,12 @@ function agentCard(): ArtifactCard {
 }
 
 describe("card HTML links", () => {
-  test("repo home links to @ card URLs, not slash directories", () => {
+  test("repo home lists agents and layers with the same row layout", () => {
     const html = renderRepoHome(catalog);
     expect(html).toContain('href="agents/deepwriter@latest"');
     expect(html).toContain('href="layers/base@latest"');
     expect(html).toContain("rig pull https://repo.slopkit.dev/agents/&lt;name&gt;@latest");
+    expect(html).toContain("rig pull https://repo.slopkit.dev/layers/&lt;name&gt;@latest");
     expect(html).toContain("https://ui.slopkit.dev/slopkit-ui.css");
     expect(html).toContain("https://ui.slopkit.dev/");
     expect(html).toContain("Bricolage Grotesque");
@@ -147,7 +160,15 @@ describe("card HTML links", () => {
     expect(html).toContain("<vk-badge");
     expect(html).toContain('id="agents"');
     expect(html).toContain('id="layers"');
-    expect(html).toContain("2026-09-01");
+    expect(html).toContain('title="Layers"');
+    expect(html).toContain("catalog-row");
+    expect(html).toContain("OpenCode + DeepSeek + pstack unslop + git/SSH secrets.");
+    expect(html).toContain("Shared agent runtime: jq, curl, and agentfile conventions.");
+    expect(html).toContain("opencode-1.18.25");
+    expect(html).toContain("curl-8.21.0-bin");
+    expect(html).toContain("Published 2026-09-01");
+    expect(html).not.toContain("Agents in this cache");
+    expect(html).not.toContain("Anonymous pull");
     expect(html).not.toContain("/latest/");
   });
 

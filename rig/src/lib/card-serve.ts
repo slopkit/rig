@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { avatarFile } from "./avatar.ts";
-import { emptyCatalog, fakePulls, upsertCatalogEntry, type ArtifactCard, type RepoCatalog } from "./card.ts";
+import { emptyCatalog, fakePulls, upsertCatalogEntry, catalogEntryFromCard, type ArtifactCard, type RepoCatalog } from "./card.ts";
 import { buildAgentCard, buildLayerCard, layerRef } from "./card-build.ts";
 import { renderArtifactCard, renderRepoHome } from "./card-html.ts";
 import { evalAgent, evalCatalog } from "./nix-eval.ts";
@@ -35,15 +35,8 @@ export async function generateLocalCards(
     }
     writeArtifact(outDir, "layers", name, tag, card, root);
     upsertCatalogEntry(catalog, {
-      kind: "layer",
-      name,
-      latest: tag,
-      description: layer.description,
-      image: card.image,
+      ...catalogEntryFromCard(card),
       avatarUrl: `layers/${name}@${tag}/${avatarFile(root, name).file}`,
-      sizeBytes: card.sizeBytes,
-      pulls: card.pulls,
-      versions: card.versions,
     });
   }
 
@@ -71,15 +64,8 @@ export async function generateLocalCards(
     }
     writeArtifact(outDir, "agents", name, tag, card, root);
     upsertCatalogEntry(catalog, {
-      kind: "agent",
-      name,
-      latest: tag,
-      description: agent.description,
-      image: card.image,
+      ...catalogEntryFromCard(card),
       avatarUrl: `agents/${name}@${tag}/${avatarFile(root, name).file}`,
-      sizeBytes: card.sizeBytes,
-      pulls: card.pulls,
-      versions: card.versions,
     });
   }
 

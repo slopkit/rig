@@ -108,6 +108,11 @@ export type RepoCatalogEntry = {
   sizeBytes: number;
   pulls: number;
   versions: CardVersion[];
+  stack?: string[];
+  depends?: string[];
+  skills?: string[];
+  packages?: string[];
+  mcp?: string[];
 };
 
 export type RepoCatalog = {
@@ -147,4 +152,23 @@ export function upsertCatalogEntry(
 
 export function emptyCatalog(repo: string): RepoCatalog {
   return { repo, updatedAt: new Date().toISOString(), agents: [], layers: [] };
+}
+
+export function catalogEntryFromCard(card: ArtifactCard): RepoCatalogEntry {
+  return {
+    kind: card.kind,
+    name: card.name,
+    latest: card.tag,
+    description: card.description,
+    image: card.image,
+    avatarUrl: card.avatarUrl,
+    sizeBytes: card.sizeBytes,
+    pulls: card.pulls,
+    versions: card.versions,
+    stack: card.stack,
+    depends: card.depends,
+    skills: card.skills,
+    packages: card.packages,
+    mcp: card.mcp,
+  };
 }

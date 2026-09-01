@@ -5,6 +5,7 @@ import { avatarFile } from "./avatar.ts";
 import {
   emptyCatalog,
   upsertCatalogEntry,
+  catalogEntryFromCard,
   type ArtifactCard,
   type CardVersion,
   type RepoCatalog,
@@ -134,17 +135,7 @@ export async function publishLayerImage(opts: {
     versions: nextVersions,
   });
   await writeCardObjects(opts.client, opts.root, ref, card);
-  upsertCatalogEntry(opts.catalog, {
-    kind: "layer",
-    name: opts.name,
-    latest: opts.tag,
-    description: layer.description,
-    image: formatImageRef(ref),
-    avatarUrl: card.avatarUrl,
-    sizeBytes: bytes.byteLength,
-    pulls: card.pulls,
-    versions: nextVersions,
-  });
+  upsertCatalogEntry(opts.catalog, catalogEntryFromCard(card));
   return { ref, narHash, uploadedNar: uploaded, card };
 }
 
@@ -222,17 +213,7 @@ export async function publishImage(
     versions: nextVersions,
   });
   await writeCardObjects(s3, root, ref, card);
-  upsertCatalogEntry(catalog, {
-    kind: "agent",
-    name: ref.name,
-    latest: ref.tag,
-    description: agent.description,
-    image: formatImageRef(ref),
-    avatarUrl: card.avatarUrl,
-    sizeBytes,
-    pulls: card.pulls,
-    versions: nextVersions,
-  });
+  upsertCatalogEntry(catalog, catalogEntryFromCard(card));
   await writeRepoHome(s3, root, catalog);
   return {
     image: formatImageRef(ref),

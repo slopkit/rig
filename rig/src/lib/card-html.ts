@@ -4,6 +4,7 @@ import type {
   CardRunCommand,
   CardSkill,
   RepoCatalog,
+  RepoCatalogEntry,
 } from "./card.ts";
 import { websiteUrl } from "./image-ref.ts";
 import { runCommandsFor } from "./card-build.ts";
@@ -129,48 +130,53 @@ a.brand { color: inherit; }
 @media (min-width: 768px) {
   .stats-row { grid-template-columns: repeat(4, 1fr); }
 }
-.projects { display: grid; gap: 1.25rem; }
-@media (min-width: 768px) {
-  .projects { grid-template-columns: repeat(3, 1fr); }
-}
-.project-card {
-  --card-primary: var(--rig-primary);
-  --card-secondary: var(--rig-secondary);
-  display: flex;
-  flex-direction: column;
-  padding: 1.75rem;
+.catalog-list { display: flex; flex-direction: column; gap: 0.75rem; }
+.catalog-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.9rem 1.1rem;
+  padding: 1.1rem 1.2rem;
   border-radius: 1rem;
   border: 1px solid var(--surface-border);
   background: var(--surface);
-  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
   color: inherit;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
 }
-.project-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 6px 20px color-mix(in srgb, var(--card-primary) 10%, transparent);
-  border-color: color-mix(in srgb, var(--card-primary) 22%, var(--surface-border));
+.catalog-row:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--rig-primary) 10%, transparent);
+  border-color: color-mix(in srgb, var(--rig-primary) 22%, var(--surface-border));
 }
-.project-card-head { display: flex; align-items: center; gap: 0.875rem; margin-bottom: 1rem; }
-.project-card h3 {
-  margin: 0;
+.catalog-row-body { min-width: 0; }
+.catalog-row-body h3 {
+  margin: 0 0 0.25rem;
   font-family: var(--font-display);
-  font-size: 1.5rem;
+  font-size: 1.25rem;
   font-weight: 700;
   letter-spacing: -0.03em;
-  color: var(--card-primary);
+  color: var(--rig-primary);
 }
-.project-lede { margin: 0; color: var(--text-muted); font-size: 0.95rem; flex: 1; }
-.project-card-footer {
+.catalog-lede { margin: 0; color: var(--text-muted); font-size: 0.95rem; }
+.catalog-meta {
   display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.85rem;
+  margin: 0.55rem 0 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.catalog-row-body .chip-list { margin-top: 0.65rem; }
+.catalog-aside {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  margin-top: 1rem;
-  padding-top: 1rem;
-  border-top: 1px solid var(--surface-divider);
-  font-size: 0.875rem;
-  font-weight: 600;
-  color: var(--card-primary);
+  gap: 0.4rem 0.6rem;
+  grid-column: 2;
+}
+@media (min-width: 768px) {
+  .catalog-row { grid-template-columns: auto 1fr auto; align-items: center; }
+  .catalog-aside { grid-column: auto; flex-direction: column; align-items: flex-end; }
 }
 .avatar {
   width: 3.5rem; height: 3.5rem; border-radius: 0.9rem; object-fit: cover;
@@ -598,55 +604,68 @@ export function renderArtifactCard(card: ArtifactCard): string {
   return page(`${card.name} · SlopKit Rig`, body);
 }
 
+function catalogRow(entry: RepoCatalogEntry): string {
+  const kindDir = entry.kind === "agent" ? "agents" : "layers";
+  const href = `${kindDir}/${esc(entry.name)}@${esc(entry.latest)}`;
+  const published = entry.versions[0]?.publishedAt ? formatDay(entry.versions[0].publishedAt) : "";
+  const related = entry.kind === "agent" ? (entry.stack ?? []) : (entry.depends ?? []);
+  const packages = (entry.packages ?? []).slice(0, 6);
+  const overflow = (entry.packages?.length ?? 0) - packages.length;
+  const chipItems = [
+    ...related,
+    ...packages,
+    ...(overflow > 0 ? [`+${overflow}`] : []),
+  ];
+  return `<a class="catalog-row" href="${href}">
+    <img class="avatar" src="${esc(entry.avatarUrl)}" alt="" />
+    <div class="catalog-row-body">
+      <h3>${esc(entry.name)}</h3>
+      <p class="catalog-lede">${entry.description ? esc(entry.description) : `<span class="desc-empty">No description.</span>`}</p>
+      <div class="catalog-meta">
+        ${published ? `<span>Published ${esc(published)}</span>` : ""}
+        <span>${esc(formatBytes(entry.sizeBytes))}</span>
+        <span>${entry.pulls.toLocaleString()} pulls</span>
+        <span>${entry.versions.length} version${entry.versions.length === 1 ? "" : "s"}</span>
+        ${(entry.skills ?? []).length ? `<span>${entry.skills!.length} skill${entry.skills!.length === 1 ? "" : "s"}</span>` : ""}
+        ${(entry.mcp ?? []).length ? `<span>${entry.mcp!.length} MCP</span>` : ""}
+      </div>
+      ${chips(chipItems)}
+    </div>
+    <div class="catalog-aside">
+      <vk-badge variant="soft">${esc(entry.kind)}</vk-badge>
+      <vk-badge variant="outline">${esc(entry.latest)}</vk-badge>
+    </div>
+  </a>`;
+}
+
 export function renderRepoHome(catalog: RepoCatalog): string {
-  const agentTiles = catalog.agents
-    .map(
-      (a) => `
-      <a class="project-card" href="agents/${Bun.escapeHTML(a.name)}@${Bun.escapeHTML(a.latest)}">
-        <div class="project-card-head">
-          <img class="avatar" src="${Bun.escapeHTML(a.avatarUrl)}" alt="" />
-          <h3>${Bun.escapeHTML(a.name)}</h3>
-        </div>
-        <p class="project-lede">${Bun.escapeHTML(a.description)}</p>
-        <div class="project-card-footer">
-          <vk-badge variant="soft">${Bun.escapeHTML(a.latest)}</vk-badge>
-          <span>${a.versions[0] ? `${a.versions[0].publishedAt.slice(0, 10)} · ` : ""}${(a.sizeBytes / (1024 * 1024)).toFixed(1)} MiB</span>
-        </div>
-      </a>`,
-    )
-    .join("");
-  const layerChips = catalog.layers
-    .map(
-      (l) =>
-        `<li><a class="chip" href="layers/${Bun.escapeHTML(l.name)}@${Bun.escapeHTML(l.latest)}">${Bun.escapeHTML(l.name)}</a></li>`,
-    )
-    .join("");
+  const agentRows = catalog.agents.map((entry) => catalogRow(entry)).join("");
+  const layerRows = catalog.layers.map((entry) => catalogRow(entry)).join("");
   const totalPulls = [...catalog.agents, ...catalog.layers].reduce((n, e) => n + e.pulls, 0);
-  const totalBytes = catalog.agents.reduce((n, e) => n + e.sizeBytes, 0);
+  const totalBytes = [...catalog.agents, ...catalog.layers].reduce((n, e) => n + e.sizeBytes, 0);
+  const empty = (kind: string) => `<p class="catalog-lede">No ${kind} published yet.</p>`;
 
   const body = `
     ${siteHeader("Rig")}
     <main>
-      <section class="hero">
-        <h2 class="hero-title">Agents in this cache</h2>
-        <p class="hero-lede">${Bun.escapeHTML(catalog.repo)} — ${catalog.agents.length} agents, ${catalog.layers.length} layers. Updated ${Bun.escapeHTML(catalog.updatedAt.slice(0, 10))}. Anonymous pull; push signs with secretspec S3 credentials.</p>
-      </section>
       <div class="stats-row">
         <vk-stat title="Pulls (est.)" value="${totalPulls.toLocaleString()}" variant="outlined"></vk-stat>
-        <vk-stat title="Agents MiB" value="${(totalBytes / (1024 * 1024)).toFixed(0)}" variant="outlined"></vk-stat>
+        <vk-stat title="Size MiB" value="${(totalBytes / (1024 * 1024)).toFixed(0)}" variant="outlined"></vk-stat>
         <vk-stat title="Agents" value="${String(catalog.agents.length)}" variant="outlined"></vk-stat>
+        <vk-stat title="Layers" value="${String(catalog.layers.length)}" variant="outlined"></vk-stat>
       </div>
       <section class="section" id="agents">
         <p class="section-label">Agents</p>
-        <div class="projects">${agentTiles || "<p class='hero-lede'>No agents published yet.</p>"}</div>
+        <div class="catalog-list">${agentRows || empty("agents")}</div>
       </section>
       <section class="section" id="layers">
         <p class="section-label">Layers</p>
-        <ul class="chip-list">${layerChips || "<li class='chip'>none yet</li>"}</ul>
+        <div class="catalog-list">${layerRows || empty("layers")}</div>
       </section>
       <section class="section">
-        <p class="section-label">Pull an agent</p>
-        <pre>rig pull ${Bun.escapeHTML(catalog.repo)}/agents/&lt;name&gt;@latest</pre>
+        <p class="section-label">Pull</p>
+        <pre>rig pull ${esc(catalog.repo)}/agents/&lt;name&gt;@latest
+rig pull ${esc(catalog.repo)}/layers/&lt;name&gt;@latest</pre>
       </section>
     </main>
     <footer class="site-footer">SlopKit Rig · lime · compose, push, run</footer>`;
