@@ -14,7 +14,11 @@ import {
   pullLayer,
   pushLayer,
 } from "./lib/registry.ts";
-import { runtimeFromEnv, type WorkdirSpec } from "./lib/runtime-client.ts";
+import {
+  isLocalRuntimeUrl,
+  runtimeFromEnv,
+  type WorkdirSpec,
+} from "./lib/runtime-client.ts";
 import { envFirst } from "./lib/env.ts";
 
 const USAGE = `rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + supervisor)
@@ -37,10 +41,11 @@ Usage:
                                default --name is the image (exact --agent), then -alpha … -zulu, then -alpha-alpha
                       [--workdir-host <path> | --workdir-clone <url> |
                        --workdir-persistent <name>] [--workdir-ref <ref>]
-                               Auto-starts the runtime in the background if needed
-  rig session list             List sessions on runtime
-  rig session get <name|id>    Show a session
-  rig session suspend|resume <name|id>
+                      [--supervisor URL]
+                               Auto-starts a local runtime unless --supervisor (or RIG_RUNTIME_URL) is remote
+  rig session list [--supervisor URL]
+  rig session get <name|id> [--supervisor URL]
+  rig session suspend|resume <name|id> [--supervisor URL]
   rig attach <name|id> [--script 'cmd;…'] [--supervisor URL]
                                Attach to session PTY over WSS (interactive TTY)
   rig shell <name|id>          Enter a session shell in its root and workdir
@@ -55,8 +60,10 @@ Usage:
 
 Runtime defaults (local): RIG_RUNTIME_URL=https://127.0.0.1:7443,
   RIG_RUNTIME_TOKEN=dev, insecure TLS on for localhost.
+  Remote relay: RIG_RUNTIME_URL=https://relay.rig.slopkit.dev and RIG_RUNTIME_TOKEN,
+  or pass --supervisor https://relay.rig.slopkit.dev.
   rig runtime start writes $XDG_CONFIG_HOME/rig/runtime.json for clients.
-  session create starts the runtime in the background if needed.
+  session create starts a local runtime in the background if the supervisor is local.
 `;
 
 function pad(name: string, width = 16): string {
@@ -457,7 +464,15 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
 }
 
 async function handleSessions(args: string[]): Promise<void> {
-  const [sub, ...rest] = args;
+  const { value: supervisor, rest: afterSupervisor } = takeFlag(
+    args,
+    "--supervisor",
+  );
+  if (supervisor) {
+    process.env.RIG_RUNTIME_URL = supervisor;
+    process.env.KIT_RUNTIME_URL = supervisor;
+  }
+  const [sub, ...rest] = afterSupervisor;
   const root = resolveRoot();
 
   let createAgentName: string | undefined;
@@ -485,14 +500,18 @@ async function handleSessions(args: string[]): Promise<void> {
     }
   }
 
-  // session create (and other session cmds) auto-start a background runtime.
+  // session create (and other session cmds) auto-start a local runtime only.
+  // --supervisor / a remote RIG_RUNTIME_URL is the relay; do not spawn localhost.
   if (sub === "create" || sub === "list" || sub === "get" || sub === "suspend" || sub === "resume") {
-    const { ensureRuntimeBackground } = await import("./lib/serve.ts");
-    try {
-      await ensureRuntimeBackground({ root });
-    } catch (e) {
-      console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
-      process.exit(1);
+    const target = runtimeFromEnv().baseUrl;
+    if (!supervisor && isLocalRuntimeUrl(target)) {
+      const { ensureRuntimeBackground } = await import("./lib/serve.ts");
+      try {
+        await ensureRuntimeBackground({ root });
+      } catch (e) {
+        console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+        process.exit(1);
+      }
     }
   }
 

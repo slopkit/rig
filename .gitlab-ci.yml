@@ -1,0 +1,16 @@
+include:
+  - component: $CI_SERVER_FQDN/slopkit/push/deploy@latest
+    inputs:
+      deploy_nix: deploy.nix
+      push_root_domain: slopkit.dev
+
+stages:
+  - deploy
+
+deploy:
+  extends: .push:deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  environment:
+    name: production
+    url: https://relay.rig.slopkit.dev

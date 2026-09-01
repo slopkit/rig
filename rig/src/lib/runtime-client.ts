@@ -77,6 +77,15 @@ function isLocalHost(hostname: string): boolean {
   );
 }
 
+/** True when a supervisor URL points at this machine (auto-start is allowed). */
+export function isLocalRuntimeUrl(url: string): boolean {
+  try {
+    return isLocalHost(new URL(url).hostname);
+  } catch {
+    return true;
+  }
+}
+
 export class RuntimeClient {
   readonly baseUrl: string;
   readonly token: string;

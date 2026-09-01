@@ -1,0 +1,80 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+const CLI = join(import.meta.dir, "../../src/index.ts");
+const XDG = join(tmpdir(), `kit-session-supervisor-${process.pid}`);
+
+describe("session --supervisor", () => {
+  test("lists sessions from the given supervisor instead of starting a local runtime", async () => {
+    rmSync(XDG, { recursive: true, force: true });
+    mkdirSync(XDG, { recursive: true });
+
+    const mock = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/healthz") {
+          return Response.json({
+            ok: true,
+            service: "rig-runtime",
+            version: "0.0.0-mock",
+          });
+        }
+        if (path === "/v1/sessions") {
+          return Response.json({
+            sessions: [
+              {
+                id: "remote-1",
+                name: "relay-demo",
+                agent: "devops",
+                backend: "nix",
+                status: "running",
+              },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const env = { ...process.env };
+    delete env.RIG_RUNTIME_URL;
+    delete env.KIT_RUNTIME_URL;
+    delete env.RIG_CONFIG_DIR;
+    delete env.KIT_CONFIG_DIR;
+    env.XDG_CONFIG_HOME = XDG;
+    env.RIG_RUNTIME_TOKEN = "test-token";
+
+    const proc = Bun.spawn(
+      [
+        "bun",
+        "run",
+        CLI,
+        "session",
+        "list",
+        "--supervisor",
+        `http://127.0.0.1:${mock.port}`,
+      ],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+        env,
+      },
+    );
+
+    const [exitCode, stdout, stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    mock.stop(true);
+
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("remote-1");
+    expect(stdout).toContain("relay-demo");
+    expect(stderr).not.toContain("starting runtime");
+  });
+});

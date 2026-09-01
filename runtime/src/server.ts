@@ -5,6 +5,7 @@
  *   RIG_RUNTIME_TOKEN / KIT_RUNTIME_TOKEN  — Bearer token (required)
  *   RIG_RUNTIME_PORT / KIT_RUNTIME_PORT    — default 7443
  *   RIG_TLS_CERT / KIT_TLS_CERT, RIG_TLS_KEY / KIT_TLS_KEY — PEM paths
+ *   RIG_RUNTIME_PLAIN / KIT_RUNTIME_PLAIN  — "1" to listen HTTP (TLS terminator)
  *
  * Layout:
  *   app.ts              — createRuntimeApp()
@@ -30,13 +31,17 @@ const token = envFirst("RIG_RUNTIME_TOKEN", "KIT_RUNTIME_TOKEN") || "";
 const port = Number(envFirst("RIG_RUNTIME_PORT", "KIT_RUNTIME_PORT") || "7443");
 const certPath = envFirst("RIG_TLS_CERT", "KIT_TLS_CERT");
 const keyPath = envFirst("RIG_TLS_KEY", "KIT_TLS_KEY");
+const plain =
+  envFirst("RIG_RUNTIME_PLAIN", "KIT_RUNTIME_PLAIN") === "1" ||
+  envFirst("RIG_RUNTIME_PLAIN", "KIT_RUNTIME_PLAIN") === "true";
 
 if (import.meta.main) {
-  if (!certPath || !keyPath) {
+  if (!plain && (!certPath || !keyPath)) {
     console.error(
       "RIG_TLS_CERT and RIG_TLS_KEY are required (TLS is mandatory). For local dev:\n" +
         "  openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/rig-key.pem -out /tmp/rig-cert.pem -days 365 -subj /CN=localhost\n" +
-        "  RIG_TLS_CERT=/tmp/rig-cert.pem RIG_TLS_KEY=/tmp/rig-key.pem RIG_RUNTIME_TOKEN=dev bun run runtime/src/server.ts",
+        "  RIG_TLS_CERT=/tmp/rig-cert.pem RIG_TLS_KEY=/tmp/rig-key.pem RIG_RUNTIME_TOKEN=dev bun run runtime/src/server.ts\n" +
+        "Behind a TLS terminator set RIG_RUNTIME_PLAIN=1 instead.",
     );
     process.exit(1);
   }
@@ -46,13 +51,17 @@ if (import.meta.main) {
   }
 
   const app = createRuntimeApp({ token });
-  app.listen({
-    port,
-    tls: {
-      cert: Bun.file(certPath),
-      key: Bun.file(keyPath),
-    },
-  });
-
-  console.log(`rig runtime listening on https://127.0.0.1:${app.server?.port ?? port}`);
+  if (plain) {
+    app.listen({ port });
+    console.log(`rig runtime listening on http://0.0.0.0:${app.server?.port ?? port}`);
+  } else {
+    app.listen({
+      port,
+      tls: {
+        cert: Bun.file(certPath!),
+        key: Bun.file(keyPath!),
+      },
+    });
+    console.log(`rig runtime listening on https://127.0.0.1:${app.server?.port ?? port}`);
+  }
 }
