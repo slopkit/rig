@@ -48,16 +48,22 @@ An agent is an ordered `stack` of layer names (plus metadata). Activating an age
 
 ### Activation
 
-devenv **profiles** mirror layers and agents (`gitlab`, `github`, `devops`), so:
+~~devenv **profiles** mirror layers and agents (`gitlab`, `github`, `devops`)~~ —
+**superseded.** Root devenv no longer hosts agent profiles; see
+[`2026-09-01-root-devenv-dx-only-adr.md`](./2026-09-01-root-devenv-dx-only-adr.md).
+
+Activation today:
 
 ```bash
-devenv --profile devops up
-devenv --profile gitlab shell
+kit compose devops                 # materialize via agent flake
+kit sessions create --agent devops --name demo --workdir-host "$PWD"
+kit shell demo                     # session root (layer packages on PATH)
+kit attach demo
 ```
 
 ### CLI
 
-`kit` (Bun) wraps inspect/build/shell/up/run/attach/suspend for the same compositions.
+`kit` (Bun) wraps inspect/compose/sessions/shell/attach/runtime for the same compositions.
 
 ## Decisions locked in brainstorming (2026-08-30)
 
