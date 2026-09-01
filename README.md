@@ -105,8 +105,9 @@ hook, and [devenv](https://devenv.sh) on `PATH`.
 direnv allow
 ```
 
-Agent host env stays explicit: `kit devenv <profile>` (or edit `.envrc` to
-`use devenv --profile <name>` temporarily).
+Uses `--secretspec-provider dotenv` so activation does not need a keyring for
+the empty root secret set. Agent host env stays explicit: `kit devenv <profile>`
+(or edit `.envrc` to `use devenv --profile <name>` temporarily).
 
 Session processes run with `--clearenv`, so the host environment (tokens, agent sockets)
 stays out of the sandbox. Set `KIT_BWRAP_KEEP_ENV=1` to keep it while debugging.
