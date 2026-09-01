@@ -1,7 +1,9 @@
 # AGENTS.md — architectural choices for kit
 
 Guidance for humans and coding agents working in this repository.
-Product decisions live here when they constrain implementation; details and
+Product decisions that constrain implementation live here. **Accepted
+Architecture Decision Records (ADRs)** live under [`docs/adr/`](./docs/adr/)
+(index: [`docs/adr/README.md`](./docs/adr/README.md)). Design drafts, plans, and
 backlog live under `docs/superpowers/`.
 
 ## Three projects
@@ -78,7 +80,8 @@ kit/                 # CLI (Bun) — this plan’s primary focus first
 runtime/             # supervisor + backends (separate package/process)
 hub/                 # website (postponed; scaffold + hub/AGENTS.md)
 modules/ agent layers agents/   # shared Nix definitions + examples
-docs/superpowers/
+docs/adr/            # accepted Architecture Decision Records
+docs/superpowers/    # specs, plans, research, roadmap
 ```
 
 Do not put supervisor code under `kit/`. Do not put hub UI under `runtime/`.
@@ -270,6 +273,9 @@ Fetching layers from a **named registry** is required from day one (not deferred
 
 | Doc | Purpose |
 |---|---|
-| `docs/superpowers/specs/2026-08-30-agentfile-design.md` | Evolving design |
+| [`docs/adr/`](./docs/adr/) | **Accepted ADRs** (see [`README`](./docs/adr/README.md)) |
+| [`docs/adr/2026-08-30-flake-architecture-adr.md`](./docs/adr/2026-08-30-flake-architecture-adr.md) | Flake-native layers & agents |
+| [`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md) | Root devenv = monorepo DX only |
+| `docs/superpowers/specs/` | Evolving design drafts (not ADRs) |
 | `docs/superpowers/roadmap.md` | Deferred / unlocked features |
 | `docs/superpowers/research/` | Protocol, suspend, MicroVM notes |
