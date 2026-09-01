@@ -5,8 +5,8 @@
  * Values come from dotenv then the env provider. Requiredness comes from
  * each layer's **default** profile (development is soft for devenv DX).
  */
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { SecretSpec } from "secretspec";
 
 export type AgentSecrets = {
@@ -15,7 +15,16 @@ export type AgentSecrets = {
   missing: string[];
   /** Layer `profiles.default` required secrets that are still empty. */
   missingRequired: string[];
+  /** Layer `profiles.default` descriptions for missing required secrets. */
+  hints: Record<string, string>;
 };
+
+const emptySecrets = (): AgentSecrets => ({
+  values: {},
+  missing: [],
+  missingRequired: [],
+  hints: {},
+});
 
 export function agentSecretspecPath(repoRoot: string, agent: string): string {
   return join(repoRoot, "agents", agent, "secretspec.toml");
@@ -55,6 +64,34 @@ function loadValues(path: string, provider: string): { values: Record<string, st
   }
 }
 
+function resolveExtendPath(fromManifest: string, rel: string): string {
+  const base = join(dirname(fromManifest), rel);
+  const asFile = base.endsWith(".toml") ? base : join(base, "secretspec.toml");
+  return asFile;
+}
+
+/** `profiles.default` descriptions, walking `extends` so layer copy wins. */
+export function secretDescriptionsFromManifest(path: string): Record<string, string> {
+  if (!existsSync(path)) return {};
+  const text = readFileSync(path, "utf8");
+  const out: Record<string, string> = {};
+  const extendsBlock = text.match(/extends\s*=\s*\[([^\]]*)\]/s);
+  if (extendsBlock) {
+    for (const m of extendsBlock[1].matchAll(/"([^"]+)"/g)) {
+      Object.assign(out, secretDescriptionsFromManifest(resolveExtendPath(path, m[1])));
+    }
+  }
+  const section = text.match(/\[profiles\.default\]([\s\S]*?)(?=\n\[|$)/);
+  if (!section) return out;
+  for (const line of section[1].split("\n")) {
+    const m = line.match(/^([A-Z][A-Z0-9_]*)\s*=\s*\{([^}]*)\}/);
+    if (!m) continue;
+    const desc = m[2].match(/description\s*=\s*"([^"]*)"/);
+    if (desc?.[1]) out[m[1]] = desc[1];
+  }
+  return out;
+}
+
 /** Names marked `required = true` on the layer default profile. */
 export function requiredSecretNames(path: string): string[] {
   const report = SecretSpec.builder()
@@ -68,9 +105,7 @@ export function requiredSecretNames(path: string): string[] {
 
 export function loadAgentSecretsSync(repoRoot: string, agent: string): AgentSecrets {
   const path = agentSecretspecPath(repoRoot, agent);
-  if (!existsSync(path)) {
-    return { values: {}, missing: [], missingRequired: [] };
-  }
+  if (!existsSync(path)) return emptySecrets();
 
   const dotenv = loadValues(path, dotenvProvider(repoRoot));
   let values = dotenv.values;
@@ -83,7 +118,12 @@ export function loadAgentSecretsSync(repoRoot: string, agent: string): AgentSecr
 
   const required = requiredSecretNames(path);
   const missingRequired = required.filter((name) => !values[name]);
-  return { values, missing, missingRequired };
+  const descriptions = secretDescriptionsFromManifest(path);
+  const hints: Record<string, string> = {};
+  for (const name of missingRequired) {
+    if (descriptions[name]) hints[name] = descriptions[name];
+  }
+  return { values, missing, missingRequired, hints };
 }
 
 export async function loadAgentSecrets(
@@ -93,24 +133,21 @@ export async function loadAgentSecrets(
   return loadAgentSecretsSync(repoRoot, agent);
 }
 
-/** Extra context when a well-known provider fails without its key. */
-const SECRET_HINTS: Record<string, string> = {
-  DEEPSEEK_API_KEY:
-    'DeepSeek returns "Unauthorized: Authentication Fails (governor)" without this key',
-};
-
-export function formatMissingRequired(names: string[]): string {
-  const hints = names
-    .map((name) => SECRET_HINTS[name])
+export function formatMissingRequired(
+  names: string[],
+  hints: Record<string, string> = {},
+): string {
+  const extra = names
+    .map((name) => hints[name])
     .filter((h): h is string => Boolean(h));
   return (
     `missing required secrets: ${names.join(", ")} — ` +
     "copy .env.example to .env (or export them) for the layers on this agent" +
-    (hints.length ? `. ${hints.join("; ")}` : "")
+    (extra.length ? `. ${extra.join("; ")}` : "")
   );
 }
 
 export function assertRequiredSecrets(secrets: AgentSecrets): void {
   if (secrets.missingRequired.length === 0) return;
-  throw new Error(formatMissingRequired(secrets.missingRequired));
+  throw new Error(formatMissingRequired(secrets.missingRequired, secrets.hints));
 }
