@@ -16,11 +16,6 @@
     storage.size = "20Gi";
     storage.path = "/data";
 
-    resources = {
-      cpu = "1";
-      memory = "2Gi";
-    };
-
     replicas = 1;
 
     components.relay = {
