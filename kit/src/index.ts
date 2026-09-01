@@ -16,7 +16,7 @@ import {
 } from "./lib/registry.ts";
 import { runtimeFromEnv, type WorkdirSpec } from "./lib/runtime-client.ts";
 
-const USAGE = `kit — layered agent compositions (Nix modules + devenv + secretspec)
+const USAGE = `kit — layered agent compositions (Nix modules + secretspec + supervisor)
 
 Usage:
   kit list-layers              List available layers
