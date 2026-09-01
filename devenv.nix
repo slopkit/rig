@@ -44,9 +44,6 @@ in
   scripts.rig.exec = ''
     exec bun run "$DEVENV_ROOT/rig/src/index.ts" "$@"
   '';
-  scripts.kit.exec = ''
-    exec bun run "$DEVENV_ROOT/rig/src/index.ts" "$@"
-  '';
   scripts.agentfile.exec = ''
     exec bun run "$DEVENV_ROOT/rig/src/index.ts" "$@"
   '';
