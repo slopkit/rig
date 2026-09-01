@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
+import { defaultConfigDir } from "./runtime-client.ts";
 import { assertSafeSegment, safeJoin } from "./paths-safe.ts";
 
 export type RegistryLayers = { baseUrl: string };
@@ -33,7 +34,10 @@ export type RegistryDecl = {
 
 export type KitConfig = {
   registries: Record<string, RegistryDecl>;
-  /** Ordered fallback repos for bare `name@tag` image pulls (`s3://` or `https://`). */
+  /**
+   * Ordered fallback repos for bare `name@tag` image pulls (`s3://` or `https://`).
+   * Loaded from the user-global config (`$XDG_CONFIG_HOME/kit/config.toml`), not project kit.toml.
+   */
   repositories: string[];
 };
 
@@ -95,6 +99,21 @@ export function parseLayerRef(ref: string): LayerRef {
   return { registry, name, tag };
 }
 
+/** User-global kit config (`$KIT_USER_CONFIG` or `$KIT_CONFIG_DIR/config.toml`). */
+export function userConfigPath(): string {
+  if (process.env.KIT_USER_CONFIG && process.env.KIT_USER_CONFIG.length > 0) {
+    return process.env.KIT_USER_CONFIG;
+  }
+  return join(defaultConfigDir(), "config.toml");
+}
+
+/** Ordered `repositories` from the user-global config. Missing file → empty list. */
+export function loadUserRepositories(): string[] {
+  const path = userConfigPath();
+  if (!existsSync(path)) return [];
+  return parseRepositoryList(readFileSync(path, "utf8"));
+}
+
 /** Minimal TOML subset for kit.toml registries.*.{nix,oci,layers}.* */
 export function loadKitConfig(path: string): KitConfig {
   if (!existsSync(path)) {
@@ -109,6 +128,7 @@ export function loadKitConfig(path: string): KitConfig {
     if (url.startsWith("/") || /^[A-Za-z]:[\\/]/.test(url)) continue;
     reg.layers!.baseUrl = join(baseDir, url);
   }
+  cfg.repositories = loadUserRepositories();
   return cfg;
 }
 
@@ -132,7 +152,7 @@ export function parseKitToml(text: string): KitConfig {
     applyKv(registries, section, kv[1], unquote(kv[2].trim()));
   }
 
-  return { registries, repositories: parseRepositoryList(text) };
+  return { registries, repositories: [] };
 }
 
 /** Top-level `repositories = [ "s3://…", "https://…" ]` (multiline or inline). */

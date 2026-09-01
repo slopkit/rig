@@ -1,8 +1,6 @@
-# Ordered fallbacks for bare `name@tag` image pulls (anonymous HTTPS/S3 website).
-# repositories = [
-#   "https://kit-cache.example.com",
-#   "s3://my-kit-cache",
-# ]
+# Project-local named registries (layer flakes). Image repository URLs
+# live in the user-global config: $XDG_CONFIG_HOME/kit/config.toml
+# (see docs/kit.config.toml.example).
 
 # Local registry — layer flakes under ./layers (each has flake.nix)
 [registries.local]

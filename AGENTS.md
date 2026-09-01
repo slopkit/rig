@@ -59,8 +59,9 @@ layers, no devenv `profiles`. Agent toolchains live in session roots
 content-addressed NARs (`nars/<sha256>.nar`) plus business cards and a repo home
 page. The same layer version is stored **once** (dedup by `narHash`) and reused
 when multiple agents pull it. Push credentials come from the **secretspec SDK**
-(`scopes.s3`). Pull is anonymous. See `kit.toml` `repositories` for bare-name
-fallback.
+(`scopes.s3`). Pull is anonymous. Bare `name@tag` walks `repositories` in the
+user-global config (`$XDG_CONFIG_HOME/kit/config.toml`). See
+[`docs/kit.config.toml.example`](./docs/kit.config.toml.example).
 
 | Concern | Owner | Not allowed |
 |---|---|---|

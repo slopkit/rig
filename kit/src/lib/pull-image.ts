@@ -39,7 +39,7 @@ export function resolveImageName(raw: string, cfg: KitConfig, kind?: ImageKind):
   }
   if (candidates.length === 0) {
     throw new Error(
-      `image '${raw}' has no repository URL and kit.toml repositories is empty`,
+      `image '${raw}' has no repository URL and $XDG_CONFIG_HOME/kit/config.toml repositories is empty`,
     );
   }
   return candidates;

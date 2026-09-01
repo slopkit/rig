@@ -46,7 +46,7 @@ export function parseImageRef(raw: string, fallbackRepo?: string): ImageRef {
   assertSafeSegment("image name", body);
   if (!fallbackRepo) {
     throw new Error(
-      `image '${raw}' has no repository URL — pass s3://…/{agents|layers}/${body}@${tag} or configure repositories in kit.toml`,
+      `image '${raw}' has no repository URL — pass s3://…/{agents|layers}/${body}@${tag} or configure repositories in $XDG_CONFIG_HOME/kit/config.toml`,
     );
   }
   return { repo: fallbackRepo.replace(/\/$/, ""), kind: "agent", name: body, tag };

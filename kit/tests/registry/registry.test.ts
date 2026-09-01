@@ -12,6 +12,20 @@ import {
 } from "../../src/lib/registry.ts";
 
 const FIXTURE = join(tmpdir(), `kit-registry-test-${process.pid}`);
+const savedKitConfigDir = process.env.KIT_CONFIG_DIR;
+const savedKitUserConfig = process.env.KIT_USER_CONFIG;
+
+function isolateUserConfig(): void {
+  process.env.KIT_CONFIG_DIR = join(FIXTURE, "xdg-empty");
+  delete process.env.KIT_USER_CONFIG;
+}
+
+function restoreUserConfig(): void {
+  if (savedKitConfigDir === undefined) delete process.env.KIT_CONFIG_DIR;
+  else process.env.KIT_CONFIG_DIR = savedKitConfigDir;
+  if (savedKitUserConfig === undefined) delete process.env.KIT_USER_CONFIG;
+  else process.env.KIT_USER_CONFIG = savedKitUserConfig;
+}
 
 function writeToml(path: string, body: string): void {
   mkdirSync(join(path, ".."), { recursive: true });
@@ -48,8 +62,10 @@ describe("loadKitConfig", () => {
   beforeEach(() => {
     rmSync(FIXTURE, { recursive: true, force: true });
     mkdirSync(FIXTURE, { recursive: true });
+    isolateUserConfig();
   });
   afterEach(() => {
+    restoreUserConfig();
     rmSync(FIXTURE, { recursive: true, force: true });
   });
 
@@ -82,6 +98,7 @@ baseUrl = "https://layers.example/kit"
 describe("pullLayer", () => {
   beforeEach(() => {
     rmSync(FIXTURE, { recursive: true, force: true });
+    isolateUserConfig();
     mkdirSync(join(FIXTURE, "layers", "demo"), { recursive: true });
     writeFileSync(
       join(FIXTURE, "layers", "demo", "flake.nix"),
@@ -104,6 +121,7 @@ baseUrl = "${FIXTURE}/layers"
     );
   });
   afterEach(() => {
+    restoreUserConfig();
     rmSync(FIXTURE, { recursive: true, force: true });
   });
 

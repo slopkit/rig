@@ -22,7 +22,8 @@ Usage:
   kit list-agents              List agent compositions
   kit inspect <name>           Show layer or agent metadata
   kit stack <agent>            Print layer stack for an agent
-  kit pull <image|ref>         Pull NAR + card (s3://…/agents/name@tag) or layer flake-ref
+  kit pull <image|ref>         Pull NAR + card (s3://…/agents/name@tag) or layer flake-ref;
+                               bare name@tag walks ~/.config/kit/config.toml repositories
   kit publish <image>          Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
   kit card serve [--port N]    Preview repo / agent / layer business cards locally
   kit push <flake-dir> <ref>   Publish layer flake + lock to filesystem registry

@@ -1,0 +1,17 @@
+# User-global kit config
+#
+# Copy to:
+#   $XDG_CONFIG_HOME/kit/config.toml
+#   (default ~/.config/kit/config.toml)
+#
+# Overrides:
+#   KIT_CONFIG_DIR   — directory that contains this file (and runtime.json)
+#   KIT_USER_CONFIG  — exact path to this file
+#
+# Ordered fallbacks for bare `name@tag` image pulls (anonymous HTTPS / S3 website).
+# Tried in order until a card + NAR is found.
+
+repositories = [
+  "https://kit-cache.example.com",
+  "s3://my-kit-cache",
+]

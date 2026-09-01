@@ -11,10 +11,14 @@ import {
 } from "../../src/lib/registry.ts";
 
 const FIXTURE = join(tmpdir(), `kit-push-test-${process.pid}`);
+const savedKitConfigDir = process.env.KIT_CONFIG_DIR;
+const savedKitUserConfig = process.env.KIT_USER_CONFIG;
 
 describe("pushLayer", () => {
   beforeEach(() => {
     rmSync(FIXTURE, { recursive: true, force: true });
+    process.env.KIT_CONFIG_DIR = join(FIXTURE, "xdg-empty");
+    delete process.env.KIT_USER_CONFIG;
     mkdirSync(join(FIXTURE, "src", "mylayer"), { recursive: true });
     writeFileSync(
       join(FIXTURE, "src", "mylayer", "flake.nix"),
@@ -40,6 +44,10 @@ baseUrl = "${FIXTURE}/registry"
     );
   });
   afterEach(() => {
+    if (savedKitConfigDir === undefined) delete process.env.KIT_CONFIG_DIR;
+    else process.env.KIT_CONFIG_DIR = savedKitConfigDir;
+    if (savedKitUserConfig === undefined) delete process.env.KIT_USER_CONFIG;
+    else process.env.KIT_USER_CONFIG = savedKitUserConfig;
     rmSync(FIXTURE, { recursive: true, force: true });
   });
 

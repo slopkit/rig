@@ -62,7 +62,7 @@ describe("splitS3Repo / public URL", () => {
 });
 
 describe("parseRepositoryList", () => {
-  test("reads multiline array", () => {
+  test("reads multiline array from user-global config.toml", () => {
     const list = parseRepositoryList(`
 repositories = [
   "https://a.example",

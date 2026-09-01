@@ -49,6 +49,8 @@ bash scripts/run-unslop-sample.sh
 
 Image names include the repository URL. Publish uses [Bun.S3Client](https://bun.com/docs/runtime/s3) and **secretspec** (`scopes.s3` — never `process.env` for keys). Pull is anonymous HTTPS.
 
+Bare `name@tag` walks `repositories` in the **user-global** config (`$XDG_CONFIG_HOME/kit/config.toml`, default `~/.config/kit/config.toml`). Project `kit.toml` is only named registries. Example: [`docs/kit.config.toml.example`](./docs/kit.config.toml.example). Override the file with `KIT_USER_CONFIG` or the directory with `KIT_CONFIG_DIR`.
+
 ```bash
 # secrets in .env / keyring via secretspec (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, …)
 bun run kit -- publish s3://my-bucket/agents/unslop-sample@0.1.0
@@ -56,7 +58,7 @@ bun run kit -- publish s3://my-bucket/agents/unslop-sample@0.1.0
 
 # Shared layer NARs are stored once by sha256 (nars/<hash>.nar).
 bun run kit -- pull s3://my-bucket/agents/unslop-sample@0.1.0
-bun run kit -- pull unslop-sample@0.1.0   # walks kit.toml repositories
+bun run kit -- pull unslop-sample@0.1.0   # walks ~/.config/kit/config.toml repositories
 
 # Business cards + repo home (also uploaded on publish)
 bun run kit -- card serve --port 43191
@@ -124,8 +126,8 @@ Session processes run with `--clearenv`, so the host environment (tokens, agent 
 stays out of the sandbox. Set `KIT_BWRAP_KEEP_ENV=1` to keep it while debugging.
 
 Optional overrides: `KIT_RUNTIME_URL`, `KIT_RUNTIME_TOKEN`, `KIT_RUNTIME_INSECURE_TLS=0`,
-`KIT_CONFIG_DIR` / `XDG_CONFIG_HOME`, `KIT_BWRAP`, `KIT_BWRAP_KEEP_ENV`.
-Logs: `$XDG_CONFIG_HOME/kit/runtime.log`.
+`KIT_CONFIG_DIR` / `XDG_CONFIG_HOME` / `KIT_USER_CONFIG`, `KIT_BWRAP`, `KIT_BWRAP_KEEP_ENV`.
+Logs: `$XDG_CONFIG_HOME/kit/runtime.log`. User config: `$XDG_CONFIG_HOME/kit/config.toml`.
 
 ## Architecture
 

@@ -1,15 +1,12 @@
-# kit — named registries + S3 image repositories
+# kit — named registries (project-local)
 #
 # Image names include the repo URL:
 #   s3://my-bucket/agents/unslop-sample@1.0.0
 #   https://cache.example.com/layers/gitlab@latest
 #
-# Bare name@tag walks `repositories` in order (anonymous GET).
-#
-# repositories = [
-#   "https://kit-cache.example.com",
-#   "s3://my-kit-cache",
-# ]
+# Bare name@tag walks `repositories` in the user-global config
+# ($XDG_CONFIG_HOME/kit/config.toml or $KIT_CONFIG_DIR/config.toml).
+# See docs/kit.config.toml.example.
 #
 # Layer refs: registry/name@tag  (prefer name@latest; digests later)
 # Bare name@tag resolves against the `local` registry.
