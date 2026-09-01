@@ -1,5 +1,5 @@
 # Layer: DeepSeek provider for OpenCode (API key via secretspec).
-{ lib, ... }:
+{ lib, pkgs, ... }:
 {
   agent.layers.deepseek = {
     enable = lib.mkDefault false;
@@ -12,6 +12,8 @@
       ];
       fs.writeAllow = [ "/workspace" ];
     };
+    # OpenCode CLI on session PATH (kit shell / attach root).
+    packages = [ pkgs.opencode ];
     files."opencode.json" = {
       source = ./opencode.json;
       mergeable = false;

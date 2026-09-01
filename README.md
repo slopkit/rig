@@ -63,7 +63,9 @@ bun run kit -- sessions create --agent unslop-sample --name unslop \
 bun run kit -- sessions list
 
 # Enter the session root ($HOME=/home/agent, cwd /home/agent/workdir) via bubblewrap:
+# layer packages are on PATH (git, opencode, bash, … for unslop-sample).
 bun run kit -- shell unslop
+# inside: opencode --version && git --version
 
 # Attach opens a PTY in the same session root (not host checkout PATH):
 bun run kit -- attach unslop

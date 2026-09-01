@@ -198,6 +198,11 @@
             set -euo pipefail
             [ -e "$root/bin/bash" ] || [ -e "$root/usr/bin/bash" ]
             [ -e "$root/bin/python3" ] || [ -e "$root/usr/bin/python3" ]
+            [ -e "$root/bin/git" ] || [ -e "$root/usr/bin/git" ]
+            [ -e "$root/bin/ssh" ] || [ -e "$root/usr/bin/ssh" ]
+            [ -e "$root/bin/curl" ] || [ -e "$root/usr/bin/curl" ]
+            [ -e "$root/bin/jq" ] || [ -e "$root/usr/bin/jq" ]
+            [ -e "$root/bin/opencode" ] || [ -e "$root/usr/bin/opencode" ]
             touch "$out"
           '';
 

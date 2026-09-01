@@ -40,6 +40,7 @@ describe("nixEval (flake kitCatalog)", () => {
     ]);
     expect(catalog.layers.shell.packages.some((p) => p.includes("bash"))).toBe(true);
     expect(catalog.layers.git.packages.some((p) => p.includes("git"))).toBe(true);
+    expect(catalog.layers.deepseek.packages.some((p) => p.includes("opencode"))).toBe(true);
     expect(catalog.agents.devops.stack).toContain("git");
     expect(catalog.agents["github-skill-demo"]).toBeTruthy();
     expect(catalog.agents["unslop-sample"].stack).toContain("shell");
