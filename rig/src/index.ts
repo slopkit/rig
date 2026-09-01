@@ -62,8 +62,8 @@ Usage:
 
 Runtime defaults (local): RIG_RUNTIME_URL=https://127.0.0.1:7443,
   RIG_RUNTIME_TOKEN=dev, insecure TLS on for localhost.
-  Remote relay: RIG_RUNTIME_URL=https://relay.rig.slopkit.dev and RIG_RUNTIME_TOKEN,
-  or pass --supervisor https://relay.rig.slopkit.dev.
+  Remote relay: RIG_RUNTIME_URL=https://rig-runtime.slopkit.dev and RIG_RUNTIME_TOKEN,
+  or pass --supervisor https://rig-runtime.slopkit.dev.
   rig runtime start writes $XDG_CONFIG_HOME/rig/runtime.json for clients.
   session create starts a local runtime in the background if the supervisor is local.
 `;

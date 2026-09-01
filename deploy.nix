@@ -3,7 +3,7 @@
   app = {
     name = "slopkit-rig";
     type = "dockerfile";
-    domain = "relay.rig.slopkit.dev";
+    domain = "rig-runtime.slopkit.dev";
 
     env = {
       RIG_RUNTIME_PLAIN = "1";

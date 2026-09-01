@@ -13,4 +13,4 @@ deploy:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   environment:
     name: production
-    url: https://relay.rig.slopkit.dev
+    url: https://rig-runtime.slopkit.dev
