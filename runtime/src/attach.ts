@@ -3,12 +3,12 @@
  * Uses Bun's native PTY (`Bun.spawn({ terminal })`) and relays bytes over WebSocket.
  *
  * Env comes from (in order):
- * - `KIT_ATTACH_SHELL` / `KIT_ATTACH_PATH` overrides
+ * - `RIG_ATTACH_SHELL` / `RIG_ATTACH_PATH` (or `KIT_ATTACH_*`) overrides
  * - `.agent/runtime.json` from materialize (`path` = union of layer packages)
  * - fallback shell `/bin/bash` with host PATH
  */
 import { join } from "node:path";
-import { loadAgentSecretsSync } from "../../kit/src/lib/session-secrets.ts";
+import { loadAgentSecretsSync } from "../../rig/src/lib/session-secrets.ts";
 import type { SessionRecord } from "./backends/types.ts";
 import { bwrapEnterArgs } from "./bwrap.ts";
 import { bytesToUtf8 } from "./bytes.ts";
@@ -48,16 +48,18 @@ export async function resolveAttachRuntime(
   workspaceRoot = process.cwd(),
 ): Promise<AttachRuntime> {
   const fromEnvPath =
-    process.env.KIT_ATTACH_PATH && process.env.KIT_ATTACH_PATH.length > 0
-      ? process.env.KIT_ATTACH_PATH
+    (process.env.RIG_ATTACH_PATH || process.env.KIT_ATTACH_PATH) &&
+    (process.env.RIG_ATTACH_PATH || process.env.KIT_ATTACH_PATH)!.length > 0
+      ? (process.env.RIG_ATTACH_PATH || process.env.KIT_ATTACH_PATH)!
       : null;
   const runtime = await readRuntimeJson(workspaceRoot);
   const pathPrefix =
     fromEnvPath ??
     (typeof runtime.path === "string" && runtime.path.length > 0 ? runtime.path : null);
 
-  if (process.env.KIT_ATTACH_SHELL && process.env.KIT_ATTACH_SHELL.length > 0) {
-    return { shell: process.env.KIT_ATTACH_SHELL, pathPrefix };
+  const attachShell = process.env.RIG_ATTACH_SHELL || process.env.KIT_ATTACH_SHELL;
+  if (attachShell && attachShell.length > 0) {
+    return { shell: attachShell, pathPrefix };
   }
 
   if (pathPrefix) {
@@ -94,7 +96,7 @@ export function attachInfo(
     websocketPath: `/v1/sessions/${session.id}/attach/ws`,
     live,
     note: live
-      ? "Open websocketPath with ?access_token=<KIT_RUNTIME_TOKEN> (or Authorization on HTTP upgrade). " +
+      ? "Open websocketPath with ?access_token=<RIG_RUNTIME_TOKEN> (or Authorization on HTTP upgrade). " +
         "nix backend: host PTY shell; firecracker: guest PTY (when VMM is wired). " +
         (baseUrl ? `Base: ${baseUrl}` : "")
       : `Attach unavailable while session status is '${session.status}'`,
@@ -115,7 +117,7 @@ export async function openAttachPty(
   if (session.status === "stopped" || session.status === "suspended" || session.status === "failed") {
     sendText(
       ws,
-      `\r\n[kit-runtime] refuse attach: session status is '${session.status}'\r\n`,
+      `\r\n[rig-runtime] refuse attach: session status is '${session.status}'\r\n`,
     );
     try {
       ws.close(1008, `session ${session.status}`);
@@ -133,7 +135,7 @@ export async function openAttachPty(
 
   sendText(
     ws,
-    `\r\n[kit-runtime] attach ${session.name ?? session.id} ` +
+    `\r\n[rig-runtime] attach ${session.name ?? session.id} ` +
       `(agent=${session.agent} backend=${session.backend} shell=${shell}` +
       (pathPrefix ? ` path=${pathPrefix}` : "") +
       `)\r\n`,
@@ -148,7 +150,10 @@ export async function openAttachPty(
   }
   const sessionEnv = {
     SHELL: shell,
-    PS1: "kit> ",
+    PS1: "rig> ",
+    RIG_SESSION_ID: session.id,
+    RIG_SESSION_NAME: session.name ?? "",
+    RIG_AGENT: session.agent,
     KIT_SESSION_ID: session.id,
     KIT_SESSION_NAME: session.name ?? "",
     KIT_AGENT: session.agent,
@@ -168,7 +173,10 @@ export async function openAttachPty(
         clearEnv: true,
         env: {
           SHELL: shell,
-          PS1: "kit> ",
+          PS1: "rig> ",
+          RIG_SESSION_ID: session.id,
+          RIG_SESSION_NAME: session.name ?? "",
+          RIG_AGENT: session.agent,
           KIT_SESSION_ID: session.id,
           KIT_SESSION_NAME: session.name ?? "",
           KIT_AGENT: session.agent,
@@ -179,7 +187,7 @@ export async function openAttachPty(
       })
     : shellArgs;
 
-  const useNativePty = process.env.KIT_ATTACH_NO_TERMINAL !== "1";
+  const useNativePty = process.env.RIG_ATTACH_NO_TERMINAL !== "1" && process.env.KIT_ATTACH_NO_TERMINAL !== "1";
   const proc = Bun.spawn(command, {
     ...(useNativePty ? { terminal: { cols: 80, rows: 24 } } : {}),
     stdin: "pipe",
@@ -194,7 +202,7 @@ export async function openAttachPty(
   });
   procs.set(key, proc);
   ready.set(key, true);
-  sendText(ws, "[kit-runtime] pty ready\r\n");
+  sendText(ws, "[rig-runtime] pty ready\r\n");
 
   const pump = async (stream: ReadableStream<Uint8Array> | null) => {
     if (!stream) return;
@@ -219,7 +227,7 @@ export async function openAttachPty(
 
   void proc.exited.then((code) => {
     try {
-      sendText(ws, `\r\n[kit-runtime] shell exited (${code})\r\n`);
+      sendText(ws, `\r\n[rig-runtime] shell exited (${code})\r\n`);
       ws.close(1000, "shell exited");
     } catch {
       /* already closed */

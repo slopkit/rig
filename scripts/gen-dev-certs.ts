@@ -1,10 +1,10 @@
 /**
- * Generate a self-signed TLS cert pair for local kit runtime.
+ * Generate a self-signed TLS cert pair for local rig runtime.
  *
  * Usage:
  *   bun run scripts/gen-dev-certs.ts [--out DIR]
  *
- * Defaults to `.kit/certs/` under the monorepo root (or cwd).
+ * Defaults to `.rig/certs/` under the monorepo root (or cwd).
  */
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ import { generate } from "selfsigned";
 export type CertPaths = { cert: string; key: string; dir: string };
 
 export function defaultCertDir(root = process.cwd()): string {
-  return join(root, ".kit", "certs");
+  return join(root, ".rig", "certs");
 }
 
 export async function generateDevCerts(

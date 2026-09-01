@@ -9,6 +9,7 @@ agent-tools/
 .env.*
 !.env.example
 .kit/
+.rig/
 .kit-push.json
 .kit/tools/
 node_modules/

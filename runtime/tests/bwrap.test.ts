@@ -69,21 +69,29 @@ const session = {
 
 describe("bwrapEnterArgs", () => {
   let previousKitBwrap: string | undefined;
+  let previousRigBwrap: string | undefined;
   let previousKeepEnv: string | undefined;
+  let previousRigKeepEnv: string | undefined;
   let previousTerm: string | undefined;
 
   beforeEach(() => {
     previousKitBwrap = process.env.KIT_BWRAP;
+    previousRigBwrap = process.env.RIG_BWRAP;
     previousKeepEnv = process.env.KIT_BWRAP_KEEP_ENV;
+    previousRigKeepEnv = process.env.RIG_BWRAP_KEEP_ENV;
     previousTerm = process.env.TERM;
-    process.env.KIT_BWRAP = "/custom/bin/bwrap";
+    process.env.RIG_BWRAP = "/custom/bin/bwrap";
+    delete process.env.KIT_BWRAP;
     process.env.TERM = "xterm-kitty";
     delete process.env.KIT_BWRAP_KEEP_ENV;
+    delete process.env.RIG_BWRAP_KEEP_ENV;
   });
 
   afterEach(() => {
     restore("KIT_BWRAP", previousKitBwrap);
+    restore("RIG_BWRAP", previousRigBwrap);
     restore("KIT_BWRAP_KEEP_ENV", previousKeepEnv);
+    restore("RIG_BWRAP_KEEP_ENV", previousRigKeepEnv);
     restore("TERM", previousTerm);
   });
 
@@ -124,8 +132,8 @@ describe("bwrapEnterArgs", () => {
     expect(argv.slice(-2)).toEqual(["/bin/bash", "-i"]);
   });
 
-  test("KIT_BWRAP_KEEP_ENV=1 keeps the host environment for debugging", () => {
-    process.env.KIT_BWRAP_KEEP_ENV = "1";
+  test("RIG_BWRAP_KEEP_ENV=1 keeps the host environment for debugging", () => {
+    process.env.RIG_BWRAP_KEEP_ENV = "1";
 
     const argv = bwrapEnterArgs({ ...session, clearEnv: true });
 
@@ -133,12 +141,13 @@ describe("bwrapEnterArgs", () => {
     expect(argv).toEqual(["/custom/bin/bwrap", ...BINDS, "/bin/bash", "-i"]);
   });
 
-  test("resolveBwrap errors when KIT_BWRAP is unset and bwrap is not on PATH", () => {
+  test("resolveBwrap errors when RIG_BWRAP is unset and bwrap is not on PATH", () => {
     delete process.env.KIT_BWRAP;
+    delete process.env.RIG_BWRAP;
     const previousPath = process.env.PATH;
     process.env.PATH = "";
     try {
-      expect(() => resolveBwrap()).toThrow(/KIT_BWRAP/);
+      expect(() => resolveBwrap()).toThrow(/RIG_BWRAP/);
     } finally {
       restore("PATH", previousPath);
     }
@@ -147,9 +156,10 @@ describe("bwrapEnterArgs", () => {
   test("integration: enters a generated root with home content and script", () => {
     // beforeEach installs a fake binary for the argv tests; this one needs real bwrap.
     restore("KIT_BWRAP", previousKitBwrap);
+    restore("RIG_BWRAP", previousRigBwrap);
     restore("TERM", previousTerm);
-    const bwrap = process.env.KIT_BWRAP || Bun.which("bwrap");
-    const root = process.env.KIT_BWRAP_TEST_ROOT;
+    const bwrap = process.env.RIG_BWRAP || process.env.KIT_BWRAP || Bun.which("bwrap");
+    const root = process.env.RIG_BWRAP_TEST_ROOT || process.env.KIT_BWRAP_TEST_ROOT;
     if (!bwrap || !root) return;
 
     const home = mkdtempSync(join(tmpdir(), "kit-bwrap-home-"));

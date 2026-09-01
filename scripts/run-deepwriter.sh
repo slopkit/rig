@@ -9,7 +9,7 @@ AGENT_OUT="${AGENT_DIR:-$ROOT/.agent}"
 OPENCODE_BIN="${OPENCODE_BIN:-$ROOT/.kit/tools/node_modules/.bin/opencode}"
 
 echo "==> compose deepwriter (OpenCode harness)"
-bun run ./kit/src/index.ts compose deepwriter --harness opencode
+bun run ./rig/src/index.ts compose deepwriter --harness opencode
 
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "==> generating $ENV_FILE (demo SSH key; set DEEPSEEK_API_KEY yourself)"

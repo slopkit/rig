@@ -1,5 +1,5 @@
-import { evalCatalog } from "../../../kit/src/lib/nix-eval.ts";
-import { resolveAgentName } from "../../../kit/src/lib/resolve-agent.ts";
+import { evalCatalog } from "../../../rig/src/lib/nix-eval.ts";
+import { resolveAgentName } from "../../../rig/src/lib/resolve-agent.ts";
 import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
 import { applySandboxPolicy } from "../sandbox.ts";
 import { prepareSessionFs } from "../session-fs.ts";

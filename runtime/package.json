@@ -1,5 +1,5 @@
 {
-  "name": "@kit/runtime",
+  "name": "@slopkit/runtime",
   "version": "0.2.0",
   "private": true,
   "type": "module",

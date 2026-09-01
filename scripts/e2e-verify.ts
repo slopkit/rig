@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * End-to-end verification of kit v1 (excl. postponed hub / roadmap).
+ * End-to-end verification of SlopKit Rig (excl. postponed hub / roadmap).
  *
  * Proves: compose materialize → serve → sessions create/work → ACP →
  * attach PTY → suspend/resume → pull/push registry.
@@ -9,12 +9,12 @@
  */
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { serveRuntime, stopTestServe } from "../kit/src/lib/serve.ts";
+import { serveRuntime, stopTestServe } from "../rig/src/lib/serve.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const PORT = 19551;
 const TOKEN = "e2e-token";
-const CERT_DIR = join(ROOT, ".kit", "e2e-certs");
+const CERT_DIR = join(ROOT, ".rig", "e2e-certs");
 
 const failures: string[] = [];
 function check(name: string, ok: boolean, detail = ""): void {
@@ -26,13 +26,13 @@ function check(name: string, ok: boolean, detail = ""): void {
 }
 
 async function main(): Promise<void> {
-  console.log("kit e2e verify");
+  console.log("rig e2e verify");
   process.chdir(ROOT);
 
   // 1. Compose / materialize
   console.log("\n[1] compose devops");
   const compose = Bun.spawn(
-    ["bun", "run", "./kit/src/index.ts", "compose", "devops", "--harness", "opencode"],
+    ["bun", "run", "./rig/src/index.ts", "compose", "devops", "--harness", "opencode"],
     {
       cwd: ROOT,
       stdout: "pipe",
@@ -59,11 +59,11 @@ async function main(): Promise<void> {
 
   // 2. Registry pull
   console.log("\n[2] pull / push");
-  const cache = join(ROOT, ".kit", "e2e-cache");
+  const cache = join(ROOT, ".rig", "e2e-cache");
   rmSync(cache, { recursive: true, force: true });
   const pull = Bun.spawn(
-    ["bun", "run", "./kit/src/index.ts", "pull", "local/gitlab@latest"],
-    { cwd: ROOT, env: { ...process.env, KIT_CACHE_DIR: cache }, stdout: "pipe", stderr: "pipe" },
+    ["bun", "run", "./rig/src/index.ts", "pull", "local/gitlab@latest"],
+    { cwd: ROOT, env: { ...process.env, RIG_CACHE_DIR: cache }, stdout: "pipe", stderr: "pipe" },
   );
   const pullOut = (await new Response(pull.stdout).text()).trim();
   await pull.exited;
@@ -78,10 +78,10 @@ async function main(): Promise<void> {
   );
 
   const { mkdirSync, writeFileSync } = await import("node:fs");
-  const pushRegistry = join(ROOT, ".kit", "e2e-push-registry");
+  const pushRegistry = join(ROOT, ".rig", "e2e-push-registry");
   rmSync(pushRegistry, { recursive: true, force: true });
   mkdirSync(pushRegistry, { recursive: true });
-  const pushToml = join(ROOT, ".kit", "e2e-kit.toml");
+  const pushToml = join(ROOT, ".rig", "e2e-rig.toml");
   writeFileSync(
     pushToml,
     `[registries.local]\n[registries.local.layers]\nbaseUrl = "${pushRegistry}"\n`,
@@ -90,7 +90,7 @@ async function main(): Promise<void> {
     [
       "bun",
       "run",
-      "./kit/src/index.ts",
+      "./rig/src/index.ts",
       "push",
       "local/gitlab@latest",
       "./layers/gitlab",
@@ -99,7 +99,7 @@ async function main(): Promise<void> {
       cwd: ROOT,
       stdout: "pipe",
       stderr: "pipe",
-      env: { ...process.env, KIT_CONFIG: pushToml },
+      env: { ...process.env, RIG_CONFIG: pushToml },
     },
   );
   const pushOut = (await new Response(push.stdout).text()).trim();
@@ -120,9 +120,11 @@ async function main(): Promise<void> {
   );
 
   // 3. Serve runtime
-  console.log("\n[3] kit runtime start");
+  console.log("\n[3] rig runtime start");
   delete process.env.KIT_TLS_CERT;
+  delete process.env.RIG_TLS_CERT;
   delete process.env.KIT_TLS_KEY;
+  delete process.env.RIG_TLS_KEY;
   await serveRuntime({
     root: ROOT,
     port: PORT,
@@ -138,6 +140,9 @@ async function main(): Promise<void> {
 
   const env = {
     ...process.env,
+    RIG_RUNTIME_URL: `https://127.0.0.1:${PORT}`,
+    RIG_RUNTIME_TOKEN: TOKEN,
+    RIG_RUNTIME_INSECURE_TLS: "1",
     KIT_RUNTIME_URL: `https://127.0.0.1:${PORT}`,
     KIT_RUNTIME_TOKEN: TOKEN,
     KIT_RUNTIME_INSECURE_TLS: "1",
@@ -149,7 +154,7 @@ async function main(): Promise<void> {
     [
       "bun",
       "run",
-      "./kit/src/index.ts",
+      "./rig/src/index.ts",
       "sessions",
       "create",
       "--agent",
@@ -180,7 +185,7 @@ async function main(): Promise<void> {
       "bun",
       "-e",
       `
-      import { runtimeFromEnv } from "./kit/src/lib/runtime-client.ts";
+      import { runtimeFromEnv } from "./rig/src/lib/runtime-client.ts";
       const c = runtimeFromEnv();
       const r = await c.acp("e2e-demo", { jsonrpc:"2.0", id:1, method:"initialize", params:{} });
       console.log(JSON.stringify(r));
@@ -196,7 +201,7 @@ async function main(): Promise<void> {
     [
       "bun",
       "run",
-      "./kit/src/index.ts",
+      "./rig/src/index.ts",
       "attach",
       "e2e-demo",
       "--supervisor",
@@ -211,7 +216,7 @@ async function main(): Promise<void> {
   check("attach PTY", attach.exitCode === 0 && attachOut.includes("E2E_ATTACH_OK"), attachOut.slice(-200));
 
   const sus = Bun.spawn(
-    ["bun", "run", "./kit/src/index.ts", "sessions", "suspend", "e2e-demo"],
+    ["bun", "run", "./rig/src/index.ts", "sessions", "suspend", "e2e-demo"],
     { cwd: ROOT, env, stdout: "pipe", stderr: "pipe" },
   );
   const susOut = await new Response(sus.stdout).text();
@@ -219,7 +224,7 @@ async function main(): Promise<void> {
   check("suspend idle", sus.exitCode === 0 && susOut.includes('"idle"'));
 
   const res = Bun.spawn(
-    ["bun", "run", "./kit/src/index.ts", "sessions", "resume", "e2e-demo"],
+    ["bun", "run", "./rig/src/index.ts", "sessions", "resume", "e2e-demo"],
     { cwd: ROOT, env, stdout: "pipe", stderr: "pipe" },
   );
   const resOut = await new Response(res.stdout).text();

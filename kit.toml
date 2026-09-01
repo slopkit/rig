@@ -1,8 +1,0 @@
-# Project-local named registries (layer flakes). Image repository URLs
-# live in the user-global config: $XDG_CONFIG_HOME/kit/config.toml
-# (see docs/kit.config.toml.example).
-
-# Local registry — layer flakes under ./layers (each has flake.nix)
-[registries.local]
-[registries.local.layers]
-baseUrl = "./layers"

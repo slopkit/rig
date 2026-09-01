@@ -1,5 +1,5 @@
 /**
- * Minimal ACP (Agent Client Protocol) JSON-RPC bridge for kit runtime.
+ * Minimal ACP (Agent Client Protocol) JSON-RPC bridge for the rig runtime.
  * Full remote ACP transport is still evolving; this supervisor endpoint
  * accepts JSON-RPC over HTTPS so editors/CI can talk to a session.
  *
@@ -64,7 +64,7 @@ function createAcpServer(bridge: AcpBridgeInternal, session: SessionRecord): JSO
       promptCapabilities: { image: false, audio: false, embeddedContext: true },
     },
     agentInfo: {
-      name: "kit-runtime",
+      name: "rig-runtime",
       version: "0.1.0",
       sessionId: session.id,
       agent: session.agent,
@@ -84,7 +84,7 @@ function createAcpServer(bridge: AcpBridgeInternal, session: SessionRecord): JSO
         sessionUpdate: "agent_message_chunk",
         content: {
           type: "text",
-          text: `[kit-runtime/${session.backend}] session ${session.name ?? session.id} ready for agent '${session.agent}'.`,
+          text: `[rig-runtime/${session.backend}] session ${session.name ?? session.id} ready for agent '${session.agent}'.`,
         },
       });
     }
@@ -119,7 +119,7 @@ function createAcpServer(bridge: AcpBridgeInternal, session: SessionRecord): JSO
       sessionUpdate: "agent_message_chunk",
       content: {
         type: "text",
-        text: "[kit-runtime] prompt accepted (harness bridge stub — no model yet).",
+        text: "[rig-runtime] prompt accepted (harness bridge stub — no model yet).",
       },
     });
     return {

@@ -1,4 +1,4 @@
-# AGENTS.md — architectural choices for kit
+# AGENTS.md — architectural choices for SlopKit Rig
 
 Guidance for humans and coding agents working in this repository.
 Product decisions that constrain implementation live here. **Accepted
@@ -12,22 +12,22 @@ This system is **at least three products**. Keep boundaries clear — do not con
 
 | Project | Responsibility | Talks to |
 |---|---|---|
-| **`kit` (CLI)** | Author, inspect, compose, pull/push layers & agents; local `compose` / materialize; talk to registries and to a running runtime | registries, **runtime** API, local Nix/devenv |
+| **`rig` (CLI)** | Author, inspect, compose, pull/push layers & agents; local `compose` / materialize; talk to registries and to a running runtime | registries, **runtime** API, local Nix/devenv |
 | **`runtime`** | Supervisor + session lifecycle + backends (`firecracker`, `nix`, …); TLS API; ACP bridge; attach PTY; sandbox enforcement; suspend/resume | Firecracker/KVM or nix; clients via API |
 | **`hub` (website)** | Browse/search/publish agents & layers; docs; install one-liners; human-facing registry UX | registry backend / artifacts |
 
-Shared **definitions** (Nix modules, example `layers/`, `agents/`, SecretSpec fragments) are inputs consumed by `kit` and baked/run by `runtime` — not a fourth product, but a shared package of schemas/modules.
+Shared **definitions** (Nix modules, example `layers/`, `agents/`, SecretSpec fragments) are inputs consumed by `rig` and baked/run by `runtime` — not a fourth product, but a shared package of schemas/modules.
 
 ```
-kit compose/pull/push  ──►  named registries  ◄──  hub (browse/publish UX)
+rig compose/pull/push  ──►  named registries  ◄──  hub (browse/publish UX)
          │                         │
          └────────►  runtime API (sessions, attach, ACP)
 ```
 
-- **Remote layer fetch** is core for **`kit`** (registry client) from day one (does not require hub).
+- **Remote layer fetch** is core for **`rig`** (registry client) from day one (does not require hub).
 - **Hub** is a **first-class product** but **postponed**: scaffold at `hub/` with [`hub/AGENTS.md`](./hub/AGENTS.md); design draft + roadmap item — do not implement the website in current foundation work.
-- **`kit` does not embed the supervisor**; it calls **runtime** over TLS + API token (local runtime optional for debug).
-- **Hub does not run agents**; when built, it browses/publishes registry UX and points install flows at `kit`.
+- **`rig` does not embed the supervisor**; it calls **runtime** over TLS + API token (local runtime optional for debug).
+- **Hub does not run agents**; when built, it browses/publishes registry UX and points install flows at `rig`.
 
 ## Product shape (cross-cutting)
 
@@ -35,14 +35,14 @@ kit compose/pull/push  ──►  named registries  ◄──  hub (browse/publi
 - **Nix is the source of truth**; OCI images are an optional export of the same build.
 - **Named registries** may expose nix binary-cache and/or OCI transports under one name.
 - **ACP** is the streaming API for editors/CI (full agentic context). **AG-UI** is deferred (roadmap).
-- **`kit attach`** targets a **runtime** session’s harness UI (incl. remote).
+- **`rig attach`** targets a **runtime** session’s harness UI (incl. remote).
 - Active harnesses: **OpenCode** and **Claude Code**. Each is a module under `modules/harness/` that generates its own config from native skills, hooks, and models. Add a harness by adding a module — do not special-case tools in `materialize.nix`.
 
 ## Nix builds — do not reimplement in TypeScript
 
 We use **Nix for evaluation and materialization on purpose**. Nix is good at
 reproducible composition, dependency closure, and store-backed builds. That is
-not an implementation detail of `kit` — it is an architectural constraint.
+not an implementation detail of `rig` — it is an architectural constraint.
 
 **Flake architecture (ADR):** layers and agents are **standalone flakes** with a fixed
 `kitLayers` / `kitAgent` output contract; the kit engine flake owns `lib.evalKit` /
@@ -52,11 +52,11 @@ Compose via `nix build <agent-flake>#default -o .agent` — not impure `--argstr
 
 **Root devenv (ADR):** repo-root devenv / direnv is **monorepo DX only** — no agent
 layers, no devenv `profiles`. Agent toolchains live in session roots
-(`kit compose` → `kit shell` / `kit attach`). See
+(`rig compose` → `rig shell` / `rig attach`). See
 [`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md).
 
-**S3 image repos:** `kit publish s3://bucket[/prefix]/{agents|layers}/name@tag` or
-`kit push repo.slopkit.dev/<name>:latest` (optional path; otherwise cwd is searched for
+**S3 image repos:** `rig publish s3://bucket[/prefix]/{agents|layers}/name@tag` or
+`rig push repo.slopkit.dev/<name>:latest` (optional path; otherwise cwd is searched for
 agent/layer config) uploads content-addressed NARs (`nars/<sha256>.nar`) plus business cards and a repo home
 page. HTTPS image refs **are** the card URLs (`https://host/agents/<name>@<tag>`).
 Cards, `card.json`, and avatars live under that `@` key — there is no `/name/tag/`
@@ -64,22 +64,22 @@ path. `s3://…/agents/name@tag` stays the S3 identity; its public website URL i
 same `@` object. The same layer version is stored **once** (dedup by `narHash`) and
 reused when multiple agents pull it. Push credentials come from the
 **secretspec SDK** (`scopes.s3`). Pull is anonymous. Bare `name@tag` walks
-`repositories` in the user-global config (`$XDG_CONFIG_HOME/kit/config.toml`). See
-[`docs/kit.config.toml.example`](./docs/kit.config.toml.example).
+`repositories` in the user-global config (`$XDG_CONFIG_HOME/rig/config.toml`). See
+[`docs/rig.config.toml.example`](./docs/rig.config.toml.example).
 
 | Concern | Owner | Not allowed |
 |---|---|---|
-| Read layer/agent declarations (`depends`, skills, MCP, sandbox, files, hooks, secretspec, stack) | **`nix eval`** via kit flake `lib.evalKit` (wrapper: `kit/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix`; scanning a workspace tree as the API |
-| Compose + materialize `.agent/` (merged files, sandbox policy, native skills, `mcp.json`, secretspec extends, stack metadata, **all** harness configs) | **Nix derivation** via kit flake `lib.materializeAgent` / agent flake `packages.default` | Reimplementing merge/build in TypeScript; **copying store outputs with Bun/Node**; Bun-fetched skills; hand-written `opencode.json` in layers |
-| Registry pull/push (**flake refs + locks**), runtime HTTP/ACP/attach CLI | **`kit` (Bun)** | Embedding a second composition engine; injecting absolute cache dirs into materialize; treating registry pull as a source-tree copy for builds |
+| Read layer/agent declarations (`depends`, skills, MCP, sandbox, files, hooks, secretspec, stack) | **`nix eval`** via engine flake `lib.evalKit` (wrapper: `rig/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix`; scanning a workspace tree as the API |
+| Compose + materialize `.agent/` (merged files, sandbox policy, native skills, `mcp.json`, secretspec extends, stack metadata, **all** harness configs) | **Nix derivation** via engine flake `lib.materializeAgent` / agent flake `packages.default` | Reimplementing merge/build in TypeScript; **copying store outputs with Bun/Node**; Bun-fetched skills; hand-written `opencode.json` in layers |
+| Registry pull/push (**flake refs + locks**), runtime HTTP/ACP/attach CLI | **`rig` (Bun)** | Embedding a second composition engine; injecting absolute cache dirs into materialize; treating registry pull as a source-tree copy for builds |
 
 Rules for agents and humans:
 
-1. **One eval path** — every feature that needs Nix module data goes through kit flake `lib.evalKit` (wrapper: `kit/src/lib/nix-eval.ts` → `nix eval .#kitCatalog`). Do not add a second parser.
-2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), extend the kit flake / agent flake. `kit compose` runs `nix build <agent-flake>#default -o <dir>`; it must **not** `cp` from the nix store into a hand-made tree.
+1. **One eval path** — every feature that needs Nix module data goes through the engine flake `lib.evalKit` (wrapper: `rig/src/lib/nix-eval.ts` → `nix eval .#kitCatalog`). Do not add a second parser.
+2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), extend the engine flake / agent flake. `rig compose` runs `nix build <agent-flake>#default -o <dir>`; it must **not** `cp` from the nix store into a hand-made tree.
 3. **Thin CLI** — TypeScript may orchestrate (args, registries as flake refs, `nix build`/`nix eval`, talking to **runtime**). It must not become the place where layer merge semantics live or where build products are reconstituted.
 4. **Why** — one composition semantics (module system + flakes), cacheable builds, local and remote layers/agents interchangeable, no drift between devenv and materialize, no fragile text munging of Nix.
-5. **Nix-only tests** — composition/materialize must be proven by flake `checks` (`bun run test:nix` → `nix flake check`). Those checks must not depend on `kit/` or `runtime/` Bun trees.
+5. **Nix-only tests** — composition/materialize must be proven by flake `checks` (`bun run test:nix` → `nix flake check`). Those checks must not depend on `rig/` or `runtime/` Bun trees.
 
 When tempted to “just parse the nix in TS,” “merge files in the CLI,” or “copy the store path into `.agent` with Bun,” stop and extend the Nix side instead.
 
@@ -88,7 +88,7 @@ When tempted to “just parse the nix in TS,” “merge files in the CLI,” or
 Prefer a **monorepo** with three project roots (shared modules alongside):
 
 ```
-kit/                 # CLI (Bun) — this plan’s primary focus first
+rig/                 # CLI (Bun) — compose, pull/push, materialize, talk to runtime
 runtime/             # supervisor + backends (separate package/process)
 hub/                 # website (postponed; scaffold + hub/AGENTS.md)
 modules/ agent layers agents/   # shared Nix definitions + examples
@@ -96,7 +96,7 @@ docs/adr/            # accepted Architecture Decision Records
 docs/superpowers/    # specs, plans, research, roadmap
 ```
 
-Do not put supervisor code under `kit/`. Do not put hub UI under `runtime/`.
+Do not put supervisor code under `rig/`. Do not put hub UI under `runtime/`.
 
 ## Runtime backends (split; pluggable)
 
@@ -114,14 +114,14 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 
 ## Runtime version (supervisor contract)
 
-`GET /healthz` and `kit runtime status` report `{ ok, service, version }` — **not** a capabilities list. Kit starts or recycles a background supervisor when that `version` does not match this checkout (`runtime/package.json` → `RUNTIME_VERSION` in `runtime/src/version.ts`). A mismatch prints `kit: background runtime version … ≠ … — restarting it`.
+`GET /healthz` and `rig runtime status` report `{ ok, service, version }` — **not** a capabilities list. Rig starts or recycles a background supervisor when that `version` does not match this checkout (`runtime/package.json` → `RUNTIME_VERSION` in `runtime/src/version.ts`). A mismatch prints `rig: background runtime version … ≠ … — restarting it`.
 
 **When the supervisor HTTP/API/attach contract changes, bump `runtime/package.json` `version`.** That is how already-running background processes get replaced. Do not reintroduce capability negotiation.
 
 ## Sessions
 
 - Sessions have a stable **id** and an optional unique **name**.
-- Names are first-class addresses: `kit attach review-mr-42`, API `/v1/sessions/by-name/review-mr-42`, etc.
+- Names are first-class addresses: `rig attach review-mr-42`, API `/v1/sessions/by-name/review-mr-42`, etc.
 - **Create may include initial work** in one request (no create-then-message round trip required):
 
   `POST /v1/sessions { name?, agent, backend, work?: { prompt | event }, … }`
@@ -133,14 +133,14 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 
 On `sessions create`, the runtime prepares a per-session volume tree and records mounts on the session:
 
-- **On disk:** `$KIT_DATA_DIR/sessions/<id>/home` (persisted `$HOME`), `workdir/` (clone/persistent kinds), `root-path` (Nix store path of the devenv-evaluated root), `meta.json`.
+- **On disk:** `$RIG_DATA_DIR/sessions/<id>/home` (persisted `$HOME`), `workdir/` (clone/persistent kinds), `root-path` (Nix store path of the devenv-evaluated root), `meta.json`.
 - **Inside the root** (bubblewrap today; Firecracker guest later): `/` = devenv-evaluated env; `$HOME=/home/agent` with materialized agent files at the home root (no `.agent` wrapper); cwd `/home/agent/workdir` (bind of host path, clone, or persistent volume).
-- **Workdir kinds:** `host` (bind host path), `clone` (`url` + optional `ref`), `persistent` (named dir under `$KIT_DATA_DIR/workdirs/<name>`). Default if omitted: `{ kind: "persistent", name: "<session-id>" }`. CLI: `--workdir-host`, `--workdir-clone`, `--workdir-persistent`, `--workdir-ref` (clone only). Clone URLs and refs are argv for `git`, so the runtime rejects leading `-`, restricts transports to `http(s)`, `ssh`, `git`, `git+ssh`, `file` (or scp-like `[user@]host:path`), and passes `--` before positionals.
-- **`kit shell <session>`** — requires an existing session; enters its root/home/workdir locally via the same `bwrapEnterArgs` mounts as the runtime (interactive `/bin/bash -i`). Refused for `stopped` / `failed` / `suspended` sessions, matching attach.
-- **`kit attach <session>`** — PTY spawn uses the **same session root** this milestone (not host `$SHELL` / checkout `.agent` PATH). `KIT_ATTACH_SHELL` remains a debug escape hatch only.
-- **Enter helper:** `KIT_BWRAP` overrides the bubblewrap binary; otherwise `bwrap` on PATH is used. Layer processes (MCP, etc.) start inside the same root.
-- **Environment isolation:** `bwrapEnterArgs` passes `--clearenv` by default, so `kit shell`, attach and session processes see only `HOME`, `PATH`, `TERM` and explicitly declared variables (MCP `env` arrives via `--setenv`) — host tokens and agent sockets never cross into the session. `KIT_BWRAP_KEEP_ENV=1` keeps the host environment for debugging.
-- **Layer processes:** MCP servers spawn detached inside the session root. A server that exits non-zero is logged (`[kit-runtime] MCP server '<name>' … exited with code N`) and dropped — it never fails an already-created session. Restart is not implemented.
+- **Workdir kinds:** `host` (bind host path), `clone` (`url` + optional `ref`), `persistent` (named dir under `$RIG_DATA_DIR/workdirs/<name>`). Default if omitted: `{ kind: "persistent", name: "<session-id>" }`. CLI: `--workdir-host`, `--workdir-clone`, `--workdir-persistent`, `--workdir-ref` (clone only). Clone URLs and refs are argv for `git`, so the runtime rejects leading `-`, restricts transports to `http(s)`, `ssh`, `git`, `git+ssh`, `file` (or scp-like `[user@]host:path`), and passes `--` before positionals.
+- **`rig shell <session>`** — requires an existing session; enters its root/home/workdir locally via the same `bwrapEnterArgs` mounts as the runtime (interactive `/bin/bash -i`). Refused for `stopped` / `failed` / `suspended` sessions, matching attach.
+- **`rig attach <session>`** — PTY spawn uses the **same session root** this milestone (not host `$SHELL` / checkout `.agent` PATH). `RIG_ATTACH_SHELL` remains a debug escape hatch only.
+- **Enter helper:** `RIG_BWRAP` overrides the bubblewrap binary; otherwise `bwrap` on PATH is used. Layer processes (MCP, etc.) start inside the same root.
+- **Environment isolation:** `bwrapEnterArgs` passes `--clearenv` by default, so `rig shell`, attach and session processes see only `HOME`, `PATH`, `TERM` and explicitly declared variables (MCP `env` arrives via `--setenv`) — host tokens and agent sockets never cross into the session. `RIG_BWRAP_KEEP_ENV=1` keeps the host environment for debugging.
+- **Layer processes:** MCP servers spawn detached inside the session root. A server that exits non-zero is logged (`[rig-runtime] MCP server '<name>' … exited with code N`) and dropped — it never fails an already-created session. Restart is not implemented.
 - **Root packages:** every agent flake exposes a `root` package (`lib.sessionRootAgent`), re-exported by the umbrella flake as `agents-<name>-root`. The runtime `nix` backend builds `agents-<name>` and `agents-<name>-root` for any agent, so a missing `root` output breaks session create for that agent.
 
 Spec: [`docs/superpowers/specs/2026-08-31-kit-shell-session-root-design.md`](./docs/superpowers/specs/2026-08-31-kit-shell-session-root-design.md).
@@ -155,7 +155,7 @@ Root devenv must not reintroduce agent profiles — [`2026-09-01-root-devenv-dx-
 
 An agent implementation may expose:
 
-- **`tty`** — interactive harness terminal (primary for `kit attach`).
+- **`tty`** — interactive harness terminal (primary for `rig attach`).
 - **`web`** — browser UI for the harness/session.
 
 Both should be possible. **Roadmap (not v1):** when only web is running, TTY attach shows the web URL; when only TTY is available, the web surface shows a **web shell**. v1 may ship whichever surface the agent provides without the cross-fallback.
@@ -199,12 +199,12 @@ Easy on clusters without KVM; **must not** claim Firecracker-style RAM suspend. 
 (1) supervisor on KVM nodes, (2) Kata `kata-fc`, (3) firecracker-containerd.
 Details in `docs/superpowers/roadmap.md`.
 
-## Remote `kit attach`
+## Remote `rig attach`
 
-`kit attach <name|id>` must work from a **remote machine**, not only localhost.
+`rig attach <name|id>` must work from a **remote machine**, not only localhost.
 
 - Supervisor exposes an authenticated **attach endpoint** (WebSocket or SSH gateway) that relays a **PTY** to the session’s harness UI (inside the session root via bwrap on `nix`, guest on `firecracker`).
-- CLI: `kit attach review-mr-42 --supervisor https://workers.example.com` (API token over TLS).
+- CLI: `rig attach review-mr-42 --supervisor https://workers.example.com` (API token over TLS).
 - ACP remains the structured stream for editors/CI; attach remains the **interactive harness** path (TTY; web per agent — see Sessions).
 
 ## Layers (capability model)
@@ -249,7 +249,7 @@ Each harness is a Nix module in [`modules/harness/`](./modules/harness/) that re
 | **opencode** | `.config/opencode/skills`, `.agents/skills` | models → `opencode.json`; hooks → `harness/opencode/opencode-kit-hooks.js` |
 | **claude** | `.claude/skills` | hooks → `.claude/settings.json` |
 
-Materialize applies **all** of them. `packages.opencode` is an alias of `default`. `kit compose --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
+Materialize applies **all** of them. `packages.opencode` is an alias of `default`. `rig compose --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
 
 Cursor, Windsurf, Pi, Codex — add a module when needed (`docs/superpowers/roadmap.md`).
 
@@ -277,7 +277,7 @@ sandbox = {
   ];
   fs.writeAllow = [
     "/workspace"
-    "/tmp/kit-*"
+    "/tmp/rig-*"
   ];
 };
 ```
@@ -295,11 +295,11 @@ Each **harness module** maps them into vendor files (OpenCode plugin, Claude `se
 
 ### Capabilities
 
-`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `kit attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` + `python311` on `packages` (and documents `languages.python` via `mkIf` in `layers/shell/devenv.nix`).
+`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` + `python311` on `packages` (and documents `languages.python` via `mkIf` in `layers/shell/devenv.nix`).
 
 ### Remote layers (v1 — core)
 
-Fetching layers from a **named registry** is required from day one (not deferred). Registry entries are **flake refs + locks** (`flake-ref.json` with `url` and `narHash` / rev). `kit pull` caches the ref; it does not feed directory copies into materialize. Local paths and remote flakes compose identically as flake inputs. Hub UI may come later; **registry client + flake lock cache** are in v1.
+Fetching layers from a **named registry** is required from day one (not deferred). Registry entries are **flake refs + locks** (`flake-ref.json` with `url` and `narHash` / rev). `rig pull` caches the ref; it does not feed directory copies into materialize. Local paths and remote flakes compose identically as flake inputs. Hub UI may come later; **registry client + flake lock cache** are in v1.
 
 ## Secrets
 

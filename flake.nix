@@ -124,8 +124,8 @@
             text = ''
               set -euo pipefail
               cd "${./.}"
-              image="''${KIT_IMAGE:-s3://''${KIT_S3_BUCKET:?set KIT_S3_BUCKET or KIT_IMAGE}/agents/${name}@''${KIT_TAG:-latest}}"
-              exec bun run ./kit/src/index.ts publish "$image"
+              image="''${RIG_IMAGE:-''${KIT_IMAGE:-s3://''${RIG_S3_BUCKET:-''${KIT_S3_BUCKET:?set RIG_S3_BUCKET or RIG_IMAGE}}/agents/${name}@''${RIG_TAG:-''${KIT_TAG:-latest}}}}"
+              exec bun run ./rig/src/index.ts publish "$image"
             '';
           };
         in
@@ -315,7 +315,7 @@
             { inherit devops; }
             ''
               set -euo pipefail
-              if grep -R "kit/src\|runtime/src\|bun.lock" "$devops" 2>/dev/null; then
+              if grep -R "rig/src\|runtime/src\|bun.lock" "$devops" 2>/dev/null; then
                 echo "agent output references Bun tree" >&2
                 exit 1
               fi

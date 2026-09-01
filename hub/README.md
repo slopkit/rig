@@ -1,6 +1,6 @@
 # Hub
 
-Third product in this monorepo: the **kit registry website**.
+Third product in this monorepo: the **SlopKit Rig registry website**.
 
 **Status: postponed** — directory scaffold only. See [`AGENTS.md`](./AGENTS.md) for purpose and boundaries.
 

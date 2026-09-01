@@ -1,17 +1,16 @@
 /** Set when the sandbox should keep the host environment for debugging. */
 export function bwrapKeepHostEnv(): boolean {
-  return process.env.KIT_BWRAP_KEEP_ENV === "1";
+  return process.env.RIG_BWRAP_KEEP_ENV === "1" || process.env.KIT_BWRAP_KEEP_ENV === "1";
 }
 
-/** Host bubblewrap binary (`KIT_BWRAP` or `bwrap` on PATH). */
+/** Host bubblewrap binary (`RIG_BWRAP` / `KIT_BWRAP` or `bwrap` on PATH). */
 export function resolveBwrap(): string {
-  if (process.env.KIT_BWRAP && process.env.KIT_BWRAP.length > 0) {
-    return process.env.KIT_BWRAP;
-  }
+  const override = process.env.RIG_BWRAP || process.env.KIT_BWRAP;
+  if (override && override.length > 0) return override;
   const found = Bun.which("bwrap");
   if (found) return found;
   throw new Error(
-    'bubblewrap (bwrap) is not on PATH — install it (devenv includes pkgs.bubblewrap) or set KIT_BWRAP=/path/to/bwrap',
+    "bubblewrap (bwrap) is not on PATH — install it (devenv includes pkgs.bubblewrap) or set RIG_BWRAP=/path/to/bwrap",
   );
 }
 
@@ -24,7 +23,7 @@ export function bwrapEnterArgs(opts: {
    * Drop the host environment (`--clearenv`) and hand the sandbox only
    * HOME/PATH/TERM plus `env`. On by default so host secrets — API tokens, SSH
    * agent sockets, CI credentials — never reach agent processes. Override for
-   * one call with `false`, or globally with `KIT_BWRAP_KEEP_ENV=1`.
+   * one call with `false`, or globally with `RIG_BWRAP_KEEP_ENV=1`.
    */
   clearEnv?: boolean;
   /** Extra variables to set inside the sandbox (values are literal). */

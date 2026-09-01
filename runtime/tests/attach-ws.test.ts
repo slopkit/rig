@@ -39,10 +39,13 @@ printf '/home/agent\\n/home/agent/workdir\\n'
     chmodSync(fakeBwrap, 0o755);
     const previousPath = process.env.PATH;
     const previousBwrap = process.env.KIT_BWRAP;
+    const previousRigBwrap = process.env.RIG_BWRAP;
     process.env.PATH = `${binDir}:${previousPath ?? ""}`;
-    // Pin the stub: an ambient KIT_BWRAP would otherwise run real bubblewrap.
-    process.env.KIT_BWRAP = fakeBwrap;
+    // Pin the stub: an ambient RIG_BWRAP would otherwise run real bubblewrap.
+    process.env.RIG_BWRAP = fakeBwrap;
+    delete process.env.KIT_BWRAP;
     process.env.KIT_ATTACH_NO_TERMINAL = "1";
+    process.env.RIG_ATTACH_NO_TERMINAL = "1";
     process.env.KIT_TEST_HOME = homeDir;
     process.env.KIT_TEST_WORKDIR = workdirHostPath;
 
@@ -136,11 +139,11 @@ printf '/home/agent\\n/home/agent/workdir\\n'
         const text = String(ev.data);
         chunks.push(text);
         const all = chunks.join("");
-        if (!sent && all.includes("[kit-runtime] pty ready")) {
+        if (!sent && all.includes("[rig-runtime] pty ready")) {
           sent = true;
           ws.send("echo $HOME; pwd; test -f $HOME/stack.json; exit\n");
         }
-        if (all.includes("[kit-runtime] shell exited")) {
+        if (all.includes("[rig-runtime] shell exited")) {
           clearTimeout(t);
           resolve();
         }
@@ -161,7 +164,7 @@ printf '/home/agent\\n/home/agent/workdir\\n'
     const all = chunks.join("");
     expect(all).toContain("/home/agent");
     expect(all).toContain("/home/agent/workdir");
-    expect(all).toContain("[kit-runtime] shell exited (0)");
+    expect(all).toContain("[rig-runtime] shell exited (0)");
     try {
       ws.close();
     } catch {
@@ -172,7 +175,10 @@ printf '/home/agent\\n/home/agent/workdir\\n'
     else process.env.PATH = previousPath;
     if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
     else process.env.KIT_BWRAP = previousBwrap;
+    if (previousRigBwrap === undefined) delete process.env.RIG_BWRAP;
+    else process.env.RIG_BWRAP = previousRigBwrap;
     delete process.env.KIT_ATTACH_NO_TERMINAL;
+    delete process.env.RIG_ATTACH_NO_TERMINAL;
     delete process.env.KIT_TEST_HOME;
     delete process.env.KIT_TEST_WORKDIR;
     rmSync(DIR, { recursive: true, force: true });

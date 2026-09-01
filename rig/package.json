@@ -1,0 +1,19 @@
+{
+  "name": "@slopkit/rig",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "rig": "./src/index.ts"
+  },
+  "scripts": {
+    "rig": "bun run ./src/index.ts",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "gray-matter": "^4.0.3",
+    "secretspec": "^0.20.0",
+    "smol-toml": "^1.8.0",
+    "wait-on": "^9.1.0"
+  }
+}

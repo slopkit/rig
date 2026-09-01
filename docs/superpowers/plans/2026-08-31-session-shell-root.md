@@ -472,9 +472,9 @@ case "devenv": {
 - [ ] **Step 4: Manual smoke (document in commit)**
 
 ```bash
-bun run kit -- compose unslop-sample
-bun run kit -- sessions create --agent unslop-sample --name unslop --workdir-host "$PWD"
-bun run kit -- shell unslop   # should show HOME=/home/agent
+bun run rig -- compose unslop-sample
+bun run rig -- sessions create --agent unslop-sample --name unslop --workdir-host "$PWD"
+bun run rig -- shell unslop   # should show HOME=/home/agent
 ```
 
 - [ ] **Step 5: Commit + push**

@@ -6,7 +6,7 @@ import { registerRoutes } from "./routes/index.ts";
 
 /** Shared deps used by the default app export (avoid orphan singletons). */
 const defaultDeps: RuntimeDeps = {
-  token: process.env.KIT_RUNTIME_TOKEN ?? "",
+  token: process.env.RIG_RUNTIME_TOKEN ?? process.env.KIT_RUNTIME_TOKEN ?? "",
   store: new SessionStore(),
   acp: createAcpBridge(),
 };
@@ -23,7 +23,7 @@ export function createRuntimeApp(opts?: {
   };
 
   return new Elysia({
-    name: "kit-runtime",
+    name: "rig-runtime",
     // PTY attach stays open while idle between keystrokes
     websocket: { idleTimeout: 0 },
   })

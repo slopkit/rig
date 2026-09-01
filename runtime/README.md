@@ -1,9 +1,9 @@
 # runtime
 
-Supervisor and execution backends for kit agents (`firecracker`, `nix`, …).
+Supervisor and execution backends for SlopKit Rig agents (`firecracker`, `nix`, …).
 
 - **Elysia** HTTPS API — sessions, attach WebSocket PTY, ACP JSON-RPC
-- Does **not** live inside the `kit` CLI — `kit` is a client
+- Does **not** live inside the `rig` CLI — `rig` is a client
 
 ### Source layout
 
@@ -21,15 +21,15 @@ runtime/src/
 
 ```bash
 # From monorepo root — preferred (background)
-bun run kit -- runtime start
-# Foreground: bun run kit -- runtime start --foreground
+bun run rig -- runtime start
+# Foreground: bun run rig -- runtime start --foreground
 
 # Or generate certs + run runtime package directly
 bun run scripts/gen-dev-certs.ts
-export KIT_TLS_CERT=.kit/certs/dev.crt
-export KIT_TLS_KEY=.kit/certs/dev.key
-export KIT_RUNTIME_TOKEN=dev
-export KIT_RUNTIME_PORT=7443
+export RIG_TLS_CERT=.rig/certs/dev.crt
+export RIG_TLS_KEY=.rig/certs/dev.key
+export RIG_RUNTIME_TOKEN=dev
+export RIG_RUNTIME_PORT=7443
 bun run runtime
 ```
 
@@ -48,17 +48,17 @@ bun run runtime
 | GET | `/v1/sessions/:id/attach/ws` | **WebSocket PTY** (`?access_token=` or Bearer) |
 | POST | `/v1/sessions/:id/acp` | ACP JSON-RPC (`initialize`, `session/new`, `session/prompt`, …) |
 
-## kit client
+## rig client
 
 ```bash
-export KIT_RUNTIME_URL=https://127.0.0.1:7443
-export KIT_RUNTIME_TOKEN=dev
-export KIT_RUNTIME_INSECURE_TLS=1
+export RIG_RUNTIME_URL=https://127.0.0.1:7443
+export RIG_RUNTIME_TOKEN=dev
+export RIG_RUNTIME_INSECURE_TLS=1
 
-bun run kit -- sessions create --agent devops --prompt "review"   # name: devops, then devops-alpha, …
-bun run kit -- sessions list
-bun run kit -- attach review-mr-42                    # interactive TTY
-bun run kit -- attach review-mr-42 --script "uname -a"  # non-interactive
+bun run rig -- sessions create --agent devops --prompt "review"   # name: devops, then devops-alpha, …
+bun run rig -- sessions list
+bun run rig -- attach review-mr-42                    # interactive TTY
+bun run rig -- attach review-mr-42 --script "uname -a"  # non-interactive
 ```
 
 See root `AGENTS.md`.

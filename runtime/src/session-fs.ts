@@ -27,12 +27,16 @@ export type SessionFsLayout = {
   metaFile: string;
 };
 
+/** Session data dir (`$RIG_DATA_DIR` / `$KIT_DATA_DIR`, else `$XDG_DATA_HOME/rig`). */
 export function kitDataDir(): string {
-  if (process.env.KIT_DATA_DIR) return process.env.KIT_DATA_DIR;
+  const override = process.env.RIG_DATA_DIR || process.env.KIT_DATA_DIR;
+  if (override) return override;
   const xdg = process.env.XDG_DATA_HOME;
-  if (xdg) return join(xdg, "kit");
-  return join(homedir(), ".local", "share", "kit");
+  if (xdg) return join(xdg, "rig");
+  return join(homedir(), ".local", "share", "rig");
 }
+
+export const rigDataDir = kitDataDir;
 
 export function sessionFsLayout(sessionId: string): SessionFsLayout {
   const sessionDir = join(kitDataDir(), "sessions", sessionId);

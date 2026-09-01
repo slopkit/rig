@@ -26,9 +26,9 @@ let
   });
 in
 {
-  # Project devenv: monorepo DX only (Bun, git, kit CLI).
+  # Project devenv: monorepo DX only (Bun, git, rig CLI).
   # ADR: docs/adr/2026-09-01-root-devenv-dx-only-adr.md
-  # Agent environments: kit compose + kit shell / attach — not devenv profiles.
+  # Agent environments: rig compose + rig shell / attach — not devenv profiles.
   packages = [
     pkgs.git
     pkgs.nodejs_22
@@ -39,19 +39,24 @@ in
   languages.javascript.bun.enable = true;
   languages.javascript.bun.package = bun;
 
-  # Run the checkout sources. `${./kit/src/index.ts}` would copy *only* that
+  # Run the checkout sources. `${./rig/src/index.ts}` would copy *only* that
   # file into the Nix store, and Bun then fails on `./lib/root.ts`.
+  scripts.rig.exec = ''
+    exec bun run "$DEVENV_ROOT/rig/src/index.ts" "$@"
+  '';
   scripts.kit.exec = ''
-    exec bun run "$DEVENV_ROOT/kit/src/index.ts" "$@"
+    exec bun run "$DEVENV_ROOT/rig/src/index.ts" "$@"
   '';
   scripts.agentfile.exec = ''
-    exec bun run "$DEVENV_ROOT/kit/src/index.ts" "$@"
+    exec bun run "$DEVENV_ROOT/rig/src/index.ts" "$@"
   '';
 
   enterShell = ''
+    export RIG_ROOT="$DEVENV_ROOT"
     export KIT_ROOT="$DEVENV_ROOT"
     export AGENTFILE_ROOT="$DEVENV_ROOT"
     ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+      export RIG_BWRAP="${lib.getExe pkgs.bubblewrap}"
       export KIT_BWRAP="${lib.getExe pkgs.bubblewrap}"
     ''}
   '';

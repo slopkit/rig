@@ -9,11 +9,11 @@ Status key: **deferred** = planned later; **unlocked** = options under considera
 
 ## Projects & delivery
 
-Three products: **`kit`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website). See root `AGENTS.md`.
+Three products: **`rig`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website). See root `AGENTS.md`.
 
 | Project | Focus | Notes |
 |---|---|---|
-| **kit** | Compose, pull/push, registry client, materialize, call runtime | Active — implement now |
+| **rig** | Compose, pull/push, registry client, materialize, call runtime | Active — implement now |
 | **runtime** | Sessions, TLS API, backends, attach/ACP | Active — separate package/process |
 | **hub** | Browse/search/publish UX | **Postponed** — scaffold only (`hub/`); see below |
 
@@ -26,14 +26,14 @@ Do **not** build the Next.js (or other) app until this item is promoted off the 
 
 - [ ] Hub website — browse/search agents & layers, docs, install one-liners.
 - [ ] Hub implementation plan under `docs/superpowers/plans/`.
-- [ ] Align hub catalog model with kit registry client entry shape.
+- [ ] Align hub catalog model with the rig registry client entry shape.
 - [ ] Registry backend we host (auth, ACLs, publish) if not only Cachix/GHCR.
 - [ ] Signing & provenance — sigstore/cosign; nix sig keys.
 - [ ] Mirror / multi-registry sync.
 
-## Registry (kit client)
+## Registry (rig client)
 
-**kit:** registry **client** — named registries, pull/cache (nix and/or OCI). Remote layer fetch from day one (independent of hub UI).
+**rig:** registry **client** — named registries, pull/cache (nix and/or OCI). Remote layer fetch from day one (independent of hub UI).
 
 ## Harness adapters
 

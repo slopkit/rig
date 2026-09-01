@@ -117,7 +117,7 @@ describe("handlers/health", () => {
   test("healthz payload", () => {
     expect(healthz()).toEqual({
       ok: true,
-      service: "kit-runtime",
+      service: "rig-runtime",
       version: RUNTIME_VERSION,
     });
   });

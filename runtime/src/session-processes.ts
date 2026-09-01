@@ -71,7 +71,7 @@ export async function startSessionProcesses(
         // die silently either.
         if (code !== 0) {
           console.error(
-            `[kit-runtime] MCP server '${name}' for session ${session.id} ` +
+            `[rig-runtime] MCP server '${name}' for session ${session.id} ` +
               `exited with code ${code}`,
           );
         }

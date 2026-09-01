@@ -1,10 +1,10 @@
 /**
- * kit runtime — TLS HTTP supervisor entrypoint (Elysia).
+ * rig runtime — TLS HTTP supervisor entrypoint (Elysia).
  *
  * Env:
- *   KIT_RUNTIME_TOKEN  — Bearer token (required)
- *   KIT_RUNTIME_PORT   — default 7443
- *   KIT_TLS_CERT / KIT_TLS_KEY — PEM paths (required for listen)
+ *   RIG_RUNTIME_TOKEN / KIT_RUNTIME_TOKEN  — Bearer token (required)
+ *   RIG_RUNTIME_PORT / KIT_RUNTIME_PORT    — default 7443
+ *   RIG_TLS_CERT / KIT_TLS_CERT, RIG_TLS_KEY / KIT_TLS_KEY — PEM paths
  *
  * Layout:
  *   app.ts              — createRuntimeApp()
@@ -18,22 +18,30 @@ import { extractAccessToken } from "./auth.ts";
 export { createRuntimeApp, store, acpBridge };
 export { extractAccessToken };
 
-const token = process.env.KIT_RUNTIME_TOKEN || "";
-const port = Number(process.env.KIT_RUNTIME_PORT || "7443");
-const certPath = process.env.KIT_TLS_CERT;
-const keyPath = process.env.KIT_TLS_KEY;
+function envFirst(...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = process.env[key];
+    if (value && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+const token = envFirst("RIG_RUNTIME_TOKEN", "KIT_RUNTIME_TOKEN") || "";
+const port = Number(envFirst("RIG_RUNTIME_PORT", "KIT_RUNTIME_PORT") || "7443");
+const certPath = envFirst("RIG_TLS_CERT", "KIT_TLS_CERT");
+const keyPath = envFirst("RIG_TLS_KEY", "KIT_TLS_KEY");
 
 if (import.meta.main) {
   if (!certPath || !keyPath) {
     console.error(
-      "KIT_TLS_CERT and KIT_TLS_KEY are required (TLS is mandatory). For local dev:\n" +
-        "  openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/kit-key.pem -out /tmp/kit-cert.pem -days 365 -subj /CN=localhost\n" +
-        "  KIT_TLS_CERT=/tmp/kit-cert.pem KIT_TLS_KEY=/tmp/kit-key.pem KIT_RUNTIME_TOKEN=dev bun run runtime/src/server.ts",
+      "RIG_TLS_CERT and RIG_TLS_KEY are required (TLS is mandatory). For local dev:\n" +
+        "  openssl req -x509 -newkey rsa:2048 -nodes -keyout /tmp/rig-key.pem -out /tmp/rig-cert.pem -days 365 -subj /CN=localhost\n" +
+        "  RIG_TLS_CERT=/tmp/rig-cert.pem RIG_TLS_KEY=/tmp/rig-key.pem RIG_RUNTIME_TOKEN=dev bun run runtime/src/server.ts",
     );
     process.exit(1);
   }
   if (!token) {
-    console.error("KIT_RUNTIME_TOKEN is required");
+    console.error("RIG_RUNTIME_TOKEN is required");
     process.exit(1);
   }
 
@@ -46,5 +54,5 @@ if (import.meta.main) {
     },
   });
 
-  console.log(`kit runtime listening on https://127.0.0.1:${app.server?.port ?? port}`);
+  console.log(`rig runtime listening on https://127.0.0.1:${app.server?.port ?? port}`);
 }

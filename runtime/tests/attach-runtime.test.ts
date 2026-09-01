@@ -153,7 +153,7 @@ printf '/home/agent\\n/home/agent/workdir\\n'
       expect(output).toContain(`shell=${debugShell}`);
       expect(output).toContain("/home/agent");
       expect(output).toContain("/home/agent/workdir");
-      expect(output).toContain("[kit-runtime] shell exited (0)");
+      expect(output).toContain("[rig-runtime] shell exited (0)");
     } finally {
       if (previousShell === undefined) delete process.env.KIT_ATTACH_SHELL;
       else process.env.KIT_ATTACH_SHELL = previousShell;

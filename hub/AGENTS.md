@@ -12,14 +12,14 @@ then write an implementation plan under `docs/superpowers/plans/`.
 
 ## Purpose
 
-**Hub** is the human-facing **registry website** for kit: browse, search, and publish
-agents and layers; show docs and install one-liners (`kit pull …`).
+**Hub** is the human-facing **registry website** for SlopKit Rig: browse, search, and publish
+agents and layers; show docs and install one-liners (`rig pull …`).
 
 It is a **first-class product**, peer to:
 
 | Sibling | Path | Role |
 |---|---|---|
-| **kit** | [`../kit/`](../kit/) | CLI — compose, pull/push, materialize, call runtime |
+| **rig** | [`../rig/`](../rig/) | CLI — compose, pull/push, materialize, call runtime |
 | **runtime** | [`../runtime/`](../runtime/) | Supervisor + backends — sessions, TLS API, ACP, attach |
 
 Hub is **not** the CLI and **not** the supervisor.
@@ -29,25 +29,25 @@ Hub is **not** the CLI and **not** the supervisor.
 - Catalog UX for layers and agents (name, description, tags, stack, refs).
 - Search and detail pages with **install one-liners**.
 - Publish entry points (CLI-first is fine initially; web publish later).
-- Talk to **registry indexes / artifact metadata** (same conceptual catalog `kit` pulls from).
+- Talk to **registry indexes / artifact metadata** (same conceptual catalog `rig` pulls from).
 
 ## What hub does not do
 
-- Run agent sessions or attach to harness UIs (that is **runtime** + **`kit attach`**).
+- Run agent sessions or attach to harness UIs (that is **runtime** + **`rig attach`**).
 - Embed Firecracker, Nix builds, or the supervisor process.
-- Live inside the `kit` binary or under `runtime/`.
+- Live inside the `rig` binary or under `runtime/`.
 - Replace the registry transport — hub is UX (+ optional index), not the only way to pull.
 
 ## Boundaries
 
 ```
-authors ──kit push──► named registry ◄──kit pull── consumers
+authors ──rig push──► named registry ◄──rig pull── consumers
                          ▲
                          │ index / metadata (later)
                        hub (browse / search / install copy)
 ```
 
-- Do not put hub UI under `kit/` or `runtime/`.
+- Do not put hub UI under `rig/` or `runtime/`.
 - Do not put supervisor or CLI logic under `hub/`.
 - Shared Nix definitions stay in repo-root `modules/`, `layers/`, `agents/`.
 
@@ -56,6 +56,6 @@ authors ──kit push──► named registry ◄──kit pull── consumers
 1. Confirm or revise the hub design spec.
 2. Write `docs/superpowers/plans/…-hub-….md`.
 3. Scaffold the real web app here (likely Next.js — see design doc).
-4. Keep kit registry client and hub catalog models aligned over time.
+4. Keep the rig registry client and hub catalog models aligned over time.
 
-Until then: leave this tree minimal; prefer kit + runtime work.
+Until then: leave this tree minimal; prefer rig + runtime work.

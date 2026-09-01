@@ -1,0 +1,17 @@
+# User-global SlopKit Rig config
+#
+# Copy to:
+#   $XDG_CONFIG_HOME/rig/config.toml
+#   (default ~/.config/rig/config.toml)
+#
+# Overrides:
+#   RIG_CONFIG_DIR   — directory that contains this file (and runtime.json)
+#   RIG_USER_CONFIG  — exact path to this file
+#
+# Ordered fallbacks for bare `name@tag` image pulls (anonymous HTTPS / S3 website).
+# Tried in order until a card + NAR is found.
+
+repositories = [
+  "https://repo.slopkit.dev",
+  "s3://my-rig-cache",
+]

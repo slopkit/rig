@@ -18,7 +18,7 @@ export function requireBearer(req: Request, expectedToken: string): Response | n
   const match = /^Bearer\s+(.+)$/i.exec(header);
   const token = match?.[1]?.trim();
   if (!expectedToken) {
-    return new Response(JSON.stringify({ error: "server misconfigured: missing KIT_RUNTIME_TOKEN" }), {
+    return new Response(JSON.stringify({ error: "server misconfigured: missing RIG_RUNTIME_TOKEN" }), {
       status: 500,
       headers: { "content-type": "application/json" },
     });
@@ -53,7 +53,7 @@ export function bearerGuard(
   return {
     error:
       unauthorized.status === 500
-        ? "server misconfigured: missing KIT_RUNTIME_TOKEN"
+        ? "server misconfigured: missing RIG_RUNTIME_TOKEN"
         : "unauthorized",
   };
 }
