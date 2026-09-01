@@ -23,7 +23,7 @@ Usage:
   kit list-agents              List agent compositions
   kit inspect <name>           Show layer or agent metadata
   kit stack <agent>            Print layer stack for an agent
-  kit pull <image|ref>         Pull NAR + card (https://…/agents/name/tag/ or s3://…/name@tag) or layer flake-ref;
+  kit pull <image|ref>         Pull NAR + card (https://…/agents/name@tag or s3://…/name@tag) or layer flake-ref;
                                bare name@tag walks ~/.config/kit/config.toml repositories
   kit publish <image>          Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
   kit card serve [--port N]    Preview repo / agent / layer business cards locally
@@ -179,7 +179,9 @@ async function main(): Promise<void> {
           const url = new URL(req.url);
           let path = url.pathname === "/" ? "/index.html" : url.pathname;
           if (path.endsWith("/")) path = `${path}index.html`;
-          const file = Bun.file(join(outDir, decodeURIComponent(path)));
+          const decoded = decodeURIComponent(path);
+          let file = Bun.file(join(outDir, decoded));
+          if (!(await file.exists())) file = Bun.file(join(outDir, decoded, "index.html"));
           if (await file.exists()) return new Response(file);
           return new Response("not found", { status: 404 });
         },

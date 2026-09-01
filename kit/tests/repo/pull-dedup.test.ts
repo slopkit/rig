@@ -61,13 +61,13 @@ describe("pull layer dedup", () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
       downloads.push(url);
-      if (url.includes("/agents/alpha/") && url.endsWith("card.json")) {
+      if (url.includes("/agents/alpha@") && url.endsWith("card.json")) {
         return new Response(JSON.stringify(card("alpha", [
           { name: "git", narHash: gitHash },
           { name: "shell", narHash: shellHash },
         ])));
       }
-      if (url.includes("/agents/beta/") && url.endsWith("card.json")) {
+      if (url.includes("/agents/beta@") && url.endsWith("card.json")) {
         return new Response(JSON.stringify(card("beta", [
           { name: "git", narHash: gitHash },
         ])));

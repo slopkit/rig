@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   formatImageRef,
-  imageAliasKey,
+  objectPrefix,
   parseImageRef,
   publicObjectUrl,
   splitS3Repo,
@@ -86,7 +86,7 @@ describe("parseImageRef", () => {
     });
   });
 
-  test("still parses the legacy https @ image ref", () => {
+  test("parses https @ image ref", () => {
     expect(parseImageRef("https://repo.slopkit.dev/agents/deepwriter@latest")).toEqual({
       repo: "https://repo.slopkit.dev",
       kind: "agent",
@@ -95,9 +95,9 @@ describe("parseImageRef", () => {
     });
   });
 
-  test("round-trips https format as the website path", () => {
+  test("round-trips https format as the @ URL", () => {
     const ref = parseImageRef("https://repo.slopkit.dev/agents/deepwriter@latest");
-    expect(formatImageRef(ref)).toBe("https://repo.slopkit.dev/agents/deepwriter/latest/");
+    expect(formatImageRef(ref)).toBe("https://repo.slopkit.dev/agents/deepwriter@latest");
   });
 });
 
@@ -121,14 +121,14 @@ describe("splitS3Repo / public URL", () => {
     );
   });
 
-  test("custom-domain public URL is origin + key, not the @ image ref", () => {
-    expect(
-      publicObjectUrl("https://repo.slopkit.dev", "agents/deepwriter/latest/index.html"),
-    ).toBe("https://repo.slopkit.dev/agents/deepwriter/latest/index.html");
+  test("custom-domain public URL is origin + key", () => {
+    expect(publicObjectUrl("https://repo.slopkit.dev", "agents/deepwriter@latest")).toBe(
+      "https://repo.slopkit.dev/agents/deepwriter@latest",
+    );
   });
 });
 
-describe("websiteUrl / imageAliasKey", () => {
+describe("websiteUrl / objectPrefix", () => {
   const ref = {
     repo: "https://repo.slopkit.dev",
     kind: "agent" as const,
@@ -136,29 +136,22 @@ describe("websiteUrl / imageAliasKey", () => {
     tag: "latest",
   };
 
-  test("website URL is the slash path that serves index.html", () => {
-    expect(websiteUrl(ref)).toBe("https://repo.slopkit.dev/agents/deepwriter/latest/");
-  });
-
-  test("website URL for an s3 repo uses the public object host", () => {
-    expect(
-      websiteUrl({ repo: "s3://my-bucket/kit", kind: "layer", name: "base", tag: "v1" }),
-    ).toBe("https://my-bucket.s3.amazonaws.com/kit/layers/base/v1/");
-  });
-
-  test("image alias key is the @ path browsers request from formatImageRef", () => {
-    expect(imageAliasKey(ref)).toBe("agents/deepwriter@latest");
-    expect(imageAliasKey({ repo: "s3://b/p", kind: "layer", name: "base", tag: "v1" })).toBe(
+  test("object prefix is agents/name@tag, not a slash directory", () => {
+    expect(objectPrefix(ref)).toBe("agents/deepwriter@latest");
+    expect(objectPrefix({ repo: "s3://b/p", kind: "layer", name: "base", tag: "v1" })).toBe(
       "p/layers/base@v1",
     );
   });
 
-  test("https image ref is the website URL, not the @ alias", () => {
+  test("website URL is the @ image ref", () => {
+    expect(websiteUrl(ref)).toBe("https://repo.slopkit.dev/agents/deepwriter@latest");
     expect(formatImageRef(ref)).toBe(websiteUrl(ref));
-    expect(formatImageRef(ref)).toBe("https://repo.slopkit.dev/agents/deepwriter/latest/");
-    expect(publicObjectUrl(ref.repo, imageAliasKey(ref))).toBe(
-      "https://repo.slopkit.dev/agents/deepwriter@latest",
-    );
+  });
+
+  test("website URL for an s3 repo uses the public @ key", () => {
+    expect(
+      websiteUrl({ repo: "s3://my-bucket/kit", kind: "layer", name: "base", tag: "v1" }),
+    ).toBe("https://my-bucket.s3.amazonaws.com/kit/layers/base@v1");
   });
 });
 
@@ -178,28 +171,28 @@ describe("formatPublishLine", () => {
   test("prints one URL when the https image ref is the website path", () => {
     expect(
       formatPublishLine({
-        website: "https://repo.slopkit.dev/agents/deepwriter/latest/",
-        image: "https://repo.slopkit.dev/agents/deepwriter/latest/",
+        website: "https://repo.slopkit.dev/agents/deepwriter@latest",
+        image: "https://repo.slopkit.dev/agents/deepwriter@latest",
         narHash: "sha256-abc",
         uploadedNar: true,
         layersPublished: ["base"],
       }),
     ).toBe(
-      "published https://repo.slopkit.dev/agents/deepwriter/latest/ narHash=sha256-abc nar=uploaded layers=base",
+      "published https://repo.slopkit.dev/agents/deepwriter@latest narHash=sha256-abc nar=uploaded layers=base",
     );
   });
 
   test("prints image= when the s3 identity differs from the website", () => {
     expect(
       formatPublishLine({
-        website: "https://my-bucket.s3.amazonaws.com/agents/deepwriter/latest/",
+        website: "https://my-bucket.s3.amazonaws.com/agents/deepwriter@latest",
         image: "s3://my-bucket/agents/deepwriter@latest",
         narHash: "sha256-abc",
         uploadedNar: false,
         layersPublished: [],
       }),
     ).toBe(
-      "published https://my-bucket.s3.amazonaws.com/agents/deepwriter/latest/ image=s3://my-bucket/agents/deepwriter@latest narHash=sha256-abc nar=deduped layers=(none new)",
+      "published https://my-bucket.s3.amazonaws.com/agents/deepwriter@latest image=s3://my-bucket/agents/deepwriter@latest narHash=sha256-abc nar=deduped layers=(none new)",
     );
   });
 });

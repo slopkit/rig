@@ -7,9 +7,8 @@ import {
   type CardSecret,
   type CardVersion,
 } from "./card.ts";
-import { formatImageRef, publicObjectUrl, type ImageRef } from "./image-ref.ts";
+import { formatImageRef, objectPrefix, publicObjectUrl, websiteUrl, type ImageRef } from "./image-ref.ts";
 import { avatarFile } from "./avatar.ts";
-import { objectPrefix } from "./image-ref.ts";
 import type { NixAgent, NixCatalog, NixLayer } from "./nix-eval.ts";
 
 export function parseSecretspecSecrets(text: string): CardSecret[] {
@@ -122,12 +121,11 @@ export function buildAgentCard(opts: {
 
 export function layerRef(repo: string, name: string, tag: string, narHash: string): CardLayerRef {
   const image = formatImageRef({ repo, kind: "layer", name, tag });
-  const prefix = objectPrefix({ repo, kind: "layer", name, tag });
   return {
     name,
     tag,
     image,
-    cardUrl: publicObjectUrl(repo, `${prefix}/index.html`),
+    cardUrl: websiteUrl({ repo, kind: "layer", name, tag }),
     narHash,
   };
 }

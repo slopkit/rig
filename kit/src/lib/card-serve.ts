@@ -31,7 +31,7 @@ export async function generateLocalCards(
     });
     card.avatarUrl = avatarFile(root, name).file;
     for (const dep of card.layers) {
-      dep.cardUrl = `../../../layers/${dep.name}/${tag}/`;
+      dep.cardUrl = `../../layers/${dep.name}@${tag}`;
     }
     writeArtifact(outDir, "layers", name, tag, card, root);
     upsertCatalogEntry(catalog, {
@@ -40,7 +40,7 @@ export async function generateLocalCards(
       latest: tag,
       description: layer.description,
       image: card.image,
-      avatarUrl: `layers/${name}/${tag}/${avatarFile(root, name).file}`,
+      avatarUrl: `layers/${name}@${tag}/${avatarFile(root, name).file}`,
       sizeBytes: card.sizeBytes,
       pulls: card.pulls,
       versions: card.versions,
@@ -67,7 +67,7 @@ export async function generateLocalCards(
     });
     card.avatarUrl = avatarFile(root, name).file;
     for (const dep of card.layers) {
-      dep.cardUrl = `../../../layers/${dep.name}/${tag}/`;
+      dep.cardUrl = `../../layers/${dep.name}@${tag}`;
     }
     writeArtifact(outDir, "agents", name, tag, card, root);
     upsertCatalogEntry(catalog, {
@@ -76,7 +76,7 @@ export async function generateLocalCards(
       latest: tag,
       description: agent.description,
       image: card.image,
-      avatarUrl: `agents/${name}/${tag}/${avatarFile(root, name).file}`,
+      avatarUrl: `agents/${name}@${tag}/${avatarFile(root, name).file}`,
       sizeBytes: card.sizeBytes,
       pulls: card.pulls,
       versions: card.versions,
@@ -98,7 +98,7 @@ function writeArtifact(
   card: ArtifactCard,
   root: string,
 ): void {
-  const dir = join(outDir, kindDir, name, tag);
+  const dir = join(outDir, kindDir, `${name}@${tag}`);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "card.json"), JSON.stringify(card, null, 2));
   writeFileSync(join(dir, "index.html"), renderArtifactCard(card));

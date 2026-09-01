@@ -30,7 +30,7 @@ function withHttps(repo: string): string {
   throw new Error(`image repo must be s3:// or https:// (got '${repo}')`);
 }
 
-/** Parse `s3://…/agents/name@tag`, `https://…/agents/name/tag/`, `host/name:tag`, or `name@tag`. */
+/** Parse `s3://…/agents/name@tag`, `https://…/agents/name@tag`, `host/name:tag`, or `name@tag`. */
 export function parseImageRef(
   raw: string,
   fallbackRepo?: string,
@@ -120,7 +120,6 @@ export function parseImageRef(
 }
 
 export function formatImageRef(ref: ImageRef): string {
-  if (/^https?:\/\//i.test(ref.repo)) return websiteUrl(ref);
   const kindDir = ref.kind === "agent" ? "agents" : "layers";
   return `${ref.repo.replace(/\/$/, "")}/${kindDir}/${ref.name}@${ref.tag}`;
 }
@@ -129,20 +128,12 @@ export function objectPrefix(ref: Pick<ImageRef, "repo" | "kind" | "name" | "tag
   const { bucketPrefix } = splitS3Repo(ref.repo);
   const kindDir = ref.kind === "agent" ? "agents" : "layers";
   const base = bucketPrefix ? `${bucketPrefix}/` : "";
-  return `${base}${kindDir}/${ref.name}/${ref.tag}`;
-}
-
-/** Browser URL for the card (`…/agents/name/tag/`). Same string as `formatImageRef` for https repos. */
-export function websiteUrl(ref: Pick<ImageRef, "repo" | "kind" | "name" | "tag">): string {
-  return publicObjectUrl(ref.repo, `${objectPrefix(ref)}/index.html`).replace(/index\.html$/, "");
-}
-
-/** Legacy `@` object key (`agents/name@tag`) so old printed image refs still open in a browser. */
-export function imageAliasKey(ref: Pick<ImageRef, "repo" | "kind" | "name" | "tag">): string {
-  const { bucketPrefix } = splitS3Repo(ref.repo);
-  const kindDir = ref.kind === "agent" ? "agents" : "layers";
-  const base = bucketPrefix ? `${bucketPrefix}/` : "";
   return `${base}${kindDir}/${ref.name}@${ref.tag}`;
+}
+
+/** Browser URL for the card. Same string as `formatImageRef` for https repos. */
+export function websiteUrl(ref: Pick<ImageRef, "repo" | "kind" | "name" | "tag">): string {
+  return publicObjectUrl(ref.repo, objectPrefix(ref));
 }
 
 export function catalogKey(repo: string): string {

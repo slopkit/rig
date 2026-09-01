@@ -14,7 +14,6 @@ import { renderArtifactCard, renderRepoHome } from "./card-html.ts";
 import {
   catalogKey,
   formatImageRef,
-  imageAliasKey,
   objectPrefix,
   parseImageRef,
   repoIndexKey,
@@ -29,7 +28,7 @@ import { loadS3Credentials } from "./secretspec-s3.ts";
 import { s3ClientForRepo } from "./s3-repo.ts";
 
 export type PublishResult = {
-  /** Kit image identity. For https repos this is the website path (`…/agents/name/tag/`). */
+  /** Kit image identity (`https://host/agents/name@tag` or `s3://…/agents/name@tag`). */
   image: string;
   /** Browser URL for the card. Equal to `image` when the repo is https. */
   website: string;
@@ -79,8 +78,7 @@ async function writeCardObjects(
   const prefix = objectPrefix(ref);
   const html = renderArtifactCard(card);
   await s3Write(client, `${prefix}/card.json`, JSON.stringify(card, null, 2), "application/json");
-  await s3Write(client, `${prefix}/index.html`, html, "text/html; charset=utf-8");
-  await s3Write(client, imageAliasKey(ref), html, "text/html; charset=utf-8");
+  await s3Write(client, prefix, html, "text/html; charset=utf-8");
   const avatar = avatarFile(root, ref.name);
   await s3Write(client, `${prefix}/${avatar.file}`, avatar.bytes, avatar.type);
   if (ref.tag === "latest" || ref.tag) {
@@ -88,8 +86,7 @@ async function writeCardObjects(
     const latestPrefix = objectPrefix(latestRef);
     if (latestPrefix !== prefix) {
       await s3Write(client, `${latestPrefix}/card.json`, JSON.stringify(card, null, 2), "application/json");
-      await s3Write(client, `${latestPrefix}/index.html`, html, "text/html; charset=utf-8");
-      await s3Write(client, imageAliasKey(latestRef), html, "text/html; charset=utf-8");
+      await s3Write(client, latestPrefix, html, "text/html; charset=utf-8");
       await s3Write(client, `${latestPrefix}/${avatar.file}`, avatar.bytes, avatar.type);
     }
   }

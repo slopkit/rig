@@ -1,4 +1,5 @@
 import type { ArtifactCard, RepoCatalog } from "./card.ts";
+import { websiteUrl } from "./image-ref.ts";
 
 const CSS = `
 :root {
@@ -185,7 +186,7 @@ export function renderArtifactCard(card: ArtifactCard): string {
   const versions = card.versions
     .map(
       (v) =>
-        `<li><a href="../${Bun.escapeHTML(v.tag)}/">${Bun.escapeHTML(v.tag)}</a><span>${(v.sizeBytes / (1024 * 1024)).toFixed(1)} MiB</span></li>`,
+        `<li><a href="${Bun.escapeHTML(websiteUrl({ repo: card.repo, kind: card.kind, name: card.name, tag: v.tag }))}">${Bun.escapeHTML(v.tag)}</a><span>${(v.sizeBytes / (1024 * 1024)).toFixed(1)} MiB</span></li>`,
     )
     .join("");
 
@@ -245,7 +246,7 @@ export function renderRepoHome(catalog: RepoCatalog): string {
   const agentTiles = catalog.agents
     .map(
       (a) => `
-      <a class="agent-tile" href="agents/${Bun.escapeHTML(a.name)}/${Bun.escapeHTML(a.latest)}/">
+      <a class="agent-tile" href="agents/${Bun.escapeHTML(a.name)}@${Bun.escapeHTML(a.latest)}">
         <img src="${Bun.escapeHTML(a.avatarUrl)}" alt="" />
         <div>
           <strong>${Bun.escapeHTML(a.name)}</strong>
@@ -257,7 +258,7 @@ export function renderRepoHome(catalog: RepoCatalog): string {
   const layerChips = catalog.layers
     .map(
       (l) =>
-        `<li><a class="chip" href="layers/${Bun.escapeHTML(l.name)}/${Bun.escapeHTML(l.latest)}/">${Bun.escapeHTML(l.name)}</a></li>`,
+        `<li><a class="chip" href="layers/${Bun.escapeHTML(l.name)}@${Bun.escapeHTML(l.latest)}">${Bun.escapeHTML(l.name)}</a></li>`,
     )
     .join("");
   const totalPulls = [...catalog.agents, ...catalog.layers].reduce((n, e) => n + e.pulls, 0);
@@ -306,7 +307,7 @@ export function renderRepoHome(catalog: RepoCatalog): string {
       <article class="bento-cell cell-cmd">
         <i data-lucide="terminal" class="cell-icon"></i>
         <p class="label">Pull an agent</p>
-        <pre>kit pull ${Bun.escapeHTML(catalog.repo)}/agents/&lt;name&gt;/latest/</pre>
+        <pre>kit pull ${Bun.escapeHTML(catalog.repo)}/agents/&lt;name&gt;@latest</pre>
       </article>
     </div>`;
   return page(`kit repo · ${catalog.repo}`, body);
