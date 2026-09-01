@@ -15,11 +15,13 @@ export function createRuntimeApp(opts?: {
   token?: string;
   store?: SessionStore;
   acp?: ReturnType<typeof createAcpBridge>;
+  procRoot?: string;
 }): Elysia {
   const deps: RuntimeDeps = {
     token: opts?.token ?? defaultDeps.token,
     store: opts?.store ?? defaultDeps.store,
     acp: opts?.acp ?? defaultDeps.acp,
+    procRoot: opts?.procRoot,
   };
 
   return new Elysia({

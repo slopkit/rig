@@ -8,4 +8,6 @@ export type RuntimeDeps = {
   token: string;
   store: SessionStore;
   acp: AcpBridge;
+  /** `/proc` overlay for session RSS; tests pass a fixture tree. */
+  procRoot?: string;
 };
