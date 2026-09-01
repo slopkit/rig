@@ -10,6 +10,7 @@ import {
   defaultCacheDir,
   findKitConfig,
   loadKitConfig,
+  parseLayerRef,
   pullLayer,
   pushLayer,
 } from "./lib/registry.ts";
@@ -26,7 +27,8 @@ Usage:
                                bare name@tag walks ~/.config/kit/config.toml repositories
   kit publish <image>          Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
   kit card serve [--port N]    Preview repo / agent / layer business cards locally
-  kit push <flake-dir> <ref>   Publish layer flake + lock to filesystem registry
+  kit push <dir> <ref>         Filesystem registry (local/name@tag) or image repo
+                               (repo.slopkit.dev/deepwriter, s3://…/agents/name@tag)
   kit compose <agent> [--harness opencode|claude]
                                nix build .#agents-<agent>[-opencode] -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
@@ -198,6 +200,7 @@ async function main(): Promise<void> {
         ref.startsWith("s3://") ||
         /^https?:\/\//i.test(ref) ||
         /\/(agents|layers)\//.test(ref) ||
+        /^[A-Za-z0-9.-]+\.[A-Za-z0-9.-]+\//.test(ref) ||
         (cfg.repositories.length > 0 && !ref.includes("/"));
       if (looksLikeImage) {
         const { pullImage } = await import("./lib/pull-image.ts");
@@ -224,12 +227,31 @@ async function main(): Promise<void> {
       const src = args[0];
       const ref = args[1];
       if (!src || !ref) {
-        console.error("error: push requires <layer-dir> <registry/name@tag>");
+        console.error("error: push requires <dir> <ref>");
         process.exit(1);
       }
       const configPath = findKitConfig(root) ?? join(root, "kit.toml");
       const cfg = loadKitConfig(configPath);
       const sourceDir = src.startsWith("/") ? src : join(process.cwd(), src);
+      const { formatImageRef, isImageRepoRef, resolvePushImage } = await import("./lib/image-ref.ts");
+      let namedRegistry = false;
+      if (isImageRepoRef(ref)) {
+        try {
+          const parsed = parseLayerRef(ref);
+          namedRegistry = Boolean(cfg.registries[parsed.registry]);
+        } catch {
+          namedRegistry = false;
+        }
+      }
+      if (isImageRepoRef(ref) && !namedRegistry) {
+        const imageRef = resolvePushImage(sourceDir, ref, root);
+        const { publishImage } = await import("./lib/publish.ts");
+        const result = await publishImage(root, formatImageRef(imageRef));
+        console.log(
+          `published ${result.image} narHash=${result.narHash} nar=${result.uploadedNar ? "uploaded" : "deduped"} layers=${result.layersPublished.join(",") || "(none new)"}`,
+        );
+        break;
+      }
       const dest = await pushLayer(sourceDir, ref, cfg);
       console.log(dest);
       break;

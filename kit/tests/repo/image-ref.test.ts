@@ -26,6 +26,33 @@ describe("parseImageRef", () => {
     });
   });
 
+  test("parses host/name with an explicit default kind", () => {
+    expect(parseImageRef("repo.slopkit.dev/deepwriter", undefined, "agent")).toEqual({
+      repo: "https://repo.slopkit.dev",
+      kind: "agent",
+      name: "deepwriter",
+      tag: "latest",
+    });
+  });
+
+  test("parses host/agents/name without a scheme", () => {
+    expect(parseImageRef("repo.slopkit.dev/agents/deepwriter")).toEqual({
+      repo: "https://repo.slopkit.dev",
+      kind: "agent",
+      name: "deepwriter",
+      tag: "latest",
+    });
+  });
+
+  test("parses host/layers/name:tag without a scheme", () => {
+    expect(parseImageRef("repo.slopkit.dev/layers/base:latest")).toEqual({
+      repo: "https://repo.slopkit.dev",
+      kind: "layer",
+      name: "base",
+      tag: "latest",
+    });
+  });
+
   test("bare name needs fallback repo", () => {
     expect(() => parseImageRef("deepwriter@1")).toThrow(/no repository/);
     expect(parseImageRef("deepwriter@1", "s3://b")).toEqual({

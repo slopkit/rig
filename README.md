@@ -55,6 +55,7 @@ Bare `name@tag` walks `repositories` in the **user-global** config (`$XDG_CONFIG
 ```bash
 # secrets: copy .env.example → .env (or keyring) via secretspec (AWS_*, …)
 bun run kit -- publish s3://my-bucket/agents/deepwriter@0.1.0
+bun run kit -- push agents/deepwriter/ repo.slopkit.dev/deepwriter
 # also: nix run .#publish-agents-deepwriter   # KIT_S3_BUCKET or KIT_IMAGE
 
 # Shared layer NARs are stored once by sha256 (nars/<hash>.nar).
