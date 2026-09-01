@@ -17,7 +17,7 @@ compose many agents.
 
 - Hosting / orchestrating LLM inference.
 - A web UI or marketplace.
-- ~~Packaging arbitrary remote layer registries (local + flake imports first).~~ → Flake-native layers/agents are the distribution model; see [flake architecture ADR](./2026-08-30-flake-architecture-adr.md).
+- ~~Packaging arbitrary remote layer registries (local + flake imports first).~~ → Flake-native layers/agents are the distribution model; see [flake architecture ADR](../../adr/2026-08-30-flake-architecture-adr.md).
 
 ## Approaches considered
 
@@ -50,7 +50,7 @@ An agent is an ordered `stack` of layer names (plus metadata). Activating an age
 
 ~~devenv **profiles** mirror layers and agents (`gitlab`, `github`, `devops`)~~ —
 **superseded.** Root devenv no longer hosts agent profiles; see
-[`2026-09-01-root-devenv-dx-only-adr.md`](./2026-09-01-root-devenv-dx-only-adr.md).
+[`2026-09-01-root-devenv-dx-only-adr.md`](../../adr/2026-09-01-root-devenv-dx-only-adr.md).
 
 Activation today:
 

@@ -1,5 +1,5 @@
 # kit engine library — explicit modules only (no workspace root scan).
-# See docs/superpowers/specs/2026-08-30-flake-architecture-adr.md
+# See docs/adr/2026-08-30-flake-architecture-adr.md
 { pkgs, lib }:
 let
   optionsModule = import ./options.nix { inherit lib; };

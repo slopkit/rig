@@ -187,5 +187,5 @@ nix build github:example/kit-agent-devops#default -o .agent
 ## References
 
 - Root [`AGENTS.md`](../../AGENTS.md) — Nix owns eval/materialize.
-- [`2026-08-30-agentfile-design.md`](./2026-08-30-agentfile-design.md) — layer/agent product design (update in lockstep when implementing).
+- [`2026-08-30-agentfile-design.md`](../superpowers/specs/2026-08-30-agentfile-design.md) — layer/agent product design (update in lockstep when implementing).
 - Skill resolution: `modules/agent/skill-src.nix` (`fetchFromGitHub` + hash).

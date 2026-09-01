@@ -1,7 +1,7 @@
 { pkgs, ... }:
 {
   # Project devenv: monorepo DX only (Bun, git, kit CLI).
-  # ADR: docs/superpowers/specs/2026-09-01-root-devenv-dx-only-adr.md
+  # ADR: docs/adr/2026-09-01-root-devenv-dx-only-adr.md
   # Agent environments: kit compose + kit shell / attach — not devenv profiles.
   packages = [
     pkgs.git

@@ -45,13 +45,13 @@ not an implementation detail of `kit` — it is an architectural constraint.
 **Flake architecture (ADR):** layers and agents are **standalone flakes** with a fixed
 `kitLayers` / `kitAgent` output contract; the kit engine flake owns `lib.evalKit` /
 `lib.materializeAgent`. Local examples and remote repos are the same kind of input.
-See [`docs/superpowers/specs/2026-08-30-flake-architecture-adr.md`](./docs/superpowers/specs/2026-08-30-flake-architecture-adr.md).
+See [`docs/adr/2026-08-30-flake-architecture-adr.md`](./docs/adr/2026-08-30-flake-architecture-adr.md).
 Compose via `nix build <agent-flake>#default -o .agent` — not impure `--argstr root`.
 
 **Root devenv (ADR):** repo-root devenv / direnv is **monorepo DX only** — no agent
 layers, no devenv `profiles`. Agent toolchains live in session roots
 (`kit compose` → `kit shell` / `kit attach`). See
-[`docs/superpowers/specs/2026-09-01-root-devenv-dx-only-adr.md`](./docs/superpowers/specs/2026-09-01-root-devenv-dx-only-adr.md).
+[`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md).
 
 | Concern | Owner | Not allowed |
 |---|---|---|
@@ -123,7 +123,7 @@ On `sessions create`, the runtime prepares a per-session volume tree and records
 - **Root packages:** every agent flake exposes a `root` package (`lib.sessionRootAgent`), re-exported by the umbrella flake as `agents-<name>-root`. The runtime `nix` backend builds `agents-<name>` and `agents-<name>-root` for any agent, so a missing `root` output breaks session create for that agent.
 
 Spec: [`docs/superpowers/specs/2026-08-31-kit-shell-session-root-design.md`](./docs/superpowers/specs/2026-08-31-kit-shell-session-root-design.md).
-Root devenv must not reintroduce agent profiles — [`2026-09-01-root-devenv-dx-only-adr.md`](./docs/superpowers/specs/2026-09-01-root-devenv-dx-only-adr.md).
+Root devenv must not reintroduce agent profiles — [`2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md).
 
 ### Auth & transport
 

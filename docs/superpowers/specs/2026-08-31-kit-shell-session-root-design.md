@@ -3,7 +3,7 @@
 **Status:** Accepted  
 **Date:** 2026-08-31  
 **Deciders:** kit maintainers  
-**Related:** [flake ADR](./2026-08-30-flake-architecture-adr.md), root [`AGENTS.md`](../../../AGENTS.md), [implementation plan](../plans/2026-08-31-session-shell-root.md)
+**Related:** [flake ADR](../../adr/2026-08-30-flake-architecture-adr.md), root [`AGENTS.md`](../../../AGENTS.md), [implementation plan](../plans/2026-08-31-session-shell-root.md)
 
 ## Problem
 
@@ -134,7 +134,7 @@ Attach PTY uses the **same** session root and home/workdir mounts as `kit shell`
 | devenv profiles in `devenv.nix` | **Removed** — root devenv is monorepo DX only; agent envs are compose + session roots |
 
 **Related ADRs:** root devenv is monorepo DX only — no agent profiles
-([`2026-09-01-root-devenv-dx-only-adr.md`](./2026-09-01-root-devenv-dx-only-adr.md)).
+([`2026-09-01-root-devenv-dx-only-adr.md`](../../adr/2026-09-01-root-devenv-dx-only-adr.md)).
 
 ## Implementation sketch (not a plan)
 

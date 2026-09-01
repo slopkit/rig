@@ -4,7 +4,7 @@
 # Bare name@tag resolves against the `local` registry.
 #
 # Entries are **flakes** (flake-ref.json + lock). Compose does not consume
-# copied trees — see docs/superpowers/specs/2026-08-30-flake-architecture-adr.md
+# copied trees — see docs/adr/2026-08-30-flake-architecture-adr.md
 
 [registries.local]
 # Directory of layer flakes (each <name>/ with flake.nix) and/or

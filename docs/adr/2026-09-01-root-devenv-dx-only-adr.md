@@ -4,7 +4,7 @@
 **Date:** 2026-09-01  
 **Deciders:** kit maintainers  
 **Supersedes:** root `devenv.nix` `profiles` / `agentImports`, and CLI `kit devenv` / `kit up` / `kit build` (profile-activated host agent shells)  
-**Related:** [`2026-08-31-kit-shell-session-root-design.md`](./2026-08-31-kit-shell-session-root-design.md), [`2026-08-30-flake-architecture-adr.md`](./2026-08-30-flake-architecture-adr.md)
+**Related:** [`2026-08-31-kit-shell-session-root-design.md`](../superpowers/specs/2026-08-31-kit-shell-session-root-design.md), [`2026-08-30-flake-architecture-adr.md`](./2026-08-30-flake-architecture-adr.md)
 
 ## Context
 
@@ -69,5 +69,5 @@ kit shell | attach <session>         →  agent tools on PATH inside root
 
 - Root [`devenv.nix`](../../devenv.nix), [`.envrc`](../../.envrc)
 - [`AGENTS.md`](../../AGENTS.md) — session filesystem + Nix ownership
-- [`2026-08-31-kit-shell-session-root-design.md`](./2026-08-31-kit-shell-session-root-design.md)
+- [`2026-08-31-kit-shell-session-root-design.md`](../superpowers/specs/2026-08-31-kit-shell-session-root-design.md)
 - [`2026-08-30-flake-architecture-adr.md`](./2026-08-30-flake-architecture-adr.md)

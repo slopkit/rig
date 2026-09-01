@@ -3,7 +3,7 @@
  *
  * Catalog / layer / agent metadata come from the umbrella flake (`.#kitCatalog`)
  * or nested agent/layer flakes — never by regex-parsing default.nix.
- * See docs/superpowers/specs/2026-08-30-flake-architecture-adr.md
+ * See docs/adr/2026-08-30-flake-architecture-adr.md
  */
 import { join } from "node:path";
 

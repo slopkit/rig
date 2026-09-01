@@ -8,7 +8,7 @@ Three products (see [`AGENTS.md`](./AGENTS.md)):
 | **runtime** | [`runtime/`](./runtime/) | Supervisor + backends (`firecracker`, `nix`, …) |
 | **hub** | [`hub/`](./hub/) | Website — **postponed** (scaffold; see [`hub/AGENTS.md`](./hub/AGENTS.md)) |
 
-Shared Nix: **separate flakes** — engine `modules/agent`, each `layers/*`, each `agents/*`, umbrella root (see [flake ADR](./docs/superpowers/specs/2026-08-30-flake-architecture-adr.md)).
+Shared Nix: **separate flakes** — engine `modules/agent`, each `layers/*`, each `agents/*`, umbrella root (see [flake ADR](./docs/adr/2026-08-30-flake-architecture-adr.md)).
 
 ## Requirements
 
@@ -112,6 +112,6 @@ Logs: `$XDG_CONFIG_HOME/kit/runtime.log`.
 
 ## Architecture
 
-- **Nix** evaluates layers/agents and **materializes** `.agent/` (kit flake `lib.evalKit` / `lib.materializeAgent`). See [`AGENTS.md`](./AGENTS.md) and the [flake ADR](./docs/superpowers/specs/2026-08-30-flake-architecture-adr.md) — do not reimplement composition in TypeScript.
-- **Root devenv** is monorepo DX only (no agent profiles) — [ADR](./docs/superpowers/specs/2026-09-01-root-devenv-dx-only-adr.md).
+- **Nix** evaluates layers/agents and **materializes** `.agent/` (kit flake `lib.evalKit` / `lib.materializeAgent`). See [`AGENTS.md`](./AGENTS.md) and the [flake ADR](./docs/adr/2026-08-30-flake-architecture-adr.md) — do not reimplement composition in TypeScript.
+- **Root devenv** is monorepo DX only (no agent profiles) — [ADR](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md).
 - **Registry** stores flake refs + locks (`flake-ref.json`); pull does not copy trees into materialize.
