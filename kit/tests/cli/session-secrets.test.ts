@@ -71,23 +71,23 @@ describe("session secrets", () => {
   });
 
   test("missing-required hint comes from the layer secretspec description", () => {
-    mkdirSync(join(FIXTURE, "layers", "deepseek"), { recursive: true });
+    mkdirSync(join(FIXTURE, "layers", "demo-layer"), { recursive: true });
     mkdirSync(join(FIXTURE, "agents", "demo"), { recursive: true });
     writeFileSync(
-      join(FIXTURE, "layers", "deepseek", "secretspec.toml"),
+      join(FIXTURE, "layers", "demo-layer", "secretspec.toml"),
       `
 [project]
-name = "layer-deepseek"
+name = "layer-demo"
 revision = "1.0"
 
 [profiles.default]
-DEEPSEEK_API_KEY = { description = "DeepSeek returns Unauthorized: Authentication Fails (governor) without this key", required = true }
+DEMO_TOKEN = { description = "Get a token from the demo console", required = true }
 
 [profiles.development]
-DEEPSEEK_API_KEY = { description = "DeepSeek API key for local agents", required = false, default = "" }
+DEMO_TOKEN = { description = "demo token for local agents", required = false, default = "" }
 
-[scopes.deepseek]
-secrets = ["DEEPSEEK_API_KEY"]
+[scopes.demo]
+secrets = ["DEMO_TOKEN"]
 `,
     );
     writeFileSync(
@@ -96,33 +96,29 @@ secrets = ["DEEPSEEK_API_KEY"]
 [project]
 name = "demo"
 revision = "1.0"
-extends = ["../../layers/deepseek"]
+extends = ["../../layers/demo-layer"]
 
 [profiles.development]
 
 [scopes.demo]
-secrets = ["DEEPSEEK_API_KEY"]
+secrets = ["DEMO_TOKEN"]
 `,
     );
     const loaded = loadAgentSecretsSync(FIXTURE, "demo");
-    expect(loaded.missingRequired).toContain("DEEPSEEK_API_KEY");
-    expect(loaded.hints.DEEPSEEK_API_KEY).toContain(
-      "Authentication Fails (governor)",
-    );
+    expect(loaded.missingRequired).toContain("DEMO_TOKEN");
+    expect(loaded.hints.DEMO_TOKEN).toBe("Get a token from the demo console");
     expect(() => assertRequiredSecrets(loaded)).toThrow(
-      /Authentication Fails \(governor\)/,
+      /Get a token from the demo console/,
     );
   });
 
-  test("deepseek layer secretspec owns the governor hint", () => {
+  test("deepseek layer secretspec does not mention the governor 401", () => {
     const spec = readFileSync(
       join(import.meta.dir, "../../../layers/deepseek/secretspec.toml"),
       "utf8",
     );
-    expect(spec).toContain("Authentication Fails (governor)");
-    expect(readFileSync(join(import.meta.dir, "../../src/lib/session-secrets.ts"), "utf8")).not.toContain(
-      "governor",
-    );
+    expect(spec).not.toContain("governor");
+    expect(spec).not.toContain("Authentication Fails");
   });
 
   test("falls back to secretspec env provider", () => {
