@@ -42,6 +42,9 @@ Usage:
   kit up [<profile>]           Start MCP processes for profile (default: devops)
   kit secrets <agent>          secretspec check for an agent manifest
   kit serve [--port N]         Start local runtime in the foreground (TLS + token=dev)
+  kit runtime restart          Stop background runtime (if any) and start a fresh one
+  kit runtime stop             Stop background runtime
+  kit runtime status           Show whether local runtime is up (+ capabilities)
   kit help                     Show this help
 
 Runtime defaults (local): KIT_RUNTIME_URL=https://127.0.0.1:7443,
@@ -276,6 +279,10 @@ async function main(): Promise<void> {
       });
       break;
     }
+    case "runtime": {
+      await handleRuntime(root, args);
+      break;
+    }
     case "help":
     case "-h":
     case "--help":
@@ -289,6 +296,69 @@ async function main(): Promise<void> {
 }
 
 await main();
+
+async function handleRuntime(root: string, args: string[]): Promise<void> {
+  const [sub, ...rest] = args;
+  void rest;
+  const {
+    restartRuntimeBackground,
+    stopBackgroundRuntime,
+    runtimePidPath,
+    runtimeLogPath,
+  } = await import("./lib/serve.ts");
+
+  switch (sub) {
+    case "restart": {
+      const { value: portFlag } = takeFlag(args.slice(1), "--port");
+      const r = await restartRuntimeBackground({
+        root,
+        port: portFlag ? Number(portFlag) : undefined,
+      });
+      console.log(`runtime restarted → ${r.url}`);
+      console.log(`  config ${r.connectPath}`);
+      console.log(`  log ${runtimeLogPath()}`);
+      break;
+    }
+    case "stop": {
+      stopBackgroundRuntime();
+      console.log(`runtime stop requested (pid file ${runtimePidPath()})`);
+      break;
+    }
+    case "status": {
+      const client = runtimeFromEnv();
+      try {
+        const res = await fetch(`${client.baseUrl.replace(/\/$/, "")}/healthz`, {
+          // @ts-expect-error Bun tls
+          tls: client.insecureTls ? { rejectUnauthorized: false } : undefined,
+        });
+        if (!res.ok) {
+          console.log(`runtime: down (${client.baseUrl} → HTTP ${res.status})`);
+          process.exitCode = 1;
+          break;
+        }
+        const body = (await res.json()) as {
+          ok?: boolean;
+          service?: string;
+          capabilities?: string[];
+        };
+        console.log(`runtime: up ${client.baseUrl}`);
+        console.log(`  service: ${body.service ?? "?"}`);
+        console.log(
+          `  capabilities: ${(body.capabilities ?? []).join(", ") || "(none)"}`,
+        );
+      } catch (e) {
+        console.log(
+          `runtime: down (${client.baseUrl}) — ${e instanceof Error ? e.message : String(e)}`,
+        );
+        process.exitCode = 1;
+      }
+      break;
+    }
+    default:
+      console.error("usage: kit runtime restart|stop|status");
+      process.exit(1);
+  }
+}
 
 async function handleSessions(args: string[]): Promise<void> {
   const [sub, ...rest] = args;

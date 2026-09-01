@@ -162,6 +162,35 @@ async function waitHealthy(
   return false;
 }
 
+async function waitUnhealthy(
+  url: string,
+  insecureTls: boolean,
+  timeoutMs = 5000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!(await probeHealth(url, insecureTls))) return;
+    await Bun.sleep(50);
+  }
+}
+
+/**
+ * Stop the local background runtime (if any) and start a fresh one.
+ */
+export async function restartRuntimeBackground(opts: {
+  root: string;
+  port?: number;
+  token?: string;
+  certDir?: string;
+}): Promise<{ url: string; connectPath: string }> {
+  const existing = runtimeFromEnv();
+  stopBackgroundRuntime();
+  await waitUnhealthy(existing.baseUrl, existing.insecureTls);
+  // If something else still holds the port (foreground serve), surface a clear error after start fails.
+  const r = await ensureRuntimeBackground(opts);
+  return { url: r.url, connectPath: r.connectPath };
+}
+
 /**
  * Ensure a local runtime is reachable. If not, start one in the background
  * (detached), write XDG config + pid/log, and wait until /healthz is OK.

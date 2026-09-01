@@ -18,6 +18,7 @@
   packages = [
     pkgs.git
     pkgs.nodejs_22
+    pkgs.bun
   ];
 
   # Default agent identity when no profile selects a composition.
@@ -30,7 +31,7 @@
   # Profiles = Docker-like layer activation / agent compositions.
   # Profiles select a host devenv shell; `kit shell` enters a runtime session root.
   #   devenv --profile devops shell
-  #   bun run kit -- devenv unslop-sample
+  #   kit devenv unslop-sample
   profiles = {
     base.module = {
       agent.layers.base.enable = true;
@@ -81,15 +82,18 @@
     };
   };
 
-  scripts.agentfile.exec = ''
+  # `kit` on PATH → same as `bun run kit -- …` (forwards argv).
+  scripts.kit.exec = ''
     exec bun run ${./kit/src/index.ts} "$@"
   '';
-  scripts.kit.exec = ''
+  scripts.agentfile.exec = ''
     exec bun run ${./kit/src/index.ts} "$@"
   '';
 
   enterShell = ''
     export KIT_ROOT="$PWD"
     export AGENTFILE_ROOT="$PWD"
+    # Shell alias for interactive use (scripts.kit covers non-interactive PATH).
+    alias kit='bun run kit --'
   '';
 }

@@ -1,0 +1,87 @@
+import { describe, expect, test, afterAll, beforeEach } from "bun:test";
+import { existsSync, rmSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { runtimeFromEnv } from "../../src/lib/runtime-client.ts";
+
+describe("kit runtime restart", () => {
+  const CERT_DIR = join(tmpdir(), `kit-restart-certs-${process.pid}`);
+  const ROOT = join(import.meta.dir, "../../..");
+  const XDG = join(tmpdir(), `kit-restart-xdg-${process.pid}`);
+  const port = 19743 + (process.pid % 200);
+  const prevXdg = process.env.XDG_CONFIG_HOME;
+
+  beforeEach(() => {
+    rmSync(XDG, { recursive: true, force: true });
+    mkdirSync(XDG, { recursive: true });
+    process.env.XDG_CONFIG_HOME = XDG;
+    delete process.env.KIT_CONFIG_DIR;
+    delete process.env.KIT_RUNTIME_CONNECT;
+    delete process.env.KIT_RUNTIME_URL;
+    delete process.env.KIT_RUNTIME_TOKEN;
+    delete process.env.KIT_RUNTIME_PORT;
+  });
+
+  afterAll(() => {
+    try {
+      const pidFile = join(XDG, "kit", "runtime.pid");
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (pid > 0) process.kill(pid);
+      }
+    } catch {
+      /* ignore */
+    }
+    rmSync(CERT_DIR, { recursive: true, force: true });
+    rmSync(XDG, { recursive: true, force: true });
+    if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+    else process.env.XDG_CONFIG_HOME = prevXdg;
+  });
+
+  test("restart stops then starts a capable runtime", async () => {
+    const { ensureRuntimeBackground, restartRuntimeBackground } = await import(
+      "../../src/lib/serve.ts"
+    );
+    process.env.KIT_RUNTIME_PORT = String(port);
+    await ensureRuntimeBackground({ root: ROOT, port, certDir: CERT_DIR });
+    const firstPid = Number(
+      readFileSync(join(XDG, "kit", "runtime.pid"), "utf8").trim(),
+    );
+    expect(firstPid).toBeGreaterThan(0);
+
+    const r = await restartRuntimeBackground({
+      root: ROOT,
+      port,
+      certDir: CERT_DIR,
+    });
+    expect(r.url).toBe(`https://127.0.0.1:${port}`);
+    const secondPid = Number(
+      readFileSync(join(XDG, "kit", "runtime.pid"), "utf8").trim(),
+    );
+    expect(secondPid).toBeGreaterThan(0);
+    expect(secondPid).not.toBe(firstPid);
+
+    const client = runtimeFromEnv();
+    const health = await fetch(`${client.baseUrl}/healthz`, {
+      // @ts-expect-error Bun tls
+      tls: { rejectUnauthorized: false },
+    });
+    expect(health.ok).toBe(true);
+    const body = (await health.json()) as { capabilities?: string[] };
+    expect(body.capabilities).toContain("session-fs");
+  }, 30000);
+});
+
+describe("kit runtime CLI usage", () => {
+  test("help lists runtime restart", async () => {
+    const proc = Bun.spawn(
+      ["bun", "run", "./kit/src/index.ts", "help"],
+      { cwd: join(import.meta.dir, "../../.."), stdout: "pipe", stderr: "pipe" },
+    );
+    const out = await new Response(proc.stdout).text();
+    await proc.exited;
+    expect(out).toContain("kit runtime restart");
+    expect(out).toContain("kit runtime stop");
+    expect(out).toContain("kit runtime status");
+  });
+});

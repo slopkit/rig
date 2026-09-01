@@ -78,6 +78,16 @@ Session shell and attach require **bubblewrap** on PATH (or set `KIT_BWRAP=/path
 For local agent authoring on the host checkout, use `kit devenv [<profile>]` instead of
 `kit shell`.
 
+Restart a stale background supervisor:
+
+```bash
+kit runtime restart   # or: bun run kit -- runtime restart
+kit runtime status
+kit runtime stop
+```
+
+Inside `devenv shell`, `kit` is on PATH / aliased to `bun run kit --`.
+
 Session processes run with `--clearenv`, so the host environment (tokens, agent sockets)
 stays out of the sandbox. Set `KIT_BWRAP_KEEP_ENV=1` to keep it while debugging.
 
