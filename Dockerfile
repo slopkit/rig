@@ -1,15 +1,17 @@
 FROM nixos/nix:2.28.3
 
-RUN printf '%s\n' \
-      'experimental-features = nix-command flakes' \
-      'filter-syscalls = false' \
-      >> /etc/nix/nix.conf \
- && nix-env -iA nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert
-
 ARG BUN_VERSION=1.4.0
 ENV BUN_INSTALL=/usr/local
 ENV PATH="/usr/local/bin:${PATH}"
-RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"
+
+RUN set -eu \
+ && printf '%s\n' \
+      'experimental-features = nix-command flakes' \
+      'filter-syscalls = false' \
+      >> /etc/nix/nix.conf \
+ && nix-env -iA nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl nixpkgs.unzip \
+ && set -o pipefail \
+ && curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"
 
 WORKDIR /app
 
