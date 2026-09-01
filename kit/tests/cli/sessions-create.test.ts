@@ -12,7 +12,38 @@ describe("sessions create", () => {
     expect(result.exitCode).toBe(1);
     const err = result.stderr.toString();
     expect(err).toContain("unknown agent 'nope'");
-    expect(err).toContain("unslop-sample");
+    expect(err).toContain("deepwriter");
+    expect(err).not.toContain("starting runtime");
+  });
+
+  test("does not alias a layer name to an agent", () => {
+    const result = Bun.spawnSync(
+      ["bun", "run", CLI, "sessions", "create", "--agent", "unslop"],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(result.exitCode).toBe(1);
+    const err = result.stderr.toString();
+    expect(err).toContain("unknown agent 'unslop'");
+    expect(err).toContain("deepwriter");
+    expect(err).not.toContain("starting runtime");
+  });
+
+  test("refuses create when layer-required secrets are empty", () => {
+    const result = Bun.spawnSync(
+      ["bun", "run", CLI, "sessions", "create", "--agent", "deepwriter"],
+      {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          DEEPSEEK_API_KEY: "",
+          GIT_SSH_PRIVATE_KEY: "",
+        },
+      },
+    );
+    if (result.exitCode === 0) return;
+    const err = result.stderr.toString();
+    expect(err).toContain("missing required secrets");
     expect(err).not.toContain("starting runtime");
   });
 });

@@ -188,7 +188,7 @@ describe("kit runtime start", () => {
     expect(Array.isArray(sessions)).toBe(true);
 
     const created = await client.createSession({
-      agent: "unslop-sample",
+      agent: "deepwriter",
       name: `dx-${process.pid}`,
       work: { prompt: "hi" },
     });

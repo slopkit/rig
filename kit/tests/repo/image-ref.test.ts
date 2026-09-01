@@ -9,10 +9,10 @@ import { parseRepositoryList } from "../../src/lib/registry.ts";
 
 describe("parseImageRef", () => {
   test("parses s3 agent image", () => {
-    expect(parseImageRef("s3://cache/kit/agents/unslop-sample@1.0.0")).toEqual({
+    expect(parseImageRef("s3://cache/kit/agents/deepwriter@1.0.0")).toEqual({
       repo: "s3://cache/kit",
       kind: "agent",
-      name: "unslop-sample",
+      name: "deepwriter",
       tag: "1.0.0",
     });
   });
@@ -25,11 +25,11 @@ describe("parseImageRef", () => {
   });
 
   test("bare name needs fallback repo", () => {
-    expect(() => parseImageRef("unslop-sample@1")).toThrow(/no repository/);
-    expect(parseImageRef("unslop-sample@1", "s3://b")).toEqual({
+    expect(() => parseImageRef("deepwriter@1")).toThrow(/no repository/);
+    expect(parseImageRef("deepwriter@1", "s3://b")).toEqual({
       repo: "s3://b",
       kind: "agent",
-      name: "unslop-sample",
+      name: "deepwriter",
       tag: "1",
     });
   });

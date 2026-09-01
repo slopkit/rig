@@ -143,7 +143,7 @@ describe("session shell", () => {
     const argv = sessionShellArgs(
       {
         id: "s1",
-        agent: "unslop-sample",
+        agent: "deepwriter",
         backend: "nix",
         status: "running",
         fs: {

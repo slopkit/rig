@@ -17,11 +17,12 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(layer.secretspec).toContain("secretspec.toml");
   });
 
-  test("evalAgent resolves unique prefix unslop → unslop-sample", async () => {
+  test("evalAgent requires the exact agent name", async () => {
     clearNixEvalCache();
-    const agent = await evalAgent(ROOT, "unslop");
-    expect(agent.name).toBe("unslop-sample");
+    const agent = await evalAgent(ROOT, "deepwriter");
+    expect(agent.name).toBe("deepwriter");
     expect(agent.stack).toContain("unslop");
+    await expect(evalAgent(ROOT, "unslop")).rejects.toThrow(/unknown agent 'unslop'/);
   });
 
   test("evalAgent devops expands depends into stack", async () => {
@@ -50,7 +51,7 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(catalog.layers.deepseek.packages.some((p) => p.includes("opencode"))).toBe(true);
     expect(catalog.agents.devops.stack).toContain("git");
     expect(catalog.agents["github-skill-demo"]).toBeTruthy();
-    expect(catalog.agents["unslop-sample"].stack).toContain("shell");
-    expect(catalog.agents["unslop-sample"].stack).toContain("unslop");
+    expect(catalog.agents.deepwriter.stack).toContain("shell");
+    expect(catalog.agents.deepwriter.stack).toContain("unslop");
   });
 });

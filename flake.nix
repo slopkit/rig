@@ -54,13 +54,13 @@
       agentDevops = agentOut ./agents/devops;
       agentGitlabOnly = agentOut ./agents/gitlab-only;
       agentGithubSkill = agentOut ./agents/github-skill-demo;
-      agentUnslop = agentOut ./agents/unslop-sample;
+      agentDeepwriter = agentOut ./agents/deepwriter;
 
       kitAgents = {
         devops = agentDevops.kitAgent;
         gitlab-only = agentGitlabOnly.kitAgent;
         github-skill-demo = agentGithubSkill.kitAgent;
-        unslop-sample = agentUnslop.kitAgent;
+        deepwriter = agentDeepwriter.kitAgent;
       };
 
       kitCatalogFor = system:
@@ -80,7 +80,7 @@
           devops = evalAgent (import ./agents/devops);
           gitlabOnly = evalAgent (import ./agents/gitlab-only);
           ghSkill = evalAgent (import ./agents/github-skill-demo);
-          unslopSample = evalAgent (import ./agents/unslop-sample);
+          deepwriterEval = evalAgent (import ./agents/deepwriter);
         in
         {
           inherit layers;
@@ -94,8 +94,8 @@
             github-skill-demo = {
               inherit (ghSkill) name description stackDeclared stack;
             };
-            unslop-sample = {
-              inherit (unslopSample) name description stackDeclared stack;
+            deepwriter = {
+              inherit (deepwriterEval) name description stackDeclared stack;
             };
           };
         };
@@ -109,7 +109,7 @@
       packages = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          unslopRoot = agentUnslop.packages.${system}.root;
+          deepwriterRoot = agentDeepwriter.packages.${system}.root;
           devopsRoot = agentDevops.packages.${system}.root;
           gitlabOnlyRoot = agentGitlabOnly.packages.${system}.root;
           ghSkillRoot = agentGithubSkill.packages.${system}.root;
@@ -143,11 +143,11 @@
           agents-github-skill-demo-root = ghSkillRoot;
           agents-github-skill-demo-nar = dumpNar "github-skill-demo" ghSkillRoot;
           publish-agents-github-skill-demo = publish "github-skill-demo";
-          agents-unslop-sample = agentUnslop.packages.${system}.default;
-          agents-unslop-sample-opencode = agentUnslop.packages.${system}.opencode;
-          agents-unslop-sample-root = unslopRoot;
-          agents-unslop-sample-nar = dumpNar "unslop-sample" unslopRoot;
-          publish-agents-unslop-sample = publish "unslop-sample";
+          agents-deepwriter = agentDeepwriter.packages.${system}.default;
+          agents-deepwriter-opencode = agentDeepwriter.packages.${system}.opencode;
+          agents-deepwriter-root = deepwriterRoot;
+          agents-deepwriter-nar = dumpNar "deepwriter" deepwriterRoot;
+          publish-agents-deepwriter = publish "deepwriter";
         });
 
       checks = forAllSystems (system:
@@ -160,8 +160,8 @@
           gitlabOnlyRoot = agentGitlabOnly.packages.${system}.root;
           ghSkill = agentGithubSkill.packages.${system}.default;
           ghSkillRoot = agentGithubSkill.packages.${system}.root;
-          unslopOc = agentUnslop.packages.${system}.opencode;
-          unslopRoot = agentUnslop.packages.${system}.root;
+          deepwriterOc = agentDeepwriter.packages.${system}.opencode;
+          deepwriterRoot = agentDeepwriter.packages.${system}.root;
 
           # Every session root must be enterable by bwrap: /bin/bash plus the
           # writable mount points session-root.nix pre-creates.
@@ -223,8 +223,8 @@
               touch "$out"
             '';
 
-          unslop-sample-root = pkgs.runCommand "check-unslop-sample-root" {
-            root = unslopRoot;
+          deepwriter-root = pkgs.runCommand "check-deepwriter-root" {
+            root = deepwriterRoot;
           } ''
             set -euo pipefail
             [ -e "$root/bin/bash" ] || [ -e "$root/usr/bin/bash" ]
@@ -241,27 +241,27 @@
           gitlab-only-root = checkRootEnterable "agent-gitlab-only" gitlabOnlyRoot;
           github-skill-demo-root = checkRootEnterable "agent-github-skill-demo" ghSkillRoot;
 
-          unslop-sample-opencode = pkgs.runCommand "check-unslop-sample-opencode"
+          deepwriter-opencode = pkgs.runCommand "check-deepwriter-opencode"
             {
-              inherit unslopOc;
+              inherit deepwriterOc;
               nativeBuildInputs = [ pkgs.jq ];
             }
             ''
               set -euo pipefail
-              [ -f "$unslopOc/skills/unslop/SKILL.md" ]
-              [ -f "$unslopOc/opencode.json" ]
-              [ -f "$unslopOc/harness/opencode/opencode-kit-hooks.js" ]
-              [ -f "$unslopOc/bin/kit-ssh-setup" ]
-              [ -f "$unslopOc/secretspec.toml" ]
-              [ -f "$unslopOc/runtime.json" ]
-              [ -L "$unslopOc/packages" ] || [ -d "$unslopOc/packages" ]
-              jq -e '.provider.deepseek' "$unslopOc/opencode.json" >/dev/null
-              jq -e '.provider.deepseek.apiType == "chat-completions"' "$unslopOc/opencode.json" >/dev/null
-              jq -e '.stack | index("unslop")' "$unslopOc/stack.json" >/dev/null
-              jq -e '.stack | index("shell")' "$unslopOc/stack.json" >/dev/null
-              jq -e '.path | test("/bin$")' "$unslopOc/runtime.json" >/dev/null
-              test -x "$(jq -r .path "$unslopOc/runtime.json")/bash"
-              test -x "$(jq -r .path "$unslopOc/runtime.json")/git"
+              [ -f "$deepwriterOc/skills/unslop/SKILL.md" ]
+              [ -f "$deepwriterOc/opencode.json" ]
+              [ -f "$deepwriterOc/harness/opencode/opencode-kit-hooks.js" ]
+              [ -f "$deepwriterOc/bin/kit-ssh-setup" ]
+              [ -f "$deepwriterOc/secretspec.toml" ]
+              [ -f "$deepwriterOc/runtime.json" ]
+              [ -L "$deepwriterOc/packages" ] || [ -d "$deepwriterOc/packages" ]
+              jq -e '.provider.deepseek' "$deepwriterOc/opencode.json" >/dev/null
+              jq -e '.provider.deepseek.apiType == "chat-completions"' "$deepwriterOc/opencode.json" >/dev/null
+              jq -e '.stack | index("unslop")' "$deepwriterOc/stack.json" >/dev/null
+              jq -e '.stack | index("shell")' "$deepwriterOc/stack.json" >/dev/null
+              jq -e '.path | test("/bin$")' "$deepwriterOc/runtime.json" >/dev/null
+              test -x "$(jq -r .path "$deepwriterOc/runtime.json")/bash"
+              test -x "$(jq -r .path "$deepwriterOc/runtime.json")/git"
               touch "$out"
             '';
 

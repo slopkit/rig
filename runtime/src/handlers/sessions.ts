@@ -13,7 +13,7 @@ import { attachInfo } from "../attach.ts";
 
 export type CreateSessionBody = {
   name?: string;
-  /** Requested image token for default session names (`unslop` → unslop, unslop-alpha, …). */
+  /** Requested image token for default session names (`deepwriter` → deepwriter, deepwriter-alpha, …). */
   image?: string;
   agent?: string;
   backend?: "nix" | "firecracker";

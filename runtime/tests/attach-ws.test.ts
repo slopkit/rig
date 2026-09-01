@@ -101,7 +101,7 @@ printf '/home/agent\\n/home/agent/workdir\\n'
       },
       body: JSON.stringify({
         name: "attach-demo",
-        agent: "unslop-sample",
+        agent: "deepwriter",
         backend: "nix",
       }),
       tls: { rejectUnauthorized: false },

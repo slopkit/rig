@@ -6,47 +6,37 @@ const agents = [
   { name: "gitlab-only", stack: ["base", "git", "gitlab"] },
   { name: "github-skill-demo", stack: ["base", "github-skill"] },
   {
-    name: "unslop-sample",
+    name: "deepwriter",
     stack: ["base", "shell", "git", "git-ssh", "unslop", "deepseek"],
   },
 ];
 
 describe("resolveAgentName", () => {
   test("exact agent name", () => {
-    expect(resolveAgentName("unslop-sample", agents)).toEqual({
-      name: "unslop-sample",
+    expect(resolveAgentName("deepwriter", agents)).toEqual({
+      name: "deepwriter",
     });
   });
 
-  test("unique hyphen prefix (unslop → unslop-sample)", () => {
-    expect(resolveAgentName("unslop", agents)).toEqual({
-      name: "unslop-sample",
-      aliasedFrom: "unslop",
-    });
+  test("does not alias a unique hyphen prefix", () => {
+    expect(() => resolveAgentName("gitlab", agents)).toThrow(
+      /unknown agent 'gitlab'.*deepwriter/,
+    );
   });
 
-  test("unique hyphen prefix (gitlab → gitlab-only)", () => {
-    expect(resolveAgentName("gitlab-only", agents).name).toBe("gitlab-only");
-    expect(resolveAgentName("gitlab", agents)).toEqual({
-      name: "gitlab-only",
-      aliasedFrom: "gitlab",
-    });
-  });
-
-  test("does not treat git as a prefix of gitlab-only", () => {
-    expect(() => resolveAgentName("git", agents)).toThrow(/is a layer/);
-  });
-
-  test("unique layer used by one agent", () => {
-    expect(resolveAgentName("deepseek", agents)).toEqual({
-      name: "unslop-sample",
-      aliasedFrom: "deepseek",
-    });
+  test("does not alias a layer name", () => {
+    expect(() => resolveAgentName("unslop", agents)).toThrow(
+      /unknown agent 'unslop'/,
+    );
+    expect(() => resolveAgentName("deepseek", agents)).toThrow(
+      /unknown agent 'deepseek'/,
+    );
+    expect(() => resolveAgentName("git", agents)).toThrow(/unknown agent 'git'/);
   });
 
   test("unknown name lists known agents", () => {
     expect(() => resolveAgentName("nope", agents)).toThrow(
-      /unknown agent 'nope'.*unslop-sample/,
+      /unknown agent 'nope'.*deepwriter/,
     );
   });
 });

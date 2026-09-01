@@ -7,7 +7,7 @@
  * which have no agreed sequence.
  *
  * After zulu, another word is appended in the same order:
- * unslop-alpha-alpha, unslop-alpha-bravo, … unslop-zulu-zulu, then three words.
+ * deepwriter-alpha-alpha, deepwriter-alpha-bravo, … then three words.
  */
 export const SESSION_NAME_SERIES = [
   "alpha",
@@ -38,7 +38,7 @@ export const SESSION_NAME_SERIES = [
   "zulu",
 ] as const;
 
-/** Last path segment, strip @tag. `unslop` / `unslop-sample` / `s3://…/agents/unslop@1`. */
+/** Last path segment, strip @tag. `deepwriter` / `s3://…/agents/deepwriter@1`. */
 export function imageNameBase(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("image name is empty");

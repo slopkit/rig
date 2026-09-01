@@ -1,5 +1,5 @@
 {
-  description = "kit agent: unslop-sample — OpenCode + DeepSeek + unslop + git SSH";
+  description = "kit agent: deepwriter — OpenCode + DeepSeek + unslop + git SSH";
 
   # Monorepo agents import kit + layers (no path: flake inputs — those become
   # mutable locks under git+file://). Published remotes should use github:/git inputs.
@@ -32,7 +32,7 @@
     in
     {
       kitAgent = {
-        name = "unslop-sample";
+        name = "deepwriter";
         description = "OpenCode + DeepSeek + pstack unslop + git/SSH secrets.";
         stack = [ "base" "shell" "git" "git-ssh" "unslop" "deepseek" ];
       };

@@ -1,8 +1,8 @@
-# Sample agent: unslop + DeepSeek OpenCode + git over SSH + attach packages (bash).
+# Agent: DeepSeek OpenCode writer with pstack unslop + git over SSH.
 { lib, ... }:
 {
   agent = {
-    name = "unslop-sample";
+    name = "deepwriter";
     description = "OpenCode + DeepSeek + pstack unslop + git/SSH secrets.";
     stack = [ "base" "shell" "git" "git-ssh" "unslop" "deepseek" ];
     layers = {

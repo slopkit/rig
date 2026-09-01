@@ -30,7 +30,7 @@ Usage:
   kit compose <agent> [--harness opencode]
                                nix build .#agents-<agent>[-opencode] -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
-                               default --name is the image (unslop), then -alpha … -zulu, then -alpha-alpha
+                               default --name is the image (exact --agent), then -alpha … -zulu, then -alpha-alpha
                       [--workdir-host <path> | --workdir-clone <url> |
                        --workdir-persistent <name>] [--workdir-ref <ref>]
                                Auto-starts the runtime in the background if needed
@@ -143,9 +143,6 @@ async function main(): Promise<void> {
       const { evalAgent } = await import("./lib/nix-eval.ts");
       const { runSecretsCheck } = await import("./lib/devenv.ts");
       const resolved = await evalAgent(root, agent);
-      if (resolved.name !== agent) {
-        console.error(`note: ${agent} → ${resolved.name}`);
-      }
       await runSecretsCheck(root, resolved.name);
       break;
     }
@@ -251,9 +248,6 @@ async function main(): Promise<void> {
       const { evalAgent } = await import("./lib/nix-eval.ts");
       const evaluated = await evalAgent(root, agent);
       const agentName = evaluated.name;
-      if (agentName !== agent) {
-        console.error(`note: ${agent} → ${agentName}`);
-      }
       console.log(`compose ${agentName}: ${evaluated.stack.join(" → ")} (flake .#agents-${agentName})`);
       const { materializeAgent } = await import("./lib/materialize.ts");
       const mat = await materializeAgent(root, agentName, join(root, ".agent"), {
@@ -436,9 +430,6 @@ async function handleSessions(args: string[]): Promise<void> {
         peek.value,
         Object.values((await evalCatalog(root)).agents),
       );
-      if (resolved.aliasedFrom) {
-        console.error(`note: --agent ${resolved.aliasedFrom} → ${resolved.name}`);
-      }
       createAgentName = resolved.name;
       const { assertRequiredSecrets, loadAgentSecretsSync } = await import(
         "./lib/session-secrets.ts"

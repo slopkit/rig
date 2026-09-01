@@ -60,7 +60,7 @@ describe("runtime TLS API", () => {
       headers,
       body: JSON.stringify({
         name: "tls-smoke",
-        agent: "unslop-sample",
+        agent: "deepwriter",
         backend: "nix",
         work: { prompt: "hello" },
       }),

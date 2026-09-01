@@ -21,7 +21,7 @@ export class SessionStore {
 
   async create(input: {
     name?: string;
-    /** Image / requested agent token used when `name` is omitted (`unslop`). */
+    /** Image / requested agent token used when `name` is omitted (`deepwriter`). */
     image?: string;
     agent: string;
     backend?: "nix" | "firecracker";

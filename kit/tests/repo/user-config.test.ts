@@ -93,7 +93,7 @@ repositories = [ "https://should-be-ignored.example" ]
       registries: {},
       repositories: ["s3://one", "https://two.example"],
     };
-    const refs = resolveImageName("unslop-sample@0.1.0", cfg);
+    const refs = resolveImageName("deepwriter@0.1.0", cfg);
     expect(refs.map((r) => r.repo)).toEqual([
       "s3://one",
       "s3://one",

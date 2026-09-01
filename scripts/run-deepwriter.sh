@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# Run the unslop-sample agent: compose → load secrets → OpenCode (DeepSeek).
+# Run the deepwriter agent: compose → load secrets → OpenCode (DeepSeek).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-ENV_FILE="${KIT_SAMPLE_ENV:-$ROOT/.env.unslop-sample}"
+ENV_FILE="${KIT_SAMPLE_ENV:-$ROOT/.env.deepwriter}"
 AGENT_OUT="${AGENT_DIR:-$ROOT/.agent}"
 OPENCODE_BIN="${OPENCODE_BIN:-$ROOT/.kit/tools/node_modules/.bin/opencode}"
 
-echo "==> compose unslop-sample (OpenCode harness)"
-bun run ./kit/src/index.ts compose unslop-sample --harness opencode
+echo "==> compose deepwriter (OpenCode harness)"
+bun run ./kit/src/index.ts compose deepwriter --harness opencode
 
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "==> generating $ENV_FILE (demo SSH key; set DEEPSEEK_API_KEY yourself)"
   umask 077
   KEY_DIR=$(mktemp -d /tmp/kit-sample-ssh-XXXXXX)
-  ssh-keygen -t ed25519 -N "" -f "$KEY_DIR/id_ed25519" -C "kit-unslop-sample" >/dev/null
+  ssh-keygen -t ed25519 -N "" -f "$KEY_DIR/id_ed25519" -C "kit-deepwriter" >/dev/null
   {
-    echo "# Local secrets for unslop-sample (do not commit)"
+    echo "# Local secrets for deepwriter (do not commit)"
     echo "# Exported env vars win over values in this file."
     echo "DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}"
     echo "GIT_SSH_PRIVATE_KEY<<KIT_SSH_EOF"
@@ -62,7 +62,7 @@ done < "$ENV_FILE"
 
 if [[ -z "${DEEPSEEK_API_KEY:-}" || "${DEEPSEEK_API_KEY}" == sk-PLACEHOLDER* ]]; then
   echo "error: DEEPSEEK_API_KEY is missing or still a placeholder." >&2
-  echo "  export DEEPSEEK_API_KEY=sk-... && bash scripts/run-unslop-sample.sh" >&2
+  echo "  export DEEPSEEK_API_KEY=sk-... && bash scripts/run-deepwriter.sh" >&2
   echo "  or put the key in $ENV_FILE" >&2
   exit 1
 fi

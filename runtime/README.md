@@ -55,7 +55,7 @@ export KIT_RUNTIME_URL=https://127.0.0.1:7443
 export KIT_RUNTIME_TOKEN=dev
 export KIT_RUNTIME_INSECURE_TLS=1
 
-bun run kit -- sessions create --agent devops --name review-mr-42 --prompt "review"
+bun run kit -- sessions create --agent devops --prompt "review"   # name: devops, then devops-alpha, …
 bun run kit -- sessions list
 bun run kit -- attach review-mr-42                    # interactive TTY
 bun run kit -- attach review-mr-42 --script "uname -a"  # non-interactive

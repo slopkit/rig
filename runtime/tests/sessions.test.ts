@@ -55,13 +55,13 @@ describe("SessionStore", () => {
 
   test("omitted name is the image, then NATO series", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
-    const a = await store.create({ image: "unslop", agent: "unslop-sample", backend: "nix" });
-    const b = await store.create({ image: "unslop", agent: "unslop-sample", backend: "nix" });
-    const c = await store.create({ image: "unslop", agent: "unslop-sample", backend: "nix" });
-    expect(a.name).toBe("unslop");
-    expect(b.name).toBe("unslop-alpha");
-    expect(c.name).toBe("unslop-bravo");
-    expect(store.getByName("unslop-alpha")?.id).toBe(b.id);
+    const a = await store.create({ image: "deepwriter", agent: "deepwriter", backend: "nix" });
+    const b = await store.create({ image: "deepwriter", agent: "deepwriter", backend: "nix" });
+    const c = await store.create({ image: "deepwriter", agent: "deepwriter", backend: "nix" });
+    expect(a.name).toBe("deepwriter");
+    expect(b.name).toBe("deepwriter-alpha");
+    expect(c.name).toBe("deepwriter-bravo");
+    expect(store.getByName("deepwriter-alpha")?.id).toBe(b.id);
   });
 
   test("falls back to agent when image is omitted", async () => {

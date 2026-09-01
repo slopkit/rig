@@ -31,17 +31,17 @@ bun run kit -- compose devops        # nix build .#agents-devops -o .agent
 bun run kit -- compose devops --harness opencode
 # or directly:
 nix build .#agents-devops -o .agent
-nix build .#agents-unslop-sample-opencode -o .agent
+nix build .#agents-deepwriter-opencode -o .agent
 nix flake check
 bun test
 bun run test:nix     # nix flake check (no Bun in composition)
 bun run e2e
 
-# Sample agent: pstack unslop + OpenCode + DeepSeek + git/SSH secrets
+# Writer agent: pstack unslop + OpenCode + DeepSeek + git/SSH secrets
 # Required layer secrets (secretspec profiles.default) must be in .env.
 # kit injects them into the session; --clearenv drops a host-only export.
-bun run kit -- compose unslop-sample --harness opencode
-bash scripts/run-unslop-sample.sh
+bun run kit -- compose deepwriter --harness opencode
+bash scripts/run-deepwriter.sh
 ```
 
 `test:nix` runs `nix flake check` — agent packages and checks must not need the Bun tree.
@@ -54,12 +54,12 @@ Bare `name@tag` walks `repositories` in the **user-global** config (`$XDG_CONFIG
 
 ```bash
 # secrets: copy .env.example → .env (or keyring) via secretspec (AWS_*, …)
-bun run kit -- publish s3://my-bucket/agents/unslop-sample@0.1.0
-# also: nix run .#publish-agents-unslop-sample   # KIT_S3_BUCKET or KIT_IMAGE
+bun run kit -- publish s3://my-bucket/agents/deepwriter@0.1.0
+# also: nix run .#publish-agents-deepwriter   # KIT_S3_BUCKET or KIT_IMAGE
 
 # Shared layer NARs are stored once by sha256 (nars/<hash>.nar).
-bun run kit -- pull s3://my-bucket/agents/unslop-sample@0.1.0
-bun run kit -- pull unslop-sample@0.1.0   # walks ~/.config/kit/config.toml repositories
+bun run kit -- pull s3://my-bucket/agents/deepwriter@0.1.0
+bun run kit -- pull deepwriter@0.1.0   # walks ~/.config/kit/config.toml repositories
 
 # Business cards + repo home (also uploaded on publish)
 bun run kit -- card serve --port 43191
@@ -73,21 +73,21 @@ runtime if needed. Connection details go to `$XDG_CONFIG_HOME/kit/runtime.json`
 
 ```bash
 # Choose exactly one workdir mode; clone also accepts --workdir-ref <ref>.
-# Default name is the image (`unslop`), then unslop-alpha, …, unslop-zulu,
-# then unslop-alpha-alpha, unslop-alpha-bravo, …
-bun run kit -- sessions create --agent unslop --workdir-host "$PWD" --prompt "hello"
+# Default name is the exact --agent (`deepwriter`), then deepwriter-alpha, …
+# then deepwriter-alpha-alpha, deepwriter-alpha-bravo, …
+bun run kit -- sessions create --agent deepwriter --workdir-host "$PWD" --prompt "hello"
 # Alternatives:
 #   --workdir-clone https://example.com/project.git --workdir-ref main
-#   --workdir-persistent unslop-project
+#   --workdir-persistent deepwriter-project
 bun run kit -- sessions list
 
 # Enter the session root ($HOME=/home/agent, cwd /home/agent/workdir) via bubblewrap:
-# layer packages are on PATH (git, opencode, bash, … for unslop-sample).
-bun run kit -- shell unslop
+# layer packages are on PATH (git, opencode, bash, … for deepwriter).
+bun run kit -- shell deepwriter
 # inside: opencode --version && git --version
 
 # Attach opens a PTY in the same session root (not host checkout PATH):
-bun run kit -- attach unslop
+bun run kit -- attach deepwriter
 
 # optional: start supervisor (background by default; --foreground to attach)
 bun run kit -- runtime start
