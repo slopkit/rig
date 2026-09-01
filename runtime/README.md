@@ -21,7 +21,7 @@ runtime/src/
 
 ```bash
 # From monorepo root — preferred
-bun run kit -- serve
+bun run kit -- runtime start
 
 # Or generate certs + run runtime package directly
 bun run scripts/gen-dev-certs.ts

@@ -275,7 +275,7 @@ export async function serveRuntime(opts: ServeOptions): Promise<void> {
   const { env, port, cert, token, connect, connectPath } = await ensureRuntimeEnv(opts);
   const serverEntry = join(opts.root, "runtime", "src", "server.ts");
 
-  console.log(`kit serve → ${connect.url}`);
+  console.log(`kit runtime start → ${connect.url}`);
   console.log(`  cert: ${cert}`);
   console.log(`  token: ${token}`);
   console.log(`  config: ${connectPath}`);
@@ -300,7 +300,7 @@ export async function serveRuntime(opts: ServeOptions): Promise<void> {
   if (!ok) {
     proc.kill();
     testProc = undefined;
-    throw new Error("kit serve: runtime did not become healthy");
+    throw new Error("kit runtime start: runtime did not become healthy");
   }
 }
 

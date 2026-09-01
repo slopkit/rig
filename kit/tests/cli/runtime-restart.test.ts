@@ -80,8 +80,10 @@ describe("kit runtime CLI usage", () => {
     );
     const out = await new Response(proc.stdout).text();
     await proc.exited;
+    expect(out).toContain("kit runtime start");
     expect(out).toContain("kit runtime restart");
     expect(out).toContain("kit runtime stop");
     expect(out).toContain("kit runtime status");
+    expect(out).not.toContain("kit serve");
   });
 });

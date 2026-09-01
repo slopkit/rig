@@ -51,7 +51,7 @@ export function defaultConfigDir(): string {
   return join(base, "kit");
 }
 
-/** Path where `kit serve` writes connection details for local clients. */
+/** Path where `kit runtime start` writes connection details for local clients. */
 export function runtimeConnectPath(): string {
   if (process.env.KIT_RUNTIME_CONNECT && process.env.KIT_RUNTIME_CONNECT.length > 0) {
     return process.env.KIT_RUNTIME_CONNECT;
@@ -100,7 +100,7 @@ export class RuntimeClient {
       return await fetch(url, {
         ...init,
         headers,
-        // Bun: accept local self-signed certs from `kit serve`
+        // Bun: accept local self-signed certs from `kit runtime start`
         // @ts-expect-error Bun tls option
         tls: this.opts.insecureTls ? { rejectUnauthorized: false } : undefined,
       });
@@ -108,13 +108,13 @@ export class RuntimeClient {
       const msg = e instanceof Error ? e.message : String(e);
       if (/SELF_SIGNED|self.?signed|CERT|certificate/i.test(msg)) {
         throw new Error(
-          `${msg}\nhint: local serve uses a self-signed cert — this client should set insecure TLS automatically for localhost. ` +
+          `${msg}\nhint: local runtime uses a self-signed cert — this client should set insecure TLS automatically for localhost. ` +
             `Try: export KIT_RUNTIME_INSECURE_TLS=1`,
         );
       }
       if (/ECONNREFUSED|Failed to connect|Unable to connect|fetch failed/i.test(msg)) {
         throw new Error(
-          `${msg}\nhint: is runtime up? Run \`bun run kit -- serve\` in another terminal.`,
+          `${msg}\nhint: is runtime up? Run \`bun run kit -- runtime start\` in another terminal.`,
         );
       }
       throw e;
@@ -212,7 +212,7 @@ export class RuntimeClient {
 /**
  * Resolve runtime connection:
  *   1. env (KIT_RUNTIME_*)
- *   2. `$XDG_CONFIG_HOME/kit/runtime.json` from `kit serve`
+ *   2. `$XDG_CONFIG_HOME/kit/runtime.json` from `kit runtime start`
  *   3. localhost defaults (url + token=dev + insecure TLS)
  */
 export function runtimeFromEnv(): RuntimeClient {

@@ -119,7 +119,7 @@ describe("XDG config paths", () => {
   });
 });
 
-describe("kit serve", () => {
+describe("kit runtime start", () => {
   const CERT_DIR = join(tmpdir(), `kit-certs-${process.pid}`);
   const ROOT = join(import.meta.dir, "../../..");
   const XDG = join(tmpdir(), `kit-serve-xdg-${process.pid}`);

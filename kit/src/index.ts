@@ -30,7 +30,7 @@ Usage:
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
                       [--workdir-host <path> | --workdir-clone <url> |
                        --workdir-persistent <name>] [--workdir-ref <ref>]
-                               Auto-starts kit serve in the background if needed
+                               Auto-starts the runtime in the background if needed
   kit sessions list            List sessions on runtime
   kit sessions get <name|id>   Show a session
   kit sessions suspend|resume <name|id>
@@ -41,7 +41,7 @@ Usage:
   kit devenv [<profile>]       Enter host devenv shell with profile (default: devops)
   kit up [<profile>]           Start MCP processes for profile (default: devops)
   kit secrets <agent>          secretspec check for an agent manifest
-  kit serve [--port N]         Start local runtime in the foreground (TLS + token=dev)
+  kit runtime start [--port N] Start local runtime in the foreground (TLS + token=dev)
   kit runtime restart          Stop background runtime (if any) and start a fresh one
   kit runtime stop             Stop background runtime
   kit runtime status           Show whether local runtime is up (+ capabilities)
@@ -49,8 +49,8 @@ Usage:
 
 Runtime defaults (local): KIT_RUNTIME_URL=https://127.0.0.1:7443,
   KIT_RUNTIME_TOKEN=dev, insecure TLS on for localhost.
-  kit serve writes $XDG_CONFIG_HOME/kit/runtime.json for clients.
-  sessions create starts serve in the background if needed.
+  kit runtime start writes $XDG_CONFIG_HOME/kit/runtime.json for clients.
+  sessions create starts the runtime in the background if needed.
 `;
 
 function pad(name: string, width = 16): string {
@@ -268,17 +268,6 @@ async function main(): Promise<void> {
       }
       break;
     }
-    case "serve": {
-      const { value: portFlag, rest } = takeFlag(args, "--port");
-      void rest;
-      const { serveRuntime } = await import("./lib/serve.ts");
-      await serveRuntime({
-        root,
-        port: portFlag ? Number(portFlag) : undefined,
-        replace: true,
-      });
-      break;
-    }
     case "runtime": {
       await handleRuntime(root, args);
       break;
@@ -299,17 +288,26 @@ await main();
 
 async function handleRuntime(root: string, args: string[]): Promise<void> {
   const [sub, ...rest] = args;
-  void rest;
   const {
     restartRuntimeBackground,
     stopBackgroundRuntime,
+    serveRuntime,
     runtimePidPath,
     runtimeLogPath,
   } = await import("./lib/serve.ts");
 
   switch (sub) {
+    case "start": {
+      const { value: portFlag } = takeFlag(rest, "--port");
+      await serveRuntime({
+        root,
+        port: portFlag ? Number(portFlag) : undefined,
+        replace: true,
+      });
+      break;
+    }
     case "restart": {
-      const { value: portFlag } = takeFlag(args.slice(1), "--port");
+      const { value: portFlag } = takeFlag(rest, "--port");
       const r = await restartRuntimeBackground({
         root,
         port: portFlag ? Number(portFlag) : undefined,
@@ -355,7 +353,7 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
       break;
     }
     default:
-      console.error("usage: kit runtime restart|stop|status");
+      console.error("usage: kit runtime start|restart|stop|status");
       process.exit(1);
   }
 }
@@ -385,7 +383,7 @@ async function handleSessions(args: string[]): Promise<void> {
         /SELF_SIGNED|self.?signed|CERT|certificate/i.test(msg)
           ? "\nhint: pull latest kit — localhost self-signed certs are accepted automatically"
           : /fetch|ECONNREFUSED|connection|Failed to connect|Unable to connect|Network/i.test(msg)
-            ? "\nhint: run `bun run kit -- serve` or retry sessions create (auto-starts runtime)"
+            ? "\nhint: run `bun run kit -- runtime start` or retry sessions create (auto-starts runtime)"
             : "";
       console.error(`error: ${msg}${hint}`);
       process.exit(1);

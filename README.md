@@ -71,7 +71,7 @@ bun run kit -- shell unslop
 bun run kit -- attach unslop
 
 # optional: foreground supervisor
-bun run kit -- serve
+bun run kit -- runtime start
 ```
 
 Session shell and attach require **bubblewrap** on PATH (or set `KIT_BWRAP=/path/to/bwrap`).
@@ -81,7 +81,8 @@ For local agent authoring on the host checkout, use `kit devenv [<profile>]` ins
 Restart a stale background supervisor:
 
 ```bash
-kit runtime restart   # or: bun run kit -- runtime restart
+kit runtime start     # foreground
+kit runtime restart   # background stop+start
 kit runtime status
 kit runtime stop
 ```

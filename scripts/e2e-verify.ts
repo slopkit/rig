@@ -120,7 +120,7 @@ async function main(): Promise<void> {
   );
 
   // 3. Serve runtime
-  console.log("\n[3] kit serve");
+  console.log("\n[3] kit runtime start");
   delete process.env.KIT_TLS_CERT;
   delete process.env.KIT_TLS_KEY;
   await serveRuntime({
