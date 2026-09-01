@@ -70,6 +70,31 @@ describe("kit runtime restart", () => {
     const body = (await health.json()) as { capabilities?: string[] };
     expect(body.capabilities).toContain("session-fs");
   }, 30000);
+  test("runtime start defaults to background and exits", async () => {
+    process.env.KIT_RUNTIME_PORT = String(port + 1);
+    const proc = Bun.spawn(
+      ["bun", "run", "./kit/src/index.ts", "runtime", "start", "--port", String(port + 1)],
+      {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          XDG_CONFIG_HOME: XDG,
+          KIT_RUNTIME_PORT: String(port + 1),
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [code, out, err] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    expect(code).toBe(0);
+    const combined = `${out}\n${err}`;
+    expect(combined).toMatch(/runtime (started \(background\)|already up)/);
+    expect(existsSync(join(XDG, "kit", "runtime.pid"))).toBe(true);
+  }, 30000);
 });
 
 describe("kit runtime CLI usage", () => {
@@ -81,6 +106,7 @@ describe("kit runtime CLI usage", () => {
     const out = await new Response(proc.stdout).text();
     await proc.exited;
     expect(out).toContain("kit runtime start");
+    expect(out).toContain("--foreground");
     expect(out).toContain("kit runtime restart");
     expect(out).toContain("kit runtime stop");
     expect(out).toContain("kit runtime status");

@@ -41,7 +41,9 @@ Usage:
   kit devenv [<profile>]       Enter host devenv shell with profile (default: devops)
   kit up [<profile>]           Start MCP processes for profile (default: devops)
   kit secrets <agent>          secretspec check for an agent manifest
-  kit runtime start [--port N] Start local runtime in the foreground (TLS + token=dev)
+  kit runtime start [--port N] [--foreground|-f]
+                               Start local runtime in the background (TLS + token=dev);
+                               --foreground keeps it attached to this terminal
   kit runtime restart          Stop background runtime (if any) and start a fresh one
   kit runtime stop             Stop background runtime
   kit runtime status           Show whether local runtime is up (+ capabilities)
@@ -289,6 +291,7 @@ await main();
 async function handleRuntime(root: string, args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   const {
+    ensureRuntimeBackground,
     restartRuntimeBackground,
     stopBackgroundRuntime,
     serveRuntime,
@@ -298,12 +301,29 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
 
   switch (sub) {
     case "start": {
-      const { value: portFlag } = takeFlag(rest, "--port");
-      await serveRuntime({
-        root,
-        port: portFlag ? Number(portFlag) : undefined,
-        replace: true,
-      });
+      const foreground =
+        rest.includes("--foreground") || rest.includes("-f");
+      const withoutFg = rest.filter(
+        (a) => a !== "--foreground" && a !== "-f",
+      );
+      const { value: portFlag } = takeFlag(withoutFg, "--port");
+      const port = portFlag ? Number(portFlag) : undefined;
+      if (foreground) {
+        await serveRuntime({
+          root,
+          port,
+          replace: true,
+        });
+        break;
+      }
+      const r = await ensureRuntimeBackground({ root, port });
+      if (r.started) {
+        console.log(`runtime started (background) → ${r.url}`);
+      } else {
+        console.log(`runtime already up → ${r.url}`);
+      }
+      console.log(`  config ${r.connectPath}`);
+      console.log(`  log ${runtimeLogPath()}`);
       break;
     }
     case "restart": {

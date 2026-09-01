@@ -70,8 +70,9 @@ bun run kit -- shell unslop
 # Attach opens a PTY in the same session root (not host checkout PATH):
 bun run kit -- attach unslop
 
-# optional: foreground supervisor
+# optional: start supervisor (background by default; --foreground to attach)
 bun run kit -- runtime start
+# bun run kit -- runtime start --foreground
 ```
 
 Session shell and attach require **bubblewrap** on PATH (or set `KIT_BWRAP=/path/to/bwrap`).
@@ -81,8 +82,9 @@ For local agent authoring on the host checkout, use `kit devenv [<profile>]` ins
 Restart a stale background supervisor:
 
 ```bash
-kit runtime start     # foreground
-kit runtime restart   # background stop+start
+kit runtime start              # background (default)
+kit runtime start --foreground # or -f
+kit runtime restart
 kit runtime status
 kit runtime stop
 ```

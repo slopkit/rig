@@ -20,8 +20,9 @@ runtime/src/
 ## Local run
 
 ```bash
-# From monorepo root — preferred
+# From monorepo root — preferred (background)
 bun run kit -- runtime start
+# Foreground: bun run kit -- runtime start --foreground
 
 # Or generate certs + run runtime package directly
 bun run scripts/gen-dev-certs.ts
