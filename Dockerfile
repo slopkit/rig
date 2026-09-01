@@ -9,9 +9,13 @@ RUN set -eu \
       'experimental-features = nix-command flakes' \
       'filter-syscalls = false' \
       >> /etc/nix/nix.conf \
- && nix-env -iA nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl nixpkgs.unzip \
+ && nix-env -iA nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl nixpkgs.unzip nixpkgs.patchelf \
  && set -o pipefail \
- && curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"
+ && curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}" \
+ && INTERP="$(patchelf --print-interpreter "$(command -v nix)")" \
+ && GCC_LIB="$(nix-build --no-out-link '<nixpkgs>' -A stdenv.cc.cc.lib)/lib" \
+ && patchelf --set-interpreter "$INTERP" --set-rpath "$GCC_LIB:$(dirname "$INTERP")" /usr/local/bin/bun \
+ && bun --version
 
 WORKDIR /app
 
