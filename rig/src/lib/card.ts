@@ -4,6 +4,37 @@ export type CardSecret = {
   description?: string;
 };
 
+export type CardSkill = {
+  name: string;
+  repo?: string | null;
+  skill?: string | null;
+  rev?: string | null;
+  hash?: string | null;
+  /** Browser URL for the pinned skill source, when we can derive one. */
+  url?: string | null;
+};
+
+export type CardHook = {
+  id: string;
+  command: string;
+};
+
+export type CardMcp = {
+  name: string;
+  description: string;
+  command: string;
+};
+
+export type CardModels = {
+  default: string | null;
+  providers: { name: string; kind: string; models: string[] }[];
+};
+
+export type CardRunCommand = {
+  label: string;
+  command: string;
+};
+
 export type CardLayerRef = {
   name: string;
   tag: string;
@@ -11,6 +42,17 @@ export type CardLayerRef = {
   cardUrl: string;
   /** Content hash of that layer NAR — pull key for deduplication. */
   narHash: string;
+  description?: string;
+  depends?: string[];
+  packages?: string[];
+  scripts?: string[];
+  skills?: CardSkill[];
+  models?: CardModels;
+  mcp?: CardMcp[];
+  secrets?: CardSecret[];
+  hooks?: CardHook[];
+  files?: string[];
+  sandbox?: { networkAllow: string[]; writeAllow: string[] };
 };
 
 export type CardVersion = {
@@ -35,6 +77,17 @@ export type ArtifactCard = {
   skills: string[];
   mcp: string[];
   sandbox: { networkAllow: number; writeAllow: number };
+  packages?: string[];
+  hooks?: CardHook[];
+  scripts?: string[];
+  files?: string[];
+  skillDetails?: CardSkill[];
+  mcpServers?: CardMcp[];
+  modelsInfo?: CardModels;
+  sandboxRules?: { networkAllow: string[]; writeAllow: string[] };
+  harnesses?: string[];
+  defaultModel?: string | null;
+  runCommands?: CardRunCommand[];
   narHash?: string;
   storePath?: string;
   sizeBytes: number;

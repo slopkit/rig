@@ -68,6 +68,8 @@ bun run rig -- pull deepwriter@0.1.0   # walks ~/.config/rig/config.toml reposit
 bun run rig -- card serve --port 43191
 ```
 
+Agent and layer pages include breadcrumbs back to the repo index, a central `rig pull` / `rig sessions create` / `rig shell` block, published tags with dates, and a per-layer breakdown (skills, secrets, hooks, packages, MCP, sandbox).
+
 ## Runtime (supervisor)
 
 Local DX is zero-config. `sessions create` / `list` / … auto-start a background

@@ -1,5 +1,12 @@
-import type { ArtifactCard, RepoCatalog } from "./card.ts";
+import type {
+  ArtifactCard,
+  CardLayerRef,
+  CardRunCommand,
+  CardSkill,
+  RepoCatalog,
+} from "./card.ts";
 import { websiteUrl } from "./image-ref.ts";
+import { runCommandsFor } from "./card-build.ts";
 
 /** Rig product color — unused in the SlopKit family (indigo, orange, cyan, emerald). */
 export const RIG_LIME = "#84cc16";
@@ -76,6 +83,7 @@ pre {
   align-items: center;
   gap: clamp(1rem, 3vw, 1.75rem);
 }
+a.brand { color: inherit; }
 .logo-mark {
   flex-shrink: 0;
   width: clamp(4.5rem, 12vw, 6.5rem);
@@ -114,9 +122,12 @@ pre {
 .hero-lede { margin: 0; max-width: 40rem; font-size: 1.125rem; color: var(--text-muted); }
 .stats-row {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 1rem;
   margin: 1.5rem 0 2rem;
+}
+@media (min-width: 768px) {
+  .stats-row { grid-template-columns: repeat(4, 1fr); }
 }
 .projects { display: grid; gap: 1.25rem; }
 @media (min-width: 768px) {
@@ -206,6 +217,102 @@ pre {
   .stats-row { grid-template-columns: 1fr; }
   .hero-row { flex-direction: column; }
 }
+.table-wrap { overflow-x: auto; }
+.crumbs { margin: 0 0 1.5rem; }
+.crumbs ol {
+  display: flex; flex-wrap: wrap; gap: 0.35rem 0.5rem;
+  margin: 0; padding: 0; list-style: none;
+  font-size: 0.875rem; color: var(--text-muted);
+}
+.crumbs li { display: flex; align-items: center; gap: 0.5rem; }
+.crumbs li:not(:last-child)::after { content: "/"; color: var(--surface-border); }
+.crumbs a { color: var(--rig-primary); font-weight: 600; }
+.crumbs a:hover { text-decoration: underline; }
+.crumbs [aria-current="page"] { color: var(--text); font-weight: 600; }
+.install { margin: 0 0 2.25rem; }
+.install-card {
+  padding: 1.5rem 1.75rem;
+  border-radius: 1.15rem;
+  border: 1px solid color-mix(in srgb, var(--rig-primary) 35%, var(--surface-border));
+  background: color-mix(in srgb, var(--rig-primary) 7%, var(--surface));
+  box-shadow: 0 12px 40px color-mix(in srgb, var(--rig-primary) 12%, transparent);
+}
+.install-label {
+  margin: 1.1rem 0 0.4rem;
+  font-size: 0.7rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  font-weight: 700;
+  color: var(--rig-primary);
+}
+.install-label:first-child { margin-top: 0; }
+.install pre {
+  font-size: 0.95rem;
+  border-color: color-mix(in srgb, var(--rig-primary) 25%, var(--surface-border));
+}
+.ver-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.ver-table th {
+  text-align: left;
+  font-size: 0.7rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 0.5rem 0.75rem 0.5rem 0;
+  border-bottom: 1px solid var(--surface-divider);
+}
+.ver-table td {
+  padding: 0.75rem 0.75rem 0.75rem 0;
+  border-bottom: 1px solid var(--surface-divider);
+  vertical-align: middle;
+}
+.ver-table a { color: var(--rig-primary); font-weight: 700; }
+.ver-table a:hover { text-decoration: underline; }
+.ver-table .muted { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.layer-list { display: grid; gap: 1.25rem; }
+.layer-panel {
+  padding: 1.35rem 1.5rem;
+  border-radius: 1rem;
+  border: 1px solid var(--surface-border);
+  background: var(--surface);
+}
+.layer-head {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem;
+  margin-bottom: 0.45rem;
+}
+.layer-panel h3 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+.layer-panel h3 a { color: var(--rig-primary); }
+.layer-panel h3 a:hover { text-decoration: underline; }
+.layer-desc { margin: 0 0 0.85rem; color: var(--text-muted); }
+.layer-group { margin: 0.9rem 0 0; }
+.layer-group h4 {
+  margin: 0 0 0.4rem;
+  font-size: 0.7rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--rig-primary);
+}
+.cmd-list { margin: 0; padding: 0; list-style: none; }
+.cmd-list li {
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 0.8rem;
+  padding: 0.4rem 0;
+  border-bottom: 1px solid var(--surface-divider);
+  word-break: break-word;
+}
+.cmd-list .k { color: var(--rig-primary); font-weight: 600; margin-right: 0.55rem; }
+.identity { font-size: 0.85rem; color: var(--text-muted); }
+.identity dt { font-size: 0.7rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--rig-primary); margin: 0.85rem 0 0.25rem; font-weight: 600; }
+.identity dt:first-child { margin-top: 0; }
+.identity dd { margin: 0; }
+.identity code { color: var(--text); word-break: break-all; font-size: 0.8rem; }
+.hash-short { font-family: "Geist Mono", ui-monospace, monospace; font-size: 0.75rem; color: var(--text-muted); }
+.desc-empty { color: var(--text-muted); font-style: italic; }
 `;
 
 function page(title: string, body: string): string {
@@ -230,80 +337,262 @@ function page(title: string, body: string): string {
 `;
 }
 
-function siteHeader(tagline: string): string {
-  return `<header class="site-header">
-    <div class="brand">
-      ${SK_MARK}
+const REPO_HOME = "../../index.html";
+
+function esc(value: string): string {
+  return Bun.escapeHTML(value);
+}
+
+function siteHeader(tagline: string, homeHref?: string): string {
+  const inner = `${SK_MARK}
       <div class="brand-text">
         <h1 class="logo-text">SlopKit</h1>
-        <p class="logo-tagline">${Bun.escapeHTML(tagline)}</p>
-      </div>
+        <p class="logo-tagline">${esc(tagline)}</p>
+      </div>`;
+  const brand = homeHref
+    ? `<a class="brand" href="${esc(homeHref)}">${inner}</a>`
+    : `<div class="brand">${inner}</div>`;
+  return `<header class="site-header">${brand}</header>`;
+}
+
+function formatDay(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toISOString().slice(0, 10);
+}
+
+function formatBytes(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function shortHash(hash: string | undefined): string {
+  if (!hash) return "";
+  return hash.length > 18 ? `${hash.slice(0, 18)}…` : hash;
+}
+
+function chips(items: string[], hrefOf?: (item: string) => string | undefined): string {
+  if (!items.length) return "";
+  return `<ul class="chip-list">${items
+    .map((item) => {
+      const href = hrefOf?.(item);
+      return href
+        ? `<li><a class="chip" href="${esc(href)}">${esc(item)}</a></li>`
+        : `<li><span class="chip">${esc(item)}</span></li>`;
+    })
+    .join("")}</ul>`;
+}
+
+function group(title: string, inner: string): string {
+  if (!inner) return "";
+  return `<div class="layer-group"><h4>${esc(title)}</h4>${inner}</div>`;
+}
+
+function skillChip(skill: CardSkill): string {
+  const label = skill.rev ? `${skill.name}@${skill.rev.slice(0, 7)}` : skill.name;
+  if (skill.url) {
+    return `<li><a class="chip" href="${esc(skill.url)}">${esc(label)}</a></li>`;
+  }
+  return `<li><span class="chip">${esc(label)}</span></li>`;
+}
+
+function renderSkills(skills: CardSkill[] | undefined): string {
+  if (!skills?.length) return "";
+  return `<ul class="chip-list">${skills.map(skillChip).join("")}</ul>`;
+}
+
+function cmdRows(
+  rows: { key: string; value: string }[],
+): string {
+  if (!rows.length) return "";
+  return `<ul class="cmd-list">${rows
+    .map(
+      (row) =>
+        `<li><span class="k">${esc(row.key)}</span><span>${esc(row.value)}</span></li>`,
+    )
+    .join("")}</ul>`;
+}
+
+function renderLayerPanel(layer: CardLayerRef, kindDir: string): string {
+  const secrets = (layer.secrets ?? []).map((s) => ({
+    key: s.name,
+    value: `${s.required ? "required" : "optional"}${s.description ? ` — ${s.description}` : ""}`,
+  }));
+  const hooks = (layer.hooks ?? []).map((h) => ({ key: h.id, value: h.command }));
+  const mcp = (layer.mcp ?? []).map((m) => ({
+    key: m.name,
+    value: m.description || m.command,
+  }));
+  const modelChips = [
+    ...(layer.models?.default ? [`default ${layer.models.default}`] : []),
+    ...(layer.models?.providers.flatMap((p) =>
+      p.models.length ? p.models.map((n) => `${p.name}: ${n}`) : [p.name],
+    ) ?? []),
+  ];
+  return `<article class="layer-panel" id="${esc(kindDir)}-${esc(layer.name)}">
+    <div class="layer-head">
+      <h3><a href="${esc(layer.cardUrl)}">${esc(layer.name)}</a></h3>
+      <vk-badge variant="outline">@${esc(layer.tag)}</vk-badge>
+      ${layer.narHash ? `<span class="hash-short">${esc(shortHash(layer.narHash))}</span>` : ""}
     </div>
-  </header>`;
+    <p class="layer-desc">${layer.description ? esc(layer.description) : "No description."}</p>
+    ${group("Skills", renderSkills(layer.skills))}
+    ${group("Secrets", cmdRows(secrets))}
+    ${group("Hooks", cmdRows(hooks))}
+    ${group("Packages", chips(layer.packages ?? []))}
+    ${group("MCP", cmdRows(mcp))}
+    ${group("Scripts", chips(layer.scripts ?? []))}
+    ${group("Files", chips(layer.files ?? []))}
+    ${group("Models", chips(modelChips))}
+    ${group("Sandbox", chips([
+      ...(layer.sandbox?.networkAllow.map((d) => `net ${d}`) ?? []),
+      ...(layer.sandbox?.writeAllow.map((p) => `write ${p}`) ?? []),
+    ]))}
+    ${group("Depends", chips(layer.depends ?? []))}
+  </article>`;
+}
+
+function breadcrumbs(card: ArtifactCard): string {
+  const kindDir = card.kind === "agent" ? "agents" : "layers";
+  const current = `${card.name}@${card.tag}`;
+  return `<nav class="crumbs" aria-label="Breadcrumb">
+    <ol>
+      <li><a href="${REPO_HOME}">Repo</a></li>
+      <li><a href="${REPO_HOME}#${kindDir}">${kindDir}</a></li>
+      <li aria-current="page">${esc(current)}</li>
+    </ol>
+  </nav>`;
+}
+
+function installHero(card: ArtifactCard): string {
+  const commands: CardRunCommand[] =
+    card.runCommands && card.runCommands.length
+      ? card.runCommands
+      : runCommandsFor(card.kind, card.name, card.image);
+  const blocks = commands
+    .map(
+      (c) =>
+        `<p class="install-label">${esc(c.label)}</p><pre>${esc(c.command)}</pre>`,
+    )
+    .join("");
+  return `<section class="install" id="install">
+    <p class="section-label">Pull and run</p>
+    <div class="install-card">${blocks}</div>
+  </section>`;
+}
+
+function versionTable(card: ArtifactCard): string {
+  if (!card.versions.length) {
+    return `<p class="hero-lede">No published versions yet.</p>`;
+  }
+  const rows = card.versions
+    .map((v) => {
+      const href = websiteUrl({ repo: card.repo, kind: card.kind, name: card.name, tag: v.tag });
+      const current = v.tag === card.tag ? ` <vk-badge variant="soft">this</vk-badge>` : "";
+      return `<tr>
+        <td><a href="${esc(href)}">${esc(v.tag)}</a>${current}</td>
+        <td class="muted"><time datetime="${esc(v.publishedAt)}">${esc(formatDay(v.publishedAt))}</time></td>
+        <td class="muted">${esc(formatBytes(v.sizeBytes))}</td>
+        <td class="muted">${v.pulls.toLocaleString()}</td>
+      </tr>`;
+    })
+    .join("");
+  return `<div class="table-wrap">
+    <table class="ver-table">
+      <thead>
+        <tr><th>Tag</th><th>Published</th><th>Size</th><th>Pulls</th></tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </div>`;
+}
+
+function selfLayer(card: ArtifactCard): CardLayerRef {
+  return {
+    name: card.name,
+    tag: card.tag,
+    image: card.image,
+    cardUrl: card.image,
+    narHash: card.narHash ?? "",
+    description: card.description,
+    depends: card.depends,
+    packages: card.packages,
+    scripts: card.scripts,
+    skills:
+      card.skillDetails ??
+      card.skills.map((name) => ({ name })),
+    models: card.modelsInfo,
+    mcp: card.mcpServers,
+    secrets: card.secrets,
+    hooks: card.hooks,
+    files: card.files,
+    sandbox: card.sandboxRules,
+  };
 }
 
 export function renderArtifactCard(card: ArtifactCard): string {
-  const layerChips = card.layers
-    .map(
-      (l) =>
-        `<li><a class="chip" href="${Bun.escapeHTML(l.cardUrl)}">${Bun.escapeHTML(l.name)}</a></li>`,
-    )
-    .join("");
-  const secretRows = card.secrets.length
-    ? card.secrets
-        .map(
-          (s) =>
-            `<li><span>${Bun.escapeHTML(s.name)}</span><span>${s.required ? "required" : "optional"}</span></li>`,
-        )
-        .join("")
-    : "<li><span>None declared</span><span>—</span></li>";
-  const versions = card.versions
-    .map(
-      (v) =>
-        `<li><a href="${Bun.escapeHTML(websiteUrl({ repo: card.repo, kind: card.kind, name: card.name, tag: v.tag }))}">${Bun.escapeHTML(v.tag)}</a><span>${(v.sizeBytes / (1024 * 1024)).toFixed(1)} MiB</span></li>`,
-    )
-    .join("");
+  const kindDir = card.kind === "agent" ? "agents" : "layers";
+  const layerPanels = card.layers.map((l) => renderLayerPanel(l, kindDir)).join("");
+  const harnesses = (card.harnesses ?? []).map((h) => `<vk-badge variant="outline">${esc(h)}</vk-badge>`).join("");
+  const description = card.description?.trim()
+    ? esc(card.description)
+    : `<span class="desc-empty">No description published for this ${card.kind}.</span>`;
+  const contentsPanel =
+    card.kind === "layer" ? renderLayerPanel(selfLayer(card), "contents") : "";
 
   const body = `
-    ${siteHeader(`Rig · ${card.kind}`)}
+    ${siteHeader(`Rig · ${card.kind}`, REPO_HOME)}
     <main>
+      ${breadcrumbs(card)}
       <section class="hero">
         <div class="hero-row">
-          <img class="avatar lg" src="${Bun.escapeHTML(card.avatarUrl)}" alt="" />
+          <img class="avatar lg" src="${esc(card.avatarUrl)}" alt="" />
           <div>
             <div class="hero-meta">
-              <vk-badge variant="soft">${Bun.escapeHTML(card.kind)}</vk-badge>
-              <vk-badge variant="outline">${Bun.escapeHTML(card.tag)}</vk-badge>
+              <vk-badge variant="soft">${esc(card.kind)}</vk-badge>
+              <vk-badge variant="outline">${esc(card.tag)}</vk-badge>
+              ${harnesses}
+              ${card.defaultModel ? `<vk-badge variant="outline">${esc(card.defaultModel)}</vk-badge>` : ""}
             </div>
-            <h2 class="hero-title">${Bun.escapeHTML(card.name)}</h2>
-            <p class="hero-lede">${Bun.escapeHTML(card.description)}</p>
-            <div class="image-ref">${Bun.escapeHTML(card.image)}</div>
+            <h2 class="hero-title">${esc(card.name)}</h2>
+            <p class="hero-lede">${description}</p>
+            <div class="image-ref">${esc(card.image)}</div>
           </div>
         </div>
       </section>
+      ${installHero(card)}
       <div class="stats-row">
         <vk-stat title="Pulls (est.)" value="${card.pulls.toLocaleString()}" variant="outlined"></vk-stat>
         <vk-stat title="Closure MiB" value="${String(card.sizeMiB)}" variant="outlined"></vk-stat>
         <vk-stat title="Versions" value="${String(card.versions.length)}" variant="outlined"></vk-stat>
+        <vk-stat title="Published" value="${esc(formatDay(card.publishedAt))}" variant="outlined"></vk-stat>
       </div>
-      <div class="two-col">
-        <vk-card variant="elevated">
-          <span slot="header">${card.kind === "agent" ? "Layer stack" : "Depends"}</span>
-          <ul class="chip-list">${layerChips || "<li class='chip'>none</li>"}</ul>
+      <section class="section" id="versions">
+        <p class="section-label">Published versions</p>
+        ${versionTable(card)}
+      </section>
+      <section class="section" id="${card.kind === "agent" ? "layers" : "contents"}">
+        <p class="section-label">${card.kind === "agent" ? "Layers" : "This layer"}</p>
+        <div class="layer-list">${card.kind === "agent" ? layerPanels || "<p class='hero-lede'>No layers in this stack.</p>" : contentsPanel}</div>
+      </section>
+      ${
+        card.kind === "layer" && card.layers.length
+          ? `<section class="section" id="depends">
+        <p class="section-label">Depends</p>
+        <div class="layer-list">${layerPanels}</div>
+      </section>`
+          : ""
+      }
+      <section class="section" id="identity">
+        <p class="section-label">Identity</p>
+        <vk-card variant="outlined">
+          <dl class="identity">
+            <dt>Image</dt><dd><code>${esc(card.image)}</code></dd>
+            ${card.narHash ? `<dt>Digest</dt><dd><code>${esc(card.narHash)}</code></dd>` : ""}
+            ${card.storePath ? `<dt>Store path</dt><dd><code>${esc(card.storePath)}</code></dd>` : ""}
+            <dt>Published</dt><dd><time datetime="${esc(card.publishedAt)}">${esc(formatDay(card.publishedAt))}</time></dd>
+          </dl>
         </vk-card>
-        <vk-card variant="elevated">
-          <span slot="header">Secretspec</span>
-          <ul class="ver-list">${secretRows}</ul>
-        </vk-card>
-        <vk-card variant="elevated">
-          <span slot="header">Published tags</span>
-          <ul class="ver-list">${versions}</ul>
-        </vk-card>
-        <vk-card variant="elevated">
-          <span slot="header">Pull</span>
-          <pre>${Bun.escapeHTML(card.pullCommand)}</pre>
-        </vk-card>
-      </div>
+      </section>
     </main>
     <footer class="site-footer">SlopKit Rig · lime · compose, push, run</footer>`;
   return page(`${card.name} · SlopKit Rig`, body);
@@ -321,7 +610,7 @@ export function renderRepoHome(catalog: RepoCatalog): string {
         <p class="project-lede">${Bun.escapeHTML(a.description)}</p>
         <div class="project-card-footer">
           <vk-badge variant="soft">${Bun.escapeHTML(a.latest)}</vk-badge>
-          <span>${(a.sizeBytes / (1024 * 1024)).toFixed(1)} MiB</span>
+          <span>${a.versions[0] ? `${a.versions[0].publishedAt.slice(0, 10)} · ` : ""}${(a.sizeBytes / (1024 * 1024)).toFixed(1)} MiB</span>
         </div>
       </a>`,
     )
@@ -347,11 +636,11 @@ export function renderRepoHome(catalog: RepoCatalog): string {
         <vk-stat title="Agents MiB" value="${(totalBytes / (1024 * 1024)).toFixed(0)}" variant="outlined"></vk-stat>
         <vk-stat title="Agents" value="${String(catalog.agents.length)}" variant="outlined"></vk-stat>
       </div>
-      <section class="section">
+      <section class="section" id="agents">
         <p class="section-label">Agents</p>
         <div class="projects">${agentTiles || "<p class='hero-lede'>No agents published yet.</p>"}</div>
       </section>
-      <section class="section">
+      <section class="section" id="layers">
         <p class="section-label">Layers</p>
         <ul class="chip-list">${layerChips || "<li class='chip'>none yet</li>"}</ul>
       </section>

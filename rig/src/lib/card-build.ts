@@ -3,13 +3,18 @@ import {
   bytesToMiB,
   fakePulls,
   type ArtifactCard,
+  type CardHook,
   type CardLayerRef,
+  type CardMcp,
+  type CardModels,
+  type CardRunCommand,
   type CardSecret,
+  type CardSkill,
   type CardVersion,
 } from "./card.ts";
 import { formatImageRef, objectPrefix, publicObjectUrl, websiteUrl, type ImageRef } from "./image-ref.ts";
 import { avatarFile } from "./avatar.ts";
-import type { NixAgent, NixCatalog, NixLayer } from "./nix-eval.ts";
+import type { NixAgent, NixCatalog, NixLayer, NixSandbox, NixSkill } from "./nix-eval.ts";
 
 export function parseSecretspecSecrets(text: string): CardSecret[] {
   const out: CardSecret[] = [];
@@ -29,6 +34,108 @@ export function layerSecrets(root: string, layer: NixLayer): CardSecret[] {
   return parseSecretspecSecrets(readFileSync(layer.secretspec, "utf8"));
 }
 
+/** Last path segment of a Nix store path, without the hash prefix. `…/hash-gh-2.67.0` → `gh-2.67.0`. */
+export function packageLabel(storePath: string): string {
+  const base = storePath.split("/").filter(Boolean).pop() ?? storePath;
+  const hashed = base.match(/^[0-9a-z]{32}-(.+)$/);
+  return hashed ? hashed[1] : base;
+}
+
+export function skillSourceUrl(repo: string | null | undefined, rev: string | null | undefined): string | null {
+  if (!repo) return null;
+  const trimmed = repo.replace(/\/$/, "");
+  if (/^https?:\/\//i.test(trimmed)) {
+    return rev ? `${trimmed}/tree/${rev}` : trimmed;
+  }
+  if (/^[^/]+\/[^/]+$/.test(trimmed)) {
+    const base = `https://github.com/${trimmed}`;
+    return rev ? `${base}/tree/${rev}` : base;
+  }
+  return null;
+}
+
+export function sandboxRuleLabel(rule: { domain?: string; ip?: string; cidr?: string }): string {
+  return rule.domain ?? rule.ip ?? rule.cidr ?? "allow";
+}
+
+function cardSkill(skill: NixSkill): CardSkill {
+  return {
+    name: skill.name,
+    repo: skill.repo,
+    skill: skill.skill,
+    rev: skill.rev,
+    hash: skill.hash,
+    url: skillSourceUrl(skill.repo, skill.rev),
+  };
+}
+
+function cardModels(models: NixLayer["models"]): CardModels {
+  return {
+    default: models.default,
+    providers: Object.values(models.providers).map((p) => ({
+      name: p.name,
+      kind: p.kind,
+      models: Object.values(p.models).map((m) => m.name),
+    })),
+  };
+}
+
+function cardMcp(mcp: NixLayer["mcp"]): CardMcp[] {
+  return Object.entries(mcp).map(([name, server]) => ({
+    name,
+    description: server.description,
+    command: [server.command, ...server.args].join(" "),
+  }));
+}
+
+function sandboxLists(sandbox: NixSandbox): { networkAllow: string[]; writeAllow: string[] } {
+  return {
+    networkAllow: sandbox.networkAllow.map(sandboxRuleLabel),
+    writeAllow: sandbox.fsWriteAllow,
+  };
+}
+
+export function detailFromLayer(root: string, ref: CardLayerRef, layer: NixLayer | undefined): CardLayerRef {
+  if (!layer) return ref;
+  return {
+    ...ref,
+    description: layer.description,
+    depends: layer.depends,
+    packages: layer.packages.map(packageLabel),
+    scripts: Object.keys(layer.scripts),
+    skills: layer.skills.map(cardSkill),
+    models: cardModels(layer.models),
+    mcp: cardMcp(layer.mcp),
+    secrets: layerSecrets(root, layer),
+    hooks: layer.hooks.map((h) => ({ id: h.id, command: h.command })),
+    files: layer.files.map((f) => f.path),
+    sandbox: sandboxLists(layer.sandbox),
+  };
+}
+
+export function runCommandsFor(kind: "agent" | "layer", name: string, image: string): CardRunCommand[] {
+  if (kind === "layer") {
+    return [
+      { label: "Pull", command: `rig pull ${image}` },
+      { label: "Inspect", command: `rig inspect ${name}` },
+    ];
+  }
+  return [
+    { label: "Pull", command: `rig pull ${image}` },
+    { label: "Create a session", command: `rig sessions create --agent ${name} --workdir-host "$PWD"` },
+    { label: "Open a shell", command: `rig shell ${name}` },
+  ];
+}
+
+function uniqByName<T extends { name: string }>(items: T[]): T[] {
+  const seen = new Set<string>();
+  return items.filter((item) => (seen.has(item.name) ? false : (seen.add(item.name), true)));
+}
+
+function uniq(items: string[]): string[] {
+  return [...new Set(items)];
+}
+
 export function buildLayerCard(opts: {
   root: string;
   repo: string;
@@ -42,6 +149,12 @@ export function buildLayerCard(opts: {
   const image = formatImageRef(ref);
   const prefix = objectPrefix(ref);
   const avatar = avatarFile(opts.root, opts.layer.name);
+  const secrets = layerSecrets(opts.root, opts.layer);
+  const skills = opts.layer.skills.map(cardSkill);
+  const mcp = cardMcp(opts.layer.mcp);
+  const hooks: CardHook[] = opts.layer.hooks.map((h) => ({ id: h.id, command: h.command }));
+  const packages = opts.layer.packages.map(packageLabel);
+  const sandbox = sandboxLists(opts.layer.sandbox);
   return {
     kind: "layer",
     name: opts.layer.name,
@@ -53,13 +166,21 @@ export function buildLayerCard(opts: {
     stack: [],
     depends: opts.layer.depends,
     layers: opts.layer.depends.map((name) => layerRef(opts.repo, name, opts.tag, "")),
-    secrets: layerSecrets(opts.root, opts.layer),
-    skills: opts.layer.skills.map((s) => s.name),
-    mcp: Object.keys(opts.layer.mcp),
-    sandbox: {
-      networkAllow: opts.layer.sandbox.networkAllow.length,
-      writeAllow: opts.layer.sandbox.fsWriteAllow.length,
-    },
+    secrets,
+    skills: skills.map((s) => s.name),
+    mcp: mcp.map((m) => m.name),
+    sandbox: { networkAllow: sandbox.networkAllow.length, writeAllow: sandbox.writeAllow.length },
+    packages,
+    hooks,
+    scripts: Object.keys(opts.layer.scripts),
+    files: opts.layer.files.map((f) => f.path),
+    skillDetails: skills,
+    mcpServers: mcp,
+    modelsInfo: cardModels(opts.layer.models),
+    sandboxRules: sandbox,
+    harnesses: [],
+    defaultModel: opts.layer.models.default,
+    runCommands: runCommandsFor("layer", opts.layer.name, image),
     narHash: opts.narHash,
     sizeBytes: opts.sizeBytes,
     sizeMiB: bytesToMiB(opts.sizeBytes),
@@ -86,12 +207,21 @@ export function buildAgentCard(opts: {
   const image = formatImageRef(ref);
   const prefix = objectPrefix(ref);
   const avatar = avatarFile(opts.root, opts.agent.name);
-  const secrets = opts.agent.stack.flatMap((n) => {
-    const layer = opts.agent.layers[n] ?? opts.catalog.layers[n];
-    return layer ? layerSecrets(opts.root, layer) : [];
+  const layers = opts.layerRefs.map((layerRefCard) => {
+    const layer = opts.agent.layers[layerRefCard.name] ?? opts.catalog.layers[layerRefCard.name];
+    return detailFromLayer(opts.root, layerRefCard, layer);
   });
-  const seen = new Set<string>();
-  const uniqSecrets = secrets.filter((s) => (seen.has(s.name) ? false : (seen.add(s.name), true)));
+  const secrets = uniqByName(layers.flatMap((l) => l.secrets ?? []));
+  const skills = layers.flatMap((l) => (l.skills ?? []).map((s) => s.name));
+  const mcp = layers.flatMap((l) => (l.mcp ?? []).map((m) => m.name));
+  const packages = uniq(layers.flatMap((l) => l.packages ?? []));
+  const hooks = layers.flatMap((l) => l.hooks ?? []);
+  const scripts = uniq(layers.flatMap((l) => l.scripts ?? []));
+  const files = uniq(layers.flatMap((l) => l.files ?? []));
+  const defaultModel =
+    layers.map((l) => l.models?.default).find((id) => id) ?? null;
+  const networkAllow = layers.reduce((n, l) => n + (l.sandbox?.networkAllow.length ?? 0), 0);
+  const writeAllow = layers.reduce((n, l) => n + (l.sandbox?.writeAllow.length ?? 0), 0);
 
   return {
     kind: "agent",
@@ -103,11 +233,27 @@ export function buildAgentCard(opts: {
     avatarUrl: publicObjectUrl(opts.repo, `${prefix}/${avatar.file}`),
     stack: opts.agent.stack,
     depends: [],
-    layers: opts.layerRefs,
-    secrets: uniqSecrets,
-    skills: opts.agent.stack.flatMap((n) => (opts.agent.layers[n]?.skills ?? []).map((s) => s.name)),
-    mcp: opts.agent.stack.flatMap((n) => Object.keys(opts.agent.layers[n]?.mcp ?? {})),
-    sandbox: { networkAllow: 0, writeAllow: 0 },
+    layers,
+    secrets,
+    skills,
+    mcp,
+    sandbox: { networkAllow, writeAllow },
+    packages,
+    hooks,
+    scripts,
+    files,
+    skillDetails: uniqByName(layers.flatMap((l) => l.skills ?? [])),
+    mcpServers: uniqByName(layers.flatMap((l) => l.mcp ?? [])),
+    modelsInfo: defaultModel
+      ? { default: defaultModel, providers: layers.flatMap((l) => l.models?.providers ?? []) }
+      : undefined,
+    sandboxRules: {
+      networkAllow: uniq(layers.flatMap((l) => l.sandbox?.networkAllow ?? [])),
+      writeAllow: uniq(layers.flatMap((l) => l.sandbox?.writeAllow ?? [])),
+    },
+    harnesses: opts.agent.harnesses ?? [],
+    defaultModel,
+    runCommands: runCommandsFor("agent", opts.agent.name, image),
     narHash: opts.narHash,
     storePath: opts.storePath,
     sizeBytes: opts.sizeBytes,
