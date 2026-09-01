@@ -188,8 +188,8 @@
   # Layer files contribute devenv options via a sibling `devenv.nix` (or `config`
   # in the layer module when only imported from devenv). Never dynamic imports:
   #
-  #   # layers/mylayer/devenv.nix — imported only via devenv profiles
-  #   # (agentImports), never by the project root shell
+  #   # layers/mylayer/devenv.nix — optional host-devenv helper; root devenv
+  #   # does not import layers. Session roots use `packages` only.
   #   { config, lib, ... }:
   #   {
   #     config = lib.mkIf config.agent.layers.mylayer.enable {
@@ -200,6 +200,7 @@
   #
   # Put binaries on `agent.layers.<name>.packages` for session-root / materialize.
   # kit `evalKit` imports `default.nix` only (no devenv option schema). Static
-  # import in profile modules; never `imports = lib.mkIf …` or `imports = config.…`.
-  # First-class `packages` / `scripts` are unioned in modules/agent/default.nix.
+  # import if you wire a custom devenv; never `imports = lib.mkIf …` or
+  # `imports = config.…`. First-class `packages` / `scripts` are unioned in
+  # modules/agent/default.nix.
 }

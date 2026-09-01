@@ -14,7 +14,8 @@ Shared Nix: **separate flakes** — engine `modules/agent`, each `layers/*`, eac
 
 - [Bun](https://bun.sh) ≥ 1.1
 - [Nix](https://nixos.org) with flakes (composition / `kit compose`)
-- Optional: [devenv](https://devenv.sh) + [secretspec](https://secretspec.dev) for `kit build` / `devenv` / `up`
+- Optional: [devenv](https://devenv.sh) for monorepo DX (`devenv shell` / direnv)
+- Optional: [secretspec](https://secretspec.dev) for agent secret manifests (`kit secrets`)
 - Optional: [direnv](https://direnv.net) for automatic project-shell activation (see below)
 
 ## Quick start (kit CLI)
@@ -40,10 +41,6 @@ bun run e2e
 bun run kit -- compose unslop-sample --harness opencode
 export DEEPSEEK_API_KEY=sk-...   # required
 bash scripts/run-unslop-sample.sh
-
-# Host devenv shell for an agent profile (layer packages on PATH)
-bun run kit -- devenv unslop          # alias → unslop-sample
-bun run kit -- devenv unslop-sample
 ```
 
 `test:nix` runs `nix flake check` — agent packages and checks must not need the Bun tree.
@@ -77,8 +74,6 @@ bun run kit -- runtime start
 ```
 
 Session shell and attach require **bubblewrap** on PATH (or set `KIT_BWRAP=/path/to/bwrap`).
-For local agent authoring on the host checkout, use `kit devenv [<profile>]` instead of
-`kit shell`.
 
 Restart a stale background supervisor:
 
@@ -90,9 +85,9 @@ kit runtime status
 kit runtime stop
 ```
 
-Bare `devenv shell` is monorepo DX only (Bun, git, kit) — agent layers are not
-imported there. Use `kit devenv <profile>` / `devenv --profile … shell` for an
-agent host env. Inside either shell, `kit` is on PATH / aliased to `bun run kit --`.
+Bare `devenv shell` / direnv is monorepo DX only (Bun, git, kit) — no agent layers.
+Agent tools live in the session root: `kit compose` then `kit shell` / `kit attach`.
+Inside devenv, `kit` is on PATH / aliased to `bun run kit --`.
 
 ## Direnv
 
@@ -106,8 +101,7 @@ direnv allow
 ```
 
 Uses `--secretspec-provider dotenv` so activation does not need a keyring for
-the empty root secret set. Agent host env stays explicit: `kit devenv <profile>`
-(or edit `.envrc` to `use devenv --profile <name>` temporarily).
+the empty root secret set.
 
 Session processes run with `--clearenv`, so the host environment (tokens, agent sockets)
 stays out of the sandbox. Set `KIT_BWRAP_KEEP_ENV=1` to keep it while debugging.
@@ -120,6 +114,3 @@ Logs: `$XDG_CONFIG_HOME/kit/runtime.log`.
 
 - **Nix** evaluates layers/agents and **materializes** `.agent/` (kit flake `lib.evalKit` / `lib.materializeAgent`). See [`AGENTS.md`](./AGENTS.md) and the [flake ADR](./docs/superpowers/specs/2026-08-30-flake-architecture-adr.md) — do not reimplement composition in TypeScript.
 - **Registry** stores flake refs + locks (`flake-ref.json`); pull does not copy trees into materialize.
-- **kit** never embeds the supervisor — it talks to **runtime** over TLS + API token.
-- Portable hooks materialize for **OpenCode** in v1 (`kit compose --harness opencode`).
-- Full decisions: [`AGENTS.md`](./AGENTS.md). Roadmap: [`docs/superpowers/roadmap.md`](./docs/superpowers/roadmap.md).

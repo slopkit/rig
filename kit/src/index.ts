@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 /**
- * kit — layered agent compositions (Nix modules + devenv + secretspec + supervisor)
+ * kit — layered agent compositions (Nix modules + secretspec + supervisor)
  */
 import { join } from "node:path";
 import { resolveRoot } from "./lib/root.ts";
 import { listAgents, listLayers } from "./lib/catalog.ts";
 import { inspectTarget, stackOf } from "./lib/inspect.ts";
-import { runDevenv, runSecretsCheck } from "./lib/devenv.ts";
+import { runSecretsCheck } from "./lib/devenv.ts";
 import {
   defaultCacheDir,
   findKitConfig,
@@ -36,10 +36,7 @@ Usage:
   kit sessions suspend|resume <name|id>
   kit attach <name|id> [--script 'cmd;…'] [--supervisor URL]
                                Attach to session PTY over WSS (interactive TTY)
-  kit build [<profile>]        Materialize .agent/ via devenv (default: devops)
   kit shell <name|id>          Enter a session shell in its root and workdir
-  kit devenv [<profile>]       Enter host devenv shell with profile (default: devops)
-  kit up [<profile>]           Start MCP processes for profile (default: devops)
   kit secrets <agent>          secretspec check for an agent manifest
   kit runtime start [--port N] [--foreground|-f]
                                Start local runtime in the background (TLS + token=dev);
@@ -116,19 +113,6 @@ async function main(): Promise<void> {
       console.log(stack.join(" "));
       break;
     }
-    case "build": {
-      const profile = args[0] ?? "devops";
-      await runDevenv(root, [
-        "--profile",
-        profile,
-        "--secretspec-provider",
-        "dotenv",
-        "shell",
-        "--",
-        "agentfile-build",
-      ]);
-      break;
-    }
     case "shell": {
       const id = args[0];
       if (!id) {
@@ -145,24 +129,6 @@ async function main(): Promise<void> {
         console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
         process.exit(1);
       }
-      break;
-    }
-    case "devenv": {
-      const profile = args[0] ?? "devops";
-      await runDevenv(
-        root,
-        ["--profile", profile, "--secretspec-provider", "dotenv", "shell"],
-        { replace: true },
-      );
-      break;
-    }
-    case "up": {
-      const profile = args[0] ?? "devops";
-      await runDevenv(
-        root,
-        ["--profile", profile, "--secretspec-provider", "dotenv", "up"],
-        { replace: true },
-      );
       break;
     }
     case "secrets": {

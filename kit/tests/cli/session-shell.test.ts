@@ -19,7 +19,7 @@ afterEach(() => {
 });
 
 describe("session shell", () => {
-  test("usage distinguishes session shell from host devenv", () => {
+  test("usage documents session shell (not a host devenv profile)", () => {
     const result = Bun.spawnSync(["bun", "run", CLI, "help"], {
       stdout: "pipe",
       stderr: "pipe",
@@ -28,7 +28,7 @@ describe("session shell", () => {
     expect(result.exitCode).toBe(0);
     const output = result.stdout.toString();
     expect(output).toContain("kit shell <name|id>");
-    expect(output).toContain("kit devenv [<profile>]");
+    expect(output).not.toContain("kit devenv");
     expect(output).not.toContain("kit shell [<profile>]");
   });
 

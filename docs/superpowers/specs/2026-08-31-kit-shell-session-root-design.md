@@ -26,7 +26,7 @@ Today `kit shell [<profile>]` enters a **devenv shell on the host checkout**: la
 
 - Implementing the real Firecracker VMM / block devices in this slice (layout and persistence *model* must match what FC will use later).
 - Hub / registry publishing of roots.
-- Keeping “devenv shell on monorepo” as the meaning of `kit shell` (renamed to **`kit devenv`** — see Relationship to current commands).
+- Keeping “devenv shell on monorepo” as the meaning of `kit shell` (session shell only; root devenv has no agent profiles).
 
 ## Decisions (locked)
 
@@ -131,9 +131,9 @@ Attach PTY uses the **same** session root and home/workdir mounts as `kit shell`
 | `kit shell [<profile>]` → devenv on checkout | **`kit shell <session>`** → bwrap into session root |
 | `kit compose` → `.agent` symlink in checkout | Still used for local inspect/compose; session home uses the **same materialize semantics**, placed at `/home/agent` |
 | `kit attach` | **Same session root** as `kit shell` (this milestone) |
-| devenv profiles in `devenv.nix` | Authoring/eval surface for agent envs; activation runs **in-root**, not as host `devenv shell` for sessions |
+| devenv profiles in `devenv.nix` | **Removed** — root devenv is monorepo DX only; agent envs are compose + session roots |
 
-Host devenv profile shell is **`kit devenv [<profile>]`** (former `kit shell [<profile>]`).
+Host agent tooling is **`kit compose` + `kit shell` / `kit attach`**, not a devenv profile on the checkout.
 
 ## Implementation sketch (not a plan)
 
@@ -152,11 +152,11 @@ See [`../plans/2026-08-31-session-shell-root.md`](../plans/2026-08-31-session-sh
 | Session FS record | `SessionRecord.fs` = `{ homeDir, workdirHostPath, rootStorePath }` |
 | On-disk layout | `$KIT_DATA_DIR/sessions/<id>/{home,workdir}` + `root-path` file (FC-isomorphic home volume) |
 | Enter | Shared `bwrapEnterArgs` for `kit shell`, `kit attach`, and in-root processes; `KIT_BWRAP` overrides bubblewrap binary |
-| Host devenv | `kit devenv [<profile>]` — not session-scoped |
+| Host devenv | Root `devenv.nix` is monorepo DX only (no agent profiles) |
 
 ## Success criteria
 
-- Enabling `languages.python` (or equivalent) in a layer/agent devenv config makes `python` available **inside** `kit shell <session>` and **`kit attach`**, not only on the host devenv profile.
+- Enabling `languages.python` (or equivalent) via layer `packages` makes `python` available **inside** `kit shell <session>` and **`kit attach`**.
 - `/home/agent` contains materialized agent files at its root (no `.agent` wrapper).
 - cwd is `/home/agent/workdir` and reflects the workdir chosen at session create.
 - Host monorepo is not visible unless it was explicitly attached as that workdir.

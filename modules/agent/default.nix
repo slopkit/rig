@@ -190,14 +190,13 @@ in
 
     processes = mcpProcesses;
 
-    # Only show the agent banner when a profile/agent composition is active.
-    # Root `devenv shell` is project DX (no layers) — keep it quiet.
+    # Only show the agent banner when a composition with layers is active.
     enterShell = lib.mkIf (orderedLayerNames != [ ]) ''
       echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
       echo " agent: ${cfg.name}"
       echo " stack: ${lib.concatStringsSep " → " orderedLayerNames}"
       echo " skills: ${toString (builtins.length allSkills)}  mcp: ${toString (builtins.length (lib.attrNames allMcp))}"
-      echo " tip: agentfile-build | agentfile-inspect | devenv up"
+      echo " tip: kit compose ${cfg.name} | kit shell <session>"
       echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     '';
   };
