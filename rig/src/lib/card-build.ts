@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   bytesToMiB,
   fakePulls,
@@ -19,7 +20,7 @@ import type { NixAgent, NixCatalog, NixLayer, NixSandbox, NixSkill } from "./nix
 export function parseSecretspecSecrets(text: string): CardSecret[] {
   const out: CardSecret[] = [];
   for (const line of text.split("\n")) {
-    const m = line.match(/^([A-Z][A-Z0-9_]*)\s*=\s*\{([^}]*)\}/);
+    const m = line.match(/^\s*([A-Z][A-Z0-9_]*)\s*=\s*\{([^}]*)\}/);
     if (!m) continue;
     const fields = m[2];
     const desc = fields.match(/description\s*=\s*"([^"]*)"/);
@@ -30,8 +31,15 @@ export function parseSecretspecSecrets(text: string): CardSecret[] {
 }
 
 export function layerSecrets(root: string, layer: NixLayer): CardSecret[] {
-  if (!layer.secretspec || !existsSync(layer.secretspec)) return [];
-  return parseSecretspecSecrets(readFileSync(layer.secretspec, "utf8"));
+  const candidates = [
+    layer.secretspec,
+    join(root, "layers", layer.name, "secretspec.toml"),
+  ].filter((p): p is string => Boolean(p));
+  for (const path of candidates) {
+    if (!existsSync(path)) continue;
+    return parseSecretspecSecrets(readFileSync(path, "utf8"));
+  }
+  return [];
 }
 
 /** Last path segment of a Nix store path, without the hash prefix. `…/hash-gh-2.67.0` → `gh-2.67.0`. */

@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import {
   buildAgentCard,
   detailFromLayer,
   layerRef,
+  layerSecrets,
   packageLabel,
+  parseSecretspecSecrets,
   runCommandsFor,
   skillSourceUrl,
 } from "../../src/lib/card-build.ts";
@@ -28,6 +33,44 @@ function nixLayer(partial: Partial<NixLayer> & Pick<NixLayer, "name">): NixLayer
     ...partial,
   };
 }
+
+describe("layerSecrets", () => {
+  test("parses required secrets from TOML", () => {
+    const text = `[profiles.default]
+DEEPSEEK_API_KEY = { description = "DeepSeek API key (https://platform.deepseek.com)", required = true }
+`;
+    expect(parseSecretspecSecrets(text)).toEqual([
+      {
+        name: "DEEPSEEK_API_KEY",
+        required: true,
+        description: "DeepSeek API key (https://platform.deepseek.com)",
+      },
+    ]);
+  });
+
+  test("falls back to layers/<name>/secretspec.toml when the nix path is missing", () => {
+    const root = join(tmpdir(), `rig-secrets-${process.pid}`);
+    mkdirSync(join(root, "layers", "deepseek"), { recursive: true });
+    writeFileSync(
+      join(root, "layers", "deepseek", "secretspec.toml"),
+      `DEEPSEEK_API_KEY = { description = "DeepSeek API token", required = true }\n`,
+    );
+    try {
+      const secrets = layerSecrets(
+        root,
+        nixLayer({
+          name: "deepseek",
+          secretspec: "/nix/store/missing-source/layers/deepseek/secretspec.toml",
+        }),
+      );
+      expect(secrets).toEqual([
+        { name: "DEEPSEEK_API_KEY", required: true, description: "DeepSeek API token" },
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("packageLabel", () => {
   test("strips the nix store hash prefix", () => {
