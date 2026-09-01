@@ -86,16 +86,16 @@
           inherit layers;
           agents = {
             devops = {
-              inherit (devops) name description stackDeclared stack;
+              inherit (devops) name description stackDeclared stack skills harnesses;
             };
             gitlab-only = {
-              inherit (gitlabOnly) name description stackDeclared stack;
+              inherit (gitlabOnly) name description stackDeclared stack skills harnesses;
             };
             github-skill-demo = {
-              inherit (ghSkill) name description stackDeclared stack;
+              inherit (ghSkill) name description stackDeclared stack skills harnesses;
             };
             deepwriter = {
-              inherit (deepwriterEval) name description stackDeclared stack;
+              inherit (deepwriterEval) name description stackDeclared stack skills harnesses;
             };
           };
         };
@@ -160,6 +160,7 @@
           gitlabOnlyRoot = agentGitlabOnly.packages.${system}.root;
           ghSkill = agentGithubSkill.packages.${system}.default;
           ghSkillRoot = agentGithubSkill.packages.${system}.root;
+          deepwriter = agentDeepwriter.packages.${system}.default;
           deepwriterOc = agentDeepwriter.packages.${system}.opencode;
           deepwriterRoot = agentDeepwriter.packages.${system}.root;
 
@@ -188,6 +189,16 @@
               done
               jq -e '.mcpServers.gitlab' "$devops/mcp.json" >/dev/null
               jq -e '.stack == ["base","git","gitlab","github"]' "$devops/stack.json" >/dev/null
+              jq -e '.harnesses == ["opencode","claude"]' "$devops/agent.json" >/dev/null
+              jq -e '.skills | index("gitlab")' "$devops/stack.json" >/dev/null
+              [ -f "$devops/opencode.json" ]
+              [ -f "$devops/harness/opencode/opencode-kit-hooks.js" ]
+              [ -e "$devops/.config/opencode/skills/gitlab/SKILL.md" ]
+              [ -e "$devops/.agents/skills/gitlab/SKILL.md" ]
+              [ -e "$devops/.claude/skills/gitlab/SKILL.md" ]
+              [ -f "$devops/.claude/settings.json" ]
+              jq -e '.skills | index("~/skills")' "$devops/opencode.json" >/dev/null
+              jq -e '.hooks.PreToolUse' "$devops/.claude/settings.json" >/dev/null
               touch "$out"
             '';
 
@@ -212,7 +223,10 @@
             '';
 
           github-skill-demo = pkgs.runCommand "check-github-skill-demo"
-            { inherit ghSkill; }
+            {
+              inherit ghSkill;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
             ''
               set -euo pipefail
               [ -e "$ghSkill/skills/find-skills/SKILL.md" ] \
@@ -220,6 +234,10 @@
                 || { echo "missing find-skills skill"; find "$ghSkill/skills" -maxdepth 2; exit 1; }
               [ -f "$ghSkill/skills/find-skills/skill-ref.json" ]
               grep -q 'fetchFromGitHub' "$ghSkill/skills/find-skills/skill-ref.json"
+              [ -f "$ghSkill/opencode.json" ]
+              [ -e "$ghSkill/.claude/skills/find-skills/skill-ref.json" ] \
+                || [ -e "$ghSkill/.claude/skills/find-skills/SKILL.md" ]
+              jq -e '.skills | index("~/skills")' "$ghSkill/opencode.json" >/dev/null
               touch "$out"
             '';
 
@@ -251,6 +269,7 @@
               [ -f "$deepwriterOc/skills/unslop/SKILL.md" ]
               [ -f "$deepwriterOc/.config/opencode/skills/unslop/SKILL.md" ]
               [ -f "$deepwriterOc/.agents/skills/unslop/SKILL.md" ]
+              [ -e "$deepwriterOc/.claude/skills/unslop/SKILL.md" ]
               [ -f "$deepwriterOc/opencode.json" ]
               [ -f "$deepwriterOc/harness/opencode/opencode-kit-hooks.js" ]
               [ -f "$deepwriterOc/bin/kit-ssh-setup" ]
@@ -259,12 +278,36 @@
               [ -L "$deepwriterOc/packages" ] || [ -d "$deepwriterOc/packages" ]
               jq -e '.provider.deepseek' "$deepwriterOc/opencode.json" >/dev/null
               jq -e '.provider.deepseek.apiType == "chat-completions"' "$deepwriterOc/opencode.json" >/dev/null
+              jq -e '.model == "deepseek/deepseek-chat"' "$deepwriterOc/opencode.json" >/dev/null
               jq -e '.skills | index("~/skills")' "$deepwriterOc/opencode.json" >/dev/null
               jq -e '.stack | index("unslop")' "$deepwriterOc/stack.json" >/dev/null
               jq -e '.stack | index("shell")' "$deepwriterOc/stack.json" >/dev/null
               jq -e '.path | test("/bin$")' "$deepwriterOc/runtime.json" >/dev/null
               test -x "$(jq -r .path "$deepwriterOc/runtime.json")/bash"
               test -x "$(jq -r .path "$deepwriterOc/runtime.json")/git"
+              touch "$out"
+            '';
+
+          harness-modules = pkgs.runCommand "check-harness-modules"
+            {
+              inherit devops deepwriter ghSkill;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              # Default packages include every supported harness (not an opencode-only attr).
+              for agent in "$devops" "$deepwriter" "$ghSkill"; do
+                jq -e '.harnesses == ["opencode","claude"]' "$agent/agent.json" >/dev/null
+                [ -f "$agent/opencode.json" ]
+                [ -f "$agent/harness/opencode/opencode-kit-hooks.js" ]
+                [ -f "$agent/.claude/settings.json" ]
+                [ -L "$agent/.config/opencode/skills" ] || [ -d "$agent/.config/opencode/skills" ]
+                [ -L "$agent/.agents/skills" ] || [ -d "$agent/.agents/skills" ]
+                [ -L "$agent/.claude/skills" ] || [ -d "$agent/.claude/skills" ]
+              done
+              # Models → OpenCode provider (no layer-owned opencode.json).
+              jq -e '.provider.deepseek.options.apiKey == "{env:DEEPSEEK_API_KEY}"' "$deepwriter/opencode.json" >/dev/null
+              test ! -e "${./layers/deepseek}/opencode.json"
               touch "$out"
             '';
 

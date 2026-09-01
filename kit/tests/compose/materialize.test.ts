@@ -11,9 +11,7 @@ describe("materializeAgent (agent flake)", () => {
     const parent = mkdtempSync(join(tmpdir(), "kit-mat-"));
     const out = join(parent, "agent-out");
     try {
-      const result = await materializeAgent(ROOT, "devops", out, {
-        attr: "opencode",
-      });
+      const result = await materializeAgent(ROOT, "devops", out);
       expect(result.errors).toEqual([]);
       expect(lstatSync(out).isSymbolicLink()).toBe(true);
       expect(result.storePath.length).toBeGreaterThan(0);
@@ -27,6 +25,11 @@ describe("materializeAgent (agent flake)", () => {
       expect(
         existsSync(join(out, ".agents", "skills", "gitlab", "SKILL.md")),
       ).toBe(true);
+      expect(
+        existsSync(join(out, ".claude", "skills", "gitlab", "SKILL.md")),
+      ).toBe(true);
+      expect(existsSync(join(out, "opencode.json"))).toBe(true);
+      expect(existsSync(join(out, ".claude", "settings.json"))).toBe(true);
       expect(
         existsSync(join(out, "harness", "opencode", "opencode-kit-hooks.js")),
       ).toBe(true);

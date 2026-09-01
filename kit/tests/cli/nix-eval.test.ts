@@ -56,6 +56,12 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(catalog.agents["github-skill-demo"].stack[0]).toBe("base");
     expect(catalog.agents["github-skill-demo"].stack).toContain("github-skill");
     expect(catalog.layers.base.image).toBe("repo.slopkit.dev/base:latest");
+    expect(catalog.layers.deepseek.models.default).toBe("deepseek/deepseek-chat");
+    expect(catalog.layers.deepseek.models.providers.deepseek.kind).toBe(
+      "openai-compatible",
+    );
+    expect(catalog.agents.devops.skills?.some((s) => s.name === "gitlab")).toBe(true);
+    expect(catalog.agents.devops.harnesses).toEqual(["opencode", "claude"]);
     expect(catalog.agents.deepwriter.stack).toContain("shell");
     expect(catalog.agents.deepwriter.stack).toContain("unslop");
   });

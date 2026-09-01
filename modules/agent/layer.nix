@@ -24,41 +24,15 @@
     };
 
     skills = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule ({ ... }: {
-        options = {
-          name = lib.mkOption {
-            type = lib.types.str;
-            description = "Skill directory / display name under .agent/skills/.";
-          };
-          path = lib.mkOption {
-            type = lib.types.nullOr lib.types.path;
-            default = null;
-            description = "Local path to SKILL.md or skill directory (preferred when vendored in-layer).";
-          };
-          repo = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "GitHub repo (owner/repo or https://github.com/owner/repo). Built via pkgs.fetchFromGitHub.";
-          };
-          skill = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Optional subdir inside the repo (skills/<name> or <name>).";
-          };
-          rev = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "Git revision (commit SHA or tag). Required when repo is set.";
-          };
-          hash = lib.mkOption {
-            type = lib.types.nullOr lib.types.str;
-            default = null;
-            description = "SRI hash for fetchFromGitHub (e.g. sha256-…). Required when repo is set.";
-          };
-        };
-      }));
+      type = lib.types.listOf (lib.types.submodule (import ./skill.nix));
       default = [ ];
-      description = "Skills contributed by this layer (local path, or pinned GitHub repo).";
+      description = "Native skills contributed by this layer. Collected onto the agent and installed by every harness module.";
+    };
+
+    models = lib.mkOption {
+      type = lib.types.submodule (import ./model.nix);
+      default = { };
+      description = "Portable model/provider declarations. Harness modules generate vendor config; do not ship opencode.json here.";
     };
 
     mcp = lib.mkOption {
@@ -149,7 +123,7 @@
         };
       }));
       default = [ ];
-      description = "Portable hooks materialized per harness (v1: OpenCode).";
+      description = "Portable hooks; each harness module maps these into vendor config.";
     };
 
     packages = lib.mkOption {

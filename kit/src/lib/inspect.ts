@@ -27,6 +27,12 @@ export async function inspectTarget(root: string, name: string): Promise<void> {
     console.log(`description: ${agent.description}`);
     console.log(`stack (declared): ${agent.stackDeclared.join(" → ") || "(none)"}`);
     console.log(`stack (resolved): ${agent.stack.join(" → ")}`);
+    if (agent.skills?.length) {
+      console.log(`skills: ${agent.skills.map((s) => s.name).join(", ")}`);
+    }
+    if (agent.harnesses?.length) {
+      console.log(`harnesses: ${agent.harnesses.join(", ")}`);
+    }
     console.log("layers:");
     for (const n of agent.stack) {
       const l = agent.layers[n];
@@ -47,6 +53,12 @@ function printLayer(layer: NixLayer): void {
   console.log(`path: ${layer.dir}`);
   console.log(`description: ${layer.description}`);
   if (layer.image) console.log(`image: ${layer.image}`);
+  if (layer.models?.default || (layer.models?.providers && Object.keys(layer.models.providers).length)) {
+    const ids = Object.keys(layer.models.providers);
+    console.log(
+      `models: default=${layer.models.default ?? "(none)"} providers=${ids.join(", ") || "(none)"}`,
+    );
+  }
   console.log(`depends: ${layer.depends.join(", ") || "(none)"}`);
   console.log(`skills: ${layer.skills.map((s) => s.name).join(", ") || "(none)"}`);
   console.log(`mcp: ${Object.keys(layer.mcp).join(", ") || "(none)"}`);

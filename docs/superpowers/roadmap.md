@@ -35,12 +35,13 @@ Do **not** build the Next.js (or other) app until this item is promoted off the 
 
 **kit:** registry **client** — named registries, pull/cache (nix and/or OCI). Remote layer fetch from day one (independent of hub UI).
 
-## Harness hook adapters (deferred)
+## Harness adapters
 
-v1 materializes portable layer hooks for **OpenCode** only. Research: `research/2026-08-30-harness-hooks.md`.
+v1 materializes **every supported harness** via `modules/harness/` (OpenCode + Claude Code): native skills, portable hooks, portable models. Research: `research/2026-08-30-harness-hooks.md`. Spec: `specs/2026-09-01-native-skills-harness-modules-design.md`.
 
-- [ ] Claude Code (`.claude/settings.json` hooks)
-- [ ] Cursor hooks
+Still deferred (add a harness module; do not special-case in `materialize.nix`):
+
+- [ ] Cursor hooks + skills
 - [ ] VS Code agent hooks
 - [ ] Windsurf Cascade
 - [ ] Pi extensions

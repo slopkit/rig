@@ -27,7 +27,7 @@ Usage:
   kit publish <image>          Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
   kit card serve [--port N]    Preview repo / agent / layer business cards locally
   kit push <flake-dir> <ref>   Publish layer flake + lock to filesystem registry
-  kit compose <agent> [--harness opencode]
+  kit compose <agent> [--harness opencode|claude]
                                nix build .#agents-<agent>[-opencode] -o .agent
   kit sessions create --agent <name> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
                                default --name is the image (exact --agent), then -alpha … -zulu, then -alpha-alpha
@@ -241,8 +241,8 @@ async function main(): Promise<void> {
         console.error("error: compose requires an agent name");
         process.exit(1);
       }
-      if (harness && harness !== "opencode") {
-        console.error(`error: unknown harness '${harness}' (v1 supports: opencode)`);
+      if (harness && harness !== "opencode" && harness !== "claude") {
+        console.error(`error: unknown harness '${harness}' (supported: opencode, claude)`);
         process.exit(1);
       }
       const { evalAgent } = await import("./lib/nix-eval.ts");
@@ -251,7 +251,7 @@ async function main(): Promise<void> {
       console.log(`compose ${agentName}: ${evaluated.stack.join(" → ")} (flake .#agents-${agentName})`);
       const { materializeAgent } = await import("./lib/materialize.ts");
       const mat = await materializeAgent(root, agentName, join(root, ".agent"), {
-        attr: harness === "opencode" ? "opencode" : "default",
+        attr: "default",
       });
       if (mat.errors.length) {
         console.error("materialize errors:");
@@ -269,6 +269,15 @@ async function main(): Promise<void> {
           process.exit(1);
         }
         console.log(`  OpenCode hooks → ${hookPath}`);
+      }
+      if (harness === "claude") {
+        const settingsPath = join(root, ".agent", ".claude", "settings.json");
+        const { existsSync } = await import("node:fs");
+        if (!existsSync(settingsPath)) {
+          console.error(`error: expected Claude settings at ${settingsPath}`);
+          process.exit(1);
+        }
+        console.log(`  Claude settings → ${settingsPath}`);
       }
       break;
     }

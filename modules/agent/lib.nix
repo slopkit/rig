@@ -37,12 +37,22 @@ let
   exportSkill = s: {
     inherit (s) name repo skill rev hash;
     path = if s.path == null then null else toString s.path;
-  };
+  } // lib.optionalAttrs (s ? layer) { inherit (s) layer; };
 
   exportMcp = _: m: {
     inherit (m) command args description;
     secretsScope = m.secretsScope;
     env = m.env;
+  };
+
+  exportModels = m: {
+    default = m.default;
+    providers = lib.mapAttrs
+      (_: p: {
+        inherit (p) name kind baseURL apiKeyEnv;
+        models = lib.mapAttrs (_: md: { inherit (md) name; }) p.models;
+      })
+      m.providers;
   };
 
   exportLayer = n: l: {
@@ -51,6 +61,7 @@ let
     packages = map toString l.packages;
     scripts = lib.mapAttrs (_: s: { inherit (s) exec; }) l.scripts;
     skills = map exportSkill l.skills;
+    models = exportModels l.models;
     mcp = lib.mapAttrs exportMcp l.mcp;
     secretspec = if l.secretspec == null then null else toString l.secretspec;
     sandbox = {
@@ -67,6 +78,36 @@ let
     hooks = map (h: { inherit (h) id command; }) l.hooks;
     dir = "kitLayers.${n}";
   };
+
+  # Later stack entries win on the same skill name; first-seen order is kept.
+  collectSkills = layersExport: stack:
+    let
+      ordered = lib.concatMap
+        (n: map (s: s // { layer = n; }) layersExport.${n}.skills)
+        stack;
+      names = lib.unique (map (s: s.name) ordered);
+      byName = lib.foldl' (acc: s: acc // { ${s.name} = s; }) { } ordered;
+    in
+    map (n: byName.${n}) names;
+
+  collectHooks = layersExport: stack:
+    lib.concatMap
+      (n: map (h: h // { layer = n; }) layersExport.${n}.hooks)
+      stack;
+
+  collectModels = layersExport: stack:
+    lib.foldl'
+      (acc: n:
+        let m = layersExport.${n}.models;
+        in {
+          default = if m.default != null then m.default else acc.default;
+          providers = acc.providers // m.providers;
+        }
+      )
+      { default = null; providers = { }; }
+      stack;
+
+  harnessLib = import ../harness { inherit lib; };
 
   evalModules' = { layerModules, agentModules ? [ ] }:
     lib.evalModules {
@@ -101,22 +142,30 @@ rec {
       if name == "" then throw "evalKit: mode=layer requires name"
       else if !(layersExport ? ${name}) then throw "evalKit: unknown layer '${name}'"
       else layersExport.${name}
-    else if mode == "agent" then {
-      name = cfg.name;
-      description = cfg.description;
-      stackDeclared = cfg.stack;
-      stack = resolveDepends layersExport (
-        if layersExport ? base then lib.unique ([ "base" ] ++ cfg.stack) else cfg.stack
-      );
-      layers = layersExport;
-    }
+    else if mode == "agent" then
+      let
+        stack = resolveDepends layersExport (
+          if layersExport ? base then lib.unique ([ "base" ] ++ cfg.stack) else cfg.stack
+        );
+      in
+      {
+        name = cfg.name;
+        description = cfg.description;
+        stackDeclared = cfg.stack;
+        inherit stack;
+        layers = layersExport;
+        skills = collectSkills layersExport stack;
+        hooks = collectHooks layersExport stack;
+        models = collectModels layersExport stack;
+        harnesses = harnessLib.names;
+      }
     else throw "evalKit: unknown mode '${mode}' (layers|layer|agent)";
 
   /** Build materialized `.agent/` derivation from explicit modules. */
   materializeAgent =
     { layerModules
     , agentModule
-    , harness ? "" # "" | "opencode"
+    , harness ? "" # ignored: every supported harness is always applied
     }:
     import ./materialize.nix {
       inherit pkgs lib skillSrc;
@@ -125,7 +174,6 @@ rec {
         agentModules = [ agentModule ];
         mode = "agent";
       };
-      inherit harness;
     };
 
   /** Build session root store path (layer packages merged for bwrap bind). */

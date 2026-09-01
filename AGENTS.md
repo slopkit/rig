@@ -36,7 +36,7 @@ kit compose/pull/push  ──►  named registries  ◄──  hub (browse/publi
 - **Named registries** may expose nix binary-cache and/or OCI transports under one name.
 - **ACP** is the streaming API for editors/CI (full agentic context). **AG-UI** is deferred (roadmap).
 - **`kit attach`** targets a **runtime** session’s harness UI (incl. remote).
-- Active harness for hook materialization in v1: **OpenCode** (others on roadmap).
+- Active harnesses: **OpenCode** and **Claude Code**. Each is a module under `modules/harness/` that generates its own config from native skills, hooks, and models. Add a harness by adding a module — do not special-case tools in `materialize.nix`.
 
 ## Nix builds — do not reimplement in TypeScript
 
@@ -66,7 +66,7 @@ user-global config (`$XDG_CONFIG_HOME/kit/config.toml`). See
 | Concern | Owner | Not allowed |
 |---|---|---|
 | Read layer/agent declarations (`depends`, skills, MCP, sandbox, files, hooks, secretspec, stack) | **`nix eval`** via kit flake `lib.evalKit` (wrapper: `kit/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix`; scanning a workspace tree as the API |
-| Compose + materialize `.agent/` (merged files, sandbox policy, skills, `mcp.json`, secretspec extends, stack metadata, OpenCode hooks) | **Nix derivation** via kit flake `lib.materializeAgent` / agent flake `packages.default` | Reimplementing merge/build in TypeScript; **copying store outputs with Bun/Node**; Bun-fetched skills |
+| Compose + materialize `.agent/` (merged files, sandbox policy, native skills, `mcp.json`, secretspec extends, stack metadata, **all** harness configs) | **Nix derivation** via kit flake `lib.materializeAgent` / agent flake `packages.default` | Reimplementing merge/build in TypeScript; **copying store outputs with Bun/Node**; Bun-fetched skills; hand-written `opencode.json` in layers |
 | Registry pull/push (**flake refs + locks**), runtime HTTP/ACP/attach CLI | **`kit` (Bun)** | Embedding a second composition engine; injecting absolute cache dirs into materialize; treating registry pull as a source-tree copy for builds |
 
 Rules for agents and humans:
@@ -207,16 +207,16 @@ Details in `docs/superpowers/roadmap.md`.
 
 Layers are the unit of composition. Agents are ordered stacks. Later layers override earlier ones unless a path is **mergeable**. Every agent stack starts with **base** (`repo.slopkit.dev/base:latest`); agents do not list it.
 
-### Capabilities
+### Skills (native entity)
 
-`depends`, `skills`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `kit attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` + `python311` on `packages` (and documents `languages.python` via `mkIf` in `layers/shell/devenv.nix`).
+Skills are first-class composed data, not a harness-specific file drop.
 
-### Skills
+- Layers **declare** them (`agent.layers.<name>.skills` — local `path` or GitHub `repo`+`rev`+SRI `hash`).
+- `evalKit` **collects** them onto the agent (`agent.skills`; later stack entries win on the same name).
+- Materialize always installs the canonical tree at `skills/<name>/`.
+- **Every supported harness module** then installs that tree into the paths the tool actually scans (OpenCode: `.config/opencode/skills`, `.agents/skills`, plus `opencode.json` `"skills": ["~/skills"]`; Claude Code: `.claude/skills`). Defining a skill is enough — do not add per-harness copies or `files."opencode.json"`.
 
-A skill entry is either:
-
-- **Local** — path to `SKILL.md` or skill directory in the layer.
-- **GitHub repo** — pinned with **`rev` + SRI `hash`** (`sha256-…`), resolved by Nix via `pkgs.fetchFromGitHub` in [`modules/agent/skill-src.nix`](./modules/agent/skill-src.nix) during `materialize.nix`. Optional `skill` selects a subdirectory (`skills/<name>` or `<name>`). Example:
+GitHub skills are pinned with **`rev` + SRI `hash`** (`sha256-…`), resolved by Nix via `pkgs.fetchFromGitHub` in [`modules/agent/skill-src.nix`](./modules/agent/skill-src.nix) during `materialize.nix`. Optional `skill` selects a subdirectory (`skills/<name>` or `<name>`). Example:
 
 ```nix
 skills = [{
@@ -231,6 +231,23 @@ skills = [{
 If the repo contents at that rev change, the hash no longer matches and the Nix build fails. Kit does **not** run `npx skills add` or pass skill paths into Nix.
 
 Local and GitHub skills compose the same way in the stack.
+
+### Models (portable)
+
+Layers declare `models.default` and `models.providers.<id>` (`kind`, `baseURL`, `apiKeyEnv`, model display names). Harness modules map that into vendor config. The DeepSeek layer is a model provider, not an OpenCode JSON file.
+
+### Harness modules
+
+Each harness is a Nix module in [`modules/harness/`](./modules/harness/) that receives the composed agent (`skills`, `hooks`, `models`) and returns generated `files` plus `skillLinks` to canonical `skills/`.
+
+| Harness | Skill install | Generated from |
+|---|---|---|
+| **opencode** | `.config/opencode/skills`, `.agents/skills` | models → `opencode.json`; hooks → `harness/opencode/opencode-kit-hooks.js` |
+| **claude** | `.claude/skills` | hooks → `.claude/settings.json` |
+
+Materialize applies **all** of them. `packages.opencode` is an alias of `default`. `kit compose --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
+
+Cursor, Windsurf, Pi, Codex — add a module when needed (`docs/superpowers/roadmap.md`).
 
 ### Sandbox (default deny)
 
@@ -269,11 +286,12 @@ sandbox = {
 
 ### Hooks module (cross-harness)
 
-Layers declare **portable** hooks (`session.start|idle|end`, `prompt.submit`, `tool.before|after`, `permission.ask`, …).  
-A **hooks materializer** writes harness-native files:
+Layers declare **portable** hooks (`session.start|idle|end`, `prompt.submit`, `tool.before|after`, `permission.ask`, …).
+Each **harness module** maps them into vendor files (OpenCode plugin, Claude `settings.json`, …). Unknown hook ids for a given harness are skipped.
 
-- **v1:** **OpenCode** plugins (`tool.execute.before`, `event` / `session.*`, etc.).
-- **Roadmap:** Claude Code, Cursor, VS Code agents, Windsurf, Pi, Codex — see roadmap + `docs/superpowers/research/2026-08-30-harness-hooks.md`.
+### Capabilities
+
+`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `kit attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` + `python311` on `packages` (and documents `languages.python` via `mkIf` in `layers/shell/devenv.nix`).
 
 ### Remote layers (v1 — core)
 
@@ -290,6 +308,6 @@ Fetching layers from a **named registry** is required from day one (not deferred
 | [`docs/adr/`](./docs/adr/) | **Accepted ADRs** (see [`README`](./docs/adr/README.md)) |
 | [`docs/adr/2026-08-30-flake-architecture-adr.md`](./docs/adr/2026-08-30-flake-architecture-adr.md) | Flake-native layers & agents |
 | [`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md) | Root devenv = monorepo DX only |
-| `docs/superpowers/specs/` | Evolving design drafts (not ADRs) |
+| [`docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md`](./docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md) | Native skills + harness modules |
 | `docs/superpowers/roadmap.md` | Deferred / unlocked features |
 | `docs/superpowers/research/` | Protocol, suspend, MicroVM notes |

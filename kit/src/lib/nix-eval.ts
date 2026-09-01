@@ -15,6 +15,20 @@ export type NixSkill = {
   skill: string | null;
   rev: string | null;
   hash: string | null;
+  layer?: string | null;
+};
+
+export type NixModelProvider = {
+  name: string;
+  kind: string;
+  baseURL: string | null;
+  apiKeyEnv: string | null;
+  models: Record<string, { name: string }>;
+};
+
+export type NixModels = {
+  default: string | null;
+  providers: Record<string, NixModelProvider>;
 };
 
 export type NixMcpServer = {
@@ -52,6 +66,7 @@ export type NixLayer = {
   packages: string[];
   scripts: Record<string, { exec: string }>;
   skills: NixSkill[];
+  models: NixModels;
   mcp: Record<string, NixMcpServer>;
   secretspec: string | null;
   sandbox: NixSandbox;
@@ -65,6 +80,8 @@ export type NixAgent = {
   description: string;
   stackDeclared: string[];
   stack: string[];
+  skills?: NixSkill[];
+  harnesses?: string[];
   layers: Record<string, NixLayer>;
 };
 
@@ -77,6 +94,8 @@ export type NixCatalog = {
       description: string;
       stackDeclared: string[];
       stack: string[];
+      skills?: NixSkill[];
+      harnesses?: string[];
     }
   >;
 };

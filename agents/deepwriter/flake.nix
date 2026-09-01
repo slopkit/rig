@@ -21,9 +21,9 @@
         (import ../../layers/deepseek/default.nix)
       ];
       agentModule = import ./default.nix;
-      materialize = { pkgs, harness }:
+      materialize = { pkgs }:
         (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).materializeAgent {
-          inherit layerModules agentModule harness;
+          inherit layerModules agentModule;
         };
       sessionRoot = { pkgs }:
         (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).sessionRootAgent {
@@ -40,8 +40,8 @@
       packages = forAllSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system};
         in {
-          default = materialize { inherit pkgs; harness = ""; };
-          opencode = materialize { inherit pkgs; harness = "opencode"; };
+          default = materialize { inherit pkgs; };
+          opencode = materialize { inherit pkgs; };
           root = sessionRoot { inherit pkgs; };
         }
       );

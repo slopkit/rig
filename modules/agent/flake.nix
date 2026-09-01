@@ -44,11 +44,33 @@
             ];
             mode = "agent";
           };
+          emptyMat = engine.materializeAgent {
+            layerModules = [ ];
+            agentModule = ({ ... }: {
+              agent.name = "empty";
+              agent.description = "engine smoke";
+              agent.stack = [ ];
+            });
+          };
         in
         {
           eval-empty = pkgs.runCommand "kit-engine-eval-empty" { } ''
             echo ${smoke.name} > "$out"
           '';
+          empty-harnesses = pkgs.runCommand "kit-engine-empty-harnesses"
+            {
+              inherit emptyMat;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              jq -e '.harnesses == ["opencode","claude"]' "$emptyMat/agent.json" >/dev/null
+              [ -f "$emptyMat/opencode.json" ]
+              [ -f "$emptyMat/.claude/settings.json" ]
+              [ -f "$emptyMat/harness/opencode/opencode-kit-hooks.js" ]
+              jq -e '.skills | index("~/skills")' "$emptyMat/opencode.json" >/dev/null
+              touch "$out"
+            '';
         }
       );
     };

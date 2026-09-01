@@ -12,7 +12,7 @@ import { join } from "node:path";
 import type { SandboxPolicy } from "./sandbox.ts";
 
 export type MaterializeOptions = {
-  /** Flake attribute; default `default`. Use `opencode` for harness build. */
+  /** Flake attribute; default `default`. `opencode` is an alias of default. */
   attr?: string;
   /**
    * Override flake installable (default monorepo `.#agents-<name>` /

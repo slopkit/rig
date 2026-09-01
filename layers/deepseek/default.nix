@@ -1,9 +1,9 @@
-# Layer: DeepSeek provider for OpenCode (API key via secretspec).
+# Layer: DeepSeek model provider (API key via secretspec).
 { lib, pkgs, ... }:
 {
   agent.layers.deepseek = {
     enable = lib.mkDefault false;
-    description = "DeepSeek API for OpenCode; DEEPSEEK_API_KEY from secretspec.";
+    description = "DeepSeek API; DEEPSEEK_API_KEY from secretspec. Harnesses map models.* to vendor config.";
     secretspec = ./secretspec.toml;
     sandbox = {
       network.allow = [
@@ -14,9 +14,18 @@
     };
     # OpenCode CLI on session PATH (kit shell / attach root).
     packages = [ pkgs.opencode ];
-    files."opencode.json" = {
-      source = ./opencode.json;
-      mergeable = false;
+    models = {
+      default = "deepseek/deepseek-chat";
+      providers.deepseek = {
+        name = "DeepSeek";
+        kind = "openai-compatible";
+        baseURL = "https://api.deepseek.com/v1";
+        apiKeyEnv = "DEEPSEEK_API_KEY";
+        models = {
+          deepseek-chat = { name = "DeepSeek Chat"; };
+          deepseek-reasoner = { name = "DeepSeek Reasoner"; };
+        };
+      };
     };
     files."AGENTS.md" = {
       source = ./AGENTS.md;
