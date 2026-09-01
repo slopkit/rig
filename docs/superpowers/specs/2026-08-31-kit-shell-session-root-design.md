@@ -133,7 +133,8 @@ Attach PTY uses the **same** session root and home/workdir mounts as `kit shell`
 | `kit attach` | **Same session root** as `kit shell` (this milestone) |
 | devenv profiles in `devenv.nix` | **Removed** — root devenv is monorepo DX only; agent envs are compose + session roots |
 
-Host agent tooling is **`kit compose` + `kit shell` / `kit attach`**, not a devenv profile on the checkout.
+**Related ADRs:** root devenv is monorepo DX only — no agent profiles
+([`2026-09-01-root-devenv-dx-only-adr.md`](./2026-09-01-root-devenv-dx-only-adr.md)).
 
 ## Implementation sketch (not a plan)
 

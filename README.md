@@ -113,4 +113,5 @@ Logs: `$XDG_CONFIG_HOME/kit/runtime.log`.
 ## Architecture
 
 - **Nix** evaluates layers/agents and **materializes** `.agent/` (kit flake `lib.evalKit` / `lib.materializeAgent`). See [`AGENTS.md`](./AGENTS.md) and the [flake ADR](./docs/superpowers/specs/2026-08-30-flake-architecture-adr.md) — do not reimplement composition in TypeScript.
+- **Root devenv** is monorepo DX only (no agent profiles) — [ADR](./docs/superpowers/specs/2026-09-01-root-devenv-dx-only-adr.md).
 - **Registry** stores flake refs + locks (`flake-ref.json`); pull does not copy trees into materialize.

@@ -1,8 +1,8 @@
 { pkgs, ... }:
 {
   # Project devenv: monorepo DX only (Bun, git, kit CLI).
-  # Agent environments come from compose + session roots (`kit compose`, `kit shell`),
-  # not devenv profiles.
+  # ADR: docs/superpowers/specs/2026-09-01-root-devenv-dx-only-adr.md
+  # Agent environments: kit compose + kit shell / attach — not devenv profiles.
   packages = [
     pkgs.git
     pkgs.nodejs_22
