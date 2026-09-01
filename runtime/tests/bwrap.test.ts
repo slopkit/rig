@@ -13,7 +13,7 @@ const BINDS = [
   "/home",
   "--dir",
   "/home/agent",
-  "--dir",
+  "--tmpfs",
   "/tmp",
   "--dir",
   "/dev",
@@ -46,6 +46,18 @@ const BINDS = [
   "--setenv",
   "PATH",
   "/bin:/usr/bin",
+  "--setenv",
+  "TMPDIR",
+  "/tmp",
+  "--setenv",
+  "XDG_CACHE_HOME",
+  "/home/agent/.cache",
+  "--setenv",
+  "XDG_STATE_HOME",
+  "/home/agent/.local/state",
+  "--setenv",
+  "XDG_DATA_HOME",
+  "/home/agent/.local/share",
 ];
 
 const session = {
@@ -142,7 +154,8 @@ describe("bwrapEnterArgs", () => {
         "/bin/bash",
         "-c",
         'echo "$HOME"; pwd; command -v script; echo "$KIT_SESSION_ID"; ' +
-          'echo "${KIT_BWRAP_SECRET_PROBE:-unset}"; test -f "$HOME/stack.json"',
+          'echo "${KIT_BWRAP_SECRET_PROBE:-unset}"; test -f "$HOME/stack.json"; ' +
+          'mkdir -p /tmp/opencode && test -w /tmp/opencode',
       ],
     });
 

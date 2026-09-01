@@ -31,7 +31,8 @@ export function bwrapEnterArgs(opts: {
     "/home",
     "--dir",
     "/home/agent",
-    "--dir",
+    // Writable scratch — root /tmp is read-only under --ro-bind.
+    "--tmpfs",
     "/tmp",
     "--dir",
     "/dev",
@@ -64,6 +65,18 @@ export function bwrapEnterArgs(opts: {
     "--setenv",
     "PATH",
     "/bin:/usr/bin",
+    "--setenv",
+    "TMPDIR",
+    "/tmp",
+    "--setenv",
+    "XDG_CACHE_HOME",
+    "/home/agent/.cache",
+    "--setenv",
+    "XDG_STATE_HOME",
+    "/home/agent/.local/state",
+    "--setenv",
+    "XDG_DATA_HOME",
+    "/home/agent/.local/share",
     ...(clearEnv
       ? ["--setenv", "TERM", process.env.TERM || "xterm-256color"]
       : []),
