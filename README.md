@@ -52,7 +52,7 @@ Image names include the repository URL. Publish uses [Bun.S3Client](https://bun.
 Bare `name@tag` walks `repositories` in the **user-global** config (`$XDG_CONFIG_HOME/kit/config.toml`, default `~/.config/kit/config.toml`). Project `kit.toml` is only named registries. Example: [`docs/kit.config.toml.example`](./docs/kit.config.toml.example). Override the file with `KIT_USER_CONFIG` or the directory with `KIT_CONFIG_DIR`.
 
 ```bash
-# secrets in .env / keyring via secretspec (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, …)
+# secrets: copy .env.example → .env (or keyring) via secretspec (AWS_*, …)
 bun run kit -- publish s3://my-bucket/agents/unslop-sample@0.1.0
 # also: nix run .#publish-agents-unslop-sample   # KIT_S3_BUCKET or KIT_IMAGE
 
