@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { which } from "./which.ts";
+import { SecretSpec } from "secretspec";
 
 export async function runSecretsCheck(root: string, agent: string): Promise<void> {
   const manifest = join(root, "agents", agent, "secretspec.toml");
@@ -8,22 +8,14 @@ export async function runSecretsCheck(root: string, agent: string): Promise<void
     process.exit(1);
   }
 
-  const secretspec = which("secretspec");
-  if (!secretspec) {
-    console.log("secretspec CLI not on PATH; showing manifest:");
-    console.log(await Bun.file(manifest).text());
-    return;
-  }
+  const report = await SecretSpec.builder()
+    .withPath(manifest)
+    .withProfile("development")
+    .withReason("kit secrets")
+    .reportAsync();
 
-  const proc = Bun.spawn(
-    [secretspec, "check", "--config", manifest, "--profile", "development"],
-    {
-      cwd: root,
-      stdin: "inherit",
-      stdout: "inherit",
-      stderr: "inherit",
-      env: process.env,
-    },
-  );
-  await proc.exited;
+  console.log(`secretspec ${report.profile}${report.scope ? ` scope=${report.scope}` : ""}`);
+  for (const secret of report.secrets) {
+    console.log(`  ${secret.name}\t${secret.status}${secret.required ? " required" : ""}`);
+  }
 }

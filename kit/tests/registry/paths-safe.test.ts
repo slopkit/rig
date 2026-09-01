@@ -41,6 +41,7 @@ describe("path safety", () => {
         registries: {
           remote: { layers: { baseUrl: "https://example.test/layers" } },
         },
+        repositories: [],
       };
       await expect(pullLayer("remote/demo@latest", cfg, cache)).rejects.toThrow(
         /invalid|flake/i,
@@ -91,6 +92,7 @@ describe("path safety", () => {
         registries: {
           remote: { layers: { baseUrl: "https://example.test/layers" } },
         },
+        repositories: [],
       };
       const dest = await pullLayer("remote/demo@latest", cfg, join(cache, "out"));
       expect(existsSync(join(dest, FLAKE_REF_FILE))).toBe(true);

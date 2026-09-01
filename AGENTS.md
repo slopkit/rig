@@ -55,6 +55,13 @@ layers, no devenv `profiles`. Agent toolchains live in session roots
 (`kit compose` → `kit shell` / `kit attach`). See
 [`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md).
 
+**S3 image repos:** `kit publish s3://bucket[/prefix]/{agents|layers}/name@tag` uploads
+content-addressed NARs (`nars/<sha256>.nar`) plus business cards and a repo home
+page. The same layer version is stored **once** (dedup by `narHash`) and reused
+when multiple agents pull it. Push credentials come from the **secretspec SDK**
+(`scopes.s3`). Pull is anonymous. See `kit.toml` `repositories` for bare-name
+fallback.
+
 | Concern | Owner | Not allowed |
 |---|---|---|
 | Read layer/agent declarations (`depends`, skills, MCP, sandbox, files, hooks, secretspec, stack) | **`nix eval`** via kit flake `lib.evalKit` (wrapper: `kit/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix`; scanning a workspace tree as the API |

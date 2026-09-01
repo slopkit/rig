@@ -1,3 +1,9 @@
+# Ordered fallbacks for bare `name@tag` image pulls (anonymous HTTPS/S3 website).
+# repositories = [
+#   "https://kit-cache.example.com",
+#   "s3://my-kit-cache",
+# ]
+
 # Local registry — layer flakes under ./layers (each has flake.nix)
 [registries.local]
 [registries.local.layers]

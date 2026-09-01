@@ -1,0 +1,97 @@
+export type CardSecret = {
+  name: string;
+  required: boolean;
+  description?: string;
+};
+
+export type CardLayerRef = {
+  name: string;
+  tag: string;
+  image: string;
+  cardUrl: string;
+  /** Content hash of that layer NAR — pull key for deduplication. */
+  narHash: string;
+};
+
+export type CardVersion = {
+  tag: string;
+  publishedAt: string;
+  sizeBytes: number;
+  pulls: number;
+};
+
+export type ArtifactCard = {
+  kind: "agent" | "layer";
+  name: string;
+  tag: string;
+  description: string;
+  repo: string;
+  image: string;
+  avatarUrl: string;
+  stack: string[];
+  depends: string[];
+  layers: CardLayerRef[];
+  secrets: CardSecret[];
+  skills: string[];
+  mcp: string[];
+  sandbox: { networkAllow: number; writeAllow: number };
+  narHash?: string;
+  storePath?: string;
+  sizeBytes: number;
+  sizeMiB: number;
+  pulls: number;
+  versions: CardVersion[];
+  publishedAt: string;
+  pullCommand: string;
+};
+
+export type RepoCatalogEntry = {
+  kind: "agent" | "layer";
+  name: string;
+  latest: string;
+  description: string;
+  image: string;
+  avatarUrl: string;
+  sizeBytes: number;
+  pulls: number;
+  versions: CardVersion[];
+};
+
+export type RepoCatalog = {
+  repo: string;
+  updatedAt: string;
+  agents: RepoCatalogEntry[];
+  layers: RepoCatalogEntry[];
+};
+
+/** Stable fake pull counter until the repo records real traffic. */
+export function fakePulls(name: string, tag: string): number {
+  let h = 2166136261;
+  const s = `${name}@${tag}`;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return 120 + (h >>> 0) % 9800;
+}
+
+export function bytesToMiB(bytes: number): number {
+  return Math.round((bytes / (1024 * 1024)) * 10) / 10;
+}
+
+export function upsertCatalogEntry(
+  catalog: RepoCatalog,
+  entry: RepoCatalogEntry,
+): RepoCatalog {
+  const list = entry.kind === "agent" ? catalog.agents : catalog.layers;
+  const idx = list.findIndex((e) => e.name === entry.name);
+  if (idx === -1) list.push(entry);
+  else list[idx] = entry;
+  list.sort((a, b) => a.name.localeCompare(b.name));
+  catalog.updatedAt = new Date().toISOString();
+  return catalog;
+}
+
+export function emptyCatalog(repo: string): RepoCatalog {
+  return { repo, updatedAt: new Date().toISOString(), agents: [], layers: [] };
+}

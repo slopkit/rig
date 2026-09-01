@@ -9,5 +9,8 @@
   "scripts": {
     "kit": "bun run ./src/index.ts",
     "test": "bun test"
+  },
+  "dependencies": {
+    "secretspec": "^0.20.0"
   }
 }

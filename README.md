@@ -15,7 +15,7 @@ Shared Nix: **separate flakes** — engine `modules/agent`, each `layers/*`, eac
 - [Bun](https://bun.sh) ≥ 1.1
 - [Nix](https://nixos.org) with flakes (composition / `kit compose`)
 - Optional: [devenv](https://devenv.sh) for monorepo DX (`devenv shell` / direnv)
-- Optional: [secretspec](https://secretspec.dev) for agent secret manifests (`kit secrets`)
+- Optional: [secretspec](https://secretspec.dev) for agent secret manifests (`kit secrets`) and S3 publish credentials (`scopes.s3`)
 - Optional: [direnv](https://direnv.net) for automatic project-shell activation (see below)
 
 ## Quick start (kit CLI)
@@ -44,6 +44,23 @@ bash scripts/run-unslop-sample.sh
 ```
 
 `test:nix` runs `nix flake check` — agent packages and checks must not need the Bun tree.
+
+## S3 image repositories
+
+Image names include the repository URL. Publish uses [Bun.S3Client](https://bun.com/docs/runtime/s3) and **secretspec** (`scopes.s3` — never `process.env` for keys). Pull is anonymous HTTPS.
+
+```bash
+# secrets in .env / keyring via secretspec (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, …)
+bun run kit -- publish s3://my-bucket/agents/unslop-sample@0.1.0
+# also: nix run .#publish-agents-unslop-sample   # KIT_S3_BUCKET or KIT_IMAGE
+
+# Shared layer NARs are stored once by sha256 (nars/<hash>.nar).
+bun run kit -- pull s3://my-bucket/agents/unslop-sample@0.1.0
+bun run kit -- pull unslop-sample@0.1.0   # walks kit.toml repositories
+
+# Business cards + repo home (also uploaded on publish)
+bun run kit -- card serve --port 43191
+```
 
 ## Runtime (supervisor)
 

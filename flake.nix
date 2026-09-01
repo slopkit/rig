@@ -106,18 +106,49 @@
 
       kitCatalog = kitCatalogFor "x86_64-linux";
 
-      packages = forAllSystems (system: {
-        agents-devops = agentDevops.packages.${system}.default;
-        agents-devops-opencode = agentDevops.packages.${system}.opencode;
-        agents-devops-root = agentDevops.packages.${system}.root;
-        agents-gitlab-only = agentGitlabOnly.packages.${system}.default;
-        agents-gitlab-only-root = agentGitlabOnly.packages.${system}.root;
-        agents-github-skill-demo = agentGithubSkill.packages.${system}.default;
-        agents-github-skill-demo-root = agentGithubSkill.packages.${system}.root;
-        agents-unslop-sample = agentUnslop.packages.${system}.default;
-        agents-unslop-sample-opencode = agentUnslop.packages.${system}.opencode;
-        agents-unslop-sample-root = agentUnslop.packages.${system}.root;
-      });
+      packages = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          unslopRoot = agentUnslop.packages.${system}.root;
+          devopsRoot = agentDevops.packages.${system}.root;
+          gitlabOnlyRoot = agentGitlabOnly.packages.${system}.root;
+          ghSkillRoot = agentGithubSkill.packages.${system}.root;
+          dumpNar = name: root: pkgs.runCommand "kit-agent-${name}.nar" {
+            inherit root;
+          } ''
+            ${pkgs.nix}/bin/nix-store --dump "$root" > "$out"
+          '';
+          publish = name: pkgs.writeShellApplication {
+            name = "publish-agents-${name}";
+            runtimeInputs = [ pkgs.bun pkgs.nix ];
+            text = ''
+              set -euo pipefail
+              cd "${./.}"
+              image="''${KIT_IMAGE:-s3://''${KIT_S3_BUCKET:?set KIT_S3_BUCKET or KIT_IMAGE}/agents/${name}@''${KIT_TAG:-latest}}"
+              exec bun run ${./kit/src/index.ts} publish "$image"
+            '';
+          };
+        in
+        {
+          agents-devops = agentDevops.packages.${system}.default;
+          agents-devops-opencode = agentDevops.packages.${system}.opencode;
+          agents-devops-root = devopsRoot;
+          agents-devops-nar = dumpNar "devops" devopsRoot;
+          publish-agents-devops = publish "devops";
+          agents-gitlab-only = agentGitlabOnly.packages.${system}.default;
+          agents-gitlab-only-root = gitlabOnlyRoot;
+          agents-gitlab-only-nar = dumpNar "gitlab-only" gitlabOnlyRoot;
+          publish-agents-gitlab-only = publish "gitlab-only";
+          agents-github-skill-demo = agentGithubSkill.packages.${system}.default;
+          agents-github-skill-demo-root = ghSkillRoot;
+          agents-github-skill-demo-nar = dumpNar "github-skill-demo" ghSkillRoot;
+          publish-agents-github-skill-demo = publish "github-skill-demo";
+          agents-unslop-sample = agentUnslop.packages.${system}.default;
+          agents-unslop-sample-opencode = agentUnslop.packages.${system}.opencode;
+          agents-unslop-sample-root = unslopRoot;
+          agents-unslop-sample-nar = dumpNar "unslop-sample" unslopRoot;
+          publish-agents-unslop-sample = publish "unslop-sample";
+        });
 
       checks = forAllSystems (system:
         let

@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { resolveRoot } from "./lib/root.ts";
 import { listAgents, listLayers } from "./lib/catalog.ts";
 import { inspectTarget, stackOf } from "./lib/inspect.ts";
-import { runSecretsCheck } from "./lib/devenv.ts";
 import {
   defaultCacheDir,
   findKitConfig,
@@ -23,7 +22,9 @@ Usage:
   kit list-agents              List agent compositions
   kit inspect <name>           Show layer or agent metadata
   kit stack <agent>            Print layer stack for an agent
-  kit pull <ref>               Resolve layer flake → cache flake-ref.json (registry/name@tag)
+  kit pull <image|ref>         Pull NAR + card (s3://…/agents/name@tag) or layer flake-ref
+  kit publish <image>          Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
+  kit card serve [--port N]    Preview repo / agent / layer business cards locally
   kit push <flake-dir> <ref>   Publish layer flake + lock to filesystem registry
   kit compose <agent> [--harness opencode]
                                nix build .#agents-<agent>[-opencode] -o .agent
@@ -137,17 +138,79 @@ async function main(): Promise<void> {
         console.error("error: secrets requires an agent name");
         process.exit(1);
       }
+      const { runSecretsCheck } = await import("./lib/devenv.ts");
       await runSecretsCheck(root, agent);
+      break;
+    }
+    case "publish": {
+      const image = args[0];
+      if (!image) {
+        console.error("error: publish requires an image (s3://bucket/agents/name@tag)");
+        process.exit(1);
+      }
+      const { publishImage } = await import("./lib/publish.ts");
+      const result = await publishImage(root, image);
+      console.log(
+        `published ${result.image} narHash=${result.narHash} nar=${result.uploadedNar ? "uploaded" : "deduped"} layers=${result.layersPublished.join(",") || "(none new)"}`,
+      );
+      break;
+    }
+    case "card": {
+      if (args[0] !== "serve") {
+        console.error("error: usage: kit card serve [--port N]");
+        process.exit(1);
+      }
+      const { value: portFlag, rest } = takeFlag(args.slice(1), "--port");
+      void rest;
+      const port = Number(portFlag ?? "43191");
+      const { generateLocalCards } = await import("./lib/card-serve.ts");
+      const outDir = join(root, ".kit", "cards");
+      await generateLocalCards(root, outDir);
+      const server = Bun.serve({
+        port,
+        hostname: "127.0.0.1",
+        async fetch(req) {
+          const url = new URL(req.url);
+          let path = url.pathname === "/" ? "/index.html" : url.pathname;
+          if (path.endsWith("/")) path = `${path}index.html`;
+          const file = Bun.file(join(outDir, decodeURIComponent(path)));
+          if (await file.exists()) return new Response(file);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      console.log(`card preview → http://127.0.0.1:${server.port}/`);
+      await new Promise(() => {});
       break;
     }
     case "pull": {
       const ref = args[0];
       if (!ref) {
-        console.error("error: pull requires a layer ref (registry/name@tag)");
+        console.error("error: pull requires an image or layer ref");
         process.exit(1);
       }
       const configPath = findKitConfig(root) ?? join(root, "kit.toml");
       const cfg = loadKitConfig(configPath);
+      const looksLikeImage =
+        ref.startsWith("s3://") ||
+        /^https?:\/\//i.test(ref) ||
+        /\/(agents|layers)\//.test(ref) ||
+        (cfg.repositories.length > 0 && !ref.includes("/"));
+      if (looksLikeImage) {
+        const { pullImage } = await import("./lib/pull-image.ts");
+        const cache = process.env.KIT_NAR_CACHE ?? join(defaultCacheDir(), "..", "nars");
+        try {
+          const result = await pullImage(ref, cfg, { cacheDir: cache });
+          console.log(
+            `pulled ${result.image} → ${result.narPath} fetched=${result.fetched.length} reused=${result.reused.length}`,
+          );
+          break;
+        } catch (e) {
+          if (ref.startsWith("s3://") || /\/(agents|layers)\//.test(ref)) {
+            console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+            process.exit(1);
+          }
+        }
+      }
       const cache = process.env.KIT_CACHE_DIR ?? defaultCacheDir();
       const dest = await pullLayer(ref, cfg, cache);
       console.log(dest);

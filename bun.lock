@@ -11,6 +11,9 @@
       "bin": {
         "kit": "./src/index.ts",
       },
+      "dependencies": {
+        "secretspec": "^0.20.0",
+      },
     },
     "runtime": {
       "name": "@kit/runtime",
@@ -52,6 +55,20 @@
     "ms": ["ms@2.1.3", "", {}, "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA=="],
 
     "openapi-types": ["openapi-types@12.1.3", "", {}, "sha512-N4YtSYJqghVu4iek2ZUvcN/0aqH1kRDuNqzcycDxhOUpg7GdvLa2F3DgS6yBNhInhv2r/6I0Flkn7CqL8+nIcw=="],
+
+    "secretspec": ["secretspec@0.20.0", "", { "optionalDependencies": { "secretspec-darwin-arm64": "0.20.0", "secretspec-linux-arm64-gnu": "0.20.0", "secretspec-linux-arm64-musl": "0.20.0", "secretspec-linux-x64-gnu": "0.20.0", "secretspec-linux-x64-musl": "0.20.0", "secretspec-win32-x64-msvc": "0.20.0" } }, "sha512-yuHec56jChpzCybfuPT4oM5WNjh3zMfHapPVSGGDpBHdJM9f9Zf6S/5Zdyg9epxho5e+2hIly2PAGJn6ndYvpw=="],
+
+    "secretspec-darwin-arm64": ["secretspec-darwin-arm64@0.20.0", "", { "os": "darwin", "cpu": "arm64" }, "sha512-kOCx0VTJE+T2LY1S15N9pm0Hlh7N2uuAv+pxDwASt8XxkuBRv0RAwn/TC87MEk+ibJ4ItH4ujrjUfEvf6lfJow=="],
+
+    "secretspec-linux-arm64-gnu": ["secretspec-linux-arm64-gnu@0.20.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-1SnFVcgJ99xOEqgTR3XHYmHXMG3XA5hgS6LJX1BwdOfzKrzyTo2JaG0Cy9v7jK+T8JNL3P/A15mZ0YZxvZ6Buw=="],
+
+    "secretspec-linux-arm64-musl": ["secretspec-linux-arm64-musl@0.20.0", "", { "os": "linux", "cpu": "arm64" }, "sha512-AtG4LF76iz8mTkjZRr303k1pLViszYb9FnoqLeTdQ4mvwhFFows/D7huh3unqjPiRIc1vHqoioVqNhmIdBwatg=="],
+
+    "secretspec-linux-x64-gnu": ["secretspec-linux-x64-gnu@0.20.0", "", { "os": "linux", "cpu": "x64" }, "sha512-X4qixtDFt6WLO5b/cGlIw0BOLgubKi2/RuCOQmPESRYPxOf6Vy7n6+FNgMVATtpWEOCPE2P1lNVIIxC38QuiQQ=="],
+
+    "secretspec-linux-x64-musl": ["secretspec-linux-x64-musl@0.20.0", "", { "os": "linux", "cpu": "x64" }, "sha512-QKi47SJQEZgpg5Q1maGS7VBUqYgb6LmEXfggO4f8p43V8m7zamSX5WFieq9kxD8vgK3MDfcYNZHKuNlwhgO0hA=="],
+
+    "secretspec-win32-x64-msvc": ["secretspec-win32-x64-msvc@0.20.0", "", { "os": "win32", "cpu": "x64" }, "sha512-USd912/sdnFhQ1xjbrbFI3dUEU4xCYJV4UkW5nRXGARPpW7f66DzQy7sBrJv2N+sPGmQys/uVlzG1lrZKMeihg=="],
 
     "strtok3": ["strtok3@10.3.5", "", { "dependencies": { "@tokenizer/token": "^0.3.0" } }, "sha512-ki4hZQfh5rX0QDLLkOCj+h+CVNkqmp/CMf8v8kZpkNVK6jGQooMytqzLZYUVYIZcFZ6yDB70EfD8POcFXiF5oA=="],
 

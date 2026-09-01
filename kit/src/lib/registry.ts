@@ -33,6 +33,8 @@ export type RegistryDecl = {
 
 export type KitConfig = {
   registries: Record<string, RegistryDecl>;
+  /** Ordered fallback repos for bare `name@tag` image pulls (`s3://` or `https://`). */
+  repositories: string[];
 };
 
 export type LayerRef = {
@@ -130,7 +132,19 @@ export function parseKitToml(text: string): KitConfig {
     applyKv(registries, section, kv[1], unquote(kv[2].trim()));
   }
 
-  return { registries };
+  return { registries, repositories: parseRepositoryList(text) };
+}
+
+/** Top-level `repositories = [ "s3://…", "https://…" ]` (multiline or inline). */
+export function parseRepositoryList(text: string): string[] {
+  const out: string[] = [];
+  const block = text.match(/^\s*repositories\s*=\s*\[([\s\S]*?)\]/m);
+  if (!block) return out;
+  for (const raw of block[1].split(",")) {
+    const item = unquote(raw.replace(/#.*$/, "").trim());
+    if (item) out.push(item.replace(/\/$/, ""));
+  }
+  return out;
 }
 
 function ensureSection(registries: Record<string, RegistryDecl>, section: string[]): void {
