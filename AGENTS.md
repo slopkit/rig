@@ -58,10 +58,12 @@ layers, no devenv `profiles`. Agent toolchains live in session roots
 **S3 image repos:** `kit publish s3://bucket[/prefix]/{agents|layers}/name@tag` or
 `kit push repo.slopkit.dev/<name>:latest` (optional path; otherwise cwd is searched for
 agent/layer config) uploads content-addressed NARs (`nars/<sha256>.nar`) plus business cards and a repo home
-page. The same layer version is stored **once** (dedup by `narHash`) and reused
-when multiple agents pull it. Push credentials come from the **secretspec SDK**
-(`scopes.s3`). Pull is anonymous. Bare `name@tag` walks `repositories` in the
-user-global config (`$XDG_CONFIG_HOME/kit/config.toml`). See
+page. Cards live at slash paths (`https://host/agents/<name>/<tag>/`). The `@` image
+ref is pull identity (`kit pull https://host/agents/name@tag`); push also writes that
+key as an HTML alias so pasting it in a browser works. The same layer version is stored
+**once** (dedup by `narHash`) and reused when multiple agents pull it. Push credentials
+come from the **secretspec SDK** (`scopes.s3`). Pull is anonymous. Bare `name@tag` walks
+`repositories` in the user-global config (`$XDG_CONFIG_HOME/kit/config.toml`). See
 [`docs/kit.config.toml.example`](./docs/kit.config.toml.example).
 
 | Concern | Owner | Not allowed |

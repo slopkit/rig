@@ -14,9 +14,11 @@ import { renderArtifactCard, renderRepoHome } from "./card-html.ts";
 import {
   catalogKey,
   formatImageRef,
+  imageAliasKey,
   objectPrefix,
   parseImageRef,
   repoIndexKey,
+  websiteUrl,
   type ImageRef,
 } from "./image-ref.ts";
 import { dumpNar, nixBuild, pathClosureSize } from "./nix-nar.ts";
@@ -27,11 +29,18 @@ import { loadS3Credentials } from "./secretspec-s3.ts";
 import { s3ClientForRepo } from "./s3-repo.ts";
 
 export type PublishResult = {
+  /** Kit pull identity (`https://host/agents/name@tag`). */
   image: string;
+  /** Browser URL for the card (`https://host/agents/name/tag/`). */
+  website: string;
   narHash: string;
   uploadedNar: boolean;
   layersPublished: string[];
 };
+
+export function formatPublishLine(result: PublishResult): string {
+  return `published ${result.website} image=${result.image} narHash=${result.narHash} nar=${result.uploadedNar ? "uploaded" : "deduped"} layers=${result.layersPublished.join(",") || "(none new)"}`;
+}
 
 async function loadCatalog(client: S3Client, repo: string): Promise<RepoCatalog> {
   const raw = await s3ReadText(client, catalogKey(repo));
@@ -68,13 +77,16 @@ async function writeCardObjects(
   const html = renderArtifactCard(card);
   await s3Write(client, `${prefix}/card.json`, JSON.stringify(card, null, 2), "application/json");
   await s3Write(client, `${prefix}/index.html`, html, "text/html; charset=utf-8");
+  await s3Write(client, imageAliasKey(ref), html, "text/html; charset=utf-8");
   const avatar = avatarFile(root, ref.name);
   await s3Write(client, `${prefix}/${avatar.file}`, avatar.bytes, avatar.type);
   if (ref.tag === "latest" || ref.tag) {
-    const latestPrefix = objectPrefix({ ...ref, tag: "latest" });
+    const latestRef = { ...ref, tag: "latest" };
+    const latestPrefix = objectPrefix(latestRef);
     if (latestPrefix !== prefix) {
       await s3Write(client, `${latestPrefix}/card.json`, JSON.stringify(card, null, 2), "application/json");
       await s3Write(client, `${latestPrefix}/index.html`, html, "text/html; charset=utf-8");
+      await s3Write(client, imageAliasKey(latestRef), html, "text/html; charset=utf-8");
       await s3Write(client, `${latestPrefix}/${avatar.file}`, avatar.bytes, avatar.type);
     }
   }
@@ -159,6 +171,7 @@ export async function publishImage(
     await writeRepoHome(s3, root, catalog);
     return {
       image: formatImageRef(published.ref),
+      website: websiteUrl(published.ref),
       narHash: published.narHash,
       uploadedNar: published.uploadedNar,
       layersPublished: [published.ref.name],
@@ -223,6 +236,7 @@ export async function publishImage(
   await writeRepoHome(s3, root, catalog);
   return {
     image: formatImageRef(ref),
+    website: websiteUrl(ref),
     narHash,
     uploadedNar: uploaded,
     layersPublished,

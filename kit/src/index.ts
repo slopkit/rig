@@ -156,11 +156,9 @@ async function main(): Promise<void> {
         console.error("error: publish requires an image (s3://bucket/agents/name@tag)");
         process.exit(1);
       }
-      const { publishImage } = await import("./lib/publish.ts");
+      const { formatPublishLine, publishImage } = await import("./lib/publish.ts");
       const result = await publishImage(root, image);
-      console.log(
-        `published ${result.image} narHash=${result.narHash} nar=${result.uploadedNar ? "uploaded" : "deduped"} layers=${result.layersPublished.join(",") || "(none new)"}`,
-      );
+      console.log(formatPublishLine(result));
       break;
     }
     case "card": {
@@ -252,11 +250,9 @@ async function main(): Promise<void> {
           cwd: startCwd,
           kitRoot: root,
         });
-        const { publishImage } = await import("./lib/publish.ts");
+        const { formatPublishLine, publishImage } = await import("./lib/publish.ts");
         const result = await publishImage(root, formatImageRef(imageRef));
-        console.log(
-          `published ${result.image} narHash=${result.narHash} nar=${result.uploadedNar ? "uploaded" : "deduped"} layers=${result.layersPublished.join(",") || "(none new)"}`,
-        );
+        console.log(formatPublishLine(result));
         break;
       }
       const parsed = parseLayerRef(ref);

@@ -115,6 +115,19 @@ export function objectPrefix(ref: Pick<ImageRef, "repo" | "kind" | "name" | "tag
   return `${base}${kindDir}/${ref.name}/${ref.tag}`;
 }
 
+/** Browser URL for the card (`…/agents/name/tag/`). `formatImageRef` `@` is pull identity, not an S3 key. */
+export function websiteUrl(ref: Pick<ImageRef, "repo" | "kind" | "name" | "tag">): string {
+  return publicObjectUrl(ref.repo, `${objectPrefix(ref)}/index.html`).replace(/index\.html$/, "");
+}
+
+/** Object key matching GET of `formatImageRef` on a custom-domain website (`agents/name@tag`). */
+export function imageAliasKey(ref: Pick<ImageRef, "repo" | "kind" | "name" | "tag">): string {
+  const { bucketPrefix } = splitS3Repo(ref.repo);
+  const kindDir = ref.kind === "agent" ? "agents" : "layers";
+  const base = bucketPrefix ? `${bucketPrefix}/` : "";
+  return `${base}${kindDir}/${ref.name}@${ref.tag}`;
+}
+
 export function catalogKey(repo: string): string {
   const { bucketPrefix } = splitS3Repo(repo);
   return bucketPrefix ? `${bucketPrefix}/catalog.json` : "catalog.json";
