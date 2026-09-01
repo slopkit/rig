@@ -4,16 +4,12 @@ RUN printf '%s\n' \
       'experimental-features = nix-command flakes' \
       'filter-syscalls = false' \
       >> /etc/nix/nix.conf \
- && nix-env -iA nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.unzip
+ && nix-env -iA nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert
 
-# Baseline Bun — nixpkgs.bun is AVX2-only and SIGILL on the omega VM.
 ARG BUN_VERSION=1.4.0
-RUN curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-x64-baseline.zip" \
-      -o /tmp/bun.zip \
- && unzip -q /tmp/bun.zip -d /tmp \
- && mv /tmp/bun-linux-x64-baseline/bun /bin/bun \
- && chmod +x /usr/local/bin/bun \
- && rm -rf /tmp/bun.zip /tmp/bun-linux-x64-baseline
+ENV BUN_INSTALL=/usr/local
+ENV PATH="/usr/local/bin:${PATH}"
+RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"
 
 WORKDIR /app
 
