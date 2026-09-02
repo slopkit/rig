@@ -250,6 +250,15 @@
             [ -e "$root/bin/ssh" ] || [ -e "$root/usr/bin/ssh" ]
             [ -e "$root/bin/curl" ] || [ -e "$root/usr/bin/curl" ]
             [ -e "$root/bin/jq" ] || [ -e "$root/usr/bin/jq" ]
+            [ -e "$root/bin/find" ] || [ -e "$root/usr/bin/find" ]
+            [ -e "$root/bin/htop" ] || [ -e "$root/usr/bin/htop" ]
+            [ -e "$root/bin/grep" ] || [ -e "$root/usr/bin/grep" ]
+            [ -e "$root/bin/vi" ] || [ -e "$root/usr/bin/vi" ]
+            [ -e "$root/bin/nano" ] || [ -e "$root/usr/bin/nano" ]
+            [ -e "$root/bin/which" ] || [ -e "$root/usr/bin/which" ]
+            [ -e "$root/etc/ssl/certs/ca-bundle.crt" ]
+            [ -e "$root/etc/resolv.conf" ]
+            [ -e "$root/etc/hosts" ]
             [ -e "$root/bin/opencode" ] || [ -e "$root/usr/bin/opencode" ]
             touch "$out"
           '';

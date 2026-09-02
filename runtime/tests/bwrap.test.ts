@@ -3,12 +3,19 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bwrapEnterArgs, hostCommandOverlay, resolveBwrap } from "../src/bwrap.ts";
+import {
+  bwrapEnterArgs,
+  hostCommandOverlay,
+  hostResolverBinds,
+  resolveBwrap,
+  SESSION_TLS_ENV,
+} from "../src/bwrap.ts";
 
 const BINDS = [
   "--ro-bind",
   "/nix/store/abc-root",
   "/",
+  ...hostResolverBinds(),
   "--dir",
   "/home",
   "--dir",
@@ -58,6 +65,11 @@ const BINDS = [
   "--setenv",
   "XDG_DATA_HOME",
   "/home/agent/.local/share",
+  ...Object.entries(SESSION_TLS_ENV).flatMap(([key, value]) => [
+    "--setenv",
+    key,
+    value,
+  ]),
 ];
 
 const SHELL_OVERLAY = hostCommandOverlay(["/bin/bash"]);
@@ -95,6 +107,18 @@ describe("bwrapEnterArgs", () => {
     restore("KIT_BWRAP_KEEP_ENV", previousKeepEnv);
     restore("RIG_BWRAP_KEEP_ENV", previousRigKeepEnv);
     restore("TERM", previousTerm);
+  });
+
+  test("overlays host resolver files and points TLS at the session CA bundle", () => {
+    const argv = bwrapEnterArgs(session);
+    expect(argv).toEqual(expect.arrayContaining(hostResolverBinds()));
+    expect(argv).toEqual(
+      expect.arrayContaining(["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf"]),
+    );
+    expect(argv).not.toEqual(expect.arrayContaining(["--tmpfs", "/etc"]));
+    expect(argv.join(" ")).toContain("--setenv SSL_CERT_FILE /etc/ssl/certs/ca-bundle.crt");
+    expect(argv.join(" ")).toContain("--setenv NIX_SSL_CERT_FILE /etc/ssl/certs/ca-bundle.crt");
+    expect(argv.join(" ")).toContain("--setenv NODE_EXTRA_CA_CERTS /etc/ssl/certs/ca-bundle.crt");
   });
 
   test("binds the nix store that contains the session root", () => {
@@ -135,6 +159,27 @@ describe("bwrapEnterArgs", () => {
       "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash-interactive/bin/bash",
       join(root, "bin", "bash"),
     );
+
+    expect(hostCommandOverlay(["/bin/bash"], root)).toEqual([]);
+
+    const argv = bwrapEnterArgs({
+      ...session,
+      rootStorePath: root,
+    });
+    expect(argv.slice(-2)).toEqual(["/bin/bash", "-i"]);
+    expect(argv.includes(SHELL_OVERLAY[1] ?? "")).toBe(false);
+  });
+
+  test("skips host overlay when the shared dest store has the bash symlink target", () => {
+    const dest = mkdtempSync(join(tmpdir(), "kit-bwrap-shared-store-"));
+    const bashName = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-bash-interactive";
+    const root = join(dest, "nix", "store", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-root");
+    const bashBin = join(dest, "nix", "store", bashName, "bin");
+    mkdirSync(bashBin, { recursive: true });
+    mkdirSync(join(root, "bin"), { recursive: true });
+    mkdirSync(join(root, "nix", "store"), { recursive: true });
+    writeFileSync(join(bashBin, "bash"), "");
+    symlinkSync(`/nix/store/${bashName}/bin/bash`, join(root, "bin", "bash"));
 
     expect(hostCommandOverlay(["/bin/bash"], root)).toEqual([]);
 

@@ -3,7 +3,7 @@
 {
   agent.layers.base = {
     enable = lib.mkDefault false;
-    description = "Shared agent runtime: jq, curl, and agentfile conventions.";
+    description = "Shared agent runtime: curl, jq, find, htop, grep, vi, nano, which, CA certs, and agentfile conventions.";
     image = "repo.slopkit.dev/base:latest";
 
     skills = [
@@ -13,6 +13,16 @@
       }
     ];
 
-    packages = [ pkgs.curl pkgs.jq ];
+    packages = [
+      pkgs.curl
+      pkgs.jq
+      pkgs.findutils
+      pkgs.htop
+      pkgs.gnugrep
+      pkgs.vim
+      pkgs.nano
+      pkgs.which
+      pkgs.cacert
+    ];
   };
 }

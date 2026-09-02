@@ -31,5 +31,9 @@ pkgs.runCommand name { } ''
     "$out/tmp" \
     "$out/dev" \
     "$out/proc" \
-    "$out/nix/store"
+    "$out/nix/store" \
+    "$out/etc"
+  # Placeholders so bwrap can overlay host DNS without replacing /etc
+  # (which holds the CA bundle from pkgs.cacert).
+  touch "$out/etc/resolv.conf" "$out/etc/hosts"
 ''

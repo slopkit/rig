@@ -194,10 +194,25 @@ export async function openAttachPty(
 
   const useNativePty = process.env.RIG_ATTACH_NO_TERMINAL !== "1" && process.env.KIT_ATTACH_NO_TERMINAL !== "1";
   const proc = Bun.spawn(command, {
-    ...(useNativePty ? { terminal: { cols: 80, rows: 24 } } : {}),
-    stdin: "pipe",
-    stdout: "pipe",
-    stderr: "pipe",
+    ...(useNativePty
+      ? {
+          terminal: {
+            cols: 80,
+            rows: 24,
+            data(_term: unknown, chunk: Uint8Array) {
+              try {
+                sendText(ws, chunk);
+              } catch {
+                /* closed */
+              }
+            },
+          },
+        }
+      : {
+          stdin: "pipe" as const,
+          stdout: "pipe" as const,
+          stderr: "pipe" as const,
+        }),
     env: session.fs
       ? {
           ...process.env,
@@ -228,8 +243,8 @@ export async function openAttachPty(
       /* closed */
     }
   };
-  const stdoutDone = pump(proc.stdout);
-  const stderrDone = pump(proc.stderr);
+  const stdoutDone = useNativePty ? Promise.resolve() : pump(proc.stdout);
+  const stderrDone = useNativePty ? Promise.resolve() : pump(proc.stderr);
 
   void proc.exited.then(async (code) => {
     await Promise.all([stdoutDone, stderrDone]);
@@ -245,15 +260,32 @@ export async function openAttachPty(
   });
 }
 
+function spawnTerminal(proc: PtyProc): {
+  write: (data: string | Uint8Array) => unknown;
+  close?: () => void;
+} | undefined {
+  return (
+    proc as {
+      terminal?: { write: (data: string | Uint8Array) => unknown; close?: () => void };
+    }
+  ).terminal;
+}
+
 export function writeAttachPty(
   ws: WsLike,
   message: string | Buffer | ArrayBuffer | Uint8Array | unknown,
 ): void {
   const key = connKey(ws);
   const proc = procs.get(key);
-  if (!proc?.stdin || !ready.get(key)) return;
+  if (!proc || !ready.get(key)) return;
 
   const data = bytesToUtf8(message);
+  const term = spawnTerminal(proc);
+  if (term) {
+    term.write(data);
+    return;
+  }
+  if (!proc.stdin) return;
   proc.stdin.write(data);
   const sink = proc.stdin as { flush?: () => number | void };
   sink.flush?.();
@@ -263,6 +295,11 @@ export function closeAttachPty(ws: WsLike): void {
   const key = connKey(ws);
   const proc = procs.get(key);
   if (!proc) return;
+  try {
+    spawnTerminal(proc)?.close?.();
+  } catch {
+    /* */
+  }
   try {
     proc.stdin?.end();
   } catch {

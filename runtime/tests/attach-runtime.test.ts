@@ -240,4 +240,75 @@ exit 1
       rmSync(root, { recursive: true, force: true });
     }
   }, 10000);
+
+  test("native PTY relays input and output through the attach stream", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kit-attach-pty-"));
+    const shell = join(root, "echo-shell");
+    writeFileSync(
+      shell,
+      `#!/bin/sh
+read line
+printf 'got:%s\\n' "$line"
+exit 0
+`,
+    );
+    chmodSync(shell, 0o755);
+
+    const previousShell = process.env.RIG_ATTACH_SHELL;
+    const previousKitShell = process.env.KIT_ATTACH_SHELL;
+    const previousNoTerm = process.env.RIG_ATTACH_NO_TERMINAL;
+    const previousKitNoTerm = process.env.KIT_ATTACH_NO_TERMINAL;
+    process.env.RIG_ATTACH_SHELL = shell;
+    delete process.env.KIT_ATTACH_SHELL;
+    delete process.env.RIG_ATTACH_NO_TERMINAL;
+    delete process.env.KIT_ATTACH_NO_TERMINAL;
+    try {
+      const chunks: string[] = [];
+      let resolveClosed!: () => void;
+      const closed = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
+      });
+      const ws = {
+        data: { id: "attach-pty-test" },
+        send(data: string | ArrayBuffer | Uint8Array) {
+          chunks.push(
+            typeof data === "string" ? data : Buffer.from(data).toString("utf8"),
+          );
+        },
+        close() {
+          resolveClosed();
+        },
+      };
+      const session: SessionRecord = {
+        id: "session-pty",
+        agent: "test-agent",
+        backend: "nix",
+        status: "running",
+        createdAt: new Date().toISOString(),
+      };
+
+      await openAttachPty(ws, session, root);
+      writeAttachPty(ws, "hello\n");
+      await Promise.race([
+        closed,
+        Bun.sleep(5000).then(() => {
+          throw new Error(`attach pty timeout: ${chunks.join("")}`);
+        }),
+      ]);
+
+      const output = chunks.join("");
+      expect(output).toContain("got:hello");
+      expect(output).toContain("[rig-runtime] shell exited (0)");
+    } finally {
+      if (previousShell === undefined) delete process.env.RIG_ATTACH_SHELL;
+      else process.env.RIG_ATTACH_SHELL = previousShell;
+      if (previousKitShell === undefined) delete process.env.KIT_ATTACH_SHELL;
+      else process.env.KIT_ATTACH_SHELL = previousKitShell;
+      if (previousNoTerm === undefined) delete process.env.RIG_ATTACH_NO_TERMINAL;
+      else process.env.RIG_ATTACH_NO_TERMINAL = previousNoTerm;
+      if (previousKitNoTerm === undefined) delete process.env.KIT_ATTACH_NO_TERMINAL;
+      else process.env.KIT_ATTACH_NO_TERMINAL = previousKitNoTerm;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 10000);
 });

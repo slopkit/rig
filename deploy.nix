@@ -23,6 +23,7 @@
       port = 80;
       prefix = [ "/" ];
       healthPath = "/healthz";
+      privileged = true;
       storage.enable = true;
       storage.size = "20Gi";
       storage.path = "/data";

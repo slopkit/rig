@@ -6,6 +6,13 @@ function pathInRoot(root: string, guestPath: string): string {
   return join(root, ...guestPath.split("/").filter(Boolean));
 }
 
+/** Host directory that bwrap binds onto `/nix/store`. */
+export function nixStoreSource(rootStorePath: string): string {
+  const marker = "/nix/store/";
+  const i = rootStorePath.indexOf(marker);
+  return i >= 0 ? rootStorePath.slice(0, i + marker.length - 1) : "/nix/store";
+}
+
 /** True when `absPath` exists in the session root (including store-absolute symlinks). */
 function commandResolvesInRoot(root: string, absPath: string): boolean {
   const candidate = pathInRoot(root, absPath);
@@ -17,8 +24,14 @@ function commandResolvesInRoot(root: string, absPath: string): boolean {
   }
   if (stat.isSymbolicLink()) {
     const target = readlinkSync(candidate);
-    if (target.startsWith("/")) return existsSync(pathInRoot(root, target));
-    return existsSync(join(dirname(candidate), target));
+    if (!target.startsWith("/")) {
+      return existsSync(join(dirname(candidate), target));
+    }
+    if (existsSync(pathInRoot(root, target))) return true;
+    if (target.startsWith("/nix/store/")) {
+      return existsSync(join(nixStoreSource(root), target.slice("/nix/store/".length)));
+    }
+    return false;
   }
   return stat.isFile();
 }
@@ -47,12 +60,25 @@ export function bwrapKeepHostEnv(): boolean {
   return process.env.RIG_BWRAP_KEEP_ENV === "1" || process.env.KIT_BWRAP_KEEP_ENV === "1";
 }
 
+/** Overlay host resolver files onto session-root placeholders. */
+export function hostResolverBinds(): string[] {
+  const out: string[] = [];
+  for (const path of ["/etc/resolv.conf", "/etc/hosts"]) {
+    if (existsSync(path)) out.push("--ro-bind", path, path);
+  }
+  return out;
+}
+
+/** TLS env for the CA bundle shipped by the base layer (`pkgs.cacert`). */
+export const SESSION_TLS_ENV: Record<string, string> = {
+  SSL_CERT_FILE: "/etc/ssl/certs/ca-bundle.crt",
+  NIX_SSL_CERT_FILE: "/etc/ssl/certs/ca-bundle.crt",
+  NODE_EXTRA_CA_CERTS: "/etc/ssl/certs/ca-bundle.crt",
+};
+
 /** Bind the Nix store that contains this root (shared `/data/store` or host). */
 export function nixStoreBind(rootStorePath: string): string[] {
-  const marker = "/nix/store/";
-  const i = rootStorePath.indexOf(marker);
-  const source = i >= 0 ? rootStorePath.slice(0, i + marker.length - 1) : "/nix/store";
-  return ["--ro-bind", source, "/nix/store"];
+  return ["--ro-bind", nixStoreSource(rootStorePath), "/nix/store"];
 }
 
 /** Host bubblewrap binary (`RIG_BWRAP` / `KIT_BWRAP` or `bwrap` on PATH). */
@@ -95,6 +121,7 @@ export function bwrapEnterArgs(opts: {
     "--ro-bind",
     opts.rootStorePath,
     "/",
+    ...hostResolverBinds(),
     "--dir",
     "/home",
     "--dir",
@@ -143,6 +170,11 @@ export function bwrapEnterArgs(opts: {
     "--setenv",
     "XDG_DATA_HOME",
     "/home/agent/.local/share",
+    ...Object.entries(SESSION_TLS_ENV).flatMap(([key, value]) => [
+      "--setenv",
+      key,
+      value,
+    ]),
     ...(clearEnv
       ? ["--setenv", "TERM", process.env.TERM || "xterm-256color"]
       : []),
