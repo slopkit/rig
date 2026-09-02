@@ -66,10 +66,10 @@ export class SessionStore {
     return record;
   }
 
-  setProgress(id: string, progress: string): void {
+  setProgress(id: string, progress: string, transfer?: SessionRecord["transfer"]): void {
     const current = this.byId.get(id);
     if (!current || current.status !== "creating") return;
-    this.byId.set(id, { ...current, progress });
+    this.byId.set(id, { ...current, progress, transfer });
     runtimeLog(`session ${current.name ?? id}: ${progress}`);
   }
 
@@ -80,11 +80,11 @@ export class SessionStore {
     const backend = this.backends[spec.backend];
     try {
       const record = await withSessionProgress(
-        (progress) => this.setProgress(id, progress),
+        (update) => this.setProgress(id, update.message, update.transfer),
         () => backend.create(spec),
       );
       this.pending.delete(id);
-      this.byId.set(id, { ...record, progress: undefined });
+      this.byId.set(id, { ...record, progress: undefined, transfer: undefined });
       runtimeLog(`session ${record.name ?? id} ${record.status}`);
       return this.byId.get(id)!;
     } catch (e) {
@@ -94,6 +94,7 @@ export class SessionStore {
         ...current,
         status: "failed",
         progress: undefined,
+        transfer: undefined,
         error,
       });
       runtimeLog(`session ${current.name ?? id} failed: ${error}`);

@@ -1,24 +1,17 @@
-import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { isSessionImageRef } from "../../rig/src/lib/image-ref.ts";
-import { nixCopyFromBinaryCache } from "../../rig/src/lib/nix-cache.ts";
 import { pullImage, type PullResult } from "../../rig/src/lib/pull-image.ts";
+import {
+  outputsFromUnpackedImage,
+  realizePulledImage,
+} from "../../rig/src/lib/realize-image.ts";
 import { loadUserRepositories } from "../../rig/src/lib/registry.ts";
+import { renderTransferLine } from "../../rig/src/lib/transfer.ts";
+import { reportProgress, reportTransfer } from "./progress.ts";
 import { runtimeLog } from "./log.ts";
-import { reportProgress } from "./progress.ts";
 import { kitDataDir } from "./session-fs.ts";
 
-export function outputsFromUnpackedImage(unpacked: string): {
-  materialize: string;
-  root: string;
-} {
-  const home = join(unpacked, "home", "agent");
-  if (existsSync(join(unpacked, "bin")) || existsSync(home)) {
-    mkdirSync(home, { recursive: true });
-    return { root: unpacked, materialize: home };
-  }
-  return { root: unpacked, materialize: unpacked };
-}
+export { outputsFromUnpackedImage };
 
 export function storeRootDir(override?: string): string {
   return override ?? join(kitDataDir(), "store");
@@ -55,14 +48,11 @@ export async function resolveImageOutputs(
   if (!pulled.storePath) {
     throw new Error(`card for ${pulled.image} has no storePath`);
   }
-  const destStore = storeRootDir(opts.storeRoot);
-  const copy = opts.copyFromCache ?? nixCopyFromBinaryCache;
-  progress(`realizing ${pulled.storePath} from ${pulled.cacheUrl}`);
-  const root = await copy(pulled.cacheUrl, destStore, pulled.storePath);
-  if (pulled.materializeStorePath) {
-    progress(`realizing materialize ${pulled.materializeStorePath}`);
-    const materialize = await copy(pulled.cacheUrl, destStore, pulled.materializeStorePath);
-    return { root, materialize };
-  }
-  return outputsFromUnpackedImage(root);
+  return realizePulledImage(pulled, storeRootDir(opts.storeRoot), {
+    copyFromCache: opts.copyFromCache,
+    onTransfer: (state) => {
+      runtimeLog(renderTransferLine(state));
+      reportTransfer(state);
+    },
+  });
 }

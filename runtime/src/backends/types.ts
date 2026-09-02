@@ -1,5 +1,6 @@
 /** Pluggable execution backends for the runtime supervisor. */
 
+import type { TransferState } from "../../../rig/src/lib/transfer.ts";
 import type { WorkdirSpec } from "../session-fs.ts";
 
 export type { WorkdirSpec };
@@ -26,6 +27,7 @@ export type SessionRecord = SessionSpec & {
   createdAt: string;
   /** Set while status is `creating` (pull / unpack / start). */
   progress?: string;
+  transfer?: TransferState;
   attachUrl?: string;
   acpUrl?: string;
   webUrl?: string;

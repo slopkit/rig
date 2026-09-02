@@ -172,7 +172,7 @@ describe("formatPushBytes", () => {
   test("prints human sizes for NAR progress", () => {
     expect(formatPushBytes(512)).toBe("512 B");
     expect(formatPushBytes(1536)).toBe("1.5 KiB");
-    expect(formatPushBytes(754 * 1024 * 1024)).toBe("754.0 MiB");
+    expect(formatPushBytes(754 * 1024 * 1024)).toBe("754 MiB");
   });
 });
 

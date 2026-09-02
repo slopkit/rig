@@ -29,6 +29,12 @@ import {
 } from "./nix-cache.ts";
 import { nixBuild, pathClosureSize } from "./nix-nar.ts";
 import { evalAgent, evalCatalog, evalLayer } from "./nix-eval.ts";
+import {
+  createTransfer,
+  formatPushBytes,
+  setUnit,
+  type TransferState,
+} from "./transfer.ts";
 import { s3ReadText, s3Write } from "./s3-repo.ts";
 import { loadS3Credentials } from "./secretspec-s3.ts";
 import { s3ClientForRepo } from "./s3-repo.ts";
@@ -51,12 +57,7 @@ export function formatPublishLine(result: PublishResult): string {
   return `published ${dest} storePath=${result.storePath} cache=${result.cacheUrl} uploaded=${result.uploaded} layers=${result.layersPublished.join(",") || "(none new)"}`;
 }
 
-export function formatPushBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
-}
+export { formatPushBytes };
 
 export type PublishLogger = (message: string) => void;
 
@@ -107,6 +108,22 @@ async function writeRepoHome(client: S3Client, root: string, catalog: RepoCatalo
   await s3Write(client, key, avatar.bytes, avatar.type);
 }
 
+export type PublishOpts = {
+  onTransfer?: (state: TransferState) => void;
+  nixBuild?: (installable: string) => Promise<string>;
+};
+
+async function pushPathsToCache(
+  client: S3Client,
+  repo: string,
+  storePaths: string[],
+  log: PublishLogger,
+): Promise<{ uploaded: number }> {
+  const cacheDir = mkdtempSync(join(tmpdir(), "rig-nix-cache-"));
+  await nixCopyToBinaryCache(cacheDir, storePaths, log);
+  return syncBinaryCacheToS3(client, repo, cacheDir, log);
+}
+
 export async function publishLayerImage(opts: {
   root: string;
   client: S3Client;
@@ -114,18 +131,21 @@ export async function publishLayerImage(opts: {
   name: string;
   tag: string;
   catalog: RepoCatalog;
-  cacheDir: string;
   log?: PublishLogger;
+  onStatus?: (status: "building" | "pushing" | "done" | "skipped", sizeBytes?: number) => void;
+  nixBuild?: (installable: string) => Promise<string>;
 }): Promise<{ ref: ImageRef; storePath: string; uploaded: number; card: ArtifactCard }> {
   const log = opts.log ?? defaultPublishLog;
+  const build = opts.nixBuild ?? nixBuild;
   log(`layer ${opts.name}: evaluating`);
   const layer = await evalLayer(opts.root, opts.name);
-  log(`layer ${opts.name}: building layers-${opts.name}-root`);
-  const storePath = await nixBuild(`${opts.root}#layers-${opts.name}-root`);
-  await nixCopyToBinaryCache(opts.cacheDir, [storePath], log);
-  const { uploaded } = await syncBinaryCacheToS3(opts.client, opts.repo, opts.cacheDir, log);
-  const substituter = cacheUrl(opts.repo);
+  opts.onStatus?.("building");
+  const storePath = await build(`${opts.root}#layers-${opts.name}-root`);
   const sizeBytes = await pathClosureSize(storePath);
+  opts.onStatus?.("pushing", sizeBytes);
+  const { uploaded } = await pushPathsToCache(opts.client, opts.repo, [storePath], log);
+  opts.onStatus?.(uploaded > 0 ? "done" : "skipped", sizeBytes);
+  const substituter = cacheUrl(opts.repo);
   const ref: ImageRef = { repo: opts.repo, kind: "layer", name: opts.name, tag: opts.tag };
   const versions = versionsFor(opts.catalog, "layer", opts.name);
   const version: CardVersion = {
@@ -156,20 +176,25 @@ export async function publishImage(
   image: string,
   client?: S3Client,
   log: PublishLogger = defaultPublishLog,
+  opts: PublishOpts = {},
 ): Promise<PublishResult> {
   const ref = parseImageRef(image);
+  const build = opts.nixBuild ?? nixBuild;
   log(`push ${formatImageRef(ref)}`);
   if (!client) log("loading S3 credentials");
   const creds = client ? null : await loadS3Credentials(root);
   const s3 = client ?? s3ClientForRepo(ref.repo, creds!);
   log(`loading catalog from ${ref.repo}`);
   const catalog = await loadCatalog(s3, ref.repo);
-  const layersPublished: string[] = [];
-  const cacheDir = mkdtempSync(join(tmpdir(), "rig-nix-cache-"));
   const substituter = cacheUrl(ref.repo);
-  let uploaded = 0;
 
   if (ref.kind === "layer") {
+    let state = createTransfer("push", formatImageRef(ref), [ref.name]);
+    const apply = (status: "building" | "pushing" | "done" | "skipped", sizeBytes?: number) => {
+      state = setUnit(state, ref.name, { status, sizeBytes });
+      opts.onTransfer?.(state);
+    };
+    opts.onTransfer?.(state);
     const published = await publishLayerImage({
       root,
       client: s3,
@@ -177,8 +202,9 @@ export async function publishImage(
       name: ref.name,
       tag: ref.tag,
       catalog,
-      cacheDir,
       log,
+      onStatus: apply,
+      nixBuild: build,
     });
     log("writing catalog");
     await writeRepoHome(s3, root, catalog);
@@ -195,39 +221,76 @@ export async function publishImage(
   log(`evaluating agent ${ref.name}`);
   const nixCatalog = await evalCatalog(root);
   const agent = await evalAgent(root, ref.name);
-  const layerRefs = [];
-  const seenLayers = new Set<string>();
-  for (const layerName of agent.stack) {
-    if (seenLayers.has(layerName)) continue;
-    seenLayers.add(layerName);
-    const published = await publishLayerImage({
-      root,
-      client: s3,
-      repo: ref.repo,
-      name: layerName,
-      tag: ref.tag,
-      catalog,
-      cacheDir,
-      log,
-    });
-    layerRefs.push(layerRef(ref.repo, layerName, ref.tag, published.storePath));
-    if (published.uploaded > 0) layersPublished.push(layerName);
-    uploaded += published.uploaded;
-  }
+  const layerNames = [...new Set(agent.stack)];
+  const unitNames = [...layerNames, "root", "home"];
+  let state = createTransfer("push", formatImageRef(ref), unitNames);
+  const apply = (
+    name: string,
+    status: "building" | "pushing" | "done" | "skipped",
+    sizeBytes?: number,
+  ) => {
+    state = setUnit(state, name, { status, sizeBytes });
+    opts.onTransfer?.(state);
+  };
+  opts.onTransfer?.(state);
 
-  log(`building agents-${ref.name}-root`);
-  const storePath = await nixBuild(`${root}#agents-${ref.name}-root`);
-  log(`building agents-${ref.name}`);
-  const materializePath = await nixBuild(`${root}#agents-${ref.name}`);
-  await nixCopyToBinaryCache(cacheDir, [storePath, materializePath], log);
-  const synced = await syncBinaryCacheToS3(s3, ref.repo, cacheDir, log);
-  uploaded += synced.uploaded;
-  const sizeBytes = await pathClosureSize(storePath);
+  const layerWork = Promise.all(
+    layerNames.map((layerName) =>
+      publishLayerImage({
+        root,
+        client: s3,
+        repo: ref.repo,
+        name: layerName,
+        tag: ref.tag,
+        catalog,
+        log,
+        nixBuild: build,
+        onStatus: (status, sizeBytes) => apply(layerName, status, sizeBytes),
+      }),
+    ),
+  );
+
+  const rootWork = (async () => {
+    apply("root", "building");
+    const storePath = await build(`${root}#agents-${ref.name}-root`);
+    const sizeBytes = await pathClosureSize(storePath);
+    apply("root", "pushing", sizeBytes);
+    const { uploaded } = await pushPathsToCache(s3, ref.repo, [storePath], log);
+    apply("root", uploaded > 0 ? "done" : "skipped", sizeBytes);
+    return { storePath, sizeBytes, uploaded };
+  })();
+
+  const homeWork = (async () => {
+    apply("home", "building");
+    const materializePath = await build(`${root}#agents-${ref.name}`);
+    apply("home", "pushing");
+    const { uploaded } = await pushPathsToCache(s3, ref.repo, [materializePath], log);
+    apply("home", uploaded > 0 ? "done" : "skipped");
+    return { materializePath, uploaded };
+  })();
+
+  const [layerResults, rootResult, homeResult] = await Promise.all([
+    layerWork,
+    rootWork,
+    homeWork,
+  ]);
+
+  const layerRefs = layerResults.map((published) =>
+    layerRef(ref.repo, published.ref.name, ref.tag, published.storePath),
+  );
+  const layersPublished = layerResults
+    .filter((published) => published.uploaded > 0)
+    .map((published) => published.ref.name);
+  const uploaded =
+    layerResults.reduce((sum, published) => sum + published.uploaded, 0) +
+    rootResult.uploaded +
+    homeResult.uploaded;
+
   const versions = versionsFor(catalog, "agent", ref.name);
   const version: CardVersion = {
     tag: ref.tag,
     publishedAt: new Date().toISOString(),
-    sizeBytes,
+    sizeBytes: rootResult.sizeBytes,
     pulls: 0,
   };
   const nextVersions = [version, ...versions.filter((v) => v.tag !== ref.tag)];
@@ -237,10 +300,10 @@ export async function publishImage(
     agent,
     catalog: nixCatalog,
     tag: ref.tag,
-    storePath,
-    materializeStorePath: materializePath,
+    storePath: rootResult.storePath,
+    materializeStorePath: homeResult.materializePath,
     cacheUrl: substituter,
-    sizeBytes,
+    sizeBytes: rootResult.sizeBytes,
     layerRefs,
     versions: nextVersions,
   });
@@ -252,7 +315,7 @@ export async function publishImage(
   return {
     image: formatImageRef(ref),
     website: websiteUrl(ref),
-    storePath,
+    storePath: rootResult.storePath,
     cacheUrl: substituter,
     uploaded,
     layersPublished,

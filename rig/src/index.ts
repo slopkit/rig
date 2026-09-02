@@ -192,7 +192,12 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       const { formatPublishLine, publishImage } = await import("./lib/publish.ts");
-      const result = await publishImage(root, image);
+      const { createLiveTransfer } = await import("./lib/transfer-live.ts");
+      const tui = createLiveTransfer();
+      const result = await publishImage(root, image, undefined, undefined, {
+        onTransfer: tui.update,
+      });
+      tui.finish(undefined);
       console.log(formatPublishLine(result));
       break;
     }
@@ -242,9 +247,19 @@ async function main(): Promise<void> {
       if (looksLikeImage) {
         const { pullImage } = await import("./lib/pull-image.ts");
         try {
+          const { realizePulledImage } = await import("./lib/realize-image.ts");
+          const { createLiveTransfer } = await import("./lib/transfer-live.ts");
+          const { kitDataDir } = await import("../../runtime/src/session-fs.ts");
+          const tui = createLiveTransfer();
           const result = await pullImage(ref, cfg, {
-            onProgress: (message) => console.error(`rig: ${message}`),
+            onProgress: (message) => {
+              if (!process.stderr.isTTY) console.error(`rig: ${message}`);
+            },
           });
+          await realizePulledImage(result, join(kitDataDir(), "store"), {
+            onTransfer: tui.update,
+          });
+          tui.finish();
           console.log(
             `pulled ${result.image} storePath=${result.storePath} cache=${result.cacheUrl}`,
           );
@@ -650,19 +665,28 @@ async function handleSessions(args: string[]): Promise<void> {
           workdir,
         }),
       );
-      console.error(
-        `rig: session ${created.name ?? created.id} ${created.status}${created.progress ? ` — ${created.progress}` : ""}`,
-      );
+      const { createLiveTransfer } = await import("./lib/transfer-live.ts");
+      const tui = createLiveTransfer();
+      if (created.transfer) tui.update(created.transfer);
+      else {
+        console.error(
+          `rig: session ${created.name ?? created.id} ${created.status}${created.progress ? ` — ${created.progress}` : ""}`,
+        );
+      }
       const session = created.status === "creating"
         ? await withRuntime(() =>
             client.waitForSession(created.id, {
               onProgress: (current) => {
-                const detail = current.progress ?? current.status;
-                console.error(`rig: session ${current.name ?? current.id} ${detail}`);
+                if (current.transfer) tui.update(current.transfer);
+                else {
+                  const detail = current.progress ?? current.status;
+                  console.error(`rig: session ${current.name ?? current.id} ${detail}`);
+                }
               },
             }),
           )
         : created;
+      tui.finish(session.transfer);
       if (session.status === "failed") {
         console.error(`error: session failed: ${session.error ?? "unknown error"}`);
         process.exit(1);

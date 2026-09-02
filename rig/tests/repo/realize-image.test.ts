@@ -1,0 +1,86 @@
+import { describe, expect, test } from "bun:test";
+import { realizePulledImage } from "../../src/lib/realize-image.ts";
+import type { PullResult } from "../../src/lib/pull-image.ts";
+import type { TransferState } from "../../src/lib/transfer.ts";
+
+function pulled(): PullResult {
+  return {
+    image: "https://cache.test/agents/demo@latest",
+    card: {
+      kind: "agent",
+      name: "demo",
+      tag: "latest",
+      description: "d",
+      repo: "https://cache.test",
+      image: "https://cache.test/agents/demo@latest",
+      avatarUrl: "",
+      stack: ["git", "shell"],
+      depends: [],
+      layers: [
+        {
+          name: "git",
+          tag: "latest",
+          image: "",
+          cardUrl: "",
+          storePath: "/nix/store/git-root",
+        },
+        {
+          name: "shell",
+          tag: "latest",
+          image: "",
+          cardUrl: "",
+          storePath: "/nix/store/shell-root",
+        },
+      ],
+      secrets: [],
+      skills: [],
+      mcp: [],
+      sandbox: { networkAllow: 0, writeAllow: 0 },
+      storePath: "/nix/store/agent-root",
+      cacheUrl: "https://cache.test/cache",
+      sizeBytes: 1,
+      sizeMiB: 0,
+      pulls: 1,
+      versions: [],
+      publishedAt: new Date().toISOString(),
+      pullCommand: "rig pull",
+    },
+    storePath: "/nix/store/agent-root",
+    cacheUrl: "https://cache.test/cache",
+    fetched: [],
+    reused: [],
+  };
+}
+
+describe("realizePulledImage", () => {
+  test("copies layer store paths in parallel before the agent root", async () => {
+    const inflight: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const frames: TransferState[] = [];
+
+    const running = realizePulledImage(pulled(), "/data/store", {
+      onTransfer: (state) => frames.push(state),
+      copyFromCache: async (_cache, _dest, storePath) => {
+        inflight.push(storePath);
+        await gate;
+        return `/data/store/nix/store/${storePath.split("/").pop()}`;
+      },
+    });
+
+    for (let i = 0; i < 40 && inflight.length < 2; i++) await Bun.sleep(1);
+    expect(inflight.sort()).toEqual(["/nix/store/git-root", "/nix/store/shell-root"]);
+    expect(inflight).not.toContain("/nix/store/agent-root");
+    const mid = frames.at(-1);
+    expect(mid?.units.filter((u) => u.status === "pushing").map((u) => u.name).sort()).toEqual([
+      "git",
+      "shell",
+    ]);
+    release();
+    const out = await running;
+    expect(out.root).toBe("/data/store/nix/store/agent-root");
+    expect(frames.at(-1)?.units.every((u) => u.status === "done" || u.name === "home")).toBe(true);
+  });
+});

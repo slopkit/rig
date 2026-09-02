@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { envFirst } from "./env.ts";
 import { currentSupervisor } from "./supervisors.ts";
+import type { TransferState } from "./transfer.ts";
 import { defaultConfigDir } from "./xdg.ts";
 
 export { defaultConfigDir } from "./xdg.ts";
@@ -21,6 +22,7 @@ export type RuntimeSession = {
   backend: string;
   status: string;
   progress?: string;
+  transfer?: TransferState;
   error?: string;
   attachUrl?: string;
   acpUrl?: string;
@@ -137,7 +139,9 @@ export class RuntimeClient {
     let last = "";
     while (Date.now() - start < timeoutMs) {
       const session = await this.get(idOrName);
-      const line = session.progress ?? session.status;
+      const line = session.transfer
+        ? JSON.stringify(session.transfer)
+        : (session.progress ?? session.status);
       if (line !== last) {
         opts.onProgress?.(session);
         last = line;
