@@ -97,6 +97,11 @@ function agentCard(): ArtifactCard {
             required: true,
             description: "DeepSeek API token",
           },
+          {
+            name: "GIT_SSH_PRIVATE_KEY",
+            required: false,
+            description: "PEM key for git over SSH",
+          },
         ],
         hooks: [{ id: "session.start", command: "echo ready" }],
         models: {
@@ -108,7 +113,10 @@ function agentCard(): ArtifactCard {
         sandbox: { networkAllow: ["api.deepseek.com"], writeAllow: ["/workspace"] },
       },
     ],
-    secrets: [{ name: "DEEPSEEK_API_KEY", required: true, description: "DeepSeek API token" }],
+    secrets: [
+      { name: "DEEPSEEK_API_KEY", required: true, description: "DeepSeek API token" },
+      { name: "GIT_SSH_PRIVATE_KEY", required: false, description: "PEM key for git over SSH" },
+    ],
     skills: ["unslop"],
     mcp: [],
     sandbox: { networkAllow: 1, writeAllow: 1 },
@@ -192,6 +200,15 @@ describe("card HTML links", () => {
     expect(html).toContain("https://github.com/backnotprop/pstack/tree/18e0e908a13553b0e58d065ab26dbc9a972ec8ba");
     expect(html).toContain("opencode-0.4.1");
     expect(html).toContain("DEEPSEEK_API_KEY");
+    expect(html).toContain("<th>Name</th>");
+    expect(html).toContain("<th>Required</th>");
+    expect(html).toContain("<th>Description</th>");
+    expect(html).toContain("<td><code>DEEPSEEK_API_KEY</code></td>");
+    expect(html).toContain(">required</vk-badge>");
+    expect(html).toContain(">optional</vk-badge>");
+    expect(html).toContain("<td><code>GIT_SSH_PRIVATE_KEY</code></td>");
+    expect(html).toContain("DeepSeek API token");
+    expect(html).not.toContain("DEEPSEEK_API_KEYrequired");
     expect(html).toContain("session.start");
     expect(html).toContain("deepseek/deepseek-chat");
     expect(html).toContain("opencode");

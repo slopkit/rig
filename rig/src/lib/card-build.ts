@@ -18,8 +18,10 @@ import { avatarFile } from "./avatar.ts";
 import type { NixAgent, NixCatalog, NixLayer, NixSandbox, NixSkill } from "./nix-eval.ts";
 
 export function parseSecretspecSecrets(text: string): CardSecret[] {
+  const section = text.match(/\[profiles\.default\]([\s\S]*?)(?=\n\[|$)/);
+  const body = section ? section[1] : text;
   const out: CardSecret[] = [];
-  for (const line of text.split("\n")) {
+  for (const line of body.split("\n")) {
     const m = line.match(/^\s*([A-Z][A-Z0-9_]*)\s*=\s*\{([^}]*)\}/);
     if (!m) continue;
     const fields = m[2];

@@ -2,6 +2,7 @@ import type {
   ArtifactCard,
   CardLayerRef,
   CardRunCommand,
+  CardSecret,
   CardSkill,
   RepoCatalog,
   RepoCatalogEntry,
@@ -274,6 +275,7 @@ a.brand { color: inherit; }
 .ver-table a { color: var(--rig-primary); font-weight: 700; }
 .ver-table a:hover { text-decoration: underline; }
 .ver-table .muted { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.ver-table code { color: var(--text); font-size: 0.85em; }
 .layer-list { display: grid; gap: 1.25rem; }
 .layer-panel {
   padding: 1.35rem 1.5rem;
@@ -418,11 +420,34 @@ function cmdRows(
     .join("")}</ul>`;
 }
 
+function secretsTable(secrets: CardSecret[] | undefined): string {
+  if (!secrets?.length) return "";
+  const rows = secrets
+    .map((secret) => {
+      const badge = secret.required
+        ? `<vk-badge variant="soft">required</vk-badge>`
+        : `<vk-badge variant="outline">optional</vk-badge>`;
+      const description = secret.description
+        ? esc(secret.description)
+        : `<span class="muted">—</span>`;
+      return `<tr>
+        <td><code>${esc(secret.name)}</code></td>
+        <td>${badge}</td>
+        <td>${description}</td>
+      </tr>`;
+    })
+    .join("");
+  return `<div class="table-wrap">
+    <table class="ver-table">
+      <thead>
+        <tr><th>Name</th><th>Required</th><th>Description</th></tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </div>`;
+}
+
 function renderLayerPanel(layer: CardLayerRef, kindDir: string): string {
-  const secrets = (layer.secrets ?? []).map((s) => ({
-    key: s.name,
-    value: `${s.required ? "required" : "optional"}${s.description ? ` — ${s.description}` : ""}`,
-  }));
   const hooks = (layer.hooks ?? []).map((h) => ({ key: h.id, value: h.command }));
   const mcp = (layer.mcp ?? []).map((m) => ({
     key: m.name,
@@ -442,7 +467,7 @@ function renderLayerPanel(layer: CardLayerRef, kindDir: string): string {
     </div>
     <p class="layer-desc">${layer.description ? esc(layer.description) : "No description."}</p>
     ${group("Skills", renderSkills(layer.skills))}
-    ${group("Secrets", cmdRows(secrets))}
+    ${group("Secrets", secretsTable(layer.secrets))}
     ${group("Hooks", cmdRows(hooks))}
     ${group("Packages", chips(layer.packages ?? []))}
     ${group("MCP", cmdRows(mcp))}

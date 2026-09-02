@@ -48,6 +48,22 @@ DEEPSEEK_API_KEY = { description = "DeepSeek API key (https://platform.deepseek.
     ]);
   });
 
+  test("keeps only profiles.default so the same env is not listed twice", () => {
+    const text = `[profiles.default]
+DEEPSEEK_API_KEY = { description = "DeepSeek API key (https://platform.deepseek.com)", required = true }
+
+[profiles.development]
+DEEPSEEK_API_KEY = { description = "DeepSeek API key for local agents", required = false, default = "" }
+`;
+    expect(parseSecretspecSecrets(text)).toEqual([
+      {
+        name: "DEEPSEEK_API_KEY",
+        required: true,
+        description: "DeepSeek API key (https://platform.deepseek.com)",
+      },
+    ]);
+  });
+
   test("falls back to layers/<name>/secretspec.toml when the nix path is missing", () => {
     const root = join(tmpdir(), `rig-secrets-${process.pid}`);
     mkdirSync(join(root, "layers", "deepseek"), { recursive: true });
