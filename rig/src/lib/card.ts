@@ -40,8 +40,10 @@ export type CardLayerRef = {
   tag: string;
   image: string;
   cardUrl: string;
-  /** Content hash of that layer NAR — pull key for deduplication. */
-  narHash: string;
+  /** Layer session-root store path in the repo binary cache. */
+  storePath?: string;
+  /** @deprecated unused — store paths are the cache key */
+  narHash?: string;
   description?: string;
   depends?: string[];
   packages?: string[];
@@ -88,10 +90,13 @@ export type ArtifactCard = {
   harnesses?: string[];
   defaultModel?: string | null;
   runCommands?: CardRunCommand[];
-  narHash?: string;
-  /** NAR of the materialized `.agent` home tree, when published. */
-  materializeNarHash?: string;
+  /** Agent/layer session-root store path. Pull key for `nix copy`. */
   storePath?: string;
+  materializeStorePath?: string;
+  cacheUrl?: string;
+  narHash?: string;
+  /** @deprecated unused — materialize is a store path in the cache */
+  materializeNarHash?: string;
   sizeBytes: number;
   sizeMiB: number;
   pulls: number;

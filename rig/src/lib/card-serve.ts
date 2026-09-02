@@ -5,8 +5,6 @@ import { emptyCatalog, fakePulls, upsertCatalogEntry, catalogEntryFromCard, type
 import { buildAgentCard, buildLayerCard, layerRef } from "./card-build.ts";
 import { renderArtifactCard, renderRepoHome } from "./card-html.ts";
 import { evalAgent, evalCatalog } from "./nix-eval.ts";
-import { sha256Nar } from "./nar-cache.ts";
-
 export async function generateLocalCards(
   root: string,
   outDir: string,
@@ -19,13 +17,13 @@ export async function generateLocalCards(
 
   for (const name of Object.keys(nixCatalog.layers).sort()) {
     const layer = nixCatalog.layers[name];
-    const narHash = sha256Nar(new TextEncoder().encode(`layer:${name}:${tag}`));
     const card = buildLayerCard({
       root,
       repo,
       layer,
       tag,
-      narHash,
+      storePath: `/nix/store/preview-kit-layer-${name}-root`,
+      cacheUrl: `${repo.replace(/\/$/, "")}/cache`,
       sizeBytes: 256 * 1024,
       versions: [{ tag, publishedAt: new Date().toISOString(), sizeBytes: 256 * 1024, pulls: fakePulls(name, tag) }],
     });
@@ -42,18 +40,17 @@ export async function generateLocalCards(
 
   for (const name of Object.keys(nixCatalog.agents).sort()) {
     const agent = await evalAgent(root, name);
-    const layerRefs = agent.stack.map((layerName) => {
-      const hash = sha256Nar(new TextEncoder().encode(`layer:${layerName}:${tag}`));
-      return layerRef(repo, layerName, tag, hash);
-    });
-    const narHash = sha256Nar(new TextEncoder().encode(`agent:${name}:${tag}`));
+    const layerRefs = agent.stack.map((layerName) =>
+      layerRef(repo, layerName, tag, `/nix/store/preview-kit-layer-${layerName}-root`),
+    );
     const card = buildAgentCard({
       root,
       repo,
       agent,
       catalog: nixCatalog,
       tag,
-      narHash,
+      storePath: `/nix/store/preview-kit-agent-${name}-root`,
+      cacheUrl: `${repo.replace(/\/$/, "")}/cache`,
       sizeBytes: 12 * 1024 * 1024,
       layerRefs,
       versions: [{ tag, publishedAt: new Date().toISOString(), sizeBytes: 12 * 1024 * 1024, pulls: fakePulls(name, tag) }],

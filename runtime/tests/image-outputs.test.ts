@@ -2,8 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { dumpNar } from "../../rig/src/lib/nix-nar.ts";
-import { narHashToFileStem, sha256Nar } from "../../rig/src/lib/nar-cache.ts";
 import type { PullResult } from "../../rig/src/lib/pull-image.ts";
 import {
   outputsFromUnpackedImage,
@@ -39,37 +37,42 @@ describe("outputsFromUnpackedImage", () => {
 });
 
 describe("resolveImageOutputs", () => {
-  test("unpacks the pulled NAR into the image cache", async () => {
-    const src = join(tmpdir(), `kit-img-src-${process.pid}`);
-    const destRoot = join(tmpdir(), `kit-img-cache-${process.pid}`);
-    rmSync(src, { recursive: true, force: true });
-    rmSync(destRoot, { recursive: true, force: true });
-    mkdirSync(join(src, "bin"), { recursive: true });
-    mkdirSync(join(src, "home", "agent"), { recursive: true });
-    writeFileSync(join(src, "bin", "bash"), "#!/bin/sh\n");
-    writeFileSync(join(src, "home", "agent", "AGENTS.md"), "pulled\n");
-    const narPath = join(tmpdir(), `kit-img-${process.pid}.nar`);
-    const narBytes = await dumpNar(src);
-    writeFileSync(narPath, narBytes);
-    const narHash = sha256Nar(narBytes);
+  test("realizes the card storePath from the binary cache", async () => {
+    const destStore = join(tmpdir(), `kit-img-store-${process.pid}`);
+    const realized = join(destStore, "nix", "store", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-root");
+    rmSync(destStore, { recursive: true, force: true });
+    mkdirSync(join(realized, "home", "agent"), { recursive: true });
+    mkdirSync(join(realized, "bin"), { recursive: true });
+    writeFileSync(join(realized, "home", "agent", "AGENTS.md"), "pulled\n");
 
+    const copies: string[] = [];
     const pull = async (): Promise<PullResult> => ({
       image: "https://repo.example/agents/demo@latest",
-      card: { narHash, name: "demo" } as PullResult["card"],
-      narPath,
+      card: {
+        storePath: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-root",
+        cacheUrl: "https://repo.example/cache",
+        name: "demo",
+      } as PullResult["card"],
+      storePath: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-root",
+      cacheUrl: "https://repo.example/cache",
       fetched: [],
       reused: [],
     });
 
     const out = await resolveImageOutputs("repo.example/agents/demo:latest", {
-      destRoot,
+      storeRoot: destStore,
       pull,
+      copyFromCache: async (_cache, dest, storePath) => {
+        copies.push(`${dest}:${storePath}`);
+        return realized;
+      },
     });
+    expect(copies).toEqual([
+      `${destStore}:/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-root`,
+    ]);
+    expect(out.root).toBe(realized);
     expect(readFileSync(join(out.materialize, "AGENTS.md"), "utf8")).toBe("pulled\n");
-    expect(out.root).toBe(join(destRoot, narHashToFileStem(narHash)));
 
-    rmSync(src, { recursive: true, force: true });
-    rmSync(destRoot, { recursive: true, force: true });
-    rmSync(narPath, { force: true });
+    rmSync(destStore, { recursive: true, force: true });
   });
 });

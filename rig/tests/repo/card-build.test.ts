@@ -193,7 +193,8 @@ describe("buildAgentCard", () => {
       agent,
       catalog,
       tag: "1.2.0",
-      narHash: "sha256-agent",
+      storePath: "/nix/store/aaa-kit-agent-devops-root",
+      cacheUrl: "https://repo.slopkit.dev/cache",
       sizeBytes: 8 * 1024 * 1024,
       layerRefs: [layerRef("https://repo.slopkit.dev", "gitlab", "1.2.0", "sha256-layer")],
       versions: [

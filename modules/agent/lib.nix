@@ -181,12 +181,33 @@ rec {
     { layerModules
     , agentModule
     }:
-    import ./session-root.nix {
-      inherit pkgs lib;
+    let
       agent = evalKit {
         inherit layerModules;
         agentModules = [ agentModule ];
         mode = "agent";
       };
+      evaled = evalModules' { inherit layerModules; agentModules = [ agentModule ]; };
+      stackLayers = map (n: evaled.config.agent.layers.${n}) agent.stack;
+      packages = lib.unique (lib.concatMap (l: l.packages) stackLayers);
+    in
+    import ./session-root.nix {
+      inherit pkgs packages;
+      name = "kit-agent-${agent.name}-root";
+    };
+
+  /** Session root for one layer's packages (binary-cache publish unit). */
+  sessionRootLayer =
+    { layerModules
+    , name
+    }:
+    let
+      evaled = evalModules' { inherit layerModules; };
+      layer = evaled.config.agent.layers.${name};
+    in
+    import ./session-root.nix {
+      inherit pkgs;
+      name = "kit-layer-${name}-root";
+      packages = layer.packages;
     };
 }

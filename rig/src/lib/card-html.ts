@@ -618,8 +618,7 @@ export function renderArtifactCard(card: ArtifactCard): string {
         <vk-card variant="outlined">
           <dl class="identity">
             <dt>Image</dt><dd><code>${esc(card.image)}</code></dd>
-            ${card.narHash ? `<dt>Digest</dt><dd><code>${esc(card.narHash)}</code></dd>` : ""}
-            ${card.storePath ? `<dt>Store path</dt><dd><code>${esc(card.storePath)}</code></dd>` : ""}
+            ${card.cacheUrl ? `<dt>Cache</dt><dd><code>${esc(card.cacheUrl)}</code></dd>` : ""}
             <dt>Published</dt><dd><time datetime="${esc(card.publishedAt)}">${esc(formatDay(card.publishedAt))}</time></dd>
           </dl>
         </vk-card>

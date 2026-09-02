@@ -151,7 +151,9 @@ export function buildLayerCard(opts: {
   repo: string;
   layer: NixLayer;
   tag: string;
-  narHash: string;
+  narHash?: string;
+  storePath: string;
+  cacheUrl: string;
   sizeBytes: number;
   versions: CardVersion[];
 }): ArtifactCard {
@@ -191,6 +193,8 @@ export function buildLayerCard(opts: {
     harnesses: [],
     defaultModel: opts.layer.models.default,
     runCommands: runCommandsFor("layer", opts.layer.name, image),
+    storePath: opts.storePath,
+    cacheUrl: opts.cacheUrl,
     narHash: opts.narHash,
     sizeBytes: opts.sizeBytes,
     sizeMiB: bytesToMiB(opts.sizeBytes),
@@ -207,9 +211,10 @@ export function buildAgentCard(opts: {
   agent: NixAgent;
   catalog: NixCatalog;
   tag: string;
-  narHash: string;
-  materializeNarHash?: string;
-  storePath?: string;
+  narHash?: string;
+  storePath: string;
+  materializeStorePath?: string;
+  cacheUrl: string;
   sizeBytes: number;
   layerRefs: CardLayerRef[];
   versions: CardVersion[];
@@ -265,9 +270,10 @@ export function buildAgentCard(opts: {
     harnesses: opts.agent.harnesses ?? [],
     defaultModel,
     runCommands: runCommandsFor("agent", opts.agent.name, image),
-    narHash: opts.narHash,
-    materializeNarHash: opts.materializeNarHash,
     storePath: opts.storePath,
+    materializeStorePath: opts.materializeStorePath,
+    cacheUrl: opts.cacheUrl,
+    narHash: opts.narHash,
     sizeBytes: opts.sizeBytes,
     sizeMiB: bytesToMiB(opts.sizeBytes),
     pulls: fakePulls(opts.agent.name, opts.tag),
@@ -277,13 +283,13 @@ export function buildAgentCard(opts: {
   };
 }
 
-export function layerRef(repo: string, name: string, tag: string, narHash: string): CardLayerRef {
+export function layerRef(repo: string, name: string, tag: string, storePath = ""): CardLayerRef {
   const image = formatImageRef({ repo, kind: "layer", name, tag });
   return {
     name,
     tag,
     image,
     cardUrl: websiteUrl({ repo, kind: "layer", name, tag }),
-    narHash,
+    storePath,
   };
 }

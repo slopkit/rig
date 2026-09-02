@@ -113,11 +113,14 @@
           devopsRoot = agentDevops.packages.${system}.root;
           gitlabOnlyRoot = agentGitlabOnly.packages.${system}.root;
           ghSkillRoot = agentGithubSkill.packages.${system}.root;
-          dumpNar = name: root: pkgs.runCommand "kit-agent-${name}.nar" {
-            inherit root;
-          } ''
-            ${pkgs.nix}/bin/nix-store --dump "$root" > "$out"
-          '';
+          eng = engine.lib.forPkgs pkgs;
+          layerRootPackages = nixpkgs.lib.mapAttrs' (name: mod: {
+            name = "layers-${name}-root";
+            value = eng.sessionRootLayer {
+              layerModules = [ mod ];
+              inherit name;
+            };
+          }) kitLayers;
           publish = name: pkgs.writeShellApplication {
             name = "publish-agents-${name}";
             runtimeInputs = [ pkgs.bun pkgs.nix ];
@@ -133,22 +136,18 @@
           agents-devops = agentDevops.packages.${system}.default;
           agents-devops-opencode = agentDevops.packages.${system}.opencode;
           agents-devops-root = devopsRoot;
-          agents-devops-nar = dumpNar "devops" devopsRoot;
           publish-agents-devops = publish "devops";
           agents-gitlab-only = agentGitlabOnly.packages.${system}.default;
           agents-gitlab-only-root = gitlabOnlyRoot;
-          agents-gitlab-only-nar = dumpNar "gitlab-only" gitlabOnlyRoot;
           publish-agents-gitlab-only = publish "gitlab-only";
           agents-github-skill-demo = agentGithubSkill.packages.${system}.default;
           agents-github-skill-demo-root = ghSkillRoot;
-          agents-github-skill-demo-nar = dumpNar "github-skill-demo" ghSkillRoot;
           publish-agents-github-skill-demo = publish "github-skill-demo";
           agents-deepwriter = agentDeepwriter.packages.${system}.default;
           agents-deepwriter-opencode = agentDeepwriter.packages.${system}.opencode;
           agents-deepwriter-root = deepwriterRoot;
-          agents-deepwriter-nar = dumpNar "deepwriter" deepwriterRoot;
           publish-agents-deepwriter = publish "deepwriter";
-        });
+        } // layerRootPackages);
 
       checks = forAllSystems (system:
         let
@@ -164,20 +163,14 @@
           deepwriterOc = agentDeepwriter.packages.${system}.opencode;
           deepwriterRoot = agentDeepwriter.packages.${system}.root;
 
-          # Every session root must be enterable by bwrap: /bin/bash plus the
-          # writable mount points session-root.nix pre-creates.
+          # Thin root: /bin/bash is a store symlink. Closure is published via
+          # nix copy, not copied into $out.
           checkRootEnterable = name: root: pkgs.runCommand "check-${name}-root" { inherit root; } ''
             set -euo pipefail
             [ -x "$root/bin/bash" ]
             for d in home/agent tmp dev proc nix/store; do
               [ -d "$root/$d" ] || { echo "missing $d in $root"; exit 1; }
             done
-            # Published NARs unpack off-store; /bin/bash must resolve inside
-            # $root/nix/store, not only the builder's /nix/store.
-            bash_link=$(readlink "$root/bin/bash")
-            store_name=$(basename "$(dirname "$(dirname "$bash_link")")")
-            [ -x "$root/nix/store/$store_name/bin/bash" ] \
-              || { echo "bash closure missing at $root/nix/store/$store_name"; exit 1; }
             touch "$out"
           '';
         in

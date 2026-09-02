@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { S3Client } from "bun";
 import { avatarFile } from "./avatar.ts";
@@ -21,10 +22,14 @@ import {
   websiteUrl,
   type ImageRef,
 } from "./image-ref.ts";
-import { dumpNar, nixBuild, pathClosureSize } from "./nix-nar.ts";
+import {
+  cacheUrl,
+  nixCopyToBinaryCache,
+  syncBinaryCacheToS3,
+} from "./nix-cache.ts";
+import { nixBuild, pathClosureSize } from "./nix-nar.ts";
 import { evalAgent, evalCatalog, evalLayer } from "./nix-eval.ts";
-import { narObjectKey, s3Exists, s3ReadText, s3Write } from "./s3-repo.ts";
-import { sha256Nar } from "./nar-cache.ts";
+import { s3ReadText, s3Write } from "./s3-repo.ts";
 import { loadS3Credentials } from "./secretspec-s3.ts";
 import { s3ClientForRepo } from "./s3-repo.ts";
 
@@ -33,8 +38,9 @@ export type PublishResult = {
   image: string;
   /** Browser URL for the card. Equal to `image` when the repo is https. */
   website: string;
-  narHash: string;
-  uploadedNar: boolean;
+  storePath: string;
+  cacheUrl: string;
+  uploaded: number;
   layersPublished: string[];
 };
 
@@ -42,7 +48,7 @@ export function formatPublishLine(result: PublishResult): string {
   const dest = result.website === result.image
     ? result.website
     : `${result.website} image=${result.image}`;
-  return `published ${dest} narHash=${result.narHash} nar=${result.uploadedNar ? "uploaded" : "deduped"} layers=${result.layersPublished.join(",") || "(none new)"}`;
+  return `published ${dest} storePath=${result.storePath} cache=${result.cacheUrl} uploaded=${result.uploaded} layers=${result.layersPublished.join(",") || "(none new)"}`;
 }
 
 export function formatPushBytes(bytes: number): string {
@@ -67,27 +73,6 @@ async function loadCatalog(client: S3Client, repo: string): Promise<RepoCatalog>
 function versionsFor(catalog: RepoCatalog, kind: "agent" | "layer", name: string): CardVersion[] {
   const list = kind === "agent" ? catalog.agents : catalog.layers;
   return list.find((e) => e.name === name)?.versions ?? [];
-}
-
-async function putNarOnce(
-  client: S3Client,
-  repo: string,
-  bytes: Uint8Array,
-  log: PublishLogger,
-  label: string,
-): Promise<{ narHash: string; uploaded: boolean }> {
-  const size = formatPushBytes(bytes.byteLength);
-  log(`hashing ${label} (${size})`);
-  const narHash = sha256Nar(bytes);
-  const key = narObjectKey(repo, narHash);
-  if (await s3Exists(client, key)) {
-    log(`${label}: already published (${size})`);
-    return { narHash, uploaded: false };
-  }
-  log(`${label}: uploading ${size}`);
-  await s3Write(client, key, bytes, "application/x-nix-nar");
-  log(`${label}: uploaded`);
-  return { narHash, uploaded: true };
 }
 
 async function writeCardObjects(
@@ -129,29 +114,24 @@ export async function publishLayerImage(opts: {
   name: string;
   tag: string;
   catalog: RepoCatalog;
+  cacheDir: string;
   log?: PublishLogger;
-}): Promise<{ ref: ImageRef; narHash: string; uploadedNar: boolean; card: ArtifactCard }> {
+}): Promise<{ ref: ImageRef; storePath: string; uploaded: number; card: ArtifactCard }> {
   const log = opts.log ?? defaultPublishLog;
   log(`layer ${opts.name}: evaluating`);
   const layer = await evalLayer(opts.root, opts.name);
-  const source = existsSync(join(opts.root, "layers", opts.name))
-    ? join(opts.root, "layers", opts.name)
-    : layer.dir;
-  log(`layer ${opts.name}: dumping NAR`);
-  const bytes = await dumpNar(source);
-  const { narHash, uploaded } = await putNarOnce(
-    opts.client,
-    opts.repo,
-    bytes,
-    log,
-    `layer ${opts.name}`,
-  );
+  log(`layer ${opts.name}: building layers-${opts.name}-root`);
+  const storePath = await nixBuild(`${opts.root}#layers-${opts.name}-root`);
+  await nixCopyToBinaryCache(opts.cacheDir, [storePath], log);
+  const { uploaded } = await syncBinaryCacheToS3(opts.client, opts.repo, opts.cacheDir, log);
+  const substituter = cacheUrl(opts.repo);
+  const sizeBytes = await pathClosureSize(storePath);
   const ref: ImageRef = { repo: opts.repo, kind: "layer", name: opts.name, tag: opts.tag };
   const versions = versionsFor(opts.catalog, "layer", opts.name);
   const version: CardVersion = {
     tag: opts.tag,
     publishedAt: new Date().toISOString(),
-    sizeBytes: bytes.byteLength,
+    sizeBytes,
     pulls: 0,
   };
   const nextVersions = [version, ...versions.filter((v) => v.tag !== opts.tag)];
@@ -160,14 +140,15 @@ export async function publishLayerImage(opts: {
     repo: opts.repo,
     layer,
     tag: opts.tag,
-    narHash,
-    sizeBytes: bytes.byteLength,
+    storePath,
+    cacheUrl: substituter,
+    sizeBytes,
     versions: nextVersions,
   });
   log(`layer ${opts.name}: writing card`);
   await writeCardObjects(opts.client, opts.root, ref, card);
   upsertCatalogEntry(opts.catalog, catalogEntryFromCard(card));
-  return { ref, narHash, uploadedNar: uploaded, card };
+  return { ref, storePath, uploaded, card };
 }
 
 export async function publishImage(
@@ -184,6 +165,9 @@ export async function publishImage(
   log(`loading catalog from ${ref.repo}`);
   const catalog = await loadCatalog(s3, ref.repo);
   const layersPublished: string[] = [];
+  const cacheDir = mkdtempSync(join(tmpdir(), "rig-nix-cache-"));
+  const substituter = cacheUrl(ref.repo);
+  let uploaded = 0;
 
   if (ref.kind === "layer") {
     const published = await publishLayerImage({
@@ -193,6 +177,7 @@ export async function publishImage(
       name: ref.name,
       tag: ref.tag,
       catalog,
+      cacheDir,
       log,
     });
     log("writing catalog");
@@ -200,8 +185,9 @@ export async function publishImage(
     return {
       image: formatImageRef(published.ref),
       website: websiteUrl(published.ref),
-      narHash: published.narHash,
-      uploadedNar: published.uploadedNar,
+      storePath: published.storePath,
+      cacheUrl: substituter,
+      uploaded: published.uploaded,
       layersPublished: [published.ref.name],
     };
   }
@@ -221,23 +207,22 @@ export async function publishImage(
       name: layerName,
       tag: ref.tag,
       catalog,
+      cacheDir,
       log,
     });
-    layerRefs.push(layerRef(ref.repo, layerName, ref.tag, published.narHash));
-    if (published.uploadedNar) layersPublished.push(layerName);
+    layerRefs.push(layerRef(ref.repo, layerName, ref.tag, published.storePath));
+    if (published.uploaded > 0) layersPublished.push(layerName);
+    uploaded += published.uploaded;
   }
 
   log(`building agents-${ref.name}-root`);
   const storePath = await nixBuild(`${root}#agents-${ref.name}-root`);
-  log("dumping session root NAR");
-  const bytes = await dumpNar(storePath);
-  const { narHash, uploaded } = await putNarOnce(s3, ref.repo, bytes, log, "session root");
   log(`building agents-${ref.name}`);
   const materializePath = await nixBuild(`${root}#agents-${ref.name}`);
-  log("dumping materialize NAR");
-  const materializeBytes = await dumpNar(materializePath);
-  const materialize = await putNarOnce(s3, ref.repo, materializeBytes, log, "materialize");
-  const sizeBytes = (await pathClosureSize(storePath)) || bytes.byteLength;
+  await nixCopyToBinaryCache(cacheDir, [storePath, materializePath], log);
+  const synced = await syncBinaryCacheToS3(s3, ref.repo, cacheDir, log);
+  uploaded += synced.uploaded;
+  const sizeBytes = await pathClosureSize(storePath);
   const versions = versionsFor(catalog, "agent", ref.name);
   const version: CardVersion = {
     tag: ref.tag,
@@ -252,9 +237,9 @@ export async function publishImage(
     agent,
     catalog: nixCatalog,
     tag: ref.tag,
-    narHash,
-    materializeNarHash: materialize.narHash,
     storePath,
+    materializeStorePath: materializePath,
+    cacheUrl: substituter,
     sizeBytes,
     layerRefs,
     versions: nextVersions,
@@ -267,8 +252,9 @@ export async function publishImage(
   return {
     image: formatImageRef(ref),
     website: websiteUrl(ref),
-    narHash,
-    uploadedNar: uploaded,
+    storePath,
+    cacheUrl: substituter,
+    uploaded,
     layersPublished,
   };
 }

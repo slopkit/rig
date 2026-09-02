@@ -60,7 +60,7 @@ bun run rig -- push repo.slopkit.dev/deepwriter:latest
 # also: nix run .#publish-agents-deepwriter   # RIG_S3_BUCKET or RIG_IMAGE
 # website = image: https://repo.slopkit.dev/agents/deepwriter@latest
 
-# Shared layer NARs are stored once by sha256 (nars/<hash>.nar).
+# Store paths land in the repo binary cache ($repo/cache); shared deps upload once.
 bun run rig -- pull s3://my-bucket/agents/deepwriter@0.1.0
 bun run rig -- pull deepwriter@0.1.0   # walks ~/.config/rig/config.toml repositories
 

@@ -182,12 +182,13 @@ describe("formatPublishLine", () => {
       formatPublishLine({
         website: "https://repo.slopkit.dev/agents/deepwriter@latest",
         image: "https://repo.slopkit.dev/agents/deepwriter@latest",
-        narHash: "sha256-abc",
-        uploadedNar: true,
+        storePath: "/nix/store/aaa-root",
+        cacheUrl: "https://repo.slopkit.dev/cache",
+        uploaded: 3,
         layersPublished: ["base"],
       }),
     ).toBe(
-      "published https://repo.slopkit.dev/agents/deepwriter@latest narHash=sha256-abc nar=uploaded layers=base",
+      "published https://repo.slopkit.dev/agents/deepwriter@latest storePath=/nix/store/aaa-root cache=https://repo.slopkit.dev/cache uploaded=3 layers=base",
     );
   });
 
@@ -196,12 +197,13 @@ describe("formatPublishLine", () => {
       formatPublishLine({
         website: "https://my-bucket.s3.amazonaws.com/agents/deepwriter@latest",
         image: "s3://my-bucket/agents/deepwriter@latest",
-        narHash: "sha256-abc",
-        uploadedNar: false,
+        storePath: "/nix/store/aaa-root",
+        cacheUrl: "https://my-bucket.s3.amazonaws.com/cache",
+        uploaded: 0,
         layersPublished: [],
       }),
     ).toBe(
-      "published https://my-bucket.s3.amazonaws.com/agents/deepwriter@latest image=s3://my-bucket/agents/deepwriter@latest narHash=sha256-abc nar=deduped layers=(none new)",
+      "published https://my-bucket.s3.amazonaws.com/agents/deepwriter@latest image=s3://my-bucket/agents/deepwriter@latest storePath=/nix/store/aaa-root cache=https://my-bucket.s3.amazonaws.com/cache uploaded=0 layers=(none new)",
     );
   });
 });

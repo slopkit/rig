@@ -6,6 +6,14 @@ Architecture Decision Records (ADRs)** live under [`docs/adr/`](./docs/adr/)
 (index: [`docs/adr/README.md`](./docs/adr/README.md)). Design drafts, plans, and
 backlog live under `docs/superpowers/`.
 
+## Compatibility
+
+We are building this from scratch and have **no users yet**. Do not keep
+backwards-compatibility shims for on-disk layouts, card fields, API shapes, or
+published image formats. Change the contract. When the supervisor HTTP/API/attach
+contract changes, bump `runtime/package.json` `version`. When the image or store
+format changes, republish — do not detect and unpack an older layout.
+
 ## Three projects
 
 This system is **at least three products**. Keep boundaries clear — do not conflate them in one binary or one deployable.
@@ -57,15 +65,19 @@ layers, no devenv `profiles`. Agent toolchains live in session roots
 
 **S3 image repos:** `rig publish s3://bucket[/prefix]/{agents|layers}/name@tag` or
 `rig push repo.slopkit.dev/<name>:latest` (optional path; otherwise cwd is searched for
-agent/layer config) uploads content-addressed NARs (`nars/<sha256>.nar`) plus business cards and a repo home
-page. HTTPS image refs **are** the card URLs (`https://host/agents/<name>@<tag>`).
-Cards, `card.json`, and avatars live under that `@` key — there is no `/name/tag/`
-path. `s3://…/agents/name@tag` stays the S3 identity; its public website URL is the
-same `@` object. The same layer version is stored **once** (dedup by `narHash`) and
-reused when multiple agents pull it. Push credentials come from the
-**secretspec SDK** (`scopes.s3`). Pull is anonymous. Bare `name@tag` walks
+agent/layer config) uploads a **Nix binary cache** at `$repo/cache/` plus business
+cards and a repo home page. HTTPS image refs **are** the card URLs
+(`https://host/agents/<name>@<tag>`). Cards, `card.json`, and avatars live under
+that `@` key — there is no `/name/tag/` path. `s3://…/agents/name@tag` stays the
+S3 identity; its public website URL is the same `@` object. `card.json` has
+`storePath` (and optional `materializeStorePath`); it does not list the closure.
+`nix copy` walks `narinfo` and stores each path once — two agents that share a
+layer, or two layers that share glibc, reuse the same cache object. The runtime
+realizes into `$RIG_DATA_DIR/store` (on the relay PVC). Push credentials come from
+the **secretspec SDK** (`scopes.s3`). Pull is anonymous. Bare `name@tag` walks
 `repositories` in the user-global config (`$XDG_CONFIG_HOME/rig/config.toml`). See
-[`docs/rig.config.toml.example`](./docs/rig.config.toml.example).
+[`docs/rig.config.toml.example`](./docs/rig.config.toml.example) and
+[`docs/superpowers/specs/2026-09-02-nix-binary-cache-images-design.md`](./docs/superpowers/specs/2026-09-02-nix-binary-cache-images-design.md).
 
 | Concern | Owner | Not allowed |
 |---|---|---|

@@ -1,10 +1,36 @@
-import { existsSync, readdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+
+/** Join an absolute guest path onto a host session-root directory. */
+function pathInRoot(root: string, guestPath: string): string {
+  return join(root, ...guestPath.split("/").filter(Boolean));
+}
+
+/** True when `absPath` exists in the session root (including store-absolute symlinks). */
+function commandResolvesInRoot(root: string, absPath: string): boolean {
+  const candidate = pathInRoot(root, absPath);
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(candidate);
+  } catch {
+    return false;
+  }
+  if (stat.isSymbolicLink()) {
+    const target = readlinkSync(candidate);
+    if (target.startsWith("/")) return existsSync(pathInRoot(root, target));
+    return existsSync(join(dirname(candidate), target));
+  }
+  return stat.isFile();
+}
 
 /** Bind the host command over a dangling store symlink in the session root. */
-export function hostCommandOverlay(command: string[]): string[] {
+export function hostCommandOverlay(
+  command: string[],
+  rootStorePath?: string,
+): string[] {
   const requested = command[0];
   if (!requested?.startsWith("/")) return [];
+  if (rootStorePath && commandResolvesInRoot(rootStorePath, requested)) return [];
   const name = requested.slice(requested.lastIndexOf("/") + 1);
   const source = existsSync(requested) ? requested : Bun.which(name);
   if (!source) return [];
@@ -21,13 +47,11 @@ export function bwrapKeepHostEnv(): boolean {
   return process.env.RIG_BWRAP_KEEP_ENV === "1" || process.env.KIT_BWRAP_KEEP_ENV === "1";
 }
 
-/** Bind the session root's copied closure when present; otherwise the host store. */
+/** Bind the Nix store that contains this root (shared `/data/store` or host). */
 export function nixStoreBind(rootStorePath: string): string[] {
-  const embedded = join(rootStorePath, "nix", "store");
-  const useEmbedded =
-    existsSync(embedded) &&
-    readdirSync(embedded).some((name) => name.includes("-"));
-  const source = useEmbedded ? embedded : "/nix/store";
+  const marker = "/nix/store/";
+  const i = rootStorePath.indexOf(marker);
+  const source = i >= 0 ? rootStorePath.slice(0, i + marker.length - 1) : "/nix/store";
   return ["--ro-bind", source, "/nix/store"];
 }
 
@@ -59,7 +83,7 @@ export function bwrapEnterArgs(opts: {
 }): string[] {
   const bwrap = resolveBwrap();
   const clearEnv = (opts.clearEnv ?? true) && !bwrapKeepHostEnv();
-  const overlay = hostCommandOverlay(opts.command);
+  const overlay = hostCommandOverlay(opts.command, opts.rootStorePath);
   const command =
     overlay.length === 3
       ? [overlay[1], ...opts.command.slice(1)]

@@ -241,14 +241,12 @@ async function main(): Promise<void> {
         (cfg.repositories.length > 0 && !ref.includes("/"));
       if (looksLikeImage) {
         const { pullImage } = await import("./lib/pull-image.ts");
-        const cache = envFirst("RIG_NAR_CACHE", "KIT_NAR_CACHE") ?? join(defaultCacheDir(), "..", "nars");
         try {
           const result = await pullImage(ref, cfg, {
-            cacheDir: cache,
             onProgress: (message) => console.error(`rig: ${message}`),
           });
           console.log(
-            `pulled ${result.image} → ${result.narPath} fetched=${result.fetched.length} reused=${result.reused.length}`,
+            `pulled ${result.image} storePath=${result.storePath} cache=${result.cacheUrl}`,
           );
           break;
         } catch (e) {

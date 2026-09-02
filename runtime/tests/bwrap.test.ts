@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bwrapEnterArgs, hostCommandOverlay, resolveBwrap } from "../src/bwrap.ts";
@@ -97,19 +97,19 @@ describe("bwrapEnterArgs", () => {
     restore("TERM", previousTerm);
   });
 
-  test("binds an embedded nix/store from the session root instead of the host", () => {
-    const root = mkdtempSync(join(tmpdir(), "kit-bwrap-embedded-"));
-    const store = join(root, "nix", "store", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash");
-    mkdirSync(store, { recursive: true });
-    writeFileSync(join(store, "bash"), "");
+  test("binds the nix store that contains the session root", () => {
+    const root = "/data/store/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-root";
     const argv = bwrapEnterArgs({
       ...session,
       rootStorePath: root,
     });
-    const embedded = join(root, "nix", "store");
-    const i = argv.indexOf(embedded);
+    const i = argv.indexOf("/data/store/nix/store");
     expect(i).toBeGreaterThan(0);
-    expect(argv.slice(i - 1, i + 2)).toEqual(["--ro-bind", embedded, "/nix/store"]);
+    expect(argv.slice(i - 1, i + 2)).toEqual([
+      "--ro-bind",
+      "/data/store/nix/store",
+      "/nix/store",
+    ]);
   });
 
   test("overlays the host shell so a dangling root /bin/bash still runs", () => {
@@ -117,6 +117,33 @@ describe("bwrapEnterArgs", () => {
     expect(SHELL_OVERLAY[1]).toBe(SHELL_OVERLAY[2]);
     const argv = bwrapEnterArgs(session);
     expect(argv.slice(-5, -2)).toEqual(SHELL_OVERLAY);
+  });
+
+  test("skips host overlay when the session root already has a working command", () => {
+    const root = mkdtempSync(join(tmpdir(), "kit-bwrap-working-bash-"));
+    const storeDir = join(
+      root,
+      "nix",
+      "store",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash-interactive",
+      "bin",
+    );
+    mkdirSync(storeDir, { recursive: true });
+    mkdirSync(join(root, "bin"), { recursive: true });
+    writeFileSync(join(storeDir, "bash"), "");
+    symlinkSync(
+      "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash-interactive/bin/bash",
+      join(root, "bin", "bash"),
+    );
+
+    expect(hostCommandOverlay(["/bin/bash"], root)).toEqual([]);
+
+    const argv = bwrapEnterArgs({
+      ...session,
+      rootStorePath: root,
+    });
+    expect(argv.slice(-2)).toEqual(["/bin/bash", "-i"]);
+    expect(argv.includes(SHELL_OVERLAY[1] ?? "")).toBe(false);
   });
 
   test("builds argv with session root binds and command", () => {

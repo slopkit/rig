@@ -1,8 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { isSessionImageRef } from "../../rig/src/lib/image-ref.ts";
-import { narHashToFileStem } from "../../rig/src/lib/nar-cache.ts";
-import { unpackNar } from "../../rig/src/lib/nix-nar.ts";
+import { nixCopyFromBinaryCache } from "../../rig/src/lib/nix-cache.ts";
 import { pullImage, type PullResult } from "../../rig/src/lib/pull-image.ts";
 import { loadUserRepositories } from "../../rig/src/lib/registry.ts";
 import { runtimeLog } from "./log.ts";
@@ -21,11 +20,20 @@ export function outputsFromUnpackedImage(unpacked: string): {
   return { root: unpacked, materialize: unpacked };
 }
 
+export function storeRootDir(override?: string): string {
+  return override ?? join(kitDataDir(), "store");
+}
+
 export async function resolveImageOutputs(
   raw: string,
   opts: {
-    destRoot?: string;
+    storeRoot?: string;
     pull?: (raw: string) => Promise<PullResult>;
+    copyFromCache?: (
+      substituter: string,
+      destStoreRoot: string,
+      storePath: string,
+    ) => Promise<string>;
   } = {},
 ): Promise<{ materialize: string; root: string }> {
   if (!isSessionImageRef(raw)) {
@@ -38,38 +46,23 @@ export async function resolveImageOutputs(
   const pull =
     opts.pull ??
     ((name: string) =>
-      pullImage(
-        name,
-        { registries: {}, repositories: loadUserRepositories() },
-        {
-          kind: "agent",
-          cacheDir: join(kitDataDir(), "nars"),
-          onProgress: progress,
-        },
-      ));
+      pullImage(name, { registries: {}, repositories: loadUserRepositories() }, {
+        kind: "agent",
+        onProgress: progress,
+      }));
   progress(`pulling ${raw}`);
   const pulled = await pull(raw);
-  if (!pulled.card.narHash) {
-    throw new Error(`card for ${pulled.image} has no narHash`);
+  if (!pulled.storePath) {
+    throw new Error(`card for ${pulled.image} has no storePath`);
   }
-  const destRoot = opts.destRoot ?? join(kitDataDir(), "images");
-  const dest = join(destRoot, narHashToFileStem(pulled.card.narHash));
-  if (!existsSync(dest)) {
-    progress(`unpacking session root ${pulled.card.narHash.slice(0, 24)}…`);
-    await unpackNar(pulled.narPath, dest);
-  } else {
-    progress("session root already unpacked");
+  const destStore = storeRootDir(opts.storeRoot);
+  const copy = opts.copyFromCache ?? nixCopyFromBinaryCache;
+  progress(`realizing ${pulled.storePath} from ${pulled.cacheUrl}`);
+  const root = await copy(pulled.cacheUrl, destStore, pulled.storePath);
+  if (pulled.materializeStorePath) {
+    progress(`realizing materialize ${pulled.materializeStorePath}`);
+    const materialize = await copy(pulled.cacheUrl, destStore, pulled.materializeStorePath);
+    return { root, materialize };
   }
-  if (pulled.materializeNarPath && pulled.card.materializeNarHash) {
-    const matDest = join(
-      destRoot,
-      `${narHashToFileStem(pulled.card.materializeNarHash)}-mat`,
-    );
-    if (!existsSync(matDest)) {
-      progress("unpacking materialize NAR");
-      await unpackNar(pulled.materializeNarPath, matDest);
-    }
-    return { root: dest, materialize: matDest };
-  }
-  return outputsFromUnpackedImage(dest);
+  return outputsFromUnpackedImage(root);
 }
