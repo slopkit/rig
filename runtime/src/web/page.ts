@@ -6,6 +6,7 @@ const RIG_LIME_DEEP = "#4d7c0f";
 export type SessionSummaryView = {
   name: string;
   status: string;
+  progress?: string;
   avatarSrc: string;
   imageHtml: string;
   uptime: string;
@@ -169,6 +170,11 @@ a:hover { text-decoration: underline; }
   background: color-mix(in srgb, var(--rig-primary) 6%, transparent);
   font-size: 13px; font-weight: 600; color: var(--rig-primary);
 }
+.chip-creating {
+  border-color: color-mix(in srgb, #fbbf24 40%, var(--surface-border));
+  background: color-mix(in srgb, #fbbf24 10%, transparent);
+  color: #fbbf24;
+}
 .empty {
   margin: 0;
   padding: 1.5rem 1.2rem;
@@ -216,7 +222,7 @@ export function renderSummaryPage(sessions: SessionSummaryView[]): string {
     </header>
     <div class="hero">
       <h2 class="hero-title">Sessions on this host</h2>
-      <p class="hero-lede">Running and idle agents on this supervisor.</p>
+      <p class="hero-lede">Creating, running, and idle agents on this supervisor.</p>
     </div>
     <div class="stats-row">
       <vk-stat title="Agents" value="${String(sessions.length)}" variant="outlined"></vk-stat>
@@ -238,6 +244,7 @@ function sessionRow(session: SessionSummaryView): string {
       <h3>${escapeHtml(session.name)}</h3>
       <p class="image-ref">${session.imageHtml}</p>
       <p class="catalog-meta">
+        ${session.progress ? `<span>${escapeHtml(session.progress)}</span>` : ""}
         <span>uptime ${escapeHtml(session.uptime)}</span>
         <span>root ${escapeHtml(session.root)}</span>
         <span>home ${escapeHtml(session.home)}</span>
@@ -245,7 +252,7 @@ function sessionRow(session: SessionSummaryView): string {
       </p>
     </div>
     <div class="catalog-aside">
-      <span class="chip">${escapeHtml(session.status)}</span>
+      <span class="chip${session.status === "creating" ? " chip-creating" : ""}">${escapeHtml(session.status)}</span>
     </div>
   </li>`;
 }

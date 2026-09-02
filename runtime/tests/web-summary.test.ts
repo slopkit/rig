@@ -39,6 +39,28 @@ describe("runtime summary page", () => {
     expect(html).not.toContain("secret-token");
   });
 
+  test("GET / lists a session that is still creating", async () => {
+    const hung = {
+      id: "nix" as const,
+      create() {
+        return new Promise<never>(() => {});
+      },
+    };
+    const store = new SessionStore({ nix: hung });
+    const creating = store.beginCreate({
+      name: "warming-up",
+      agent: "deepwriter",
+      backend: "nix",
+    });
+    store.setProgress(creating.id, "downloading session root 120.0 MiB");
+    const html = await (
+      await appWithStore(store).handle(new Request("http://runtime.test/"))
+    ).text();
+    expect(html).toContain("warming-up");
+    expect(html).toContain("creating");
+    expect(html).toContain("downloading session root 120.0 MiB");
+  });
+
   test("GET / lists a running session by name", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });

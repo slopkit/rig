@@ -3,6 +3,55 @@ import { SessionStore } from "../src/sessions.ts";
 import { createTestNixBackend } from "./test-backends.ts";
 
 describe("SessionStore", () => {
+  test("lists a creating session before the backend finishes", async () => {
+    let finish!: (record: {
+      id: string;
+      name?: string;
+      agent: string;
+      backend: "nix" | "firecracker";
+      status: "running";
+      createdAt: string;
+    }) => void;
+    const hung = {
+      id: "nix" as const,
+      create(spec: {
+        id: string;
+        name?: string;
+        agent: string;
+        backend: "nix" | "firecracker";
+      }) {
+        return new Promise<{
+          id: string;
+          name?: string;
+          agent: string;
+          backend: "nix" | "firecracker";
+          status: "running";
+          createdAt: string;
+        }>((resolve) => {
+          finish = (record) => resolve(record);
+          void spec;
+        });
+      },
+    };
+    const store = new SessionStore({ nix: hung });
+    const created = store.beginCreate({ name: "deepwriter", agent: "deepwriter", backend: "nix" });
+    expect(created.status).toBe("creating");
+    expect(store.list()).toHaveLength(1);
+    store.setProgress(created.id, "downloading session root 120.0 MiB");
+    expect(store.get(created.id)?.progress).toBe("downloading session root 120.0 MiB");
+    const running = store.runCreate(created.id);
+    finish({
+      id: created.id,
+      name: "deepwriter",
+      agent: "deepwriter",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+    });
+    const settled = await running;
+    expect(settled.status).toBe("running");
+  });
+
   test("create with name and work; lookup by name", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     const s = await store.create({

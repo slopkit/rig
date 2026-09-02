@@ -114,7 +114,12 @@ export async function openAttachPty(
   session: SessionRecord,
   workspaceRoot = process.cwd(),
 ): Promise<void> {
-  if (session.status === "stopped" || session.status === "suspended" || session.status === "failed") {
+  if (
+    session.status === "stopped" ||
+    session.status === "suspended" ||
+    session.status === "failed" ||
+    session.status === "creating"
+  ) {
     sendText(
       ws,
       `\r\n[rig-runtime] refuse attach: session status is '${session.status}'\r\n`,

@@ -24,6 +24,8 @@ export type SessionStatus =
 export type SessionRecord = SessionSpec & {
   status: SessionStatus;
   createdAt: string;
+  /** Set while status is `creating` (pull / unpack / start). */
+  progress?: string;
   attachUrl?: string;
   acpUrl?: string;
   webUrl?: string;

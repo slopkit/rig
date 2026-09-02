@@ -78,6 +78,59 @@ describe("session --supervisor", () => {
     expect(stderr).not.toContain("starting runtime");
   });
 
+  test("accepts --supervisor=URL", async () => {
+    rmSync(XDG, { recursive: true, force: true });
+    mkdirSync(XDG, { recursive: true });
+
+    const mock = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/v1/sessions") {
+          return Response.json({
+            sessions: [
+              {
+                id: "eq-1",
+                name: "equals-flag",
+                agent: "devops",
+                backend: "nix",
+                status: "running",
+              },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const env = { ...process.env };
+    delete env.RIG_RUNTIME_URL;
+    delete env.KIT_RUNTIME_URL;
+    env.XDG_CONFIG_HOME = XDG;
+    env.RIG_RUNTIME_TOKEN = "test-token";
+
+    const proc = Bun.spawn(
+      [
+        "bun",
+        "run",
+        CLI,
+        "session",
+        "list",
+        `--supervisor=http://127.0.0.1:${mock.port}`,
+      ],
+      { stdout: "pipe", stderr: "pipe", env },
+    );
+    const [exitCode, stdout] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+    ]);
+    mock.stop(true);
+
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("equals-flag");
+  });
+
   test("session create posts a remote image ref without resolving the local catalog", async () => {
     rmSync(XDG, { recursive: true, force: true });
     mkdirSync(XDG, { recursive: true });

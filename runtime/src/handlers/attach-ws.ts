@@ -29,7 +29,12 @@ export function authorizeAttachUpgrade(
     set.status = 404;
     return { error: "not found" };
   }
-  if (session.status === "stopped" || session.status === "suspended" || session.status === "failed") {
+  if (
+    session.status === "stopped" ||
+    session.status === "suspended" ||
+    session.status === "failed" ||
+    session.status === "creating"
+  ) {
     set.status = 409;
     return { error: `cannot attach while session is ${session.status}` };
   }

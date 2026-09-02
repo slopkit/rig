@@ -46,7 +46,7 @@ export async function createSession(
   }
 
   try {
-    const session = await store.create({
+    const session = store.beginCreate({
       name:
         typeof candidate.name === "string" && candidate.name ? candidate.name : undefined,
       image:
@@ -56,6 +56,7 @@ export async function createSession(
       work: candidate.work,
       workdir: candidate.workdir,
     });
+    void store.runCreate(session.id);
     set.status = 201;
     return session;
   } catch (e) {

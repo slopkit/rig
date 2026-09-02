@@ -2,9 +2,12 @@
  * HTTPS client for the rig runtime supervisor.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { envFirst } from "./env.ts";
+import { currentSupervisor } from "./supervisors.ts";
+import { defaultConfigDir } from "./xdg.ts";
+
+export { defaultConfigDir } from "./xdg.ts";
 
 export type WorkdirSpec =
   | { kind: "host"; path: string }
@@ -17,6 +20,8 @@ export type RuntimeSession = {
   agent: string;
   backend: string;
   status: string;
+  progress?: string;
+  error?: string;
   attachUrl?: string;
   acpUrl?: string;
   work?: { prompt?: string; event?: unknown };
@@ -41,15 +46,6 @@ export type RuntimeConnectFile = {
   insecureTls?: boolean;
   port?: number;
 };
-
-/** XDG config dir for rig (`$XDG_CONFIG_HOME/rig` or `~/.config/rig`). */
-export function defaultConfigDir(): string {
-  const override = envFirst("RIG_CONFIG_DIR", "KIT_CONFIG_DIR");
-  if (override) return override;
-  const xdg = process.env.XDG_CONFIG_HOME;
-  const base = xdg && xdg.length > 0 ? xdg : join(homedir(), ".config");
-  return join(base, "rig");
-}
 
 /** Path where `rig runtime start` writes connection details for local clients. */
 export function runtimeConnectPath(): string {
@@ -108,9 +104,12 @@ export class RuntimeClient {
       return await fetch(url, {
         ...init,
         headers,
+        ...(init.signal ? { signal: init.signal } : {}),
         // Bun: accept local self-signed certs from `rig runtime start`
         // @ts-expect-error Bun tls option
-        tls: this.opts.insecureTls ? { rejectUnauthorized: false } : undefined,
+        ...(this.opts.insecureTls && url.startsWith("https:")
+          ? { tls: { rejectUnauthorized: false } }
+          : {}),
       });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -127,6 +126,26 @@ export class RuntimeClient {
       }
       throw e;
     }
+  }
+
+  async waitForSession(
+    idOrName: string,
+    opts: { timeoutMs?: number; onProgress?: (session: RuntimeSession) => void } = {},
+  ): Promise<RuntimeSession> {
+    const timeoutMs = opts.timeoutMs ?? 15 * 60 * 1000;
+    const start = Date.now();
+    let last = "";
+    while (Date.now() - start < timeoutMs) {
+      const session = await this.get(idOrName);
+      const line = session.progress ?? session.status;
+      if (line !== last) {
+        opts.onProgress?.(session);
+        last = line;
+      }
+      if (session.status !== "creating") return session;
+      await Bun.sleep(1000);
+    }
+    throw new Error(`session ${idOrName} still creating after ${timeoutMs}ms`);
   }
 
   async createSession(input: {
@@ -159,7 +178,7 @@ export class RuntimeClient {
 
   async list(): Promise<RuntimeSession[]> {
     const res = await this.request("/v1/sessions");
-    if (!res.ok) throw new Error(`list sessions failed: ${res.status}`);
+    if (!res.ok) throw new Error(`list sessions failed: ${res.status} ${await res.text()}`);
     const body = (await res.json()) as { sessions: RuntimeSession[] };
     return body.sessions;
   }
@@ -221,14 +240,23 @@ export class RuntimeClient {
 /**
  * Resolve runtime connection:
  *   1. env (RIG_RUNTIME_* / KIT_RUNTIME_*)
- *   2. `$XDG_CONFIG_HOME/rig/runtime.json` from `rig runtime start`
- *   3. localhost defaults (url + token=dev + insecure TLS)
+ *   2. current entry in `$XDG_CONFIG_HOME/rig/supervisors.json`
+ *   3. `$XDG_CONFIG_HOME/rig/runtime.json` from `rig runtime start`
+ *   4. localhost defaults (url + token=dev + insecure TLS)
  */
 export function runtimeFromEnv(): RuntimeClient {
   const file = readRuntimeConnectFile();
+  const saved = currentSupervisor();
   const baseUrl =
-    envFirst("RIG_RUNTIME_URL", "KIT_RUNTIME_URL") || file?.url || "https://127.0.0.1:7443";
-  const token = envFirst("RIG_RUNTIME_TOKEN", "KIT_RUNTIME_TOKEN") || file?.token || "dev";
+    envFirst("RIG_RUNTIME_URL", "KIT_RUNTIME_URL") ||
+    saved?.url ||
+    file?.url ||
+    "https://127.0.0.1:7443";
+  const token =
+    envFirst("RIG_RUNTIME_TOKEN", "KIT_RUNTIME_TOKEN") ||
+    saved?.token ||
+    file?.token ||
+    "dev";
 
   let host = "";
   try {

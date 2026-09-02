@@ -26,6 +26,8 @@ describe("handlers/sessions", () => {
     );
     expect(set.status).toBe(201);
     expect((created as { name: string }).name).toBe("h1");
+    expect((created as { status: string }).status).toBe("creating");
+    await store.whenSettled((created as { id: string }).id);
 
     const listed = listSessions(store);
     expect(listed.sessions).toHaveLength(1);
@@ -53,6 +55,7 @@ describe("handlers/sessions", () => {
       { name: "attach-me", agent: "devops", backend: "nix" },
       { status: 200 },
     )) as { id: string };
+    await store.whenSettled(created.id);
     const info = getAttachInfo(store, "attach-me", "https://runtime.test", {
       status: 200,
     }) as { live: boolean; sessionId: string; status: string };
@@ -67,6 +70,7 @@ describe("handlers/sessions", () => {
       { name: "fc-suspend", agent: "devops", backend: "firecracker" },
       { status: 200 },
     )) as { id: string };
+    await store.whenSettled(created.id);
     await suspendSession(store, created.id, { status: 200 });
     const set = { status: 200 };
     const req = new Request(
@@ -79,11 +83,12 @@ describe("handlers/sessions", () => {
 
   test("authorizeAttachUpgrade resolves session by name", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
-    await createSession(
+    const created = await createSession(
       store,
       { name: "by-name", agent: "devops", backend: "nix" },
       { status: 200 },
-    );
+    ) as { id: string };
+    await store.whenSettled(created.id);
     const set = { status: 200 };
     const req = new Request(
       "https://runtime.test/v1/sessions/by-name/attach/ws?access_token=tok",
@@ -102,6 +107,7 @@ describe("handlers/sessions", () => {
       { agent: "devops", backend: "nix" },
       set,
     )) as { id: string };
+    await store.whenSettled(session.id);
     const res = await postAcp(
       store,
       acp,

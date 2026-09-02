@@ -2,6 +2,8 @@ import type { Backend, SessionRecord, SessionSpec } from "./backends/types.ts";
 import { createNixBackend } from "./backends/nix.ts";
 import { createFirecrackerBackend } from "./backends/firecracker.ts";
 import { allocateSessionName } from "./session-names.ts";
+import { runtimeLog } from "./log.ts";
+import { withSessionProgress } from "./progress.ts";
 
 function newId(): string {
   return crypto.randomUUID();
@@ -10,6 +12,7 @@ function newId(): string {
 export class SessionStore {
   private byId = new Map<string, SessionRecord>();
   private byName = new Map<string, string>();
+  private pending = new Map<string, SessionSpec>();
   private backends: Record<string, Backend>;
 
   constructor(backends?: Record<string, Backend>) {
@@ -19,21 +22,18 @@ export class SessionStore {
     };
   }
 
-  async create(input: {
+  beginCreate(input: {
     name?: string;
-    /** Image / requested agent token used when `name` is omitted (`deepwriter`). */
     image?: string;
     agent: string;
     backend?: "nix" | "firecracker";
     work?: SessionSpec["work"];
     workdir?: SessionSpec["workdir"];
-  }): Promise<SessionRecord> {
+  }): SessionRecord {
     const backendId = input.backend ?? "nix";
-    const backend = this.backends[backendId];
-    if (!backend) throw new Error(`unknown backend '${backendId}'`);
+    if (!this.backends[backendId]) throw new Error(`unknown backend '${backendId}'`);
 
     const id = newId();
-    // Reserve name synchronously before any await to prevent concurrent duplicates.
     let name = input.name;
     if (name) {
       if (this.byName.has(name)) {
@@ -52,14 +52,65 @@ export class SessionStore {
       work: input.work,
       workdir: input.workdir,
     };
+    const record: SessionRecord = {
+      ...spec,
+      status: "creating",
+      createdAt: new Date().toISOString(),
+      progress: "starting",
+      attachUrl: `/v1/sessions/${id}/attach`,
+      acpUrl: `/v1/sessions/${id}/acp`,
+    };
+    this.pending.set(id, spec);
+    this.byId.set(id, record);
+    runtimeLog(`session ${name} creating agent=${input.agent} backend=${backendId}`);
+    return record;
+  }
+
+  setProgress(id: string, progress: string): void {
+    const current = this.byId.get(id);
+    if (!current || current.status !== "creating") return;
+    this.byId.set(id, { ...current, progress });
+    runtimeLog(`session ${current.name ?? id}: ${progress}`);
+  }
+
+  async runCreate(id: string): Promise<SessionRecord> {
+    const spec = this.pending.get(id);
+    const current = this.byId.get(id);
+    if (!spec || !current) throw new Error(`session not found: ${id}`);
+    const backend = this.backends[spec.backend];
     try {
-      const record = await backend.create(spec);
-      this.byId.set(id, record);
-      return record;
+      const record = await withSessionProgress(
+        (progress) => this.setProgress(id, progress),
+        () => backend.create(spec),
+      );
+      this.pending.delete(id);
+      this.byId.set(id, { ...record, progress: undefined });
+      runtimeLog(`session ${record.name ?? id} ${record.status}`);
+      return this.byId.get(id)!;
     } catch (e) {
-      this.byName.delete(name);
-      throw e;
+      this.pending.delete(id);
+      const error = e instanceof Error ? e.message : String(e);
+      this.byId.set(id, {
+        ...current,
+        status: "failed",
+        progress: undefined,
+        error,
+      });
+      runtimeLog(`session ${current.name ?? id} failed: ${error}`);
+      return this.byId.get(id)!;
     }
+  }
+
+  async create(input: {
+    name?: string;
+    image?: string;
+    agent: string;
+    backend?: "nix" | "firecracker";
+    work?: SessionSpec["work"];
+    workdir?: SessionSpec["workdir"];
+  }): Promise<SessionRecord> {
+    const record = this.beginCreate(input);
+    return this.runCreate(record.id);
   }
 
   get(id: string): SessionRecord | undefined {
@@ -73,6 +124,17 @@ export class SessionStore {
 
   list(): SessionRecord[] {
     return [...this.byId.values()];
+  }
+
+  async whenSettled(id: string, timeoutMs = 120_000): Promise<SessionRecord> {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const session = this.get(id);
+      if (!session) throw new Error(`session not found: ${id}`);
+      if (session.status !== "creating") return session;
+      await Bun.sleep(25);
+    }
+    throw new Error(`session ${id} still creating after ${timeoutMs}ms`);
   }
 
   async suspend(idOrName: string): Promise<SessionRecord> {
@@ -108,6 +170,7 @@ export class SessionStore {
     const stopped = await this.stop(session.id);
     this.byId.delete(session.id);
     if (session.name) this.byName.delete(session.name);
+    this.pending.delete(session.id);
     return stopped;
   }
 

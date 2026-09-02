@@ -12,7 +12,10 @@ import { formatUptime } from "../web/uptime.ts";
 
 export function liveSessions(sessions: SessionRecord[]): SessionRecord[] {
   return sessions.filter(
-    (session) => session.status === "running" || session.status === "idle",
+    (session) =>
+      session.status === "running" ||
+      session.status === "idle" ||
+      session.status === "creating",
   );
 }
 
@@ -32,6 +35,7 @@ export function summaryPageHtml(
     return {
       name: session.name ?? session.id,
       status: session.status,
+      progress: session.progress,
       avatarSrc: avatarSrc(session.agent),
       imageHtml: imageLink(session.agent),
       uptime: formatUptime(session.createdAt),
