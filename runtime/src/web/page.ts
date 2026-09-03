@@ -3,6 +3,8 @@ import { RUNTIME_VERSION } from "../version.ts";
 const RIG_LIME = "#84cc16";
 const RIG_LIME_DEEP = "#4d7c0f";
 
+export type TokenState = "missing" | "invalid" | "valid";
+
 export type SessionSummaryView = {
   name: string;
   status: string;
@@ -13,6 +15,8 @@ export type SessionSummaryView = {
   home: string;
   root: string;
   memory: string;
+  canStop?: boolean;
+  stopEnabled?: boolean;
 };
 
 const SK_MARK = `<span class="logo-mark" aria-hidden="true">
@@ -155,9 +159,75 @@ a:hover { text-decoration: underline; }
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
-.catalog-aside { display: flex; align-items: flex-start; }
+.catalog-aside {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.5rem;
+}
 @media (min-width: 768px) {
   .catalog-row { grid-template-columns: auto 1fr auto; align-items: center; }
+}
+.stop-form { margin: 0; }
+.stop-btn, .save-btn {
+  appearance: none;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #f87171 35%, var(--surface-border));
+  background: color-mix(in srgb, #f87171 10%, transparent);
+  color: #fca5a5;
+  cursor: pointer;
+}
+.stop-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+.save-btn {
+  border-color: color-mix(in srgb, var(--rig-primary) 22%, var(--surface-border));
+  background: color-mix(in srgb, var(--rig-primary) 10%, transparent);
+  color: var(--rig-primary);
+}
+.settings {
+  margin: 0 0 2rem;
+  padding: 1.1rem 1.2rem;
+  border-radius: 1rem;
+  border: 1px solid var(--surface-border);
+  background: var(--surface);
+}
+.settings h3 {
+  margin: 0 0 0.35rem;
+  font-family: var(--font-display);
+  font-size: 1.1rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+.token-status { margin: 0 0 0.75rem; font-size: 0.9rem; color: var(--text-muted); }
+.token-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.6rem 0.75rem;
+  margin: 0;
+}
+.token-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  min-width: min(100%, 18rem);
+  flex: 1;
+}
+.token-form input {
+  font: inherit;
+  padding: 0.5rem 0.7rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--surface-border);
+  background: #0e1016;
+  color: var(--text);
 }
 .avatar {
   width: 3.5rem; height: 3.5rem; border-radius: 0.9rem; object-fit: cover;
@@ -191,7 +261,10 @@ a:hover { text-decoration: underline; }
 }
 `;
 
-export function renderSummaryPage(sessions: SessionSummaryView[]): string {
+export function renderSummaryPage(
+  sessions: SessionSummaryView[],
+  tokenState: TokenState = "missing",
+): string {
   const body = sessions.length
     ? `<ul class="catalog-list">${sessions.map(sessionRow).join("")}</ul>`
     : `<p class="empty">No agents running</p>`;
@@ -228,6 +301,7 @@ export function renderSummaryPage(sessions: SessionSummaryView[]): string {
       <vk-stat title="Agents" value="${String(sessions.length)}" variant="outlined"></vk-stat>
       <vk-stat title="Version" value="${escapeHtml(RUNTIME_VERSION)}" variant="outlined"></vk-stat>
     </div>
+    ${settingsPanel(tokenState)}
     ${body}
     <footer class="site-footer">rig-runtime ${escapeHtml(RUNTIME_VERSION)}</footer>
   </div>
@@ -253,8 +327,35 @@ function sessionRow(session: SessionSummaryView): string {
     </div>
     <div class="catalog-aside">
       <span class="chip${session.status === "creating" ? " chip-creating" : ""}">${escapeHtml(session.status)}</span>
+      ${session.canStop ? stopForm(session) : ""}
     </div>
   </li>`;
+}
+
+function settingsPanel(tokenState: TokenState): string {
+  const status =
+    tokenState === "valid"
+      ? "Token saved."
+      : tokenState === "invalid"
+        ? "Token is invalid."
+        : "Enter an API token to stop agents.";
+  return `<section class="settings" id="settings">
+    <h3>Settings</h3>
+    <p class="token-status">${status}</p>
+    <form class="token-form" method="post" action="/settings/token">
+      <label for="api-token">API token
+        <input id="api-token" type="password" name="token" autocomplete="off" />
+      </label>
+      <button type="submit" class="save-btn">Save</button>
+    </form>
+  </section>`;
+}
+
+function stopForm(session: SessionSummaryView): string {
+  const disabled = session.stopEnabled ? "" : " disabled";
+  return `<form class="stop-form" method="post" action="/sessions/${encodeURIComponent(session.name)}/stop">
+      <button type="submit" class="stop-btn"${disabled}>Stop</button>
+    </form>`;
 }
 
 function escapeHtml(value: string): string {

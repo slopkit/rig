@@ -1,15 +1,47 @@
 import { Elysia } from "elysia";
 import type { RuntimeDeps } from "../app/deps.ts";
+import { accessTokenOk } from "../auth.ts";
 import { generatedAvatar, summaryPageHtml } from "../handlers/web.ts";
+import { stopSession } from "../handlers/sessions.ts";
+import {
+  readCookie,
+  TOKEN_COOKIE,
+  tokenCookieHeader,
+} from "../web/token-cookie.ts";
+import type { TokenState } from "../web/page.ts";
 
 /** Public HTML summary of sessions on this supervisor. */
 export function webRoutes(deps: RuntimeDeps) {
   return new Elysia({ name: "web" })
-    .get("/", ({ set }) => {
+    .get("/", ({ request, set }) => {
       set.headers["content-type"] = "text/html; charset=utf-8";
       return summaryPageHtml(deps.store.list(), {
         procRoot: deps.procRoot ?? "/proc",
+        tokenState: tokenStateFromRequest(request, deps.token),
       });
+    })
+    .post("/settings/token", async ({ request, set }) => {
+      const body = await request.text();
+      const token = new URLSearchParams(body).get("token")?.trim() ?? "";
+      set.status = 303;
+      set.headers.location = "/";
+      set.headers["set-cookie"] = tokenCookieHeader(
+        token,
+        new URL(request.url).protocol === "https:",
+      );
+      return "";
+    })
+    .post("/sessions/:name/stop", async ({ params, request, set }) => {
+      const token = readCookie(request.headers.get("cookie"), TOKEN_COOKIE);
+      if (!accessTokenOk(token, deps.token)) {
+        set.status = 401;
+        return { error: "unauthorized" };
+      }
+      const result = await stopSession(deps.store, params.name, set);
+      if (set.status === 404 || set.status === 400) return result;
+      set.status = 303;
+      set.headers.location = "/";
+      return "";
     })
     .get("/avatars/:file", ({ params, set }) => {
       const name = params.file.replace(/\.svg$/i, "");
@@ -21,4 +53,10 @@ export function webRoutes(deps: RuntimeDeps) {
       set.headers["content-type"] = avatar.type;
       return avatar.body;
     });
+}
+
+function tokenStateFromRequest(request: Request, expected: string): TokenState {
+  const token = readCookie(request.headers.get("cookie"), TOKEN_COOKIE);
+  if (!token) return "missing";
+  return accessTokenOk(token, expected) ? "valid" : "invalid";
 }

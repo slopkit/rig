@@ -70,6 +70,129 @@ describe("runtime summary page", () => {
     expect(html).not.toContain("No agents running");
   });
 
+  test("GET / shows settings and a disabled Stop button without a token", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const html = await (
+      await appWithStore(store).handle(new Request("http://runtime.test/"))
+    ).text();
+    expect(html).toContain('action="/settings/token"');
+    expect(html).toContain('name="token"');
+    expect(html).toContain('action="/sessions/deepwriter-alpha/stop"');
+    expect(html).toContain('class="stop-btn" disabled');
+    expect(html).toContain("Enter an API token to stop agents.");
+    expect(html).not.toContain("secret-token");
+  });
+
+  test("GET / does not offer Stop while a session is still creating", async () => {
+    const hung = {
+      id: "nix" as const,
+      create() {
+        return new Promise<never>(() => {});
+      },
+    };
+    const store = new SessionStore({ nix: hung });
+    store.beginCreate({
+      name: "warming-up",
+      agent: "deepwriter",
+      backend: "nix",
+    });
+    const html = await (
+      await appWithStore(store).handle(new Request("http://runtime.test/"))
+    ).text();
+    expect(html).toContain("warming-up");
+    expect(html).not.toContain('action="/sessions/warming-up/stop"');
+  });
+
+  test("POST /settings/token stores the token in an HttpOnly cookie", async () => {
+    const res = await appWithStore().handle(
+      new Request("http://runtime.test/settings/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "token=secret-token",
+      }),
+    );
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe("/");
+    const cookie = res.headers.get("set-cookie") ?? "";
+    expect(cookie).toContain("rig-runtime-token=secret-token");
+    expect(cookie.toLowerCase()).toContain("httponly");
+  });
+
+  test("GET / enables Stop when the cookie token is valid", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const html = await (
+      await appWithStore(store).handle(
+        new Request("http://runtime.test/", {
+          headers: { cookie: "rig-runtime-token=secret-token" },
+        }),
+      )
+    ).text();
+    expect(html).toContain('action="/sessions/deepwriter-alpha/stop"');
+    expect(html).toContain('class="stop-btn">Stop');
+    expect(html).not.toContain('class="stop-btn" disabled');
+    expect(html).toContain("Token saved.");
+    expect(html).not.toContain("secret-token");
+  });
+
+  test("GET / keeps Stop disabled when the cookie token is invalid", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const html = await (
+      await appWithStore(store).handle(
+        new Request("http://runtime.test/", {
+          headers: { cookie: "rig-runtime-token=wrong-token" },
+        }),
+      )
+    ).text();
+    expect(html).toContain('class="stop-btn" disabled');
+    expect(html).toContain("Token is invalid.");
+    expect(html).not.toContain("wrong-token");
+  });
+
+  test("POST /sessions/:name/stop without a token is unauthorized", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const res = await appWithStore(store).handle(
+      new Request("http://runtime.test/sessions/deepwriter-alpha/stop", {
+        method: "POST",
+      }),
+    );
+    expect(res.status).toBe(401);
+    expect(store.getByName("deepwriter-alpha")?.status).toBe("running");
+  });
+
+  test("POST /sessions/:name/stop with an invalid cookie is unauthorized", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const res = await appWithStore(store).handle(
+      new Request("http://runtime.test/sessions/deepwriter-alpha/stop", {
+        method: "POST",
+        headers: { cookie: "rig-runtime-token=wrong-token" },
+      }),
+    );
+    expect(res.status).toBe(401);
+    expect(store.getByName("deepwriter-alpha")?.status).toBe("running");
+  });
+
+  test("POST /sessions/:name/stop with a valid cookie stops and redirects home", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const app = appWithStore(store);
+    const res = await app.handle(
+      new Request("http://runtime.test/sessions/deepwriter-alpha/stop", {
+        method: "POST",
+        headers: { cookie: "rig-runtime-token=secret-token" },
+      }),
+    );
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe("/");
+    expect(store.getByName("deepwriter-alpha")?.status).toBe("stopped");
+    const html = await (await app.handle(new Request("http://runtime.test/"))).text();
+    expect(html).not.toContain("deepwriter-alpha");
+  });
+
   test("GET / omits stopped sessions and keeps idle ones", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     await store.create({ name: "still-warm", agent: "deepwriter" });

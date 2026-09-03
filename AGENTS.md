@@ -332,9 +332,13 @@ Fetching layers from a **named registry** is required from day one (not deferred
 
 - Pin the slopkit/push deploy catalog component to `@main`, not `@latest`.
 - Keep the `nixos/nix` runtime image and install Bun 1.4 with the official installer; do not switch to Debian or use `nixpkgs.bun`.
+- Do not add Authelia/SSO to the runtime hosted website; keep `GET /` public.
+- Put session-root tools (find, htop, grep, vi, nano, which, clear) and CA certs in the base layer and republish; do not work around missing root contents in the supervisor.
 
 ## Learned Workspace Facts
 
 - Remote relay hostname is `https://rig-runtime.slopkit.dev` (not nested `relay.rig.slopkit.dev`; `*.slopkit.dev` does not cover two extra labels).
 - `rig shell` should start the session shell on the supervisor and attach from the local machine (`--supervisor` / `RIG_RUNTIME_URL`); do not bwrap into relay `/data` paths on the laptop.
 - GitLab project is `gitlab.techtailors.net/slopkit/rig`; this repo replaces the previous relay.
+- Runtime deploy must stay `privileged = true` so bwrap user namespaces work on the relay.
+- Do not bind-mount the runtime container's host bash store path over the dest-store session root; the published root already provides `/bin/bash`.

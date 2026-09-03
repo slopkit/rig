@@ -341,4 +341,151 @@ exit 0
       rmSync(root, { recursive: true, force: true });
     }
   }, 10000);
+
+  test("applies a queued resize so the PTY matches the client window", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kit-attach-resize-"));
+    const shell = join(root, "size-shell");
+    writeFileSync(
+      shell,
+      `#!/bin/sh
+stty size
+exit 0
+`,
+    );
+    chmodSync(shell, 0o755);
+
+    const previousShell = process.env.RIG_ATTACH_SHELL;
+    const previousKitShell = process.env.KIT_ATTACH_SHELL;
+    const previousNoTerm = process.env.RIG_ATTACH_NO_TERMINAL;
+    const previousKitNoTerm = process.env.KIT_ATTACH_NO_TERMINAL;
+    process.env.RIG_ATTACH_SHELL = shell;
+    delete process.env.KIT_ATTACH_SHELL;
+    delete process.env.RIG_ATTACH_NO_TERMINAL;
+    delete process.env.KIT_ATTACH_NO_TERMINAL;
+    try {
+      const chunks: string[] = [];
+      let resolveClosed!: () => void;
+      const closed = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
+      });
+      const ws = {
+        data: { id: "attach-resize-test" },
+        send(data: string | ArrayBuffer | Uint8Array) {
+          chunks.push(
+            typeof data === "string" ? data : Buffer.from(data).toString("utf8"),
+          );
+        },
+        close() {
+          resolveClosed();
+        },
+      };
+      const session: SessionRecord = {
+        id: "session-resize",
+        agent: "test-agent",
+        backend: "nix",
+        status: "running",
+        createdAt: new Date().toISOString(),
+      };
+
+      writeAttachPty(ws, { type: "resize", cols: 100, rows: 30 });
+      await openAttachPty(ws, session, root);
+      await Promise.race([
+        closed,
+        Bun.sleep(5000).then(() => {
+          throw new Error(`attach resize timeout: ${chunks.join("")}`);
+        }),
+      ]);
+
+      const output = chunks.join("");
+      expect(output).toContain("30 100");
+    } finally {
+      if (previousShell === undefined) delete process.env.RIG_ATTACH_SHELL;
+      else process.env.RIG_ATTACH_SHELL = previousShell;
+      if (previousKitShell === undefined) delete process.env.KIT_ATTACH_SHELL;
+      else process.env.KIT_ATTACH_SHELL = previousKitShell;
+      if (previousNoTerm === undefined) delete process.env.RIG_ATTACH_NO_TERMINAL;
+      else process.env.RIG_ATTACH_NO_TERMINAL = previousNoTerm;
+      if (previousKitNoTerm === undefined) delete process.env.KIT_ATTACH_NO_TERMINAL;
+      else process.env.KIT_ATTACH_NO_TERMINAL = previousKitNoTerm;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 10000);
+
+  test("resizes an already-open PTY when the client window changes", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kit-attach-live-resize-"));
+    const shell = join(root, "size-shell");
+    writeFileSync(
+      shell,
+      `#!/bin/sh
+read _
+stty size
+exit 0
+`,
+    );
+    chmodSync(shell, 0o755);
+
+    const previousShell = process.env.RIG_ATTACH_SHELL;
+    const previousKitShell = process.env.KIT_ATTACH_SHELL;
+    const previousNoTerm = process.env.RIG_ATTACH_NO_TERMINAL;
+    const previousKitNoTerm = process.env.KIT_ATTACH_NO_TERMINAL;
+    process.env.RIG_ATTACH_SHELL = shell;
+    delete process.env.KIT_ATTACH_SHELL;
+    delete process.env.RIG_ATTACH_NO_TERMINAL;
+    delete process.env.KIT_ATTACH_NO_TERMINAL;
+    try {
+      const chunks: string[] = [];
+      let resolveClosed!: () => void;
+      const closed = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
+      });
+      const ws = {
+        data: { id: "attach-live-resize-test" },
+        send(data: string | ArrayBuffer | Uint8Array) {
+          chunks.push(
+            typeof data === "string" ? data : Buffer.from(data).toString("utf8"),
+          );
+        },
+        close() {
+          resolveClosed();
+        },
+      };
+      const session: SessionRecord = {
+        id: "session-live-resize",
+        agent: "test-agent",
+        backend: "nix",
+        status: "running",
+        createdAt: new Date().toISOString(),
+      };
+
+      await openAttachPty(ws, session, root);
+      const started = Date.now();
+      while (!chunks.join("").includes("[rig-runtime] pty ready")) {
+        if (Date.now() - started > 2000) {
+          throw new Error(`pty never ready: ${chunks.join("")}`);
+        }
+        await Bun.sleep(10);
+      }
+      writeAttachPty(ws, { type: "resize", cols: 132, rows: 43 });
+      writeAttachPty(ws, "\n");
+      await Promise.race([
+        closed,
+        Bun.sleep(5000).then(() => {
+          throw new Error(`live resize timeout: ${chunks.join("")}`);
+        }),
+      ]);
+
+      const output = chunks.join("");
+      expect(output).toContain("43 132");
+    } finally {
+      if (previousShell === undefined) delete process.env.RIG_ATTACH_SHELL;
+      else process.env.RIG_ATTACH_SHELL = previousShell;
+      if (previousKitShell === undefined) delete process.env.KIT_ATTACH_SHELL;
+      else process.env.KIT_ATTACH_SHELL = previousKitShell;
+      if (previousNoTerm === undefined) delete process.env.RIG_ATTACH_NO_TERMINAL;
+      else process.env.RIG_ATTACH_NO_TERMINAL = previousNoTerm;
+      if (previousKitNoTerm === undefined) delete process.env.KIT_ATTACH_NO_TERMINAL;
+      else process.env.KIT_ATTACH_NO_TERMINAL = previousKitNoTerm;
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 10000);
 });

@@ -1,6 +1,7 @@
 /**
  * Interactive (or scripted) attach to a runtime session PTY over WebSocket.
  */
+import { wireAttachResize } from "./attach-resize.ts";
 import { bytesToUtf8 } from "./bytes.ts";
 import { runtimeFromEnv, type RuntimeClient } from "./runtime-client.ts";
 
@@ -32,6 +33,7 @@ export async function attachSession(
   let output = "";
   let scriptStarted = false;
   let settled = false;
+  let stopResize: (() => void) | undefined;
 
   const settle = (fn: () => void) => {
     if (settled) return;
@@ -65,6 +67,13 @@ export async function attachSession(
 
     ws.onopen = () => {
       if (interactive) {
+        stopResize = wireAttachResize((data) => {
+          try {
+            ws.send(data);
+          } catch {
+            /* */
+          }
+        });
         process.stdin.setRawMode?.(true);
         process.stdin.resume();
         process.stdin.on("data", (buf) => {
@@ -108,6 +117,8 @@ export async function attachSession(
     ws.onclose = () => {
       clearTimeout(timeout);
       if (interactive) {
+        stopResize?.();
+        stopResize = undefined;
         try {
           process.stdin.setRawMode?.(false);
         } catch {

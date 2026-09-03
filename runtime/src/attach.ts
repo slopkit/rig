@@ -10,6 +10,7 @@
 import { join } from "node:path";
 import { loadAgentSecretsSync } from "../../rig/src/lib/session-secrets.ts";
 import type { SessionRecord } from "./backends/types.ts";
+import { parseAttachResize, type AttachResize } from "./attach-resize.ts";
 import { bwrapEnterArgs } from "./bwrap.ts";
 import { bytesToUtf8 } from "./bytes.ts";
 
@@ -94,6 +95,7 @@ type PtyProc = ReturnType<typeof Bun.spawn>;
 
 const procs = new Map<string, PtyProc>();
 const ready = new Map<string, boolean>();
+const pendingSize = new Map<string, AttachResize>();
 
 function connKey(ws: WsLike): string {
   return ws.data?.id ?? ws.data?.params?.id ?? "unknown";
@@ -281,12 +283,14 @@ export async function openAttachPty(
       /* closed */
     }
   });
+  const size = pendingSize.get(key) ?? { cols: 80, rows: 24 };
+  pendingSize.delete(key);
   const proc = Bun.spawn(command, {
     ...(useNativePty
       ? {
           terminal: {
-            cols: 80,
-            rows: 24,
+            cols: size.cols,
+            rows: size.rows,
             data(_term: unknown, chunk: Uint8Array) {
               sink.write(chunk);
             },
@@ -335,19 +339,36 @@ export async function openAttachPty(
     } finally {
       procs.delete(key);
       ready.delete(key);
+      pendingSize.delete(key);
     }
   });
 }
 
 function spawnTerminal(proc: PtyProc): {
   write: (data: string | Uint8Array) => unknown;
+  resize?: (cols: number, rows: number) => void;
   close?: () => void;
 } | undefined {
   return (
     proc as {
-      terminal?: { write: (data: string | Uint8Array) => unknown; close?: () => void };
+      terminal?: {
+        write: (data: string | Uint8Array) => unknown;
+        resize?: (cols: number, rows: number) => void;
+        close?: () => void;
+      };
     }
   ).terminal;
+}
+
+function applyAttachResize(key: string, size: AttachResize): void {
+  const proc = procs.get(key);
+  const term = proc ? spawnTerminal(proc) : undefined;
+  if (term?.resize) {
+    term.resize(size.cols, size.rows);
+    pendingSize.delete(key);
+    return;
+  }
+  pendingSize.set(key, size);
 }
 
 export function writeAttachPty(
@@ -355,6 +376,11 @@ export function writeAttachPty(
   message: string | Buffer | ArrayBuffer | Uint8Array | unknown,
 ): void {
   const key = connKey(ws);
+  const size = parseAttachResize(message);
+  if (size) {
+    applyAttachResize(key, size);
+    return;
+  }
   const proc = procs.get(key);
   if (!proc || !ready.get(key)) return;
 
@@ -391,6 +417,7 @@ export function closeAttachPty(ws: WsLike): void {
   }
   procs.delete(key);
   ready.delete(key);
+  pendingSize.delete(key);
 }
 
 export type AttachSocketData = {

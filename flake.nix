@@ -256,6 +256,7 @@
             [ -e "$root/bin/vi" ] || [ -e "$root/usr/bin/vi" ]
             [ -e "$root/bin/nano" ] || [ -e "$root/usr/bin/nano" ]
             [ -e "$root/bin/which" ] || [ -e "$root/usr/bin/which" ]
+            [ -e "$root/bin/clear" ] || [ -e "$root/usr/bin/clear" ]
             [ -e "$root/etc/ssl/certs/ca-bundle.crt" ]
             [ -e "$root/etc/resolv.conf" ]
             [ -e "$root/etc/hosts" ]

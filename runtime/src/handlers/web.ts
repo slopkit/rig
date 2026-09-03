@@ -7,7 +7,7 @@ import {
 import { svgAvatar } from "../../../rig/src/lib/avatar.ts";
 import { directorySizeBytes, formatSize } from "../web/fs-size.ts";
 import { sessionRssBytes } from "../web/memory.ts";
-import { renderSummaryPage } from "../web/page.ts";
+import { renderSummaryPage, type TokenState } from "../web/page.ts";
 import { formatUptime } from "../web/uptime.ts";
 
 export function liveSessions(sessions: SessionRecord[]): SessionRecord[] {
@@ -21,29 +21,35 @@ export function liveSessions(sessions: SessionRecord[]): SessionRecord[] {
 
 export function summaryPageHtml(
   sessions: SessionRecord[],
-  opts: { procRoot?: string } = {},
+  opts: { procRoot?: string; tokenState?: TokenState } = {},
 ): string {
   const procRoot = opts.procRoot ?? "/proc";
-  return renderSummaryPage(liveSessions(sessions).map((session) => {
-    const home = session.fs ? directorySizeBytes(session.fs.homeDir) : null;
-    const root = session.fs
-      ? directorySizeBytes(session.fs.rootStorePath)
-      : null;
-    const rss = session.fs
-      ? sessionRssBytes(session.fs.homeDir, procRoot)
-      : null;
-    return {
-      name: session.name ?? session.id,
-      status: session.status,
-      progress: session.progress,
-      avatarSrc: avatarSrc(session.agent),
-      imageHtml: imageLink(session.agent),
-      uptime: formatUptime(session.createdAt),
-      home: home === null ? "—" : formatSize(home),
-      root: root === null ? "—" : formatSize(root),
-      memory: rss === null ? "—" : formatSize(rss),
-    };
-  }));
+  const tokenState = opts.tokenState ?? "missing";
+  return renderSummaryPage(
+    liveSessions(sessions).map((session) => {
+      const home = session.fs ? directorySizeBytes(session.fs.homeDir) : null;
+      const root = session.fs
+        ? directorySizeBytes(session.fs.rootStorePath)
+        : null;
+      const rss = session.fs
+        ? sessionRssBytes(session.fs.homeDir, procRoot)
+        : null;
+      return {
+        name: session.name ?? session.id,
+        status: session.status,
+        progress: session.progress,
+        avatarSrc: avatarSrc(session.agent),
+        imageHtml: imageLink(session.agent),
+        uptime: formatUptime(session.createdAt),
+        home: home === null ? "—" : formatSize(home),
+        root: root === null ? "—" : formatSize(root),
+        memory: rss === null ? "—" : formatSize(rss),
+        canStop: session.status === "running" || session.status === "idle",
+        stopEnabled: tokenState === "valid",
+      };
+    }),
+    tokenState,
+  );
 }
 
 function imageLink(agent: string): string {
