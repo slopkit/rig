@@ -10,6 +10,7 @@
 import { realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { $ } from "bun";
+import { resolveNix } from "./nix-bin.ts";
 import type { SandboxPolicy } from "./sandbox.ts";
 
 export type MaterializeOptions = {
@@ -54,7 +55,8 @@ export async function materializeAgent(
     rmSync(outDir, { recursive: true, force: true });
   }
 
-  const result = await $`nix build --no-update-lock-file --no-write-lock-file ${installable} -o ${outDir}`
+  const nix = await resolveNix();
+  const result = await $`${nix} build --no-update-lock-file --no-write-lock-file ${installable} -o ${outDir}`
     .cwd(root)
     .quiet()
     .nothrow();

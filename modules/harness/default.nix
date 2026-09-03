@@ -2,11 +2,12 @@
 # (skills, hooks, models). Materialize applies every supported harness.
 { lib }:
 let
-  names = [ "opencode" "claude" ];
+  names = [ "opencode" "claude" "flue" ];
 
   impl = {
     opencode = import ./opencode.nix { inherit lib; };
     claude = import ./claude.nix { inherit lib; };
+    flue = import ./flue.nix { inherit lib; };
   };
 
   # Relative symlink from $out/<dest> to $out/skills.

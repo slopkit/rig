@@ -10,7 +10,8 @@
     "test:nix": "bash ./scripts/test-nix.sh",
     "e2e": "bun run ./scripts/e2e-verify.ts",
     "runtime": "bun run ./runtime/src/server.ts",
-    "gen-dev-certs": "bun run ./scripts/gen-dev-certs.ts"
+    "gen-dev-certs": "bun run ./scripts/gen-dev-certs.ts",
+    "compile:rig": "bun build --compile --outfile=dist/rig-linux-x64 ./rig/src/index.ts"
   },
   "engines": {
     "bun": ">=1.4.0"

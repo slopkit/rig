@@ -7,6 +7,7 @@
  */
 import { $ } from "bun";
 import { join } from "node:path";
+import { resolveNix } from "./nix-bin.ts";
 import { resolveAgentName } from "./resolve-agent.ts";
 
 export type NixSkill = {
@@ -107,7 +108,8 @@ async function nixEvalJson<T>(root: string, installable: string): Promise<T> {
   const key = `${root}::${installable}`;
   if (cache.has(key)) return cache.get(key) as T;
 
-  const result = await $`nix eval --json --no-update-lock-file --no-write-lock-file ${installable}`
+  const nix = await resolveNix();
+  const result = await $`${nix} eval --json --no-update-lock-file --no-write-lock-file ${installable}`
     .cwd(root)
     .quiet()
     .nothrow();

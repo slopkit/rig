@@ -1,0 +1,123 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SessionRecord } from "../src/backends/types.ts";
+import {
+  agencySessionSecrets,
+  buildHarnessArgv,
+  enqueueSessionWork,
+  readHarnessJson,
+  roleFromAgentName,
+  runSessionHarness,
+} from "../src/harness-runner.ts";
+
+describe("harness-runner", () => {
+  test("readHarnessJson loads run argv", () => {
+    const dir = mkdtempSync(join(tmpdir(), "harness-"));
+    writeFileSync(
+      join(dir, "harness.json"),
+      JSON.stringify({ run: ["flue", "run", "@slopkit/agency/agents/developer"] }),
+    );
+    expect(readHarnessJson(dir)).toEqual({
+      run: ["flue", "run", "@slopkit/agency/agents/developer"],
+    });
+  });
+
+  test("buildHarnessArgv adds --id --message --data", () => {
+    const argv = buildHarnessArgv(["flue", "run", "dev"], {
+      prompt: "hello",
+      event: { conversationId: "kit-mr-1-developer", role: "developer" },
+    });
+    expect(argv).toEqual([
+      "flue",
+      "run",
+      "dev",
+      "--id",
+      "kit-mr-1-developer",
+      "--message",
+      "hello",
+      "--data",
+      JSON.stringify({ conversationId: "kit-mr-1-developer", role: "developer" }),
+    ]);
+  });
+
+  test("KIT_TOKEN_<ROLE> maps onto GITLAB_TOKEN", () => {
+    expect(roleFromAgentName("agency-developer")).toBe("developer");
+    const secrets = agencySessionSecrets("agency-developer", {
+      KIT_TOKEN_DEVELOPER: "glpat-role",
+      DEEPSEEK_API_KEY: "sk-ds",
+      FLUE_DATABASE_URL: "postgres://x",
+    });
+    expect(secrets.GITLAB_TOKEN).toBe("glpat-role");
+    expect(secrets.DEEPSEEK_API_KEY).toBe("sk-ds");
+    expect(secrets.GITLAB_HOST).toBe("gitlab.techtailors.net");
+  });
+
+  test("enqueueSessionWork runs FIFO per session", async () => {
+    const order: number[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const a = enqueueSessionWork("s1", async () => {
+      await firstGate;
+      order.push(1);
+    });
+    const b = enqueueSessionWork("s1", async () => {
+      order.push(2);
+    });
+    releaseFirst();
+    await Promise.all([a, b]);
+    expect(order).toEqual([1, 2]);
+  });
+
+  test("runSessionHarness spawns recorded argv and does not return the stub string", async () => {
+    const prevBwrap = process.env.RIG_BWRAP;
+    process.env.RIG_BWRAP = "/usr/bin/true";
+    const home = mkdtempSync(join(tmpdir(), "home-"));
+    const work = mkdtempSync(join(tmpdir(), "work-"));
+    const root = mkdtempSync(join(tmpdir(), "root-"));
+    mkdirSync(join(root, "bin"), { recursive: true });
+    writeFileSync(
+      join(home, "harness.json"),
+      JSON.stringify({ run: ["flue", "run", "@slopkit/agency/agents/developer"] }),
+    );
+    const session: SessionRecord = {
+      id: "sess-1",
+      name: "agency-1-2-developer",
+      agent: "agency-developer",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      fs: { homeDir: home, workdirHostPath: work, rootStorePath: root },
+    };
+    const seen: string[][] = [];
+    try {
+      const result = await runSessionHarness(
+        session,
+        {
+          prompt: "implement the plan",
+          event: { conversationId: "kit-mr-9-developer", role: "developer" },
+        },
+        {
+          env: { KIT_TOKEN_DEVELOPER: "glpat-x", DEEPSEEK_API_KEY: "k" },
+          spawn: async (argv) => {
+            seen.push(argv);
+            return { code: 0, output: "flue ok" };
+          },
+        },
+      );
+      expect(result.stopReason).toBe("end_turn");
+      expect(result.output).not.toContain("harness bridge stub");
+      expect(seen[0]?.some((a) => a.includes("flue"))).toBe(true);
+      expect(seen[0]?.includes("--message")).toBe(true);
+      expect(seen[0]?.includes("implement the plan")).toBe(true);
+      expect(seen[0]?.includes("glpat-x")).toBe(true);
+      expect(seen[0]?.includes("/lib/node_modules")).toBe(true);
+    } finally {
+      if (prevBwrap === undefined) delete process.env.RIG_BWRAP;
+      else process.env.RIG_BWRAP = prevBwrap;
+    }
+  });
+});

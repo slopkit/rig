@@ -7,7 +7,17 @@
  */
 import { JSONRPCServer, JSONRPCErrorCode } from "json-rpc-2.0";
 import type { SessionRecord } from "./backends/types.ts";
+import {
+  enqueueSessionWork,
+  runSessionHarness,
+  type HarnessRunResult,
+} from "./harness-runner.ts";
 import { jsonRpcRequestSchema } from "./schemas.ts";
+
+export type RunHarnessFn = (
+  session: SessionRecord,
+  work: { prompt?: string; event?: unknown } | undefined,
+) => Promise<HarnessRunResult>;
 
 export type JsonRpcRequest = {
   jsonrpc: "2.0";
@@ -54,7 +64,29 @@ export function createAcpBridge(): AcpBridge {
   };
 }
 
-function createAcpServer(bridge: AcpBridgeInternal, session: SessionRecord): JSONRPCServer {
+function promptText(params: unknown): string | undefined {
+  if (typeof params === "string") return params;
+  if (params && typeof params === "object" && "prompt" in params) {
+    const prompt = (params as { prompt?: unknown }).prompt;
+    if (typeof prompt === "string") return prompt;
+    if (Array.isArray(prompt)) {
+      return prompt
+        .map((p) =>
+          p && typeof p === "object" && "text" in p
+            ? String((p as { text?: unknown }).text ?? "")
+            : String(p),
+        )
+        .join("");
+    }
+  }
+  return undefined;
+}
+
+function createAcpServer(
+  bridge: AcpBridgeInternal,
+  session: SessionRecord,
+  runHarness: RunHarnessFn,
+): JSONRPCServer {
   const server = new JSONRPCServer();
 
   server.addMethod("initialize", async () => ({
@@ -111,19 +143,23 @@ function createAcpServer(bridge: AcpBridgeInternal, session: SessionRecord): JSO
   });
 
   server.addMethod("session/prompt", async (params) => {
+    const prompt = promptText(params) ?? session.work?.prompt ?? "";
     bridge.pushUpdate(session.id, {
       sessionUpdate: "user_message_chunk",
-      content: (params as { prompt?: unknown } | undefined)?.prompt ?? null,
+      content: { type: "text", text: prompt },
     });
+    const result = await enqueueSessionWork(session.id, () =>
+      runHarness(session, {
+        prompt,
+        event: session.work?.event,
+      }),
+    );
     bridge.pushUpdate(session.id, {
       sessionUpdate: "agent_message_chunk",
-      content: {
-        type: "text",
-        text: "[rig-runtime] prompt accepted (harness bridge stub — no model yet).",
-      },
+      content: { type: "text", text: result.output || `flue exited ${result.code}` },
     });
     return {
-      stopReason: "end_turn",
+      stopReason: result.stopReason,
       updates: bridge.drainUpdates(session.id).map((u) => u.update),
     };
   });
@@ -137,6 +173,7 @@ export async function handleAcpRequest(
   bridge: AcpBridge,
   session: SessionRecord,
   req: JsonRpcRequest,
+  runHarness: RunHarnessFn = runSessionHarness,
 ): Promise<JsonRpcResponse> {
   const parsed = jsonRpcRequestSchema.safeParse(req);
   if (!parsed.success) {
@@ -147,7 +184,11 @@ export async function handleAcpRequest(
     };
   }
 
-  const server = createAcpServer(bridge as AcpBridgeInternal, session);
+  const server = createAcpServer(
+    bridge as AcpBridgeInternal,
+    session,
+    runHarness,
+  );
   const response = await server.receive(parsed.data);
   if (response === null) {
     return {

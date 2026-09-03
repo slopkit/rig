@@ -32,6 +32,7 @@
         "git-ssh" = (layerOut ./layers/git-ssh).kitLayers."git-ssh";
         unslop = (layerOut ./layers/unslop).kitLayers.unslop;
         deepseek = (layerOut ./layers/deepseek).kitLayers.deepseek;
+        flue = (layerOut ./layers/flue).kitLayers.flue;
       };
 
       kitLayerMeta = {
@@ -44,6 +45,7 @@
         "git-ssh" = (layerOut ./layers/git-ssh).kitLayerMeta."git-ssh";
         unslop = (layerOut ./layers/unslop).kitLayerMeta.unslop;
         deepseek = (layerOut ./layers/deepseek).kitLayerMeta.deepseek;
+        flue = (layerOut ./layers/flue).kitLayerMeta.flue;
       };
 
       agentOut = path: (import (path + "/flake.nix")).outputs {
@@ -152,6 +154,7 @@
       checks = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
+          eng = engine.lib.forPkgs pkgs;
           devops = agentDevops.packages.${system}.default;
           devopsOc = agentDevops.packages.${system}.opencode;
           devopsRoot = agentDevops.packages.${system}.root;
@@ -188,7 +191,9 @@
               done
               jq -e '.mcpServers.gitlab' "$devops/mcp.json" >/dev/null
               jq -e '.stack == ["base","git","gitlab","github"]' "$devops/stack.json" >/dev/null
-              jq -e '.harnesses == ["opencode","claude"]' "$devops/agent.json" >/dev/null
+              jq -e '.harnesses == ["opencode","claude","flue"]' "$devops/agent.json" >/dev/null
+              [ -f "$devops/harness.json" ]
+              [ -f "$devops/flue.config.ts" ]
               jq -e '.skills | index("gitlab")' "$devops/stack.json" >/dev/null
               [ -f "$devops/opencode.json" ]
               [ -f "$devops/harness/opencode/opencode-kit-hooks.js" ]
@@ -312,17 +317,41 @@
               set -euo pipefail
               # Default packages include every supported harness (not an opencode-only attr).
               for agent in "$devops" "$deepwriter" "$ghSkill"; do
-                jq -e '.harnesses == ["opencode","claude"]' "$agent/agent.json" >/dev/null
+                jq -e '.harnesses == ["opencode","claude","flue"]' "$agent/agent.json" >/dev/null
                 [ -f "$agent/opencode.json" ]
                 [ -f "$agent/harness/opencode/opencode-kit-hooks.js" ]
                 [ -f "$agent/.claude/settings.json" ]
+                [ -f "$agent/harness.json" ]
+                [ -f "$agent/flue.config.ts" ]
                 [ -L "$agent/.config/opencode/skills" ] || [ -d "$agent/.config/opencode/skills" ]
                 [ -L "$agent/.agents/skills" ] || [ -d "$agent/.agents/skills" ]
                 [ -L "$agent/.claude/skills" ] || [ -d "$agent/.claude/skills" ]
+                [ -L "$agent/.flue/skills" ] || [ -d "$agent/.flue/skills" ]
               done
               # Models → OpenCode provider (no layer-owned opencode.json).
               jq -e '.provider.deepseek.options.apiKey == "{env:DEEPSEEK_API_KEY}"' "$deepwriter/opencode.json" >/dev/null
               test ! -e "${./layers/deepseek}/opencode.json"
+              touch "$out"
+            '';
+
+          flue-harness = pkgs.runCommand "check-flue-harness"
+            {
+              flueAgent = eng.materializeAgent {
+                layerModules = [ kitLayers.flue ];
+                agentModule = { ... }: {
+                  agent.name = "agency-developer";
+                  agent.description = "Flue harness smoke";
+                  agent.stack = [ "flue" ];
+                  agent.layers.flue.enable = true;
+                };
+              };
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              jq -e '.run == ["flue","run","@slopkit/agency/agents/developer"]' "$flueAgent/harness.json" >/dev/null
+              [ -f "$flueAgent/flue.config.ts" ]
+              [ -L "$flueAgent/.flue/skills" ] || [ -d "$flueAgent/.flue/skills" ]
               touch "$out"
             '';
 

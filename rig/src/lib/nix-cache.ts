@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node
 import { basename, join, relative } from "node:path";
 import type { S3Client } from "bun";
 import { publicObjectUrl, splitS3Repo } from "./image-ref.ts";
+import { resolveNix } from "./nix-bin.ts";
 import { s3Exists, s3Write } from "./s3-repo.ts";
 
 export type CacheLogger = (message: string) => void;
@@ -49,7 +50,9 @@ export function nixCopyFromCacheArgs(
 }
 
 async function runNix(argv: string[]): Promise<void> {
-  const proc = Bun.spawn(argv, { stdout: "pipe", stderr: "pipe" });
+  const nix = await resolveNix();
+  const resolved = argv[0] === "nix" ? [nix, ...argv.slice(1)] : argv;
+  const proc = Bun.spawn(resolved, { stdout: "pipe", stderr: "pipe" });
   const [code, stderr] = await Promise.all([
     proc.exited,
     new Response(proc.stderr).text(),

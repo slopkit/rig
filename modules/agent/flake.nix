@@ -64,10 +64,12 @@
             }
             ''
               set -euo pipefail
-              jq -e '.harnesses == ["opencode","claude"]' "$emptyMat/agent.json" >/dev/null
+              jq -e '.harnesses == ["opencode","claude","flue"]' "$emptyMat/agent.json" >/dev/null
               [ -f "$emptyMat/opencode.json" ]
               [ -f "$emptyMat/.claude/settings.json" ]
               [ -f "$emptyMat/harness/opencode/opencode-kit-hooks.js" ]
+              [ -f "$emptyMat/harness.json" ]
+              [ -f "$emptyMat/flue.config.ts" ]
               jq -e '.skills | index("~/skills")' "$emptyMat/opencode.json" >/dev/null
               touch "$out"
             '';

@@ -118,9 +118,26 @@ export function assertSafeCloneRef(ref: string): void {
   }
 }
 
+/** Git env for private clones: header auth, never a token on argv. */
+export function cloneGitEnv(
+  token: string | undefined,
+  host: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  if (!token) return { ...env };
+  const gitlabHost = host || env.GITLAB_HOST || "gitlab.techtailors.net";
+  return {
+    ...env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `http.https://${gitlabHost}/.extraHeader`,
+    GIT_CONFIG_VALUE_0: `PRIVATE-TOKEN: ${token}`,
+  };
+}
+
 async function prepareWorkdir(
   workdir: WorkdirSpec,
   layout: SessionFsLayout,
+  clone?: { token?: string; host?: string },
 ): Promise<string> {
   switch (workdir.kind) {
     case "host": {
@@ -144,6 +161,7 @@ async function prepareWorkdir(
       args.push("--", workdir.url, ".");
       const proc = Bun.spawn(["git", ...args], {
         cwd: layout.workdirDir,
+        env: cloneGitEnv(clone?.token, clone?.host),
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -164,6 +182,8 @@ export async function prepareSessionFs(input: {
   workdir: WorkdirSpec;
   rootStorePath: string;
   materializeStorePath: string;
+  cloneToken?: string;
+  gitlabHost?: string;
 }): Promise<{
   homeDir: string;
   workdirHostPath: string;
@@ -177,7 +197,10 @@ export async function prepareSessionFs(input: {
   makeWritable(layout.homeDir);
   writeFileSync(layout.rootPathFile, input.rootStorePath, "utf8");
 
-  const workdirHostPath = await prepareWorkdir(input.workdir, layout);
+  const workdirHostPath = await prepareWorkdir(input.workdir, layout, {
+    token: input.cloneToken,
+    host: input.gitlabHost,
+  });
 
   const fs = {
     homeDir: layout.homeDir,

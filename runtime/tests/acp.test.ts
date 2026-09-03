@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { handleAcpRequest, createAcpBridge } from "../src/acp.ts";
+import { handleAcpRequest, createAcpBridge, type RunHarnessFn } from "../src/acp.ts";
 import type { SessionRecord } from "../src/backends/types.ts";
+
+const stubHarness: RunHarnessFn = async (_session, work) => ({
+  code: 0,
+  stopReason: "end_turn",
+  output: `flue ran: ${work?.prompt ?? ""}`,
+});
 
 function sampleSession(overrides: Partial<SessionRecord> = {}): SessionRecord {
   return {
@@ -25,7 +31,7 @@ describe("ACP bridge", () => {
       id: 1,
       method: "initialize",
       params: { protocolVersion: 1 },
-    });
+    }, stubHarness);
     expect(res.error).toBeUndefined();
     expect(res.result).toMatchObject({
       protocolVersion: 1,
@@ -41,13 +47,13 @@ describe("ACP bridge", () => {
       id: 1,
       method: "initialize",
       params: {},
-    });
+    }, stubHarness);
     const res = await handleAcpRequest(bridge, session, {
       jsonrpc: "2.0",
       id: 2,
       method: "session/new",
       params: {},
-    });
+    }, stubHarness);
     expect(res.result).toMatchObject({ sessionId: "sess-1" });
     const result = res.result as { updates: unknown[] };
     expect(result.updates.some((u) => JSON.stringify(u).includes("review this MR"))).toBe(true);
@@ -60,7 +66,23 @@ describe("ACP bridge", () => {
       id: 9,
       method: "nope",
       params: {},
-    });
+    }, stubHarness);
     expect(res.error?.code).toBe(-32601);
+  });
+
+  test("session/prompt runs the harness and does not return the stub string", async () => {
+    const bridge = createAcpBridge();
+    const res = await handleAcpRequest(bridge, sampleSession(), {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "session/prompt",
+      params: { prompt: "do the work" },
+    }, stubHarness);
+    expect(res.error).toBeUndefined();
+    const result = res.result as { stopReason: string; updates: unknown[] };
+    expect(result.stopReason).toBe("end_turn");
+    const blob = JSON.stringify(result.updates);
+    expect(blob).toContain("flue ran: do the work");
+    expect(blob).not.toContain("harness bridge stub");
   });
 });

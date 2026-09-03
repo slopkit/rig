@@ -19,6 +19,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { $ } from "bun";
 import { parse as parseToml } from "smol-toml";
+import { resolveNix } from "./nix-bin.ts";
 import { defaultConfigDir } from "./runtime-client.ts";
 import { envFirst } from "./env.ts";
 import { assertSafeSegment, safeJoin } from "./paths-safe.ts";
@@ -164,7 +165,8 @@ function unquote(v: string): string {
 
 /** Run `nix flake metadata --json` and extract lock fields. */
 export async function flakeMetadata(url: string, cwd?: string): Promise<FlakeLockInfo> {
-  const result = await $`nix flake metadata --json ${url}`.cwd(cwd).quiet().nothrow();
+  const nix = await resolveNix();
+  const result = await $`${nix} flake metadata --json ${url}`.cwd(cwd).quiet().nothrow();
   if (result.exitCode !== 0) {
     const stderr = result.stderr.toString().trim();
     const stdout = result.stdout.toString().trim();

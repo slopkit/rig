@@ -1,8 +1,9 @@
 import { mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import { nixCommand, resolveNix } from "./nix-bin.ts";
 
 export async function dumpNar(path: string): Promise<Uint8Array> {
-  const proc = Bun.spawn(["nix", "nar", "dump-path", path], {
+  const proc = Bun.spawn(await nixCommand(["nar", "dump-path", path]), {
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -20,7 +21,8 @@ export async function dumpNar(path: string): Promise<Uint8Array> {
 /** Unpack a `nix nar dump-path` archive. `dest` must not already exist. */
 export async function unpackNar(narPath: string, dest: string): Promise<void> {
   mkdirSync(dirname(dest), { recursive: true });
-  const proc = Bun.spawn(["nix-store", "--restore", dest], {
+  const nix = await resolveNix();
+  const proc = Bun.spawn([join(dirname(nix), "nix-store"), "--restore", dest], {
     stdin: Bun.file(narPath),
     stdout: "pipe",
     stderr: "pipe",
@@ -36,7 +38,7 @@ export async function unpackNar(narPath: string, dest: string): Promise<void> {
 
 export async function nixBuild(installable: string): Promise<string> {
   const proc = Bun.spawn(
-    ["nix", "build", installable, "--print-out-paths", "--no-link"],
+    await nixCommand(["build", installable, "--print-out-paths", "--no-link"]),
     { stdout: "pipe", stderr: "pipe" },
   );
   const [code, stdout, stderr] = await Promise.all([
@@ -53,7 +55,7 @@ export async function nixBuild(installable: string): Promise<string> {
 }
 
 export async function pathClosureSize(storePath: string): Promise<number> {
-  const proc = Bun.spawn(["nix", "path-info", "-S", storePath], {
+  const proc = Bun.spawn(await nixCommand(["path-info", "-S", storePath]), {
     stdout: "pipe",
     stderr: "pipe",
   });

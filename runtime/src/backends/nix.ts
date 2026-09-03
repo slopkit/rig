@@ -1,4 +1,5 @@
 import { isSessionImageRef } from "../../../rig/src/lib/image-ref.ts";
+import { resolveNix } from "../../../rig/src/lib/nix-bin.ts";
 import { evalCatalog } from "../../../rig/src/lib/nix-eval.ts";
 import { resolveAgentName } from "../../../rig/src/lib/resolve-agent.ts";
 import { resolveImageOutputs } from "../image-outputs.ts";
@@ -9,6 +10,11 @@ import {
   startSessionProcesses,
   stopSessionProcesses,
 } from "../session-processes.ts";
+import {
+  agencySessionSecrets,
+  enqueueSessionWork,
+  runSessionHarness,
+} from "../harness-runner.ts";
 
 /** Debug backend: records sessions without MicroVM (no RAM suspend). */
 export function createNixBackend(
@@ -38,11 +44,14 @@ export function createNixBackend(
         name: spec.id,
       };
       const outputs = await resolveOutputs(spec.agent);
+      const secrets = agencySessionSecrets(spec.agent);
       const fs = await prepareSessionFs({
         sessionId: spec.id,
         workdir,
         rootStorePath: outputs.root,
         materializeStorePath: outputs.materialize,
+        cloneToken: secrets.GITLAB_TOKEN,
+        gitlabHost: secrets.GITLAB_HOST,
       });
       const sandbox = applySandboxPolicy(workspaceRoot, "nix");
       const session: SessionRecord = {
@@ -56,6 +65,11 @@ export function createNixBackend(
         sandbox,
       };
       await startSessionProcesses(session);
+      if (spec.work?.prompt) {
+        await enqueueSessionWork(session.id, () =>
+          runSessionHarness(session, spec.work),
+        );
+      }
       return session;
     },
     async suspend(session: SessionRecord): Promise<SessionRecord> {
@@ -86,9 +100,10 @@ async function resolveAgentOutputs(
     return resolveImageOutputs(agent);
   }
   const build = async (attribute: string): Promise<string> => {
+    const nix = await resolveNix();
     const proc = Bun.spawn(
       [
-        "nix",
+        nix,
         "build",
         `${workspaceRoot}#${attribute}`,
         "--print-out-paths",

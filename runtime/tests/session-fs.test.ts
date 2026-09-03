@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import {
   assertSafeCloneRef,
   assertSafeCloneUrl,
+  cloneGitEnv,
   kitDataDir,
   prepareSessionFs,
   sessionFsLayout,
@@ -154,6 +155,48 @@ describe("session-fs", () => {
       }
     });
 
+    test("cloneGitEnv puts the token in a git extraHeader, not argv", () => {
+      const env = cloneGitEnv("glpat-secret", "gitlab.techtailors.net", {});
+      expect(env.GIT_CONFIG_KEY_0).toBe(
+        "http.https://gitlab.techtailors.net/.extraHeader",
+      );
+      expect(env.GIT_CONFIG_VALUE_0).toBe("PRIVATE-TOKEN: glpat-secret");
+    });
+
+    test("clone uses GITLAB_TOKEN from the agency layer via env, not argv", async () => {
+      const mat = mkdtempSync(join(tmpdir(), "mat-"));
+      const root = mkdtempSync(join(tmpdir(), "root-"));
+      let seenEnv: NodeJS.ProcessEnv | undefined;
+      const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd, opts) => {
+        seenEnv = opts?.env;
+        return {
+          exited: Promise.resolve(0),
+          stderr: new Response("").body,
+        } as unknown as ReturnType<typeof Bun.spawn>;
+      }) as typeof Bun.spawn);
+
+      try {
+        await prepareSessionFs({
+          sessionId: "auth-clone",
+          workdir: {
+            kind: "clone",
+            url: "https://gitlab.techtailors.net/org/repo.git",
+          },
+          rootStorePath: root,
+          materializeStorePath: mat,
+          cloneToken: "glpat-secret",
+          gitlabHost: "gitlab.techtailors.net",
+        });
+        const argv = spawn.mock.calls[0]![0] as string[];
+        expect(argv.join(" ")).not.toContain("glpat-secret");
+        expect(seenEnv?.GIT_CONFIG_VALUE_0).toBe("PRIVATE-TOKEN: glpat-secret");
+      } finally {
+        spawn.mockRestore();
+        rmSync(mat, { recursive: true, force: true });
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     test("clone argv separates options from positionals with --", async () => {
       const mat = mkdtempSync(join(tmpdir(), "mat-"));
       const root = mkdtempSync(join(tmpdir(), "root-"));
@@ -187,6 +230,8 @@ describe("session-fs", () => {
           "https://example.com/org/repo.git",
           ".",
         ]);
+        const blob = JSON.stringify(argv);
+        expect(blob).not.toContain("glpat-");
       } finally {
         spawn.mockRestore();
         rmSync(mat, { recursive: true, force: true });
