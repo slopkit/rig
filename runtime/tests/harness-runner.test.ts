@@ -72,6 +72,42 @@ describe("harness-runner", () => {
     expect(order).toEqual([1, 2]);
   });
 
+  test("runSessionHarness passes session id as --id when work has no conversationId", async () => {
+    const prevBwrap = process.env.RIG_BWRAP;
+    process.env.RIG_BWRAP = "/usr/bin/true";
+    const home = mkdtempSync(join(tmpdir(), "home-"));
+    const work = mkdtempSync(join(tmpdir(), "work-"));
+    const root = mkdtempSync(join(tmpdir(), "root-"));
+    mkdirSync(join(root, "bin"), { recursive: true });
+    writeFileSync(
+      join(home, "harness.json"),
+      JSON.stringify({ run: ["flue", "run", "dev"] }),
+    );
+    const session: SessionRecord = {
+      id: "sess-1",
+      name: "interactive",
+      agent: "deepwriter",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      fs: { homeDir: home, workdirHostPath: work, rootStorePath: root },
+    };
+    const seen: string[][] = [];
+    try {
+      await runSessionHarness(session, { prompt: "hello" }, {
+        spawn: async (argv) => {
+          seen.push(argv);
+          return { code: 0, output: "ok" };
+        },
+      });
+      expect(seen[0]?.includes("--id")).toBe(true);
+      expect(seen[0]?.includes("sess-1")).toBe(true);
+    } finally {
+      if (prevBwrap === undefined) delete process.env.RIG_BWRAP;
+      else process.env.RIG_BWRAP = prevBwrap;
+    }
+  });
+
   test("runSessionHarness spawns recorded argv and does not return the stub string", async () => {
     const prevBwrap = process.env.RIG_BWRAP;
     process.env.RIG_BWRAP = "/usr/bin/true";

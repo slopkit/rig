@@ -25,6 +25,11 @@ export type RuntimeClientOptions = {
   fetch?: typeof fetch;
 };
 
+export type AcpPromptResult = {
+  stopReason: string;
+  text: string;
+};
+
 export class RuntimeHttpError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -103,7 +108,7 @@ export class RuntimeClient {
     return (await res.json()) as RuntimeSession;
   }
 
-  async prompt(session: RuntimeSession, prompt: string): Promise<void> {
+  async prompt(session: RuntimeSession, prompt: string): Promise<AcpPromptResult> {
     const res = await this.request(
       `/v1/sessions/${encodeURIComponent(session.id)}/acp`,
       {
@@ -122,6 +127,29 @@ export class RuntimeClient {
         `session/prompt failed: ${res.status} ${await res.text()}`,
       );
     }
+    const body = (await res.json()) as {
+      error?: { message?: string };
+      result?: {
+        stopReason?: string;
+        updates?: Array<{
+          sessionUpdate?: string;
+          content?: { text?: string };
+        }>;
+      };
+    };
+    if (body.error) {
+      throw new Error(body.error.message ?? "session/prompt failed");
+    }
+    const text = (body.result?.updates ?? [])
+      .filter((update) => update.sessionUpdate === "agent_message_chunk")
+      .map((update) =>
+        typeof update.content?.text === "string" ? update.content.text : "",
+      )
+      .join("");
+    return {
+      stopReason: body.result?.stopReason ?? "end_turn",
+      text,
+    };
   }
 
   async delete(idOrName: string): Promise<void> {

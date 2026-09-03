@@ -124,11 +124,28 @@ describe("RuntimeClient", () => {
   });
 
   test("prompt posts session/prompt JSON-RPC to the session ACP path", async () => {
-    const { fetch: fetchFn, calls } = mockFetch(() => ({ status: 200, body: { result: "ok" } }));
-    await client(fetchFn).prompt(
+    const { fetch: fetchFn, calls } = mockFetch(() => ({
+      status: 200,
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          stopReason: "end_turn",
+          updates: [
+            { sessionUpdate: "user_message_chunk", content: { type: "text", text: "do the work" } },
+            { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "flue ran: do the work" } },
+          ],
+        },
+      },
+    }));
+    const answer = await client(fetchFn).prompt(
       { id: "abc", agent: "x", status: "running" },
       "do the work",
     );
+    expect(answer).toEqual({
+      stopReason: "end_turn",
+      text: "flue ran: do the work",
+    });
     expect(calls[0]).toMatchObject({
       url: "https://runtime.example/v1/sessions/abc/acp",
       method: "POST",

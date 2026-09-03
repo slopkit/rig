@@ -42,23 +42,36 @@ export type AcpUpdate = {
 export type AcpBridge = {
   drainUpdates(sessionId: string): AcpUpdate[];
   pushUpdate(sessionId: string, update: unknown): void;
+  transcript(sessionId: string): AcpUpdate[];
 };
 
 type AcpBridgeInternal = AcpBridge & { _workReplayed: Set<string> };
 
 export function createAcpBridge(): AcpBridge {
-  const queues = new Map<string, AcpUpdate[]>();
+  const pending = new Map<string, AcpUpdate[]>();
+  const history = new Map<string, AcpUpdate[]>();
   const workReplayed = new Set<string>();
   return {
     pushUpdate(sessionId, update) {
-      const list = queues.get(sessionId) ?? [];
-      list.push({ sessionId, update, at: new Date().toISOString() });
-      queues.set(sessionId, list);
+      const item: AcpUpdate = {
+        sessionId,
+        update,
+        at: new Date().toISOString(),
+      };
+      const nextPending = pending.get(sessionId) ?? [];
+      nextPending.push(item);
+      pending.set(sessionId, nextPending);
+      const nextHistory = history.get(sessionId) ?? [];
+      nextHistory.push(item);
+      history.set(sessionId, nextHistory);
     },
     drainUpdates(sessionId) {
-      const list = queues.get(sessionId) ?? [];
-      queues.set(sessionId, []);
+      const list = pending.get(sessionId) ?? [];
+      pending.set(sessionId, []);
       return list;
+    },
+    transcript(sessionId) {
+      return history.get(sessionId) ?? [];
     },
     _workReplayed: workReplayed,
   };
@@ -138,7 +151,7 @@ function createAcpServer(
       sessionId: session.id,
       name: session.name,
       agent: session.agent,
-      updates: bridge.drainUpdates(session.id).map((u) => u.update),
+      updates: bridge.transcript(session.id).map((u) => u.update),
     };
   });
 

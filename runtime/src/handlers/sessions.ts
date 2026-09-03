@@ -5,6 +5,7 @@ import {
   handleAcpRequest,
   type AcpBridge,
   type JsonRpcRequest,
+  type RunHarnessFn,
 } from "../acp.ts";
 import { attachInfo } from "../attach.ts";
 import { createSessionBodySchema } from "../schemas.ts";
@@ -157,17 +158,41 @@ export async function deleteSession(
   }
 }
 
+function rpcMethod(body: unknown): string | undefined {
+  if (
+    body &&
+    typeof body === "object" &&
+    "method" in body &&
+    typeof (body as { method: unknown }).method === "string"
+  ) {
+    return (body as { method: string }).method;
+  }
+  return undefined;
+}
+
 export async function postAcp(
   store: SessionStore,
   acp: AcpBridge,
   id: string,
   body: unknown,
   set: HandlerSet,
+  runHarness?: RunHarnessFn,
 ) {
   const session = store.get(id) ?? store.getByName(id);
   if (!session) {
     set.status = 404;
     return { error: "not found" };
   }
-  return handleAcpRequest(acp, session, body as JsonRpcRequest);
+  if (rpcMethod(body) === "session/prompt") {
+    let live = session;
+    if (live.status === "creating") {
+      live = await store.whenSettled(live.id);
+    }
+    if (live.status !== "running" && live.status !== "idle") {
+      set.status = 409;
+      return { error: `cannot use ACP while session is ${live.status}` };
+    }
+    return handleAcpRequest(acp, live, body as JsonRpcRequest, runHarness);
+  }
+  return handleAcpRequest(acp, session, body as JsonRpcRequest, runHarness);
 }

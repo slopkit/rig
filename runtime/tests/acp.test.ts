@@ -85,4 +85,33 @@ describe("ACP bridge", () => {
     expect(blob).toContain("flue ran: do the work");
     expect(blob).not.toContain("harness bridge stub");
   });
+
+  test("session/load replays the full transcript after later prompts", async () => {
+    const bridge = createAcpBridge();
+    const session = sampleSession({ work: undefined });
+    await handleAcpRequest(bridge, session, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/prompt",
+      params: { prompt: "first" },
+    }, stubHarness);
+    await handleAcpRequest(bridge, session, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/prompt",
+      params: { prompt: "second" },
+    }, stubHarness);
+    const load = await handleAcpRequest(bridge, session, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "session/load",
+      params: {},
+    }, stubHarness);
+    expect(load.error).toBeUndefined();
+    const blob = JSON.stringify((load.result as { updates: unknown[] }).updates);
+    expect(blob).toContain("first");
+    expect(blob).toContain("second");
+    expect(blob).toContain("flue ran: first");
+    expect(blob).toContain("flue ran: second");
+  });
 });

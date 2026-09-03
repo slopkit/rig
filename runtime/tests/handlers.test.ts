@@ -8,8 +8,11 @@ import {
   listSessions,
   postAcp,
   resumeSession,
+  stopSession,
   suspendSession,
 } from "../src/handlers/sessions.ts";
+import type { RunHarnessFn } from "../src/acp.ts";
+import type { Backend, SessionRecord, SessionSpec } from "../src/backends/types.ts";
 import { authorizeAttachUpgrade } from "../src/handlers/attach-ws.ts";
 import { healthz } from "../src/handlers/health.ts";
 import { RUNTIME_VERSION } from "../src/version.ts";
@@ -116,6 +119,76 @@ describe("handlers/sessions", () => {
       { status: 200 },
     );
     expect((res as { result: { protocolVersion: number } }).result.protocolVersion).toBe(1);
+  });
+
+  test("postAcp prompt waits until the session is running", async () => {
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const delayed: Backend = {
+      id: "nix",
+      async create(spec: SessionSpec): Promise<SessionRecord> {
+        await hold;
+        return {
+          ...spec,
+          status: "running",
+          createdAt: new Date().toISOString(),
+          attachUrl: `/v1/sessions/${spec.id}/attach`,
+          acpUrl: `/v1/sessions/${spec.id}/acp`,
+        };
+      },
+      async stop(session) {
+        return { ...session, status: "stopped" };
+      },
+    };
+    const store = new SessionStore({ nix: delayed });
+    const stub: RunHarnessFn = async (_session, work) => ({
+      code: 0,
+      stopReason: "end_turn",
+      output: `flue ran: ${work?.prompt ?? ""}`,
+    });
+    const created = (await createSession(
+      store,
+      { name: "wait-acp", agent: "devops", backend: "nix" },
+      { status: 200 },
+    )) as { id: string; status: string };
+    expect(created.status).toBe("creating");
+    const pending = postAcp(
+      store,
+      createAcpBridge(),
+      created.id,
+      { jsonrpc: "2.0", id: 1, method: "session/prompt", params: { prompt: "hello" } },
+      { status: 200 },
+      stub,
+    );
+    await Bun.sleep(40);
+    expect(store.get(created.id)?.status).toBe("creating");
+    release();
+    const res = await pending;
+    expect((res as { result: { stopReason: string } }).result.stopReason).toBe("end_turn");
+    expect(JSON.stringify(res)).toContain("flue ran: hello");
+  });
+
+  test("postAcp prompt returns 409 when the session is stopped", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    const created = (await createSession(
+      store,
+      { name: "stopped-acp", agent: "devops", backend: "nix" },
+      { status: 200 },
+    )) as { id: string };
+    await store.whenSettled(created.id);
+    await stopSession(store, created.id, { status: 200 });
+    const set = { status: 200 };
+    const res = await postAcp(
+      store,
+      createAcpBridge(),
+      created.id,
+      { jsonrpc: "2.0", id: 1, method: "session/prompt", params: { prompt: "hello" } },
+      set,
+    );
+    expect(set.status).toBe(409);
+    expect(res).toEqual({ error: "cannot use ACP while session is stopped" });
   });
 });
 

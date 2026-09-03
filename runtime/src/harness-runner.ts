@@ -65,6 +65,7 @@ export function agencySessionSecrets(
 export function buildHarnessArgv(
   run: string[],
   work: { prompt?: string; event?: unknown } | undefined,
+  fallbackConversationId?: string,
 ): string[] {
   const argv = [...run];
   const event = work?.event;
@@ -72,7 +73,7 @@ export function buildHarnessArgv(
     event && typeof event === "object" && event !== null &&
       "conversationId" in event && typeof event.conversationId === "string"
       ? event.conversationId
-      : undefined;
+      : fallbackConversationId;
   if (conversationId) argv.push("--id", conversationId);
   if (work?.prompt !== undefined) argv.push("--message", work.prompt);
   if (event !== undefined) argv.push("--data", JSON.stringify(event));
@@ -123,7 +124,7 @@ export async function runSessionHarness(
 ): Promise<HarnessRunResult> {
   if (!session.fs) throw new Error(`session ${session.id} has no filesystem`);
   const harness = readHarnessJson(session.fs.homeDir);
-  const command = buildHarnessArgv(harness.run, work);
+  const command = buildHarnessArgv(harness.run, work, session.id);
   const secrets = agencySessionSecrets(session.agent, deps.env ?? process.env);
   const argv = bwrapEnterArgs({
     ...session.fs,
