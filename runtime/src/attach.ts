@@ -28,7 +28,7 @@ export type AttachSinkOpts = {
   maxBytes?: number;
 };
 
-const DEFAULT_FLUSH_MS = 8;
+const DEFAULT_FLUSH_MS = 16;
 const DEFAULT_FLUSH_BYTES = 16 * 1024;
 
 function toBytes(data: string | Uint8Array): Uint8Array {

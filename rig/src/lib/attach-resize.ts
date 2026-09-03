@@ -1,4 +1,7 @@
-import { encodeAttachResize } from "../../../runtime/src/attach-resize.ts";
+import {
+  encodeAttachResize,
+  type AttachResize,
+} from "../../../runtime/src/attach-resize.ts";
 
 export type TerminalSizeSource = {
   columns?: number;
@@ -9,19 +12,26 @@ export type TerminalSizeSource = {
 
 export function readLocalTerminalSize(
   stdout: TerminalSizeSource = process.stdout,
-): { cols: number; rows: number } {
+): AttachResize {
   return {
     cols: stdout.columns && stdout.columns > 0 ? stdout.columns : 80,
     rows: stdout.rows && stdout.rows > 0 ? stdout.rows : 24,
   };
 }
 
-/** Send the current TTY size and follow later window changes. */
+/** Send the current TTY size and follow later window changes. Same size is sent once. */
 export function wireAttachResize(
-  send: (data: string) => void,
+  send: (data: Uint8Array) => void,
   stdout: TerminalSizeSource = process.stdout,
 ): () => void {
-  const sendSize = () => send(encodeAttachResize(readLocalTerminalSize(stdout)));
+  let last = "";
+  const sendSize = () => {
+    const size = readLocalTerminalSize(stdout);
+    const key = `${size.cols}x${size.rows}`;
+    if (key === last) return;
+    last = key;
+    send(encodeAttachResize(size));
+  };
   sendSize();
   stdout.on?.("resize", sendSize);
   process.on("SIGWINCH", sendSize);

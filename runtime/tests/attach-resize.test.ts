@@ -1,11 +1,23 @@
 import { describe, expect, test } from "bun:test";
-import { parseAttachResize } from "../src/attach-resize.ts";
+import { encodeAttachResize, parseAttachResize } from "../src/attach-resize.ts";
 
 describe("parseAttachResize", () => {
   test("reads a JSON resize control message", () => {
     expect(parseAttachResize('{"type":"resize","cols":120,"rows":40}')).toEqual({
       cols: 120,
       rows: 40,
+    });
+  });
+
+  test("reads JSON delivered as websocket binary", () => {
+    const bytes = new TextEncoder().encode('{"type":"resize","cols":120,"rows":40}');
+    expect(parseAttachResize(bytes)).toEqual({ cols: 120, rows: 40 });
+  });
+
+  test("reads the binary resize frame", () => {
+    expect(parseAttachResize(encodeAttachResize({ cols: 132, rows: 43 }))).toEqual({
+      cols: 132,
+      rows: 43,
     });
   });
 

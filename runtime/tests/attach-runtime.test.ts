@@ -16,6 +16,7 @@ import {
   resolveAttachShell,
   writeAttachPty,
 } from "../src/attach.ts";
+import { encodeAttachResize } from "../src/attach-resize.ts";
 import type { SessionRecord } from "../src/backends/types.ts";
 
 describe("createAttachSink", () => {
@@ -387,7 +388,7 @@ exit 0
         createdAt: new Date().toISOString(),
       };
 
-      writeAttachPty(ws, { type: "resize", cols: 100, rows: 30 });
+      writeAttachPty(ws, encodeAttachResize({ cols: 100, rows: 30 }));
       await openAttachPty(ws, session, root);
       await Promise.race([
         closed,
@@ -398,6 +399,7 @@ exit 0
 
       const output = chunks.join("");
       expect(output).toContain("30 100");
+      expect(output).not.toContain('"type":"resize"');
     } finally {
       if (previousShell === undefined) delete process.env.RIG_ATTACH_SHELL;
       else process.env.RIG_ATTACH_SHELL = previousShell;
@@ -465,7 +467,10 @@ exit 0
         }
         await Bun.sleep(10);
       }
-      writeAttachPty(ws, { type: "resize", cols: 132, rows: 43 });
+      writeAttachPty(
+        ws,
+        new TextEncoder().encode('{"type":"resize","cols":132,"rows":43}'),
+      );
       writeAttachPty(ws, "\n");
       await Promise.race([
         closed,
@@ -476,6 +481,7 @@ exit 0
 
       const output = chunks.join("");
       expect(output).toContain("43 132");
+      expect(output).not.toContain('"type":"resize"');
     } finally {
       if (previousShell === undefined) delete process.env.RIG_ATTACH_SHELL;
       else process.env.RIG_ATTACH_SHELL = previousShell;
