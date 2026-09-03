@@ -76,6 +76,7 @@ publish-npm:
       cd client
       bun run build
       registry="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/"
+      npmrc="${HOME}/.npmrc-rig-publish"
       {
         printf '@slopkit:registry=%s\n' "$registry"
         printf '//%s/api/v4/projects/%s/packages/npm/:_authToken=%s\n' \
@@ -83,7 +84,7 @@ publish-npm:
         printf '//%s/api/v4/projects/slopkit%%2Frig/packages/npm/:_authToken=%s\n' \
           "$CI_SERVER_HOST" "$CI_JOB_TOKEN"
         printf 'always-auth=true\n'
-      } > .npmrc
+      } > "$npmrc"
       version="$(bun -e 'console.log(require("./package.json").version)')"
       code="$(curl -sS -o /dev/null -w '%{http_code}' \
         --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
@@ -91,7 +92,7 @@ publish-npm:
       if [ "$code" = "200" ]; then
         echo "already published ${version}"
       else
-        npm publish --ignore-scripts
+        npm publish --ignore-scripts --userconfig "$npmrc"
       fi
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
