@@ -152,7 +152,7 @@ export function buildLayerCard(opts: {
   layer: NixLayer;
   tag: string;
   narHash?: string;
-  storePath: string;
+  storePath?: string;
   cacheUrl: string;
   sizeBytes: number;
   versions: CardVersion[];
@@ -193,7 +193,7 @@ export function buildLayerCard(opts: {
     harnesses: [],
     defaultModel: opts.layer.models.default,
     runCommands: runCommandsFor("layer", opts.layer.name, image),
-    storePath: opts.storePath,
+    storePath: opts.storePath || undefined,
     cacheUrl: opts.cacheUrl,
     narHash: opts.narHash,
     sizeBytes: opts.sizeBytes,

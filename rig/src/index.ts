@@ -271,7 +271,9 @@ async function main(): Promise<void> {
           });
           tui.finish();
           console.log(
-            `pulled ${result.image} storePath=${result.storePath} cache=${result.cacheUrl}`,
+            result.storePath
+              ? `pulled ${result.image} storePath=${result.storePath} cache=${result.cacheUrl}`
+              : `pulled ${result.image} (no session root) cache=${result.cacheUrl}`,
           );
           break;
         } catch (e) {

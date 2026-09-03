@@ -189,7 +189,15 @@ rec {
       };
       evaled = evalModules' { inherit layerModules; agentModules = [ agentModule ]; };
       stackLayers = map (n: evaled.config.agent.layers.${n}) agent.stack;
-      packages = lib.unique (lib.concatMap (l: l.packages) stackLayers);
+      packages = lib.unique (
+        lib.concatMap (l: l.packages) stackLayers
+        ++ [
+          pkgs.bashInteractive
+          pkgs.coreutils
+          pkgs.bubblewrap
+          pkgs.util-linux
+        ]
+      );
     in
     import ./session-root.nix {
       inherit pkgs packages;

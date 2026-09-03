@@ -83,4 +83,23 @@ describe("realizePulledImage", () => {
     expect(out.root).toBe("/data/store/nix/store/agent-root");
     expect(frames.at(-1)?.units.every((u) => u.status === "done" || u.name === "home")).toBe(true);
   });
+
+  test("does not copy a layer or root that has no storePath", async () => {
+    const copied: string[] = [];
+    const result = pulled();
+    result.storePath = undefined;
+    result.card.storePath = undefined;
+    result.card.layers = [
+      { name: "unslop", tag: "latest", image: "", cardUrl: "" },
+      { name: "shell", tag: "latest", image: "", cardUrl: "", storePath: "/nix/store/shell-root" },
+    ];
+    const out = await realizePulledImage(result, "/data/store", {
+      copyFromCache: async (_cache, _dest, storePath) => {
+        copied.push(storePath);
+        return `/data/store/nix/store/${storePath.split("/").pop()}`;
+      },
+    });
+    expect(copied).toEqual(["/nix/store/shell-root"]);
+    expect(out.root).toBe("/data/store");
+  });
 });

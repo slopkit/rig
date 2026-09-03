@@ -39,7 +39,7 @@ export async function realizePulledImage(
   const layers = (pulled.card.layers ?? []).filter((layer) => layer.storePath);
   const names = [
     ...layers.map((layer) => layer.name),
-    "root",
+    ...(pulled.storePath ? ["root"] : []),
     ...(pulled.materializeStorePath ? ["home"] : []),
   ];
   let state = createTransfer("pull", pulled.card.name || pulled.image, names);
@@ -59,6 +59,10 @@ export async function realizePulledImage(
   await Promise.all(
     layers.map((layer) => copyOne(layer.name, layer.storePath!)),
   );
+
+  if (!pulled.storePath) {
+    return { root: destStore, materialize: destStore };
+  }
 
   const root = await copyOne("root", pulled.storePath);
   if (pulled.materializeStorePath) {

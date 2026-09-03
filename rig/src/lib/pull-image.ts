@@ -14,7 +14,7 @@ import type { KitConfig } from "./registry.ts";
 export type PullResult = {
   image: string;
   card: ArtifactCard;
-  storePath: string;
+  storePath?: string;
   cacheUrl: string;
   materializeStorePath?: string;
   fetched: string[];
@@ -81,11 +81,12 @@ export async function pullImage(
       `could not pull '${raw}' from ${candidates.length} candidate(s)${errors.length ? `: ${errors[0]}` : ""}`,
     );
   }
-  if (!card.storePath) {
+  if (!card.storePath && card.kind !== "layer") {
     throw new Error(`card for ${formatImageRef(ref)} has no storePath — republish the image`);
   }
   const substituter = card.cacheUrl || cacheUrl(ref.repo);
-  log(`cache ${substituter} storePath=${card.storePath}`);
+  if (card.storePath) log(`cache ${substituter} storePath=${card.storePath}`);
+  else log(`card-only ${formatImageRef(ref)} (no session root)`);
   return {
     image: formatImageRef(ref),
     card,

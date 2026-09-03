@@ -40,7 +40,7 @@ export type CardLayerRef = {
   tag: string;
   image: string;
   cardUrl: string;
-  /** Layer session-root store path in the repo binary cache. */
+  /** Layer session-root store path when this layer has packages. */
   storePath?: string;
   /** @deprecated unused — store paths are the cache key */
   narHash?: string;
@@ -90,7 +90,7 @@ export type ArtifactCard = {
   harnesses?: string[];
   defaultModel?: string | null;
   runCommands?: CardRunCommand[];
-  /** Agent/layer session-root store path. Pull key for `nix copy`. */
+  /** Session-root store path. Pull key for `nix copy`. Omitted on package-less layers. */
   storePath?: string;
   materializeStorePath?: string;
   cacheUrl?: string;

@@ -28,7 +28,7 @@ import {
   syncBinaryCacheToS3,
 } from "./nix-cache.ts";
 import { nixBuild, pathClosureSize } from "./nix-nar.ts";
-import { evalAgent, evalCatalog, evalLayer } from "./nix-eval.ts";
+import { evalAgent, evalCatalog, evalLayer, type NixLayer } from "./nix-eval.ts";
 import {
   createTransfer,
   formatPushBytes,
@@ -222,20 +222,35 @@ export async function publishLayerImage(opts: {
   log?: PublishLogger;
   onStatus?: (status: "building" | "pushing" | "done" | "skipped", sizeBytes?: number) => void;
   nixBuild?: (installable: string) => Promise<string>;
+  evalLayer?: (root: string, name: string) => Promise<NixLayer>;
+  pathClosureSize?: (storePath: string) => Promise<number>;
+  pushStorePaths?: (storePaths: string[]) => Promise<{ uploaded: number }>;
 }): Promise<{ ref: ImageRef; storePath: string; uploaded: number; card: ArtifactCard }> {
   const log = opts.log ?? defaultPublishLog;
   const build = opts.nixBuild ?? nixBuild;
+  const loadLayer = opts.evalLayer ?? evalLayer;
   log(`layer ${opts.name}: evaluating`);
-  const layer = await evalLayer(opts.root, opts.name);
-  opts.onStatus?.("building");
-  const storePath = await build(`${opts.root}#layers-${opts.name}-root`);
-  const sizeBytes = await pathClosureSize(storePath);
-  opts.onStatus?.("pushing", sizeBytes);
-  const { uploaded } = await pushPathsToCache(opts.client, opts.repo, [storePath], log);
-  opts.onStatus?.(uploaded > 0 ? "done" : "skipped", sizeBytes);
+  const layer = await loadLayer(opts.root, opts.name);
   const substituter = cacheUrl(opts.repo);
   const ref: ImageRef = { repo: opts.repo, kind: "layer", name: opts.name, tag: opts.tag };
   const versions = versionsFor(opts.catalog, "layer", opts.name);
+
+  let storePath = "";
+  let sizeBytes = 0;
+  let uploaded = 0;
+  if (layer.packages.length > 0) {
+    opts.onStatus?.("building");
+    storePath = await build(`${opts.root}#layers-${opts.name}-root`);
+    const sizeOf = opts.pathClosureSize ?? pathClosureSize;
+    sizeBytes = await sizeOf(storePath);
+    opts.onStatus?.("pushing", sizeBytes);
+    const push = opts.pushStorePaths ?? ((paths: string[]) => pushPathsToCache(opts.client, opts.repo, paths, log));
+    ({ uploaded } = await push([storePath]));
+    opts.onStatus?.(uploaded > 0 ? "done" : "skipped", sizeBytes);
+  } else {
+    opts.onStatus?.("skipped", 0);
+  }
+
   const version: CardVersion = {
     tag: opts.tag,
     publishedAt: new Date().toISOString(),
@@ -248,7 +263,7 @@ export async function publishLayerImage(opts: {
     repo: opts.repo,
     layer,
     tag: opts.tag,
-    storePath,
+    storePath: storePath || undefined,
     cacheUrl: substituter,
     sizeBytes,
     versions: nextVersions,

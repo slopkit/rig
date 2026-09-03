@@ -63,4 +63,57 @@ describe("pull binary cache card", () => {
     expect(result.cacheUrl).toBe("https://cache.test/cache");
     expect(downloads.every((u) => !u.includes("/nars/") && !u.includes("/nar/"))).toBe(true);
   });
+
+  test("pulls a package-less layer card without a storePath", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/layers/unslop@") && url.endsWith("card.json")) {
+        const layerCard: ArtifactCard = {
+          kind: "layer",
+          name: "unslop",
+          tag: "latest",
+          description: "pstack unslop",
+          repo: "https://cache.test",
+          image: "https://cache.test/layers/unslop@latest",
+          avatarUrl: "avatar.png",
+          stack: [],
+          depends: [],
+          layers: [],
+          secrets: [],
+          skills: ["unslop"],
+          mcp: [],
+          sandbox: { networkAllow: 0, writeAllow: 0 },
+          cacheUrl: "https://cache.test/cache",
+          sizeBytes: 0,
+          sizeMiB: 0,
+          pulls: 1,
+          versions: [],
+          publishedAt: new Date().toISOString(),
+          pullCommand: "rig pull",
+        };
+        return new Response(JSON.stringify(layerCard));
+      }
+      return new Response("missing", { status: 404 });
+    }) as typeof fetch;
+
+    const cfg: KitConfig = { registries: {}, repositories: ["https://cache.test"] };
+    const result = await pullImage("unslop@latest", cfg, { kind: "layer" });
+    expect(result.card.name).toBe("unslop");
+    expect(result.storePath).toBeUndefined();
+  });
+
+  test("still rejects an agent card with no storePath", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/agents/alpha@") && url.endsWith("card.json")) {
+        return new Response(JSON.stringify({ ...card("alpha", []), storePath: undefined }));
+      }
+      return new Response("missing", { status: 404 });
+    }) as typeof fetch;
+
+    const cfg: KitConfig = { registries: {}, repositories: ["https://cache.test"] };
+    await expect(pullImage("alpha@1.0.0", cfg, { kind: "agent" })).rejects.toThrow(
+      /has no storePath/,
+    );
+  });
 });

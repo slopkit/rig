@@ -165,6 +165,10 @@
           deepwriter = agentDeepwriter.packages.${system}.default;
           deepwriterOc = agentDeepwriter.packages.${system}.opencode;
           deepwriterRoot = agentDeepwriter.packages.${system}.root;
+          unslopRoot = eng.sessionRootLayer {
+            layerModules = [ kitLayers.unslop ];
+            name = "unslop";
+          };
 
           # Thin root: /bin/bash is a store symlink. Closure is published via
           # nix copy, not copied into $out.
@@ -242,6 +246,17 @@
               [ -e "$ghSkill/.claude/skills/find-skills/skill-ref.json" ] \
                 || [ -e "$ghSkill/.claude/skills/find-skills/SKILL.md" ]
               jq -e '.skills | index("~/skills")' "$ghSkill/opencode.json" >/dev/null
+              touch "$out"
+            '';
+
+          unslop-layer-root-no-shell = pkgs.runCommand "check-unslop-layer-root-no-shell"
+            { root = unslopRoot; }
+            ''
+              set -euo pipefail
+              if [ -e "$root/bin/bash" ] || [ -e "$root/usr/bin/bash" ]; then
+                echo "package-less layer root must not include bash" >&2
+                exit 1
+              fi
               touch "$out"
             '';
 

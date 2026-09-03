@@ -1,11 +1,15 @@
-# session-root.nix — FHS-ish root for bwrap --ro-bind from layer packages.
+# session-root.nix — FHS-ish root for bwrap --ro-bind from the given packages.
 # Called via lib.sessionRootAgent / lib.sessionRootLayer; do not invoke with
 # --argstr root.
 #
 # Uses buildEnv (not buildFHSEnv) so the derivation is a plain store tree with
-# /bin/bash as a store symlink. The closure stays in the Nix store and is
-# published with `nix copy` into the repo binary cache — do not copy store
-# paths into $out (that produced a fat NAR and duplicated shared deps).
+# /bin/bash as a store symlink when bash is in `packages`. The closure stays
+# in the Nix store and is published with `nix copy` — do not copy store paths
+# into $out (that produced a fat NAR and duplicated shared deps).
+#
+# Layer roots are that layer's `packages` only. Agent roots pass the merged
+# stack packages plus session plumbing (bash, coreutils, bwrap, util-linux).
+# A package-less layer is not a bwrap root.
 #
 { pkgs
 , name
@@ -14,18 +18,15 @@
 let
   rootEnv = pkgs.buildEnv {
     name = "${name}-env";
-    paths = packages ++ [
-      pkgs.bashInteractive
-      pkgs.coreutils
-      pkgs.bubblewrap
-      pkgs.util-linux
-    ];
+    paths = packages;
     pathsToLink = [ "/bin" "/usr" "/lib" "/etc" ];
   };
 in
 pkgs.runCommand name { } ''
-  cp -a ${rootEnv}/. "$out/"
-  chmod -R u+w "$out"
+  ${if packages == [] then "" else ''
+    cp -a ${rootEnv}/. "$out/"
+    chmod -R u+w "$out"
+  ''}
   mkdir -p \
     "$out/home/agent" \
     "$out/tmp" \
