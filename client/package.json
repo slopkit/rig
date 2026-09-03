@@ -14,7 +14,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "bun test tests",
-    "prepublishOnly": "tsc -p tsconfig.json"
+    "prepublishOnly": "bun run build"
   },
   "engines": {
     "node": ">=20"

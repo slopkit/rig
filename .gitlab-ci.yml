@@ -85,7 +85,7 @@ publish-npm:
       if [ "$code" = "200" ]; then
         echo "already published ${version}"
       else
-        bun publish
+        bun publish --ignore-scripts
       fi
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
