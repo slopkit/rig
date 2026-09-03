@@ -88,16 +88,17 @@ publish-npm:
           "$CI_SERVER_HOST" "$CI_PROJECT_ID" "$CI_JOB_TOKEN"
         printf '//%s/api/v4/projects/slopkit%%2Frig/packages/npm/:_authToken=%s\n' \
           "$CI_SERVER_HOST" "$CI_JOB_TOKEN"
-        printf 'always-auth=true\n'
       } > "$npmrc"
       version="$(bun -e 'console.log(require("./package.json").version)')"
-      code="$(curl -sS -o /dev/null -w '%{http_code}' \
-        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-        "${registry}@slopkit%2fruntime-client/${version}")"
-      if [ "$code" = "200" ]; then
-        echo "already published ${version}"
+      if out="$(npm publish --ignore-scripts --userconfig "$npmrc" 2>&1)"; then
+        printf '%s\n' "$out"
       else
-        npm publish --ignore-scripts --userconfig "$npmrc"
+        printf '%s\n' "$out"
+        if printf '%s\n' "$out" | grep -q 'cannot publish over the previously published'; then
+          echo "already published ${version}"
+        else
+          exit 1
+        fi
       fi
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
