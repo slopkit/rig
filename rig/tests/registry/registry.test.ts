@@ -101,6 +101,31 @@ baseUrl = "https://layers.example/kit"
     expect(cfg.registries.kit?.oci?.repo).toBe("ghcr.io/example/kit");
     expect(cfg.registries.kit?.layers?.baseUrl).toBe("https://layers.example/kit");
   });
+
+  test("missing file is an empty config", () => {
+    const cfg = loadKitConfig(join(FIXTURE, "missing.toml"));
+    expect(cfg.registries).toEqual({});
+    expect(cfg.repositories).toEqual([]);
+  });
+
+  test("missing file still loads user-global repositories", () => {
+    mkdirSync(join(FIXTURE, "xdg-empty"), { recursive: true });
+    writeFileSync(
+      join(FIXTURE, "xdg-empty", "config.toml"),
+      `repositories = ["https://repo.slopkit.dev"]\n`,
+    );
+    const cfg = loadKitConfig(join(FIXTURE, "missing.toml"));
+    expect(cfg.registries).toEqual({});
+    expect(cfg.repositories).toEqual(["https://repo.slopkit.dev"]);
+  });
+
+  test("empty file is an empty config", () => {
+    const path = join(FIXTURE, "rig.toml");
+    writeToml(path, "");
+    const cfg = loadKitConfig(path);
+    expect(cfg.registries).toEqual({});
+    expect(cfg.repositories).toEqual([]);
+  });
 });
 
 describe("pullLayer", () => {

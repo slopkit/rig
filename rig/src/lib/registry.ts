@@ -115,10 +115,10 @@ export function loadUserRepositories(): string[] {
   return parseRepositoryList(readFileSync(path, "utf8"));
 }
 
-/** Minimal TOML subset for rig.toml registries.*.{nix,oci,layers}.* */
+/** Project rig.toml. Missing or empty file → empty registries; still merges user repositories. */
 export function loadKitConfig(path: string): KitConfig {
   if (!existsSync(path)) {
-    throw new Error(`rig config not found: ${path}`);
+    return { registries: {}, repositories: loadUserRepositories() };
   }
   const text = readFileSync(path, "utf8");
   const cfg = parseKitToml(text);
