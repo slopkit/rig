@@ -24,6 +24,7 @@ stages:
       export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
       export PATH="$BUN_INSTALL/bin:$PATH"
       bun --version
+      bun install --frozen-lockfile
 
 # Single-file `rig` for Agency CI (`RIG_CLI_URL` → generic package).
 publish-cli:
@@ -79,7 +80,6 @@ publish-images:
     - nix
   stage: package
   script:
-    - bun install --frozen-lockfile
     - |
       set -euo pipefail
       umask 077
