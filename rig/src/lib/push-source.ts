@@ -25,11 +25,39 @@ function readText(path: string): string | null {
   return readFileSync(path, "utf8");
 }
 
+function readImportedNix(dir: string): string {
+  const seen = new Set<string>();
+  const chunks: string[] = [];
+  const queue = ["flake.nix", "default.nix"].map((name) => join(dir, name));
+  let hops = 0;
+  while (queue.length > 0 && hops < 8) {
+    const path = resolve(queue.shift() as string);
+    if (seen.has(path)) continue;
+    seen.add(path);
+    const text = readText(path);
+    if (text == null) continue;
+    hops += 1;
+    chunks.push(text);
+    const fromDir = dirname(path);
+    for (const match of text.matchAll(/import\s+(\.\.?\/[^\s;]+)/g)) {
+      const rel = (match[1] ?? "").replace(/['"]/g, "");
+      if (rel) queue.push(resolve(fromDir, rel));
+    }
+  }
+  return chunks.join("\n");
+}
+
+function substituteRole(name: string, text: string): string {
+  if (!name.includes("${role}")) return name;
+  const role = text.match(/\brole\s*=\s*"([^"]+)"/)?.[1];
+  return role ? name.replaceAll("${role}", role) : name;
+}
+
 function nameFromAgentNix(text: string): string | null {
   const kitAgent = text.match(/kitAgent\s*=\s*\{[\s\S]*?name\s*=\s*"([^"]+)"/);
-  if (kitAgent) return kitAgent[1];
+  if (kitAgent) return substituteRole(kitAgent[1], text);
   const agent = text.match(/\bagent\s*=\s*\{[\s\S]*?name\s*=\s*"([^"]+)"/);
-  if (agent) return agent[1];
+  if (agent) return substituteRole(agent[1], text);
   return null;
 }
 
@@ -58,7 +86,7 @@ export function inspectPushDir(dir: string, kitRoot: string): PushSource | null 
 
   const flake = readText(join(dir, "flake.nix"));
   const def = readText(join(dir, "default.nix"));
-  const combined = `${flake ?? ""}\n${def ?? ""}`;
+  const combined = readImportedNix(dir);
 
   let kind: ImageKind | null = kindFromWorkspacePath(kitRoot, dir);
   if (!kind && flake) {

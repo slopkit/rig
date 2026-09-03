@@ -153,4 +153,49 @@ describe("resolvePushImage", () => {
       }),
     ).toThrow(/deepwriter/);
   });
+
+  test("resolves agency-${role} from an imported role-outputs flake", () => {
+    const dir = join(tmpdir(), `kit-push-agency-${process.pid}`);
+    mkdirSync(join(dir, "agents", "scaffolder"), { recursive: true });
+    mkdirSync(join(dir, "layers"), { recursive: true });
+    writeFileSync(
+      join(dir, "agents", "role-outputs.nix"),
+      `{ role, description, nixpkgs, kit }: {
+  kitAgent = {
+    name = "agency-\${role}";
+    inherit description;
+  };
+}
+`,
+    );
+    writeFileSync(
+      join(dir, "agents", "scaffolder", "flake.nix"),
+      `{
+  outputs = { nixpkgs, kit, ... }:
+    import ../role-outputs.nix {
+      inherit nixpkgs kit;
+      role = "scaffolder";
+      description = "size specs";
+    };
+}
+`,
+    );
+    try {
+      expect(
+        resolvePushImage({
+          dest: "repo.slopkit.dev/agency-scaffolder:8020f327",
+          path: "./agents/scaffolder",
+          cwd: dir,
+          kitRoot: dir,
+        }),
+      ).toEqual({
+        repo: "https://repo.slopkit.dev",
+        kind: "agent",
+        name: "agency-scaffolder",
+        tag: "8020f327",
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
