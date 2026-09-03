@@ -29,10 +29,10 @@ stages:
       else
         rm -rf "$BUN_INSTALL"
         curl -fsSL https://bun.sh/install | bash -s bun-v1.4.0
+        bun_bin="$BUN_INSTALL/bin/bun"
+        interp="$(patchelf --print-interpreter "$(command -v nix)")"
+        patchelf --set-interpreter "$interp" --set-rpath "$gcc_lib:$(dirname "$interp")" "$bun_bin"
       fi
-      bun_bin="$BUN_INSTALL/bin/bun"
-      interp="$(patchelf --print-interpreter "$(command -v nix)")"
-      patchelf --set-interpreter "$interp" --set-rpath "$gcc_lib:$(dirname "$interp")" "$bun_bin"
       bun --version
       bun install --frozen-lockfile
 
