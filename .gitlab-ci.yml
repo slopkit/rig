@@ -22,12 +22,17 @@ stages:
       patchelf_bin="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; patchelf')"
       gcc_lib="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; stdenv.cc.cc.lib')/lib"
       export PATH="$unzip_bin/bin:$patchelf_bin/bin:$PATH"
-      curl -fsSL https://bun.sh/install | bash -s bun-v1.4.0
       export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
+      export PATH="$BUN_INSTALL/bin:$PATH"
+      if bun --version 2>/dev/null | grep -qx '1.4.0'; then
+        echo "reusing bun 1.4.0 at $BUN_INSTALL"
+      else
+        rm -rf "$BUN_INSTALL"
+        curl -fsSL https://bun.sh/install | bash -s bun-v1.4.0
+      fi
       bun_bin="$BUN_INSTALL/bin/bun"
       interp="$(patchelf --print-interpreter "$(command -v nix)")"
       patchelf --set-interpreter "$interp" --set-rpath "$gcc_lib:$(dirname "$interp")" "$bun_bin"
-      export PATH="$BUN_INSTALL/bin:$PATH"
       bun --version
       bun install --frozen-lockfile
 
