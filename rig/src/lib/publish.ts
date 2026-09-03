@@ -38,6 +38,12 @@ import {
 import { s3ReadText, s3Write } from "./s3-repo.ts";
 import { loadS3Credentials } from "./secretspec-s3.ts";
 import { s3ClientForRepo } from "./s3-repo.ts";
+import {
+  listAgents,
+  listLayers,
+  type AgentInfo,
+  type LayerInfo,
+} from "./catalog.ts";
 
 export type PublishResult = {
   /** Kit image identity (`https://host/agents/name@tag` or `s3://…/agents/name@tag`). */
@@ -112,6 +118,88 @@ export type PublishOpts = {
   onTransfer?: (state: TransferState) => void;
   nixBuild?: (installable: string) => Promise<string>;
 };
+
+export type PublishAllArgs =
+  | { mode: "one"; image: string }
+  | { mode: "all"; repo: string; tags: string[] };
+
+export function parsePublishArgs(args: string[]): PublishAllArgs {
+  const tags: string[] = [];
+  const rest: string[] = [];
+  let all = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--all") {
+      all = true;
+      continue;
+    }
+    if (arg === "--tag" && args[i + 1]) {
+      tags.push(args[++i]!);
+      continue;
+    }
+    if (arg.startsWith("--tag=") && arg.length > "--tag=".length) {
+      tags.push(arg.slice("--tag=".length));
+      continue;
+    }
+    rest.push(arg);
+  }
+  if (all) {
+    const repo = rest[0];
+    if (!repo) throw new Error("publish --all requires a repository (https://repo.slopkit.dev)");
+    if (rest.length > 1) {
+      throw new Error(`publish --all extra arguments: ${rest.slice(1).join(" ")}`);
+    }
+    return { mode: "all", repo, tags: tags.length > 0 ? tags : ["latest"] };
+  }
+  if (tags.length > 0) throw new Error("publish --tag requires --all");
+  const image = rest[0];
+  if (!image) throw new Error("publish requires an image or --all <repo>");
+  return { mode: "one", image };
+}
+
+/** Layer images first, then agents; each name at every tag. */
+export function catalogPublishImages(
+  repo: string,
+  tags: string[],
+  layers: Array<Pick<LayerInfo, "name">>,
+  agents: Array<Pick<AgentInfo, "name">>,
+): string[] {
+  const base = repo.replace(/\/$/, "");
+  const images: string[] = [];
+  for (const layer of layers) {
+    for (const tag of tags) images.push(`${base}/layers/${layer.name}@${tag}`);
+  }
+  for (const agent of agents) {
+    for (const tag of tags) images.push(`${base}/agents/${agent.name}@${tag}`);
+  }
+  return images;
+}
+
+export type PublishAllDeps = {
+  listLayers?: (root: string) => Promise<LayerInfo[]>;
+  listAgents?: (root: string) => Promise<AgentInfo[]>;
+  publishImage?: (
+    root: string,
+    image: string,
+  ) => Promise<PublishResult>;
+};
+
+export async function publishAll(
+  root: string,
+  repo: string,
+  tags: string[],
+  deps: PublishAllDeps = {},
+): Promise<PublishResult[]> {
+  const layers = await (deps.listLayers ?? listLayers)(root);
+  const agents = await (deps.listAgents ?? listAgents)(root);
+  const images = catalogPublishImages(repo, tags, layers, agents);
+  const publish = deps.publishImage ?? publishImage;
+  const results: PublishResult[] = [];
+  for (const image of images) {
+    results.push(await publish(root, image));
+  }
+  return results;
+}
 
 async function pushPathsToCache(
   client: S3Client,

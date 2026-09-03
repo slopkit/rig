@@ -61,6 +61,33 @@ publish-npm:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
+# Every kitCatalog layer, then every agent, at @latest and @$CI_COMMIT_SHORT_SHA.
+publish-images:
+  tags:
+    - nix
+  stage: package
+  script:
+    - curl -fsSL https://bun.sh/install | bash
+    - export BUN_INSTALL="$HOME/.bun"
+    - export PATH="$BUN_INSTALL/bin:$PATH"
+    - bun --version
+    - bun install --frozen-lockfile
+    - |
+      set -euo pipefail
+      umask 077
+      : "${AWS_ACCESS_KEY_ID:?set AWS_ACCESS_KEY_ID in CI variables}"
+      : "${AWS_SECRET_ACCESS_KEY:?set AWS_SECRET_ACCESS_KEY in CI variables}"
+      {
+        printf 'AWS_ACCESS_KEY_ID=%s\n' "$AWS_ACCESS_KEY_ID"
+        printf 'AWS_SECRET_ACCESS_KEY=%s\n' "$AWS_SECRET_ACCESS_KEY"
+        printf 'AWS_ENDPOINT_URL=%s\n' "${AWS_ENDPOINT_URL:-}"
+        printf 'AWS_REGION=%s\n' "${AWS_REGION:-us-east-1}"
+        printf 'AWS_DEFAULT_REGION=%s\n' "${AWS_DEFAULT_REGION:-${AWS_REGION:-us-east-1}}"
+      } > .env
+    - bun run ./rig/src/index.ts publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
 deploy:
   extends: .push:deploy
   rules:

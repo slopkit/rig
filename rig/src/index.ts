@@ -31,6 +31,8 @@ Usage:
   rig pull <image|ref>         Pull NAR + card (https://…/agents/name@tag or s3://…/name@tag) or layer flake-ref;
                                bare name@tag walks ~/.config/rig/config.toml repositories
   rig publish <image>          Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
+  rig publish --all <repo> [--tag TAG]…
+                               Publish every kitCatalog layer, then every agent, once per tag
   rig card serve [--port N]    Preview repo / agent / layer business cards locally
   rig push <image> [path]      Publish to an image repo or filesystem registry.
                                Image: repo.slopkit.dev/deepthinker:latest
@@ -186,15 +188,23 @@ async function main(): Promise<void> {
       break;
     }
     case "publish": {
-      const image = args[0];
-      if (!image) {
-        console.error("error: publish requires an image (s3://bucket/agents/name@tag)");
+      const { formatPublishLine, parsePublishArgs, publishAll, publishImage } =
+        await import("./lib/publish.ts");
+      let parsed;
+      try {
+        parsed = parsePublishArgs(args);
+      } catch (e) {
+        console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
         process.exit(1);
       }
-      const { formatPublishLine, publishImage } = await import("./lib/publish.ts");
       const { createLiveTransfer } = await import("./lib/transfer-live.ts");
+      if (parsed.mode === "all") {
+        const results = await publishAll(root, parsed.repo, parsed.tags);
+        for (const result of results) console.log(formatPublishLine(result));
+        break;
+      }
       const tui = createLiveTransfer();
-      const result = await publishImage(root, image, undefined, undefined, {
+      const result = await publishImage(root, parsed.image, undefined, undefined, {
         onTransfer: tui.update,
       });
       tui.finish(undefined);
