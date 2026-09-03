@@ -8,16 +8,30 @@ stages:
   - package
   - deploy
 
+# Discworld shell runners have Nix but not unzip. Official bun installer needs unzip.
+.install_bun:
+  before_script:
+    - |
+      set -euo pipefail
+      if ! command -v unzip >/dev/null 2>&1; then
+        if ! command -v nix >/dev/null 2>&1; then
+          echo "ERROR: unzip not found and nix unavailable"
+          exit 1
+        fi
+        export PATH="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; unzip')/bin:$PATH"
+      fi
+      curl -fsSL https://bun.sh/install | bash -s bun-v1.4.0
+      export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
+      export PATH="$BUN_INSTALL/bin:$PATH"
+      bun --version
+
 # Single-file `rig` for Agency CI (`RIG_CLI_URL` → generic package).
 publish-cli:
+  extends: .install_bun
   tags:
     - nix
   stage: package
   script:
-    - curl -fsSL https://bun.sh/install | bash
-    - export BUN_INSTALL="$HOME/.bun"
-    - export PATH="$BUN_INSTALL/bin:$PATH"
-    - bun --version
     - mkdir -p dist
     - bun build --compile --outfile=dist/rig-linux-x64 ./rig/src/index.ts
     - chmod +x dist/rig-linux-x64
@@ -38,14 +52,11 @@ publish-cli:
 
 # Portable supervisor SDK for Agency (`npm i @slopkit/runtime-client`).
 publish-npm:
+  extends: .install_bun
   tags:
     - nix
   stage: package
   script:
-    - curl -fsSL https://bun.sh/install | bash
-    - export BUN_INSTALL="$HOME/.bun"
-    - export PATH="$BUN_INSTALL/bin:$PATH"
-    - bun --version
     - bun test client/tests
     - |
       set -euo pipefail
@@ -63,14 +74,11 @@ publish-npm:
 
 # Every kitCatalog layer, then every agent, at @latest and @$CI_COMMIT_SHORT_SHA.
 publish-images:
+  extends: .install_bun
   tags:
     - nix
   stage: package
   script:
-    - curl -fsSL https://bun.sh/install | bash
-    - export BUN_INSTALL="$HOME/.bun"
-    - export PATH="$BUN_INSTALL/bin:$PATH"
-    - bun --version
     - bun install --frozen-lockfile
     - |
       set -euo pipefail
