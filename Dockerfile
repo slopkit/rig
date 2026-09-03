@@ -22,6 +22,7 @@ WORKDIR /app
 COPY package.json bun.lock ./
 COPY rig/package.json rig/
 COPY runtime/package.json runtime/
+COPY patches ./patches
 RUN bun install --frozen-lockfile
 
 COPY . .
