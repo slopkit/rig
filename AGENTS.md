@@ -343,3 +343,5 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - GitLab project is `gitlab.techtailors.net/slopkit/rig`; this repo replaces the previous relay.
 - Runtime deploy must stay `privileged = true` so bwrap user namespaces work on the relay.
 - Do not bind-mount the runtime container's host bash store path over the dest-store session root; the published root already provides `/bin/bash`.
+- Package-less layers (e.g. unslop) are not bwrap roots and must not include shell; they still merge into agent roots that are.
+- Default session name from an agent image ref is the artifact name (`deepwriter`), not the tag (`latest`).
