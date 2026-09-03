@@ -10,12 +10,42 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  createAttachSink,
   openAttachPty,
   resolveAttachRuntime,
   resolveAttachShell,
   writeAttachPty,
 } from "../src/attach.ts";
 import type { SessionRecord } from "../src/backends/types.ts";
+
+describe("createAttachSink", () => {
+  test("coalesces many PTY writes into one websocket send", async () => {
+    const sent: string[] = [];
+    const sink = createAttachSink((data) => sent.push(Buffer.from(data).toString("utf8")), {
+      delayMs: 8,
+    });
+    sink.write("a");
+    sink.write(new TextEncoder().encode("b"));
+    sink.write("c");
+    expect(sent).toEqual([]);
+    await Bun.sleep(20);
+    expect(sent).toEqual(["abc"]);
+  });
+
+  test("flushes immediately at the size threshold and on flush()", () => {
+    const sent: string[] = [];
+    const sink = createAttachSink((data) => sent.push(Buffer.from(data).toString("utf8")), {
+      delayMs: 60_000,
+      maxBytes: 4,
+    });
+    sink.write("abcd");
+    expect(sent).toEqual(["abcd"]);
+    sink.write("xy");
+    expect(sent).toEqual(["abcd"]);
+    sink.flush();
+    expect(sent).toEqual(["abcd", "xy"]);
+  });
+});
 
 describe("resolveAttachRuntime", () => {
   test("uses materialized packages path and bash from it", async () => {

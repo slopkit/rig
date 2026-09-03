@@ -13,6 +13,77 @@ import type { SessionRecord } from "./backends/types.ts";
 import { bwrapEnterArgs } from "./bwrap.ts";
 import { bytesToUtf8 } from "./bytes.ts";
 
+const encoder = new TextEncoder();
+
+export type AttachSink = {
+  write: (data: string | Uint8Array) => void;
+  flush: () => void;
+};
+
+export type AttachSinkOpts = {
+  /** Hold small PTY reads so one keystroke is one WS frame. */
+  delayMs?: number;
+  /** Flush once buffered output reaches this size. */
+  maxBytes?: number;
+};
+
+const DEFAULT_FLUSH_MS = 8;
+const DEFAULT_FLUSH_BYTES = 16 * 1024;
+
+function toBytes(data: string | Uint8Array): Uint8Array {
+  return typeof data === "string" ? encoder.encode(data) : data;
+}
+
+function concatBytes(chunks: Uint8Array[], total: number): Uint8Array {
+  if (chunks.length === 1) return chunks[0]!;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/** Batch PTY bytes so remote attach does not pay one TLS frame per read. */
+export function createAttachSink(
+  send: (data: Uint8Array) => void,
+  opts: AttachSinkOpts = {},
+): AttachSink {
+  const delayMs = opts.delayMs ?? DEFAULT_FLUSH_MS;
+  const maxBytes = opts.maxBytes ?? DEFAULT_FLUSH_BYTES;
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const flush = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (bytes === 0) return;
+    const payload = concatBytes(chunks, bytes);
+    chunks.length = 0;
+    bytes = 0;
+    send(payload);
+  };
+
+  return {
+    write(data) {
+      const chunk = toBytes(data);
+      if (chunk.byteLength === 0) return;
+      chunks.push(chunk.slice());
+      bytes += chunk.byteLength;
+      if (bytes >= maxBytes) {
+        flush();
+        return;
+      }
+      if (timer === null) timer = setTimeout(flush, delayMs);
+    },
+    flush,
+  };
+}
+
 type WsLike = {
   send: (data: string | ArrayBuffer | Uint8Array) => unknown;
   close: (code?: number, reason?: string) => unknown;
@@ -104,8 +175,18 @@ export function attachInfo(
 }
 
 function sendText(ws: WsLike, text: string | Uint8Array): void {
-  const payload = typeof text === "string" ? text : bytesToUtf8(text);
-  ws.send(payload);
+  ws.send(typeof text === "string" ? text : toBytes(text));
+}
+
+function attachBytes(
+  message: string | Buffer | ArrayBuffer | Uint8Array | unknown,
+): Uint8Array {
+  if (typeof message === "string") return encoder.encode(message);
+  if (message instanceof ArrayBuffer) return new Uint8Array(message);
+  if (ArrayBuffer.isView(message)) {
+    return new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+  }
+  return encoder.encode(bytesToUtf8(message));
 }
 
 /** Spawn an interactive shell in a Bun-native PTY, pipe to the websocket. */
@@ -193,6 +274,13 @@ export async function openAttachPty(
     : shellArgs;
 
   const useNativePty = process.env.RIG_ATTACH_NO_TERMINAL !== "1" && process.env.KIT_ATTACH_NO_TERMINAL !== "1";
+  const sink = createAttachSink((payload) => {
+    try {
+      ws.send(payload);
+    } catch {
+      /* closed */
+    }
+  });
   const proc = Bun.spawn(command, {
     ...(useNativePty
       ? {
@@ -200,11 +288,7 @@ export async function openAttachPty(
             cols: 80,
             rows: 24,
             data(_term: unknown, chunk: Uint8Array) {
-              try {
-                sendText(ws, chunk);
-              } catch {
-                /* closed */
-              }
+              sink.write(chunk);
             },
           },
         }
@@ -222,7 +306,7 @@ export async function openAttachPty(
   });
   procs.set(key, proc);
   ready.set(key, true);
-  sendText(ws, "[rig-runtime] pty ready\r\n");
+  sink.write("[rig-runtime] pty ready\r\n");
 
   const pump = async (stream: ReadableStream<Uint8Array> | null) => {
     if (!stream) return;
@@ -231,13 +315,7 @@ export async function openAttachPty(
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value?.byteLength) {
-          try {
-            sendText(ws, value);
-          } catch {
-            break;
-          }
-        }
+        if (value?.byteLength) sink.write(value);
       }
     } catch {
       /* closed */
@@ -249,7 +327,8 @@ export async function openAttachPty(
   void proc.exited.then(async (code) => {
     await Promise.all([stdoutDone, stderrDone]);
     try {
-      sendText(ws, `\r\n[rig-runtime] shell exited (${code})\r\n`);
+      sink.write(`\r\n[rig-runtime] shell exited (${code})\r\n`);
+      sink.flush();
       ws.close(1000, "shell exited");
     } catch {
       /* already closed */
@@ -279,7 +358,7 @@ export function writeAttachPty(
   const proc = procs.get(key);
   if (!proc || !ready.get(key)) return;
 
-  const data = bytesToUtf8(message);
+  const data = attachBytes(message);
   const term = spawnTerminal(proc);
   if (term) {
     term.write(data);
