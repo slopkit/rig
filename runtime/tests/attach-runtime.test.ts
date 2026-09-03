@@ -46,6 +46,25 @@ describe("createAttachSink", () => {
     sink.flush();
     expect(sent).toEqual(["abcd", "xy"]);
   });
+
+  test("emits Node Buffer so Elysia does not JSON.stringify PTY bytes", () => {
+    // ElysiaWS.send JSON.stringifies any non-Buffer object, including Uint8Array.
+    const elysiaSend = (data: string | Uint8Array): string | Buffer =>
+      Buffer.isBuffer(data)
+        ? data
+        : typeof data === "object"
+          ? JSON.stringify(data)
+          : data;
+    const sent: Array<string | Buffer> = [];
+    const sink = createAttachSink((data) => sent.push(elysiaSend(data)), {
+      delayMs: 60_000,
+    });
+    sink.write("[rig-runtime] pty ready\r\n");
+    sink.flush();
+    expect(sent).toHaveLength(1);
+    expect(Buffer.isBuffer(sent[0])).toBe(true);
+    expect(sent[0]!.toString()).toBe("[rig-runtime] pty ready\r\n");
+  });
 });
 
 describe("resolveAttachRuntime", () => {

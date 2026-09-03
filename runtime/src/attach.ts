@@ -66,7 +66,8 @@ export function createAttachSink(
     const payload = concatBytes(chunks, bytes);
     chunks.length = 0;
     bytes = 0;
-    send(payload);
+    // ElysiaWS.send JSON.stringifies non-Buffer objects, including Uint8Array.
+    send(Buffer.isBuffer(payload) ? payload : Buffer.from(payload));
   };
 
   return {
