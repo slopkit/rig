@@ -49,6 +49,23 @@ publish-cli:
     - ./dist/rig-linux-x64 help
     - |
       set -euo pipefail
+      # `help` does not import secretspec. `publish` with no args does, and
+      # must not die on the NAPI addon before it can parse arguments.
+      set +e
+      out="$(./dist/rig-linux-x64 publish 2>&1)"
+      status=$?
+      set -e
+      printf '%s\n' "$out"
+      if printf '%s\n' "$out" | grep -q 'failed to load the secretspec native addon'; then
+        echo "ERROR: compiled rig is missing the secretspec NAPI addon"
+        exit 1
+      fi
+      if ! printf '%s\n' "$out" | grep -q 'publish requires an image or --all'; then
+        echo "ERROR: compiled rig publish did not reach argument parsing (exit ${status})"
+        exit 1
+      fi
+    - |
+      set -euo pipefail
       for tag in "${CI_COMMIT_SHORT_SHA}" latest; do
         curl --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
           --upload-file dist/rig-linux-x64 \

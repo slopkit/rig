@@ -18,5 +18,8 @@
   },
   "dependencies": {
     "selfsigned": "^5.5.0"
+  },
+  "patchedDependencies": {
+    "secretspec@0.20.0": "patches/secretspec@0.20.0.patch"
   }
 }

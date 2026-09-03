@@ -24,19 +24,23 @@
       "dependencies": {
         "gray-matter": "^4.0.3",
         "secretspec": "^0.20.0",
+        "secretspec-linux-x64-gnu": "0.20.0",
         "smol-toml": "^1.8.0",
         "wait-on": "^9.1.0",
       },
     },
     "runtime": {
       "name": "@slopkit/runtime",
-      "version": "0.3.6",
+      "version": "0.3.7",
       "dependencies": {
         "elysia": "^1.4.30",
         "json-rpc-2.0": "^1.8.0",
         "zod": "^4.5.4",
       },
     },
+  },
+  "patchedDependencies": {
+    "secretspec@0.20.0": "patches/secretspec@0.20.0.patch",
   },
   "packages": {
     "@borewit/text-codec": ["@borewit/text-codec@0.2.2", "", {}, "sha512-DDaRehssg1aNrH4+2hnj1B7vnUGEjU6OIlyRdkMd0aUdIUvKXrJfXsy8LVtXAy7DRvYVluWbMspsRhz2lcW0mQ=="],

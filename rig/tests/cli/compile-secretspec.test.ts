@@ -1,0 +1,37 @@
+import { describe, expect, test } from "bun:test";
+import { chmodSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const ROOT = join(import.meta.dir, "../../..");
+const linuxGnu = process.platform === "linux" && process.arch === "x64";
+
+describe("compiled rig secretspec NAPI", () => {
+  test.skipIf(!linuxGnu)(
+    "single-file binary loads the secretspec addon on publish",
+    () => {
+      const outfile = join(tmpdir(), `rig-napi-${process.pid}-${Date.now()}`);
+      const build = Bun.spawnSync(
+        [
+          "bun",
+          "build",
+          "--compile",
+          `--outfile=${outfile}`,
+          join(ROOT, "rig/src/index.ts"),
+        ],
+        { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
+      );
+      expect(build.exitCode).toBe(0);
+      chmodSync(outfile, 0o755);
+      const run = Bun.spawnSync([outfile, "publish"], {
+        cwd: ROOT,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const text = `${run.stdout}${run.stderr}`;
+      expect(text).not.toContain("failed to load the secretspec native addon");
+      expect(text).toContain("publish requires an image or --all");
+    },
+    120_000,
+  );
+});
