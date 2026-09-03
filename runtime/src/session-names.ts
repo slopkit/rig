@@ -38,15 +38,18 @@ export const SESSION_NAME_SERIES = [
   "zulu",
 ] as const;
 
-/** Last path segment, strip @tag. `deepwriter` / `s3://…/agents/deepwriter@1`. */
+/** Last path segment, strip @tag or :tag. `deepwriter` / `…/agents/deepwriter:latest`. */
 export function imageNameBase(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("image name is empty");
-  const body = trimmed.includes("@")
+  const noAt = trimmed.includes("@")
     ? trimmed.slice(0, trimmed.lastIndexOf("@"))
     : trimmed;
-  const slash = Math.max(body.lastIndexOf("/"), body.lastIndexOf(":"));
-  const leaf = (slash >= 0 ? body.slice(slash + 1) : body).replace(/[^A-Za-z0-9._-]/g, "");
+  const slash = noAt.lastIndexOf("/");
+  let leaf = slash >= 0 ? noAt.slice(slash + 1) : noAt;
+  const colon = leaf.lastIndexOf(":");
+  if (colon >= 0) leaf = leaf.slice(0, colon);
+  leaf = leaf.replace(/[^A-Za-z0-9._-]/g, "");
   if (!leaf) throw new Error(`cannot derive a session name from '${raw}'`);
   return leaf;
 }

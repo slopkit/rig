@@ -13,6 +13,24 @@ describe("imageNameBase", () => {
   test("strips a tag and path", () => {
     expect(imageNameBase("s3://bucket/agents/unslop@0.1.0")).toBe("unslop");
   });
+
+  test("uses the agent name, not a :tag", () => {
+    expect(imageNameBase("repo.slopkit.dev/agents/deepwriter:latest")).toBe(
+      "deepwriter",
+    );
+    expect(
+      imageNameBase("https://repo.slopkit.dev/agents/deepwriter:latest"),
+    ).toBe("deepwriter");
+    expect(
+      imageNameBase("https://repo.slopkit.dev/agents/deepwriter@latest"),
+    ).toBe("deepwriter");
+  });
+
+  test("does not treat a URL port as the name", () => {
+    expect(imageNameBase("https://host:443/agents/deepwriter")).toBe(
+      "deepwriter",
+    );
+  });
 });
 
 describe("allocateSessionName", () => {
