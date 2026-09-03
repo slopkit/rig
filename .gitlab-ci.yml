@@ -62,18 +62,30 @@ publish-npm:
   tags:
     - nix
   stage: package
+  before_script:
+    - !reference [.install_bun, before_script]
+    - |
+      set -euo pipefail
+      export PATH="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; nodejs_26')/bin:$PATH"
+      node -v
+      npm -v
   script:
     - bun test client/tests
     - |
       set -euo pipefail
       cd client
       bun run build
-      echo "@slopkit:registry=${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/" > .npmrc
-      echo "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${CI_JOB_TOKEN}" >> .npmrc
-      if npm view "@slopkit/runtime-client@$(node -p 'require("./package.json").version')" --registry="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/" >/dev/null 2>&1; then
-        echo "already published $(node -p 'require(\"./package.json\").version')"
+      registry="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/"
+      echo "@slopkit:registry=${registry}" > .npmrc
+      echo "${registry}:_authToken=${CI_JOB_TOKEN}" >> .npmrc
+      version="$(bun -e 'console.log(require("./package.json").version)')"
+      code="$(curl -sS -o /dev/null -w '%{http_code}' \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        "${registry}@slopkit%2fruntime-client/${version}")"
+      if [ "$code" = "200" ]; then
+        echo "already published ${version}"
       else
-        npm publish
+        bun publish
       fi
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
