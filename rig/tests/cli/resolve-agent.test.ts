@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { resolveAgentName } from "../../src/lib/resolve-agent.ts";
+import { findCatalogAgent, resolveAgentName } from "../../src/lib/resolve-agent.ts";
 
 const agents = [
   { name: "devops", stack: ["base", "git", "gitlab", "github"] },
@@ -38,5 +38,23 @@ describe("resolveAgentName", () => {
     expect(() => resolveAgentName("nope", agents)).toThrow(
       /unknown agent 'nope'.*deepwriter/,
     );
+  });
+});
+
+describe("findCatalogAgent", () => {
+  const catalog = {
+    scaffolder: { name: "agency-scaffolder", stack: ["flue"] },
+    planner: { name: "agency-planner", stack: ["flue"] },
+    deepwriter: { name: "deepwriter", stack: ["unslop"] },
+  };
+
+  test("looks up by kitAgent.name when the catalog key differs", () => {
+    expect(findCatalogAgent(catalog, "agency-scaffolder").name).toBe(
+      "agency-scaffolder",
+    );
+  });
+
+  test("still looks up by catalog key when it matches .name", () => {
+    expect(findCatalogAgent(catalog, "deepwriter").name).toBe("deepwriter");
   });
 });

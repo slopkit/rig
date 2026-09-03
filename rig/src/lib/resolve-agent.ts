@@ -20,3 +20,20 @@ export function resolveAgentName(raw: string, agents: AgentRef[]): ResolvedAgent
     `unknown agent '${input}'. known agents: ${names.join(", ") || "(none)"}`,
   );
 }
+
+/**
+ * Catalog attr keys are directory names (`scaffolder`); `kitAgent.name` may
+ * differ (`agency-scaffolder`). `rig push host/agency-scaffolder:tag` must
+ * find the record by `.name`, not only by the attr key.
+ */
+export function findCatalogAgent<T extends { name: string }>(
+  agents: Record<string, T>,
+  raw: string,
+): T {
+  const resolved = resolveAgentName(raw, Object.values(agents));
+  const byKey = agents[resolved.name];
+  if (byKey) return byKey;
+  const byName = Object.values(agents).find((agent) => agent.name === resolved.name);
+  if (byName) return byName;
+  throw new Error(`unknown agent '${raw}'`);
+}

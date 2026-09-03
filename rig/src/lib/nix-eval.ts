@@ -8,7 +8,7 @@
 import { $ } from "bun";
 import { join } from "node:path";
 import { resolveNix } from "./nix-bin.ts";
-import { resolveAgentName } from "./resolve-agent.ts";
+import { findCatalogAgent } from "./resolve-agent.ts";
 
 export type NixSkill = {
   name: string;
@@ -148,9 +148,7 @@ export async function evalLayer(root: string, name: string): Promise<NixLayer> {
 
 export async function evalAgent(root: string, name: string): Promise<NixAgent> {
   const catalog = await evalCatalog(root);
-  const resolved = resolveAgentName(name, Object.values(catalog.agents));
-  const summary = catalog.agents[resolved.name];
-  if (!summary) throw new Error(`unknown agent '${name}'`);
+  const summary = findCatalogAgent(catalog.agents, name);
   return {
     ...summary,
     layers: catalog.layers,
