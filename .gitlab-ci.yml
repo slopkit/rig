@@ -8,20 +8,25 @@ stages:
   - package
   - deploy
 
-# Discworld shell runners have Nix but not unzip. Official bun installer needs unzip.
+# Official bun installer on NixOS: unzip to unpack, patchelf so the glibc
+# binary can run (same as Dockerfile). Do not use nixpkgs.bun.
 .install_bun:
   before_script:
     - |
       set -euo pipefail
-      if ! command -v unzip >/dev/null 2>&1; then
-        if ! command -v nix >/dev/null 2>&1; then
-          echo "ERROR: unzip not found and nix unavailable"
-          exit 1
-        fi
-        export PATH="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; unzip')/bin:$PATH"
+      if ! command -v nix >/dev/null 2>&1; then
+        echo "ERROR: nix is required to prepare bun on this runner"
+        exit 1
       fi
+      unzip_bin="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; unzip')"
+      patchelf_bin="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; patchelf')"
+      gcc_lib="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; stdenv.cc.cc.lib')/lib"
+      export PATH="$unzip_bin/bin:$patchelf_bin/bin:$PATH"
       curl -fsSL https://bun.sh/install | bash -s bun-v1.4.0
       export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
+      bun_bin="$BUN_INSTALL/bin/bun"
+      interp="$(patchelf --print-interpreter "$(command -v nix)")"
+      patchelf --set-interpreter "$interp" --set-rpath "$gcc_lib:$(dirname "$interp")" "$bun_bin"
       export PATH="$BUN_INSTALL/bin:$PATH"
       bun --version
       bun install --frozen-lockfile
@@ -62,7 +67,7 @@ publish-npm:
     - |
       set -euo pipefail
       cd client
-      bunx tsc -p tsconfig.json
+      bun run build
       echo "@slopkit:registry=${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/" > .npmrc
       echo "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${CI_JOB_TOKEN}" >> .npmrc
       if npm view "@slopkit/runtime-client@$(node -p 'require("./package.json").version')" --registry="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/" >/dev/null 2>&1; then
