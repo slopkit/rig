@@ -1,0 +1,139 @@
+export type WorkdirSpec =
+  | { kind: "host"; path: string }
+  | { kind: "clone"; url: string; ref?: string }
+  | { kind: "persistent"; name: string };
+
+export type RuntimeSession = {
+  id: string;
+  name?: string;
+  agent: string;
+  status: string;
+  backend?: string;
+};
+
+export type CreateSessionInput = {
+  name?: string;
+  agent: string;
+  backend?: "nix" | "firecracker";
+  work?: { prompt?: string; event?: unknown };
+  workdir?: WorkdirSpec;
+};
+
+export type RuntimeClientOptions = {
+  baseUrl: string;
+  token: string;
+  fetch?: typeof fetch;
+};
+
+export class RuntimeHttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export class RuntimeClient {
+  readonly baseUrl: string;
+  readonly token: string;
+  private readonly fetchFn: typeof fetch;
+
+  constructor(opts: RuntimeClientOptions) {
+    this.baseUrl = opts.baseUrl.replace(/\/$/, "");
+    this.token = opts.token;
+    this.fetchFn = opts.fetch ?? fetch;
+  }
+
+  static fromEnv(
+    env: Record<string, string | undefined>,
+    fetchFn?: typeof fetch,
+  ): RuntimeClient {
+    const baseUrl = env.RIG_RUNTIME_URL ?? "";
+    const token = env.RIG_RUNTIME_TOKEN ?? "";
+    if (!baseUrl || !token) {
+      throw new Error("RIG_RUNTIME_URL and RIG_RUNTIME_TOKEN are required");
+    }
+    return new RuntimeClient({ baseUrl, token, fetch: fetchFn });
+  }
+
+  private async request(path: string, init: RequestInit = {}): Promise<Response> {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", `Bearer ${this.token}`);
+    if (init.body && !headers.has("content-type")) {
+      headers.set("content-type", "application/json");
+    }
+    return this.fetchFn(`${this.baseUrl}${path}`, { ...init, headers });
+  }
+
+  async getByName(name: string): Promise<RuntimeSession | null> {
+    const res = await this.request(`/v1/sessions/by-name/${encodeURIComponent(name)}`);
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      throw new RuntimeHttpError(
+        res.status,
+        `GET session ${name} failed: ${res.status} ${await res.text()}`,
+      );
+    }
+    return (await res.json()) as RuntimeSession;
+  }
+
+  async list(): Promise<RuntimeSession[]> {
+    const res = await this.request("/v1/sessions");
+    if (!res.ok) {
+      throw new RuntimeHttpError(
+        res.status,
+        `list sessions failed: ${res.status} ${await res.text()}`,
+      );
+    }
+    const body = (await res.json()) as { sessions: RuntimeSession[] };
+    return body.sessions ?? [];
+  }
+
+  async create(input: CreateSessionInput): Promise<RuntimeSession> {
+    const res = await this.request("/v1/sessions", {
+      method: "POST",
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      throw new RuntimeHttpError(
+        res.status,
+        `create session failed: ${res.status} ${await res.text()}`,
+      );
+    }
+    return (await res.json()) as RuntimeSession;
+  }
+
+  async prompt(session: RuntimeSession, prompt: string): Promise<void> {
+    const res = await this.request(
+      `/v1/sessions/${encodeURIComponent(session.id)}/acp`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "session/prompt",
+          params: { prompt },
+        }),
+      },
+    );
+    if (!res.ok) {
+      throw new RuntimeHttpError(
+        res.status,
+        `session/prompt failed: ${res.status} ${await res.text()}`,
+      );
+    }
+  }
+
+  async delete(idOrName: string): Promise<void> {
+    const res = await this.request(`/v1/sessions/${encodeURIComponent(idOrName)}`, {
+      method: "DELETE",
+    });
+    if (res.status === 404) return;
+    if (!res.ok) {
+      throw new RuntimeHttpError(
+        res.status,
+        `delete session ${idOrName} failed: ${res.status} ${await res.text()}`,
+      );
+    }
+  }
+}

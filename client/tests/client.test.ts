@@ -1,0 +1,163 @@
+import { describe, expect, test } from "bun:test";
+import {
+  RuntimeClient,
+  RuntimeHttpError,
+} from "../src/index.ts";
+
+type Recorded = {
+  url: string;
+  method: string;
+  auth: string | null;
+  body: unknown;
+};
+
+function mockFetch(
+  handler: (req: Recorded) => { status: number; body?: unknown },
+): { fetch: typeof fetch; calls: Recorded[] } {
+  const calls: Recorded[] = [];
+  const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    const recorded: Recorded = {
+      url: String(input),
+      method: (init?.method ?? "GET").toUpperCase(),
+      auth: headers.get("authorization"),
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : init?.body,
+    };
+    calls.push(recorded);
+    const result = handler(recorded);
+    return new Response(
+      result.body === undefined ? null : JSON.stringify(result.body),
+      {
+        status: result.status,
+        headers: { "content-type": "application/json" },
+      },
+    );
+  }) as typeof fetch;
+  return { fetch: fetchFn, calls };
+}
+
+function client(fetchFn: typeof fetch): RuntimeClient {
+  return new RuntimeClient({
+    baseUrl: "https://runtime.example/",
+    token: "secret",
+    fetch: fetchFn,
+  });
+}
+
+describe("RuntimeClient.fromEnv", () => {
+  test("requires RIG_RUNTIME_URL and RIG_RUNTIME_TOKEN", () => {
+    expect(() => RuntimeClient.fromEnv({})).toThrow(
+      "RIG_RUNTIME_URL and RIG_RUNTIME_TOKEN are required",
+    );
+  });
+});
+
+describe("RuntimeClient", () => {
+  test("getByName returns a session and sends a bearer token", async () => {
+    const { fetch: fetchFn, calls } = mockFetch(() => ({
+      status: 200,
+      body: { id: "s1", name: "agency-1-2-developer", agent: "agency-developer", status: "running" },
+    }));
+    const session = await client(fetchFn).getByName("agency-1-2-developer");
+    expect(session).toEqual({
+      id: "s1",
+      name: "agency-1-2-developer",
+      agent: "agency-developer",
+      status: "running",
+    });
+    expect(calls[0]).toMatchObject({
+      url: "https://runtime.example/v1/sessions/by-name/agency-1-2-developer",
+      method: "GET",
+      auth: "Bearer secret",
+    });
+  });
+
+  test("getByName returns null on 404", async () => {
+    const { fetch: fetchFn } = mockFetch(() => ({ status: 404, body: { error: "not found" } }));
+    expect(await client(fetchFn).getByName("missing")).toBeNull();
+  });
+
+  test("getByName throws RuntimeHttpError on other failures", async () => {
+    const { fetch: fetchFn } = mockFetch(() => ({ status: 503, body: "down" }));
+    try {
+      await client(fetchFn).getByName("x");
+      throw new Error("expected throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(RuntimeHttpError);
+      expect((e as RuntimeHttpError).status).toBe(503);
+    }
+  });
+
+  test("list returns sessions from the collection payload", async () => {
+    const { fetch: fetchFn } = mockFetch(() => ({
+      status: 200,
+      body: { sessions: [{ id: "a", agent: "x", status: "running" }] },
+    }));
+    const sessions = await client(fetchFn).list();
+    expect(sessions).toEqual([{ id: "a", agent: "x", status: "running" }]);
+  });
+
+  test("create posts the session body", async () => {
+    const { fetch: fetchFn, calls } = mockFetch(() => ({
+      status: 201,
+      body: { id: "new", name: "n1", agent: "agency-developer", status: "creating" },
+    }));
+    const created = await client(fetchFn).create({
+      name: "n1",
+      agent: "repo.slopkit.dev/agency-developer:latest",
+      backend: "nix",
+      work: { prompt: "hi", event: { role: "developer" } },
+      workdir: { kind: "clone", url: "https://example.com/repo.git", ref: "main" },
+    });
+    expect(created.id).toBe("new");
+    expect(calls[0]).toMatchObject({
+      url: "https://runtime.example/v1/sessions",
+      method: "POST",
+      body: {
+        name: "n1",
+        agent: "repo.slopkit.dev/agency-developer:latest",
+        backend: "nix",
+        work: { prompt: "hi", event: { role: "developer" } },
+        workdir: { kind: "clone", url: "https://example.com/repo.git", ref: "main" },
+      },
+    });
+  });
+
+  test("prompt posts session/prompt JSON-RPC to the session ACP path", async () => {
+    const { fetch: fetchFn, calls } = mockFetch(() => ({ status: 200, body: { result: "ok" } }));
+    await client(fetchFn).prompt(
+      { id: "abc", agent: "x", status: "running" },
+      "do the work",
+    );
+    expect(calls[0]).toMatchObject({
+      url: "https://runtime.example/v1/sessions/abc/acp",
+      method: "POST",
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "session/prompt",
+        params: { prompt: "do the work" },
+      },
+    });
+  });
+
+  test("delete ignores 404", async () => {
+    const { fetch: fetchFn, calls } = mockFetch(() => ({ status: 404 }));
+    await client(fetchFn).delete("gone");
+    expect(calls[0]).toMatchObject({
+      url: "https://runtime.example/v1/sessions/gone",
+      method: "DELETE",
+    });
+  });
+
+  test("delete throws RuntimeHttpError on other failures", async () => {
+    const { fetch: fetchFn } = mockFetch(() => ({ status: 500, body: "nope" }));
+    try {
+      await client(fetchFn).delete("abc");
+      throw new Error("expected throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(RuntimeHttpError);
+      expect((e as RuntimeHttpError).status).toBe(500);
+    }
+  });
+});

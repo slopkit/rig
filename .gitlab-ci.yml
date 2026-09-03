@@ -5,7 +5,61 @@ include:
       push_root_domain: slopkit.dev
 
 stages:
+  - package
   - deploy
+
+# Single-file `rig` for Agency CI (`RIG_CLI_URL` → generic package).
+publish-cli:
+  tags:
+    - nix
+  stage: package
+  script:
+    - curl -fsSL https://bun.sh/install | bash
+    - export BUN_INSTALL="$HOME/.bun"
+    - export PATH="$BUN_INSTALL/bin:$PATH"
+    - bun --version
+    - mkdir -p dist
+    - bun build --compile --outfile=dist/rig-linux-x64 ./rig/src/index.ts
+    - chmod +x dist/rig-linux-x64
+    - ./dist/rig-linux-x64 help
+    - |
+      set -euo pipefail
+      for tag in "${CI_COMMIT_SHORT_SHA}" latest; do
+        curl --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+          --upload-file dist/rig-linux-x64 \
+          "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/rig-linux-x64"
+      done
+  artifacts:
+    paths:
+      - dist/rig-linux-x64
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Portable supervisor SDK for Agency (`npm i @slopkit/runtime-client`).
+publish-npm:
+  tags:
+    - nix
+  stage: package
+  script:
+    - curl -fsSL https://bun.sh/install | bash
+    - export BUN_INSTALL="$HOME/.bun"
+    - export PATH="$BUN_INSTALL/bin:$PATH"
+    - bun --version
+    - bun test client/tests
+    - |
+      set -euo pipefail
+      cd client
+      bunx tsc -p tsconfig.json
+      echo "@slopkit:registry=${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/" > .npmrc
+      echo "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/:_authToken=${CI_JOB_TOKEN}" >> .npmrc
+      if npm view "@slopkit/runtime-client@$(node -p 'require("./package.json").version')" --registry="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/" >/dev/null 2>&1; then
+        echo "already published $(node -p 'require(\"./package.json\").version')"
+      else
+        npm publish
+      fi
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 deploy:
   extends: .push:deploy

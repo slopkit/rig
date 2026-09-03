@@ -2,10 +2,10 @@
   "name": "slopkit-rig",
   "version": "0.1.0",
   "private": true,
-  "workspaces": ["rig", "runtime"],
+  "workspaces": ["rig", "runtime", "client"],
   "scripts": {
     "rig": "bun run ./rig/src/index.ts",
-    "test": "bun test rig/tests runtime/tests",
+    "test": "bun test rig/tests runtime/tests client/tests",
     "test:rig": "bun test rig/tests",
     "test:nix": "bash ./scripts/test-nix.sh",
     "e2e": "bun run ./scripts/e2e-verify.ts",
