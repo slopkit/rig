@@ -71,7 +71,13 @@ a:hover { text-decoration: underline; }
   margin: 0 auto;
   padding: clamp(1.5rem, 4vw, 3rem) 1.5rem 4rem;
 }
-.site-header { padding: 0 0 clamp(1.5rem, 4vw, 2.5rem); }
+.site-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0 0 clamp(1.5rem, 4vw, 2.5rem);
+}
 .brand {
   display: flex;
   flex-direction: row;
@@ -169,7 +175,7 @@ a:hover { text-decoration: underline; }
   .catalog-row { grid-template-columns: auto 1fr auto; align-items: center; }
 }
 .stop-form { margin: 0; }
-.stop-btn, .save-btn {
+.stop-btn {
   appearance: none;
   font: inherit;
   font-size: 13px;
@@ -184,25 +190,6 @@ a:hover { text-decoration: underline; }
 .stop-btn:disabled {
   cursor: not-allowed;
   opacity: 0.4;
-}
-.save-btn {
-  border-color: color-mix(in srgb, var(--rig-primary) 22%, var(--surface-border));
-  background: color-mix(in srgb, var(--rig-primary) 10%, transparent);
-  color: var(--rig-primary);
-}
-.settings {
-  margin: 0 0 2rem;
-  padding: 1.1rem 1.2rem;
-  border-radius: 1rem;
-  border: 1px solid var(--surface-border);
-  background: var(--surface);
-}
-.settings h3 {
-  margin: 0 0 0.35rem;
-  font-family: var(--font-display);
-  font-size: 1.1rem;
-  font-weight: 700;
-  letter-spacing: -0.03em;
 }
 .token-status { margin: 0 0 0.75rem; font-size: 0.9rem; color: var(--text-muted); }
 .token-form {
@@ -292,6 +279,7 @@ export function renderSummaryPage(
           <p class="logo-tagline">runtime</p>
         </div>
       </div>
+      <vk-button variant="subtle" size="sm" data-open-settings>Settings</vk-button>
     </header>
     <div class="hero">
       <h2 class="hero-title">Sessions on this host</h2>
@@ -301,11 +289,17 @@ export function renderSummaryPage(
       <vk-stat title="Agents" value="${String(sessions.length)}" variant="outlined"></vk-stat>
       <vk-stat title="Version" value="${escapeHtml(RUNTIME_VERSION)}" variant="outlined"></vk-stat>
     </div>
-    ${settingsPanel(tokenState)}
     ${body}
     <footer class="site-footer">rig-runtime ${escapeHtml(RUNTIME_VERSION)}</footer>
   </div>
+  ${settingsPanel(tokenState)}
   <script type="module">import '@slopkit/vk-all.js';</script>
+  <script>
+    const settings = document.getElementById("settings");
+    document.querySelectorAll("[data-open-settings]").forEach((btn) => {
+      btn.addEventListener("click", () => settings?.show());
+    });
+  </script>
 </body>
 </html>
 `;
@@ -339,16 +333,17 @@ function settingsPanel(tokenState: TokenState): string {
       : tokenState === "invalid"
         ? "Token is invalid."
         : "Enter an API token to stop agents.";
-  return `<section class="settings" id="settings">
-    <h3>Settings</h3>
+  const open = tokenState === "invalid" ? " open" : "";
+  return `<vk-modal id="settings"${open}>
+    <span slot="title">Settings</span>
     <p class="token-status">${status}</p>
     <form class="token-form" method="post" action="/settings/token">
       <label for="api-token">API token
         <input id="api-token" type="password" name="token" autocomplete="off" />
       </label>
-      <button type="submit" class="save-btn">Save</button>
+      <vk-button type="submit" variant="primary">Save</vk-button>
     </form>
-  </section>`;
+  </vk-modal>`;
 }
 
 function stopForm(session: SessionSummaryView): string {

@@ -76,6 +76,10 @@ describe("runtime summary page", () => {
     const html = await (
       await appWithStore(store).handle(new Request("http://runtime.test/"))
     ).text();
+    expect(html).toContain('data-open-settings');
+    expect(html).toContain("<vk-modal");
+    expect(html).toContain('id="settings"');
+    expect(html).not.toMatch(/<vk-modal[^>]*\sopen[\s>]/);
     expect(html).toContain('action="/settings/token"');
     expect(html).toContain('name="token"');
     expect(html).toContain('action="/sessions/deepwriter-alpha/stop"');
@@ -148,6 +152,7 @@ describe("runtime summary page", () => {
     ).text();
     expect(html).toContain('class="stop-btn" disabled');
     expect(html).toContain("Token is invalid.");
+    expect(html).toMatch(/<vk-modal[^>]*\sopen[\s>]/);
     expect(html).not.toContain("wrong-token");
   });
 
