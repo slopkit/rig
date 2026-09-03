@@ -307,7 +307,7 @@ Each **harness module** maps them into vendor files (OpenCode plugin, Claude `se
 
 ### Capabilities
 
-`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` + `python311` on `packages` (and documents `languages.python` via `mkIf` in `layers/shell/devenv.nix`).
+`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
 
 ### Remote layers (v1 — core)
 

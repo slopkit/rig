@@ -245,8 +245,12 @@
           } ''
             set -euo pipefail
             [ -e "$root/bin/bash" ] || [ -e "$root/usr/bin/bash" ]
-            [ -e "$root/bin/python3" ] || [ -e "$root/usr/bin/python3" ]
+            # shell layer is bash only — no CPython on the session root.
+            ! [ -e "$root/bin/python3" ]
+            ! [ -e "$root/usr/bin/python3" ]
             [ -e "$root/bin/git" ] || [ -e "$root/usr/bin/git" ]
+            # gitMinimal: symlink target is …-git-minimal-… (not full pkgs.git / git-p4).
+            readlink "$root/bin/git" | grep -q git-minimal
             [ -e "$root/bin/ssh" ] || [ -e "$root/usr/bin/ssh" ]
             [ -e "$root/bin/curl" ] || [ -e "$root/usr/bin/curl" ]
             [ -e "$root/bin/jq" ] || [ -e "$root/usr/bin/jq" ]
@@ -254,6 +258,8 @@
             [ -e "$root/bin/htop" ] || [ -e "$root/usr/bin/htop" ]
             [ -e "$root/bin/grep" ] || [ -e "$root/usr/bin/grep" ]
             [ -e "$root/bin/vi" ] || [ -e "$root/usr/bin/vi" ]
+            # busybox vi only — not pkgs.vim (40+ MiB share/).
+            readlink "$root/bin/vi" | grep -q busybox-vi
             [ -e "$root/bin/nano" ] || [ -e "$root/usr/bin/nano" ]
             [ -e "$root/bin/which" ] || [ -e "$root/usr/bin/which" ]
             [ -e "$root/bin/clear" ] || [ -e "$root/usr/bin/clear" ]

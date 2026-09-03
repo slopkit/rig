@@ -21,6 +21,6 @@
       source = ./AGENTS.md;
       mergeable = true;
     };
-    packages = [ pkgs.git pkgs.openssh ];
+    packages = [ pkgs.gitMinimal pkgs.openssh ];
   };
 }

@@ -18,6 +18,6 @@
       fs.writeAllow = [ "/workspace" ];
     };
 
-    packages = [ pkgs.git ];
+    packages = [ pkgs.gitMinimal ];
   };
 }

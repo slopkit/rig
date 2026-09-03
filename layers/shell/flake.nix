@@ -1,10 +1,10 @@
 {
-  description = "kit layer: shell — bashInteractive + Python demo (packages + mkIf languages)";
+  description = "kit layer: shell — bashInteractive for attach PTY";
   outputs = { self }: {
     kitLayers.shell = import ./default.nix;
     kitLayerMeta.shell = {
       name = "shell";
-      description = "Interactive bash for kit attach; Python via packages + devenv languages.";
+      description = "Interactive bash for kit attach.";
     };
   };
 }
