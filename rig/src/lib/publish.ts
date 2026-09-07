@@ -105,6 +105,26 @@ async function writeCardObjects(
   }
 }
 
+/** Small card.json GET — used to skip unchanged publish without touching the cache. */
+export async function readRemoteCard(
+  client: S3Client,
+  ref: ImageRef,
+): Promise<ArtifactCard | null> {
+  const raw = await s3ReadText(client, `${objectPrefix(ref)}/card.json`);
+  if (!raw) return null;
+  return JSON.parse(raw) as ArtifactCard;
+}
+
+/** True when the remote card already points at the same store path we would publish. */
+export function samePublishedStore(
+  remote: ArtifactCard | null,
+  storePath: string,
+): boolean {
+  if (!remote) return false;
+  if (!storePath) return !remote.storePath;
+  return remote.storePath === storePath;
+}
+
 async function writeRepoHome(client: S3Client, root: string, catalog: RepoCatalog): Promise<void> {
   await s3Write(client, catalogKey(catalog.repo), JSON.stringify(catalog, null, 2), "application/json");
   await s3Write(client, repoIndexKey(catalog.repo), renderRepoHome(catalog), "text/html; charset=utf-8");
@@ -225,10 +245,18 @@ export async function publishLayerImage(opts: {
   evalLayer?: (root: string, name: string) => Promise<NixLayer>;
   pathClosureSize?: (storePath: string) => Promise<number>;
   pushStorePaths?: (storePaths: string[]) => Promise<{ uploaded: number }>;
-}): Promise<{ ref: ImageRef; storePath: string; uploaded: number; card: ArtifactCard }> {
+  readRemoteCard?: (ref: ImageRef) => Promise<ArtifactCard | null>;
+}): Promise<{
+  ref: ImageRef;
+  storePath: string;
+  uploaded: number;
+  card: ArtifactCard;
+  unchanged: boolean;
+}> {
   const log = opts.log ?? defaultPublishLog;
   const build = opts.nixBuild ?? nixBuild;
   const loadLayer = opts.evalLayer ?? evalLayer;
+  const loadRemote = opts.readRemoteCard ?? ((r: ImageRef) => readRemoteCard(opts.client, r));
   log(`layer ${opts.name}: evaluating`);
   const layer = await loadLayer(opts.root, opts.name);
   const substituter = cacheUrl(opts.repo);
@@ -243,6 +271,22 @@ export async function publishLayerImage(opts: {
     storePath = await build(`${opts.root}#layers-${opts.name}-root`);
     const sizeOf = opts.pathClosureSize ?? pathClosureSize;
     sizeBytes = await sizeOf(storePath);
+  }
+
+  const remote = await loadRemote(ref);
+  if (samePublishedStore(remote, storePath)) {
+    log(`layer ${opts.name}: unchanged (${storePath || "no storePath"})`);
+    opts.onStatus?.("skipped", sizeBytes || remote?.sizeBytes || 0);
+    return {
+      ref,
+      storePath,
+      uploaded: 0,
+      card: remote!,
+      unchanged: true,
+    };
+  }
+
+  if (layer.packages.length > 0) {
     opts.onStatus?.("pushing", sizeBytes);
     const push = opts.pushStorePaths ?? ((paths: string[]) => pushPathsToCache(opts.client, opts.repo, paths, log));
     ({ uploaded } = await push([storePath]));
@@ -271,7 +315,7 @@ export async function publishLayerImage(opts: {
   log(`layer ${opts.name}: writing card`);
   await writeCardObjects(opts.client, opts.root, ref, card);
   upsertCatalogEntry(opts.catalog, catalogEntryFromCard(card));
-  return { ref, storePath, uploaded, card };
+  return { ref, storePath, uploaded, card, unchanged: false };
 }
 
 export async function publishImage(
@@ -309,8 +353,10 @@ export async function publishImage(
       onStatus: apply,
       nixBuild: build,
     });
-    log("writing catalog");
-    await writeRepoHome(s3, root, catalog);
+    if (!published.unchanged) {
+      log("writing catalog");
+      await writeRepoHome(s3, root, catalog);
+    }
     return {
       image: formatImageRef(published.ref),
       website: websiteUrl(published.ref),
@@ -353,30 +399,50 @@ export async function publishImage(
     ),
   );
 
-  const rootWork = (async () => {
-    apply("root", "building");
-    const storePath = await build(`${root}#agents-${ref.name}-root`);
-    const sizeBytes = await pathClosureSize(storePath);
-    apply("root", "pushing", sizeBytes);
-    const { uploaded } = await pushPathsToCache(s3, ref.repo, [storePath], log);
-    apply("root", uploaded > 0 ? "done" : "skipped", sizeBytes);
-    return { storePath, sizeBytes, uploaded };
-  })();
-
-  const homeWork = (async () => {
-    apply("home", "building");
-    const materializePath = await build(`${root}#agents-${ref.name}`);
-    apply("home", "pushing");
-    const { uploaded } = await pushPathsToCache(s3, ref.repo, [materializePath], log);
-    apply("home", uploaded > 0 ? "done" : "skipped");
-    return { materializePath, uploaded };
-  })();
-
-  const [layerResults, rootResult, homeResult] = await Promise.all([
+  apply("root", "building");
+  apply("home", "building");
+  const [layerResults, storePath, materializePath] = await Promise.all([
     layerWork,
-    rootWork,
-    homeWork,
+    build(`${root}#agents-${ref.name}-root`),
+    build(`${root}#agents-${ref.name}`),
   ]);
+  const sizeBytes = await pathClosureSize(storePath);
+
+  const remote = await readRemoteCard(s3, ref);
+  if (
+    remote &&
+    remote.storePath === storePath &&
+    remote.materializeStorePath === materializePath
+  ) {
+    log(`agent ${ref.name}: unchanged (${storePath})`);
+    apply("root", "skipped", sizeBytes);
+    apply("home", "skipped");
+    const layersPublished = layerResults
+      .filter((published) => published.uploaded > 0)
+      .map((published) => published.ref.name);
+    const uploaded = layerResults.reduce((sum, published) => sum + published.uploaded, 0);
+    if (layerResults.some((published) => !published.unchanged)) {
+      log("writing catalog");
+      await writeRepoHome(s3, root, catalog);
+    }
+    return {
+      image: formatImageRef(ref),
+      website: websiteUrl(ref),
+      storePath,
+      cacheUrl: substituter,
+      uploaded,
+      layersPublished,
+    };
+  }
+
+  apply("root", "pushing", sizeBytes);
+  apply("home", "pushing");
+  const [rootPush, homePush] = await Promise.all([
+    pushPathsToCache(s3, ref.repo, [storePath], log),
+    pushPathsToCache(s3, ref.repo, [materializePath], log),
+  ]);
+  apply("root", rootPush.uploaded > 0 ? "done" : "skipped", sizeBytes);
+  apply("home", homePush.uploaded > 0 ? "done" : "skipped");
 
   const layerRefs = layerResults.map((published) =>
     layerRef(ref.repo, published.ref.name, ref.tag, published.storePath),
@@ -386,14 +452,14 @@ export async function publishImage(
     .map((published) => published.ref.name);
   const uploaded =
     layerResults.reduce((sum, published) => sum + published.uploaded, 0) +
-    rootResult.uploaded +
-    homeResult.uploaded;
+    rootPush.uploaded +
+    homePush.uploaded;
 
   const versions = versionsFor(catalog, "agent", ref.name);
   const version: CardVersion = {
     tag: ref.tag,
     publishedAt: new Date().toISOString(),
-    sizeBytes: rootResult.sizeBytes,
+    sizeBytes,
     pulls: 0,
   };
   const nextVersions = [version, ...versions.filter((v) => v.tag !== ref.tag)];
@@ -403,10 +469,10 @@ export async function publishImage(
     agent,
     catalog: nixCatalog,
     tag: ref.tag,
-    storePath: rootResult.storePath,
-    materializeStorePath: homeResult.materializePath,
+    storePath,
+    materializeStorePath: materializePath,
     cacheUrl: substituter,
-    sizeBytes: rootResult.sizeBytes,
+    sizeBytes,
     layerRefs,
     versions: nextVersions,
   });
@@ -418,7 +484,7 @@ export async function publishImage(
   return {
     image: formatImageRef(ref),
     website: websiteUrl(ref),
-    storePath: rootResult.storePath,
+    storePath,
     cacheUrl: substituter,
     uploaded,
     layersPublished,
