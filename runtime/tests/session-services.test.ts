@@ -50,6 +50,14 @@ describe("session-services", () => {
     }
   });
 
+  test("waitTcpReady bounds stalled connection attempts", async () => {
+    const startedAt = Date.now();
+    await expect(
+      waitTcpReady("192.0.2.1:9", 50),
+    ).rejects.toThrow("service ready timeout");
+    expect(Date.now() - startedAt).toBeLessThan(500);
+  });
+
   test("startSessionServices spawns command and waits for ready", async () => {
     const root = mkdtempSync(join(tmpdir(), "svc-sess-"));
     const session = makeSession(root);

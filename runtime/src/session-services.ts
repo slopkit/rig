@@ -54,11 +54,20 @@ export async function waitTcpReady(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const ok = await new Promise<boolean>((resolve) => {
-      const socket = connect({ host, port }, () => {
-        socket.end();
-        resolve(true);
-      });
-      socket.on("error", () => resolve(false));
+      let settled = false;
+      const socket = connect({ host, port });
+      const finish = (ready: boolean): void => {
+        if (settled) return;
+        settled = true;
+        socket.removeAllListeners();
+        socket.destroy();
+        resolve(ready);
+      };
+      socket.setTimeout(Math.max(1, deadline - Date.now()), () =>
+        finish(false),
+      );
+      socket.on("connect", () => finish(true));
+      socket.on("error", () => finish(false));
     });
     if (ok) return;
     await Bun.sleep(50);
