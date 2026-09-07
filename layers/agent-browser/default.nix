@@ -1,5 +1,6 @@
 # agent-browser CLI + skills dumped from the installed binary at layer build.
 # Do not ship the skills.sh stub; each build runs `agent-browser skills get`.
+# Chromium lives in the `chromium` layer (depends).
 { lib, pkgs, ... }:
 let
   skillData = "${pkgs.agent-browser}/skill-data";
@@ -38,11 +39,11 @@ in
     enable = lib.mkDefault false;
     description = "agent-browser CLI plus skills extracted from `agent-browser skills get --full`.";
     image = "repo.slopkit.dev/agent-browser:latest";
+    depends = [ "chromium" ];
     secretspec = ./secretspec.toml;
 
     packages = [
       pkgs.agent-browser
-      pkgs.chromium
     ];
 
     skills = map

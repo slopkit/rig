@@ -39,6 +39,7 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(Object.keys(catalog.layers).sort()).toEqual([
       "agent-browser",
       "base",
+      "chromium",
       "deepseek",
       "flue",
       "git",
@@ -49,12 +50,19 @@ describe("nixEval (flake kitCatalog)", () => {
       "shell",
       "unslop",
     ]);
+    expect(catalog.layers["agent-browser"].depends).toEqual(["chromium"]);
     expect(catalog.layers["agent-browser"].skills.some((s) => s.name === "core")).toBe(
       true,
     );
     expect(
       catalog.layers["agent-browser"].packages.some((p) => p.includes("agent-browser")),
     ).toBe(true);
+    expect(
+      catalog.layers["agent-browser"].packages.some((p) => p.includes("chromium")),
+    ).toBe(false);
+    expect(catalog.layers.chromium.packages.some((p) => p.includes("chromium"))).toBe(
+      true,
+    );
     expect(catalog.layers.shell.packages.some((p) => p.includes("bash"))).toBe(true);
     expect(catalog.layers.git.packages.some((p) => p.includes("git"))).toBe(true);
     expect(catalog.layers.deepseek.packages.some((p) => p.includes("opencode"))).toBe(true);

@@ -33,6 +33,7 @@
         unslop = (layerOut ./layers/unslop).kitLayers.unslop;
         deepseek = (layerOut ./layers/deepseek).kitLayers.deepseek;
         flue = (layerOut ./layers/flue).kitLayers.flue;
+        chromium = (layerOut ./layers/chromium).kitLayers.chromium;
         agent-browser = (layerOut ./layers/agent-browser).kitLayers.agent-browser;
       };
 
@@ -47,6 +48,7 @@
         unslop = (layerOut ./layers/unslop).kitLayerMeta.unslop;
         deepseek = (layerOut ./layers/deepseek).kitLayerMeta.deepseek;
         flue = (layerOut ./layers/flue).kitLayerMeta.flue;
+        chromium = (layerOut ./layers/chromium).kitLayerMeta.chromium;
         agent-browser = (layerOut ./layers/agent-browser).kitLayerMeta.agent-browser;
       };
 
@@ -354,11 +356,12 @@
           agent-browser-layer = pkgs.runCommand "check-agent-browser-layer"
             {
               agent = eng.materializeAgent {
-                layerModules = [ kitLayers.agent-browser ];
+                layerModules = [ kitLayers.chromium kitLayers.agent-browser ];
                 agentModule = { ... }: {
                   agent.name = "agent-browser-smoke";
                   agent.description = "agent-browser layer smoke";
                   agent.stack = [ "agent-browser" ];
+                  agent.layers.chromium.enable = true;
                   agent.layers.agent-browser.enable = true;
                 };
               };
