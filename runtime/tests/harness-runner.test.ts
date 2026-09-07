@@ -31,6 +31,20 @@ describe("harness-runner", () => {
       CI_PROJECT_ID: "391",
       CI_MERGE_REQUEST_IID: "1",
     });
+    expect(
+      agencyMrEnvFromWork({
+        event: {
+          projectId: "391",
+          mrIid: 1,
+          projectPath: "slopkit/child-app",
+        },
+      }),
+    ).toEqual({
+      CI_PROJECT_ID: "391",
+      CI_MERGE_REQUEST_IID: "1",
+      CI_PROJECT_PATH: "slopkit/child-app",
+      CI_PROJECT_NAMESPACE: "slopkit",
+    });
     expect(agencyMrEnvFromWork(undefined)).toEqual({});
     expect(agencyMrEnvFromWork({ event: { conversationId: "x" } })).toEqual({});
   });

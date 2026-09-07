@@ -112,6 +112,15 @@ export function agencyMrEnvFromWork(
   } else   if (typeof rec.mrIid === "string" && /^\d+$/.test(rec.mrIid)) {
     out.CI_MERGE_REQUEST_IID = rec.mrIid;
   }
+  if (typeof rec.projectPath === "string" && rec.projectPath.trim()) {
+    const path = rec.projectPath.trim();
+    out.CI_PROJECT_PATH = path;
+    const slash = path.lastIndexOf("/");
+    if (slash > 0) out.CI_PROJECT_NAMESPACE = path.slice(0, slash);
+  }
+  if (typeof rec.namespace === "string" && rec.namespace.trim()) {
+    out.CI_PROJECT_NAMESPACE = rec.namespace.trim();
+  }
   return out;
 }
 
