@@ -6,6 +6,7 @@ import {
   cacheObjectPrefix,
   cacheUrl,
   defaultNixCacheDir,
+  nixCopyFromBinaryCache,
   nixCopyFromCacheArgs,
   nixCopyToBinaryCache,
   nixCopyToCacheArgs,
@@ -144,6 +145,61 @@ describe("nixCopyToBinaryCache", () => {
       expect(ran).toEqual([nixCopyToCacheArgs(dir, [STORE_PATH])]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("nixCopyFromBinaryCache", () => {
+  test("skips nix copy when the dest store already has the path", async () => {
+    const dest = mkdtempSync(join(tmpdir(), "rig-nix-from-hit-"));
+    const ran: string[][] = [];
+    try {
+      const realized = await nixCopyFromBinaryCache(
+        "https://repo.slopkit.dev/cache",
+        dest,
+        STORE_PATH,
+        () => {},
+        {
+          exists: (path) =>
+            path === join(dest, "nix", "store", `${STORE_HASH}-git`),
+          run: async (argv) => {
+            ran.push(argv);
+          },
+        },
+      );
+      expect(realized).toBe(join(dest, "nix", "store", `${STORE_HASH}-git`));
+      expect(ran).toEqual([]);
+    } finally {
+      rmSync(dest, { recursive: true, force: true });
+    }
+  });
+
+  test("invokes nix copy when the dest store is missing the path", async () => {
+    const dest = mkdtempSync(join(tmpdir(), "rig-nix-from-miss-"));
+    const ran: string[][] = [];
+    try {
+      const realized = await nixCopyFromBinaryCache(
+        "https://repo.slopkit.dev/cache",
+        dest,
+        STORE_PATH,
+        () => {},
+        {
+          exists: () => false,
+          run: async (argv) => {
+            ran.push(argv);
+          },
+        },
+      );
+      expect(realized).toBe(join(dest, "nix", "store", `${STORE_HASH}-git`));
+      expect(ran).toEqual([
+        nixCopyFromCacheArgs(
+          "https://repo.slopkit.dev/cache",
+          dest,
+          STORE_PATH,
+        ),
+      ]);
+    } finally {
+      rmSync(dest, { recursive: true, force: true });
     }
   });
 });

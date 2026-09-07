@@ -141,17 +141,36 @@ export async function nixCopyToBinaryCache(
   });
 }
 
-/** Realize `storePath` into `destStoreRoot/nix/store/…`. Returns the realized path. */
+export type NixCopyFromCacheDeps = {
+  run?: (argv: string[]) => Promise<void>;
+  exists?: (path: string) => boolean;
+};
+
+/**
+ * Realize `storePath` into `destStoreRoot/nix/store/…`. Returns the realized path.
+ * Skips `nix copy` when the path is already present — a no-op copy still takes
+ * seconds talking to the remote substituter.
+ */
 export async function nixCopyFromBinaryCache(
   substituter: string,
   destStoreRoot: string,
   storePath: string,
   log: CacheLogger = () => {},
+  deps: NixCopyFromCacheDeps = {},
 ): Promise<string> {
   mkdirSync(destStoreRoot, { recursive: true });
+  const realized = join(destStoreRoot, "nix", "store", basename(storePath));
+  const exists = deps.exists ?? ((path: string) => existsSync(path));
+  if (exists(realized)) {
+    log(
+      `nix copy skipped (${basename(storePath)} already in ${destStoreRoot})`,
+    );
+    return realized;
+  }
   log(`nix copy ${basename(storePath)} ← ${substituter}`);
-  await runNix(nixCopyFromCacheArgs(substituter, destStoreRoot, storePath));
-  return join(destStoreRoot, "nix", "store", basename(storePath));
+  const run = deps.run ?? runNix;
+  await run(nixCopyFromCacheArgs(substituter, destStoreRoot, storePath));
+  return realized;
 }
 
 function walkFiles(dir: string): string[] {
