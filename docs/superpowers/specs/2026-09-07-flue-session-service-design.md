@@ -266,10 +266,9 @@ Relay / Agency webhook dispatch unchanged: still create/prompt named sessions.
 6. Optional: `languages.javascript` options wiring into `packages` + agentModules.
 7. Publish/redeploy; wipe stale sessions; verify kit-* notes on a test MR.
 
-## Open points (resolve in plan)
+## Open points (resolved)
 
-- Exact listen port / bind address and whether bwrap needs `--share-net` already
-  implied by session networking.
-- `start()` sidecar vs full Vite-built Hono entry for `flue-agent-server`.
-- Whether MCP stays separate file or merges into `services.json` in the same PR.
-- Restart vs fail when the Flue service crashes between prompts.
+- Listen: `127.0.0.1:3583` via `FLUE_LISTEN`. Bwrap does not unshare net today, so host→loopback fetch reaches the service.
+- Server shape: Flue `start()` sidecar + Node HTTP (not Vite/Hono deploy) for v1.
+- MCP stays on `mcp.json` in parallel with `services.json` (not merged this change).
+- Crash between prompts: fail the prompt and log (no auto-restart).
