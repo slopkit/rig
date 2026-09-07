@@ -37,8 +37,10 @@ describe("nixEval (flake kitCatalog)", () => {
     clearNixEvalCache();
     const catalog = await evalCatalog(ROOT);
     expect(Object.keys(catalog.layers).sort()).toEqual([
+      "agent-browser",
       "base",
       "deepseek",
+      "flue",
       "git",
       "git-ssh",
       "github",
@@ -47,6 +49,12 @@ describe("nixEval (flake kitCatalog)", () => {
       "shell",
       "unslop",
     ]);
+    expect(catalog.layers["agent-browser"].skills.some((s) => s.name === "core")).toBe(
+      true,
+    );
+    expect(
+      catalog.layers["agent-browser"].packages.some((p) => p.includes("agent-browser")),
+    ).toBe(true);
     expect(catalog.layers.shell.packages.some((p) => p.includes("bash"))).toBe(true);
     expect(catalog.layers.git.packages.some((p) => p.includes("git"))).toBe(true);
     expect(catalog.layers.deepseek.packages.some((p) => p.includes("opencode"))).toBe(true);
@@ -61,7 +69,7 @@ describe("nixEval (flake kitCatalog)", () => {
       "openai-compatible",
     );
     expect(catalog.agents.devops.skills?.some((s) => s.name === "gitlab")).toBe(true);
-    expect(catalog.agents.devops.harnesses).toEqual(["opencode", "claude"]);
+    expect(catalog.agents.devops.harnesses).toEqual(["opencode", "claude", "flue"]);
     expect(catalog.agents.deepwriter.stack).toContain("shell");
     expect(catalog.agents.deepwriter.stack).toContain("unslop");
   });

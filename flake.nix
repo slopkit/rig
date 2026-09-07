@@ -33,6 +33,7 @@
         unslop = (layerOut ./layers/unslop).kitLayers.unslop;
         deepseek = (layerOut ./layers/deepseek).kitLayers.deepseek;
         flue = (layerOut ./layers/flue).kitLayers.flue;
+        agent-browser = (layerOut ./layers/agent-browser).kitLayers.agent-browser;
       };
 
       kitLayerMeta = {
@@ -46,6 +47,7 @@
         unslop = (layerOut ./layers/unslop).kitLayerMeta.unslop;
         deepseek = (layerOut ./layers/deepseek).kitLayerMeta.deepseek;
         flue = (layerOut ./layers/flue).kitLayerMeta.flue;
+        agent-browser = (layerOut ./layers/agent-browser).kitLayerMeta.agent-browser;
       };
 
       agentOut = path: (import (path + "/flake.nix")).outputs {
@@ -346,6 +348,34 @@
               # Models → OpenCode provider (no layer-owned opencode.json).
               jq -e '.provider.deepseek.options.apiKey == "{env:DEEPSEEK_API_KEY}"' "$deepwriter/opencode.json" >/dev/null
               test ! -e "${./layers/deepseek}/opencode.json"
+              touch "$out"
+            '';
+
+          agent-browser-layer = pkgs.runCommand "check-agent-browser-layer"
+            {
+              agent = eng.materializeAgent {
+                layerModules = [ kitLayers.agent-browser ];
+                agentModule = { ... }: {
+                  agent.name = "agent-browser-smoke";
+                  agent.description = "agent-browser layer smoke";
+                  agent.stack = [ "agent-browser" ];
+                  agent.layers.agent-browser.enable = true;
+                };
+              };
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              test ! -e "$agent/skills/agent-browser/SKILL.md"
+              for skill in core dogfood; do
+                [ -f "$agent/skills/$skill/SKILL.md" ]
+                ! grep -q 'discovery stub' "$agent/skills/$skill/SKILL.md"
+                grep -q 'agent-browser' "$agent/skills/$skill/SKILL.md"
+              done
+              grep -q 'AGENT_BROWSER_ALLOWED_DOMAINS' \
+                "$agent/secrets/agent-browser.secretspec.toml"
+              test -x "$(jq -r .path "$agent/runtime.json")/agent-browser"
+              test -x "$(jq -r .path "$agent/runtime.json")/chromium"
               touch "$out"
             '';
 

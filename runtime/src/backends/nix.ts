@@ -66,9 +66,18 @@ export function createNixBackend(
       };
       await startSessionProcesses(session);
       if (spec.work?.prompt) {
-        await enqueueSessionWork(session.id, () =>
+        const result = await enqueueSessionWork(session.id, () =>
           runSessionHarness(session, spec.work),
         );
+        if (result.stopReason === "error") {
+          const clip = result.output.length > 4000
+            ? `${result.output.slice(0, 4000)}…`
+            : result.output;
+          console.error(
+            `[rig-runtime] session ${spec.name ?? spec.id} harness failed ` +
+              `(code ${result.code}): ${clip}`,
+          );
+        }
       }
       return session;
     },
