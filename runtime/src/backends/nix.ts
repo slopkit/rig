@@ -11,6 +11,10 @@ import {
   stopSessionProcesses,
 } from "../session-processes.ts";
 import {
+  startSessionServices,
+  stopSessionServices,
+} from "../session-services.ts";
+import {
   agencySessionSecrets,
   enqueueSessionWork,
   roleFromAgentName,
@@ -104,6 +108,7 @@ export function createNixBackend(
         sandbox,
       };
       await startSessionProcesses(session);
+      await startSessionServices(session);
       if (spec.work?.prompt) {
         runtimeLog(`session ${label} harness enqueue`);
         const result = await enqueueSessionWork(session.id, () =>
@@ -143,6 +148,7 @@ export function createNixBackend(
     },
     async stop(session: SessionRecord): Promise<SessionRecord> {
       await stopSessionProcesses(session);
+      await stopSessionServices(session);
       return { ...session, status: "stopped" };
     },
   };
