@@ -332,9 +332,10 @@ Fetching layers from a **named registry** is required from day one (not deferred
 ## Learned User Preferences
 
 - Pin the slopkit/push deploy catalog component to `@main`, not `@latest`.
-- Keep the `nixos/nix` runtime image and install Bun 1.4 with the official installer; do not switch to Debian or use `nixpkgs.bun`.
+- Keep the `nixos/nix` runtime image and install Bun 1.4 with the official installer; do not switch to Debian or use `nixpkgs.bun`; in CI use `bun` / `bun run`, not `bunx` (the official installer may omit `bunx`).
 - Do not add Authelia/SSO to the runtime hosted website; keep `GET /` public.
 - Put session-root tools (find, htop, grep, vi, nano, which, clear) and CA certs in the base layer and republish; do not work around missing root contents in the supervisor.
+- Keep `gitlab` as the only git remote (`gitlab.techtailors.net/slopkit/rig`); do not re-add Cursor `origin`.
 
 ## Learned Workspace Facts
 
@@ -345,3 +346,4 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - Do not bind-mount the runtime container's host bash store path over the dest-store session root; the published root already provides `/bin/bash`.
 - Package-less layers (e.g. unslop) are not bwrap roots and must not include shell; they still merge into agent roots that are.
 - Default session name from an agent image ref is the artifact name (`deepwriter`), not the tag (`latest`).
+- Runtime image builds must `COPY patches/` before `bun install --frozen-lockfile` because `bun.lock` references patched deps (e.g. `secretspec@0.20.0.patch`).

@@ -35,9 +35,8 @@ import {
   setUnit,
   type TransferState,
 } from "./transfer.ts";
-import { s3ReadText, s3Write } from "./s3-repo.ts";
+import { fetchPublicCatalog, s3ReadText, s3Write, s3ClientForRepo } from "./s3-repo.ts";
 import { loadS3Credentials } from "./secretspec-s3.ts";
-import { s3ClientForRepo } from "./s3-repo.ts";
 import {
   listAgents,
   listLayers,
@@ -71,8 +70,22 @@ export function defaultPublishLog(message: string): void {
   console.error(`rig: ${message}`);
 }
 
-async function loadCatalog(client: S3Client, repo: string): Promise<RepoCatalog> {
-  const raw = await s3ReadText(client, catalogKey(repo));
+export type LoadCatalogOpts = {
+  fetchPublic?: (repo: string) => Promise<string | null>;
+  readText?: (client: S3Client, key: string) => Promise<string | null>;
+};
+
+/** Merge base for repo home / catalog.json. Prefer public HTTPS (Garage website). */
+export async function loadCatalog(
+  client: S3Client,
+  repo: string,
+  opts: LoadCatalogOpts = {},
+): Promise<RepoCatalog> {
+  const fetchPublic = opts.fetchPublic ?? fetchPublicCatalog;
+  const readText = opts.readText ?? s3ReadText;
+  const publicRaw = await fetchPublic(repo);
+  if (publicRaw) return JSON.parse(publicRaw) as RepoCatalog;
+  const raw = await readText(client, catalogKey(repo));
   if (!raw) return emptyCatalog(repo);
   return JSON.parse(raw) as RepoCatalog;
 }
@@ -137,6 +150,11 @@ async function writeRepoHome(client: S3Client, root: string, catalog: RepoCatalo
 export type PublishOpts = {
   onTransfer?: (state: TransferState) => void;
   nixBuild?: (installable: string) => Promise<string>;
+  /** Override catalog load (tests / Garage website HTTPS). */
+  loadCatalog?: (
+    client: S3Client,
+    repo: string,
+  ) => Promise<RepoCatalog>;
 };
 
 export type PublishAllArgs =
@@ -332,7 +350,7 @@ export async function publishImage(
   const creds = client ? null : await loadS3Credentials(root);
   const s3 = client ?? s3ClientForRepo(ref.repo, creds!);
   log(`loading catalog from ${ref.repo}`);
-  const catalog = await loadCatalog(s3, ref.repo);
+  const catalog = await (opts.loadCatalog ?? loadCatalog)(s3, ref.repo);
   const substituter = cacheUrl(ref.repo);
 
   if (ref.kind === "layer") {
