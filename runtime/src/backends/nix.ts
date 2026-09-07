@@ -19,6 +19,7 @@ import {
   enqueueSessionWork,
   roleFromAgentName,
   runSessionHarness,
+  agencyMrEnvFromWork,
 } from "../harness-runner.ts";
 import { runtimeLog } from "../log.ts";
 import { recordSessionTurn, getAcpBridge } from "../acp.ts";
@@ -130,7 +131,12 @@ export function createNixBackend(
       // Session services are the harness in service mode — they need the same
       // secrets a run-mode harness process gets.
       await startSessionServices(session, {
-        env: { ...secrets, CI_PROJECT_DIR: "/home/agent/workdir" },
+        env: {
+          ...secrets,
+          ...agencyMrEnvFromWork(spec.work),
+          CI_PROJECT_DIR: "/home/agent/workdir",
+          CI_API_V4_URL: `https://${secrets.GITLAB_HOST || "gitlab.techtailors.net"}/api/v4`,
+        },
       });
       if (spec.work?.prompt) {
         runtimeLog(`session ${label} harness enqueue`);

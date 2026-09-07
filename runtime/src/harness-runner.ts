@@ -89,6 +89,30 @@ export function agencySessionSecrets(
   return out;
 }
 
+/**
+ * CI-shaped MR vars for Agency tools (`toolContextFromEnv`, memory, etc.).
+ * Taken from session `work.event` that kit-relay sets on create.
+ */
+export function agencyMrEnvFromWork(
+  work: { event?: unknown } | undefined,
+): Record<string, string> {
+  const event = work?.event;
+  if (!event || typeof event !== "object" || event === null) return {};
+  const rec = event as Record<string, unknown>;
+  const out: Record<string, string> = {};
+  if (typeof rec.projectId === "string" && rec.projectId) {
+    out.CI_PROJECT_ID = rec.projectId;
+  } else if (typeof rec.projectId === "number" && Number.isFinite(rec.projectId)) {
+    out.CI_PROJECT_ID = String(rec.projectId);
+  }
+  if (typeof rec.mrIid === "number" && Number.isFinite(rec.mrIid)) {
+    out.CI_MERGE_REQUEST_IID = String(rec.mrIid);
+  } else if (typeof rec.mrIid === "string" && /^\d+$/.test(rec.mrIid)) {
+    out.CI_MERGE_REQUEST_IID = rec.mrIid;
+  }
+  return out;
+}
+
 export function buildHarnessArgv(
   run: string[],
   work: { prompt?: string; event?: unknown } | undefined,
@@ -307,13 +331,18 @@ export async function runSessionHarness(
       `cwd=${session.fs.workdirHostPath} root=${session.fs.rootStorePath}`,
   );
   const secrets = agencySessionSecrets(session.agent, deps.env ?? process.env);
+  const mrEnv = agencyMrEnvFromWork(
+    work?.event !== undefined ? { event: work.event } : session.work,
+  );
   const argv = bwrapEnterArgs({
     ...session.fs,
     command,
     clearEnv: true,
     env: {
       ...secrets,
+      ...mrEnv,
       CI_PROJECT_DIR: "/home/agent/workdir",
+      CI_API_V4_URL: `https://${secrets.GITLAB_HOST || "gitlab.techtailors.net"}/api/v4`,
     },
   });
   const started = Date.now();

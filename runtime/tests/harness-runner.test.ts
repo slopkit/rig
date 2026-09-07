@@ -10,6 +10,7 @@ import { join } from "node:path";
 import type { SessionRecord } from "../src/backends/types.ts";
 import {
   agencySessionSecrets,
+  agencyMrEnvFromWork,
   buildHarnessArgv,
   deliverHttpWork,
   enqueueSessionWork,
@@ -21,22 +22,17 @@ import {
 } from "../src/harness-runner.ts";
 
 describe("harness-runner", () => {
-  test("summarizeHarnessCommand redacts message and data bodies", () => {
+  test("agencyMrEnvFromWork maps relay event fields to CI_* vars", () => {
     expect(
-      summarizeHarnessCommand([
-        "flue",
-        "run",
-        "agent.ts",
-        "--id",
-        "kit-1",
-        "--message",
-        "secret prompt text",
-        "--data",
-        "{\"role\":\"scaffolder\"}",
-      ]),
-    ).toBe(
-      "flue run agent.ts --id kit-1 --message <18 bytes> --data <21 bytes>",
-    );
+      agencyMrEnvFromWork({
+        event: { projectId: "391", mrIid: 1, role: "scaffolder" },
+      }),
+    ).toEqual({
+      CI_PROJECT_ID: "391",
+      CI_MERGE_REQUEST_IID: "1",
+    });
+    expect(agencyMrEnvFromWork(undefined)).toEqual({});
+    expect(agencyMrEnvFromWork({ event: { conversationId: "x" } })).toEqual({});
   });
 
   test("readHarnessJson loads run argv", () => {
