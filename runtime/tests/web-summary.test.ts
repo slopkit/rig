@@ -118,6 +118,17 @@ describe("runtime summary page", () => {
     expect(src).toContain('item.kind === "thought"');
   });
 
+  test("transcript MessageResponse renders markdown with Streamdown", async () => {
+    const src = await Bun.file(
+      new URL(
+        "../web-transcript/src/components/ai-elements/message.tsx",
+        import.meta.url,
+      ),
+    ).text();
+    expect(src).toContain("Streamdown");
+    expect(src).toContain("<Streamdown>{children}</Streamdown>");
+  });
+
   test("GET /transcript CodeBlock uses Shiki", async () => {
     const app = appWithStore();
     const html = await (

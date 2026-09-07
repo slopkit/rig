@@ -46,9 +46,9 @@ export function mergeFrames(frames: LogFrame[]): Item[] {
   for (const frame of frames) {
     if (frame.stream !== "session") continue;
     const kind = frame.kind ?? "other";
-    if (kind === "thought") {
+    if (kind === "thought" || kind === "assistant" || kind === "user") {
       const last = items[items.length - 1];
-      if (last?.kind === "thought") {
+      if (last?.kind === kind) {
         last.text += frame.text;
         continue;
       }

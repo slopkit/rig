@@ -334,7 +334,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - Pin the slopkit/push deploy catalog component to `@main`, not `@latest`.
 - Keep the `nixos/nix` runtime image and install Bun 1.4 with the official installer; do not switch to Debian or use `nixpkgs.bun`; in CI use `bun` / `bun run`, not `bunx` (the official installer may omit `bunx`).
 - Do not add Authelia/SSO to the runtime hosted website; keep `GET /` public.
-- Session list has a Logs button to `/sessions/:name` with Session (ACP) and Process (stdout/stderr) tabs streamed over `/v1/sessions/:id/logs/ws` (cookie or bearer); warm-service stdio is teed into an in-memory ring buffer.
+- Session list has a Logs button to `/sessions/:name` with Session (ACP) and Process (stdout/stderr) tabs streamed over `/v1/sessions/:id/logs/ws` (cookie or bearer); Session tab is a same-origin iframe (`/transcript`) using native AI Elements Conversation / Message / Tool / Reasoning / Shiki CodeBlock (do not skip Shiki); warm-service stdio is teed into an in-memory ring buffer.
 - Put session-root tools (find, htop, grep, vi, nano, which, clear) and CA certs in the base layer and republish; do not work around missing root contents in the supervisor.
 - Keep `gitlab` as the only git remote (`gitlab.techtailors.net/slopkit/rig`); do not re-add Cursor `origin`.
 - On publish, skip cache upload and card rewrite when remote `card.json` `storePath` matches the local build (package-less: skip when the remote card already exists); do not rewrite third-party entries off the repo home page.
@@ -357,3 +357,4 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - `repo.slopkit.dev` is a Garage website bucket (nix-configs); `loadCatalog` must prefer anonymous HTTPS `catalog.json` before S3 so publish does not wipe foreign home-page entries.
 - `chromium` is a standalone kit layer; `agent-browser` depends on it rather than bundling Chromium itself.
 - Flue `/v1/prompt` maps conversation-stream chunks onto ACP `updates` (thought, tool_call, tool_call_update, assistant text). The harness runner forwards a generic `updates` array and stays Flue-blind; ACP pushes those instead of dumping `{ output }` when the array is non-empty.
+- Session create skips `nix copy` when the agent store path already exists on the runtime PVC; first create after a republish (new hash) still pulls.

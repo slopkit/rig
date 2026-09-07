@@ -62,4 +62,24 @@ describe("mergeFrames", () => {
     });
     expect(items[1]?.kind).toBe("assistant");
   });
+
+  test("concatenates consecutive assistant chunks into one Message", () => {
+    const items = mergeFrames([
+      { stream: "session", kind: "assistant", text: "Round " },
+      { stream: "session", kind: "assistant", text: "1" },
+      { stream: "session", kind: "assistant", text: " complete." },
+      {
+        stream: "session",
+        kind: "tool",
+        text: "[comment] output-available",
+        tool: { id: "c1", name: "comment", state: "output-available" },
+      },
+      { stream: "session", kind: "assistant", text: "Stopped here." },
+    ]);
+    expect(items.map((item) => ({ kind: item.kind, text: item.text }))).toEqual([
+      { kind: "assistant", text: "Round 1 complete." },
+      { kind: "tool", text: "[comment] output-available" },
+      { kind: "assistant", text: "Stopped here." },
+    ]);
+  });
 });

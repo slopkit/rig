@@ -3,6 +3,7 @@
 import { cn } from "@/lib/utils";
 import type { UIMessage } from "ai";
 import type { HTMLAttributes } from "react";
+import { Streamdown } from "streamdown";
 
 export type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: UIMessage["role"];
@@ -39,17 +40,25 @@ export const MessageContent = ({
   </div>
 );
 
-export type MessageResponseProps = HTMLAttributes<HTMLDivElement>;
+export type MessageResponseProps = Omit<
+  HTMLAttributes<HTMLDivElement>,
+  "children"
+> & {
+  children: string;
+};
 
 export const MessageResponse = ({
   className,
+  children,
   ...props
 }: MessageResponseProps) => (
   <div
     className={cn(
-      "size-full whitespace-pre-wrap [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+      "size-full [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
       className,
     )}
     {...props}
-  />
+  >
+    <Streamdown>{children}</Streamdown>
+  </div>
 );
