@@ -1,11 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionRecord } from "../src/backends/types.ts";
 import {
   agencySessionSecrets,
   buildHarnessArgv,
+  ensureHomeNodeModules,
   enqueueSessionWork,
   readHarnessJson,
   roleFromAgentName,
@@ -14,6 +22,20 @@ import {
 } from "../src/harness-runner.ts";
 
 describe("harness-runner", () => {
+  test("ensureHomeNodeModules links @flue and @slopkit", () => {
+    const home = mkdtempSync(join(tmpdir(), "home-nm-"));
+    ensureHomeNodeModules(home);
+    expect(lstatSync(join(home, "node_modules", "@flue")).isSymbolicLink()).toBe(
+      true,
+    );
+    expect(readlinkSync(join(home, "node_modules", "@flue"))).toBe(
+      "/lib/node_modules/@slopkit/agency/node_modules/@flue",
+    );
+    expect(readlinkSync(join(home, "node_modules", "@slopkit"))).toBe(
+      "/lib/node_modules/@slopkit",
+    );
+  });
+
   test("summarizeHarnessCommand redacts message and data bodies", () => {
     expect(
       summarizeHarnessCommand([
