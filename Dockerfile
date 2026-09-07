@@ -22,10 +22,12 @@ WORKDIR /app
 COPY package.json bun.lock ./
 COPY rig/package.json rig/
 COPY runtime/package.json runtime/
+COPY runtime/web-transcript/package.json runtime/web-transcript/
 COPY patches ./patches
 RUN bun install --frozen-lockfile
 
 COPY . .
+RUN bun run build:transcript
 
 ENV RIG_RUNTIME_PLAIN=1 \
     RIG_RUNTIME_PORT=80 \

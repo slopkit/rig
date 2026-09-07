@@ -126,6 +126,28 @@ describe("ACP bridge", () => {
     expect(logs.backlog("sess-1", "session").map((f) => f.text)).toEqual([
       "› hello",
     ]);
+    expect(logs.backlog("sess-1", "session")[0]?.kind).toBe("user");
+  });
+
+  test("pushUpdate stores tool_call as a structured session part", async () => {
+    const { createSessionLogStore } = await import("../src/session-logs.ts");
+    const logs = createSessionLogStore();
+    const bridge = createAcpBridge({ logs });
+    bridge.pushUpdate("sess-1", {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_1",
+      title: "Read file",
+      status: "in_progress",
+      rawInput: { path: "/tmp/x" },
+    });
+    const frame = logs.backlog("sess-1", "session")[0];
+    expect(frame?.kind).toBe("tool");
+    expect(frame?.tool).toMatchObject({
+      id: "call_1",
+      name: "Read file",
+      state: "input-available",
+      input: { path: "/tmp/x" },
+    });
   });
 
   test("recordSessionTurn stores real output and skips the ready stub on load", async () => {

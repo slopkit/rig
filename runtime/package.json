@@ -1,11 +1,12 @@
 {
   "name": "@slopkit/runtime",
-  "version": "0.3.20",
+  "version": "0.3.21",
   "private": true,
   "type": "module",
   "scripts": {
     "start": "bun run ./src/server.ts",
-    "test": "bun test"
+    "test": "bun test",
+    "build:transcript": "bun run --cwd web-transcript build"
   },
   "dependencies": {
     "elysia": "^1.4.30",

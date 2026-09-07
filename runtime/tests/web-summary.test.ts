@@ -94,6 +94,43 @@ describe("runtime summary page", () => {
     expect(html).toContain('data-tab="process"');
     expect(html).toContain("/v1/sessions/");
     expect(html).toContain("/logs/ws");
+    expect(html).toMatch(/<iframe[^>]+src="\/transcript\?/);
+    expect(html).toContain('id="pane-session"');
+    expect(html).toContain("<pre id=\"pane-process\"");
+  });
+
+  test("GET /transcript serves the Elements session UI", async () => {
+    const res = await appWithStore().handle(
+      new Request("http://runtime.test/transcript"),
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('id="root"');
+    expect(html).toContain("/transcript/assets/");
+  });
+
+  test("transcript App renders thought chunks with Elements Reasoning", async () => {
+    const src = await Bun.file(
+      new URL("../web-transcript/src/App.tsx", import.meta.url),
+    ).text();
+    expect(src).toContain("ReasoningContent");
+    expect(src).toContain("ReasoningTrigger");
+    expect(src).toContain('item.kind === "thought"');
+  });
+
+  test("GET /transcript CodeBlock uses Shiki", async () => {
+    const app = appWithStore();
+    const html = await (
+      await app.handle(new Request("http://runtime.test/transcript"))
+    ).text();
+    const jsPath = html.match(/src="(\/transcript\/assets\/[^"]+\.js)"/)?.[1];
+    expect(jsPath).toBeTruthy();
+    const js = await (
+      await app.handle(new Request(`http://runtime.test${jsPath}`))
+    ).text();
+    expect(js).toContain("github-dark");
+    expect(js).toContain("github-light");
+    expect(js).toMatch(/shiki\/wasm|wasm-/);
   });
 
   test("GET /sessions/:name is 404 for unknown sessions", async () => {

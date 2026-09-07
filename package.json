@@ -2,9 +2,10 @@
   "name": "slopkit-rig",
   "version": "0.1.0",
   "private": true,
-  "workspaces": ["rig", "runtime", "client"],
+  "workspaces": ["rig", "runtime", "runtime/web-transcript", "client"],
   "scripts": {
     "rig": "bun run ./rig/src/index.ts",
+    "build:transcript": "bun run --cwd runtime/web-transcript build",
     "test": "bun test rig/tests runtime/tests client/tests",
     "test:rig": "bun test rig/tests",
     "test:nix": "bash ./scripts/test-nix.sh",

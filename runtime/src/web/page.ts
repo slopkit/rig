@@ -405,8 +405,13 @@ const DETAIL_CSS = `
   color: var(--text);
 }
 .log-pane.active { display: block; }
+iframe.log-pane {
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--surface-border);
+  background: #0e1016;
+}
 .log-line-err { color: #fca5a5; }
-.log-line-in { color: #a3e635; }
 .stream-status { margin: 0.5rem 0 0; font-size: 0.85rem; color: var(--text-muted); }
 `;
 
@@ -461,7 +466,14 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
       <button type="button" class="tab-btn" role="tab" data-tab="session" aria-selected="true">Session</button>
       <button type="button" class="tab-btn" role="tab" data-tab="process" aria-selected="false">Process</button>
     </div>
-    <pre id="pane-session" class="log-pane active" role="tabpanel" data-stream="session"></pre>
+    <iframe
+      id="pane-session"
+      class="log-pane active"
+      role="tabpanel"
+      data-stream="session"
+      title="Session"
+      src="/transcript?ws=${encodeURIComponent(view.logsWsPath)}"
+    ></iframe>
     <pre id="pane-process" class="log-pane" role="tabpanel" data-stream="process"></pre>
     <p class="stream-status" id="stream-status">${escapeHtml(authHint)}</p>
     <footer class="site-footer">rig-runtime ${escapeHtml(RUNTIME_VERSION)}</footer>
@@ -484,24 +496,16 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
         });
       });
     });
-    const panes = {
-      session: document.getElementById("pane-session"),
-      process: document.getElementById("pane-process"),
-    };
+    const processPane = document.getElementById("pane-process");
     const statusEl = document.getElementById("stream-status");
     const wsPath = ${JSON.stringify(view.logsWsPath)};
-    function appendFrame(frame) {
-      const pane = panes[frame.stream];
-      if (!pane) return;
+    function appendProcess(frame) {
+      if (!processPane || frame.stream !== "process") return;
       const line = document.createElement("span");
-      if (frame.stream === "process" && frame.channel === "stderr") {
-        line.className = "log-line-err";
-      } else if (frame.stream === "session" && typeof frame.text === "string" && frame.text.startsWith("› ")) {
-        line.className = "log-line-in";
-      }
+      if (frame.channel === "stderr") line.className = "log-line-err";
       line.textContent = frame.text;
-      pane.appendChild(line);
-      pane.scrollTop = pane.scrollHeight;
+      processPane.appendChild(line);
+      processPane.scrollTop = processPane.scrollHeight;
     }
     function connect() {
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -513,9 +517,9 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }
         if (msg.type === "backlog" && Array.isArray(msg.frames)) {
-          for (const frame of msg.frames) appendFrame(frame);
+          for (const frame of msg.frames) appendProcess(frame);
         } else if (msg.type === "frame") {
-          appendFrame(msg);
+          appendProcess(msg);
         }
       };
     }

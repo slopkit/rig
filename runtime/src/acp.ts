@@ -18,6 +18,7 @@ import {
   getSessionLogStore,
   type SessionLogStore,
 } from "./session-logs.ts";
+import { sessionPartFromAcp } from "./session-part.ts";
 
 export type RunHarnessFn = (
   session: SessionRecord,
@@ -103,10 +104,13 @@ export function createAcpBridge(opts?: { logs?: SessionLogStore }): AcpBridge {
       const nextHistory = history.get(sessionId) ?? [];
       nextHistory.push(item);
       history.set(sessionId, nextHistory);
+      const part = sessionPartFromAcp(update);
       logs.append(sessionId, {
         stream: "session",
         text: formatAcpUpdateForLog(update),
         at: item.at,
+        kind: part.kind,
+        ...(part.tool ? { tool: part.tool } : {}),
       });
     },
     drainUpdates(sessionId) {

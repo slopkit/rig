@@ -1,5 +1,11 @@
 /** Per-session ring buffers for ACP (session) and process stdout/stderr. */
 
+import {
+  sessionPartFromAcp,
+  type SessionPartKind,
+  type SessionToolPart,
+} from "./session-part.ts";
+
 export type LogStream = "session" | "process";
 export type ProcessChannel = "stdout" | "stderr";
 
@@ -9,6 +15,8 @@ export type LogFrame = {
   channel?: ProcessChannel;
   text: string;
   at: string;
+  kind?: SessionPartKind;
+  tool?: SessionToolPart;
 };
 
 export type SessionLogStore = {
@@ -19,6 +27,8 @@ export type SessionLogStore = {
       channel?: ProcessChannel;
       text: string;
       at?: string;
+      kind?: SessionPartKind;
+      tool?: SessionToolPart;
     },
   ): LogFrame;
   backlog(sessionId: string, stream?: LogStream): LogFrame[];
@@ -66,6 +76,8 @@ export function createSessionLogStore(
         ...(frame.channel ? { channel: frame.channel } : {}),
         text: frame.text,
         at: frame.at ?? new Date().toISOString(),
+        ...(frame.kind ? { kind: frame.kind } : {}),
+        ...(frame.tool ? { tool: frame.tool } : {}),
       };
       const b = bucket(sessionId);
       b.frames.push(item);
@@ -112,21 +124,5 @@ export function setSessionLogStore(store: SessionLogStore): void {
 
 /** Format an ACP update for the Session tab. */
 export function formatAcpUpdateForLog(update: unknown): string {
-  if (!update || typeof update !== "object") {
-    return String(update ?? "");
-  }
-  const rec = update as {
-    sessionUpdate?: unknown;
-    content?: { type?: unknown; text?: unknown };
-  };
-  const kind = typeof rec.sessionUpdate === "string"
-    ? rec.sessionUpdate
-    : "update";
-  const text =
-    rec.content && typeof rec.content.text === "string"
-      ? rec.content.text
-      : JSON.stringify(update);
-  if (kind === "user_message_chunk") return `› ${text}`;
-  if (kind === "agent_message_chunk") return text;
-  return `[${kind}] ${text}`;
+  return sessionPartFromAcp(update).text;
 }

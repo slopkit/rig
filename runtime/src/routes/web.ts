@@ -13,6 +13,10 @@ import {
   tokenCookieHeader,
 } from "../web/token-cookie.ts";
 import type { TokenState } from "../web/page.ts";
+import {
+  transcriptAssetPath,
+  transcriptContentType,
+} from "../web/transcript-static.ts";
 
 /** Public HTML summary of sessions on this supervisor. */
 export function webRoutes(deps: RuntimeDeps) {
@@ -63,6 +67,11 @@ export function webRoutes(deps: RuntimeDeps) {
       set.headers.location = "/";
       return "";
     })
+    .get("/transcript", ({ set }) => serveTranscript("/transcript/", set))
+    .get("/transcript/", ({ set }) => serveTranscript("/transcript/", set))
+    .get("/transcript/*", ({ request, set }) =>
+      serveTranscript(new URL(request.url).pathname, set),
+    )
     .get("/avatars/:file", ({ params, set }) => {
       const name = params.file.replace(/\.svg$/i, "");
       const avatar = generatedAvatar(name);
@@ -73,6 +82,19 @@ export function webRoutes(deps: RuntimeDeps) {
       set.headers["content-type"] = avatar.type;
       return avatar.body;
     });
+}
+
+function serveTranscript(
+  urlPath: string,
+  set: { status?: number | string; headers: Record<string, string> },
+) {
+  const file = transcriptAssetPath(urlPath);
+  if (!file) {
+    set.status = 404;
+    return { error: "transcript ui not built" };
+  }
+  set.headers["content-type"] = transcriptContentType(file);
+  return Bun.file(file);
 }
 
 function tokenStateFromRequest(request: Request, expected: string): TokenState {

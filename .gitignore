@@ -13,6 +13,7 @@ agent-tools/
 .kit-push.json
 .kit/tools/
 node_modules/
+runtime/web-transcript/dist/
 .pre-commit-config.yaml
 *.qcow2
 result
