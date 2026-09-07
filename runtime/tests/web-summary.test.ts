@@ -70,6 +70,39 @@ describe("runtime summary page", () => {
     expect(html).not.toContain("No agents running");
   });
 
+  test("GET / offers a Logs button linking to the session details page", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const html = await (
+      await appWithStore(store).handle(new Request("http://runtime.test/"))
+    ).text();
+    expect(html).toContain('href="/sessions/deepwriter-alpha"');
+    expect(html).toMatch(/class="[^"]*logs-btn[^"]*"/);
+    expect(html).toContain(">Logs<");
+  });
+
+  test("GET /sessions/:name renders Session and Process tabs", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const res = await appWithStore(store).handle(
+      new Request("http://runtime.test/sessions/deepwriter-alpha"),
+    );
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("deepwriter-alpha");
+    expect(html).toContain('data-tab="session"');
+    expect(html).toContain('data-tab="process"');
+    expect(html).toContain("/v1/sessions/");
+    expect(html).toContain("/logs/ws");
+  });
+
+  test("GET /sessions/:name is 404 for unknown sessions", async () => {
+    const res = await appWithStore().handle(
+      new Request("http://runtime.test/sessions/missing"),
+    );
+    expect(res.status).toBe(404);
+  });
+
   test("GET / shows settings and a disabled Stop button without a token", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });

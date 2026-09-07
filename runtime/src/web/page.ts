@@ -191,6 +191,22 @@ a:hover { text-decoration: underline; }
   cursor: not-allowed;
   opacity: 0.4;
 }
+.logs-btn {
+  appearance: none;
+  display: inline-block;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--rig-primary) 35%, var(--surface-border));
+  background: color-mix(in srgb, var(--rig-primary) 10%, transparent);
+  color: var(--rig-primary);
+  text-decoration: none;
+  cursor: pointer;
+}
+.logs-btn:hover { text-decoration: none; filter: brightness(1.08); }
+.aside-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; justify-content: flex-end; }
 .token-status { margin: 0 0 0.75rem; font-size: 0.9rem; color: var(--text-muted); }
 .token-form {
   display: flex;
@@ -321,7 +337,10 @@ function sessionRow(session: SessionSummaryView): string {
     </div>
     <div class="catalog-aside">
       <span class="chip${session.status === "creating" ? " chip-creating" : ""}">${escapeHtml(session.status)}</span>
-      ${session.canStop ? stopForm(session) : ""}
+      <div class="aside-actions">
+        <a class="logs-btn" href="/sessions/${encodeURIComponent(session.name)}">Logs</a>
+        ${session.canStop ? stopForm(session) : ""}
+      </div>
     </div>
   </li>`;
 }
@@ -351,6 +370,160 @@ function stopForm(session: SessionSummaryView): string {
   return `<form class="stop-form" method="post" action="/sessions/${encodeURIComponent(session.name)}/stop">
       <button type="submit" class="stop-btn"${disabled}>Stop</button>
     </form>`;
+}
+
+export type SessionDetailView = {
+  name: string;
+  id: string;
+  status: string;
+  agent: string;
+  avatarSrc: string;
+  imageHtml: string;
+  uptime: string;
+  logsWsPath: string;
+  tokenState: TokenState;
+};
+
+const DETAIL_CSS = `
+.back-link { font-size: 0.9rem; color: var(--text-muted); }
+.tabs { display: flex; gap: 0.5rem; margin: 1.25rem 0 0.75rem; }
+.tab-btn {
+  appearance: none; font: inherit; font-size: 0.9rem; font-weight: 600;
+  padding: 0.45rem 0.9rem; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--surface-border); background: transparent; color: var(--text-muted);
+}
+.tab-btn[aria-selected="true"] {
+  border-color: color-mix(in srgb, var(--rig-primary) 40%, var(--surface-border));
+  background: color-mix(in srgb, var(--rig-primary) 12%, transparent);
+  color: var(--rig-primary);
+}
+.log-pane {
+  display: none; margin: 0; padding: 1rem 1.1rem; min-height: 22rem; max-height: 70vh;
+  overflow: auto; border-radius: 1rem; border: 1px solid var(--surface-border);
+  background: #0e1016; font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 0.8rem; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+  color: var(--text);
+}
+.log-pane.active { display: block; }
+.log-line-err { color: #fca5a5; }
+.log-line-in { color: #a3e635; }
+.stream-status { margin: 0.5rem 0 0; font-size: 0.85rem; color: var(--text-muted); }
+`;
+
+export function renderSessionDetailPage(view: SessionDetailView): string {
+  const authHint =
+    view.tokenState === "valid"
+      ? "Streaming live."
+      : "Set an API token in Settings to stream logs.";
+  return `<!DOCTYPE html>
+<html lang="en" data-vk-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${escapeHtml(view.name)} — SlopKit Rig</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Geist+Mono:wght@400..600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://ui.slopkit.dev/slopkit-ui.css" />
+  <script type="importmap">{"imports":{"@slopkit/":"https://ui.slopkit.dev/"}}</script>
+  <style>${CSS}${DETAIL_CSS}</style>
+</head>
+<body>
+  <div class="page-shell">
+    <header class="site-header">
+      <div class="brand">
+        ${SK_MARK}
+        <div class="brand-text">
+          <h1 class="logo-text">SlopKit</h1>
+          <p class="logo-tagline">runtime</p>
+        </div>
+      </div>
+      <div class="aside-actions">
+        <a class="back-link" href="/">← Sessions</a>
+        <vk-button variant="subtle" size="sm" data-open-settings>Settings</vk-button>
+      </div>
+    </header>
+    <div class="hero">
+      <div class="catalog-row" style="padding:0;border:0;background:transparent">
+        <img class="avatar" src="${escapeHtml(view.avatarSrc)}" alt="" />
+        <div class="catalog-row-body">
+          <h2 class="hero-title" style="margin:0">${escapeHtml(view.name)}</h2>
+          <p class="image-ref">${view.imageHtml}</p>
+          <p class="catalog-meta">
+            <span class="chip${view.status === "creating" ? " chip-creating" : ""}">${escapeHtml(view.status)}</span>
+            <span>id ${escapeHtml(view.id)}</span>
+            <span>uptime ${escapeHtml(view.uptime)}</span>
+          </p>
+        </div>
+      </div>
+    </div>
+    <div class="tabs" role="tablist">
+      <button type="button" class="tab-btn" role="tab" data-tab="session" aria-selected="true">Session</button>
+      <button type="button" class="tab-btn" role="tab" data-tab="process" aria-selected="false">Process</button>
+    </div>
+    <pre id="pane-session" class="log-pane active" role="tabpanel" data-stream="session"></pre>
+    <pre id="pane-process" class="log-pane" role="tabpanel" data-stream="process"></pre>
+    <p class="stream-status" id="stream-status">${escapeHtml(authHint)}</p>
+    <footer class="site-footer">rig-runtime ${escapeHtml(RUNTIME_VERSION)}</footer>
+  </div>
+  ${settingsPanel(view.tokenState)}
+  <script type="module">import '@slopkit/vk-all.js';</script>
+  <script>
+    const settings = document.getElementById("settings");
+    document.querySelectorAll("[data-open-settings]").forEach((btn) => {
+      btn.addEventListener("click", () => settings?.show());
+    });
+    document.querySelectorAll("[data-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.getAttribute("data-tab");
+        document.querySelectorAll("[data-tab]").forEach((b) => {
+          b.setAttribute("aria-selected", b === btn ? "true" : "false");
+        });
+        document.querySelectorAll(".log-pane").forEach((pane) => {
+          pane.classList.toggle("active", pane.getAttribute("data-stream") === tab);
+        });
+      });
+    });
+    const panes = {
+      session: document.getElementById("pane-session"),
+      process: document.getElementById("pane-process"),
+    };
+    const statusEl = document.getElementById("stream-status");
+    const wsPath = ${JSON.stringify(view.logsWsPath)};
+    function appendFrame(frame) {
+      const pane = panes[frame.stream];
+      if (!pane) return;
+      const line = document.createElement("span");
+      if (frame.stream === "process" && frame.channel === "stderr") {
+        line.className = "log-line-err";
+      } else if (frame.stream === "session" && typeof frame.text === "string" && frame.text.startsWith("› ")) {
+        line.className = "log-line-in";
+      }
+      line.textContent = frame.text;
+      pane.appendChild(line);
+      pane.scrollTop = pane.scrollHeight;
+    }
+    function connect() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(proto + "//" + location.host + wsPath);
+      ws.onopen = () => { statusEl.textContent = "Streaming live."; };
+      ws.onclose = () => { statusEl.textContent = "Disconnected — retrying…"; setTimeout(connect, 2000); };
+      ws.onerror = () => { statusEl.textContent = "Stream error — check API token in Settings."; };
+      ws.onmessage = (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === "backlog" && Array.isArray(msg.frames)) {
+          for (const frame of msg.frames) appendFrame(frame);
+        } else if (msg.type === "frame") {
+          appendFrame(msg);
+        }
+      };
+    }
+    ${view.tokenState === "valid" ? "connect();" : ""}
+  </script>
+</body>
+</html>
+`;
 }
 
 function escapeHtml(value: string): string {

@@ -114,4 +114,17 @@ describe("ACP bridge", () => {
     expect(blob).toContain("flue ran: first");
     expect(blob).toContain("flue ran: second");
   });
+
+  test("pushUpdate mirrors into the session log store", async () => {
+    const { createSessionLogStore } = await import("../src/session-logs.ts");
+    const logs = createSessionLogStore();
+    const bridge = createAcpBridge({ logs });
+    bridge.pushUpdate("sess-1", {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "hello" },
+    });
+    expect(logs.backlog("sess-1", "session").map((f) => f.text)).toEqual([
+      "› hello",
+    ]);
+  });
 });

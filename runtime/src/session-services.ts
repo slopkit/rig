@@ -4,6 +4,11 @@ import { join } from "node:path";
 import type { SessionRecord } from "./backends/types.ts";
 import { bwrapEnterArgs } from "./bwrap.ts";
 import { runtimeLog } from "./log.ts";
+import {
+  getSessionLogStore,
+  type ProcessChannel,
+  type SessionLogStore,
+} from "./session-logs.ts";
 
 export type ServiceWorkHttp = {
   kind: "http";
@@ -161,6 +166,7 @@ export async function startSessionServices(
      */
     env?: Record<string, string>;
     allocatePort?: (host: string) => Promise<number>;
+    logs?: SessionLogStore;
   } = {},
 ): Promise<void> {
   if (!session.fs) {
@@ -170,6 +176,7 @@ export async function startSessionServices(
   if (!declared) return;
   const label = session.name ?? session.id;
   const allocate = opts.allocatePort ?? allocateEphemeralPort;
+  const logs = opts.logs ?? getSessionLogStore();
 
   const bound: ServicesFile = { services: {} };
   for (const [name, service] of Object.entries(declared.services)) {
@@ -213,11 +220,13 @@ export async function startSessionServices(
       );
       const child = Bun.spawn(argv, {
         stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
       });
       pids.add(child.pid);
       child.unref();
+      void pumpProcessStream(child.stdout, session.id, "stdout", logs);
+      void pumpProcessStream(child.stderr, session.id, "stderr", logs);
       void child.exited.then((code) => {
         if (code !== 0) {
           console.error(
@@ -237,6 +246,35 @@ export async function startSessionServices(
     terminatePids(pids);
     pidsBySession.delete(session.id);
     throw error;
+  }
+}
+
+async function pumpProcessStream(
+  stream: ReadableStream<Uint8Array> | null | undefined,
+  sessionId: string,
+  channel: ProcessChannel,
+  logs: SessionLogStore,
+): Promise<void> {
+  if (!stream) return;
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      logs.append(sessionId, {
+        stream: "process",
+        channel,
+        text: decoder.decode(value, { stream: true }),
+      });
+    }
+    const rest = decoder.decode();
+    if (rest) {
+      logs.append(sessionId, { stream: "process", channel, text: rest });
+    }
+  } catch {
+    /* process exited / stream closed */
   }
 }
 

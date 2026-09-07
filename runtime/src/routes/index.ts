@@ -3,6 +3,7 @@ import type { RuntimeDeps } from "../app/deps.ts";
 import { healthRoutes } from "./health.ts";
 import { sessionRoutes } from "./sessions.ts";
 import { attachWsRoutes } from "./attach-ws.ts";
+import { logsWsRoutes } from "./logs-ws.ts";
 import { webRoutes } from "./web.ts";
 
 /** Compose all HTTP + WebSocket route modules. */
@@ -11,5 +12,6 @@ export function registerRoutes(deps: RuntimeDeps) {
     .use(healthRoutes())
     .use(webRoutes(deps))
     .use(attachWsRoutes(deps))
+    .use(logsWsRoutes(deps))
     .use(sessionRoutes(deps));
 }

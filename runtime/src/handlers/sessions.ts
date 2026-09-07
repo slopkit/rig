@@ -10,6 +10,7 @@ import {
 import { attachInfo } from "../attach.ts";
 import { createSessionBodySchema } from "../schemas.ts";
 import { runtimeLog } from "../log.ts";
+import { getSessionLogStore } from "../session-logs.ts";
 
 export type CreateSessionBody = {
   name?: string;
@@ -184,7 +185,10 @@ export async function deleteSession(
   set: HandlerSet,
 ) {
   try {
-    return await store.delete(idOrName);
+    const session = store.get(idOrName) ?? store.getByName(idOrName);
+    const deleted = await store.delete(idOrName);
+    if (session) getSessionLogStore().clear(session.id);
+    return deleted;
   } catch (e) {
     const msg = String(e);
     set.status = /not found/i.test(msg) ? 404 : 400;

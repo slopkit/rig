@@ -7,6 +7,7 @@ import {
   primaryWorkService,
   readServicesJson,
 } from "./session-services.ts";
+import { getSessionLogStore, type SessionLogStore } from "./session-logs.ts";
 
 export type HarnessJson =
   | { mode?: "run"; run: string[] }
@@ -20,7 +21,12 @@ export type HarnessRunResult = {
 
 export type SpawnHarness = (
   argv: string[],
-  opts: { cwd?: string; env?: NodeJS.ProcessEnv },
+  opts: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    sessionId?: string;
+    logs?: SessionLogStore;
+  },
 ) => Promise<{ code: number; output: string }>;
 
 const AGENCY_SECRET_KEYS = [
@@ -126,7 +132,12 @@ export function enqueueSessionWork<T>(
 
 export async function defaultSpawnHarness(
   argv: string[],
-  opts: { cwd?: string; env?: NodeJS.ProcessEnv },
+  opts: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    sessionId?: string;
+    logs?: SessionLogStore;
+  },
 ): Promise<{ code: number; output: string }> {
   const proc = Bun.spawn(argv, {
     cwd: opts.cwd,
@@ -134,11 +145,28 @@ export async function defaultSpawnHarness(
     stdout: "pipe",
     stderr: "pipe",
   });
+  const logs = opts.logs ?? (opts.sessionId ? getSessionLogStore() : null);
   const [code, stdout, stderr] = await Promise.all([
     proc.exited,
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
   ]);
+  if (logs && opts.sessionId) {
+    if (stdout) {
+      logs.append(opts.sessionId, {
+        stream: "process",
+        channel: "stdout",
+        text: stdout,
+      });
+    }
+    if (stderr) {
+      logs.append(opts.sessionId, {
+        stream: "process",
+        channel: "stderr",
+        text: stderr,
+      });
+    }
+  }
   return { code: code ?? 1, output: `${stdout}${stderr}` };
 }
 
@@ -291,6 +319,7 @@ export async function runSessionHarness(
   const started = Date.now();
   const spawned = await (deps.spawn ?? defaultSpawnHarness)(argv, {
     cwd: session.fs.workdirHostPath,
+    sessionId: session.id,
   });
   runtimeLog(
     `session ${label} harness exit code=${spawned.code} ` +

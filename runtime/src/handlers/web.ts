@@ -7,7 +7,7 @@ import {
 import { svgAvatar } from "../../../rig/src/lib/avatar.ts";
 import { directorySizeBytes, formatSize } from "../web/fs-size.ts";
 import { sessionRssBytes } from "../web/memory.ts";
-import { renderSummaryPage, type TokenState } from "../web/page.ts";
+import { renderSummaryPage, renderSessionDetailPage, type TokenState } from "../web/page.ts";
 import { formatUptime } from "../web/uptime.ts";
 
 export function liveSessions(sessions: SessionRecord[]): SessionRecord[] {
@@ -50,6 +50,25 @@ export function summaryPageHtml(
     }),
     tokenState,
   );
+}
+
+export function sessionDetailPageHtml(
+  session: SessionRecord,
+  opts: { tokenState?: TokenState } = {},
+): string {
+  const tokenState = opts.tokenState ?? "missing";
+  const name = session.name ?? session.id;
+  return renderSessionDetailPage({
+    name,
+    id: session.id,
+    status: session.status,
+    agent: session.agent,
+    avatarSrc: avatarSrc(session.agent),
+    imageHtml: imageLink(session.agent),
+    uptime: formatUptime(session.createdAt),
+    logsWsPath: `/v1/sessions/${encodeURIComponent(session.id)}/logs/ws`,
+    tokenState,
+  });
 }
 
 function imageLink(agent: string): string {

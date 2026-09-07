@@ -38,6 +38,9 @@ bun run runtime
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/healthz` | Unauthenticated |
+| GET | `/` | Public session list (HTML) |
+| GET | `/sessions/:name` | Session detail — Session / Process log tabs (HTML) |
+| GET | `/v1/sessions/:id/logs/ws` | **WebSocket** live logs (cookie or `?access_token=` / Bearer) |
 | POST | `/v1/sessions` | `{ name?, agent, backend?, work? }` |
 | GET | `/v1/sessions` | List |
 | GET | `/v1/sessions/:id` | By id |

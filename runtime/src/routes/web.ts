@@ -1,7 +1,11 @@
 import { Elysia } from "elysia";
 import type { RuntimeDeps } from "../app/deps.ts";
 import { accessTokenOk } from "../auth.ts";
-import { generatedAvatar, summaryPageHtml } from "../handlers/web.ts";
+import {
+  generatedAvatar,
+  sessionDetailPageHtml,
+  summaryPageHtml,
+} from "../handlers/web.ts";
 import { stopSession } from "../handlers/sessions.ts";
 import {
   readCookie,
@@ -20,11 +24,27 @@ export function webRoutes(deps: RuntimeDeps) {
         tokenState: tokenStateFromRequest(request, deps.token),
       });
     })
+    .get("/sessions/:name", ({ params, request, set }) => {
+      const session =
+        deps.store.getByName(params.name) ?? deps.store.get(params.name);
+      if (!session) {
+        set.status = 404;
+        return { error: "not found" };
+      }
+      set.headers["content-type"] = "text/html; charset=utf-8";
+      return sessionDetailPageHtml(session, {
+        tokenState: tokenStateFromRequest(request, deps.token),
+      });
+    })
     .post("/settings/token", async ({ request, set }) => {
       const body = await request.text();
       const token = new URLSearchParams(body).get("token")?.trim() ?? "";
       set.status = 303;
-      set.headers.location = "/";
+      const referer = request.headers.get("referer");
+      set.headers.location =
+        referer && new URL(referer).pathname.startsWith("/sessions/")
+          ? new URL(referer).pathname
+          : "/";
       set.headers["set-cookie"] = tokenCookieHeader(
         token,
         new URL(request.url).protocol === "https:",

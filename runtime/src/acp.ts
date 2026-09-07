@@ -13,6 +13,11 @@ import {
   type HarnessRunResult,
 } from "./harness-runner.ts";
 import { jsonRpcRequestSchema } from "./schemas.ts";
+import {
+  formatAcpUpdateForLog,
+  getSessionLogStore,
+  type SessionLogStore,
+} from "./session-logs.ts";
 
 export type RunHarnessFn = (
   session: SessionRecord,
@@ -47,7 +52,8 @@ export type AcpBridge = {
 
 type AcpBridgeInternal = AcpBridge & { _workReplayed: Set<string> };
 
-export function createAcpBridge(): AcpBridge {
+export function createAcpBridge(opts?: { logs?: SessionLogStore }): AcpBridge {
+  const logs = opts?.logs ?? getSessionLogStore();
   const pending = new Map<string, AcpUpdate[]>();
   const history = new Map<string, AcpUpdate[]>();
   const workReplayed = new Set<string>();
@@ -64,6 +70,11 @@ export function createAcpBridge(): AcpBridge {
       const nextHistory = history.get(sessionId) ?? [];
       nextHistory.push(item);
       history.set(sessionId, nextHistory);
+      logs.append(sessionId, {
+        stream: "session",
+        text: formatAcpUpdateForLog(update),
+        at: item.at,
+      });
     },
     drainUpdates(sessionId) {
       const list = pending.get(sessionId) ?? [];
