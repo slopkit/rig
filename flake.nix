@@ -213,8 +213,8 @@
               jq -e '.mcpServers.gitlab' "$devops/mcp.json" >/dev/null
               jq -e '.stack == ["base","git","gitlab","github"]' "$devops/stack.json" >/dev/null
               jq -e '.harnesses == ["opencode","claude","flue"]' "$devops/agent.json" >/dev/null
-              [ -f "$devops/harness.json" ]
-              [ -f "$devops/flue.config.ts" ]
+              jq -e '.mode == "service"' "$devops/harness.json" >/dev/null
+              jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt"}' "$devops/services.json" >/dev/null
               jq -e '.skills | index("gitlab")' "$devops/stack.json" >/dev/null
               [ -f "$devops/opencode.json" ]
               [ -f "$devops/harness/opencode/opencode-kit-hooks.js" ]
@@ -354,7 +354,8 @@
                 [ -f "$agent/harness/opencode/opencode-kit-hooks.js" ]
                 [ -f "$agent/.claude/settings.json" ]
                 [ -f "$agent/harness.json" ]
-                [ -f "$agent/flue.config.ts" ]
+                [ -f "$agent/services.json" ]
+                jq -e '.mode == "service"' "$agent/harness.json" >/dev/null
                 [ -L "$agent/.config/opencode/skills" ] || [ -d "$agent/.config/opencode/skills" ]
                 [ -L "$agent/.agents/skills" ] || [ -d "$agent/.agents/skills" ]
                 [ -L "$agent/.claude/skills" ] || [ -d "$agent/.claude/skills" ]
@@ -410,9 +411,16 @@
             }
             ''
               set -euo pipefail
-              jq -e '.run == ["flue","run","/lib/node_modules/@slopkit/agency/src/agents/developer.ts"]' "$flueAgent/harness.json" >/dev/null
-              grep -q 'db: "/lib/node_modules/@slopkit/agency/db.ts"' "$flueAgent/flue.config.ts"
-              [ -f "$flueAgent/flue.config.ts" ]
+              jq -e '.mode == "service"' "$flueAgent/harness.json" >/dev/null
+              jq -e '.services.flue.command == ["flue-agent-server"]' "$flueAgent/services.json" >/dev/null
+              jq -e '.services.flue.env == {
+                "CI_PROJECT_DIR":"/home/agent/workdir",
+                "FLUE_AGENT_MODULE":"/lib/node_modules/@slopkit/agency/src/agents/developer.ts",
+                "FLUE_DB_MODULE":"/lib/node_modules/@slopkit/agency/db.ts",
+                "FLUE_LISTEN":"127.0.0.1:3583"
+              }' "$flueAgent/services.json" >/dev/null
+              jq -e '.services.flue.ready == {"tcp":"127.0.0.1:3583","timeoutMs":60000}' "$flueAgent/services.json" >/dev/null
+              jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt"}' "$flueAgent/services.json" >/dev/null
               [ -L "$flueAgent/.flue/skills" ] || [ -d "$flueAgent/.flue/skills" ]
               touch "$out"
             '';
