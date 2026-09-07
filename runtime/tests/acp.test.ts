@@ -127,4 +127,32 @@ describe("ACP bridge", () => {
       "› hello",
     ]);
   });
+
+  test("recordSessionTurn stores real output and skips the ready stub on load", async () => {
+    const { createSessionLogStore } = await import("../src/session-logs.ts");
+    const { recordSessionTurn } = await import("../src/acp.ts");
+    const logs = createSessionLogStore();
+    const bridge = createAcpBridge({ logs });
+    const session = sampleSession({
+      work: { prompt: "split the spec" },
+    });
+    recordSessionTurn(bridge, session.id, "split the spec", "opened task MR !2");
+
+    const load = await handleAcpRequest(bridge, session, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/load",
+      params: {},
+    }, stubHarness);
+    expect(load.error).toBeUndefined();
+    const updates = (load.result as { updates: unknown[] }).updates;
+    const blob = JSON.stringify(updates);
+    expect(blob).toContain("split the spec");
+    expect(blob).toContain("opened task MR !2");
+    expect(blob).not.toContain("ready for agent");
+    expect(logs.backlog(session.id, "session").map((f) => f.text)).toEqual([
+      "› split the spec",
+      "opened task MR !2",
+    ]);
+  });
 });

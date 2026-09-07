@@ -52,12 +52,45 @@ export type AcpBridge = {
 
 type AcpBridgeInternal = AcpBridge & { _workReplayed: Set<string> };
 
+/** Process-wide bridge used by backends that record create-time turns. */
+let sharedBridge: AcpBridge | null = null;
+
+export function getAcpBridge(): AcpBridge {
+  if (!sharedBridge) sharedBridge = createAcpBridge();
+  return sharedBridge;
+}
+
+export function setAcpBridge(bridge: AcpBridge): void {
+  sharedBridge = bridge;
+}
+
+/**
+ * Record a completed prompt/output turn (create-time harness or external run).
+ * Marks the session so session/load does not inject the stub "ready" replay.
+ */
+export function recordSessionTurn(
+  bridge: AcpBridge,
+  sessionId: string,
+  prompt: string,
+  output: string,
+): void {
+  bridge.pushUpdate(sessionId, {
+    sessionUpdate: "user_message_chunk",
+    content: { type: "text", text: prompt },
+  });
+  bridge.pushUpdate(sessionId, {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: output || "(empty)" },
+  });
+  (bridge as AcpBridgeInternal)._workReplayed.add(sessionId);
+}
+
 export function createAcpBridge(opts?: { logs?: SessionLogStore }): AcpBridge {
   const logs = opts?.logs ?? getSessionLogStore();
   const pending = new Map<string, AcpUpdate[]>();
   const history = new Map<string, AcpUpdate[]>();
   const workReplayed = new Set<string>();
-  return {
+  const bridge: AcpBridgeInternal = {
     pushUpdate(sessionId, update) {
       const item: AcpUpdate = {
         sessionId,
@@ -86,6 +119,8 @@ export function createAcpBridge(opts?: { logs?: SessionLogStore }): AcpBridge {
     },
     _workReplayed: workReplayed,
   };
+  if (!sharedBridge) sharedBridge = bridge;
+  return bridge;
 }
 
 function promptText(params: unknown): string | undefined {

@@ -1,37 +1,44 @@
 import { Elysia } from "elysia";
 import { SessionStore } from "./sessions.ts";
-import { createAcpBridge } from "./acp.ts";
+import { createAcpBridge, setAcpBridge } from "./acp.ts";
 import type { RuntimeDeps } from "./app/deps.ts";
 import { registerRoutes } from "./routes/index.ts";
 import {
-  createSessionLogStore,
   getSessionLogStore,
   setSessionLogStore,
+  type SessionLogStore,
 } from "./session-logs.ts";
 
 /** Shared deps used by the default app export (avoid orphan singletons). */
 const defaultLogs = getSessionLogStore();
+const defaultAcp = createAcpBridge({ logs: defaultLogs });
+setAcpBridge(defaultAcp);
 const defaultDeps: RuntimeDeps = {
   token: process.env.RIG_RUNTIME_TOKEN ?? process.env.KIT_RUNTIME_TOKEN ?? "",
   store: new SessionStore(),
   logs: defaultLogs,
-  acp: createAcpBridge({ logs: defaultLogs }),
+  acp: defaultAcp,
 };
 
 export function createRuntimeApp(opts?: {
   token?: string;
   store?: SessionStore;
   acp?: ReturnType<typeof createAcpBridge>;
-  logs?: ReturnType<typeof createSessionLogStore>;
+  logs?: SessionLogStore;
   procRoot?: string;
 }): Elysia {
-  const logs = opts?.logs ?? createSessionLogStore();
+  // Prefer the process singletons unless the caller injects replacements (tests).
+  const logs = opts?.logs ?? defaultDeps.logs;
+  const acp =
+    opts?.acp ??
+    (opts?.logs ? createAcpBridge({ logs }) : defaultDeps.acp);
   setSessionLogStore(logs);
+  setAcpBridge(acp);
   const deps: RuntimeDeps = {
     token: opts?.token ?? defaultDeps.token,
     store: opts?.store ?? defaultDeps.store,
     logs,
-    acp: opts?.acp ?? createAcpBridge({ logs }),
+    acp,
     procRoot: opts?.procRoot,
   };
 

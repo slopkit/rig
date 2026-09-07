@@ -20,6 +20,7 @@ import {
   roleFromAgentName,
   runSessionHarness,
 } from "../harness-runner.ts";
+import { recordSessionTurn, getAcpBridge } from "../acp.ts";
 import { runtimeLog } from "../log.ts";
 
 function secretPresence(
@@ -117,6 +118,12 @@ export function createNixBackend(
         runtimeLog(`session ${label} harness enqueue`);
         const result = await enqueueSessionWork(session.id, () =>
           runSessionHarness(session, spec.work),
+        );
+        recordSessionTurn(
+          getAcpBridge(),
+          session.id,
+          spec.work.prompt,
+          result.output,
         );
         if (result.stopReason === "error") {
           runtimeLog(
