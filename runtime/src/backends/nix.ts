@@ -20,9 +20,18 @@ import {
   roleFromAgentName,
   runSessionHarness,
 } from "../harness-runner.ts";
-import { recordSessionTurn, getAcpBridge } from "../acp.ts";
 import { runtimeLog } from "../log.ts";
+import { recordSessionTurn, getAcpBridge } from "../acp.ts";
+import { getSessionLogStore } from "../session-logs.ts";
 
+function noteProcess(sessionId: string, text: string): void {
+  const line = text.endsWith("\n") ? text : `${text}\n`;
+  getSessionLogStore().append(sessionId, {
+    stream: "process",
+    channel: "stdout",
+    text: line,
+  });
+}
 function secretPresence(
   secrets: Record<string, string>,
   agent: string,
@@ -84,8 +93,13 @@ export function createNixBackend(
       runtimeLog(
         `session ${label} roots materialize=${outputs.materialize} root=${outputs.root}`,
       );
+      noteProcess(
+        spec.id,
+        `roots materialize=${outputs.materialize} root=${outputs.root}`,
+      );
       const secrets = agencySessionSecrets(spec.agent);
       runtimeLog(`session ${label} secrets ${secretPresence(secrets, spec.agent)}`);
+      noteProcess(spec.id, `secrets ${secretPresence(secrets, spec.agent)}`);
       const fs = await prepareSessionFs({
         sessionId: spec.id,
         workdir,
@@ -96,6 +110,10 @@ export function createNixBackend(
       });
       runtimeLog(
         `session ${label} fs ready home=${fs.homeDir} workdir=${fs.workdirHostPath}`,
+      );
+      noteProcess(
+        spec.id,
+        `fs ready home=${fs.homeDir} workdir=${fs.workdirHostPath}`,
       );
       const sandbox = applySandboxPolicy(workspaceRoot, "nix");
       const session: SessionRecord = {
@@ -116,6 +134,7 @@ export function createNixBackend(
       });
       if (spec.work?.prompt) {
         runtimeLog(`session ${label} harness enqueue`);
+        noteProcess(session.id, "harness enqueue");
         const result = await enqueueSessionWork(session.id, () =>
           runSessionHarness(session, spec.work),
         );
@@ -130,6 +149,10 @@ export function createNixBackend(
             `session ${label} harness failed (code ${result.code}): ` +
               clipOutput(result.output),
           );
+          noteProcess(
+            session.id,
+            `harness failed code=${result.code}`,
+          );
         } else {
           runtimeLog(
             `session ${label} harness ok (code ${result.code}) ` +
@@ -138,9 +161,14 @@ export function createNixBackend(
                 ? ` preview=${JSON.stringify(clipOutput(result.output, 200))}`
                 : ""),
           );
+          noteProcess(
+            session.id,
+            `harness ok code=${result.code} outputBytes=${Buffer.byteLength(result.output, "utf8")}`,
+          );
         }
       } else {
         runtimeLog(`session ${label} no initial work.prompt — harness skipped`);
+        noteProcess(session.id, "harness skipped — no initial work.prompt");
       }
       return session;
     },

@@ -218,6 +218,14 @@ export async function startSessionServices(
         `session ${label} service start name=${name}` +
           (service.ready?.tcp ? ` listen=${service.ready.tcp}` : ""),
       );
+      getSessionLogStore().append(session.id, {
+        stream: "process",
+        channel: "stdout",
+        text:
+          `service start name=${name}` +
+          (service.ready?.tcp ? ` listen=${service.ready.tcp}` : "") +
+          "\n",
+      });
       const child = Bun.spawn(argv, {
         stdin: "ignore",
         stdout: "pipe",

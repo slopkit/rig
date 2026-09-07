@@ -4,9 +4,20 @@ import { createFirecrackerBackend } from "./backends/firecracker.ts";
 import { allocateSessionName } from "./session-names.ts";
 import { runtimeLog } from "./log.ts";
 import { withSessionProgress } from "./progress.ts";
+import { getSessionLogStore } from "./session-logs.ts";
 
 function newId(): string {
   return crypto.randomUUID();
+}
+
+/** Create / supervisor progress lines for the Process tab. */
+function noteProcess(sessionId: string, text: string): void {
+  const line = text.endsWith("\n") ? text : `${text}\n`;
+  getSessionLogStore().append(sessionId, {
+    stream: "process",
+    channel: "stdout",
+    text: line,
+  });
 }
 
 export class SessionStore {
@@ -63,6 +74,7 @@ export class SessionStore {
     this.pending.set(id, spec);
     this.byId.set(id, record);
     runtimeLog(`session ${name} creating agent=${input.agent} backend=${backendId}`);
+    noteProcess(id, `creating agent=${input.agent} backend=${backendId}`);
     return record;
   }
 
@@ -71,6 +83,7 @@ export class SessionStore {
     if (!current || current.status !== "creating") return;
     this.byId.set(id, { ...current, progress, transfer });
     runtimeLog(`session ${current.name ?? id}: ${progress}`);
+    noteProcess(id, progress);
   }
 
   async runCreate(id: string): Promise<SessionRecord> {
@@ -86,6 +99,7 @@ export class SessionStore {
       this.pending.delete(id);
       this.byId.set(id, { ...record, progress: undefined, transfer: undefined });
       runtimeLog(`session ${record.name ?? id} ${record.status}`);
+      noteProcess(id, `status=${record.status}`);
       return this.byId.get(id)!;
     } catch (e) {
       this.pending.delete(id);
@@ -98,6 +112,7 @@ export class SessionStore {
         error,
       });
       runtimeLog(`session ${current.name ?? id} failed: ${error}`);
+      noteProcess(id, `failed: ${error}`);
       return this.byId.get(id)!;
     }
   }
