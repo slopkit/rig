@@ -394,7 +394,8 @@
             }
             ''
               set -euo pipefail
-              jq -e '.run == ["flue","run","@slopkit/agency/agents/developer"]' "$flueAgent/harness.json" >/dev/null
+              jq -e '.run == ["flue","run","/lib/node_modules/@slopkit/agency/src/agents/developer.ts"]' "$flueAgent/harness.json" >/dev/null
+              grep -q 'db: "/lib/node_modules/@slopkit/agency/db.ts"' "$flueAgent/flue.config.ts"
               [ -f "$flueAgent/flue.config.ts" ]
               [ -L "$flueAgent/.flue/skills" ] || [ -d "$flueAgent/.flue/skills" ]
               touch "$out"
