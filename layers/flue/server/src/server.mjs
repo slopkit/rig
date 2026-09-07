@@ -76,13 +76,16 @@ async function handle(request, response) {
     return;
   }
   const body = await readJson(request);
-  const message = typeof body.message === "string" ? body.message : "";
-  if (!message) throw new Error("message is required");
+  // Event-only work carries `data` with an empty message, so only the type is
+  // checked here.
+  if (typeof body.message !== "string") {
+    throw new Error("message must be a string");
+  }
   const agent = init(agents[0], {
     ...(body.conversationId ? { id: body.conversationId } : {}),
   });
   const receipt = await agent.dispatch({
-    message,
+    message: body.message,
     ...(body.data === undefined ? {} : { initialData: body.data }),
   });
   const reply = await agent.read(receipt);

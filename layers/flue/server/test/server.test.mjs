@@ -74,12 +74,10 @@ test("serves healthz and answers prompts with the work protocol", async (t) => {
 
   await waitForHealth(`http://${listen}/healthz`, child);
 
-  const response = await fetch(`http://${listen}/v1/prompt`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ conversationId: "smoke-1", message: "ping" }),
+  const { response, body } = await prompt({
+    conversationId: "smoke-1",
+    message: "ping",
   });
-  const body = await response.json();
   assert.equal(typeof body.output, "string");
   assert.notEqual(body.output, "");
   if (body.ok) {
@@ -91,9 +89,32 @@ test("serves healthz and answers prompts with the work protocol", async (t) => {
     assert.equal(body.code, 1);
   }
 
+  // Event-only work: the runtime sends `data` with an empty message, so the
+  // dispatch must be admitted rather than rejected as a bad request.
+  const event = await prompt({
+    conversationId: "smoke-event",
+    message: "",
+    data: { mode: "split" },
+  });
+  assert.doesNotMatch(event.body.output, /message must be a string/);
+
+  const invalid = await prompt({ conversationId: "smoke-bad", message: 7 });
+  assert.equal(invalid.body.ok, false);
+  assert.equal(invalid.body.code, 1);
+  assert.match(invalid.body.output, /message must be a string/);
+
   const missing = await fetch(`http://${listen}/nope`);
   assert.equal(missing.status, 404);
 });
+
+async function prompt(payload) {
+  const response = await fetch(`http://${listen}/v1/prompt`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return { response, body: await response.json() };
+}
 
 async function waitForHealth(url, child) {
   const deadline = Date.now() + 60_000;
