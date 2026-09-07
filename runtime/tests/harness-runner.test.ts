@@ -183,7 +183,11 @@ describe("harness-runner", () => {
       expect(seen[0]?.includes("--message")).toBe(true);
       expect(seen[0]?.includes("implement the plan")).toBe(true);
       expect(seen[0]?.includes("glpat-x")).toBe(true);
-      expect(seen[0]?.includes("/lib/node_modules")).toBe(true);
+      const nodePathIdx = seen[0]?.indexOf("NODE_PATH") ?? -1;
+      expect(nodePathIdx).toBeGreaterThan(-1);
+      expect(seen[0]?.[nodePathIdx + 1]).toContain(
+        "/lib/node_modules/@slopkit/agency/node_modules",
+      );
     } finally {
       if (prevBwrap === undefined) delete process.env.RIG_BWRAP;
       else process.env.RIG_BWRAP = prevBwrap;

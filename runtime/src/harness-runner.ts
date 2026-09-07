@@ -157,6 +157,12 @@ export async function runSessionHarness(
       `cwd=${session.fs.workdirHostPath} root=${session.fs.rootStorePath}`,
   );
   const secrets = agencySessionSecrets(session.agent, deps.env ?? process.env);
+  // Agency ships @flue/* under @slopkit/agency/node_modules; Flue skill
+  // virtual modules resolve bare @flue/runtime/internal from NODE_PATH.
+  const nodePath = [
+    "/lib/node_modules/@slopkit/agency/node_modules",
+    "/lib/node_modules",
+  ].join(":");
   const argv = bwrapEnterArgs({
     ...session.fs,
     command,
@@ -164,7 +170,7 @@ export async function runSessionHarness(
     env: {
       ...secrets,
       CI_PROJECT_DIR: "/home/agent/workdir",
-      NODE_PATH: "/lib/node_modules",
+      NODE_PATH: nodePath,
     },
   });
   const started = Date.now();
