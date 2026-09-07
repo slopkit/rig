@@ -44,7 +44,7 @@ describe("parsePublishArgs", () => {
 });
 
 describe("catalogPublishImages", () => {
-  test("publishes layers before agents, each name at every tag", () => {
+  test("publishes each layer/agent once (tags applied on change, not per URL)", () => {
     expect(
       catalogPublishImages(
         "https://repo.slopkit.dev",
@@ -54,36 +54,44 @@ describe("catalogPublishImages", () => {
       ),
     ).toEqual([
       "https://repo.slopkit.dev/layers/base@latest",
-      "https://repo.slopkit.dev/layers/base@abc1234",
       "https://repo.slopkit.dev/layers/git@latest",
-      "https://repo.slopkit.dev/layers/git@abc1234",
       "https://repo.slopkit.dev/agents/deepwriter@latest",
-      "https://repo.slopkit.dev/agents/deepwriter@abc1234",
     ]);
   });
 });
 
 describe("publishAll", () => {
-  test("walks the catalog and publishes each image", async () => {
-    const published: string[] = [];
-    const results = await publishAll("/kit", "https://repo.slopkit.dev", ["latest"], {
-      listLayers: async () => [{ name: "base", description: "", path: "" }],
-      listAgents: async () => [{ name: "deepwriter", stack: [], path: "" }],
-      publishImage: async (_root, image) => {
-        published.push(image);
-        return {
-          image,
-          website: image,
-          storePath: "/nix/store/fake",
-          cacheUrl: "https://repo.slopkit.dev/cache",
-          uploaded: 0,
-          layersPublished: [],
-        };
+  test("walks the catalog once per name and forwards all tags", async () => {
+    const published: Array<{ image: string; tags: string[] }> = [];
+    const results = await publishAll(
+      "/kit",
+      "https://repo.slopkit.dev",
+      ["latest", "abc1234"],
+      {
+        listLayers: async () => [{ name: "base", description: "", path: "" }],
+        listAgents: async () => [{ name: "deepwriter", stack: [], path: "" }],
+        publishImage: async (_root, image, tags) => {
+          published.push({ image, tags });
+          return {
+            image,
+            website: image,
+            storePath: "/nix/store/fake",
+            cacheUrl: "https://repo.slopkit.dev/cache",
+            uploaded: 0,
+            layersPublished: [],
+          };
+        },
       },
-    });
+    );
     expect(published).toEqual([
-      "https://repo.slopkit.dev/layers/base@latest",
-      "https://repo.slopkit.dev/agents/deepwriter@latest",
+      {
+        image: "https://repo.slopkit.dev/layers/base@latest",
+        tags: ["latest", "abc1234"],
+      },
+      {
+        image: "https://repo.slopkit.dev/agents/deepwriter@latest",
+        tags: ["latest", "abc1234"],
+      },
     ]);
     expect(results).toHaveLength(2);
   });

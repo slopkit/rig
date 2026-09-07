@@ -32,7 +32,9 @@ Usage:
                                bare name@tag walks ~/.config/rig/config.toml repositories
   rig publish <image>          Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
   rig publish --all <repo> [--tag TAG]…
-                               Publish every kitCatalog layer, then every agent, once per tag
+                               Publish every kitCatalog layer, then every agent, once.
+                               Extra --tag values are written only when that image's
+                               storePath changes vs @latest (SHA pins = last change).
   rig card serve [--port N]    Preview repo / agent / layer business cards locally
   rig push <image> [path]      Publish to an image repo or filesystem registry.
                                Image: repo.slopkit.dev/deepthinker:latest

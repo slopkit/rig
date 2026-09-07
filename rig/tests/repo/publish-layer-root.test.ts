@@ -171,4 +171,93 @@ describe("publishLayerImage session root", () => {
     expect(published.uploaded).toBe(0);
     expect(published.storePath).toBe("");
   });
+
+  test("skips a new git SHA when @latest already has the same storePath", async () => {
+    const storePath =
+      "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-kit-layer-shell-root";
+    let pushed = 0;
+    const writes: string[] = [];
+    const published = await publishLayerImage({
+      root: "/kit",
+      client: fakeS3(writes),
+      repo: "https://repo.slopkit.dev",
+      name: "shell",
+      tag: "abc1234",
+      tags: ["latest", "abc1234"],
+      catalog: emptyCatalog("https://repo.slopkit.dev"),
+      log: () => {},
+      evalLayer: async () =>
+        nixLayer({
+          name: "shell",
+          packages: ["/nix/store/abcdefghijklmnopqrstuvwxyz012345-bash-interactive-5.3"],
+        }),
+      nixBuild: async () => storePath,
+      pathClosureSize: async () => 12_345,
+      pushStorePaths: async () => {
+        pushed++;
+        return { uploaded: 1 };
+      },
+      readRemoteCard: async (ref) => {
+        if (ref.tag === "latest") {
+          return {
+            kind: "layer",
+            name: "shell",
+            tag: "latest",
+            storePath,
+            sizeBytes: 12_345,
+          } as never;
+        }
+        return null;
+      },
+    });
+    expect(pushed).toBe(0);
+    expect(writes).toEqual([]);
+    expect(published.unchanged).toBe(true);
+    expect(published.uploaded).toBe(0);
+  });
+
+  test("on change pushes once and writes every requested tag", async () => {
+    const storePath =
+      "/nix/store/cccccccccccccccccccccccccccccccc-kit-layer-shell-root";
+    let pushed = 0;
+    const writes: string[] = [];
+    const published = await publishLayerImage({
+      root: "/kit",
+      client: fakeS3(writes),
+      repo: "https://repo.slopkit.dev",
+      name: "shell",
+      tag: "latest",
+      tags: ["latest", "abc1234"],
+      catalog: emptyCatalog("https://repo.slopkit.dev"),
+      log: () => {},
+      evalLayer: async () =>
+        nixLayer({
+          name: "shell",
+          packages: ["/nix/store/abcdefghijklmnopqrstuvwxyz012345-bash-interactive-5.3"],
+        }),
+      nixBuild: async () => storePath,
+      pathClosureSize: async () => 99,
+      pushStorePaths: async () => {
+        pushed++;
+        return { uploaded: 2 };
+      },
+      readRemoteCard: async (ref) => {
+        if (ref.tag === "latest") {
+          return {
+            kind: "layer",
+            name: "shell",
+            tag: "latest",
+            storePath: "/nix/store/oldoldoldoldoldoldoldoldoldoldoldo-kit-layer-shell-root",
+            sizeBytes: 1,
+          } as never;
+        }
+        return null;
+      },
+    });
+    expect(pushed).toBe(1);
+    expect(published.unchanged).toBe(false);
+    expect(published.uploaded).toBe(2);
+    expect(writes.some((k) => k.includes("layers/shell@latest"))).toBe(true);
+    expect(writes.some((k) => k.includes("layers/shell@abc1234"))).toBe(true);
+  });
 });

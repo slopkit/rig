@@ -17,6 +17,7 @@ import {
   objectPrefix,
   parseImageRef,
   repoIndexKey,
+  publicObjectUrl,
   websiteUrl,
   type ImageRef,
 } from "./image-ref.ts";
@@ -94,11 +95,28 @@ function versionsFor(catalog: RepoCatalog, kind: "agent" | "layer", name: string
   return list.find((e) => e.name === name)?.versions ?? [];
 }
 
+/** Copy a card onto another tag without leaving the source tag in @latest JSON. */
+export function retargetCard(card: ArtifactCard, ref: ImageRef): ArtifactCard {
+  const image = formatImageRef(ref);
+  const avatarName = card.avatarUrl.split("/").pop() || "avatar.svg";
+  return {
+    ...card,
+    tag: ref.tag,
+    image,
+    avatarUrl: publicObjectUrl(ref.repo, `${objectPrefix(ref)}/${avatarName}`),
+    pullCommand: `rig pull ${image}`,
+    runCommands: card.runCommands.map((cmd) =>
+      cmd.label === "Pull" ? { ...cmd, command: `rig pull ${image}` } : cmd,
+    ),
+  };
+}
+
 async function writeCardObjects(
   client: S3Client,
   root: string,
   ref: ImageRef,
   card: ArtifactCard,
+  opts: { mirrorLatest?: boolean } = {},
 ): Promise<void> {
   const prefix = objectPrefix(ref);
   const html = renderArtifactCard(card);
@@ -106,14 +124,15 @@ async function writeCardObjects(
   await s3Write(client, prefix, html, "text/html; charset=utf-8");
   const avatar = avatarFile(root, ref.name);
   await s3Write(client, `${prefix}/${avatar.file}`, avatar.bytes, avatar.type);
-  if (ref.tag === "latest" || ref.tag) {
+  const mirrorLatest = opts.mirrorLatest ?? ref.tag !== "latest";
+  if (mirrorLatest && ref.tag !== "latest") {
     const latestRef = { ...ref, tag: "latest" };
+    const latestCard = retargetCard(card, latestRef);
     const latestPrefix = objectPrefix(latestRef);
-    if (latestPrefix !== prefix) {
-      await s3Write(client, `${latestPrefix}/card.json`, JSON.stringify(card, null, 2), "application/json");
-      await s3Write(client, latestPrefix, html, "text/html; charset=utf-8");
-      await s3Write(client, `${latestPrefix}/${avatar.file}`, avatar.bytes, avatar.type);
-    }
+    const latestHtml = renderArtifactCard(latestCard);
+    await s3Write(client, `${latestPrefix}/card.json`, JSON.stringify(latestCard, null, 2), "application/json");
+    await s3Write(client, latestPrefix, latestHtml, "text/html; charset=utf-8");
+    await s3Write(client, `${latestPrefix}/${avatar.file}`, avatar.bytes, avatar.type);
   }
 }
 
@@ -154,6 +173,11 @@ export type PublishOpts = {
     client: S3Client,
     repo: string,
   ) => Promise<RepoCatalog>;
+  /**
+   * Tags to write when storePath changes vs @latest (default: the image ref's tag).
+   * Unchanged images skip cache and do not create new SHA tags.
+   */
+  tags?: string[];
 };
 
 export type PublishAllArgs =
@@ -194,22 +218,34 @@ export function parsePublishArgs(args: string[]): PublishAllArgs {
   return { mode: "one", image };
 }
 
-/** Layer images first, then agents; each name at every tag. */
+/**
+ * One URL per layer/agent. Extra `--tag` values are not separate publishes —
+ * they are written only when that image's storePath changes vs @latest.
+ */
 export function catalogPublishImages(
   repo: string,
-  tags: string[],
+  _tags: string[],
   layers: Array<Pick<LayerInfo, "name">>,
   agents: Array<Pick<AgentInfo, "name">>,
 ): string[] {
   const base = repo.replace(/\/$/, "");
   const images: string[] = [];
   for (const layer of layers) {
-    for (const tag of tags) images.push(`${base}/layers/${layer.name}@${tag}`);
+    images.push(`${base}/layers/${layer.name}@latest`);
   }
   for (const agent of agents) {
-    for (const tag of tags) images.push(`${base}/agents/${agent.name}@${tag}`);
+    images.push(`${base}/agents/${agent.name}@latest`);
   }
   return images;
+}
+
+/** Dedupe tags, keep order; empty → ["latest"]. */
+export function normalizePublishTags(tags: string[]): string[] {
+  const out: string[] = [];
+  for (const tag of tags) {
+    if (tag && !out.includes(tag)) out.push(tag);
+  }
+  return out.length > 0 ? out : ["latest"];
 }
 
 export type PublishAllDeps = {
@@ -218,6 +254,7 @@ export type PublishAllDeps = {
   publishImage?: (
     root: string,
     image: string,
+    tags?: string[],
   ) => Promise<PublishResult>;
 };
 
@@ -229,11 +266,14 @@ export async function publishAll(
 ): Promise<PublishResult[]> {
   const layers = await (deps.listLayers ?? listLayers)(root);
   const agents = await (deps.listAgents ?? listAgents)(root);
-  const images = catalogPublishImages(repo, tags, layers, agents);
-  const publish = deps.publishImage ?? publishImage;
+  const publishTags = normalizePublishTags(tags);
+  const images = catalogPublishImages(repo, publishTags, layers, agents);
+  const publish =
+    deps.publishImage ??
+    ((r, image, t) => publishImage(r, image, undefined, undefined, { tags: t }));
   const results: PublishResult[] = [];
   for (const image of images) {
-    results.push(await publish(root, image));
+    results.push(await publish(root, image, publishTags));
   }
   return results;
 }
@@ -255,6 +295,8 @@ export async function publishLayerImage(opts: {
   repo: string;
   name: string;
   tag: string;
+  /** All tags to write on change; compared against @latest. Default: [tag]. */
+  tags?: string[];
   catalog: RepoCatalog;
   log?: PublishLogger;
   onStatus?: (status: "building" | "pushing" | "done" | "skipped", sizeBytes?: number) => void;
@@ -274,10 +316,12 @@ export async function publishLayerImage(opts: {
   const build = opts.nixBuild ?? nixBuild;
   const loadLayer = opts.evalLayer ?? evalLayer;
   const loadRemote = opts.readRemoteCard ?? ((r: ImageRef) => readRemoteCard(opts.client, r));
+  const tagsToWrite = normalizePublishTags(opts.tags ?? [opts.tag]);
   log(`layer ${opts.name}: evaluating`);
   const layer = await loadLayer(opts.root, opts.name);
   const substituter = cacheUrl(opts.repo);
   const ref: ImageRef = { repo: opts.repo, kind: "layer", name: opts.name, tag: opts.tag };
+  const latestRef: ImageRef = { ...ref, tag: "latest" };
   const versions = versionsFor(opts.catalog, "layer", opts.name);
 
   let storePath = "";
@@ -290,15 +334,16 @@ export async function publishLayerImage(opts: {
     sizeBytes = await sizeOf(storePath);
   }
 
-  const remote = await loadRemote(ref);
-  if (samePublishedStore(remote, storePath)) {
+  // Tag-on-change default: skip when @latest already points at this storePath.
+  const remoteLatest = await loadRemote(latestRef);
+  if (samePublishedStore(remoteLatest, storePath)) {
     log(`layer ${opts.name}: unchanged (${storePath || "no storePath"})`);
-    opts.onStatus?.("skipped", sizeBytes || remote?.sizeBytes || 0);
+    opts.onStatus?.("skipped", sizeBytes || remoteLatest?.sizeBytes || 0);
     return {
-      ref,
+      ref: latestRef,
       storePath,
       uploaded: 0,
-      card: remote!,
+      card: remoteLatest!,
       unchanged: true,
     };
   }
@@ -312,27 +357,38 @@ export async function publishLayerImage(opts: {
     opts.onStatus?.("skipped", 0);
   }
 
-  const version: CardVersion = {
-    tag: opts.tag,
-    publishedAt: new Date().toISOString(),
+  const publishedAt = new Date().toISOString();
+  const newVersions: CardVersion[] = tagsToWrite.map((tag) => ({
+    tag,
+    publishedAt,
     sizeBytes,
     pulls: 0,
-  };
-  const nextVersions = [version, ...versions.filter((v) => v.tag !== opts.tag)];
-  const card = buildLayerCard({
-    root: opts.root,
-    repo: opts.repo,
-    layer,
-    tag: opts.tag,
-    storePath: storePath || undefined,
-    cacheUrl: substituter,
-    sizeBytes,
-    versions: nextVersions,
-  });
-  log(`layer ${opts.name}: writing card`);
-  await writeCardObjects(opts.client, opts.root, ref, card);
-  upsertCatalogEntry(opts.catalog, catalogEntryFromCard(card));
-  return { ref, storePath, uploaded, card, unchanged: false };
+  }));
+  const nextVersions = [
+    ...newVersions,
+    ...versions.filter((v) => !tagsToWrite.includes(v.tag)),
+  ];
+  const mirrorLatest = !tagsToWrite.includes("latest");
+  let card: ArtifactCard | null = null;
+  for (const tag of tagsToWrite) {
+    const tagRef: ImageRef = { ...ref, tag };
+    card = buildLayerCard({
+      root: opts.root,
+      repo: opts.repo,
+      layer,
+      tag,
+      storePath: storePath || undefined,
+      cacheUrl: substituter,
+      sizeBytes,
+      versions: nextVersions,
+    });
+    log(`layer ${opts.name}: writing card @${tag}`);
+    await writeCardObjects(opts.client, opts.root, tagRef, card, {
+      mirrorLatest: mirrorLatest && tag === tagsToWrite[tagsToWrite.length - 1],
+    });
+  }
+  upsertCatalogEntry(opts.catalog, catalogEntryFromCard(card!));
+  return { ref: { ...ref, tag: tagsToWrite[0]! }, storePath, uploaded, card: card!, unchanged: false };
 }
 
 export async function publishImage(
@@ -344,6 +400,7 @@ export async function publishImage(
 ): Promise<PublishResult> {
   const ref = parseImageRef(image);
   const build = opts.nixBuild ?? nixBuild;
+  const tagsToWrite = normalizePublishTags(opts.tags ?? [ref.tag]);
   log(`push ${formatImageRef(ref)}`);
   if (!client) log("loading S3 credentials");
   const creds = client ? null : await loadS3Credentials(root);
@@ -365,6 +422,7 @@ export async function publishImage(
       repo: ref.repo,
       name: ref.name,
       tag: ref.tag,
+      tags: tagsToWrite,
       catalog,
       log,
       onStatus: apply,
@@ -408,6 +466,7 @@ export async function publishImage(
         repo: ref.repo,
         name: layerName,
         tag: ref.tag,
+        tags: tagsToWrite,
         catalog,
         log,
         nixBuild: build,
@@ -425,11 +484,12 @@ export async function publishImage(
   ]);
   const sizeBytes = await pathClosureSize(storePath);
 
-  const remote = await readRemoteCard(s3, ref);
+  const latestRef: ImageRef = { ...ref, tag: "latest" };
+  const remoteLatest = await readRemoteCard(s3, latestRef);
   if (
-    remote &&
-    remote.storePath === storePath &&
-    remote.materializeStorePath === materializePath
+    remoteLatest &&
+    remoteLatest.storePath === storePath &&
+    remoteLatest.materializeStorePath === materializePath
   ) {
     log(`agent ${ref.name}: unchanged (${storePath})`);
     apply("root", "skipped", sizeBytes);
@@ -443,8 +503,8 @@ export async function publishImage(
       await writeRepoHome(s3, root, catalog);
     }
     return {
-      image: formatImageRef(ref),
-      website: websiteUrl(ref),
+      image: formatImageRef(latestRef),
+      website: websiteUrl(latestRef),
       storePath,
       cacheUrl: substituter,
       uploaded,
@@ -461,8 +521,9 @@ export async function publishImage(
   apply("root", rootPush.uploaded > 0 ? "done" : "skipped", sizeBytes);
   apply("home", homePush.uploaded > 0 ? "done" : "skipped");
 
+  const primaryTag = tagsToWrite.includes("latest") ? "latest" : tagsToWrite[0]!;
   const layerRefs = layerResults.map((published) =>
-    layerRef(ref.repo, published.ref.name, ref.tag, published.storePath),
+    layerRef(ref.repo, published.ref.name, primaryTag, published.storePath),
   );
   const layersPublished = layerResults
     .filter((published) => published.uploaded > 0)
@@ -473,34 +534,46 @@ export async function publishImage(
     homePush.uploaded;
 
   const versions = versionsFor(catalog, "agent", ref.name);
-  const version: CardVersion = {
-    tag: ref.tag,
-    publishedAt: new Date().toISOString(),
+  const publishedAt = new Date().toISOString();
+  const newVersions: CardVersion[] = tagsToWrite.map((tag) => ({
+    tag,
+    publishedAt,
     sizeBytes,
     pulls: 0,
-  };
-  const nextVersions = [version, ...versions.filter((v) => v.tag !== ref.tag)];
-  const card = buildAgentCard({
-    root,
-    repo: ref.repo,
-    agent,
-    catalog: nixCatalog,
-    tag: ref.tag,
-    storePath,
-    materializeStorePath: materializePath,
-    cacheUrl: substituter,
-    sizeBytes,
-    layerRefs,
-    versions: nextVersions,
-  });
-  log("writing card");
-  await writeCardObjects(s3, root, ref, card);
-  upsertCatalogEntry(catalog, catalogEntryFromCard(card));
+  }));
+  const nextVersions = [
+    ...newVersions,
+    ...versions.filter((v) => !tagsToWrite.includes(v.tag)),
+  ];
+  const mirrorLatest = !tagsToWrite.includes("latest");
+  let card: ArtifactCard | null = null;
+  for (const tag of tagsToWrite) {
+    card = buildAgentCard({
+      root,
+      repo: ref.repo,
+      agent,
+      catalog: nixCatalog,
+      tag,
+      storePath,
+      materializeStorePath: materializePath,
+      cacheUrl: substituter,
+      sizeBytes,
+      layerRefs: layerResults.map((published) =>
+        layerRef(ref.repo, published.ref.name, tag, published.storePath),
+      ),
+      versions: nextVersions,
+    });
+    log(`writing card @${tag}`);
+    await writeCardObjects(s3, root, { ...ref, tag }, card, {
+      mirrorLatest: mirrorLatest && tag === tagsToWrite[tagsToWrite.length - 1],
+    });
+  }
+  upsertCatalogEntry(catalog, catalogEntryFromCard(card!));
   log("writing catalog");
   await writeRepoHome(s3, root, catalog);
   return {
-    image: formatImageRef(ref),
-    website: websiteUrl(ref),
+    image: formatImageRef({ ...ref, tag: primaryTag }),
+    website: websiteUrl({ ...ref, tag: primaryTag }),
     storePath,
     cacheUrl: substituter,
     uploaded,

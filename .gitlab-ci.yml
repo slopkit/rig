@@ -126,7 +126,8 @@ publish-npm:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
-# Every kitCatalog layer, then every agent, at @latest and @$CI_COMMIT_SHORT_SHA.
+# Every kitCatalog layer, then every agent. @latest always considered; extra
+# --tag values (commit SHA) are written only when that image's storePath changes.
 publish-images:
   extends: .install_bun
   tags:
