@@ -232,6 +232,50 @@ describe("ACP bridge", () => {
     expect(logs.backlog("sess-1", "session").filter((f) => f.kind === "assistant")).toHaveLength(1);
   });
 
+  test("session/prompt streams onUpdate and does not dump the same updates again", async () => {
+    const { createSessionLogStore } = await import("../src/session-logs.ts");
+    const logs = createSessionLogStore();
+    const bridge = createAcpBridge({ logs });
+    const harness: RunHarnessFn = async (_session, _work, deps) => {
+      const first = {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Hel" },
+      };
+      const second = {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "lo" },
+      };
+      deps?.onUpdate?.(first);
+      deps?.onUpdate?.(second);
+      return {
+        code: 0,
+        stopReason: "end_turn",
+        output: "Hello",
+        updates: [first, second],
+        streamedUpdates: true,
+      };
+    };
+    const res = await handleAcpRequest(
+      bridge,
+      sampleSession({ work: undefined }),
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "session/prompt",
+        params: { prompt: "say hello" },
+      },
+      harness,
+    );
+    expect(res.error).toBeUndefined();
+    const kinds = logs.backlog("sess-1", "session").map((f) => f.kind);
+    expect(kinds).toEqual(["user", "assistant", "assistant"]);
+    expect(logs.backlog("sess-1", "session").map((f) => f.text)).toEqual([
+      "› say hello",
+      "Hel",
+      "lo",
+    ]);
+  });
+
   test("recordSessionTurn prefers structured updates over the output blob", async () => {
     const { createSessionLogStore } = await import("../src/session-logs.ts");
     const { recordSessionTurn } = await import("../src/acp.ts");

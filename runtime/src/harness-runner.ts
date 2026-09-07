@@ -19,6 +19,8 @@ export type HarnessRunResult = {
   output: string;
   /** ACP-shaped session updates from the work service. Opaque to the runner. */
   updates?: unknown[];
+  /** True when updates were already delivered via `onUpdate` during the POST. */
+  streamedUpdates?: boolean;
 };
 
 export type SpawnHarness = (
@@ -242,13 +244,19 @@ function describeError(error: unknown): string {
 export async function deliverHttpWork(
   url: string,
   body: { conversationId: string; message: string; data?: unknown },
-  opts: { timeoutMs?: number } = {},
+  opts: {
+    timeoutMs?: number;
+    onUpdate?: (update: unknown) => void;
+  } = {},
 ): Promise<HarnessRunResult> {
   let res: Response;
   try {
     res = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        accept: "application/x-ndjson, application/json",
+      },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(opts.timeoutMs ?? serviceWorkTimeoutMs()),
     });
@@ -259,15 +267,22 @@ export async function deliverHttpWork(
       output: `work POST to ${url} failed: ${describeError(error)}`,
     };
   }
-  let json: {
-    ok?: boolean;
-    stopReason?: "end_turn" | "error";
-    output?: string;
-    code?: number;
-    updates?: unknown;
-  };
+  if (isNdjsonResponse(res)) {
+    try {
+      return await readNdjsonWork(res, opts.onUpdate);
+    } catch (error) {
+      return {
+        code: res.ok ? 1 : res.status,
+        stopReason: "error",
+        output:
+          `work POST to ${url} returned ${res.status} with an unreadable body: ` +
+          describeError(error),
+      };
+    }
+  }
+  let json: WorkProtocolResult;
   try {
-    json = (await res.json()) as typeof json;
+    json = (await res.json()) as WorkProtocolResult;
   } catch (error) {
     return {
       code: res.ok ? 1 : res.status,
@@ -277,6 +292,77 @@ export async function deliverHttpWork(
         describeError(error),
     };
   }
+  return workResultFromRecord(res, json);
+}
+
+type WorkProtocolResult = {
+  ok?: boolean;
+  stopReason?: "end_turn" | "error";
+  output?: string;
+  code?: number;
+  updates?: unknown;
+};
+
+function isNdjsonResponse(res: Response): boolean {
+  const type = res.headers.get("content-type") ?? "";
+  return type.includes("application/x-ndjson") || type.includes("application/ndjson");
+}
+
+async function readNdjsonWork(
+  res: Response,
+  onUpdate?: (update: unknown) => void,
+): Promise<HarnessRunResult> {
+  const reader = res.body?.getReader();
+  if (!reader) {
+    throw new Error("empty body");
+  }
+  const decoder = new TextDecoder();
+  const collected: unknown[] = [];
+  let final: WorkProtocolResult = {};
+  let buf = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    buf += decoder.decode(value ?? new Uint8Array(), { stream: !done });
+    const lines = buf.split("\n");
+    if (!done) {
+      buf = lines.pop() ?? "";
+    } else {
+      buf = "";
+    }
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const rec = JSON.parse(trimmed) as WorkProtocolResult & { update?: unknown };
+      if (rec.update !== undefined) {
+        collected.push(rec.update);
+        onUpdate?.(rec.update);
+        continue;
+      }
+      final = rec;
+      const extras = workUpdates(rec.updates);
+      if (extras) {
+        for (const update of extras) {
+          collected.push(update);
+          onUpdate?.(update);
+        }
+      }
+    }
+    if (done) break;
+  }
+  const streamed = collected.length > 0;
+  return {
+    ...workResultFromRecord(res, {
+      ...final,
+      updates: collected.length > 0 ? collected : undefined,
+    }),
+    ...(streamed ? { streamedUpdates: true } : {}),
+  };
+}
+
+function workResultFromRecord(
+  res: Response,
+  json: WorkProtocolResult,
+): HarnessRunResult {
   const updates = workUpdates(json.updates);
   if (!res.ok || json.ok === false) {
     return {
@@ -304,6 +390,7 @@ export async function runSessionHarness(
   deps: {
     spawn?: SpawnHarness;
     env?: NodeJS.ProcessEnv;
+    onUpdate?: (update: unknown) => void;
   } = {},
 ): Promise<HarnessRunResult> {
   if (!session.fs) throw new Error(`session ${session.id} has no filesystem`);
@@ -332,11 +419,15 @@ export async function runSessionHarness(
         `messageBytes=${Buffer.byteLength(message, "utf8")}`,
     );
     const startedAt = Date.now();
-    const result = await deliverHttpWork(svc.work.url, {
-      conversationId: conversationIdFromWork(work, session.id),
-      message,
-      ...(work?.event !== undefined ? { data: work.event } : {}),
-    });
+    const result = await deliverHttpWork(
+      svc.work.url,
+      {
+        conversationId: conversationIdFromWork(work, session.id),
+        message,
+        ...(work?.event !== undefined ? { data: work.event } : {}),
+      },
+      { onUpdate: deps.onUpdate },
+    );
     runtimeLog(
       `session ${label} service work exit code=${result.code} ` +
         `ms=${Date.now() - startedAt} ` +

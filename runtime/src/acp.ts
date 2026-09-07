@@ -23,6 +23,7 @@ import { sessionPartFromAcp } from "./session-part.ts";
 export type RunHarnessFn = (
   session: SessionRecord,
   work: { prompt?: string; event?: unknown } | undefined,
+  deps?: { onUpdate?: (update: unknown) => void },
 ) => Promise<HarnessRunResult>;
 
 export type JsonRpcRequest = {
@@ -69,6 +70,30 @@ export function setAcpBridge(bridge: AcpBridge): void {
  * Record a completed prompt/output turn (create-time harness or external run).
  * Marks the session so session/load does not inject the stub "ready" replay.
  */
+export function beginSessionTurn(
+  bridge: AcpBridge,
+  sessionId: string,
+  prompt: string,
+): void {
+  bridge.pushUpdate(sessionId, {
+    sessionUpdate: "user_message_chunk",
+    content: { type: "text", text: prompt },
+  });
+}
+
+export function completeSessionTurn(
+  bridge: AcpBridge,
+  sessionId: string,
+  output: string,
+  updates?: unknown[],
+  opts?: { streamedUpdates?: boolean },
+): void {
+  if (!opts?.streamedUpdates) {
+    pushWorkUpdates(bridge, sessionId, output, updates);
+  }
+  (bridge as AcpBridgeInternal)._workReplayed.add(sessionId);
+}
+
 export function recordSessionTurn(
   bridge: AcpBridge,
   sessionId: string,
@@ -76,12 +101,8 @@ export function recordSessionTurn(
   output: string,
   updates?: unknown[],
 ): void {
-  bridge.pushUpdate(sessionId, {
-    sessionUpdate: "user_message_chunk",
-    content: { type: "text", text: prompt },
-  });
-  pushWorkUpdates(bridge, sessionId, output, updates);
-  (bridge as AcpBridgeInternal)._workReplayed.add(sessionId);
+  beginSessionTurn(bridge, sessionId, prompt);
+  completeSessionTurn(bridge, sessionId, output, updates);
 }
 
 function pushWorkUpdates(
@@ -223,21 +244,27 @@ function createAcpServer(
 
   server.addMethod("session/prompt", async (params) => {
     const prompt = promptText(params) ?? session.work?.prompt ?? "";
-    bridge.pushUpdate(session.id, {
-      sessionUpdate: "user_message_chunk",
-      content: { type: "text", text: prompt },
-    });
+    beginSessionTurn(bridge, session.id, prompt);
     const result = await enqueueSessionWork(session.id, () =>
-      runHarness(session, {
-        prompt,
-        event: session.work?.event,
-      }),
+      runHarness(
+        session,
+        {
+          prompt,
+          event: session.work?.event,
+        },
+        {
+          onUpdate: (update) => {
+            bridge.pushUpdate(session.id, update);
+          },
+        },
+      ),
     );
-    pushWorkUpdates(
+    completeSessionTurn(
       bridge,
       session.id,
       result.output || `flue exited ${result.code}`,
       result.updates,
+      { streamedUpdates: result.streamedUpdates },
     );
     return {
       stopReason: result.stopReason,

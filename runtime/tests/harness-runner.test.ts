@@ -348,6 +348,57 @@ describe("harness-runner", () => {
     }
   });
 
+  test("deliverHttpWork streams NDJSON update lines before the final result", async () => {
+    const encoder = new TextEncoder();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+      },
+    });
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(body, {
+        status: 200,
+        headers: { "content-type": "application/x-ndjson" },
+      })) as typeof fetch;
+    const seen: unknown[] = [];
+    try {
+      const pending = deliverHttpWork(
+        "http://127.0.0.1:3583/v1/prompt",
+        { conversationId: "c1", message: "hi" },
+        {
+          onUpdate: (update) => {
+            seen.push(update);
+          },
+        },
+      );
+      controller.enqueue(
+        encoder.encode(
+          '{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hel"}}}\n',
+        ),
+      );
+      await waitUntil(() => seen.length === 1);
+      expect(seen[0]).toEqual({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Hel" },
+      });
+      controller.enqueue(
+        encoder.encode(
+          '{"ok":true,"stopReason":"end_turn","output":"Hello","code":0}\n',
+        ),
+      );
+      controller.close();
+      const result = await pending;
+      expect(result.stopReason).toBe("end_turn");
+      expect(result.output).toBe("Hello");
+      expect(result.streamedUpdates).toBe(true);
+      expect(result.updates).toEqual(seen);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
   test("deliverHttpWork maps a non-JSON body to an error result", async () => {
     const prevFetch = globalThis.fetch;
     globalThis.fetch = (async () =>
@@ -414,3 +465,13 @@ describe("harness-runner", () => {
     }
   });
 });
+
+async function waitUntil(ready: () => boolean, timeoutMs = 1000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!ready()) {
+    if (Date.now() >= deadline) {
+      throw new Error("timed out waiting for streamed update");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}

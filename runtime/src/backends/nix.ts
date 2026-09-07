@@ -22,7 +22,11 @@ import {
   agencyMrEnvFromWork,
 } from "../harness-runner.ts";
 import { runtimeLog } from "../log.ts";
-import { recordSessionTurn, getAcpBridge } from "../acp.ts";
+import {
+  beginSessionTurn,
+  completeSessionTurn,
+  getAcpBridge,
+} from "../acp.ts";
 import { getSessionLogStore } from "../session-logs.ts";
 
 function noteProcess(sessionId: string, text: string): void {
@@ -141,15 +145,21 @@ export function createNixBackend(
       if (spec.work?.prompt) {
         runtimeLog(`session ${label} harness enqueue`);
         noteProcess(session.id, "harness enqueue");
+        const bridge = getAcpBridge();
+        beginSessionTurn(bridge, session.id, spec.work.prompt);
         const result = await enqueueSessionWork(session.id, () =>
-          runSessionHarness(session, spec.work),
+          runSessionHarness(session, spec.work, {
+            onUpdate: (update) => {
+              bridge.pushUpdate(session.id, update);
+            },
+          }),
         );
-        recordSessionTurn(
-          getAcpBridge(),
+        completeSessionTurn(
+          bridge,
           session.id,
-          spec.work.prompt,
           result.output,
           result.updates,
+          { streamedUpdates: result.streamedUpdates },
         );
         if (result.stopReason === "error") {
           runtimeLog(

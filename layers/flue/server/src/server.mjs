@@ -10,7 +10,7 @@ import { register } from "node:module";
 import { pathToFileURL } from "node:url";
 import { init } from "@flue/runtime";
 import { start } from "@flue/runtime/node";
-import { acpUpdatesFromChunks } from "./acp-updates.mjs";
+import { acpUpdateFromChunk, acpUpdatesFromChunks } from "./acp-updates.mjs";
 
 const DEFAULT_LISTEN = "127.0.0.1:3583";
 const DEFAULT_AGENT_MODULE_ROOTS = "/lib/node_modules";
@@ -86,31 +86,54 @@ async function handle(request, response) {
     ...(body.conversationId ? { id: body.conversationId } : {}),
   });
   const chunks = [];
+  const stream = requestAcceptsNdjson(request);
   try {
     const receipt = await agent.dispatch({
       message: body.message,
       ...(body.data === undefined ? {} : { initialData: body.data }),
     });
+    if (stream) {
+      startNdjson(response, 200);
+    }
     const reply = await agent.read(receipt, {
       onEvent(chunk) {
         chunks.push(chunk);
+        if (!stream) return;
+        const update = acpUpdateFromChunk(chunk);
+        if (update) writeNdjson(response, { update });
       },
     });
-    respondJson(response, 200, {
+    const result = {
       ok: true,
       stopReason: "end_turn",
       output: reply.text,
       code: 0,
+    };
+    if (stream) {
+      writeNdjson(response, result);
+      response.end();
+      return;
+    }
+    respondJson(response, 200, {
+      ...result,
       updates: acpUpdatesFromChunks(chunks),
     });
   } catch (error) {
     const output = describe(error);
     log(`prompt failed: ${output}`);
-    respondJson(response, 500, {
+    const result = {
       ok: false,
       stopReason: "error",
       output,
       code: 1,
+    };
+    if (stream && response.headersSent) {
+      writeNdjson(response, result);
+      response.end();
+      return;
+    }
+    respondJson(response, 500, {
+      ...result,
       updates: acpUpdatesFromChunks(chunks),
     });
   }
@@ -150,6 +173,23 @@ async function readJson(request) {
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+function requestAcceptsNdjson(request) {
+  const accept = String(request.headers.accept ?? "");
+  return accept.includes("application/x-ndjson");
+}
+
+function startNdjson(response, status) {
+  response.writeHead(status, {
+    "content-type": "application/x-ndjson",
+    "cache-control": "no-cache",
+    "x-accel-buffering": "no",
+  });
+}
+
+function writeNdjson(response, record) {
+  response.write(`${JSON.stringify(record)}\n`);
 }
 
 function respondJson(response, status, payload) {
