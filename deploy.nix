@@ -28,8 +28,10 @@
       SECRETSPEC_PROVIDER = "env";
     };
 
+    # Keep at the live PVC size. fast-essential cannot expand volumes, so a
+    # larger claim fails the deploy with Forbidden on relay-data.
     storage.enable = true;
-    storage.size = "50Gi";
+    storage.size = "20Gi";
     storage.path = "/data";
 
     replicas = 1;
@@ -41,7 +43,7 @@
       healthPath = "/healthz";
       privileged = true;
       storage.enable = true;
-      storage.size = "50Gi";
+      storage.size = "20Gi";
       storage.path = "/data";
     };
   };
