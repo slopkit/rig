@@ -1,0 +1,295 @@
+import { describe, expect, spyOn, test } from "bun:test";
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  allocateEphemeralPort,
+  readServicesJson,
+  rebindService,
+  serviceAddress,
+  startSessionServices,
+  stopSessionServices,
+  waitTcpReady,
+} from "../src/session-services.ts";
+import type { SessionRecord } from "../src/backends/types.ts";
+
+function makeSession(root: string, id = "sess-1"): SessionRecord {
+  const homeDir = join(root, "home");
+  mkdirSync(homeDir, { recursive: true });
+  return {
+    id,
+    agent: "test",
+    backend: "nix",
+    status: "running",
+    createdAt: new Date().toISOString(),
+    fs: {
+      homeDir,
+      workdirHostPath: join(root, "work"),
+      rootStorePath: join(root, "root"),
+    },
+  };
+}
+
+/** Value bwrap would set for `key` (last `--setenv key value` wins). */
+function setenvValue(argv: string[], key: string): string | undefined {
+  let found: string | undefined;
+  for (let i = 0; i + 2 < argv.length; i++) {
+    if (argv[i] === "--setenv" && argv[i + 1] === key) found = argv[i + 2];
+  }
+  return found;
+}
+
+/** services.json as the flue harness emits it, with the template port. */
+function flueServicesJson(): string {
+  return JSON.stringify({
+    services: {
+      flue: {
+        command: ["flue-agent-server"],
+        env: {
+          FLUE_LISTEN: "127.0.0.1:3583",
+          FLUE_AGENT_MODULE: "/lib/node_modules/@slopkit/agency/src/agents/developer.ts",
+          CI_PROJECT_DIR: "/home/agent/workdir",
+        },
+        ready: { tcp: "127.0.0.1:3583", timeoutMs: 2000 },
+        work: { kind: "http", url: "http://127.0.0.1:3583/v1/prompt" },
+      },
+    },
+  });
+}
+
+describe("session-services", () => {
+  test("readServicesJson returns null when missing", () => {
+    const dir = mkdtempSync(join(tmpdir(), "svc-"));
+    try {
+      expect(readServicesJson(dir)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("waitTcpReady resolves when port accepts", async () => {
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { data() {}, open() {}, close() {}, error() {} },
+    });
+    try {
+      await waitTcpReady(`127.0.0.1:${server.port}`, 2000);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("waitTcpReady bounds stalled connection attempts", async () => {
+    const startedAt = Date.now();
+    await expect(
+      waitTcpReady("192.0.2.1:9", 50),
+    ).rejects.toThrow("service ready timeout");
+    expect(Date.now() - startedAt).toBeLessThan(500);
+  });
+
+  test("startSessionServices spawns command and waits for ready", async () => {
+    const root = mkdtempSync(join(tmpdir(), "svc-sess-"));
+    const session = makeSession(root);
+    const previousBwrap = process.env.KIT_BWRAP;
+    writeFileSync(
+      join(session.fs!.homeDir, "services.json"),
+      JSON.stringify({
+        services: {
+          flue: {
+            command: ["/bin/flue-agent-server"],
+            ready: { tcp: "127.0.0.1:3599", timeoutMs: 100 },
+            work: { kind: "http", url: "http://127.0.0.1:3599/v1/prompt" },
+          },
+        },
+      }),
+    );
+    process.env.KIT_BWRAP = "/test/bin/bwrap";
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() =>
+        ({
+          pid: 7,
+          exited: new Promise<number>(() => {}),
+          unref: () => {},
+        }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
+    );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { data() {}, open() {}, close() {}, error() {} },
+    });
+    try {
+      await startSessionServices(session, {
+        allocatePort: async () => server.port,
+      });
+      expect(spawn).toHaveBeenCalled();
+      const argv = spawn.mock.calls[0]![0] as string[];
+      expect(argv.at(-1)).toBe("/bin/flue-agent-server");
+    } finally {
+      server.stop(true);
+      await stopSessionServices(session);
+      spawn.mockRestore();
+      kill.mockRestore();
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("serviceAddress falls back to the work URL", () => {
+    expect(
+      serviceAddress({
+        command: ["x"],
+        work: { kind: "http", url: "http://127.0.0.1:3583/v1/prompt" },
+      }),
+    ).toBe("127.0.0.1:3583");
+    expect(serviceAddress({ command: ["x"] })).toBeNull();
+  });
+
+  test("rebindService rewrites env, ready and work together", () => {
+    const rebound = rebindService(
+      {
+        command: ["flue-agent-server"],
+        env: { FLUE_LISTEN: "127.0.0.1:3583", CI_PROJECT_DIR: "/home/agent/workdir" },
+        ready: { tcp: "127.0.0.1:3583", timeoutMs: 1000 },
+        work: { kind: "http", url: "http://127.0.0.1:3583/v1/prompt" },
+      },
+      41234,
+    );
+    expect(rebound.env?.FLUE_LISTEN).toBe("127.0.0.1:41234");
+    expect(rebound.env?.CI_PROJECT_DIR).toBe("/home/agent/workdir");
+    expect(rebound.ready?.tcp).toBe("127.0.0.1:41234");
+    expect(rebound.ready?.timeoutMs).toBe(1000);
+    expect(rebound.work?.url).toBe("http://127.0.0.1:41234/v1/prompt");
+  });
+
+  test("allocateEphemeralPort returns a bindable loopback port", async () => {
+    const port = await allocateEphemeralPort();
+    expect(port).toBeGreaterThan(0);
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port,
+      socket: { data() {}, open() {}, close() {}, error() {} },
+    });
+    server.stop(true);
+  });
+
+  test("startSessionServices passes secrets to bwrap and rebinds the port", async () => {
+    const root = mkdtempSync(join(tmpdir(), "svc-secrets-"));
+    const session = makeSession(root);
+    const previousBwrap = process.env.KIT_BWRAP;
+    writeFileSync(join(session.fs!.homeDir, "services.json"), flueServicesJson());
+    process.env.KIT_BWRAP = "/test/bin/bwrap";
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() =>
+        ({
+          pid: 11,
+          exited: new Promise<number>(() => {}),
+          unref: () => {},
+        }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
+    );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+    // A live listener stands in for the service, so the ready probe passes on
+    // the port the runtime allocated.
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { data() {}, open() {}, close() {}, error() {} },
+    });
+    try {
+      await startSessionServices(session, {
+        env: {
+          GITLAB_TOKEN: "glpat-secret",
+          DEEPSEEK_API_KEY: "sk-secret",
+          FLUE_LISTEN: "127.0.0.1:1",
+        },
+        allocatePort: async () => server.port,
+      });
+      const argv = spawn.mock.calls[0]![0] as string[];
+      expect(setenvValue(argv, "GITLAB_TOKEN")).toBe("glpat-secret");
+      expect(setenvValue(argv, "DEEPSEEK_API_KEY")).toBe("sk-secret");
+      // service.env wins over the secret bag for the listen address.
+      expect(setenvValue(argv, "FLUE_LISTEN")).toBe(`127.0.0.1:${server.port}`);
+      expect(argv).toContain("--die-with-parent");
+
+      const persisted = readServicesJson(session.fs!.homeDir);
+      expect(persisted!.services.flue!.work!.url).toBe(
+        `http://127.0.0.1:${server.port}/v1/prompt`,
+      );
+      expect(persisted!.services.flue!.ready!.tcp).toBe(
+        `127.0.0.1:${server.port}`,
+      );
+    } finally {
+      server.stop(true);
+      await stopSessionServices(session);
+      spawn.mockRestore();
+      kill.mockRestore();
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("two sessions of the same agent get different ports", async () => {
+    const roots = [
+      mkdtempSync(join(tmpdir(), "svc-port-a-")),
+      mkdtempSync(join(tmpdir(), "svc-port-b-")),
+    ];
+    const sessions = roots.map((root, i) => makeSession(root, `sess-port-${i}`));
+    const previousBwrap = process.env.KIT_BWRAP;
+    process.env.KIT_BWRAP = "/test/bin/bwrap";
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() =>
+        ({
+          pid: 12,
+          exited: new Promise<number>(() => {}),
+          unref: () => {},
+        }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
+    );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      for (const session of sessions) {
+        // No ready probe: nothing is listening behind the mocked spawn.
+        writeFileSync(
+          join(session.fs!.homeDir, "services.json"),
+          JSON.stringify({
+            services: {
+              flue: {
+                command: ["flue-agent-server"],
+                env: { FLUE_LISTEN: "127.0.0.1:3583" },
+                work: { kind: "http", url: "http://127.0.0.1:3583/v1/prompt" },
+              },
+            },
+          }),
+        );
+        await startSessionServices(session);
+      }
+      const urls = sessions.map(
+        (session) =>
+          (
+            JSON.parse(
+              readFileSync(join(session.fs!.homeDir, "services.json"), "utf8"),
+            ) as { services: { flue: { work: { url: string } } } }
+          ).services.flue.work.url,
+      );
+      expect(urls[0]).not.toBe(urls[1]);
+      for (const url of urls) {
+        expect(url).not.toContain(":3583/");
+      }
+    } finally {
+      for (const session of sessions) await stopSessionServices(session);
+      spawn.mockRestore();
+      kill.mockRestore();
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      for (const root of roots) rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

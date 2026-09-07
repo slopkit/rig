@@ -1,7 +1,14 @@
-# Flue harness — config + run contract from native entities.
+# Flue harness — warm service contract from native entities.
 { lib }:
 { agent, skills, hooks, models }:
 let
+  # Materialize applies every harness module to every agent, so this one must
+  # stay inert unless the agent actually stacks the flue layer. Otherwise every
+  # agent would ship a services.json the runtime then tries to start.
+  enabled =
+    (agent.layers.flue.enable or false)
+    || lib.elem "flue" (agent.stack or [ ]);
+
   roleNames = [ "scaffolder" "planner" "developer" "reviewer" "tester" ];
   raw = agent.name;
   role =
@@ -15,31 +22,42 @@ let
     else
       role;
 
-  harnessJson = builtins.toJSON {
-    run = [ "flue" "run" entry ];
+  harnessJson = builtins.toJSON { mode = "service"; } + "\n";
+
+  serviceEnv = {
+    FLUE_LISTEN = listen;
+    FLUE_AGENT_MODULE = entry;
+    CI_PROJECT_DIR = "/home/agent/workdir";
+  } // lib.optionalAttrs (lib.elem role roleNames) {
+    FLUE_DB_MODULE = "${agencyRoot}/db.ts";
+  };
+
+  # Template listen address. The runtime allocates a free loopback port per
+  # session and rewrites services.json before it starts the service.
+  listen = "127.0.0.1:3583";
+
+  servicesJson = builtins.toJSON {
+    services.flue = {
+      command = [ "flue-agent-server" ];
+      env = serviceEnv;
+      ready = {
+        tcp = listen;
+        timeoutMs = 60000;
+      };
+      work = {
+        kind = "http";
+        url = "http://${listen}/v1/prompt";
+      };
+    };
   } + "\n";
-
-  defaultModel = models.default;
-
-  flueConfig = ''
-    import { defineConfig } from "@flue/runtime/config";
-
-    export default defineConfig({
-      target: "node",
-      db: "${agencyRoot}/db.ts",
-    });
-  '';
-  modelHint =
-    if defaultModel == null then "" else
-    "# default model from layers: ${defaultModel}\n";
 in
 {
   name = "flue";
-  files = {
+  files = lib.optionalAttrs enabled {
     "harness.json" = harnessJson;
-    "flue.config.ts" = modelHint + flueConfig;
+    "services.json" = servicesJson;
   };
-  skillLinks = [
+  skillLinks = lib.optionals enabled [
     ".flue/skills"
   ];
 }

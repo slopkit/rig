@@ -1,12 +1,16 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bwrapEnterArgs } from "./bwrap.ts";
 import type { SessionRecord } from "./backends/types.ts";
 import { runtimeLog } from "./log.ts";
+import {
+  primaryWorkService,
+  readServicesJson,
+} from "./session-services.ts";
 
-export type HarnessJson = {
-  run: string[];
-};
+export type HarnessJson =
+  | { mode?: "run"; run: string[] }
+  | { mode: "service"; service?: string };
 
 export type HarnessRunResult = {
   code: number;
@@ -35,7 +39,20 @@ export function readHarnessJson(homeDir: string): HarnessJson {
   if (!existsSync(path)) {
     throw new Error(`harness.json not found in ${homeDir}`);
   }
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as { run?: unknown };
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as {
+    mode?: unknown;
+    run?: unknown;
+    service?: unknown;
+  };
+  if (parsed.mode === "service") {
+    if (parsed.service !== undefined && typeof parsed.service !== "string") {
+      throw new Error("harness.json: service must be a string");
+    }
+    return {
+      mode: "service",
+      ...(parsed.service !== undefined ? { service: parsed.service } : {}),
+    };
+  }
   if (!Array.isArray(parsed.run) || parsed.run.some((x) => typeof x !== "string")) {
     throw new Error("harness.json: run must be a string array");
   }
@@ -73,15 +90,22 @@ export function buildHarnessArgv(
 ): string[] {
   const argv = [...run];
   const event = work?.event;
-  const conversationId =
-    event && typeof event === "object" && event !== null &&
-      "conversationId" in event && typeof event.conversationId === "string"
-      ? event.conversationId
-      : fallbackConversationId;
+  const conversationId = conversationIdFromWork(work, fallbackConversationId);
   if (conversationId) argv.push("--id", conversationId);
   if (work?.prompt !== undefined) argv.push("--message", work.prompt);
   if (event !== undefined) argv.push("--data", JSON.stringify(event));
   return argv;
+}
+
+function conversationIdFromWork(
+  work: { prompt?: string; event?: unknown } | undefined,
+  fallbackConversationId: string,
+): string {
+  const event = work?.event;
+  return event && typeof event === "object" && event !== null &&
+      "conversationId" in event && typeof event.conversationId === "string"
+    ? event.conversationId
+    : fallbackConversationId;
 }
 
 const tails = new Map<string, Promise<unknown>>();
@@ -140,33 +164,67 @@ export function summarizeHarnessCommand(command: string[]): string {
   return out.join(" ");
 }
 
-/**
- * Flue resolves packages from the project root (`/home/agent`), not NODE_PATH.
- * Agency nests `@flue/*` under `@slopkit/agency/node_modules` in the session
- * root — link that tree into `$HOME/node_modules` so skill virtual modules load.
- */
-export function ensureHomeNodeModules(homeDir: string): void {
-  const nm = join(homeDir, "node_modules");
-  mkdirSync(nm, { recursive: true });
-  const links: Array<[string, string]> = [
-    ["@slopkit", "/lib/node_modules/@slopkit"],
-    ["@flue", "/lib/node_modules/@slopkit/agency/node_modules/@flue"],
-  ];
-  for (const [name, target] of links) {
-    const dest = join(nm, name);
-    try {
-      lstatSync(dest);
-      continue;
-    } catch {
-      // missing — create
-    }
-    try {
-      symlinkSync(target, dest);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      runtimeLog(`home node_modules link ${name} failed: ${message}`);
-    }
+/** Cap on a single service prompt, so a wedged agent cannot block forever. */
+export function serviceWorkTimeoutMs(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = Number(env.RIG_SERVICE_WORK_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 10 * 60_000;
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export async function deliverHttpWork(
+  url: string,
+  body: { conversationId: string; message: string; data?: unknown },
+  opts: { timeoutMs?: number } = {},
+): Promise<HarnessRunResult> {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(opts.timeoutMs ?? serviceWorkTimeoutMs()),
+    });
+  } catch (error) {
+    return {
+      code: 1,
+      stopReason: "error",
+      output: `work POST to ${url} failed: ${describeError(error)}`,
+    };
   }
+  let json: {
+    ok?: boolean;
+    stopReason?: "end_turn" | "error";
+    output?: string;
+    code?: number;
+  };
+  try {
+    json = (await res.json()) as typeof json;
+  } catch (error) {
+    return {
+      code: res.ok ? 1 : res.status,
+      stopReason: "error",
+      output:
+        `work POST to ${url} returned ${res.status} with an unreadable body: ` +
+        describeError(error),
+    };
+  }
+  if (!res.ok || json.ok === false) {
+    return {
+      code: json.code ?? res.status,
+      stopReason: "error",
+      output: json.output ?? `work POST failed ${res.status}`,
+    };
+  }
+  return {
+    code: json.code ?? 0,
+    stopReason: json.stopReason ?? "end_turn",
+    output: json.output ?? "",
+  };
 }
 
 export async function runSessionHarness(
@@ -179,20 +237,48 @@ export async function runSessionHarness(
 ): Promise<HarnessRunResult> {
   if (!session.fs) throw new Error(`session ${session.id} has no filesystem`);
   const label = session.name ?? session.id;
-  ensureHomeNodeModules(session.fs.homeDir);
+  if (!existsSync(join(session.fs.homeDir, "harness.json"))) {
+    // A stack with no harness layer has nothing to run — that is not a reason
+    // to fail session create.
+    runtimeLog(`session ${label} harness skipped — no harness.json`);
+    return {
+      code: 1,
+      stopReason: "error",
+      output: `no harness.json in ${session.fs.homeDir} — agent stack declares no harness runner`,
+    };
+  }
   const harness = readHarnessJson(session.fs.homeDir);
+  if (harness.mode === "service") {
+    const file = readServicesJson(session.fs.homeDir);
+    if (!file) throw new Error("harness mode service but services.json missing");
+    const svc = primaryWorkService(file);
+    if (!svc?.work || svc.work.kind !== "http") {
+      throw new Error("no http work service in services.json");
+    }
+    const message = work?.prompt ?? "";
+    runtimeLog(
+      `session ${label} service work start url=${svc.work.url} ` +
+        `messageBytes=${Buffer.byteLength(message, "utf8")}`,
+    );
+    const startedAt = Date.now();
+    const result = await deliverHttpWork(svc.work.url, {
+      conversationId: conversationIdFromWork(work, session.id),
+      message,
+      ...(work?.event !== undefined ? { data: work.event } : {}),
+    });
+    runtimeLog(
+      `session ${label} service work exit code=${result.code} ` +
+        `ms=${Date.now() - startedAt} ` +
+        `outputBytes=${Buffer.byteLength(result.output, "utf8")}`,
+    );
+    return result;
+  }
   const command = buildHarnessArgv(harness.run, work, session.id);
   runtimeLog(
     `session ${label} harness start cmd=${summarizeHarnessCommand(command)} ` +
       `cwd=${session.fs.workdirHostPath} root=${session.fs.rootStorePath}`,
   );
   const secrets = agencySessionSecrets(session.agent, deps.env ?? process.env);
-  // Agency ships @flue/* under @slopkit/agency/node_modules; keep NODE_PATH as
-  // a belt-and-suspenders path for non-Vite resolvers.
-  const nodePath = [
-    "/lib/node_modules/@slopkit/agency/node_modules",
-    "/lib/node_modules",
-  ].join(":");
   const argv = bwrapEnterArgs({
     ...session.fs,
     command,
@@ -200,7 +286,6 @@ export async function runSessionHarness(
     env: {
       ...secrets,
       CI_PROJECT_DIR: "/home/agent/workdir",
-      NODE_PATH: nodePath,
     },
   });
   const started = Date.now();

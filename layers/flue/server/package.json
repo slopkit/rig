@@ -1,0 +1,15 @@
+{
+  "name": "flue-agent-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Warm Flue session service: start() plus a loopback work endpoint.",
+  "bin": {
+    "flue-agent-server": "src/server.mjs"
+  },
+  "dependencies": {
+    "@flue/postgres": "2.0.3",
+    "@flue/runtime": "2.0.3",
+    "amaro": "1.1.11"
+  }
+}

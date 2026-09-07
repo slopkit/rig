@@ -68,8 +68,10 @@
               [ -f "$emptyMat/opencode.json" ]
               [ -f "$emptyMat/.claude/settings.json" ]
               [ -f "$emptyMat/harness/opencode/opencode-kit-hooks.js" ]
-              [ -f "$emptyMat/harness.json" ]
-              [ -f "$emptyMat/flue.config.ts" ]
+              # No flue layer in the stack — the flue harness stays inert.
+              [ ! -e "$emptyMat/harness.json" ]
+              [ ! -e "$emptyMat/services.json" ]
+              [ ! -e "$emptyMat/.flue" ]
               jq -e '.skills | index("~/skills")' "$emptyMat/opencode.json" >/dev/null
               touch "$out"
             '';

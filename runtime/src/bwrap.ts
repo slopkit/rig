@@ -106,6 +106,13 @@ export function bwrapEnterArgs(opts: {
   clearEnv?: boolean;
   /** Extra variables to set inside the sandbox (values are literal). */
   env?: Record<string, string>;
+  /**
+   * Run the command in its own PID namespace. Long-lived session services use
+   * this so SIGTERM to bwrap reaps everything the service forked.
+   */
+  unsharePid?: boolean;
+  /** Kill the sandbox when the supervisor exits, instead of orphaning it. */
+  dieWithParent?: boolean;
 }): string[] {
   const bwrap = resolveBwrap();
   const clearEnv = (opts.clearEnv ?? true) && !bwrapKeepHostEnv();
@@ -118,6 +125,8 @@ export function bwrapEnterArgs(opts: {
   return [
     bwrap,
     ...(clearEnv ? ["--clearenv"] : []),
+    ...(opts.unsharePid ? ["--unshare-pid"] : []),
+    ...(opts.dieWithParent ? ["--die-with-parent"] : []),
     "--ro-bind",
     opts.rootStorePath,
     "/",

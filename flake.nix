@@ -174,6 +174,19 @@
             name = "unslop";
           };
 
+          # Agent root for the warm Flue session service: agency stacks flue
+          # the same way, so `/bin/flue-agent-server` and `/lib/node_modules`
+          # must come out of the layer alone.
+          flueRoot = eng.sessionRootAgent {
+            layerModules = builtins.attrValues kitLayers;
+            agentModule = { ... }: {
+              agent.name = "flue-session-smoke";
+              agent.description = "Flue session service smoke";
+              agent.stack = [ "flue" ];
+              agent.layers.flue.enable = true;
+            };
+          };
+
           # Thin root: /bin/bash is a store symlink. Closure is published via
           # nix copy, not copied into $out.
           checkRootEnterable = name: root: pkgs.runCommand "check-${name}-root" { inherit root; } ''
@@ -200,8 +213,9 @@
               jq -e '.mcpServers.gitlab' "$devops/mcp.json" >/dev/null
               jq -e '.stack == ["base","git","gitlab","github"]' "$devops/stack.json" >/dev/null
               jq -e '.harnesses == ["opencode","claude","flue"]' "$devops/agent.json" >/dev/null
-              [ -f "$devops/harness.json" ]
-              [ -f "$devops/flue.config.ts" ]
+              # devops does not stack flue — no service contract is emitted.
+              [ ! -e "$devops/harness.json" ]
+              [ ! -e "$devops/services.json" ]
               jq -e '.skills | index("gitlab")' "$devops/stack.json" >/dev/null
               [ -f "$devops/opencode.json" ]
               [ -f "$devops/harness/opencode/opencode-kit-hooks.js" ]
@@ -340,12 +354,13 @@
                 [ -f "$agent/opencode.json" ]
                 [ -f "$agent/harness/opencode/opencode-kit-hooks.js" ]
                 [ -f "$agent/.claude/settings.json" ]
-                [ -f "$agent/harness.json" ]
-                [ -f "$agent/flue.config.ts" ]
+                # None of these stack flue: the flue harness emits nothing.
+                [ ! -e "$agent/harness.json" ]
+                [ ! -e "$agent/services.json" ]
+                [ ! -e "$agent/.flue" ]
                 [ -L "$agent/.config/opencode/skills" ] || [ -d "$agent/.config/opencode/skills" ]
                 [ -L "$agent/.agents/skills" ] || [ -d "$agent/.agents/skills" ]
                 [ -L "$agent/.claude/skills" ] || [ -d "$agent/.claude/skills" ]
-                [ -L "$agent/.flue/skills" ] || [ -d "$agent/.flue/skills" ]
               done
               # Models → OpenCode provider (no layer-owned opencode.json).
               jq -e '.provider.deepseek.options.apiKey == "{env:DEEPSEEK_API_KEY}"' "$deepwriter/opencode.json" >/dev/null
@@ -397,10 +412,45 @@
             }
             ''
               set -euo pipefail
-              jq -e '.run == ["flue","run","/lib/node_modules/@slopkit/agency/src/agents/developer.ts"]' "$flueAgent/harness.json" >/dev/null
-              grep -q 'db: "/lib/node_modules/@slopkit/agency/db.ts"' "$flueAgent/flue.config.ts"
-              [ -f "$flueAgent/flue.config.ts" ]
+              jq -e '.mode == "service"' "$flueAgent/harness.json" >/dev/null
+              jq -e '.services.flue.command == ["flue-agent-server"]' "$flueAgent/services.json" >/dev/null
+              jq -e '.services.flue.env == {
+                "CI_PROJECT_DIR":"/home/agent/workdir",
+                "FLUE_AGENT_MODULE":"/lib/node_modules/@slopkit/agency/src/agents/developer.ts",
+                "FLUE_DB_MODULE":"/lib/node_modules/@slopkit/agency/db.ts",
+                "FLUE_LISTEN":"127.0.0.1:3583"
+              }' "$flueAgent/services.json" >/dev/null
+              jq -e '.services.flue.ready == {"tcp":"127.0.0.1:3583","timeoutMs":60000}' "$flueAgent/services.json" >/dev/null
+              jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt"}' "$flueAgent/services.json" >/dev/null
               [ -L "$flueAgent/.flue/skills" ] || [ -d "$flueAgent/.flue/skills" ]
+              touch "$out"
+            '';
+
+          flue-session-root = pkgs.runCommand "check-flue-session-root"
+            { root = flueRoot; }
+            ''
+              set -euo pipefail
+              [ -x "$root/bin/flue-agent-server" ]
+              [ -x "$root/bin/node" ]
+              [ -f "$root/lib/flue-agent-server/server.mjs" ]
+              # Agent packages resolve `@flue/*` through /lib/node_modules.
+              [ -d "$root/lib/node_modules/@flue/runtime" ]
+              [ -d "$root/lib/node_modules/@flue/postgres" ]
+              touch "$out"
+            '';
+
+          flue-agent-server = pkgs.runCommand "check-flue-agent-server"
+            {
+              root = flueRoot;
+              tests = ./layers/flue/server/test;
+            }
+            ''
+              set -euo pipefail
+              export HOME="$TMPDIR"
+              export FLUE_AGENT_SERVER_BIN="$root/bin/flue-agent-server"
+              export FLUE_AGENT_SERVER_SRC="$root/lib/flue-agent-server"
+              export FLUE_AGENT_SERVER_MODULES="$root/lib/node_modules"
+              "$root/bin/node" --test "$tests"/*.test.mjs
               touch "$out"
             '';
 
