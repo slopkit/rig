@@ -131,6 +131,7 @@ publish-images:
   extends: .install_bun
   tags:
     - nix
+    - discworld
   stage: package
   script:
     - |
