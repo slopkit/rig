@@ -1,10 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
-  readlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +11,6 @@ import type { SessionRecord } from "../src/backends/types.ts";
 import {
   agencySessionSecrets,
   buildHarnessArgv,
-  ensureHomeNodeModules,
   enqueueSessionWork,
   readHarnessJson,
   roleFromAgentName,
@@ -22,20 +19,6 @@ import {
 } from "../src/harness-runner.ts";
 
 describe("harness-runner", () => {
-  test("ensureHomeNodeModules links @flue and @slopkit", () => {
-    const home = mkdtempSync(join(tmpdir(), "home-nm-"));
-    ensureHomeNodeModules(home);
-    expect(lstatSync(join(home, "node_modules", "@flue")).isSymbolicLink()).toBe(
-      true,
-    );
-    expect(readlinkSync(join(home, "node_modules", "@flue"))).toBe(
-      "/lib/node_modules/@slopkit/agency/node_modules/@flue",
-    );
-    expect(readlinkSync(join(home, "node_modules", "@slopkit"))).toBe(
-      "/lib/node_modules/@slopkit",
-    );
-  });
-
   test("summarizeHarnessCommand redacts message and data bodies", () => {
     expect(
       summarizeHarnessCommand([
@@ -205,11 +188,43 @@ describe("harness-runner", () => {
       expect(seen[0]?.includes("--message")).toBe(true);
       expect(seen[0]?.includes("implement the plan")).toBe(true);
       expect(seen[0]?.includes("glpat-x")).toBe(true);
-      const nodePathIdx = seen[0]?.indexOf("NODE_PATH") ?? -1;
-      expect(nodePathIdx).toBeGreaterThan(-1);
-      expect(seen[0]?.[nodePathIdx + 1]).toContain(
-        "/lib/node_modules/@slopkit/agency/node_modules",
-      );
+    } finally {
+      if (prevBwrap === undefined) delete process.env.RIG_BWRAP;
+      else process.env.RIG_BWRAP = prevBwrap;
+    }
+  });
+
+  test("runSessionHarness does not set agency NODE_PATH or create home node_modules", async () => {
+    const prevBwrap = process.env.RIG_BWRAP;
+    process.env.RIG_BWRAP = "/usr/bin/true";
+    const home = mkdtempSync(join(tmpdir(), "home-"));
+    const work = mkdtempSync(join(tmpdir(), "work-"));
+    const root = mkdtempSync(join(tmpdir(), "root-"));
+    mkdirSync(join(root, "bin"), { recursive: true });
+    writeFileSync(
+      join(home, "harness.json"),
+      JSON.stringify({ run: ["echo", "ok"] }),
+    );
+    const session: SessionRecord = {
+      id: "s1",
+      name: "agency-1-1-scaffolder",
+      agent: "repo.slopkit.dev/agency-scaffolder:latest",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      fs: { homeDir: home, workdirHostPath: work, rootStorePath: root },
+    };
+    let seenEnv: string[] | undefined;
+    try {
+      await runSessionHarness(session, { prompt: "hi" }, {
+        spawn: async (argv) => {
+          const i = argv.indexOf("NODE_PATH");
+          if (i >= 0) seenEnv = argv.slice(i, i + 2);
+          return { code: 0, output: "ok" };
+        },
+      });
+      expect(seenEnv).toBeUndefined();
+      expect(existsSync(join(home, "node_modules"))).toBe(false);
     } finally {
       if (prevBwrap === undefined) delete process.env.RIG_BWRAP;
       else process.env.RIG_BWRAP = prevBwrap;

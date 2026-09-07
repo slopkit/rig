@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bwrapEnterArgs } from "./bwrap.ts";
 import type { SessionRecord } from "./backends/types.ts";
@@ -140,35 +140,6 @@ export function summarizeHarnessCommand(command: string[]): string {
   return out.join(" ");
 }
 
-/**
- * Flue resolves packages from the project root (`/home/agent`), not NODE_PATH.
- * Agency nests `@flue/*` under `@slopkit/agency/node_modules` in the session
- * root — link that tree into `$HOME/node_modules` so skill virtual modules load.
- */
-export function ensureHomeNodeModules(homeDir: string): void {
-  const nm = join(homeDir, "node_modules");
-  mkdirSync(nm, { recursive: true });
-  const links: Array<[string, string]> = [
-    ["@slopkit", "/lib/node_modules/@slopkit"],
-    ["@flue", "/lib/node_modules/@slopkit/agency/node_modules/@flue"],
-  ];
-  for (const [name, target] of links) {
-    const dest = join(nm, name);
-    try {
-      lstatSync(dest);
-      continue;
-    } catch {
-      // missing — create
-    }
-    try {
-      symlinkSync(target, dest);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      runtimeLog(`home node_modules link ${name} failed: ${message}`);
-    }
-  }
-}
-
 export async function runSessionHarness(
   session: SessionRecord,
   work: { prompt?: string; event?: unknown } | undefined,
@@ -179,7 +150,6 @@ export async function runSessionHarness(
 ): Promise<HarnessRunResult> {
   if (!session.fs) throw new Error(`session ${session.id} has no filesystem`);
   const label = session.name ?? session.id;
-  ensureHomeNodeModules(session.fs.homeDir);
   const harness = readHarnessJson(session.fs.homeDir);
   const command = buildHarnessArgv(harness.run, work, session.id);
   runtimeLog(
@@ -187,12 +157,6 @@ export async function runSessionHarness(
       `cwd=${session.fs.workdirHostPath} root=${session.fs.rootStorePath}`,
   );
   const secrets = agencySessionSecrets(session.agent, deps.env ?? process.env);
-  // Agency ships @flue/* under @slopkit/agency/node_modules; keep NODE_PATH as
-  // a belt-and-suspenders path for non-Vite resolvers.
-  const nodePath = [
-    "/lib/node_modules/@slopkit/agency/node_modules",
-    "/lib/node_modules",
-  ].join(":");
   const argv = bwrapEnterArgs({
     ...session.fs,
     command,
@@ -200,7 +164,6 @@ export async function runSessionHarness(
     env: {
       ...secrets,
       CI_PROJECT_DIR: "/home/agent/workdir",
-      NODE_PATH: nodePath,
     },
   });
   const started = Date.now();
