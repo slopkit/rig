@@ -22,17 +22,19 @@ let
       "out"
       "sandbox"
     ];
+    # Do not pull the fat wrapper (desktop share → full unwrapped) into the layer closure.
+    disallowedReferences = [
+      base
+      base.browser
+    ];
   } ''
-    mkdir -p "$out/bin" "$out/share"
+    mkdir -p "$out/bin"
     ln -sv "${base.sandbox}" "$sandbox"
     cp -a ${base}/bin/chromium "$out/bin/chromium"
     chmod u+w "$out/bin/chromium"
     substituteInPlace "$out/bin/chromium" \
       --replace-fail "${base.browser}" "${slimBrowser}"
     ln -s "$out/bin/chromium" "$out/bin/chromium-browser"
-    for f in ${base}/share/*; do
-      ln -s -t "$out/share/" "$f"
-    done
   '';
 in
 {
