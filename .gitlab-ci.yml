@@ -151,6 +151,9 @@ publish-images:
 
 deploy:
   extends: .push:deploy
+  # Runtime image is built from this commit; do not wait on publish-images
+  # (full catalog push can take a long time and has blocked auth hotfixes).
+  needs: []
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   environment:
