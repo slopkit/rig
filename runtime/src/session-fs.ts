@@ -118,7 +118,7 @@ export function assertSafeCloneRef(ref: string): void {
   }
 }
 
-/** Git env for private clones: header auth, never a token on argv. */
+/** Git env for private clones: Basic auth header, never a token on argv. */
 export function cloneGitEnv(
   token: string | undefined,
   host: string | undefined,
@@ -126,11 +126,15 @@ export function cloneGitEnv(
 ): NodeJS.ProcessEnv {
   if (!token) return { ...env };
   const gitlabHost = host || env.GITLAB_HOST || "gitlab.techtailors.net";
+  // GitLab git-over-HTTP wants Basic auth (oauth2:<token>). A PRIVATE-TOKEN
+  // extraHeader is for the REST API only — git ignores it and prompts for a
+  // username, which fails non-interactively ("No such device or address").
+  const basic = Buffer.from(`oauth2:${token}`, "utf8").toString("base64");
   return {
     ...env,
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: `http.https://${gitlabHost}/.extraHeader`,
-    GIT_CONFIG_VALUE_0: `PRIVATE-TOKEN: ${token}`,
+    GIT_CONFIG_VALUE_0: `Authorization: Basic ${basic}`,
   };
 }
 

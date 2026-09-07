@@ -41,8 +41,11 @@ export function readHarnessJson(homeDir: string): HarnessJson {
   return { run: parsed.run };
 }
 
+/** Role from a bare agent name or image ref (`repo…/agency-scaffolder:latest`). */
 export function roleFromAgentName(agent: string): string {
-  return agent.startsWith("agency-") ? agent.slice("agency-".length) : agent;
+  const base = agent.split("/").pop() ?? agent;
+  const name = (base.split("@")[0] ?? base).split(":")[0] ?? base;
+  return name.startsWith("agency-") ? name.slice("agency-".length) : name;
 }
 
 /** Map KIT_TOKEN_<ROLE> onto GITLAB_TOKEN for Agency sessions. */

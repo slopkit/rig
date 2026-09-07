@@ -155,12 +155,16 @@ describe("session-fs", () => {
       }
     });
 
-    test("cloneGitEnv puts the token in a git extraHeader, not argv", () => {
+    test("cloneGitEnv puts Basic oauth2 auth in a git extraHeader, not argv", () => {
       const env = cloneGitEnv("glpat-secret", "gitlab.techtailors.net", {});
       expect(env.GIT_CONFIG_KEY_0).toBe(
         "http.https://gitlab.techtailors.net/.extraHeader",
       );
-      expect(env.GIT_CONFIG_VALUE_0).toBe("PRIVATE-TOKEN: glpat-secret");
+      // GitLab git HTTP expects Basic auth; PRIVATE-TOKEN is API-only and
+      // leaves git prompting for a username (session create then fails).
+      expect(env.GIT_CONFIG_VALUE_0).toBe(
+        `Authorization: Basic ${Buffer.from("oauth2:glpat-secret").toString("base64")}`,
+      );
     });
 
     test("clone uses GITLAB_TOKEN from the agency layer via env, not argv", async () => {
@@ -189,7 +193,9 @@ describe("session-fs", () => {
         });
         const argv = spawn.mock.calls[0]![0] as string[];
         expect(argv.join(" ")).not.toContain("glpat-secret");
-        expect(seenEnv?.GIT_CONFIG_VALUE_0).toBe("PRIVATE-TOKEN: glpat-secret");
+        expect(seenEnv?.GIT_CONFIG_VALUE_0).toBe(
+          `Authorization: Basic ${Buffer.from("oauth2:glpat-secret").toString("base64")}`,
+        );
       } finally {
         spawn.mockRestore();
         rmSync(mat, { recursive: true, force: true });

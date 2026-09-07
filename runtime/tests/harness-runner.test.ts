@@ -44,6 +44,9 @@ describe("harness-runner", () => {
 
   test("KIT_TOKEN_<ROLE> maps onto GITLAB_TOKEN", () => {
     expect(roleFromAgentName("agency-developer")).toBe("developer");
+    expect(roleFromAgentName("repo.slopkit.dev/agency-scaffolder:latest")).toBe(
+      "scaffolder",
+    );
     const secrets = agencySessionSecrets("agency-developer", {
       KIT_TOKEN_DEVELOPER: "glpat-role",
       DEEPSEEK_API_KEY: "sk-ds",
@@ -52,6 +55,17 @@ describe("harness-runner", () => {
     expect(secrets.GITLAB_TOKEN).toBe("glpat-role");
     expect(secrets.DEEPSEEK_API_KEY).toBe("sk-ds");
     expect(secrets.GITLAB_HOST).toBe("gitlab.techtailors.net");
+  });
+
+  test("image refs still map KIT_TOKEN_<ROLE> for clone and Flue", () => {
+    const secrets = agencySessionSecrets(
+      "repo.slopkit.dev/agency-scaffolder:latest",
+      {
+        GITLAB_TOKEN: "glpat-group",
+        KIT_TOKEN_SCAFFOLDER: "glpat-scaf",
+      },
+    );
+    expect(secrets.GITLAB_TOKEN).toBe("glpat-scaf");
   });
 
   test("enqueueSessionWork runs FIFO per session", async () => {
