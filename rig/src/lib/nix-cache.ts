@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 import type { S3Client } from "bun";
 import { publicObjectUrl, splitS3Repo } from "./image-ref.ts";
@@ -14,6 +15,16 @@ export function cacheObjectPrefix(repo: string): string {
 
 export function cacheUrl(repo: string): string {
   return publicObjectUrl(repo, cacheObjectPrefix(repo));
+}
+
+/** Local file:// binary cache. Incremental `nix copy` dest across publishes. */
+export function defaultNixCacheDir(env: NodeJS.ProcessEnv = process.env): string {
+  if (env.RIG_NIX_CACHE_DIR && env.RIG_NIX_CACHE_DIR.length > 0) {
+    return env.RIG_NIX_CACHE_DIR;
+  }
+  const xdg = env.XDG_CACHE_HOME;
+  const base = xdg && xdg.length > 0 ? xdg : join(homedir(), ".cache");
+  return join(base, "rig", "nix-cache");
 }
 
 export function nixCopyToCacheArgs(destDir: string, storePaths: string[]): string[] {
@@ -62,14 +73,72 @@ async function runNix(argv: string[]): Promise<void> {
   }
 }
 
+export type NixCopyToCacheDeps = {
+  run?: (argv: string[]) => Promise<void>;
+};
+
+function storePathHash(storePath: string): string {
+  return basename(storePath).slice(0, 32);
+}
+
+function fileCacheHasStorePath(cacheDir: string, storePath: string): boolean {
+  return fileCacheHasHash(cacheDir, storePathHash(storePath), new Set());
+}
+
+function fileCacheHasHash(
+  cacheDir: string,
+  hash: string,
+  seen: Set<string>,
+): boolean {
+  if (seen.has(hash)) return true;
+  seen.add(hash);
+  const narinfoPath = join(cacheDir, `${hash}.narinfo`);
+  if (!existsSync(narinfoPath)) return false;
+  const text = readFileSync(narinfoPath, "utf8");
+  const url = /^URL:\s*(.+)$/m.exec(text);
+  if (url && !existsSync(join(cacheDir, url[1].trim()))) return false;
+  const refs = /^References:\s*(.*)$/m.exec(text);
+  if (!refs) return true;
+  for (const ref of refs[1].trim().split(/\s+/).filter(Boolean)) {
+    if (!fileCacheHasHash(cacheDir, ref, seen)) return false;
+  }
+  return true;
+}
+
+let copyLock: Promise<void> = Promise.resolve();
+
+async function withCopyLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = copyLock;
+  let release!: () => void;
+  copyLock = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
 export async function nixCopyToBinaryCache(
   destDir: string,
   storePaths: string[],
   log: CacheLogger = () => {},
+  deps: NixCopyToCacheDeps = {},
 ): Promise<void> {
-  mkdirSync(destDir, { recursive: true });
-  log(`nix copy → file://${destDir} (${storePaths.length} root${storePaths.length === 1 ? "" : "s"})`);
-  await runNix(nixCopyToCacheArgs(destDir, storePaths));
+  return withCopyLock(async () => {
+    mkdirSync(destDir, { recursive: true });
+    if (storePaths.every((path) => fileCacheHasStorePath(destDir, path))) {
+      log(
+        `nix copy skipped (${storePaths.length} already in ${destDir})`,
+      );
+      return;
+    }
+    log(`nix copy → file://${destDir} (${storePaths.length} root${storePaths.length === 1 ? "" : "s"})`);
+    const run = deps.run ?? runNix;
+    await run(nixCopyToCacheArgs(destDir, storePaths));
+  });
 }
 
 /** Realize `storePath` into `destStoreRoot/nix/store/…`. Returns the realized path. */

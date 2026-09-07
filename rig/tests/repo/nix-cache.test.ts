@@ -1,8 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   cacheObjectPrefix,
   cacheUrl,
+  defaultNixCacheDir,
   nixCopyFromCacheArgs,
+  nixCopyToBinaryCache,
   nixCopyToCacheArgs,
 } from "../../src/lib/nix-cache.ts";
 
@@ -54,5 +59,91 @@ describe("nix binary cache", () => {
       "local?root=/data/store",
       "/nix/store/ccc-kit-agent-deepwriter-root",
     ]);
+  });
+});
+
+describe("defaultNixCacheDir", () => {
+  test("uses $XDG_CACHE_HOME/rig/nix-cache", () => {
+    expect(defaultNixCacheDir({ XDG_CACHE_HOME: "/tmp/xdg-cache" })).toBe(
+      "/tmp/xdg-cache/rig/nix-cache",
+    );
+  });
+
+  test("uses $RIG_NIX_CACHE_DIR when set", () => {
+    expect(
+      defaultNixCacheDir({
+        RIG_NIX_CACHE_DIR: "/var/cache/rig-nix",
+        XDG_CACHE_HOME: "/tmp/xdg-cache",
+      }),
+    ).toBe("/var/cache/rig-nix");
+  });
+
+  test("falls back to ~/.cache/rig/nix-cache", () => {
+    expect(defaultNixCacheDir({})).toBe(
+      join(homedir(), ".cache", "rig", "nix-cache"),
+    );
+  });
+});
+
+const STORE_HASH = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const STORE_PATH = `/nix/store/${STORE_HASH}-git`;
+
+describe("nixCopyToBinaryCache", () => {
+  test("invokes nix copy when the dest cache does not have the store path", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rig-nix-cache-miss-"));
+    const ran: string[][] = [];
+    try {
+      await nixCopyToBinaryCache(dir, [STORE_PATH], () => {}, {
+        run: async (argv) => {
+          ran.push(argv);
+        },
+      });
+      expect(ran).toEqual([nixCopyToCacheArgs(dir, [STORE_PATH])]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("does not invoke nix copy when every store path already has a narinfo", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rig-nix-cache-hit-"));
+    const ran: string[][] = [];
+    try {
+      mkdirSync(join(dir, "nar"));
+      writeFileSync(
+        join(dir, `${STORE_HASH}.narinfo`),
+        `StorePath: ${STORE_PATH}\nURL: nar/git.nar.xz\n`,
+      );
+      writeFileSync(join(dir, "nar/git.nar.xz"), "nar-bytes");
+      await nixCopyToBinaryCache(dir, [STORE_PATH], () => {}, {
+        run: async (argv) => {
+          ran.push(argv);
+        },
+      });
+      expect(ran).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("invokes nix copy when a referenced narinfo is missing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rig-nix-cache-partial-"));
+    const ran: string[][] = [];
+    const dep = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    try {
+      mkdirSync(join(dir, "nar"));
+      writeFileSync(
+        join(dir, `${STORE_HASH}.narinfo`),
+        `StorePath: ${STORE_PATH}\nURL: nar/git.nar.xz\nReferences: ${STORE_HASH} ${dep}\n`,
+      );
+      writeFileSync(join(dir, "nar/git.nar.xz"), "nar-bytes");
+      await nixCopyToBinaryCache(dir, [STORE_PATH], () => {}, {
+        run: async (argv) => {
+          ran.push(argv);
+        },
+      });
+      expect(ran).toEqual([nixCopyToCacheArgs(dir, [STORE_PATH])]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,6 +1,4 @@
-import { mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import type { S3Client } from "bun";
 import { avatarFile } from "./avatar.ts";
 import {
@@ -24,6 +22,7 @@ import {
 } from "./image-ref.ts";
 import {
   cacheUrl,
+  defaultNixCacheDir,
   nixCopyToBinaryCache,
   syncBinaryCacheToS3,
 } from "./nix-cache.ts";
@@ -245,7 +244,7 @@ async function pushPathsToCache(
   storePaths: string[],
   log: PublishLogger,
 ): Promise<{ uploaded: number }> {
-  const cacheDir = mkdtempSync(join(tmpdir(), "rig-nix-cache-"));
+  const cacheDir = defaultNixCacheDir();
   await nixCopyToBinaryCache(cacheDir, storePaths, log);
   return syncBinaryCacheToS3(client, repo, cacheDir, log);
 }
