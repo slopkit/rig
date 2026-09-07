@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import type { S3Client } from "bun";
-import { loadCatalog } from "../../src/lib/publish.ts";
+import {
+  loadCatalog,
+  publishLayerImage,
+} from "../../src/lib/publish.ts";
+import { renderRepoHome } from "../../src/lib/card-html.ts";
 import type { RepoCatalog } from "../../src/lib/card.ts";
+import type { NixLayer } from "../../src/lib/nix-eval.ts";
 
 function fakeS3(text: string | null): S3Client {
   return {
@@ -32,6 +37,26 @@ const foreign: RepoCatalog = {
   layers: [],
 };
 
+function nixLayer(partial: Partial<NixLayer> & Pick<NixLayer, "name">): NixLayer {
+  return {
+    description: "",
+    image: null,
+    depends: [],
+    enable: true,
+    packages: [],
+    scripts: {},
+    skills: [],
+    models: { default: null, providers: {} },
+    mcp: {},
+    secretspec: null,
+    sandbox: { networkAllow: [], networkDeny: [], fsWriteAllow: [], fsWriteDeny: [] },
+    files: [],
+    hooks: [],
+    dir: `kitLayers.${partial.name}`,
+    ...partial,
+  };
+}
+
 describe("loadCatalog", () => {
   test("prefers public HTTPS catalog when S3 read misses", async () => {
     const catalog = await loadCatalog(fakeS3(null), "https://repo.slopkit.dev", {
@@ -56,5 +81,28 @@ describe("loadCatalog", () => {
     expect(catalog.agents).toEqual([]);
     expect(catalog.layers).toEqual([]);
     expect(catalog.repo).toBe("https://repo.slopkit.dev");
+  });
+});
+
+describe("publish catalog merge", () => {
+  test("keeps third-party agents on the repo home after publishing a kit layer", async () => {
+    const catalog = await loadCatalog(fakeS3(null), "https://repo.slopkit.dev", {
+      fetchPublic: async () => JSON.stringify(foreign),
+    });
+    await publishLayerImage({
+      root: "/kit",
+      client: fakeS3(null),
+      repo: "https://repo.slopkit.dev",
+      name: "unslop",
+      tag: "latest",
+      catalog,
+      log: () => {},
+      evalLayer: async () => nixLayer({ name: "unslop" }),
+    });
+    expect(catalog.agents.map((a) => a.name)).toContain("third-party");
+    expect(catalog.layers.map((l) => l.name)).toContain("unslop");
+    const html = renderRepoHome(catalog);
+    expect(html).toContain("third-party");
+    expect(html).toContain("unslop");
   });
 });

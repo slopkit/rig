@@ -4,7 +4,7 @@
     kitLayers.chromium = import ./default.nix;
     kitLayerMeta.chromium = {
       name = "chromium";
-      description = "Chromium browser with a trimmed GStreamer dependency closure.";
+      description = "Chromium with slim GStreamer deps; en-US locales only, no Vulkan validation layer.";
       depends = [ ];
     };
   };
