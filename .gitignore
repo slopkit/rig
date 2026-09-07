@@ -17,3 +17,5 @@ node_modules/
 *.qcow2
 result
 result-*
+.worktrees/
+.superpowers/

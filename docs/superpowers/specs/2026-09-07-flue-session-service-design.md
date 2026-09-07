@@ -1,0 +1,275 @@
+# Flue as a session service
+
+Date: 2026-09-07  
+Status: accepted  
+Related: [`2026-08-31-kit-shell-session-root-design.md`](./2026-08-31-kit-shell-session-root-design.md), [`2026-09-01-native-skills-harness-modules-design.md`](./2026-09-01-native-skills-harness-modules-design.md), [`2026-09-01-root-devenv-dx-only-adr.md`](../../adr/2026-09-01-root-devenv-dx-only-adr.md)
+
+## Problem
+
+Agency Flue agents fail in Rig sessions because `flue run` uses Vite with
+**project root = process cwd** (the clone workdir). Agent packages live under
+`/lib/node_modules`, workspace packages under `workdir/node_modules`. A
+harness-runner that symlinks `$HOME/node_modules` → Flue/Agency paths is the
+wrong seam: the runner must not know what Flue is, and agent vs workspace
+Node trees must not share a resolve root.
+
+## Goals
+
+- Run Flue as a **warm session service** (create once, prompt many times).
+- **`@flue` owned by the flue layer**, not agency.
+- Agent Node packages under **`/lib/node_modules`**; workspace deps only under
+  **`workdir/node_modules`**. No `$HOME` → `/lib` mapping.
+- Harness-runner stays **harness-agnostic** (no Flue package paths).
+- Generic path for **language runtimes / module trees** so other languages can
+  follow the same pattern later.
+- Root devenv remains **monorepo DX only** (existing ADR).
+
+## Non-goals (this design)
+
+- Host devenv `processes` / profiles that import agent layers.
+- Making OpenCode/Claude into session services (unchanged one-shot/PTY model).
+- Shipping a public Flue HTTP API outside the session bwrap network.
+- Full devenv-eval for session roots in this change (optional follow-up).
+
+## Decision summary
+
+1. Generalize MCP spawn into **session services**.
+2. Flue harness declares a long-lived Flue service whose app root is under
+   `/lib`; prompts are delivered to that service, not via `flue run`.
+3. Flue layer packages `@flue/*` (and the service binary/app). Agency ships
+   role agent modules only.
+4. Language modules declare toolchain + optional **agent** module trees into
+   `/lib/...`; workspace installs stay in the workdir.
+
+---
+
+## Ownership
+
+| Piece | Owner |
+|--------|--------|
+| `@flue/*`, Flue service app, Node for Flue | **flue layer** → `/lib/node_modules/@flue/…`, service on `PATH` / services manifest |
+| Role agents, GitLab tools, agency secrets | **agency layer** (no nested `@flue`) |
+| Workspace `package.json` / `node_modules` | **workdir only** |
+| Start services + deliver work | **runtime** via generic `services.json` / harness metadata — no Flue names |
+
+Agency agents **depend on** the flue layer in the stack. Publishing
+`agency-*` images continues to compose flue + agency (+ git, unslop, …).
+
+---
+
+## Session services
+
+### Today
+
+`startSessionProcesses` reads `mcp.json` and detaches MCP servers inside
+bwrap. Create/prompt runs `harness.json` `run` argv (`flue run … --message`).
+
+### Target
+
+Materialize a **`services.json`** (MCP can remain a special case or become
+entries with `kind: "mcp"`):
+
+```json
+{
+  "services": {
+    "flue": {
+      "command": ["flue-agent-server"],
+      "env": {},
+      "ready": { "tcp": "127.0.0.1:3583", "timeoutMs": 60000 },
+      "work": {
+        "kind": "http",
+        "url": "http://127.0.0.1:3583/v1/prompt"
+      }
+    }
+  }
+}
+```
+
+Runtime on session create:
+
+1. Prepare FS (home, workdir, root) as today.
+2. Start all services; wait for `ready` probes.
+3. If `work.prompt` is present, deliver via the harness’s **work** endpoint
+   (FIFO queue per session, same as today’s `enqueueSessionWork`).
+
+On prompt / ACP `session/prompt`: deliver to the same work endpoint; do **not**
+spawn a new Flue process.
+
+On session stop / wipe: kill the service process set (same as MCP PIDs today).
+
+**Harness-runner** only: read harness/services metadata, spawn argv, HTTP/unix
+POST for work, collect result. No `@flue` paths, no `NODE_PATH` hacks.
+
+OpenCode/Claude keep `harness.json` `run` one-shot (or PTY attach) until a
+later design; flue is the first service-backed harness.
+
+---
+
+## Prompt protocol
+
+**v1: HTTP inside the session network namespace** (loopback only).
+
+Request (supervisor → Flue service):
+
+```http
+POST /v1/prompt
+Content-Type: application/json
+
+{
+  "conversationId": "<session id or caller id>",
+  "message": "<prompt text>",
+  "data": { }
+}
+```
+
+Response:
+
+```json
+{
+  "ok": true,
+  "stopReason": "end_turn",
+  "output": "<assistant text or structured summary>",
+  "code": 0
+}
+```
+
+On failure: non-2xx or `{ ok: false, code, output }` → ACP/runtime maps to
+`stopReason: "error"`.
+
+**Why not unix socket in v1:** HTTP is enough for loopback, easier readiness
+probes and curl debugging inside `rig shell`. Socket can be added later as
+`work.kind: "unix"`.
+
+**Why not ACP directly into Flue:** ACP stays the supervisor↔client bridge.
+Flue speaks a small private work protocol so the runtime stays the only ACP
+server.
+
+Conversation durability: Flue service uses agency `db.ts` /
+`FLUE_DATABASE_URL` (Postgres) as today; process restart mid-MR can continue
+the same `conversationId` when the service comes back (best-effort; create
+always starts the service before first prompt).
+
+---
+
+## Build shape (flue service app)
+
+Flue’s supported long-lived shape is a **Vite + `@flue/vite` + Hono** app
+(`vite build` / `vite preview` or node on the built entry)—not repeated
+`flue run`.
+
+### Flue layer
+
+- Nix-install `@flue/cli`, `@flue/runtime`, `@flue/vite`, and peer tooling
+  needed to run the service (`nodejs`, `vite`, `hono` as required) into
+  `/lib/node_modules` (flat under `/lib`, owned by this layer).
+- Ship a **`flue-agent-server`** (name TBD) derivation:
+  - App root **fixed under `/lib/.../flue-agent`** (or similar), never the
+    workdir.
+  - Loads role agent module path from env (e.g. `FLUE_AGENT_MODULE`) or a
+    small config file materialized by the flue harness.
+  - Exposes `POST /v1/prompt` using Flue `start()` / assembled Node runtime
+    (or the generated Hono entry—implementation choice in the plan; must keep
+    Vite resolve root = app root under `/lib`).
+  - Tool/sandbox cwd for the agent remains **`/home/agent/workdir`**
+    (`CI_PROJECT_DIR` / Flue env cwd), independent of the app root.
+
+### Flue harness module
+
+Writes:
+
+- `services.json` entry for the Flue service (command, ready, work URL).
+- Optional thin `flue.config.ts` **inside the flue app root** (materialize
+  into the layer package or generated under `/lib/...`), with `db` pointing at
+  agency’s filesystem `db.ts` when agency is on the stack.
+- Does **not** emit one-shot `harness.json` `run: ["flue","run",…]` for
+  agency roles (or emits `harness.json` with `"mode": "service", "service":
+  "flue"` for the runner).
+
+### Agency layer
+
+- Packages `@slopkit/agency` **without** bundling `@flue` (peer: flue layer
+  present).
+- Agents stay at `/lib/node_modules/@slopkit/agency/src/agents/<role>.ts`
+  (or agency-owned path under `/lib`).
+- Stack order: `… → flue → agency → …` so the service can import agency
+  modules from `/lib`.
+
+Revert any runtime `ensureHomeNodeModules` / agency-specific `NODE_PATH`
+logic when this lands.
+
+---
+
+## Language modules (generic)
+
+devenv’s `languages.*` shape is the UX analogue; session roots consume
+**first-class layer options** that feed `packages` + `/lib` trees (root devenv
+does not import agent layers).
+
+### Node / JavaScript (v1 sketch)
+
+```nix
+agent.layers.flue = {
+  languages.javascript = {
+    enable = true;
+    package = pkgs.nodejs_26;           # toolchain → session packages / PATH
+    agentModules = [ flueNpm ];         # store tree → /lib/node_modules
+    # workspaceInstall = false;         # never npm-install into workdir from the layer
+  };
+};
+```
+
+| Concern | Location |
+|---------|----------|
+| Runtime (`node`, `npm`) | session `packages` → `/bin` |
+| Agent libraries (`@flue`, app) | `/lib/node_modules` (immutable, Nix) |
+| Project / clone deps | `workdir/node_modules` only (human or agent `npm i` in the clone) |
+
+Other languages later: same split (toolchain on PATH vs project env under
+workdir; agent-scoped libs under `/lib/...` if needed).
+
+Workspace and agent trees must not be merged into `$HOME/node_modules`.
+
+---
+
+## Runtime contract changes
+
+| Surface | Change |
+|---------|--------|
+| Materialize | Emit `services.json` (+ optional harness `mode: service`) |
+| Session create | Start services; ready probe; then optional first work |
+| Prompt / ACP | HTTP work to service; keep FIFO |
+| `harness.json` | Service mode for flue; keep `run` for other harnesses |
+| Health / failure | If Flue service exits non-zero, mark session failed (or restart policy—plan chooses; v1 = fail the prompt and log) |
+| Version | Bump `runtime/package.json` when the supervisor contract changes |
+
+Relay / Agency webhook dispatch unchanged: still create/prompt named sessions.
+
+---
+
+## Alternatives rejected (for this design)
+
+- **One-shot `flue run` + HOME→`/lib` links** — wrong seam; conflicts with workspace.
+- **Standalone app but still one process per prompt (approach B)** — better than today, but user chose warm service (C).
+- **Flue as host devenv process** — violates root-devenv DX-only ADR.
+- **Putting agent `node_modules` on the Node walk from workdir via `$HOME`** —
+  workspace fallthrough into agent packages.
+
+---
+
+## Implementation order (outline; plan comes after spec approval)
+
+1. Revert Flue-specific harness-runner hacks; bump runtime.
+2. Session services generalization (`services.json` + ready + work HTTP).
+3. Flue layer: own `@flue` + `flue-agent-server` under `/lib`.
+4. Flue harness: service metadata; stop emitting one-shot `flue run` for roles.
+5. Agency layer: drop nested `@flue`; depend on flue layer packages.
+6. Optional: `languages.javascript` options wiring into `packages` + agentModules.
+7. Publish/redeploy; wipe stale sessions; verify kit-* notes on a test MR.
+
+## Open points (resolve in plan)
+
+- Exact listen port / bind address and whether bwrap needs `--share-net` already
+  implied by session networking.
+- `start()` sidecar vs full Vite-built Hono entry for `flue-agent-server`.
+- Whether MCP stays separate file or merges into `services.json` in the same PR.
+- Restart vs fail when the Flue service crashes between prompts.
