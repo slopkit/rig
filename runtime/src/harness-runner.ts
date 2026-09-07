@@ -3,10 +3,14 @@ import { join } from "node:path";
 import { bwrapEnterArgs } from "./bwrap.ts";
 import type { SessionRecord } from "./backends/types.ts";
 import { runtimeLog } from "./log.ts";
+import {
+  primaryWorkService,
+  readServicesJson,
+} from "./session-services.ts";
 
-export type HarnessJson = {
-  run: string[];
-};
+export type HarnessJson =
+  | { mode?: "run"; run: string[] }
+  | { mode: "service"; service?: string };
 
 export type HarnessRunResult = {
   code: number;
@@ -35,7 +39,20 @@ export function readHarnessJson(homeDir: string): HarnessJson {
   if (!existsSync(path)) {
     throw new Error(`harness.json not found in ${homeDir}`);
   }
-  const parsed = JSON.parse(readFileSync(path, "utf8")) as { run?: unknown };
+  const parsed = JSON.parse(readFileSync(path, "utf8")) as {
+    mode?: unknown;
+    run?: unknown;
+    service?: unknown;
+  };
+  if (parsed.mode === "service") {
+    if (parsed.service !== undefined && typeof parsed.service !== "string") {
+      throw new Error("harness.json: service must be a string");
+    }
+    return {
+      mode: "service",
+      ...(parsed.service !== undefined ? { service: parsed.service } : {}),
+    };
+  }
   if (!Array.isArray(parsed.run) || parsed.run.some((x) => typeof x !== "string")) {
     throw new Error("harness.json: run must be a string array");
   }
@@ -73,15 +90,22 @@ export function buildHarnessArgv(
 ): string[] {
   const argv = [...run];
   const event = work?.event;
-  const conversationId =
-    event && typeof event === "object" && event !== null &&
-      "conversationId" in event && typeof event.conversationId === "string"
-      ? event.conversationId
-      : fallbackConversationId;
+  const conversationId = conversationIdFromWork(work, fallbackConversationId);
   if (conversationId) argv.push("--id", conversationId);
   if (work?.prompt !== undefined) argv.push("--message", work.prompt);
   if (event !== undefined) argv.push("--data", JSON.stringify(event));
   return argv;
+}
+
+function conversationIdFromWork(
+  work: { prompt?: string; event?: unknown } | undefined,
+  fallbackConversationId: string,
+): string {
+  const event = work?.event;
+  return event && typeof event === "object" && event !== null &&
+      "conversationId" in event && typeof event.conversationId === "string"
+    ? event.conversationId
+    : fallbackConversationId;
 }
 
 const tails = new Map<string, Promise<unknown>>();
@@ -140,6 +164,35 @@ export function summarizeHarnessCommand(command: string[]): string {
   return out.join(" ");
 }
 
+export async function deliverHttpWork(
+  url: string,
+  body: { conversationId: string; message: string; data?: unknown },
+): Promise<HarnessRunResult> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const json = (await res.json()) as {
+    ok?: boolean;
+    stopReason?: "end_turn" | "error";
+    output?: string;
+    code?: number;
+  };
+  if (!res.ok || json.ok === false) {
+    return {
+      code: json.code ?? res.status,
+      stopReason: "error",
+      output: json.output ?? `work POST failed ${res.status}`,
+    };
+  }
+  return {
+    code: json.code ?? 0,
+    stopReason: json.stopReason ?? "end_turn",
+    output: json.output ?? "",
+  };
+}
+
 export async function runSessionHarness(
   session: SessionRecord,
   work: { prompt?: string; event?: unknown } | undefined,
@@ -151,6 +204,19 @@ export async function runSessionHarness(
   if (!session.fs) throw new Error(`session ${session.id} has no filesystem`);
   const label = session.name ?? session.id;
   const harness = readHarnessJson(session.fs.homeDir);
+  if (harness.mode === "service") {
+    const file = readServicesJson(session.fs.homeDir);
+    if (!file) throw new Error("harness mode service but services.json missing");
+    const svc = primaryWorkService(file);
+    if (!svc?.work || svc.work.kind !== "http") {
+      throw new Error("no http work service in services.json");
+    }
+    return deliverHttpWork(svc.work.url, {
+      conversationId: conversationIdFromWork(work, session.id),
+      message: work?.prompt ?? "",
+      ...(work?.event !== undefined ? { data: work.event } : {}),
+    });
+  }
   const command = buildHarnessArgv(harness.run, work, session.id);
   runtimeLog(
     `session ${label} harness start cmd=${summarizeHarnessCommand(command)} ` +

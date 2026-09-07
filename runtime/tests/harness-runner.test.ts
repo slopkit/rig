@@ -194,6 +194,57 @@ describe("harness-runner", () => {
     }
   });
 
+  test("runSessionHarness posts to services.json work URL when mode is service", async () => {
+    const home = mkdtempSync(join(tmpdir(), "home-"));
+    const work = mkdtempSync(join(tmpdir(), "work-"));
+    const root = mkdtempSync(join(tmpdir(), "root-"));
+    writeFileSync(
+      join(home, "harness.json"),
+      JSON.stringify({ mode: "service" }),
+    );
+    writeFileSync(
+      join(home, "services.json"),
+      JSON.stringify({
+        services: {
+          flue: {
+            command: ["flue-agent-server"],
+            work: { kind: "http", url: "http://127.0.0.1:9/v1/prompt" },
+          },
+        },
+      }),
+    );
+    const session: SessionRecord = {
+      id: "sess-service",
+      name: "service-session",
+      agent: "deepwriter",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      fs: { homeDir: home, workdirHostPath: work, rootStorePath: root },
+    };
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          stopReason: "end_turn",
+          output: "hello",
+          code: 0,
+        }),
+        { status: 200 },
+      )) as typeof fetch;
+    try {
+      const result = await runSessionHarness(session, { prompt: "ping" });
+      expect(result).toEqual({
+        code: 0,
+        stopReason: "end_turn",
+        output: "hello",
+      });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
   test("runSessionHarness does not set agency NODE_PATH or create home node_modules", async () => {
     const prevBwrap = process.env.RIG_BWRAP;
     process.env.RIG_BWRAP = "/usr/bin/true";
