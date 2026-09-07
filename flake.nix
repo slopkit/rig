@@ -174,6 +174,19 @@
             name = "unslop";
           };
 
+          # Agent root for the warm Flue session service: agency stacks flue
+          # the same way, so `/bin/flue-agent-server` and `/lib/node_modules`
+          # must come out of the layer alone.
+          flueRoot = eng.sessionRootAgent {
+            layerModules = builtins.attrValues kitLayers;
+            agentModule = { ... }: {
+              agent.name = "flue-session-smoke";
+              agent.description = "Flue session service smoke";
+              agent.stack = [ "flue" ];
+              agent.layers.flue.enable = true;
+            };
+          };
+
           # Thin root: /bin/bash is a store symlink. Closure is published via
           # nix copy, not copied into $out.
           checkRootEnterable = name: root: pkgs.runCommand "check-${name}-root" { inherit root; } ''
@@ -401,6 +414,34 @@
               grep -q 'db: "/lib/node_modules/@slopkit/agency/db.ts"' "$flueAgent/flue.config.ts"
               [ -f "$flueAgent/flue.config.ts" ]
               [ -L "$flueAgent/.flue/skills" ] || [ -d "$flueAgent/.flue/skills" ]
+              touch "$out"
+            '';
+
+          flue-session-root = pkgs.runCommand "check-flue-session-root"
+            { root = flueRoot; }
+            ''
+              set -euo pipefail
+              [ -x "$root/bin/flue-agent-server" ]
+              [ -x "$root/bin/node" ]
+              [ -f "$root/lib/flue-agent-server/server.mjs" ]
+              # Agent packages resolve `@flue/*` through /lib/node_modules.
+              [ -d "$root/lib/node_modules/@flue/runtime" ]
+              [ -d "$root/lib/node_modules/@flue/postgres" ]
+              touch "$out"
+            '';
+
+          flue-agent-server = pkgs.runCommand "check-flue-agent-server"
+            {
+              root = flueRoot;
+              tests = ./layers/flue/server/test;
+            }
+            ''
+              set -euo pipefail
+              export HOME="$TMPDIR"
+              export FLUE_AGENT_SERVER_BIN="$root/bin/flue-agent-server"
+              export FLUE_AGENT_SERVER_SRC="$root/lib/flue-agent-server"
+              export FLUE_AGENT_SERVER_MODULES="$root/lib/node_modules"
+              "$root/bin/node" --test "$tests"/*.test.mjs
               touch "$out"
             '';
 
