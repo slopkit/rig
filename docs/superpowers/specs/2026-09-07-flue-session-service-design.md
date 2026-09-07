@@ -129,7 +129,8 @@ Response:
   "ok": true,
   "stopReason": "end_turn",
   "output": "<assistant text or structured summary>",
-  "code": 0
+  "code": 0,
+  "updates": []
 }
 ```
 

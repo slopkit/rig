@@ -74,16 +74,32 @@ export function recordSessionTurn(
   sessionId: string,
   prompt: string,
   output: string,
+  updates?: unknown[],
 ): void {
   bridge.pushUpdate(sessionId, {
     sessionUpdate: "user_message_chunk",
     content: { type: "text", text: prompt },
   });
+  pushWorkUpdates(bridge, sessionId, output, updates);
+  (bridge as AcpBridgeInternal)._workReplayed.add(sessionId);
+}
+
+function pushWorkUpdates(
+  bridge: AcpBridge,
+  sessionId: string,
+  output: string,
+  updates?: unknown[],
+): void {
+  if (Array.isArray(updates) && updates.length > 0) {
+    for (const update of updates) {
+      if (update !== undefined) bridge.pushUpdate(sessionId, update);
+    }
+    return;
+  }
   bridge.pushUpdate(sessionId, {
     sessionUpdate: "agent_message_chunk",
     content: { type: "text", text: output || "(empty)" },
   });
-  (bridge as AcpBridgeInternal)._workReplayed.add(sessionId);
 }
 
 export function createAcpBridge(opts?: { logs?: SessionLogStore }): AcpBridge {
@@ -217,10 +233,12 @@ function createAcpServer(
         event: session.work?.event,
       }),
     );
-    bridge.pushUpdate(session.id, {
-      sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: result.output || `flue exited ${result.code}` },
-    });
+    pushWorkUpdates(
+      bridge,
+      session.id,
+      result.output || `flue exited ${result.code}`,
+      result.updates,
+    );
     return {
       stopReason: result.stopReason,
       updates: bridge.drainUpdates(session.id).map((u) => u.update),

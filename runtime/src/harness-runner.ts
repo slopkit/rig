@@ -17,6 +17,8 @@ export type HarnessRunResult = {
   code: number;
   stopReason: "end_turn" | "error";
   output: string;
+  /** ACP-shaped session updates from the work service. Opaque to the runner. */
+  updates?: unknown[];
 };
 
 export type SpawnHarness = (
@@ -107,7 +109,7 @@ export function agencyMrEnvFromWork(
   }
   if (typeof rec.mrIid === "number" && Number.isFinite(rec.mrIid)) {
     out.CI_MERGE_REQUEST_IID = String(rec.mrIid);
-  } else if (typeof rec.mrIid === "string" && /^\d+$/.test(rec.mrIid)) {
+  } else   if (typeof rec.mrIid === "string" && /^\d+$/.test(rec.mrIid)) {
     out.CI_MERGE_REQUEST_IID = rec.mrIid;
   }
   return out;
@@ -253,6 +255,7 @@ export async function deliverHttpWork(
     stopReason?: "end_turn" | "error";
     output?: string;
     code?: number;
+    updates?: unknown;
   };
   try {
     json = (await res.json()) as typeof json;
@@ -265,18 +268,25 @@ export async function deliverHttpWork(
         describeError(error),
     };
   }
+  const updates = workUpdates(json.updates);
   if (!res.ok || json.ok === false) {
     return {
       code: json.code ?? res.status,
       stopReason: "error",
       output: json.output ?? `work POST failed ${res.status}`,
+      ...(updates ? { updates } : {}),
     };
   }
   return {
     code: json.code ?? 0,
     stopReason: json.stopReason ?? "end_turn",
     output: json.output ?? "",
+    ...(updates ? { updates } : {}),
   };
+}
+
+function workUpdates(value: unknown): unknown[] | undefined {
+  return Array.isArray(value) && value.length > 0 ? value : undefined;
 }
 
 export async function runSessionHarness(

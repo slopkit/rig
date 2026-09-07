@@ -149,6 +149,7 @@ export function createNixBackend(
           session.id,
           spec.work.prompt,
           result.output,
+          result.updates,
         );
         if (result.stopReason === "error") {
           runtimeLog(

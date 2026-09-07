@@ -356,3 +356,4 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - Runtime image builds must `COPY patches/` before `bun install --frozen-lockfile` because `bun.lock` references patched deps (e.g. `secretspec@0.20.0.patch`).
 - `repo.slopkit.dev` is a Garage website bucket (nix-configs); `loadCatalog` must prefer anonymous HTTPS `catalog.json` before S3 so publish does not wipe foreign home-page entries.
 - `chromium` is a standalone kit layer; `agent-browser` depends on it rather than bundling Chromium itself.
+- Flue `/v1/prompt` maps conversation-stream chunks onto ACP `updates` (thought, tool_call, tool_call_update, assistant text). The harness runner forwards a generic `updates` array and stays Flue-blind; ACP pushes those instead of dumping `{ output }` when the array is non-empty.

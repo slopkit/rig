@@ -10,7 +10,9 @@ curl -fsS -X POST http://127.0.0.1:3583/v1/prompt \
   -d '{"conversationId":"<id>","message":"<text>"}'
 ```
 
-The reply is `{ ok, stopReason, output, code }`.
+The reply is `{ ok, stopReason, output, code, updates }`. `output` stays the
+assistant text; `updates` is ACP-shaped session chunks (thoughts, tool calls,
+assistant text) projected from Flue's conversation stream.
 
 Do not start a second Flue process on a session that already has one running,
 and do not run `flue run` — the session service owns the runtime and its

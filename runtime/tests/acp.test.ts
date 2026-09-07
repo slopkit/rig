@@ -177,4 +177,82 @@ describe("ACP bridge", () => {
       "opened task MR !2",
     ]);
   });
+
+  test("session/prompt pushes harness updates instead of dumping output", async () => {
+    const { createSessionLogStore } = await import("../src/session-logs.ts");
+    const logs = createSessionLogStore();
+    const bridge = createAcpBridge({ logs });
+    const harness: RunHarnessFn = async () => ({
+      code: 0,
+      stopReason: "end_turn",
+      output: "opened !2",
+      updates: [
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_1",
+          title: "spec_split_to_plans",
+          status: "in_progress",
+          rawInput: { slug: "demo" },
+        },
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_1",
+          status: "completed",
+          content: [
+            {
+              type: "content",
+              content: { type: "text", text: '{"plans":["task-a"]}' },
+            },
+          ],
+        },
+        {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "opened !2" },
+        },
+      ],
+    });
+    const res = await handleAcpRequest(
+      bridge,
+      sampleSession({ work: undefined }),
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "session/prompt",
+        params: { prompt: "split the spec" },
+      },
+      harness,
+    );
+    expect(res.error).toBeUndefined();
+    const blob = JSON.stringify((res.result as { updates: unknown[] }).updates);
+    expect(blob).toContain("spec_split_to_plans");
+    expect(blob).toContain("opened !2");
+    expect(blob).toContain("split the spec");
+    const kinds = logs.backlog("sess-1", "session").map((f) => f.kind);
+    expect(kinds).toEqual(["user", "tool", "tool", "assistant"]);
+    expect(logs.backlog("sess-1", "session").filter((f) => f.kind === "assistant")).toHaveLength(1);
+  });
+
+  test("recordSessionTurn prefers structured updates over the output blob", async () => {
+    const { createSessionLogStore } = await import("../src/session-logs.ts");
+    const { recordSessionTurn } = await import("../src/acp.ts");
+    const logs = createSessionLogStore();
+    const bridge = createAcpBridge({ logs });
+    recordSessionTurn(bridge, "sess-1", "split the spec", "opened !2", [
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_1",
+        title: "spec_split_to_plans",
+        status: "in_progress",
+      },
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "opened !2" },
+      },
+    ]);
+    expect(logs.backlog("sess-1", "session").map((f) => f.kind)).toEqual([
+      "user",
+      "tool",
+      "assistant",
+    ]);
+  });
 });

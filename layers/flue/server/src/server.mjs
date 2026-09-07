@@ -10,6 +10,7 @@ import { register } from "node:module";
 import { pathToFileURL } from "node:url";
 import { init } from "@flue/runtime";
 import { start } from "@flue/runtime/node";
+import { acpUpdatesFromChunks } from "./acp-updates.mjs";
 
 const DEFAULT_LISTEN = "127.0.0.1:3583";
 const DEFAULT_AGENT_MODULE_ROOTS = "/lib/node_modules";
@@ -84,17 +85,35 @@ async function handle(request, response) {
   const agent = init(agents[0], {
     ...(body.conversationId ? { id: body.conversationId } : {}),
   });
-  const receipt = await agent.dispatch({
-    message: body.message,
-    ...(body.data === undefined ? {} : { initialData: body.data }),
-  });
-  const reply = await agent.read(receipt);
-  respondJson(response, 200, {
-    ok: true,
-    stopReason: "end_turn",
-    output: reply.text,
-    code: 0,
-  });
+  const chunks = [];
+  try {
+    const receipt = await agent.dispatch({
+      message: body.message,
+      ...(body.data === undefined ? {} : { initialData: body.data }),
+    });
+    const reply = await agent.read(receipt, {
+      onEvent(chunk) {
+        chunks.push(chunk);
+      },
+    });
+    respondJson(response, 200, {
+      ok: true,
+      stopReason: "end_turn",
+      output: reply.text,
+      code: 0,
+      updates: acpUpdatesFromChunks(chunks),
+    });
+  } catch (error) {
+    const output = describe(error);
+    log(`prompt failed: ${output}`);
+    respondJson(response, 500, {
+      ok: false,
+      stopReason: "error",
+      output,
+      code: 1,
+      updates: acpUpdatesFromChunks(chunks),
+    });
+  }
 }
 
 /** Exported agents: capitalized function exports, Flue's own agent rule. */
@@ -150,6 +169,7 @@ function respondError(response, error) {
     stopReason: "error",
     output,
     code: 1,
+    updates: [],
   });
 }
 

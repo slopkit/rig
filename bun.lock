@@ -31,7 +31,7 @@
     },
     "runtime": {
       "name": "@slopkit/runtime",
-      "version": "0.3.21",
+      "version": "0.3.22",
       "dependencies": {
         "elysia": "^1.4.30",
         "json-rpc-2.0": "^1.8.0",

@@ -80,6 +80,7 @@ test("serves healthz and answers prompts with the work protocol", async (t) => {
   });
   assert.equal(typeof body.output, "string");
   assert.notEqual(body.output, "");
+  assert.ok(Array.isArray(body.updates));
   if (body.ok) {
     assert.equal(body.stopReason, "end_turn");
     assert.equal(body.code, 0);

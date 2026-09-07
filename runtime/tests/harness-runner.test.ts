@@ -244,6 +244,7 @@ describe("harness-runner", () => {
         stopReason: "end_turn",
         output: "hello",
       });
+      expect(result.updates).toBeUndefined();
       expect(seen[0]?.url).toBe("http://127.0.0.1:9/v1/prompt");
       expect(seen[0]?.init?.method).toBe("POST");
       expect(JSON.parse(String(seen[0]?.init?.body))).toEqual({
@@ -274,6 +275,45 @@ describe("harness-runner", () => {
     const result = await runSessionHarness(session, { prompt: "hi" });
     expect(result.stopReason).toBe("error");
     expect(result.output).toContain("no harness.json");
+  });
+
+  test("deliverHttpWork forwards work-protocol updates without interpreting them", async () => {
+    const prevFetch = globalThis.fetch;
+    const updates = [
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_1",
+        title: "spec_split_to_plans",
+        status: "in_progress",
+        rawInput: { slug: "demo" },
+      },
+      {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "opened !2" },
+      },
+    ];
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          stopReason: "end_turn",
+          output: "opened !2",
+          code: 0,
+          updates,
+        }),
+        { status: 200 },
+      )) as typeof fetch;
+    try {
+      const result = await deliverHttpWork("http://127.0.0.1:9/v1/prompt", {
+        conversationId: "c1",
+        message: "split",
+      });
+      expect(result.stopReason).toBe("end_turn");
+      expect(result.output).toBe("opened !2");
+      expect(result.updates).toEqual(updates);
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 
   test("deliverHttpWork maps a fetch rejection to an error result", async () => {
