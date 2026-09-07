@@ -10,9 +10,28 @@ import {
   readHarnessJson,
   roleFromAgentName,
   runSessionHarness,
+  summarizeHarnessCommand,
 } from "../src/harness-runner.ts";
 
 describe("harness-runner", () => {
+  test("summarizeHarnessCommand redacts message and data bodies", () => {
+    expect(
+      summarizeHarnessCommand([
+        "flue",
+        "run",
+        "agent.ts",
+        "--id",
+        "kit-1",
+        "--message",
+        "secret prompt text",
+        "--data",
+        "{\"role\":\"scaffolder\"}",
+      ]),
+    ).toBe(
+      "flue run agent.ts --id kit-1 --message <18 bytes> --data <21 bytes>",
+    );
+  });
+
   test("readHarnessJson loads run argv", () => {
     const dir = mkdtempSync(join(tmpdir(), "harness-"));
     writeFileSync(

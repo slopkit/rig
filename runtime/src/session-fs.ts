@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { workdirSpecSchema, type WorkdirSpec } from "./schemas.ts";
+import { runtimeLog } from "./log.ts";
 
 export type { WorkdirSpec };
 
@@ -163,6 +164,11 @@ async function prepareWorkdir(
       const args = ["clone"];
       if (workdir.ref) args.push("--branch", workdir.ref);
       args.push("--", workdir.url, ".");
+      runtimeLog(
+        `git clone start url=${workdir.url} ref=${workdir.ref ?? "(default)"} ` +
+          `token=${clone?.token ? "set" : "missing"} host=${clone?.host ?? "(default)"}`,
+      );
+      const started = Date.now();
       const proc = Bun.spawn(["git", ...args], {
         cwd: layout.workdirDir,
         env: cloneGitEnv(clone?.token, clone?.host),
@@ -172,8 +178,12 @@ async function prepareWorkdir(
       const exit = await proc.exited;
       if (exit !== 0) {
         const stderr = await new Response(proc.stderr).text();
+        runtimeLog(
+          `git clone failed ms=${Date.now() - started} stderr=${stderr.trim().slice(0, 500)}`,
+        );
         throw new Error(`git clone failed: ${stderr.trim()}`);
       }
+      runtimeLog(`git clone ok ms=${Date.now() - started} path=${layout.workdirDir}`);
       return layout.workdirDir;
     }
     default:

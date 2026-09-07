@@ -13,8 +13,32 @@ import {
 import {
   agencySessionSecrets,
   enqueueSessionWork,
+  roleFromAgentName,
   runSessionHarness,
 } from "../harness-runner.ts";
+import { runtimeLog } from "../log.ts";
+
+function secretPresence(
+  secrets: Record<string, string>,
+  agent: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const role = roleFromAgentName(agent);
+  const roleKey = `KIT_TOKEN_${role.toUpperCase()}`;
+  const flags = [
+    `role=${role}`,
+    `GITLAB_TOKEN=${secrets.GITLAB_TOKEN ? "set" : "missing"}`,
+    `${roleKey}=${env[roleKey] ? "set" : "missing"}`,
+    `DEEPSEEK_API_KEY=${secrets.DEEPSEEK_API_KEY ? "set" : "missing"}`,
+    `FLUE_DATABASE_URL=${secrets.FLUE_DATABASE_URL ? "set" : "missing"}`,
+    `FLUE_MODEL=${secrets.FLUE_MODEL ? "set" : "missing"}`,
+  ];
+  return flags.join(" ");
+}
+
+function clipOutput(output: string, max = 4000): string {
+  return output.length > max ? `${output.slice(0, max)}…` : output;
+}
 
 /** Debug backend: records sessions without MicroVM (no RAM suspend). */
 export function createNixBackend(
@@ -39,12 +63,24 @@ export function createNixBackend(
   return {
     id: "nix",
     async create(spec: SessionSpec): Promise<SessionRecord> {
+      const label = spec.name ?? spec.id;
       const workdir = spec.workdir ?? {
         kind: "persistent" as const,
         name: spec.id,
       };
+      runtimeLog(
+        `session ${label} nix create start agent=${spec.agent} ` +
+          `workdir.kind=${workdir.kind}` +
+          (workdir.kind === "clone"
+            ? ` url=${workdir.url} ref=${workdir.ref ?? "(default)"}`
+            : ""),
+      );
       const outputs = await resolveOutputs(spec.agent);
+      runtimeLog(
+        `session ${label} roots materialize=${outputs.materialize} root=${outputs.root}`,
+      );
       const secrets = agencySessionSecrets(spec.agent);
+      runtimeLog(`session ${label} secrets ${secretPresence(secrets, spec.agent)}`);
       const fs = await prepareSessionFs({
         sessionId: spec.id,
         workdir,
@@ -53,6 +89,9 @@ export function createNixBackend(
         cloneToken: secrets.GITLAB_TOKEN,
         gitlabHost: secrets.GITLAB_HOST,
       });
+      runtimeLog(
+        `session ${label} fs ready home=${fs.homeDir} workdir=${fs.workdirHostPath}`,
+      );
       const sandbox = applySandboxPolicy(workspaceRoot, "nix");
       const session: SessionRecord = {
         ...spec,
@@ -66,18 +105,26 @@ export function createNixBackend(
       };
       await startSessionProcesses(session);
       if (spec.work?.prompt) {
+        runtimeLog(`session ${label} harness enqueue`);
         const result = await enqueueSessionWork(session.id, () =>
           runSessionHarness(session, spec.work),
         );
         if (result.stopReason === "error") {
-          const clip = result.output.length > 4000
-            ? `${result.output.slice(0, 4000)}…`
-            : result.output;
-          console.error(
-            `[rig-runtime] session ${spec.name ?? spec.id} harness failed ` +
-              `(code ${result.code}): ${clip}`,
+          runtimeLog(
+            `session ${label} harness failed (code ${result.code}): ` +
+              clipOutput(result.output),
+          );
+        } else {
+          runtimeLog(
+            `session ${label} harness ok (code ${result.code}) ` +
+              `outputBytes=${Buffer.byteLength(result.output, "utf8")}` +
+              (result.output
+                ? ` preview=${JSON.stringify(clipOutput(result.output, 200))}`
+                : ""),
           );
         }
+      } else {
+        runtimeLog(`session ${label} no initial work.prompt — harness skipped`);
       }
       return session;
     },

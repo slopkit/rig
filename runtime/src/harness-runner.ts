@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bwrapEnterArgs } from "./bwrap.ts";
 import type { SessionRecord } from "./backends/types.ts";
+import { runtimeLog } from "./log.ts";
 
 export type HarnessJson = {
   run: string[];
@@ -117,6 +118,28 @@ export async function defaultSpawnHarness(
   return { code: code ?? 1, output: `${stdout}${stderr}` };
 }
 
+/** Safe harness argv for logs — redact --message body. */
+export function summarizeHarnessCommand(command: string[]): string {
+  const out: string[] = [];
+  for (let i = 0; i < command.length; i++) {
+    const part = command[i]!;
+    if (part === "--message") {
+      const msg = command[i + 1] ?? "";
+      out.push("--message", `<${Buffer.byteLength(msg, "utf8")} bytes>`);
+      i += 1;
+      continue;
+    }
+    if (part === "--data") {
+      const data = command[i + 1] ?? "";
+      out.push("--data", `<${Buffer.byteLength(data, "utf8")} bytes>`);
+      i += 1;
+      continue;
+    }
+    out.push(part);
+  }
+  return out.join(" ");
+}
+
 export async function runSessionHarness(
   session: SessionRecord,
   work: { prompt?: string; event?: unknown } | undefined,
@@ -126,8 +149,13 @@ export async function runSessionHarness(
   } = {},
 ): Promise<HarnessRunResult> {
   if (!session.fs) throw new Error(`session ${session.id} has no filesystem`);
+  const label = session.name ?? session.id;
   const harness = readHarnessJson(session.fs.homeDir);
   const command = buildHarnessArgv(harness.run, work, session.id);
+  runtimeLog(
+    `session ${label} harness start cmd=${summarizeHarnessCommand(command)} ` +
+      `cwd=${session.fs.workdirHostPath} root=${session.fs.rootStorePath}`,
+  );
   const secrets = agencySessionSecrets(session.agent, deps.env ?? process.env);
   const argv = bwrapEnterArgs({
     ...session.fs,
@@ -139,9 +167,14 @@ export async function runSessionHarness(
       NODE_PATH: "/lib/node_modules",
     },
   });
+  const started = Date.now();
   const spawned = await (deps.spawn ?? defaultSpawnHarness)(argv, {
     cwd: session.fs.workdirHostPath,
   });
+  runtimeLog(
+    `session ${label} harness exit code=${spawned.code} ` +
+      `ms=${Date.now() - started} outputBytes=${Buffer.byteLength(spawned.output, "utf8")}`,
+  );
   return {
     code: spawned.code,
     stopReason: spawned.code === 0 ? "end_turn" : "error",

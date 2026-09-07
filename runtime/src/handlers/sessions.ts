@@ -9,6 +9,7 @@ import {
 } from "../acp.ts";
 import { attachInfo } from "../attach.ts";
 import { createSessionBodySchema } from "../schemas.ts";
+import { runtimeLog } from "../log.ts";
 
 export type CreateSessionBody = {
   name?: string;
@@ -23,6 +24,15 @@ export type CreateSessionBody = {
 export type HandlerSet = {
   status: number;
 };
+
+function workdirSummary(workdir: WorkdirSpec | undefined): string {
+  if (!workdir) return "workdir=default-persistent";
+  if (workdir.kind === "clone") {
+    return `workdir=clone url=${workdir.url} ref=${workdir.ref ?? "(default)"}`;
+  }
+  if (workdir.kind === "host") return `workdir=host path=${workdir.path}`;
+  return `workdir=persistent name=${workdir.name}`;
+}
 
 export async function createSession(
   store: SessionStore,
@@ -46,6 +56,15 @@ export async function createSession(
     return { error: `host workdir does not exist: ${candidate.workdir.path}` };
   }
 
+  const prompt = candidate.work?.prompt;
+  runtimeLog(
+    `api create name=${candidate.name ?? "(auto)"} agent=${candidate.agent} ` +
+      `backend=${candidate.backend ?? "nix"} ${workdirSummary(candidate.workdir)} ` +
+      `hasPrompt=${prompt !== undefined} promptBytes=${
+        prompt !== undefined ? Buffer.byteLength(prompt, "utf8") : 0
+      }`,
+  );
+
   try {
     const session = store.beginCreate({
       name:
@@ -57,11 +76,26 @@ export async function createSession(
       work: candidate.work,
       workdir: candidate.workdir,
     });
-    void store.runCreate(session.id);
+    void store.runCreate(session.id).then(
+      (record) => {
+        runtimeLog(
+          `api create settled name=${record.name ?? record.id} ` +
+            `id=${record.id} status=${record.status}` +
+            (record.error ? ` error=${record.error}` : ""),
+        );
+      },
+      (error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        runtimeLog(
+          `api create runCreate rejected name=${session.name ?? session.id}: ${message}`,
+        );
+      },
+    );
     set.status = 201;
     return session;
   } catch (e) {
     set.status = 400;
+    runtimeLog(`api create rejected: ${String(e)}`);
     return { error: String(e) };
   }
 }
