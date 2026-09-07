@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import type { SessionRecord } from "./backends/types.ts";
@@ -33,6 +33,13 @@ export function readServicesJson(homeDir: string): ServicesFile | null {
   return parsed;
 }
 
+export function writeServicesJson(homeDir: string, file: ServicesFile): void {
+  writeFileSync(
+    join(homeDir, "services.json"),
+    `${JSON.stringify(file, null, 2)}\n`,
+  );
+}
+
 export function primaryWorkService(
   services: ServicesFile,
 ): SessionService | null {
@@ -40,6 +47,76 @@ export function primaryWorkService(
     if (service.work?.kind === "http") return service;
   }
   return null;
+}
+
+/**
+ * Listen address a service declares, as `host:port`. Layers emit a template
+ * default (`127.0.0.1:3583`); the runtime rebinds it per session.
+ */
+export function serviceAddress(service: SessionService): string | null {
+  if (service.ready?.tcp) return service.ready.tcp;
+  if (service.work?.kind === "http") {
+    try {
+      const url = new URL(service.work.url);
+      const port = url.port || (url.protocol === "https:" ? "443" : "80");
+      return `${url.hostname}:${port}`;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Bind a free loopback TCP port. Sessions share the host network namespace, so
+ * two sessions of the same agent would otherwise fight over the layer default.
+ */
+export async function allocateEphemeralPort(
+  host = "127.0.0.1",
+): Promise<number> {
+  const server = Bun.listen({
+    hostname: host,
+    port: 0,
+    socket: { data() {}, open() {}, close() {}, error() {} },
+  });
+  const port = server.port;
+  server.stop(true);
+  return port;
+}
+
+/** Replace the declared listen address everywhere the service refers to it. */
+export function rebindService(
+  service: SessionService,
+  port: number,
+): SessionService {
+  const declared = serviceAddress(service);
+  if (!declared) return service;
+  const host = declared.slice(0, declared.lastIndexOf(":"));
+  const bound = `${host}:${port}`;
+  if (bound === declared) return service;
+  const swap = (value: string): string => value.split(declared).join(bound);
+  const out: SessionService = { ...service };
+  if (service.env) {
+    out.env = Object.fromEntries(
+      Object.entries(service.env).map(([key, value]) => [key, swap(value)]),
+    );
+  }
+  if (service.ready) out.ready = { ...service.ready, tcp: bound };
+  if (service.work?.kind === "http") {
+    out.work = { ...service.work, url: withPort(service.work.url, port) };
+  }
+  return out;
+}
+
+/** Rewrite the port of a URL, keeping scheme, host and path. */
+function withPort(rawUrl: string, port: number): string {
+  try {
+    const url = new URL(rawUrl);
+    url.port = String(port);
+    return url.toString();
+  } catch {
+    return rawUrl;
+  }
 }
 
 export async function waitTcpReady(
@@ -77,33 +154,63 @@ export async function waitTcpReady(
 
 export async function startSessionServices(
   session: SessionRecord,
+  opts: {
+    /**
+     * Session secrets. Merged under `service.env` so layer-declared `FLUE_*`
+     * (and the runtime's rebound listen address) always win.
+     */
+    env?: Record<string, string>;
+    allocatePort?: (host: string) => Promise<number>;
+  } = {},
 ): Promise<void> {
   if (!session.fs) {
     throw new Error(`session ${session.id} has no filesystem`);
   }
-  const file = readServicesJson(session.fs.homeDir);
-  if (!file) return;
+  const declared = readServicesJson(session.fs.homeDir);
+  if (!declared) return;
+  const label = session.name ?? session.id;
+  const allocate = opts.allocatePort ?? allocateEphemeralPort;
+
+  const bound: ServicesFile = { services: {} };
+  for (const [name, service] of Object.entries(declared.services)) {
+    if (
+      !Array.isArray(service.command) ||
+      service.command.length === 0 ||
+      service.command.some((arg) => typeof arg !== "string")
+    ) {
+      throw new Error(
+        `services.json: ${name}.command must be a non-empty string array`,
+      );
+    }
+    const address = serviceAddress(service);
+    if (!address) {
+      bound.services[name] = service;
+      continue;
+    }
+    const host = address.slice(0, address.lastIndexOf(":"));
+    bound.services[name] = rebindService(service, await allocate(host));
+  }
+  // Later `runSessionHarness` / `deliverHttpWork` read the bound work URL.
+  writeServicesJson(session.fs.homeDir, bound);
+
   const pids = pidsBySession.get(session.id) ?? new Set<number>();
   pidsBySession.set(session.id, pids);
 
   try {
-    for (const [name, service] of Object.entries(file.services)) {
-      if (
-        !Array.isArray(service.command) ||
-        service.command.length === 0 ||
-        service.command.some((arg) => typeof arg !== "string")
-      ) {
-        throw new Error(
-          `services.json: ${name}.command must be a non-empty string array`,
-        );
-      }
+    for (const [name, service] of Object.entries(bound.services)) {
       const argv = bwrapEnterArgs({
         ...session.fs,
         command: service.command,
         clearEnv: true,
-        ...(service.env ? { env: service.env } : {}),
+        // Best effort: bwrap tears the sandbox down with the supervisor.
+        unsharePid: true,
+        dieWithParent: true,
+        env: { ...opts.env, ...service.env },
       });
-      runtimeLog(`session ${session.name ?? session.id} service start name=${name}`);
+      runtimeLog(
+        `session ${label} service start name=${name}` +
+          (service.ready?.tcp ? ` listen=${service.ready.tcp}` : ""),
+      );
       const child = Bun.spawn(argv, {
         stdin: "ignore",
         stdout: "ignore",

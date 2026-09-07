@@ -11,10 +11,12 @@ import type { SessionRecord } from "../src/backends/types.ts";
 import {
   agencySessionSecrets,
   buildHarnessArgv,
+  deliverHttpWork,
   enqueueSessionWork,
   readHarnessJson,
   roleFromAgentName,
   runSessionHarness,
+  serviceWorkTimeoutMs,
   summarizeHarnessCommand,
 } from "../src/harness-runner.ts";
 
@@ -223,8 +225,10 @@ describe("harness-runner", () => {
       fs: { homeDir: home, workdirHostPath: work, rootStorePath: root },
     };
     const prevFetch = globalThis.fetch;
-    globalThis.fetch = (async () =>
-      new Response(
+    const seen: { url: string; init?: RequestInit }[] = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      seen.push({ url, ...(init ? { init } : {}) });
+      return new Response(
         JSON.stringify({
           ok: true,
           stopReason: "end_turn",
@@ -232,17 +236,95 @@ describe("harness-runner", () => {
           code: 0,
         }),
         { status: 200 },
-      )) as typeof fetch;
+      );
+    }) as unknown as typeof fetch;
     try {
-      const result = await runSessionHarness(session, { prompt: "ping" });
+      const result = await runSessionHarness(session, {
+        prompt: "ping",
+        event: { conversationId: "kit-mr-3-developer", role: "developer" },
+      });
       expect(result).toEqual({
         code: 0,
         stopReason: "end_turn",
         output: "hello",
       });
+      expect(seen[0]?.url).toBe("http://127.0.0.1:9/v1/prompt");
+      expect(seen[0]?.init?.method).toBe("POST");
+      expect(JSON.parse(String(seen[0]?.init?.body))).toEqual({
+        conversationId: "kit-mr-3-developer",
+        message: "ping",
+        data: { conversationId: "kit-mr-3-developer", role: "developer" },
+      });
+      expect(seen[0]?.init?.signal).toBeInstanceOf(AbortSignal);
     } finally {
       globalThis.fetch = prevFetch;
     }
+  });
+
+  test("runSessionHarness reports a missing harness.json instead of throwing", async () => {
+    const home = mkdtempSync(join(tmpdir(), "home-"));
+    const session: SessionRecord = {
+      id: "sess-no-harness",
+      agent: "deepwriter",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      fs: {
+        homeDir: home,
+        workdirHostPath: mkdtempSync(join(tmpdir(), "work-")),
+        rootStorePath: mkdtempSync(join(tmpdir(), "root-")),
+      },
+    };
+    const result = await runSessionHarness(session, { prompt: "hi" });
+    expect(result.stopReason).toBe("error");
+    expect(result.output).toContain("no harness.json");
+  });
+
+  test("deliverHttpWork maps a fetch rejection to an error result", async () => {
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async () => {
+      throw new Error("connect ECONNREFUSED 127.0.0.1:3583");
+    }) as typeof fetch;
+    try {
+      const result = await deliverHttpWork("http://127.0.0.1:3583/v1/prompt", {
+        conversationId: "c1",
+        message: "hi",
+      });
+      expect(result.stopReason).toBe("error");
+      expect(result.code).toBe(1);
+      expect(result.output).toContain("ECONNREFUSED");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  test("deliverHttpWork maps a non-JSON body to an error result", async () => {
+    const prevFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response("<html>502 Bad Gateway</html>", {
+        status: 502,
+      })) as typeof fetch;
+    try {
+      const result = await deliverHttpWork("http://127.0.0.1:3583/v1/prompt", {
+        conversationId: "c1",
+        message: "hi",
+      });
+      expect(result.stopReason).toBe("error");
+      expect(result.code).toBe(502);
+      expect(result.output).toContain("unreadable body");
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  });
+
+  test("serviceWorkTimeoutMs defaults to ten minutes and honours the override", () => {
+    expect(serviceWorkTimeoutMs({})).toBe(600_000);
+    expect(serviceWorkTimeoutMs({ RIG_SERVICE_WORK_TIMEOUT_MS: "1500" })).toBe(
+      1500,
+    );
+    expect(serviceWorkTimeoutMs({ RIG_SERVICE_WORK_TIMEOUT_MS: "nope" })).toBe(
+      600_000,
+    );
   });
 
   test("runSessionHarness does not set agency NODE_PATH or create home node_modules", async () => {

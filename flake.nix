@@ -213,8 +213,9 @@
               jq -e '.mcpServers.gitlab' "$devops/mcp.json" >/dev/null
               jq -e '.stack == ["base","git","gitlab","github"]' "$devops/stack.json" >/dev/null
               jq -e '.harnesses == ["opencode","claude","flue"]' "$devops/agent.json" >/dev/null
-              jq -e '.mode == "service"' "$devops/harness.json" >/dev/null
-              jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt"}' "$devops/services.json" >/dev/null
+              # devops does not stack flue — no service contract is emitted.
+              [ ! -e "$devops/harness.json" ]
+              [ ! -e "$devops/services.json" ]
               jq -e '.skills | index("gitlab")' "$devops/stack.json" >/dev/null
               [ -f "$devops/opencode.json" ]
               [ -f "$devops/harness/opencode/opencode-kit-hooks.js" ]
@@ -353,13 +354,13 @@
                 [ -f "$agent/opencode.json" ]
                 [ -f "$agent/harness/opencode/opencode-kit-hooks.js" ]
                 [ -f "$agent/.claude/settings.json" ]
-                [ -f "$agent/harness.json" ]
-                [ -f "$agent/services.json" ]
-                jq -e '.mode == "service"' "$agent/harness.json" >/dev/null
+                # None of these stack flue: the flue harness emits nothing.
+                [ ! -e "$agent/harness.json" ]
+                [ ! -e "$agent/services.json" ]
+                [ ! -e "$agent/.flue" ]
                 [ -L "$agent/.config/opencode/skills" ] || [ -d "$agent/.config/opencode/skills" ]
                 [ -L "$agent/.agents/skills" ] || [ -d "$agent/.agents/skills" ]
                 [ -L "$agent/.claude/skills" ] || [ -d "$agent/.claude/skills" ]
-                [ -L "$agent/.flue/skills" ] || [ -d "$agent/.flue/skills" ]
               done
               # Models → OpenCode provider (no layer-owned opencode.json).
               jq -e '.provider.deepseek.options.apiKey == "{env:DEEPSEEK_API_KEY}"' "$deepwriter/opencode.json" >/dev/null

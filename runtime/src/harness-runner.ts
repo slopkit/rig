@@ -164,21 +164,55 @@ export function summarizeHarnessCommand(command: string[]): string {
   return out.join(" ");
 }
 
+/** Cap on a single service prompt, so a wedged agent cannot block forever. */
+export function serviceWorkTimeoutMs(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw = Number(env.RIG_SERVICE_WORK_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw > 0 ? raw : 10 * 60_000;
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export async function deliverHttpWork(
   url: string,
   body: { conversationId: string; message: string; data?: unknown },
+  opts: { timeoutMs?: number } = {},
 ): Promise<HarnessRunResult> {
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const json = (await res.json()) as {
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(opts.timeoutMs ?? serviceWorkTimeoutMs()),
+    });
+  } catch (error) {
+    return {
+      code: 1,
+      stopReason: "error",
+      output: `work POST to ${url} failed: ${describeError(error)}`,
+    };
+  }
+  let json: {
     ok?: boolean;
     stopReason?: "end_turn" | "error";
     output?: string;
     code?: number;
   };
+  try {
+    json = (await res.json()) as typeof json;
+  } catch (error) {
+    return {
+      code: res.ok ? 1 : res.status,
+      stopReason: "error",
+      output:
+        `work POST to ${url} returned ${res.status} with an unreadable body: ` +
+        describeError(error),
+    };
+  }
   if (!res.ok || json.ok === false) {
     return {
       code: json.code ?? res.status,
@@ -203,6 +237,16 @@ export async function runSessionHarness(
 ): Promise<HarnessRunResult> {
   if (!session.fs) throw new Error(`session ${session.id} has no filesystem`);
   const label = session.name ?? session.id;
+  if (!existsSync(join(session.fs.homeDir, "harness.json"))) {
+    // A stack with no harness layer has nothing to run — that is not a reason
+    // to fail session create.
+    runtimeLog(`session ${label} harness skipped — no harness.json`);
+    return {
+      code: 1,
+      stopReason: "error",
+      output: `no harness.json in ${session.fs.homeDir} — agent stack declares no harness runner`,
+    };
+  }
   const harness = readHarnessJson(session.fs.homeDir);
   if (harness.mode === "service") {
     const file = readServicesJson(session.fs.homeDir);
@@ -211,11 +255,23 @@ export async function runSessionHarness(
     if (!svc?.work || svc.work.kind !== "http") {
       throw new Error("no http work service in services.json");
     }
-    return deliverHttpWork(svc.work.url, {
+    const message = work?.prompt ?? "";
+    runtimeLog(
+      `session ${label} service work start url=${svc.work.url} ` +
+        `messageBytes=${Buffer.byteLength(message, "utf8")}`,
+    );
+    const startedAt = Date.now();
+    const result = await deliverHttpWork(svc.work.url, {
       conversationId: conversationIdFromWork(work, session.id),
-      message: work?.prompt ?? "",
+      message,
       ...(work?.event !== undefined ? { data: work.event } : {}),
     });
+    runtimeLog(
+      `session ${label} service work exit code=${result.code} ` +
+        `ms=${Date.now() - startedAt} ` +
+        `outputBytes=${Buffer.byteLength(result.output, "utf8")}`,
+    );
+    return result;
   }
   const command = buildHarnessArgv(harness.run, work, session.id);
   runtimeLog(

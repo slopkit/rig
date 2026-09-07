@@ -268,7 +268,18 @@ Relay / Agency webhook dispatch unchanged: still create/prompt named sessions.
 
 ## Open points (resolved)
 
-- Listen: `127.0.0.1:3583` via `FLUE_LISTEN`. Bwrap does not unshare net today, so host→loopback fetch reaches the service.
+- Listen: layers emit `127.0.0.1:3583` via `FLUE_LISTEN` as a **template**. Bwrap
+  does not unshare net, so concurrent sessions would collide on a fixed port —
+  the runtime allocates a free loopback port per session, rewrites `FLUE_LISTEN`,
+  `ready.tcp` and `work.url`, and persists the bound `services.json` on the
+  session home before it starts the service. Host→loopback fetch still reaches it.
+- Secrets: `services.json` cannot carry them (Nix builds it). The runtime merges
+  `agencySessionSecrets(agent)` **under** `service.env`, so layer-declared
+  `FLUE_*` and the bound listen address always win.
+- The flue harness module only emits `harness.json` / `services.json` /
+  `.flue/skills` when the agent stacks the flue layer. Materialize applies every
+  harness module to every agent, so non-Flue agents (deepwriter, devops) must not
+  inherit a service contract they cannot start.
 - Server shape: Flue `start()` sidecar + Node HTTP (not Vite/Hono deploy) for v1.
 - MCP stays on `mcp.json` in parallel with `services.json` (not merged this change).
 - Crash between prompts: fail the prompt and log (no auto-restart).
