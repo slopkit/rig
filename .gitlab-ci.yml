@@ -3,8 +3,16 @@ include:
     inputs:
       deploy_nix: deploy.nix
       push_root_domain: slopkit.dev
+  - project: "slopkit/agency"
+    ref: "main"
+    file: "/templates/gitlab-ci/agentic.yml"
+    inputs:
+      node_image: "node:26"
+      agency_ref: "main"
+      agency_project: "slopkit/agency"
 
 stages:
+  - sync
   - package
   - deploy
 
