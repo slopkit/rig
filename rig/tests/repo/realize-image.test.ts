@@ -62,6 +62,7 @@ describe("realizePulledImage", () => {
     const frames: TransferState[] = [];
 
     const running = realizePulledImage(pulled(), "/data/store", {
+      walkClosure: async () => [],
       onTransfer: (state) => frames.push(state),
       copyFromCache: async (_cache, _dest, storePath) => {
         inflight.push(storePath);
@@ -91,6 +92,7 @@ describe("realizePulledImage", () => {
     result.card.sizeBytes = 120 * 1024 * 1024;
     const frames: TransferState[] = [];
     await realizePulledImage(result, "/data/store", {
+      walkClosure: async () => [],
       onTransfer: (state) => frames.push(state),
       copyFromCache: async (_cache, _dest, storePath) => storePath,
     });
@@ -101,9 +103,67 @@ describe("realizePulledImage", () => {
     ]);
   });
 
+  test("seeds remaining compressed sizes and drops dest-store hits", async () => {
+    const result = pulled();
+    result.card.layers[0]!.sizeBytes = 999;
+    result.card.layers[1]!.sizeBytes = 999;
+    result.card.sizeBytes = 999;
+    const frames: TransferState[] = [];
+    await realizePulledImage(result, "/data/store", {
+      onTransfer: (state) => frames.push(state),
+      copyFromCache: async (_cache, _dest, storePath) => storePath,
+      walkClosure: async (_url, storePath) => {
+        const glibc = {
+          hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          fileSize: 400,
+          references: [],
+          storePath: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-glibc",
+        };
+        if (storePath.includes("git")) {
+          return [
+            glibc,
+            {
+              hash: "gggggggggggggggggggggggggggggggg",
+              fileSize: 100,
+              references: [],
+              storePath: "/nix/store/gggggggggggggggggggggggggggggggg-git-root",
+            },
+          ];
+        }
+        if (storePath.includes("shell")) {
+          return [
+            glibc,
+            {
+              hash: "ssssssssssssssssssssssssssssssss",
+              fileSize: 80,
+              references: [],
+              storePath: "/nix/store/ssssssssssssssssssssssssssssssss-shell-root",
+            },
+          ];
+        }
+        return [
+          glibc,
+          {
+            hash: "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+            fileSize: 50,
+            references: [],
+            storePath: "/nix/store/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr-agent-root",
+          },
+        ];
+      },
+      destExists: (path) => path.includes("glibc"),
+    });
+    expect(frames[0]?.units.map((unit) => ({ name: unit.name, sizeBytes: unit.sizeBytes }))).toEqual([
+      { name: "git", sizeBytes: 100 },
+      { name: "shell", sizeBytes: 80 },
+      { name: "root", sizeBytes: 50 },
+    ]);
+  });
+
   test("forwards nix download bytes onto the pulling unit", async () => {
     const frames: TransferState[] = [];
     await realizePulledImage(pulled(), "/data/store", {
+      walkClosure: async () => [],
       onTransfer: (state) => frames.push(structuredClone(state)),
       copyFromCache: async (_cache, _dest, storePath, onProgress) => {
         onProgress?.({ doneBytes: 4 * 1024 * 1024, expectedBytes: 10 * 1024 * 1024 });
@@ -130,6 +190,7 @@ describe("realizePulledImage", () => {
       { name: "shell", tag: "latest", image: "", cardUrl: "", storePath: "/nix/store/shell-root" },
     ];
     const out = await realizePulledImage(result, "/data/store", {
+      walkClosure: async () => [],
       copyFromCache: async (_cache, _dest, storePath) => {
         copied.push(storePath);
         return `/data/store/nix/store/${storePath.split("/").pop()}`;

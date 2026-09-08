@@ -1,5 +1,10 @@
 import { nixCopyFromBinaryCache } from "./nix-cache.ts";
 import type { CopyProgress } from "./nix-copy-progress.ts";
+import {
+  remainingIncremental,
+  walkRemoteClosure,
+  type NarinfoEntry,
+} from "./narinfo.ts";
 import type { PullResult } from "./pull-image.ts";
 import {
   createTransfer,
@@ -35,6 +40,8 @@ export async function realizePulledImage(
   opts: {
     copyFromCache?: CopyFromCache;
     onTransfer?: (state: TransferState) => void;
+    walkClosure?: (cacheUrl: string, storePath: string) => Promise<NarinfoEntry[]>;
+    destExists?: (path: string) => boolean;
   } = {},
 ): Promise<{ materialize: string; root: string }> {
   const copy: CopyFromCache =
@@ -48,11 +55,25 @@ export async function realizePulledImage(
     ...(pulled.materializeStorePath ? ["home"] : []),
   ];
   let state = createTransfer("pull", pulled.card.name || pulled.image, names);
+  const walk = opts.walkClosure ?? ((url, path) => walkRemoteClosure(url, path));
+  const units: { name: string; entries: NarinfoEntry[] }[] = [];
   for (const layer of layers) {
-    if (layer.sizeBytes) state = setUnit(state, layer.name, { sizeBytes: layer.sizeBytes });
+    units.push({ name: layer.name, entries: await walk(pulled.cacheUrl, layer.storePath!) });
   }
-  if (pulled.storePath && pulled.card.sizeBytes) {
-    state = setUnit(state, "root", { sizeBytes: pulled.card.sizeBytes });
+  if (pulled.storePath) {
+    units.push({ name: "root", entries: await walk(pulled.cacheUrl, pulled.storePath) });
+  }
+  if (units.some((unit) => unit.entries.length > 0)) {
+    for (const unit of remainingIncremental(units, destStore, opts.destExists ?? existsSync)) {
+      state = setUnit(state, unit.name, { sizeBytes: unit.sizeBytes });
+    }
+  } else {
+    for (const layer of layers) {
+      if (layer.sizeBytes) state = setUnit(state, layer.name, { sizeBytes: layer.sizeBytes });
+    }
+    if (pulled.storePath && pulled.card.sizeBytes) {
+      state = setUnit(state, "root", { sizeBytes: pulled.card.sizeBytes });
+    }
   }
   const apply = (name: string, patch: Parameters<typeof setUnit>[2]) => {
     state = setUnit(state, name, patch);
@@ -63,9 +84,10 @@ export async function realizePulledImage(
   const copyOne = async (name: string, storePath: string): Promise<string> => {
     apply(name, { status: "pushing" });
     const realized = await copy(pulled.cacheUrl, destStore, storePath, (progress) => {
+      const cap = state.units.find((unit) => unit.name === name)?.sizeBytes;
       apply(name, {
         status: "pushing",
-        doneBytes: progress.doneBytes,
+        doneBytes: cap ? Math.min(progress.doneBytes, cap) : progress.doneBytes,
         expectedBytes: progress.expectedBytes,
       });
     });

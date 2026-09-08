@@ -99,10 +99,11 @@ describe("publishLayerImage session root", () => {
         built.push(installable);
         return "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-kit-layer-shell-root";
       },
-      pathClosureSize: async () => 12_345,
+      cachePullSize: async () => 12_345,
       pushStorePaths: async () => ({ uploaded: 1 }),
     });
     expect(built).toEqual(["/kit#layers-shell-root"]);
+    expect(published.card.sizeBytes).toBe(12_345);
     expect(published.storePath).toBe(
       "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-kit-layer-shell-root",
     );
@@ -135,7 +136,7 @@ describe("publishLayerImage session root", () => {
           packages: ["/nix/store/abcdefghijklmnopqrstuvwxyz012345-bash-interactive-5.3"],
         }),
       nixBuild: async () => storePath,
-      pathClosureSize: async () => 12_345,
+      cachePullSize: async () => 12_345,
       pushStorePaths: async () => {
         pushed++;
         return { uploaded: 1 };
@@ -192,7 +193,7 @@ describe("publishLayerImage session root", () => {
           packages: ["/nix/store/abcdefghijklmnopqrstuvwxyz012345-bash-interactive-5.3"],
         }),
       nixBuild: async () => storePath,
-      pathClosureSize: async () => 12_345,
+      cachePullSize: async () => 12_345,
       pushStorePaths: async () => {
         pushed++;
         return { uploaded: 1 };
@@ -236,7 +237,7 @@ describe("publishLayerImage session root", () => {
           packages: ["/nix/store/abcdefghijklmnopqrstuvwxyz012345-bash-interactive-5.3"],
         }),
       nixBuild: async () => storePath,
-      pathClosureSize: async () => 99,
+      cachePullSize: async () => 99,
       pushStorePaths: async () => {
         pushed++;
         return { uploaded: 2 };

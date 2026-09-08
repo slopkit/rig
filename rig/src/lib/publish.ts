@@ -27,7 +27,8 @@ import {
   nixCopyToBinaryCache,
   syncBinaryCacheToS3,
 } from "./nix-cache.ts";
-import { nixBuild, pathClosureSize } from "./nix-nar.ts";
+import { assignIncremental, localClosureFileSize, walkLocalClosure } from "./narinfo.ts";
+import { nixBuild } from "./nix-nar.ts";
 import { evalAgent, evalCatalog, evalLayer, type NixLayer } from "./nix-eval.ts";
 import {
   createTransfer,
@@ -302,7 +303,7 @@ export async function publishLayerImage(opts: {
   onStatus?: (status: "building" | "pushing" | "done" | "skipped", sizeBytes?: number) => void;
   nixBuild?: (installable: string) => Promise<string>;
   evalLayer?: (root: string, name: string) => Promise<NixLayer>;
-  pathClosureSize?: (storePath: string) => Promise<number>;
+  cachePullSize?: (storePath: string) => Promise<number>;
   pushStorePaths?: (storePaths: string[]) => Promise<{ uploaded: number }>;
   readRemoteCard?: (ref: ImageRef) => Promise<ArtifactCard | null>;
 }): Promise<{
@@ -330,8 +331,6 @@ export async function publishLayerImage(opts: {
   if (layer.packages.length > 0) {
     opts.onStatus?.("building");
     storePath = await build(`${opts.root}#layers-${opts.name}-root`);
-    const sizeOf = opts.pathClosureSize ?? pathClosureSize;
-    sizeBytes = await sizeOf(storePath);
   }
 
   // Tag-on-change default: skip when @latest already points at this storePath.
@@ -349,9 +348,13 @@ export async function publishLayerImage(opts: {
   }
 
   if (layer.packages.length > 0) {
-    opts.onStatus?.("pushing", sizeBytes);
+    opts.onStatus?.("pushing");
     const push = opts.pushStorePaths ?? ((paths: string[]) => pushPathsToCache(opts.client, opts.repo, paths, log));
     ({ uploaded } = await push([storePath]));
+    const sizeOf =
+      opts.cachePullSize ??
+      (async (path: string) => localClosureFileSize(defaultNixCacheDir(), path));
+    sizeBytes = await sizeOf(storePath);
     opts.onStatus?.(uploaded > 0 ? "done" : "skipped", sizeBytes);
   } else {
     opts.onStatus?.("skipped", 0);
@@ -482,8 +485,6 @@ export async function publishImage(
     build(`${root}#agents-${ref.name}-root`),
     build(`${root}#agents-${ref.name}`),
   ]);
-  const sizeBytes = await pathClosureSize(storePath);
-
   const latestRef: ImageRef = { ...ref, tag: "latest" };
   const remoteLatest = await readRemoteCard(s3, latestRef);
   if (
@@ -492,7 +493,7 @@ export async function publishImage(
     remoteLatest.materializeStorePath === materializePath
   ) {
     log(`agent ${ref.name}: unchanged (${storePath})`);
-    apply("root", "skipped", sizeBytes);
+    apply("root", "skipped");
     apply("home", "skipped");
     const layersPublished = layerResults
       .filter((published) => published.uploaded > 0)
@@ -512,14 +513,30 @@ export async function publishImage(
     };
   }
 
-  apply("root", "pushing", sizeBytes);
+  apply("root", "pushing");
   apply("home", "pushing");
   const [rootPush, homePush] = await Promise.all([
     pushPathsToCache(s3, ref.repo, [storePath], log),
     pushPathsToCache(s3, ref.repo, [materializePath], log),
   ]);
-  apply("root", rootPush.uploaded > 0 ? "done" : "skipped", sizeBytes);
+  const cacheDir = defaultNixCacheDir();
+  const incremental = assignIncremental([
+    ...layerResults
+      .filter((published) => published.storePath)
+      .map((published) => ({
+        name: published.ref.name,
+        entries: walkLocalClosure(cacheDir, published.storePath),
+      })),
+    { name: "root", entries: walkLocalClosure(cacheDir, storePath) },
+  ]);
+  const sizeByName = new Map(incremental.map((unit) => [unit.name, unit.sizeBytes]));
+  const sizeBytes = incremental.reduce((sum, unit) => sum + unit.sizeBytes, 0);
+  apply("root", rootPush.uploaded > 0 ? "done" : "skipped", sizeByName.get("root") ?? sizeBytes);
   apply("home", homePush.uploaded > 0 ? "done" : "skipped");
+  for (const published of layerResults) {
+    const layerSize = sizeByName.get(published.ref.name);
+    if (layerSize != null) apply(published.ref.name, published.uploaded > 0 ? "done" : "skipped", layerSize);
+  }
 
   const primaryTag = tagsToWrite.includes("latest") ? "latest" : tagsToWrite[0]!;
   const layersPublished = layerResults
@@ -556,7 +573,13 @@ export async function publishImage(
       cacheUrl: substituter,
       sizeBytes,
       layerRefs: layerResults.map((published) =>
-        layerRef(ref.repo, published.ref.name, tag, published.storePath, published.card.sizeBytes),
+        layerRef(
+          ref.repo,
+          published.ref.name,
+          tag,
+          published.storePath,
+          sizeByName.get(published.ref.name) ?? published.card.sizeBytes,
+        ),
       ),
       versions: nextVersions,
     });

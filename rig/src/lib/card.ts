@@ -42,7 +42,7 @@ export type CardLayerRef = {
   cardUrl: string;
   /** Layer session-root store path when this layer has packages. */
   storePath?: string;
-  /** Closure size of this layer root, when known. */
+  /** Compressed unique NAR download for this layer on this card (FileSize). */
   sizeBytes?: number;
   /** @deprecated unused — store paths are the cache key */
   narHash?: string;
@@ -99,6 +99,7 @@ export type ArtifactCard = {
   narHash?: string;
   /** @deprecated unused — materialize is a store path in the cache */
   materializeNarHash?: string;
+  /** Compressed unique NAR download for a fresh pull of this image. */
   sizeBytes: number;
   sizeMiB: number;
   pulls: number;

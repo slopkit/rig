@@ -71,7 +71,10 @@ cards and a repo home page. HTTPS image refs **are** the card URLs
 that `@` key — there is no `/name/tag/` path. `s3://…/agents/name@tag` stays the
 S3 identity; its public website URL is the same `@` object. `card.json` has
 `storePath` when the image is a session root (optional `materializeStorePath`);
-it does not list the closure. Package-less layers omit `storePath`.
+it does not list the closure. `sizeBytes` is the compressed unique NAR download
+(`FileSize`); agent layer refs are incremental (shared NARs belong to the first
+stack layer). Pull subtracts paths already in the dest store. Package-less
+layers omit `storePath`.
 `nix copy` walks `narinfo` and stores each path once — two agents that share a
 layer, or two layers that share glibc, reuse the same cache object. The runtime
 realizes into `$RIG_DATA_DIR/store` (on the relay PVC). Push credentials come from

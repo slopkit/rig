@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { nixCommand, resolveNix } from "./nix-bin.ts";
 
@@ -52,25 +52,4 @@ export async function nixBuild(installable: string): Promise<string> {
   const out = stdout.trim().split(/\s+/)[0];
   if (!out) throw new Error(`nix build ${installable} produced no output`);
   return out;
-}
-
-export async function pathClosureSize(storePath: string): Promise<number> {
-  const proc = Bun.spawn(await nixCommand(["path-info", "-S", storePath]), {
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [code, stdout] = await Promise.all([
-    proc.exited,
-    new Response(proc.stdout).text(),
-  ]);
-  if (code !== 0) {
-    try {
-      return readFileSync(storePath).byteLength;
-    } catch {
-      return 0;
-    }
-  }
-  const match = stdout.trim().split(/\s+/).at(-1);
-  const n = Number(match);
-  return Number.isFinite(n) ? n : 0;
 }
