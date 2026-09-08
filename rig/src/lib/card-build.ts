@@ -283,7 +283,13 @@ export function buildAgentCard(opts: {
   };
 }
 
-export function layerRef(repo: string, name: string, tag: string, storePath = ""): CardLayerRef {
+export function layerRef(
+  repo: string,
+  name: string,
+  tag: string,
+  storePath = "",
+  sizeBytes?: number,
+): CardLayerRef {
   const image = formatImageRef({ repo, kind: "layer", name, tag });
   return {
     name,
@@ -291,5 +297,6 @@ export function layerRef(repo: string, name: string, tag: string, storePath = ""
     image,
     cardUrl: websiteUrl({ repo, kind: "layer", name, tag }),
     storePath,
+    ...(sizeBytes != null ? { sizeBytes } : {}),
   };
 }

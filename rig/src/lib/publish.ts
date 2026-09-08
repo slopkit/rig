@@ -522,9 +522,6 @@ export async function publishImage(
   apply("home", homePush.uploaded > 0 ? "done" : "skipped");
 
   const primaryTag = tagsToWrite.includes("latest") ? "latest" : tagsToWrite[0]!;
-  const layerRefs = layerResults.map((published) =>
-    layerRef(ref.repo, published.ref.name, primaryTag, published.storePath),
-  );
   const layersPublished = layerResults
     .filter((published) => published.uploaded > 0)
     .map((published) => published.ref.name);
@@ -559,7 +556,7 @@ export async function publishImage(
       cacheUrl: substituter,
       sizeBytes,
       layerRefs: layerResults.map((published) =>
-        layerRef(ref.repo, published.ref.name, tag, published.storePath),
+        layerRef(ref.repo, published.ref.name, tag, published.storePath, published.card.sizeBytes),
       ),
       versions: nextVersions,
     });

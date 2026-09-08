@@ -106,6 +106,20 @@ describe("skillSourceUrl", () => {
   });
 });
 
+describe("layerRef", () => {
+  test("includes the layer closure size when given", () => {
+    const ref = layerRef(
+      "https://repo.slopkit.dev",
+      "git",
+      "latest",
+      "/nix/store/git-root",
+      48 * 1024 * 1024,
+    );
+    expect(ref.sizeBytes).toBe(48 * 1024 * 1024);
+    expect(ref.storePath).toBe("/nix/store/git-root");
+  });
+});
+
 describe("detailFromLayer", () => {
   test("copies skills, hooks, packages, and sandbox with versions", () => {
     const layer = nixLayer({

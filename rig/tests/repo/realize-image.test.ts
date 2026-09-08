@@ -84,6 +84,23 @@ describe("realizePulledImage", () => {
     expect(frames.at(-1)?.units.every((u) => u.status === "done" || u.name === "home")).toBe(true);
   });
 
+  test("seeds layer and root sizes from the card before copy starts", async () => {
+    const result = pulled();
+    result.card.layers[0]!.sizeBytes = 10 * 1024 * 1024;
+    result.card.layers[1]!.sizeBytes = 12 * 1024 * 1024;
+    result.card.sizeBytes = 120 * 1024 * 1024;
+    const frames: TransferState[] = [];
+    await realizePulledImage(result, "/data/store", {
+      onTransfer: (state) => frames.push(state),
+      copyFromCache: async (_cache, _dest, storePath) => storePath,
+    });
+    expect(frames[0]?.units.map((unit) => ({ name: unit.name, sizeBytes: unit.sizeBytes }))).toEqual([
+      { name: "git", sizeBytes: 10 * 1024 * 1024 },
+      { name: "shell", sizeBytes: 12 * 1024 * 1024 },
+      { name: "root", sizeBytes: 120 * 1024 * 1024 },
+    ]);
+  });
+
   test("does not copy a layer or root that has no storePath", async () => {
     const copied: string[] = [];
     const result = pulled();

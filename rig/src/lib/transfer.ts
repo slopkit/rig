@@ -78,7 +78,9 @@ export function formatPushBytes(bytes: number): string {
 export function renderTransferCounts(state: TransferState): string {
   const { pushed, building, total, sizeBytes } = transferCounts(state);
   const size = sizeBytes > 0 ? `  ·  ${formatPushBytes(sizeBytes)}` : "";
-  return `${pushed} pushed · ${building} building · ${total} total${size}`;
+  const done = state.action === "pull" ? "pulled" : "pushed";
+  const busy = state.action === "pull" ? "pulling" : "building";
+  return `${pushed} ${done} · ${building} ${busy} · ${total} total${size}`;
 }
 
 export function renderTransferLine(state: TransferState): string {
@@ -93,19 +95,21 @@ const MARK: Record<TransferUnitStatus, string> = {
   skipped: "=",
 };
 
-export function renderTransferTui(state: TransferState): string {
-  const rows = state.units.map((unit) => {
-    const mark = MARK[unit.status];
-    const size = unit.sizeBytes != null ? formatPushBytes(unit.sizeBytes) : "";
-    const note =
-      unit.status === "building"
-        ? "building"
-        : unit.status === "pushing"
-          ? state.action === "pull"
-            ? "pulling"
-            : "pushing"
-          : size;
-    return `  ${mark} ${unit.name.padEnd(16)} ${note}`.trimEnd();
+export const SPIN_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"] as const;
+
+function unitMark(status: TransferUnitStatus, frame: number): string {
+  if (status === "building" || status === "pushing") {
+    return SPIN_FRAMES[frame % SPIN_FRAMES.length]!;
+  }
+  return MARK[status];
+}
+
+export function renderTransferTui(state: TransferState, frame = 0): string {
+  const rows = state.units.map((unit, index) => {
+    const mark = unitMark(unit.status, frame);
+    const size = unit.sizeBytes != null ? formatPushBytes(unit.sizeBytes) : "—";
+    const branch = index === state.units.length - 1 ? "└─" : "├─";
+    return `${branch} ${unit.name.padEnd(16)} ${size.padStart(7)}  ${mark}`;
   });
   return [`${state.action} ${state.title}`, ...rows, renderTransferCounts(state)].join(
     "\n",

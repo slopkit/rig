@@ -292,7 +292,7 @@ describe("session --supervisor", () => {
     mock.stop(true);
 
     expect(exitCode).toBe(0);
-    expect(stderr).toContain("1 pushed · 1 building · 2 total");
+    expect(stderr).toContain("1 pulled · 1 pulling · 2 total");
     expect(stderr).toContain("10 MiB");
     expect(stdout).toContain("tui-1");
   });

@@ -18,7 +18,34 @@ describe("createLiveTransfer", () => {
     live.finish(state);
     expect(writes[0]).toContain("pull demo");
     expect(writes[1]).toContain("\x1b[");
-    expect(writes.some((w) => w.includes("✓ git"))).toBe(true);
+    expect(writes.some((w) => w.includes("git") && w.includes("✓"))).toBe(true);
+  });
+
+  test("ticks the spinner while a unit is pulling", () => {
+    const writes: string[] = [];
+    let tick: (() => void) | undefined;
+    const live = createLiveTransfer({
+      tty: true,
+      write: (text) => {
+        writes.push(text);
+      },
+      schedule: (cb) => {
+        tick = cb;
+        return () => {
+          tick = undefined;
+        };
+      },
+    });
+    let state = createTransfer("pull", "demo", ["git"]);
+    state = setUnit(state, "git", { status: "pushing", sizeBytes: 1024 });
+    live.update(state);
+    expect(writes.at(-1)).toContain("⠋");
+    tick!();
+    expect(writes.at(-1)).toContain("⠙");
+    state = setUnit(state, "git", { status: "done", sizeBytes: 1024 });
+    live.update(state);
+    expect(tick).toBeUndefined();
+    live.finish(state);
   });
 
   test("prints one line per change when not a TTY", () => {

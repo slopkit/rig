@@ -42,6 +42,8 @@ export type CardLayerRef = {
   cardUrl: string;
   /** Layer session-root store path when this layer has packages. */
   storePath?: string;
+  /** Closure size of this layer root, when known. */
+  sizeBytes?: number;
   /** @deprecated unused — store paths are the cache key */
   narHash?: string;
   description?: string;

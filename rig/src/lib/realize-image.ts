@@ -43,6 +43,12 @@ export async function realizePulledImage(
     ...(pulled.materializeStorePath ? ["home"] : []),
   ];
   let state = createTransfer("pull", pulled.card.name || pulled.image, names);
+  for (const layer of layers) {
+    if (layer.sizeBytes) state = setUnit(state, layer.name, { sizeBytes: layer.sizeBytes });
+  }
+  if (pulled.storePath && pulled.card.sizeBytes) {
+    state = setUnit(state, "root", { sizeBytes: pulled.card.sizeBytes });
+  }
   const apply = (name: string, patch: Parameters<typeof setUnit>[2]) => {
     state = setUnit(state, name, patch);
     opts.onTransfer?.(state);
