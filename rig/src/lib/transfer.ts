@@ -121,18 +121,29 @@ export function renderProgressBar(done: number, expected: number, width = 10): s
   return `${"█".repeat(filled)}${"░".repeat(width - filled)}  ${formatPushBytes(done)} / ${formatPushBytes(expected)}`;
 }
 
+function unitBarTotal(unit: TransferUnit): number | undefined {
+  if (unit.sizeBytes && unit.sizeBytes > 0) return unit.sizeBytes;
+  if (unit.expectedBytes && unit.expectedBytes > 0) return unit.expectedBytes;
+  return undefined;
+}
+
+function unitBarDone(unit: TransferUnit, total: number): number {
+  if (unit.status === "done" || unit.status === "skipped") {
+    return unit.sizeBytes ?? unit.doneBytes ?? total;
+  }
+  return unit.doneBytes ?? 0;
+}
+
 export function renderTransferTui(state: TransferState, frame = 0): string {
   const rows = state.units.map((unit, index) => {
     const mark = unitMark(unit.status, frame);
     const size = unit.sizeBytes != null ? formatPushBytes(unit.sizeBytes) : "—";
     const branch = index === state.units.length - 1 ? "└─" : "├─";
-    const pulling =
-      (unit.status === "building" || unit.status === "pushing") &&
-      unit.sizeBytes != null &&
-      unit.sizeBytes > 0;
-    const right = pulling
-      ? renderProgressBar(unit.doneBytes ?? 0, unit.sizeBytes!)
-      : `${size.padStart(7)}  ${mark}`;
+    const total = unitBarTotal(unit);
+    const right =
+      total != null
+        ? renderProgressBar(unitBarDone(unit, total), total)
+        : `${size.padStart(7)}  ${mark}`;
     return `${branch} ${unit.name.padEnd(16)} ${right}`;
   });
   return [`${state.action} ${state.title}`, ...rows, renderTransferCounts(state)].join(

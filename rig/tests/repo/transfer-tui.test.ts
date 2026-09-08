@@ -95,6 +95,29 @@ describe("transfer TUI", () => {
     expect(frame).not.toContain("/ 20 MiB");
   });
 
+  test("shows a bar on a layer that only has nix expected bytes", () => {
+    let state = createTransfer("pull", "demo", ["git"]);
+    state = setUnit(state, "git", {
+      status: "pushing",
+      doneBytes: 4 * 1024 * 1024,
+      expectedBytes: 10 * 1024 * 1024,
+    });
+    const frame = renderTransferTui(state);
+    expect(frame).toContain("████░░░░░░");
+    expect(frame).toContain("4 MiB / 10 MiB");
+  });
+
+  test("keeps a bar on sized layers before and after the copy", () => {
+    let state = createTransfer("pull", "demo", ["git", "shell"]);
+    state = setUnit(state, "git", { status: "pending", sizeBytes: 10 * 1024 * 1024 });
+    state = setUnit(state, "shell", { status: "done", sizeBytes: 12 * 1024 * 1024 });
+    const frame = renderTransferTui(state);
+    expect(frame).toContain("░░░░░░░░░░  0 B / 10 MiB");
+    expect(frame).toContain("██████████  12 MiB / 12 MiB");
+    expect(frame).not.toContain("10 MiB  ·");
+    expect(frame).not.toContain("12 MiB  ✓");
+  });
+
   test("renders layers as a tree under the agent", () => {
     let state = createTransfer("pull", "deepwriter@latest", ["git", "shell", "root"]);
     state = setUnit(state, "git", { status: "done", sizeBytes: 10 * 1024 * 1024 });
@@ -103,7 +126,7 @@ describe("transfer TUI", () => {
     expect(frame).toBe(
       [
         "pull deepwriter@latest",
-        "├─ git               10 MiB  ✓",
+        "├─ git              ██████████  10 MiB / 10 MiB",
         "├─ shell            ░░░░░░░░░░  0 B / 12 MiB",
         "└─ root                   —  ·",
         "1 pulled · 1 pulling · 3 total  ·  22 MiB",

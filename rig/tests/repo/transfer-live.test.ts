@@ -18,7 +18,7 @@ describe("createLiveTransfer", () => {
     live.finish(state);
     expect(writes[0]).toContain("pull demo");
     expect(writes[1]).toContain("\x1b[");
-    expect(writes.some((w) => w.includes("git") && w.includes("✓"))).toBe(true);
+    expect(writes.some((w) => w.includes("git") && w.includes("1 KiB / 1 KiB"))).toBe(true);
   });
 
   test("ticks the spinner while a unit is pulling", () => {
