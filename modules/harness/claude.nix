@@ -2,7 +2,7 @@
 { lib }:
 { agent, skills, hooks, models }:
 let
-  # Portable kit hook id → Claude Code hook event name.
+  # Portable hook id → Claude Code hook event name.
   claudeEvent = {
     "tool.before" = "PreToolUse";
     "tool.after" = "PostToolUse";

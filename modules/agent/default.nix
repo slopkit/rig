@@ -1,6 +1,6 @@
 # Agent composition module (devenv integration).
 #
-# Eval/materialize live in the kit engine flake (`./lib.nix`, `./materialize.nix`).
+# Eval/materialize live in the engine flake (`./lib.nix`, `./materialize.nix`).
 # Do not reimplement those in TypeScript (see root AGENTS.md / flake ADR).
 #
 # Layer `packages` / `scripts` are unioned here when a layer is enabled.
@@ -164,7 +164,7 @@ in
       AGENT_MCP_CONFIG = "${cfg.dir}/mcp.json";
     };
 
-    # Layer packages (first-class) + kit helper scripts.
+    # Layer packages (first-class) + helper scripts.
     packages = lib.mkMerge (
       [
         [
@@ -196,7 +196,7 @@ in
       echo " agent: ${cfg.name}"
       echo " stack: ${lib.concatStringsSep " → " orderedLayerNames}"
       echo " skills: ${toString (builtins.length allSkills)}  mcp: ${toString (builtins.length (lib.attrNames allMcp))}"
-      echo " tip: kit compose ${cfg.name} | kit shell <session>"
+      echo " tip: rig build ${cfg.name} | rig shell <session>"
       echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
     '';
   };

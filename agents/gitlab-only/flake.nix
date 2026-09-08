@@ -1,7 +1,7 @@
 {
-  description = "kit agent: gitlab-only — GitLab-focused stack";
+  description = "rig agent: gitlab-only — GitLab-focused stack";
 
-  # Monorepo: import kit + layers (avoid path: flake inputs / mutable locks).
+  # Monorepo: import engine + layers (avoid path: flake inputs / mutable locks).
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =

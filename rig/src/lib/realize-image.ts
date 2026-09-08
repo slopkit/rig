@@ -1,4 +1,5 @@
 import { nixCopyFromBinaryCache } from "./nix-cache.ts";
+import type { CopyProgress } from "./nix-copy-progress.ts";
 import type { PullResult } from "./pull-image.ts";
 import {
   createTransfer,
@@ -24,6 +25,7 @@ export type CopyFromCache = (
   substituter: string,
   destStoreRoot: string,
   storePath: string,
+  onProgress?: (progress: CopyProgress) => void,
 ) => Promise<string>;
 
 /** Realize card store paths into a shared store. Layer copies run in parallel. */
@@ -35,7 +37,10 @@ export async function realizePulledImage(
     onTransfer?: (state: TransferState) => void;
   } = {},
 ): Promise<{ materialize: string; root: string }> {
-  const copy = opts.copyFromCache ?? nixCopyFromBinaryCache;
+  const copy: CopyFromCache =
+    opts.copyFromCache ??
+    ((substituter, dest, storePath, onProgress) =>
+      nixCopyFromBinaryCache(substituter, dest, storePath, () => {}, { onProgress }));
   const layers = (pulled.card.layers ?? []).filter((layer) => layer.storePath);
   const names = [
     ...layers.map((layer) => layer.name),
@@ -57,7 +62,13 @@ export async function realizePulledImage(
 
   const copyOne = async (name: string, storePath: string): Promise<string> => {
     apply(name, { status: "pushing" });
-    const realized = await copy(pulled.cacheUrl, destStore, storePath);
+    const realized = await copy(pulled.cacheUrl, destStore, storePath, (progress) => {
+      apply(name, {
+        status: "pushing",
+        doneBytes: progress.doneBytes,
+        expectedBytes: progress.expectedBytes,
+      });
+    });
     apply(name, { status: "done" });
     return realized;
   };

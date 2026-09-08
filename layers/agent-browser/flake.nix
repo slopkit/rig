@@ -1,5 +1,5 @@
 {
-  description = "kit layer: agent-browser — CLI and skills; depends on chromium";
+  description = "rig layer: agent-browser — CLI and skills; depends on chromium";
   outputs = { self, ... }: {
     kitLayers.agent-browser = import ./default.nix;
     kitLayerMeta.agent-browser = {

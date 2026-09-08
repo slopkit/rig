@@ -1,5 +1,5 @@
 {
-  description = "kit layer: flue — Node 26, @flue, and the warm session service";
+  description = "rig layer: flue — Node 26, @flue, and the warm session service";
   outputs = { self, ... }: {
     kitLayers.flue = import ./default.nix;
     kitLayerMeta.flue = {

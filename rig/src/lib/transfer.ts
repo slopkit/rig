@@ -9,6 +9,8 @@ export type TransferUnit = {
   name: string;
   status: TransferUnitStatus;
   sizeBytes?: number;
+  doneBytes?: number;
+  expectedBytes?: number;
 };
 
 export type TransferState = {
@@ -39,7 +41,7 @@ export function createTransfer(
 export function setUnit(
   state: TransferState,
   name: string,
-  patch: Partial<Pick<TransferUnit, "status" | "sizeBytes">>,
+  patch: Partial<Pick<TransferUnit, "status" | "sizeBytes" | "doneBytes" | "expectedBytes">>,
 ): TransferState {
   return {
     ...state,
@@ -77,7 +79,16 @@ export function formatPushBytes(bytes: number): string {
 
 export function renderTransferCounts(state: TransferState): string {
   const { pushed, building, total, sizeBytes } = transferCounts(state);
-  const size = sizeBytes > 0 ? `  ·  ${formatPushBytes(sizeBytes)}` : "";
+  let doneBytes = 0;
+  for (const unit of state.units) {
+    if (unit.doneBytes) doneBytes += unit.doneBytes;
+  }
+  const size =
+    sizeBytes > 0 && doneBytes > 0
+      ? `  ·  ${formatPushBytes(doneBytes)} / ${formatPushBytes(sizeBytes)}`
+      : sizeBytes > 0
+        ? `  ·  ${formatPushBytes(sizeBytes)}`
+        : "";
   const done = state.action === "pull" ? "pulled" : "pushed";
   const busy = state.action === "pull" ? "pulling" : "building";
   return `${pushed} ${done} · ${building} ${busy} · ${total} total${size}`;
@@ -104,12 +115,25 @@ function unitMark(status: TransferUnitStatus, frame: number): string {
   return MARK[status];
 }
 
+export function renderProgressBar(done: number, expected: number, width = 10): string {
+  const total = Math.max(expected, done, 1);
+  const filled = Math.round(Math.min(1, done / total) * width);
+  return `${"█".repeat(filled)}${"░".repeat(width - filled)}  ${formatPushBytes(done)} / ${formatPushBytes(expected)}`;
+}
+
 export function renderTransferTui(state: TransferState, frame = 0): string {
   const rows = state.units.map((unit, index) => {
     const mark = unitMark(unit.status, frame);
     const size = unit.sizeBytes != null ? formatPushBytes(unit.sizeBytes) : "—";
     const branch = index === state.units.length - 1 ? "└─" : "├─";
-    return `${branch} ${unit.name.padEnd(16)} ${size.padStart(7)}  ${mark}`;
+    const pulling =
+      (unit.status === "building" || unit.status === "pushing") &&
+      unit.sizeBytes != null &&
+      unit.sizeBytes > 0;
+    const right = pulling
+      ? renderProgressBar(unit.doneBytes ?? 0, unit.sizeBytes!)
+      : `${size.padStart(7)}  ${mark}`;
+    return `${branch} ${unit.name.padEnd(16)} ${right}`;
   });
   return [`${state.action} ${state.title}`, ...rows, renderTransferCounts(state)].join(
     "\n",

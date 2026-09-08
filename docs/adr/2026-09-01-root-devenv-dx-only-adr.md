@@ -2,7 +2,7 @@
 
 **Status:** Accepted  
 **Date:** 2026-09-01  
-**Deciders:** kit maintainers  
+**Deciders:** SlopKit maintainers  
 **Supersedes:** root `devenv.nix` `profiles` / `agentImports`, and CLI `kit devenv` / `kit up` / `kit build` (profile-activated host agent shells)  
 **Related:** [`2026-08-31-kit-shell-session-root-design.md`](../superpowers/specs/2026-08-31-kit-shell-session-root-design.md), [`2026-08-30-flake-architecture-adr.md`](./2026-08-30-flake-architecture-adr.md)
 
@@ -14,10 +14,10 @@ That created a second composition surface next to agent flakes:
 
 | Path | What it does |
 |---|---|
-| Agent flake + `kit compose` / session root | Canonical Nix composition → materialize + store root |
+| Agent flake + `rig build` / session root | Canonical Nix composition → materialize + store root |
 | Root devenv `--profile` | Re-imports the same layers into the **host checkout** shell |
 
-After the session-root design (`kit shell <session>` / attach inside the agent root), the profile path was leftover convenience. It also fought a hard requirement: **bare project devenv must not import agent layers** (otherwise monorepo DX picks up agent packages, banners, and secretspec pressure).
+After the session-root design (`rig shell <session>` / attach inside the agent root), the profile path was leftover convenience. It also fought a hard requirement: **bare project devenv must not import agent layers** (otherwise monorepo DX picks up agent packages, banners, and secretspec pressure).
 
 Keeping profiles only as opt-in modules still forced root `devenv.nix` to know every layer and agent, and kept CLI/docs teaching two ways to “enter” an agent env.
 
@@ -29,19 +29,19 @@ Keeping profiles only as opt-in modules still forced root `devenv.nix` to know e
 
 ### Normative rules
 
-1. **`devenv.nix` (repo root)** may provide tools needed to work on kit itself (e.g. Bun, git, direnv, `kit` script). It must not enable or import agent layers.
-2. **Composition** stays flake-native: `kit compose <agent>` / `nix build .#agents-<agent>` (see flake ADR).
-3. **Running / exploring an agent toolchain** uses a **session**: `sessions create` → `kit shell <session>` / `kit attach <session>` (session root from `lib.sessionRootAgent`).
-4. **Removed CLI:** `kit devenv`, `kit up`, `kit build` (profile wrappers). Do not reintroduce profile-based host activation without a new ADR.
+1. **`devenv.nix` (repo root)** may provide tools needed to work on rig itself (e.g. Bun, git, direnv, `rig` script). It must not enable or import agent layers.
+2. **Composition** stays flake-native: `rig build <agent>` / `nix build .#agents-<agent>` (see flake ADR).
+3. **Running / exploring an agent toolchain** uses a **session**: `sessions create` → `rig shell <session>` / `rig attach <session>` (session root from `lib.sessionRootAgent`).
+4. **Removed CLI:** `kit devenv`, `kit up`, and the old profile-wrapper `kit build`. Do not reintroduce profile-based host activation without a new ADR. `rig build` is compose/materialize, not that wrapper.
 5. **Optional** `layers/*/devenv.nix` files may remain as documentation / helpers for someone who imports those modules into a *custom* devenv; the **root** project devenv does not import them. Session roots still take binaries from first-class layer `packages`.
 
 ### Intended activation map
 
 ```
-cd repo  →  direnv / devenv shell     →  monorepo DX (kit, bun, git)
-kit compose <agent>                  →  .agent / flake materialize
+cd repo  →  direnv / devenv shell     →  monorepo DX (rig, bun, git)
+rig build <agent>                    →  .agent / flake materialize
 sessions create --agent <agent> …    →  session FS + store root
-kit shell | attach <session>         →  agent tools on PATH inside root
+rig shell | attach <session>         →  agent tools on PATH inside root
 ```
 
 ## Alternatives considered

@@ -55,10 +55,44 @@ describe("transfer TUI", () => {
 
   test("animates a pulling unit with a spinner frame", () => {
     let state = createTransfer("pull", "demo", ["git"]);
-    state = setUnit(state, "git", { status: "pushing", sizeBytes: 1024 });
+    state = setUnit(state, "git", { status: "pushing" });
     expect(renderTransferTui(state, 0)).toContain("⠋");
     expect(renderTransferTui(state, 1)).toContain("⠙");
     expect(renderTransferTui(state, 0)).not.toContain("↑");
+  });
+
+  test("keeps the card size as the total while nix expected grows", () => {
+    let state = createTransfer("pull", "demo", ["git"]);
+    state = setUnit(state, "git", {
+      status: "pushing",
+      sizeBytes: 10 * 1024 * 1024,
+      doneBytes: 1 * 1024 * 1024,
+      expectedBytes: 2 * 1024 * 1024,
+    });
+    expect(renderTransferLine(state)).toBe(
+      "pull demo  0 pulled · 1 pulling · 1 total  ·  1 MiB / 10 MiB",
+    );
+    state = setUnit(state, "git", {
+      doneBytes: 3 * 1024 * 1024,
+      expectedBytes: 8 * 1024 * 1024,
+    });
+    expect(renderTransferLine(state)).toBe(
+      "pull demo  0 pulled · 1 pulling · 1 total  ·  3 MiB / 10 MiB",
+    );
+  });
+
+  test("renders a download bar against the card size", () => {
+    let state = createTransfer("pull", "demo", ["git"]);
+    state = setUnit(state, "git", {
+      status: "pushing",
+      sizeBytes: 10 * 1024 * 1024,
+      doneBytes: 4 * 1024 * 1024,
+      expectedBytes: 20 * 1024 * 1024,
+    });
+    const frame = renderTransferTui(state);
+    expect(frame).toContain("████░░░░░░");
+    expect(frame).toContain("4 MiB / 10 MiB");
+    expect(frame).not.toContain("/ 20 MiB");
   });
 
   test("renders layers as a tree under the agent", () => {
@@ -70,7 +104,7 @@ describe("transfer TUI", () => {
       [
         "pull deepwriter@latest",
         "├─ git               10 MiB  ✓",
-        "├─ shell             12 MiB  ⠋",
+        "├─ shell            ░░░░░░░░░░  0 B / 12 MiB",
         "└─ root                   —  ·",
         "1 pulled · 1 pulling · 3 total  ·  22 MiB",
       ].join("\n"),

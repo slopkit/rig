@@ -1,5 +1,5 @@
 {
-  description = "kit layer: deepseek — model provider + API key secret";
+  description = "rig layer: deepseek — model provider + API key secret";
   outputs = { self, ... }: {
     kitLayers.deepseek = import ./default.nix;
     kitLayerMeta.deepseek = {

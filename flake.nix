@@ -1,5 +1,5 @@
 {
-  description = "kit monorepo umbrella — re-exports engine, layers, and agents";
+  description = "SlopKit Rig monorepo umbrella — re-exports engine, layers, and agents";
 
   # Only remote inputs here. Relative path: flake inputs become mutable locks when
   # Nix resolves this tree as git+file:// (see NixOS/nix#12320). Monorepo layers /

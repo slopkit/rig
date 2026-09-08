@@ -1,4 +1,4 @@
-/** Types for sandbox.json produced by Nix materialize (read-only on the kit side). */
+/** Types for sandbox.json produced by Nix materialize (read-only on the CLI side). */
 export type NetworkAllow =
   | { domain: string; ip?: undefined; cidr?: undefined }
   | { ip: string; domain?: undefined; cidr?: undefined }

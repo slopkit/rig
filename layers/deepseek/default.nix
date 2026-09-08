@@ -12,7 +12,7 @@
       ];
       fs.writeAllow = [ "/workspace" ];
     };
-    # OpenCode CLI on session PATH (kit shell / attach root).
+    # OpenCode CLI on session PATH (rig shell / attach root).
     packages = [ pkgs.opencode ];
     models = {
       default = "deepseek/deepseek-chat";

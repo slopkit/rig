@@ -19,7 +19,7 @@ It is a **first-class product**, peer to:
 
 | Sibling | Path | Role |
 |---|---|---|
-| **rig** | [`../rig/`](../rig/) | CLI — compose, pull/push, materialize, call runtime |
+| **rig** | [`../rig/`](../rig/) | CLI — build, pull/push, materialize, call runtime |
 | **runtime** | [`../runtime/`](../runtime/) | Supervisor + backends — sessions, TLS API, ACP, attach |
 
 Hub is **not** the CLI and **not** the supervisor.

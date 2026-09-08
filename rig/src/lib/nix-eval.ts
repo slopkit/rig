@@ -1,5 +1,5 @@
 /**
- * Single entrypoint for evaluating kit flake outputs.
+ * Single entrypoint for evaluating engine flake outputs.
  *
  * Catalog / layer / agent metadata come from the umbrella flake (`.#kitCatalog`)
  * or nested agent/layer flakes — never by regex-parsing default.nix.

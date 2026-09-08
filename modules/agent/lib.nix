@@ -1,4 +1,4 @@
-# kit engine library — explicit modules only (no workspace root scan).
+# Engine library — explicit modules only (no workspace root scan).
 # See docs/adr/2026-08-30-flake-architecture-adr.md
 { pkgs, lib }:
 let
@@ -119,7 +119,7 @@ rec {
   inherit optionsModule skillSrc;
 
   /**
-    Evaluate kit modules.
+    Evaluate layer and agent modules.
 
     layerModules — list of Nix modules (typically flake `kitLayers.*` values)
     agentModules — optional list (typically one agent flake module)

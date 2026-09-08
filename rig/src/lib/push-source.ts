@@ -1,6 +1,6 @@
 /**
  * Locate agent/layer config for `rig push <image> [path]`.
- * When path is omitted, search the current directory (then the kit workspace).
+ * When path is omitted, search the current directory (then the repo workspace).
  */
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";

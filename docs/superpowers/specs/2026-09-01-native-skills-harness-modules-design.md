@@ -29,7 +29,7 @@ in `materialize.nix` and more vendor files in layers.
 
 4. **Materialize applies every supported harness.** There is no
    `harness = "" | "opencode"` content split. `packages.opencode` is an alias
-   of `default`. `kit compose --harness <name>` still accepts a known harness
+   of `default`. `rig build --harness <name>` still accepts a known harness
    for compatibility; the derivation already contains all of them.
 
 ## Supported harnesses (v1)

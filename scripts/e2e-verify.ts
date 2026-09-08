@@ -2,7 +2,7 @@
 /**
  * End-to-end verification of SlopKit Rig (excl. postponed hub / roadmap).
  *
- * Proves: compose materialize → serve → session create/work → ACP →
+ * Proves: build materialize → serve → session create/work → ACP →
  * attach PTY → suspend/resume → pull/push registry.
  *
  * Exit 0 on success; non-zero with failing step names otherwise.
@@ -30,9 +30,9 @@ async function main(): Promise<void> {
   process.chdir(ROOT);
 
   // 1. Compose / materialize
-  console.log("\n[1] compose devops");
+  console.log("\n[1] build devops");
   const compose = Bun.spawn(
-    ["bun", "run", "./rig/src/index.ts", "compose", "devops", "--harness", "opencode"],
+    ["bun", "run", "./rig/src/index.ts", "build", "devops", "--harness", "opencode"],
     {
       cwd: ROOT,
       stdout: "pipe",
@@ -42,7 +42,7 @@ async function main(): Promise<void> {
   );
   const composeOut = await new Response(compose.stdout).text();
   await compose.exited;
-  check("compose exit 0", compose.exitCode === 0, composeOut.slice(-200));
+  check("build exit 0", compose.exitCode === 0, composeOut.slice(-200));
   check("AGENTS.md", existsSync(join(ROOT, ".agent", "AGENTS.md")));
   check("sandbox.json", existsSync(join(ROOT, ".agent", "sandbox.json")));
   check("sandbox.enforce.json", existsSync(join(ROOT, ".agent", "sandbox.enforce.json")));

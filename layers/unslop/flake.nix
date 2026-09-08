@@ -1,5 +1,5 @@
 {
-  description = "kit layer: unslop — pstack skill (pinned)";
+  description = "rig layer: unslop — pstack skill (pinned)";
   outputs = { self, ... }: {
     kitLayers.unslop = import ./default.nix;
     kitLayerMeta.unslop = {

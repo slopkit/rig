@@ -1,4 +1,4 @@
-# kit:layer:flue
+# flue
 
 This layer owns Flue: Node 26, `@flue/*` under `/lib/node_modules`, and
 `/bin/flue-agent-server` — the warm session service that answers

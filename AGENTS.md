@@ -20,14 +20,14 @@ This system is **at least three products**. Keep boundaries clear — do not con
 
 | Project | Responsibility | Talks to |
 |---|---|---|
-| **`rig` (CLI)** | Author, inspect, compose, pull/push layers & agents; local `compose` / materialize; talk to registries and to a running runtime | registries, **runtime** API, local Nix/devenv |
+| **`rig` (CLI)** | Author, inspect, build, pull/push layers & agents; local `build` / materialize; talk to registries and to a running runtime | registries, **runtime** API, local Nix/devenv |
 | **`runtime`** | Supervisor + session lifecycle + backends (`firecracker`, `nix`, …); TLS API; ACP bridge; attach PTY; sandbox enforcement; suspend/resume | Firecracker/KVM or nix; clients via API |
 | **`hub` (website)** | Browse/search/publish agents & layers; docs; install one-liners; human-facing registry UX | registry backend / artifacts |
 
 Shared **definitions** (Nix modules, example `layers/`, `agents/`, SecretSpec fragments) are inputs consumed by `rig` and baked/run by `runtime` — not a fourth product, but a shared package of schemas/modules.
 
 ```
-rig compose/pull/push  ──►  named registries  ◄──  hub (browse/publish UX)
+rig build/pull/push  ──►  named registries  ◄──  hub (browse/publish UX)
          │                         │
          └────────►  runtime API (sessions, attach, ACP)
 ```
@@ -53,14 +53,14 @@ reproducible composition, dependency closure, and store-backed builds. That is
 not an implementation detail of `rig` — it is an architectural constraint.
 
 **Flake architecture (ADR):** layers and agents are **standalone flakes** with a fixed
-`kitLayers` / `kitAgent` output contract; the kit engine flake owns `lib.evalKit` /
+`kitLayers` / `kitAgent` output contract; the engine flake owns `lib.evalKit` /
 `lib.materializeAgent`. Local examples and remote repos are the same kind of input.
 See [`docs/adr/2026-08-30-flake-architecture-adr.md`](./docs/adr/2026-08-30-flake-architecture-adr.md).
 Compose via `nix build <agent-flake>#default -o .agent` — not impure `--argstr root`.
 
 **Root devenv (ADR):** repo-root devenv / direnv is **monorepo DX only** — no agent
 layers, no devenv `profiles`. Agent toolchains live in session roots
-(`rig compose` → `rig shell` / `rig attach`). See
+(`rig build` → `rig shell` / `rig attach`). See
 [`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md).
 
 **S3 image repos:** `rig publish s3://bucket[/prefix]/{agents|layers}/name@tag` or
@@ -89,7 +89,7 @@ the **secretspec SDK** (`scopes.s3`). Pull is anonymous. Bare `name@tag` walks
 Rules for agents and humans:
 
 1. **One eval path** — every feature that needs Nix module data goes through the engine flake `lib.evalKit` (wrapper: `rig/src/lib/nix-eval.ts` → `nix eval .#kitCatalog`). Do not add a second parser.
-2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), extend the engine flake / agent flake. `rig compose` runs `nix build <agent-flake>#default -o <dir>`; it must **not** `cp` from the nix store into a hand-made tree.
+2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), extend the engine flake / agent flake. `rig build` runs `nix build <agent-flake>#default -o <dir>`; it must **not** `cp` from the nix store into a hand-made tree.
 3. **Thin CLI** — TypeScript may orchestrate (args, registries as flake refs, `nix build`/`nix eval`, talking to **runtime**). It must not become the place where layer merge semantics live or where build products are reconstituted.
 4. **Why** — one composition semantics (module system + flakes), cacheable builds, local and remote layers/agents interchangeable, no drift between devenv and materialize, no fragile text munging of Nix.
 5. **Nix-only tests** — composition/materialize must be proven by flake `checks` (`bun run test:nix` → `nix flake check`). Those checks must not depend on `rig/` or `runtime/` Bun trees.
@@ -101,7 +101,7 @@ When tempted to “just parse the nix in TS,” “merge files in the CLI,” or
 Prefer a **monorepo** with three project roots (shared modules alongside):
 
 ```
-rig/                 # CLI (Bun) — compose, pull/push, materialize, talk to runtime
+rig/                 # CLI (Bun) — build, pull/push, materialize, talk to runtime
 runtime/             # supervisor + backends (separate package/process)
 hub/                 # website (postponed; scaffold + hub/AGENTS.md)
 modules/ agent layers agents/   # shared Nix definitions + examples
@@ -262,7 +262,7 @@ Each harness is a Nix module in [`modules/harness/`](./modules/harness/) that re
 | **opencode** | `.config/opencode/skills`, `.agents/skills` | models → `opencode.json`; hooks → `harness/opencode/opencode-kit-hooks.js` |
 | **claude** | `.claude/skills` | hooks → `.claude/settings.json` |
 
-Materialize applies **all** of them. `packages.opencode` is an alias of `default`. `rig compose --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
+Materialize applies **all** of them. `packages.opencode` is an alias of `default`. `rig build --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
 
 Cursor, Windsurf, Pi, Codex — add a module when needed (`docs/superpowers/roadmap.md`).
 
@@ -337,12 +337,12 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - Session list has a Logs button to `/sessions/:name` with Session (ACP) and Process (stdout/stderr) tabs streamed over `/v1/sessions/:id/logs/ws` (cookie or bearer); Session tab is a same-origin iframe (`/transcript`) using native AI Elements Conversation / Message / Tool / Reasoning / Shiki CodeBlock (do not skip Shiki); warm-service stdio is teed into an in-memory ring buffer.
 - Put session-root tools (find, htop, grep, vi, nano, which, clear) and CA certs in the base layer and republish; do not work around missing root contents in the supervisor.
 - Keep `gitlab` as the only git remote (`gitlab.techtailors.net/slopkit/rig`); do not re-add Cursor `origin`.
-- On publish, skip cache upload and card rewrite when remote `card.json` `storePath` matches the local build (package-less: skip when the remote card already exists); do not rewrite third-party entries off the repo home page.
+- On publish, reuse `$XDG_CACHE_HOME/rig/nix-cache` and skip `nix copy` when the closure is already there; skip cache upload and card rewrite when remote `card.json` `storePath` matches `@latest` (package-less: skip when the remote card already exists); extra SHA tags only on change (`--tag-on-change` default); do not rewrite third-party entries off the repo home page.
 - Keep the harness runner harness-agnostic: no Flue-specific knowledge; `@flue` and Flue Node layout belong in the flue layer.
 - Prefer agent Node packages under `/lib` with Flue-only resolve; workspace deps stay under workdir/`node_modules`; no HOME→`/lib` mapping.
 - Prefer Flue as a warm session service (generic session services), not one-shot `flue run` per prompt.
 - Prefer layers to declare language/runtime deps via generic language modules so agent and workspace installs do not conflict.
-- Prefer a pure, slim `chromium` layer separate from `agent-browser` (`agent-browser` depends on it): strip unused GStreamer transitive deps, drop Vulkan validation, keep only en_US locale.
+- Prefer a pure, slim `chromium` layer separate from `agent-browser` (`agent-browser` depends on it): strip unused GStreamer transitive deps, drop Vulkan validation and desktop share, keep only en_US locale.
 
 ## Learned Workspace Facts
 
@@ -355,6 +355,6 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - Default session name from an agent image ref is the artifact name (`deepwriter`), not the tag (`latest`).
 - Runtime image builds must `COPY patches/` before `bun install --frozen-lockfile` because `bun.lock` references patched deps (e.g. `secretspec@0.20.0.patch`).
 - `repo.slopkit.dev` is a Garage website bucket (nix-configs); `loadCatalog` must prefer anonymous HTTPS `catalog.json` before S3 so publish does not wipe foreign home-page entries.
-- `chromium` is a standalone kit layer; `agent-browser` depends on it rather than bundling Chromium itself.
+- The product website lives in GitLab `slopkit/rig-website` (static slopkit UI, family header/footer, `https://rig.slopkit.dev`); do not add `website/` or a resources page in this monorepo.
 - Flue `/v1/prompt` maps conversation-stream chunks onto ACP `updates` (thought, tool_call, tool_call_update, assistant text). The harness runner forwards a generic `updates` array and stays Flue-blind; ACP pushes those instead of dumping `{ output }` when the array is non-empty.
 - Session create skips `nix copy` when the agent store path already exists on the runtime PVC; first create after a republish (new hash) still pulls.

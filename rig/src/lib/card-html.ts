@@ -624,7 +624,7 @@ export function renderArtifactCard(card: ArtifactCard): string {
         </vk-card>
       </section>
     </main>
-    <footer class="site-footer">SlopKit Rig · lime · compose, push, run</footer>`;
+    <footer class="site-footer">SlopKit Rig · lime · build, push, run</footer>`;
   return page(`${card.name} · SlopKit Rig`, body);
 }
 
@@ -692,6 +692,6 @@ export function renderRepoHome(catalog: RepoCatalog): string {
 rig pull ${esc(catalog.repo)}/layers/&lt;name&gt;@latest</pre>
       </section>
     </main>
-    <footer class="site-footer">SlopKit Rig · lime · compose, push, run</footer>`;
+    <footer class="site-footer">SlopKit Rig · lime · build, push, run</footer>`;
   return page(`SlopKit Rig · ${catalog.repo}`, body);
 }

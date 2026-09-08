@@ -50,6 +50,9 @@ describe("nix binary cache", () => {
       "nix",
       "--extra-experimental-features",
       "nix-command flakes",
+      "--log-format",
+      "internal-json",
+      "-v",
       "copy",
       "--option",
       "require-sigs",
@@ -169,6 +172,29 @@ describe("nixCopyFromBinaryCache", () => {
       );
       expect(realized).toBe(join(dest, "nix", "store", `${STORE_HASH}-git`));
       expect(ran).toEqual([]);
+    } finally {
+      rmSync(dest, { recursive: true, force: true });
+    }
+  });
+
+  test("forwards download progress from the runner", async () => {
+    const dest = mkdtempSync(join(tmpdir(), "rig-nix-from-progress-"));
+    const seen: { doneBytes: number; expectedBytes: number }[] = [];
+    try {
+      await nixCopyFromBinaryCache(
+        "https://repo.slopkit.dev/cache",
+        dest,
+        STORE_PATH,
+        () => {},
+        {
+          exists: () => false,
+          onProgress: (progress) => seen.push(progress),
+          run: async (_argv, onProgress) => {
+            onProgress?.({ doneBytes: 10, expectedBytes: 20 });
+          },
+        },
+      );
+      expect(seen).toEqual([{ doneBytes: 10, expectedBytes: 20 }]);
     } finally {
       rmSync(dest, { recursive: true, force: true });
     }

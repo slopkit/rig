@@ -101,6 +101,25 @@ describe("realizePulledImage", () => {
     ]);
   });
 
+  test("forwards nix download bytes onto the pulling unit", async () => {
+    const frames: TransferState[] = [];
+    await realizePulledImage(pulled(), "/data/store", {
+      onTransfer: (state) => frames.push(structuredClone(state)),
+      copyFromCache: async (_cache, _dest, storePath, onProgress) => {
+        onProgress?.({ doneBytes: 4 * 1024 * 1024, expectedBytes: 10 * 1024 * 1024 });
+        return storePath;
+      },
+    });
+    const mid = frames.find((frame) =>
+      frame.units.some((unit) => unit.name === "git" && unit.doneBytes === 4 * 1024 * 1024),
+    );
+    expect(mid?.units.find((unit) => unit.name === "git")).toMatchObject({
+      status: "pushing",
+      doneBytes: 4 * 1024 * 1024,
+      expectedBytes: 10 * 1024 * 1024,
+    });
+  });
+
   test("does not copy a layer or root that has no storePath", async () => {
     const copied: string[] = [];
     const result = pulled();

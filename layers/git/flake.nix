@@ -1,5 +1,5 @@
 {
-  description = "kit layer: git — VCS tooling for forge layers";
+  description = "rig layer: git — VCS tooling for forge layers";
   outputs = { self, ... }: {
     kitLayers.git = import ./default.nix;
     kitLayerMeta.git = {

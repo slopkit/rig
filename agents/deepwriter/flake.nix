@@ -1,7 +1,7 @@
 {
-  description = "kit agent: deepwriter — OpenCode + DeepSeek + unslop + git SSH";
+  description = "rig agent: deepwriter — OpenCode + DeepSeek + unslop + git SSH";
 
-  # Monorepo agents import kit + layers (no path: flake inputs — those become
+  # Monorepo agents import engine + layers (no path: flake inputs — those become
   # mutable locks under git+file://). Published remotes should use github:/git inputs.
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

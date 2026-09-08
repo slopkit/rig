@@ -1,5 +1,5 @@
 {
-  description = "kit layer: github-skill — pinned fetchFromGitHub skill (rev + sha256)";
+  description = "rig layer: github-skill — pinned fetchFromGitHub skill (rev + sha256)";
   outputs = { self, ... }: {
     kitLayers."github-skill" = import ./default.nix;
     kitLayerMeta."github-skill" = {

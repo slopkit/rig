@@ -1,7 +1,7 @@
 {
-  description = "kit agent: devops — GitLab + GitHub forge stack";
+  description = "rig agent: devops — GitLab + GitHub forge stack";
 
-  # Monorepo: import kit + layers (avoid path: flake inputs / mutable locks).
+  # Monorepo: import engine + layers (avoid path: flake inputs / mutable locks).
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =

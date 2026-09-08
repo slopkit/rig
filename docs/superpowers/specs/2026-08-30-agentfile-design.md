@@ -55,15 +55,15 @@ An agent is an ordered `stack` of layer names (plus metadata). Activating an age
 Activation today:
 
 ```bash
-kit compose devops                 # materialize via agent flake
-kit sessions create --agent devops --name demo --workdir-host "$PWD"
-kit shell demo                     # session root (layer packages on PATH)
-kit attach demo
+rig build devops                   # materialize via agent flake
+rig session create --agent devops --name demo --workdir-host "$PWD"
+rig shell demo                     # session root (layer packages on PATH)
+rig attach demo
 ```
 
 ### CLI
 
-`kit` (Bun) wraps inspect/compose/sessions/shell/attach/runtime for the same compositions.
+`rig` (Bun) wraps inspect/build/sessions/shell/attach/runtime for the same compositions.
 
 ## Decisions locked in brainstorming (2026-08-30)
 
@@ -72,8 +72,8 @@ Canonical copy for agents: **`AGENTS.md`** at repo root.
 | Topic | Decision |
 |---|---|
 | Definition | Nix modules + devenv + secretspec; Nix source of truth; OCI optional export |
-| Projects | **`kit`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website, **postponed** — scaffold + `hub/AGENTS.md`) |
-| CLI | `kit` — does not embed runtime; calls runtime over TLS + token |
+| Projects | **`rig`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website, **postponed** — scaffold + `hub/AGENTS.md`) |
+| CLI | `rig` — does not embed runtime; calls runtime over TLS + token |
 | Registries | Named registries (nix +/or OCI); **remote layer fetch in v1** (core); **hub** website deferred (roadmap) |
 | Layers | depends, skills (local **or GitHub repo** via skills CLI model), packages, mcp, secrets, env, files, **sandbox**, hooks, … |
 | Sandbox | **Default deny**; egress allow by domain/IP/CIDR; write allow by path; **union of allows — later layers may widen** |
@@ -85,7 +85,7 @@ Canonical copy for agents: **`AGENTS.md`** at repo root.
 | Warm/cold | Public/global templates **cold**; warm after start + initial config |
 | Tags | Arbitrary tags; prefer **`name@latest`**; digests for pins |
 | Audit | **Roadmap** |
-| Streaming API | **ACP**; `kit attach` = harness UI (remote over TLS+token) |
+| Streaming API | **ACP**; `rig attach` = harness UI (remote over TLS+token) |
 | Workers | Supervisor owns sessions; CI attaches |
 | Backends | **`firecracker`**, **`nix`**; future backends unlocked |
 | Suspend (v1) | **Firecracker** only — durable microVM memory snapshots; `nix` has no RAM suspend |
@@ -101,7 +101,7 @@ Canonical copy for agents: **`AGENTS.md`** at repo root.
 ### Skills
 
 - Local path to `SKILL.md` / skill dir, **or**
-- **GitHub repository** via `pkgs.fetchFromGitHub`: `repo` + required **`rev`** + SRI **`hash`** (`sha256-…`), optional `skill` subdirectory. Nix validates the tree hash; kit does not fetch skills.
+- **GitHub repository** via `pkgs.fetchFromGitHub`: `repo` + required **`rev`** + SRI **`hash`** (`sha256-…`), optional `skill` subdirectory. Nix validates the tree hash; rig does not fetch skills.
 
 ### Sandbox (default deny)
 
@@ -122,7 +122,7 @@ Portable hook ids → harness-native install. **v1 target: OpenCode** plugins. D
 
 ### Remote layers (v1)
 
-`kit pull` / build resolves `registry:layer` refs through named registries into the local cache, then into the Nix layer graph. Local and remote layers compose identically.
+`rig pull` / build resolves `registry:layer` refs through named registries into the local cache, then into the Nix layer graph. Local and remote layers compose identically.
 
 ## Supervisor session API (sketch)
 
@@ -137,7 +137,7 @@ POST /v1/sessions/:id/suspend|resume
 DELETE /v1/sessions/:id
 
 # Remote harness UI:
-#   kit attach <name|id> --supervisor <url>
+#   rig attach <name|id> --supervisor <url>
 #   → authenticated WebSocket/SSH PTY relay to harness
 ```
 

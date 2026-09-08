@@ -95,7 +95,7 @@ export function agencySessionSecrets(
 
 /**
  * CI-shaped MR vars for Agency tools (`toolContextFromEnv`, memory, etc.).
- * Taken from session `work.event` that kit-relay sets on create.
+ * Taken from session `work.event` that the runtime sets on create.
  */
 export function agencyMrEnvFromWork(
   work: { event?: unknown } | undefined,

@@ -1,5 +1,5 @@
 {
-  description = "kit layer: base — shared agent runtime conventions";
+  description = "rig layer: base — shared agent runtime conventions";
   outputs = { self, ... }: {
     kitLayers.base = import ./default.nix;
     kitLayerMeta.base = {

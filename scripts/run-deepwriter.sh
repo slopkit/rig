@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the deepwriter agent: compose → load secrets → OpenCode (DeepSeek).
+# Run the deepwriter agent: build → load secrets → OpenCode (DeepSeek).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
@@ -8,8 +8,8 @@ ENV_FILE="${KIT_SAMPLE_ENV:-$ROOT/.env.deepwriter}"
 AGENT_OUT="${AGENT_DIR:-$ROOT/.agent}"
 OPENCODE_BIN="${OPENCODE_BIN:-$ROOT/.kit/tools/node_modules/.bin/opencode}"
 
-echo "==> compose deepwriter (OpenCode harness)"
-bun run ./rig/src/index.ts compose deepwriter --harness opencode
+echo "==> build deepwriter (OpenCode harness)"
+bun run ./rig/src/index.ts build deepwriter --harness opencode
 
 if [[ ! -f "$ENV_FILE" ]]; then
   echo "==> generating $ENV_FILE (demo SSH key; set DEEPSEEK_API_KEY yourself)"

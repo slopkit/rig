@@ -37,7 +37,7 @@ describe("createLiveTransfer", () => {
       },
     });
     let state = createTransfer("pull", "demo", ["git"]);
-    state = setUnit(state, "git", { status: "pushing", sizeBytes: 1024 });
+    state = setUnit(state, "git", { status: "pushing" });
     live.update(state);
     expect(writes.at(-1)).toContain("⠋");
     tick!();

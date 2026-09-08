@@ -135,6 +135,8 @@ describe("rig runtime CLI usage", () => {
     expect(out).toContain("rig runtime restart");
     expect(out).toContain("rig runtime stop");
     expect(out).toContain("rig runtime status");
+    expect(out).toContain("rig build <agent>");
+    expect(out).not.toContain("rig compose");
     expect(out).not.toContain("kit serve");
   });
 });

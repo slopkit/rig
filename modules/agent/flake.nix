@@ -1,5 +1,5 @@
 {
-  description = "kit composition engine — evalKit + materializeAgent (flake-native)";
+  description = "rig composition engine — evalKit + materializeAgent (flake-native)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 

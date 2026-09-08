@@ -134,7 +134,7 @@
         - devenv PATH when the layer is enabled
         - session root (`session-root.nix`): unioned into the FHS-ish bwrap `/`
         - materialize: unioned into `.agent/packages` + `runtime.json` `path`
-          so `kit attach` PTY gets the same tools (include bashInteractive for
+          so `rig attach` PTY gets the same tools (include bashInteractive for
           a store-backed attach shell).
         Collected in modules/agent (not via conditional imports — that causes
         infinite recursion with config-dependent imports).
@@ -179,7 +179,7 @@
   #   }
   #
   # Put binaries on `agent.layers.<name>.packages` for session-root / materialize.
-  # kit `evalKit` imports `default.nix` only (no devenv option schema). Static
+  # `evalKit` imports `default.nix` only (no devenv option schema). Static
   # import if you wire a custom devenv; never `imports = lib.mkIf …` or
   # `imports = config.…`. First-class `packages` / `scripts` are unioned in
   # modules/agent/default.nix.

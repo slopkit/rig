@@ -39,7 +39,7 @@ Usage:
   rig push <image> [path]      Publish to an image repo or filesystem registry.
                                Image: repo.slopkit.dev/deepthinker:latest
                                Path optional — cwd is searched for agent/layer config.
-  rig compose <agent> [--harness opencode|claude]
+  rig build <agent> [--harness opencode|claude]
                                nix build .#agents-<agent>[-opencode] -o .agent
   rig session create --agent <name|image> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
                                name is a catalog agent; image is host/name:tag, https://…/agents/name@tag,
@@ -334,11 +334,11 @@ async function main(): Promise<void> {
       console.log(dest);
       break;
     }
-    case "compose": {
+    case "build": {
       const { value: harness, rest } = takeFlag(args, "--harness");
       const agent = rest[0];
       if (!agent) {
-        console.error("error: compose requires an agent name");
+        console.error("error: build requires an agent name");
         process.exit(1);
       }
       if (harness && harness !== "opencode" && harness !== "claude") {
@@ -348,7 +348,7 @@ async function main(): Promise<void> {
       const { evalAgent } = await import("./lib/nix-eval.ts");
       const evaluated = await evalAgent(root, agent);
       const agentName = evaluated.name;
-      console.log(`compose ${agentName}: ${evaluated.stack.join(" → ")} (flake .#agents-${agentName})`);
+      console.log(`build ${agentName}: ${evaluated.stack.join(" → ")} (flake .#agents-${agentName})`);
       const { materializeAgent } = await import("./lib/materialize.ts");
       const mat = await materializeAgent(root, agentName, join(root, ".agent"), {
         attr: "default",

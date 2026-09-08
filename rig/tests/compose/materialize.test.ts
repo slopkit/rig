@@ -34,7 +34,7 @@ describe("materializeAgent (agent flake)", () => {
         existsSync(join(out, "harness", "opencode", "opencode-kit-hooks.js")),
       ).toBe(true);
       const agents = readFileSync(join(out, "AGENTS.md"), "utf8");
-      expect(agents).toContain("kit:layer:gitlab");
+      expect(agents).toContain("rig:layer:gitlab");
       expect(result.skills).toContain("gitlab");
     } finally {
       rmSync(parent, { recursive: true, force: true });

@@ -1,4 +1,4 @@
-# kit:layer:agent-browser
+# agent-browser
 Use the `agent-browser` CLI for browser work. Load `core` before any browser
 command; use `dogfood` for exploratory QA.
 

@@ -2,7 +2,7 @@
 
 **Status:** Accepted  
 **Date:** 2026-08-30  
-**Deciders:** kit maintainers  
+**Deciders:** SlopKit maintainers  
 **Supersedes:** impure `nix build -f modules/agent/….nix --argstr root …` and Bun-side GitHub skill fetch / `layersJson` path injection as the composition boundary  
 
 ## Context
@@ -116,7 +116,7 @@ The repository root flake:
 
 - Exposes the **kit** engine outputs.
 - Re-exports bundled `layers.*` / `agents.*` (or documents path URLs to nested flakes).
-- Provides `checks` (nix-only composition tests with **no** dependency on `kit/` or `runtime/` Bun trees).
+- Provides `checks` (nix-only composition tests with **no** dependency on `rig/` or `runtime/` Bun trees).
 - May provide convenience aliases (`packages.agents.devops`) that build nested agent flakes.
 
 Bundled layers/agents under `layers/*` and `agents/*` **each have their own `flake.nix`**, so they remain publishable/forkable without the umbrella.
@@ -149,7 +149,7 @@ nix build github:example/kit-agent-devops#default -o .agent
 
 | Concern | Owner |
 |---|---|
-| `kit/` CLI, `runtime/` supervisor | Separate packages/processes; consume flake outputs |
+| `rig/` CLI, `runtime/` supervisor | Separate packages/processes; consume flake outputs |
 | Session state, TLS certs, API tokens | Runtime / env |
 | User secrets (secretspec providers) | Runtime / devenv secrets — not flake.lock |
 | Hub website | Separate product (postponed) |
@@ -180,7 +180,7 @@ nix build github:example/kit-agent-devops#default -o .agent
 
 1. Kit + nested layer/agent flakes with the contracts above.
 2. `lib.evalKit` / `materializeAgent` take explicit modules (no `root` scan); legacy `kit-eval.nix` removed.
-3. `kit compose` / `nix-eval.ts` / `materialize.ts` use flake outputs; no `--impure --argstr root`.
+3. `rig build` / `nix-eval.ts` / `materialize.ts` use flake outputs; no `--impure --argstr root`.
 4. GitHub skills only via `repo`+`rev`+SRI `hash` in layer modules.
 5. Registry stores `flake-ref.json` (url + lock); pull does not inject directory trees into materialize.
 

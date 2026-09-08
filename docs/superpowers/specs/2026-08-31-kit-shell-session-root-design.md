@@ -1,16 +1,16 @@
-# Design: `kit shell` session root (devenv + bwrap)
+# Design: `rig shell` session root (devenv + bwrap)
 
 **Status:** Accepted  
 **Date:** 2026-08-31  
-**Deciders:** kit maintainers  
+**Deciders:** SlopKit maintainers  
 **Related:** [flake ADR](../../adr/2026-08-30-flake-architecture-adr.md), root [`AGENTS.md`](../../../AGENTS.md), [implementation plan](../plans/2026-08-31-session-shell-root.md)
 
 ## Problem
 
-Today `kit shell [<profile>]` enters a **devenv shell on the host checkout**: layer packages on `PATH`, full host filesystem visible. That does not match the intended model:
+The old `kit shell [<profile>]` entered a **devenv shell on the host checkout**: layer packages on `PATH`, full host filesystem visible. That does not match the intended model:
 
 - Layers define a **filesystem / env** the agent runs in.
-- Session **workdir** is chosen at session create (repo clone, persistent dir, or host attach) — not “always the kit monorepo.”
+- Session **workdir** is chosen at session create (repo clone, persistent dir, or host attach) — not “always the rig monorepo.”
 - Interactive shell should **enter that session environment**, not the developer’s laptop tree.
 
 ## Goals
@@ -18,15 +18,15 @@ Today `kit shell [<profile>]` enters a **devenv shell on the host checkout**: la
 1. Layers can contribute a **full subset of devenv configuration** (e.g. `languages.python.enable`, packages, scripts, env) — not only first-class `packages`.
 2. Session **root** is built from a **devenv-evaluated** agent/profile (toolchain + packages + env), entered with **bubblewrap / user namespaces** (no sudo).
 3. Materialize output is **persisted as `$HOME` contents** and survives suspend/resume.
-4. `kit shell` requires an **existing session**: `kit shell <session>` enters that session’s root + workdir.
-5. **`kit attach` uses the same session root** in this milestone (PTY inside the bwrap/guest-shaped FS, not host PATH).
+4. `rig shell` requires an **existing session**: `rig shell <session>` enters that session’s root + workdir.
+5. **`rig attach` uses the same session root** in this milestone (PTY inside the bwrap/guest-shaped FS, not host PATH).
 6. **Simulate Firecracker as closely as possible** on the `nix` backend: same layout, home/workdir semantics, and in-root processes — different isolation mechanism only.
 
 ## Non-goals (this design)
 
 - Implementing the real Firecracker VMM / block devices in this slice (layout and persistence *model* must match what FC will use later).
 - Hub / registry publishing of roots.
-- Keeping “devenv shell on monorepo” as the meaning of `kit shell` (session shell only; root devenv has no agent profiles).
+- Keeping “devenv shell on monorepo” as the meaning of `rig shell` (session shell only; root devenv has no agent profiles).
 
 ## Decisions (locked)
 
@@ -40,7 +40,7 @@ Today `kit shell [<profile>]` enters a **devenv shell on the host checkout**: la
 | Enter mechanism | bubblewrap / user-ns (`nix` backend); Firecracker guest later shares the same paths |
 | Devenv `enterShell` / processes | **All inside the root** (bwrap today, guest later) — nothing host-side for agent env activation or layer processes |
 | Attach PTY | **Same milestone** — attach opens a PTY in this session root (not host `$SHELL` / checkout `.agent` PATH) |
-| CLI | `kit shell <session>` — session must already exist |
+| CLI | `rig shell <session>` — session must already exist |
 | Workdir sources | Configurable per session: repository clone, persistent directory, or attached from host |
 
 ## Layout
@@ -63,8 +63,8 @@ Inside the session root (what the shell sees after bwrap):
 Notes:
 
 - **No** `/home/agent/.agent/…` and **no** separate `/agent` mount for materialize. The materialize derivation’s root **is** `/home/agent` (minus `workdir`, which is session-owned and must not be overwritten by materialize).
-- Materialize may still create **its own** subdirectories (`skills/`, `secrets/`, …). “No wrapper subdirectory” means no extra kit nesting above that tree.
-- Host kit monorepo is **not** auto-mounted. Visibility of the project is only via the session workdir configuration.
+- Materialize may still create **its own** subdirectories (`skills/`, `secrets/`, …). “No wrapper subdirectory” means no extra nesting above that tree.
+- Host rig monorepo is **not** auto-mounted. Visibility of the project is only via the session workdir configuration.
 
 ## Layer → devenv
 
@@ -83,7 +83,7 @@ Layers already have first-class `packages` / `scripts` and a `module` escape hat
 
 ## Session create
 
-`sessions create` (API + `kit sessions create`) gains an explicit **workdir** (name TBD in implementation plan), for example:
+`sessions create` (API + `rig session create`) gains an explicit **workdir** (name TBD in implementation plan), for example:
 
 | Kind | Meaning |
 |---|---|
@@ -97,9 +97,9 @@ Also recorded on the session:
 - Paths/handles for **rootfs** (devenv/FHS derivation or prepared root) and **home** (persisted materialize + mutable home state)
 - Status machine unchanged in spirit (`creating` → `running` / …)
 
-Materialize runs (or is pinned) at session create so `/home/agent` is populated before first `kit shell`.
+Materialize runs (or is pinned) at session create so `/home/agent` is populated before first `rig shell`.
 
-## `kit shell <session>`
+## `rig shell <session>`
 
 1. Resolve session via runtime API (auto-start runtime as today if needed).
 2. Refuse if session missing / stopped / failed (same class of guards as attach).
@@ -114,23 +114,23 @@ Materialize runs (or is pinned) at session create so `/home/agent` is populated 
    - interactive shell from the root (store bash / devenv shell entry)
 
 5. Layer **processes** (MCP, etc.) start **inside** the same root, not on the host.
-6. No requirement that the caller’s cwd is the kit monorepo beyond reaching the CLI and runtime.
+6. No requirement that the caller’s cwd is the rig monorepo beyond reaching the CLI and runtime.
 
-## `kit attach` (same milestone)
+## `rig attach` (same milestone)
 
-Attach PTY uses the **same** session root and home/workdir mounts as `kit shell`:
+Attach PTY uses the **same** session root and home/workdir mounts as `rig shell`:
 
 - Spawns the interactive shell **inside** bwrap (nix) / guest (firecracker), not `script` on the host with checkout `.agent` PATH.
-- Overrides like `KIT_ATTACH_SHELL` remain escape hatches for debug only; default path is session-root bash + in-root env.
+- Overrides like `RIG_ATTACH_SHELL` remain escape hatches for debug only; default path is session-root bash + in-root env.
 - Websocket attach protocol unchanged; only the PTY spawn side moves into the session FS.
 
 ## Relationship to current commands
 
 | Today | After |
 |---|---|
-| `kit shell [<profile>]` → devenv on checkout | **`kit shell <session>`** → bwrap into session root |
-| `kit compose` → `.agent` symlink in checkout | Still used for local inspect/compose; session home uses the **same materialize semantics**, placed at `/home/agent` |
-| `kit attach` | **Same session root** as `kit shell` (this milestone) |
+| `kit shell [<profile>]` → devenv on checkout | **`rig shell <session>`** → bwrap into session root |
+| `rig build` → `.agent` symlink in checkout | Still used for local inspect/build; session home uses the **same materialize semantics**, placed at `/home/agent` |
+| `rig attach` | **Same session root** as `rig shell` (this milestone) |
 | devenv profiles in `devenv.nix` | **Removed** — root devenv is monorepo DX only; agent envs are compose + session roots |
 
 **Related ADRs:** root devenv is monorepo DX only — no agent profiles
@@ -140,7 +140,7 @@ Attach PTY uses the **same** session root and home/workdir mounts as `kit shell`
 
 1. Nix: build session root from devenv-evaluated agent; seed `/home/agent` from `materializeAgent` into the persisted home volume.
 2. Runtime: session record fields for workdir kind/source, home volume, root path; create populates them; start in-root processes.
-3. Kit CLI: `shell` → session bwrap enter; `attach` → PTY in same root; workdir flags on `sessions create`.
+3. Rig CLI: `shell` → session bwrap enter; `attach` → PTY in same root; workdir flags on `sessions create`.
 4. Tests: layout contract; shell + attach both see `/home/agent/workdir`, `$HOME`, and in-root toolchains; host monorepo not visible unless host-attached workdir.
 
 ## Resolved API
@@ -151,13 +151,13 @@ See [`../plans/2026-08-31-session-shell-root.md`](../plans/2026-08-31-session-sh
 |---|---|
 | Workdir on create | `workdir.kind` = `host` \| `clone` \| `persistent`; CLI flags `--workdir-host`, `--workdir-clone` (+ `--workdir-ref`), `--workdir-persistent`; default `{ kind: "persistent", name: "<session-id>" }` |
 | Session FS record | `SessionRecord.fs` = `{ homeDir, workdirHostPath, rootStorePath }` |
-| On-disk layout | `$KIT_DATA_DIR/sessions/<id>/{home,workdir}` + `root-path` file (FC-isomorphic home volume) |
-| Enter | Shared `bwrapEnterArgs` for `kit shell`, `kit attach`, and in-root processes; `KIT_BWRAP` overrides bubblewrap binary |
+| On-disk layout | `$RIG_DATA_DIR/sessions/<id>/{home,workdir}` + `root-path` file (FC-isomorphic home volume) |
+| Enter | Shared `bwrapEnterArgs` for `rig shell`, `rig attach`, and in-root processes; `RIG_BWRAP` overrides bubblewrap binary |
 | Host devenv | Root `devenv.nix` is monorepo DX only (no agent profiles) |
 
 ## Success criteria
 
-- Enabling `languages.python` (or equivalent) via layer `packages` makes `python` available **inside** `kit shell <session>` and **`kit attach`**.
+- Enabling `languages.python` (or equivalent) via layer `packages` makes `python` available **inside** `rig shell <session>` and **`rig attach`**.
 - `/home/agent` contains materialized agent files at its root (no `.agent` wrapper).
 - cwd is `/home/agent/workdir` and reflects the workdir chosen at session create.
 - Host monorepo is not visible unless it was explicitly attached as that workdir.

@@ -4,7 +4,7 @@ Three products (see [`AGENTS.md`](./AGENTS.md)):
 
 | Project | Path | Role |
 |---|---|---|
-| **rig** | [`rig/`](./rig/) | CLI — compose, pull/push, materialize, call runtime |
+| **rig** | [`rig/`](./rig/) | CLI — build, pull/push, materialize, call runtime |
 | **runtime** | [`runtime/`](./runtime/) | Supervisor + backends (`firecracker`, `nix`, …) |
 | **hub** | [`hub/`](./hub/) | Website — **postponed** (scaffold; see [`hub/AGENTS.md`](./hub/AGENTS.md)) |
 
@@ -13,7 +13,7 @@ Shared Nix: **separate flakes** — engine `modules/agent`, each `layers/*`, eac
 ## Requirements
 
 - [Bun](https://bun.sh) 1.4.0 (pinned in [`devenv.nix`](./devenv.nix))
-- [Nix](https://nixos.org) with flakes (composition / `rig compose`)
+- [Nix](https://nixos.org) with flakes (composition / `rig build`)
 - Optional: [devenv](https://devenv.sh) for monorepo DX (`devenv shell` / direnv)
 - Optional: [secretspec](https://secretspec.dev) for agent secret manifests (`rig secrets`) and S3 publish credentials (`scopes.s3`)
 - Optional: [direnv](https://direnv.net) for automatic project-shell activation (see below)
@@ -27,8 +27,8 @@ bun run rig -- list-layers
 bun run rig -- list-agents
 bun run rig -- inspect gitlab
 bun run rig -- stack devops          # expands depends → base git gitlab github
-bun run rig -- compose devops        # nix build .#agents-devops -o .agent
-bun run rig -- compose devops --harness opencode
+bun run rig -- build devops        # nix build .#agents-devops -o .agent
+bun run rig -- build devops --harness opencode
 # or directly:
 nix build .#agents-devops -o .agent
 nix build .#agents-deepwriter-opencode -o .agent
@@ -40,7 +40,7 @@ bun run e2e
 # Writer agent: pstack unslop + OpenCode + DeepSeek + git/SSH secrets
 # Required layer secrets (secretspec profiles.default) must be in .env.
 # rig injects them into the session; --clearenv drops a host-only export.
-bun run rig -- compose deepwriter --harness opencode
+bun run rig -- build deepwriter --harness opencode
 bash scripts/run-deepwriter.sh
 ```
 
@@ -112,7 +112,7 @@ rig runtime stop
 ```
 
 Bare `devenv shell` / direnv is monorepo DX only (Bun, git, rig, bubblewrap) — no agent layers.
-Agent tools live in the session root: `rig compose` then `rig shell` / `rig attach`.
+Agent tools live in the session root: `rig build` then `rig shell` / `rig attach`.
 Inside devenv, `rig` is on PATH and runs `$DEVENV_ROOT/rig/src/index.ts` (same as `bun run rig --`).
 
 ## Direnv

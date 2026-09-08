@@ -1,5 +1,5 @@
 {
-  description = "kit layer: gitlab — forge skill, MCP, secrets, sandbox";
+  description = "rig layer: gitlab — forge skill, MCP, secrets, sandbox";
   outputs = { self, ... }: {
     kitLayers.gitlab = import ./default.nix;
     kitLayerMeta.gitlab = {

@@ -4,6 +4,7 @@ import { basename, join, relative } from "node:path";
 import type { S3Client } from "bun";
 import { publicObjectUrl, splitS3Repo } from "./image-ref.ts";
 import { resolveNix } from "./nix-bin.ts";
+import { createNixCopyProgress, type CopyProgress } from "./nix-copy-progress.ts";
 import { s3Exists, s3Write } from "./s3-repo.ts";
 
 export type CacheLogger = (message: string) => void;
@@ -48,6 +49,9 @@ export function nixCopyFromCacheArgs(
     "nix",
     "--extra-experimental-features",
     "nix-command flakes",
+    "--log-format",
+    "internal-json",
+    "-v",
     "copy",
     "--option",
     "require-sigs",
@@ -60,16 +64,57 @@ export function nixCopyFromCacheArgs(
   ];
 }
 
-async function runNix(argv: string[]): Promise<void> {
+async function runNix(
+  argv: string[],
+  onProgress?: (progress: CopyProgress) => void,
+): Promise<void> {
   const nix = await resolveNix();
   const resolved = argv[0] === "nix" ? [nix, ...argv.slice(1)] : argv;
   const proc = Bun.spawn(resolved, { stdout: "pipe", stderr: "pipe" });
-  const [code, stderr] = await Promise.all([
-    proc.exited,
-    new Response(proc.stderr).text(),
-  ]);
+  const tracker = createNixCopyProgress();
+  const errLines: string[] = [];
+  let lastEmit = 0;
+  let last: CopyProgress | undefined;
+  const emit = (snap: CopyProgress, force = false) => {
+    const now = Date.now();
+    if (
+      !force &&
+      last &&
+      last.doneBytes === snap.doneBytes &&
+      last.expectedBytes === snap.expectedBytes
+    ) {
+      return;
+    }
+    if (!force && now - lastEmit < 50) return;
+    lastEmit = now;
+    last = snap;
+    onProgress?.(snap);
+  };
+
+  const decoder = new TextDecoder();
+  let carry = "";
+  for await (const chunk of proc.stderr) {
+    carry += typeof chunk === "string" ? chunk : decoder.decode(chunk);
+    const lines = carry.split("\n");
+    carry = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.startsWith("@nix ")) errLines.push(line);
+      const snap = tracker.push(line);
+      if (snap) emit(snap);
+    }
+  }
+  if (carry) {
+    if (!carry.startsWith("@nix ")) errLines.push(carry);
+    const snap = tracker.push(carry);
+    if (snap) emit(snap, true);
+  } else if (last) {
+    emit(last, true);
+  }
+
+  const code = await proc.exited;
   if (code !== 0) {
-    throw new Error(`${argv.slice(0, 4).join(" ")} failed: ${stderr.trim() || `exit ${code}`}`);
+    const stderr = errLines.join("\n").trim();
+    throw new Error(`${argv.slice(0, 4).join(" ")} failed: ${stderr || `exit ${code}`}`);
   }
 }
 
@@ -142,8 +187,9 @@ export async function nixCopyToBinaryCache(
 }
 
 export type NixCopyFromCacheDeps = {
-  run?: (argv: string[]) => Promise<void>;
+  run?: (argv: string[], onProgress?: (progress: CopyProgress) => void) => Promise<void>;
   exists?: (path: string) => boolean;
+  onProgress?: (progress: CopyProgress) => void;
 };
 
 /**
@@ -169,7 +215,7 @@ export async function nixCopyFromBinaryCache(
   }
   log(`nix copy ${basename(storePath)} ← ${substituter}`);
   const run = deps.run ?? runNix;
-  await run(nixCopyFromCacheArgs(substituter, destStoreRoot, storePath));
+  await run(nixCopyFromCacheArgs(substituter, destStoreRoot, storePath), deps.onProgress);
   return realized;
 }
 
