@@ -3,17 +3,18 @@
  * Ensures TLS certs exist unless RIG_TLS_* / KIT_TLS_* already set.
  * Writes `$XDG_CONFIG_HOME/rig/runtime.json` so clients need no env vars.
  */
-import { mkdirSync, openSync, closeSync, unlinkSync } from "node:fs";
+import { mkdirSync, openSync, closeSync, unlinkSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import waitOn from "wait-on";
 import { envFirst } from "./env.ts";
-import { generateDevCerts, defaultCertDir } from "../../../scripts/gen-dev-certs.ts";
+import { generateDevCerts } from "../../../scripts/gen-dev-certs.ts";
 import {
   defaultConfigDir,
   runtimeConnectPath,
   runtimeFromEnv,
   type RuntimeConnectFile,
 } from "./runtime-client.ts";
+import { defaultCertDir } from "./xdg.ts";
 import { RUNTIME_VERSION } from "../../../runtime/src/version.ts";
 
 export type ServeOptions = {
@@ -26,6 +27,31 @@ export type ServeOptions = {
 };
 
 let testProc: ReturnType<typeof Bun.spawn> | undefined;
+
+/** argv used to re-exec this CLI (compiled binary or `bun run index.ts`). */
+export function thisCli(argv = process.argv, execPath = process.execPath): string[] {
+  const entry = argv[1];
+  if (entry && /\.(ts|js|tsx|mjs|cjs)$/.test(entry)) {
+    return [execPath, entry];
+  }
+  return [execPath];
+}
+
+/** Child process that listens as the local runtime. */
+export function runtimeServerCommand(
+  root: string,
+  opts: { exec?: string[]; serverExists?: boolean } = {},
+): { cmd: string[]; cwd: string } {
+  const serverEntry = join(root, "runtime", "src", "server.ts");
+  const exists = opts.serverExists ?? existsSync(serverEntry);
+  if (exists) {
+    return { cmd: ["bun", "run", serverEntry], cwd: root };
+  }
+  return {
+    cmd: [...(opts.exec ?? thisCli()), "runtime", "__listen"],
+    cwd: root === "/" ? process.cwd() : root,
+  };
+}
 
 export function runtimePidPath(): string {
   return join(defaultConfigDir(), "runtime.pid");
@@ -51,7 +77,7 @@ export async function ensureRuntimeEnv(opts: ServeOptions): Promise<{
   let cert = envFirst("RIG_TLS_CERT", "KIT_TLS_CERT");
   let key = envFirst("RIG_TLS_KEY", "KIT_TLS_KEY");
   if (!cert || !key) {
-    const paths = await generateDevCerts(opts.certDir ?? defaultCertDir(opts.root));
+    const paths = await generateDevCerts(opts.certDir ?? defaultCertDir());
     cert = paths.cert;
     key = paths.key;
   }
@@ -227,14 +253,14 @@ export async function ensureRuntimeBackground(opts: {
     await Bun.sleep(200);
   }
 
-  const serverEntry = join(opts.root, "runtime", "src", "server.ts");
+  const child = runtimeServerCommand(opts.root);
   mkdirSync(defaultConfigDir(), { recursive: true, mode: 0o700 });
   const logPath = runtimeLogPath();
   const pidPath = runtimePidPath();
   const logFd = openSync(logPath, "a");
 
-  const proc = Bun.spawn(["bun", "run", serverEntry], {
-    cwd: opts.root,
+  const proc = Bun.spawn(child.cmd, {
+    cwd: child.cwd,
     env,
     stdin: "ignore",
     stdout: logFd,
@@ -264,7 +290,7 @@ export async function ensureRuntimeBackground(opts: {
 
 export async function serveRuntime(opts: ServeOptions): Promise<void> {
   const { env, port, cert, token, connect, connectPath } = await ensureRuntimeEnv(opts);
-  const serverEntry = join(opts.root, "runtime", "src", "server.ts");
+  const child = runtimeServerCommand(opts.root);
 
   console.log(`rig runtime start → ${connect.url}`);
   console.log(`  cert: ${cert}`);
@@ -272,8 +298,8 @@ export async function serveRuntime(opts: ServeOptions): Promise<void> {
   console.log(`  config: ${connectPath}`);
   console.log(`  clients: bun run rig -- session list   # no env needed`);
 
-  const proc = Bun.spawn(["bun", "run", serverEntry], {
-    cwd: opts.root,
+  const proc = Bun.spawn(child.cmd, {
+    cwd: child.cwd,
     env,
     stdin: opts.replace === false ? "ignore" : "inherit",
     stdout: opts.replace === false ? "pipe" : "inherit",

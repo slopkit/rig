@@ -8,7 +8,7 @@ import { currentSupervisor } from "./supervisors.ts";
 import type { TransferState } from "./transfer.ts";
 import { defaultConfigDir } from "./xdg.ts";
 
-export { defaultConfigDir } from "./xdg.ts";
+export { defaultCertDir, defaultConfigDir } from "./xdg.ts";
 
 export type WorkdirSpec =
   | { kind: "host"; path: string }

@@ -3,7 +3,7 @@
  * rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + supervisor)
  */
 import { join } from "node:path";
-import { resolveRoot } from "./lib/root.ts";
+import { isKitRoot, resolveRoot } from "./lib/root.ts";
 import { listAgents, listLayers } from "./lib/catalog.ts";
 import { inspectTarget, stackOf } from "./lib/inspect.ts";
 import {
@@ -52,7 +52,8 @@ Usage:
   rig build <agent> [--harness opencode|claude]
                                nix build .#agents-<agent>[-opencode] -o .agent
   rig session create --agent <name|image> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
-                               name is a catalog agent; image is host/name:tag, https://…/agents/name@tag,
+                               name is a pulled agent (rig agent list) or a local flake catalog
+                               agent; image is host/name:tag, https://…/agents/name@tag,
                                or name@tag (walks ~/.config/rig/config.toml repositories)
                                default --name is the image (exact --agent), then -alpha … -zulu, then -alpha-alpha
                       [--workdir-host <path> | --workdir-clone <url> |
@@ -115,7 +116,7 @@ function takeFlag(args: string[], name: string): { value: string | undefined; re
 async function main(): Promise<void> {
   const startCwd = process.cwd();
   const root = resolveRoot();
-  process.chdir(root);
+  if (isKitRoot(root)) process.chdir(root);
 
   const [cmd = "help", ...args] = Bun.argv.slice(2);
 
@@ -510,6 +511,11 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
   } = await import("./lib/serve.ts");
 
   switch (sub) {
+    case "__listen": {
+      const { listenRuntime } = await import("../../runtime/src/listen.ts");
+      await listenRuntime();
+      break;
+    }
     case "start": {
       const foreground =
         rest.includes("--foreground") || rest.includes("-f");
@@ -697,26 +703,23 @@ async function handleSessions(args: string[]): Promise<void> {
       console.error("error: session create requires --agent");
       process.exit(1);
     }
-    const { isSessionImageRef } = await import("./lib/image-ref.ts");
-    if (isSessionImageRef(peek.value)) {
-      createAgentName = peek.value;
-    } else {
-      const { evalCatalog } = await import("./lib/nix-eval.ts");
-      const { resolveAgentName } = await import("./lib/resolve-agent.ts");
-      try {
-        const resolved = resolveAgentName(
-          peek.value,
-          Object.values((await evalCatalog(root)).agents),
-        );
-        createAgentName = resolved.name;
+    try {
+      const { kitDataDir } = await import("../../runtime/src/session-fs.ts");
+      const { resolveSessionAgent } = await import("./lib/session-agent.ts");
+      const resolved = await resolveSessionAgent(peek.value, {
+        root,
+        dataDir: kitDataDir(),
+      });
+      createAgentName = resolved.agent;
+      if (resolved.source === "catalog") {
         const { assertRequiredSecrets, loadAgentSecretsSync } = await import(
           "./lib/session-secrets.ts"
         );
-        assertRequiredSecrets(loadAgentSecretsSync(root, resolved.name));
-      } catch (e) {
-        console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
-        process.exit(1);
+        assertRequiredSecrets(loadAgentSecretsSync(root, resolved.agent));
       }
+    } catch (e) {
+      console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
     }
   }
 

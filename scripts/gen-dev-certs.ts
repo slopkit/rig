@@ -4,17 +4,16 @@
  * Usage:
  *   bun run scripts/gen-dev-certs.ts [--out DIR]
  *
- * Defaults to `.rig/certs/` under the monorepo root (or cwd).
+ * Defaults to `$XDG_CONFIG_HOME/rig/certs`.
  */
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { generate } from "selfsigned";
+import { defaultCertDir } from "../rig/src/lib/xdg.ts";
+
+export { defaultCertDir };
 
 export type CertPaths = { cert: string; key: string; dir: string };
-
-export function defaultCertDir(root = process.cwd()): string {
-  return join(root, ".rig", "certs");
-}
 
 export async function generateDevCerts(
   outDir: string,

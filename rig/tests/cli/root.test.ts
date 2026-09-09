@@ -1,0 +1,61 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { isKitRoot, resolveRootFrom } from "../../src/lib/root.ts";
+
+const DIR = join(tmpdir(), `rig-root-${process.pid}`);
+
+afterEach(() => {
+  rmSync(DIR, { recursive: true, force: true });
+});
+
+describe("isKitRoot", () => {
+  test("is true for a tree with layers/ and agents/", () => {
+    mkdirSync(join(DIR, "layers"), { recursive: true });
+    mkdirSync(join(DIR, "agents"), { recursive: true });
+    expect(isKitRoot(DIR)).toBe(true);
+  });
+
+  test("is false for an empty directory", () => {
+    mkdirSync(DIR, { recursive: true });
+    expect(isKitRoot(DIR)).toBe(false);
+    expect(isKitRoot("/")).toBe(false);
+  });
+});
+
+describe("resolveRootFrom", () => {
+  test("does not treat a compiled-binary virtual path as /", () => {
+    mkdirSync(DIR, { recursive: true });
+    const prev = process.cwd();
+    try {
+      process.chdir(DIR);
+      expect(resolveRootFrom("/src/lib")).toBe(DIR);
+      expect(resolveRootFrom("/src/lib")).not.toBe("/");
+    } finally {
+      process.chdir(prev);
+    }
+  });
+
+  test("walks up from a nested path to the kit root", () => {
+    mkdirSync(join(DIR, "layers"), { recursive: true });
+    mkdirSync(join(DIR, "agents"), { recursive: true });
+    mkdirSync(join(DIR, "rig", "src", "lib"), { recursive: true });
+    expect(resolveRootFrom(join(DIR, "rig", "src", "lib"))).toBe(DIR);
+  });
+
+  test("RIG_ROOT wins over the walk", () => {
+    mkdirSync(DIR, { recursive: true });
+    const override = join(DIR, "override");
+    mkdirSync(override, { recursive: true });
+    writeFileSync(join(override, "keep"), "1");
+    const prev = process.env.RIG_ROOT;
+    process.env.RIG_ROOT = override;
+    try {
+      expect(resolveRootFrom("/src/lib")).toBe(override);
+    } finally {
+      if (prev === undefined) delete process.env.RIG_ROOT;
+      else process.env.RIG_ROOT = prev;
+    }
+  });
+});
