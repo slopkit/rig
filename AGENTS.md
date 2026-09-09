@@ -341,23 +341,23 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - Put session-root tools (find, htop, grep, vi, nano, which, clear) and CA certs in the base layer and republish; do not work around missing root contents in the supervisor.
 - Keep `gitlab` as the only git remote (`gitlab.techtailors.net/slopkit/rig`); do not re-add Cursor `origin`.
 - On publish, reuse `$XDG_CACHE_HOME/rig/nix-cache` and skip `nix copy` when the closure is already there; skip cache upload and card rewrite when remote `card.json` `storePath` matches `@latest` (package-less: skip when the remote card already exists); extra SHA tags only on change (`--tag-on-change` default); do not rewrite third-party entries off the repo home page.
-- Keep the harness runner harness-agnostic: no Flue-specific knowledge; `@flue` and Flue Node layout belong in the flue layer.
-- Prefer agent Node packages under `/lib` with Flue-only resolve; workspace deps stay under workdir/`node_modules`; no HOME→`/lib` mapping.
-- Prefer Flue as a warm session service (generic session services), not one-shot `flue run` per prompt.
+- Keep the harness runner harness-agnostic (no Flue-specific knowledge); `@flue` and Flue Node layout belong in the flue layer. Prefer Flue as a warm session service, agent Node packages under `/lib` with Flue-only resolve, workspace deps under workdir/`node_modules`, and no HOME→`/lib` mapping.
 - Prefer layers to declare language/runtime deps via generic language modules so agent and workspace installs do not conflict.
 - Prefer a pure, slim `chromium` layer separate from `agent-browser` (`agent-browser` depends on it): strip unused GStreamer transitive deps, drop Vulkan validation and desktop share, keep only en_US locale.
+- User-facing names are `rig` (`rig build`, not `compose` or `kit`); keep the Nix contract names (`kitLayers`, `kitAgent`, `lib.evalKit`).
+- Compile and ship portable `rig` binaries for glibc Linux and macOS (FHS loaders, not a `/nix/store` interpreter, not musl/Alpine); `install.sh` and CI must select/publish `rig-linux-x64`, `rig-linux-arm64`, `rig-darwin-arm64`, and `rig-darwin-x64`.
 
 ## Learned Workspace Facts
 
 - Remote relay hostname is `https://rig-runtime.slopkit.dev` (not nested `relay.rig.slopkit.dev`; `*.slopkit.dev` does not cover two extra labels).
 - `rig shell` should start the session shell on the supervisor and attach from the local machine (`--supervisor` / `RIG_RUNTIME_URL`); do not bwrap into relay `/data` paths on the laptop.
 - GitLab project is `gitlab.techtailors.net/slopkit/rig`; this repo replaces the previous relay.
-- Runtime deploy must stay `privileged = true` so bwrap user namespaces work on the relay.
-- Do not bind-mount the runtime container's host bash store path over the dest-store session root; the published root already provides `/bin/bash`.
+- Runtime deploy must stay `privileged = true` so bwrap user namespaces work on the relay; do not bind-mount the runtime container's host bash store path over the dest-store session root — the published root already provides `/bin/bash`.
 - Package-less layers (e.g. unslop) are not bwrap roots and must not include shell; they still merge into agent roots that are.
 - Default session name from an agent image ref is the artifact name (`deepwriter`), not the tag (`latest`).
 - Runtime image builds must `COPY patches/` before `bun install --frozen-lockfile` because `bun.lock` references patched deps (e.g. `secretspec@0.20.0.patch`).
 - `repo.slopkit.dev` is a Garage website bucket (nix-configs); `loadCatalog` must prefer anonymous HTTPS `catalog.json` before S3 so publish does not wipe foreign home-page entries.
-- The product website lives in GitLab `slopkit/rig-website` (static slopkit UI, family header/footer, `https://rig.slopkit.dev`); do not add `website/` or a resources page in this monorepo.
+- The product website lives in GitLab `slopkit/rig-website` (static slopkit UI, family header/footer, `https://rig.slopkit.dev`); do not add `website/` or a resources page in this monorepo. Public `install.sh` is served from that site and must pick the host artifact (`rig-linux-x64|arm64`, `rig-darwin-arm64|x64`); CI publishes those plus `install.sh` to the generic `rig` package.
+- Compiled `rig` uses official Bun targets (`bun-linux-x64-baseline`, `bun-linux-arm64`, `bun-darwin-arm64`, `bun-darwin-x64-baseline`) so Linux loaders are FHS; never leave a `/nix/store` interpreter in the binary, and do not patchelf those portable Linux builds for NixOS.
 - Flue `/v1/prompt` maps conversation-stream chunks onto ACP `updates` (thought, tool_call, tool_call_update, assistant text). The harness runner forwards a generic `updates` array and stays Flue-blind; ACP pushes those instead of dumping `{ output }` when the array is non-empty.
 - Session create skips `nix copy` when the agent store path already exists on the runtime PVC; first create after a republish (new hash) still pulls.
