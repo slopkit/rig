@@ -12,10 +12,14 @@
     "e2e": "bun run ./scripts/e2e-verify.ts",
     "runtime": "bun run ./runtime/src/server.ts",
     "gen-dev-certs": "bun run ./scripts/gen-dev-certs.ts",
-    "compile:rig": "bun build --compile --outfile=dist/rig-linux-x64 ./rig/src/index.ts"
+    "compile:rig": "bun run ./scripts/compile-rig.ts"
   },
   "engines": {
     "bun": ">=1.4.0"
+  },
+  "supportedArchitectures": {
+    "os": ["darwin", "linux"],
+    "cpu": ["arm64", "x64"]
   },
   "dependencies": {
     "selfsigned": "^5.5.0"

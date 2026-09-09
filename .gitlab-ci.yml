@@ -51,16 +51,31 @@ publish-cli:
     - nix
   stage: package
   script:
+    - bun install --frozen-lockfile --os '*' --cpu '*'
     - mkdir -p dist
-    - bun build --compile --outfile=dist/rig-linux-x64 ./rig/src/index.ts
-    - chmod +x dist/rig-linux-x64
-    - ./dist/rig-linux-x64 help
+    - bun run compile:rig
     - |
       set -euo pipefail
+      interp="$(readelf -l dist/rig-linux-x64 | sed -n 's/.*\[Requesting program interpreter: \(.*\)\]/\1/p')"
+      case "$interp" in
+        /lib64/ld-linux-x86-64.so.2) ;;
+        *)
+          echo "ERROR: linux binary interpreter is not FHS: ${interp}"
+          exit 1
+          ;;
+      esac
+    - |
+      set -euo pipefail
+      # Do not execute the portable FHS binary on NixOS (stub-ld / segfault).
+      # Host compile embeds the same secretspec addon the published targets use.
+      hostbin="$(mktemp)"
+      bun build --compile --outfile="$hostbin" ./rig/src/index.ts
+      chmod +x "$hostbin"
+      "$hostbin" help
       # `help` does not import secretspec. `publish` with no args does, and
       # must not die on the NAPI addon before it can parse arguments.
       set +e
-      out="$(./dist/rig-linux-x64 publish 2>&1)"
+      out="$("$hostbin" publish 2>&1)"
       status=$?
       set -e
       printf '%s\n' "$out"
@@ -74,20 +89,34 @@ publish-cli:
       fi
     - |
       set -euo pipefail
-      ls -lh dist/rig-linux-x64
+      ls -lh dist/rig-linux-x64 dist/rig-linux-arm64 dist/rig-darwin-arm64 dist/rig-darwin-x64
       # GitLab occasionally returns 500 mid-upload for the ~135MiB compiled binary.
+      for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64; do
+        for tag in "${CI_COMMIT_SHORT_SHA}" latest; do
+          url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
+          echo "uploading ${bin} → ${tag}"
+          curl --fail --show-error \
+            --retry 5 --retry-delay 5 --retry-all-errors \
+            --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+            --upload-file "dist/${bin}" \
+            "$url"
+        done
+      done
       for tag in "${CI_COMMIT_SHORT_SHA}" latest; do
-        url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/rig-linux-x64"
-        echo "uploading rig-linux-x64 → ${tag}"
+        url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/install.sh"
+        echo "uploading install.sh → ${tag}"
         curl --fail --show-error \
           --retry 5 --retry-delay 5 --retry-all-errors \
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-          --upload-file dist/rig-linux-x64 \
+          --upload-file install.sh \
           "$url"
       done
   artifacts:
     paths:
       - dist/rig-linux-x64
+      - dist/rig-linux-arm64
+      - dist/rig-darwin-arm64
+      - dist/rig-darwin-x64
     expire_in: 1 week
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

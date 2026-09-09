@@ -1,0 +1,171 @@
+/**
+ * Single-file `rig` executables for machines that are not NixOS.
+ *
+ * `bun build --compile` copies the host Bun runtime. On NixOS that runtime
+ * is patchelf'd onto a /nix/store glibc loader, so the output only starts
+ * there. Cross-compile with `--target` embeds the official Bun for that
+ * platform, then we rewrite any leftover Nix PT_INTERP to the FHS path.
+ */
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+export const LINUX_FHS_X64_INTERPRETER = "/lib64/ld-linux-x86-64.so.2";
+export const LINUX_FHS_ARM64_INTERPRETER = "/lib/ld-linux-aarch64.so.1";
+
+export type RigCompileId = "linux-x64" | "linux-arm64" | "darwin-arm64" | "darwin-x64";
+
+export type RigCompileTarget = {
+  bunTarget: string;
+  file: string;
+  fhsInterpreter?: string;
+};
+
+export const RIG_COMPILE_TARGETS: Record<RigCompileId, RigCompileTarget> = {
+  "linux-x64": {
+    bunTarget: "bun-linux-x64-baseline",
+    file: "rig-linux-x64",
+    fhsInterpreter: LINUX_FHS_X64_INTERPRETER,
+  },
+  "linux-arm64": {
+    bunTarget: "bun-linux-arm64",
+    file: "rig-linux-arm64",
+    fhsInterpreter: LINUX_FHS_ARM64_INTERPRETER,
+  },
+  "darwin-arm64": {
+    bunTarget: "bun-darwin-arm64",
+    file: "rig-darwin-arm64",
+  },
+  "darwin-x64": {
+    bunTarget: "bun-darwin-x64-baseline",
+    file: "rig-darwin-x64",
+  },
+};
+
+export const DEFAULT_RIG_COMPILE_IDS: RigCompileId[] = [
+  "linux-x64",
+  "linux-arm64",
+  "darwin-arm64",
+  "darwin-x64",
+];
+
+const PT_INTERP = 3;
+
+export function linuxProgramInterpreter(path: string): string | null {
+  const buf = readFileSync(path);
+  const loc = findPtInterp(buf);
+  if (!loc) return null;
+  return buf.subarray(loc.fileOff, loc.fileOff + loc.filesz).toString("utf8").replace(/\0+$/, "");
+}
+
+function findPtInterp(buf: Buffer): {
+  phdrOff: number;
+  fileOff: number;
+  filesz: number;
+  little: boolean;
+} | null {
+  if (buf.length < 64 || buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) {
+    return null;
+  }
+  if (buf[4] !== 2) return null;
+  const little = buf[5] === 1;
+  const u16 = (off: number) => (little ? buf.readUInt16LE(off) : buf.readUInt16BE(off));
+  const u32 = (off: number) => (little ? buf.readUInt32LE(off) : buf.readUInt32BE(off));
+  const u64 = (off: number) => Number(little ? buf.readBigUInt64LE(off) : buf.readBigUInt64BE(off));
+  const phoff = u64(32);
+  const phentsize = u16(54);
+  const phnum = u16(56);
+  for (let i = 0; i < phnum; i++) {
+    const off = phoff + i * phentsize;
+    if (u32(off) !== PT_INTERP) continue;
+    return { phdrOff: off, fileOff: u64(off + 8), filesz: u64(off + 32), little };
+  }
+  return null;
+}
+
+function fhsInterpreterFor(interp: string): string | null {
+  const base = interp.split("/").pop() ?? "";
+  if (base === "ld-linux-x86-64.so.2") return LINUX_FHS_X64_INTERPRETER;
+  if (base === "ld-linux-aarch64.so.1") return LINUX_FHS_ARM64_INTERPRETER;
+  return null;
+}
+
+export function rewriteLinuxInterpreterToFhs(path: string): string | null {
+  const buf = Buffer.from(readFileSync(path));
+  const loc = findPtInterp(buf);
+  if (!loc) return null;
+  const current = buf.subarray(loc.fileOff, loc.fileOff + loc.filesz).toString("utf8").replace(/\0+$/, "");
+  if (!current.includes("/nix/store") && !current.includes("/gnu/store")) {
+    return current;
+  }
+  const next = fhsInterpreterFor(current);
+  if (!next) {
+    throw new Error(`${path}: cannot map Nix interpreter ${current} to an FHS path`);
+  }
+  const bytes = Buffer.from(`${next}\0`, "utf8");
+  if (bytes.length > loc.filesz) {
+    throw new Error(`${path}: FHS interpreter is longer than the existing PT_INTERP`);
+  }
+  buf.fill(0, loc.fileOff, loc.fileOff + loc.filesz);
+  bytes.copy(buf, loc.fileOff);
+  if (loc.little) {
+    buf.writeBigUInt64LE(BigInt(bytes.length), loc.phdrOff + 32);
+    buf.writeBigUInt64LE(BigInt(bytes.length), loc.phdrOff + 40);
+  } else {
+    buf.writeBigUInt64BE(BigInt(bytes.length), loc.phdrOff + 32);
+    buf.writeBigUInt64BE(BigInt(bytes.length), loc.phdrOff + 40);
+  }
+  chmodSync(path, 0o755);
+  writeFileSync(path, buf);
+  return next;
+}
+
+export function compileRigTarget(
+  id: RigCompileId,
+  outDir: string,
+  cwd = join(import.meta.dir, "../../.."),
+): string {
+  const spec = RIG_COMPILE_TARGETS[id];
+  mkdirSync(outDir, { recursive: true });
+  const outfile = join(outDir, spec.file);
+  const bunModules = join(cwd, "node_modules/.bun/node_modules");
+  const nodePath = [bunModules, process.env.NODE_PATH].filter(Boolean).join(":");
+  const result = Bun.spawnSync(
+    [
+      "bun",
+      "build",
+      "--compile",
+      `--target=${spec.bunTarget}`,
+      `--outfile=${outfile}`,
+      "./rig/src/index.ts",
+    ],
+    {
+      cwd,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env, NODE_PATH: nodePath },
+    },
+  );
+  if (result.exitCode !== 0) {
+    throw new Error(
+      `compile ${id} failed:\n${result.stdout}${result.stderr}`,
+    );
+  }
+  chmodSync(outfile, 0o755);
+  if (spec.fhsInterpreter) {
+    rewriteLinuxInterpreterToFhs(outfile);
+    const interp = linuxProgramInterpreter(outfile);
+    if (interp?.includes("/nix/store") || interp?.includes("/gnu/store")) {
+      throw new Error(`${outfile} still requests Nix/Guix interpreter ${interp}`);
+    }
+  }
+  return outfile;
+}
+
+export function compileRig(opts: {
+  outDir: string;
+  targets?: RigCompileId[];
+  cwd?: string;
+}): string[] {
+  const ids = opts.targets ?? DEFAULT_RIG_COMPILE_IDS;
+  return ids.map((id) => compileRigTarget(id, opts.outDir, opts.cwd));
+}

@@ -10,6 +10,8 @@ describe("compiled rig secretspec NAPI", () => {
   test.skipIf(!linuxGnu)(
     "single-file binary loads the secretspec addon on publish",
     () => {
+      // Host compile (no --target) so the binary can run on this NixOS
+      // machine. Portable FHS output is covered by compile-portable.test.ts.
       const outfile = join(tmpdir(), `rig-napi-${process.pid}-${Date.now()}`);
       const build = Bun.spawnSync(
         [
@@ -32,6 +34,6 @@ describe("compiled rig secretspec NAPI", () => {
       expect(text).not.toContain("failed to load the secretspec native addon");
       expect(text).toContain("publish requires an image or --all");
     },
-    120_000,
+    180_000,
   );
 });

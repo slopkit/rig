@@ -9,11 +9,13 @@
   "scripts": {
     "rig": "bun run ./src/index.ts",
     "test": "bun test",
-    "compile": "bun build --compile --outfile=../dist/rig-linux-x64 ./src/index.ts"
+    "compile": "bun run ../scripts/compile-rig.ts"
   },
   "dependencies": {
     "gray-matter": "^4.0.3",
     "secretspec": "^0.20.0",
+    "secretspec-darwin-arm64": "0.20.0",
+    "secretspec-linux-arm64-gnu": "0.20.0",
     "secretspec-linux-x64-gnu": "0.20.0",
     "smol-toml": "^1.8.0",
     "wait-on": "^9.1.0"
