@@ -1,6 +1,6 @@
 {
   "name": "@slopkit/runtime-client",
-  "version": "0.3.25",
+  "version": "0.3.26",
   "description": "Portable HTTPS client for the SlopKit Rig supervisor",
   "type": "module",
   "license": "MIT",
