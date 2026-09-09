@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isKitRoot, resolveRootFrom } from "../../src/lib/root.ts";
+import { isKitRoot, requireKitRoot, resolveRootFrom } from "../../src/lib/root.ts";
 
 const DIR = join(tmpdir(), `rig-root-${process.pid}`);
 
@@ -21,6 +21,15 @@ describe("isKitRoot", () => {
     mkdirSync(DIR, { recursive: true });
     expect(isKitRoot(DIR)).toBe(false);
     expect(isKitRoot("/")).toBe(false);
+  });
+});
+
+describe("requireKitRoot", () => {
+  test("throws when the directory is not a workspace", () => {
+    mkdirSync(DIR, { recursive: true });
+    expect(() => requireKitRoot(DIR, "rig build")).toThrow(
+      /needs a kit workspace/,
+    );
   });
 });
 

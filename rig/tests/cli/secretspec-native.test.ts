@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadS3Credentials } from "../../src/lib/secretspec-s3.ts";
+import { formatSecretSpecError, loadS3Credentials } from "../../src/lib/secretspec-s3.ts";
 
 const FIXTURE = join(tmpdir(), `kit-secretspec-native-${process.pid}`);
 
@@ -45,5 +45,22 @@ secrets = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
       region: "us-east-1",
       endpoint: undefined,
     });
+  });
+});
+
+describe("formatSecretSpecError", () => {
+  test("maps missing manifest and keyring failures to a one-line hint", () => {
+    expect(
+      formatSecretSpecError({
+        message: "No secretspec.toml found in current or any parent directory",
+        kind: "no_manifest",
+      }),
+    ).toMatch(/secretspec.toml/);
+    expect(
+      formatSecretSpecError({
+        message: "Keyring error: No default store has been set",
+        kind: "keyring",
+      }),
+    ).toMatch(/secretspec config global init|\.env/);
   });
 });

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { S3Client } from "bun";
+import { parseCli } from "./cli-args.ts";
 import { avatarFile } from "./avatar.ts";
 import {
   emptyCatalog,
@@ -186,35 +187,21 @@ export type PublishAllArgs =
   | { mode: "all"; repo: string; tags: string[] };
 
 export function parsePublishArgs(args: string[]): PublishAllArgs {
-  const tags: string[] = [];
-  const rest: string[] = [];
-  let all = false;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "--all") {
-      all = true;
-      continue;
-    }
-    if (arg === "--tag" && args[i + 1]) {
-      tags.push(args[++i]!);
-      continue;
-    }
-    if (arg.startsWith("--tag=") && arg.length > "--tag=".length) {
-      tags.push(arg.slice("--tag=".length));
-      continue;
-    }
-    rest.push(arg);
-  }
-  if (all) {
-    const repo = rest[0];
+  const { values, positionals } = parseCli(args, {
+    all: { type: "boolean" },
+    tag: { type: "string", multiple: true },
+  });
+  const tags = values.tag ?? [];
+  if (values.all) {
+    const repo = positionals[0];
     if (!repo) throw new Error("publish --all requires a repository (https://repo.slopkit.dev)");
-    if (rest.length > 1) {
-      throw new Error(`publish --all extra arguments: ${rest.slice(1).join(" ")}`);
+    if (positionals.length > 1) {
+      throw new Error(`publish --all extra arguments: ${positionals.slice(1).join(" ")}`);
     }
     return { mode: "all", repo, tags: tags.length > 0 ? tags : ["latest"] };
   }
   if (tags.length > 0) throw new Error("publish --tag requires --all");
-  const image = rest[0];
+  const image = positionals[0];
   if (!image) throw new Error("publish requires an image or --all <repo>");
   return { mode: "one", image };
 }

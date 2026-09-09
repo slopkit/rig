@@ -21,6 +21,16 @@ describe("parsePublishArgs", () => {
     });
   });
 
+  test("parses --all with --tag=value", () => {
+    expect(
+      parsePublishArgs(["--all", "https://repo.slopkit.dev", "--tag=latest"]),
+    ).toEqual({
+      mode: "all",
+      repo: "https://repo.slopkit.dev",
+      tags: ["latest"],
+    });
+  });
+
   test("parses --all with multiple --tag values", () => {
     expect(
       parsePublishArgs([
@@ -40,6 +50,12 @@ describe("parsePublishArgs", () => {
 
   test("rejects --all without a repo", () => {
     expect(() => parsePublishArgs(["--all"])).toThrow(/--all requires a repository/);
+  });
+
+  test("rejects unknown flags", () => {
+    expect(() =>
+      parsePublishArgs(["https://repo.slopkit.dev/agents/deepwriter@latest", "--dry-run"]),
+    ).toThrow(/Unknown option '--dry-run'/);
   });
 });
 

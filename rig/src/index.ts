@@ -3,7 +3,8 @@
  * rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + supervisor)
  */
 import { join } from "node:path";
-import { isKitRoot, resolveRoot } from "./lib/root.ts";
+import { isKitRoot, requireKitRoot, resolveRoot } from "./lib/root.ts";
+import { commandHelp, isHelpFlag, isVersionFlag } from "./lib/help.ts";
 import { listAgents, listLayers } from "./lib/catalog.ts";
 import { inspectTarget, stackOf } from "./lib/inspect.ts";
 import {
@@ -20,6 +21,7 @@ import {
   type WorkdirSpec,
 } from "./lib/runtime-client.ts";
 import { envFirst } from "./lib/env.ts";
+import { parseCli } from "./lib/cli-args.ts";
 
 const USAGE = `rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + supervisor)
 
@@ -39,7 +41,7 @@ Usage:
   rig inspect <name>           Show layer or agent metadata
   rig stack <agent>            Print layer stack for an agent
   rig pull <image|ref>         Pull NAR + card (https://…/agents/name@tag or s3://…/name@tag) or layer flake-ref;
-                               bare name@tag walks ~/.config/rig/config.toml repositories
+                               bare name@tag tries https://repo.slopkit.dev, then ~/.config/rig/config.toml repositories
   rig publish <image>          Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
   rig publish --all <repo> [--tag TAG]…
                                Publish every kitCatalog layer, then every agent, once.
@@ -79,6 +81,8 @@ Usage:
   rig supervisor switch [name] Switch the current supervisor; no name opens a TUI picker
   rig supervisor list          List saved supervisors (* = current)
   rig version                  Print release version, build date, and commit
+  rig --version | -V           Same as rig version
+  rig <cmd> --help              Per-command help
   rig help                     Show this help
 
 Runtime defaults (local): RIG_RUNTIME_URL=https://127.0.0.1:7443,
@@ -94,23 +98,31 @@ function pad(name: string, width = 16): string {
   return name.length >= width ? name : name + " ".repeat(width - name.length);
 }
 
-function takeFlag(args: string[], name: string): { value: string | undefined; rest: string[] } {
-  const out: string[] = [];
-  let value: string | undefined;
-  const assign = `${name}=`;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === name && args[i + 1]) {
-      value = args[++i];
-      continue;
-    }
-    if (arg.startsWith(assign) && arg.length > assign.length) {
-      value = arg.slice(assign.length);
-      continue;
-    }
-    out.push(arg);
+function cliArgs<T extends Parameters<typeof parseCli>[1]>(
+  args: string[],
+  options: T,
+) {
+  try {
+    return parseCli(args, options);
+  } catch (e) {
+    die(e);
   }
-  return { value, rest: out };
+}
+
+function die(e: unknown): never {
+  console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+  process.exit(1);
+}
+
+async function printVersion(root: string): Promise<void> {
+  const { formatVersion, resolveBuildInfo } = await import("./lib/release-version.ts");
+  console.log(formatVersion(resolveBuildInfo(root)));
+}
+
+async function dieSecretSpec(e: unknown): Promise<never> {
+  const { formatSecretSpecError } = await import("./lib/secretspec-s3.ts");
+  console.error(`error: ${formatSecretSpecError(e)}`);
+  process.exit(1);
 }
 
 async function main(): Promise<void> {
@@ -119,10 +131,33 @@ async function main(): Promise<void> {
   if (isKitRoot(root)) process.chdir(root);
 
   const [cmd = "help", ...args] = Bun.argv.slice(2);
+  if (isVersionFlag(cmd)) {
+    await printVersion(root);
+    return;
+  }
+  if (isHelpFlag(cmd) || cmd === "help") {
+    const topic = args.find((a) => !isHelpFlag(a));
+    console.log((topic && commandHelp(topic)) || USAGE);
+    return;
+  }
+  if (args.some(isHelpFlag)) {
+    console.log(commandHelp(cmd) ?? USAGE);
+    return;
+  }
+
+  const needKit = (command: string) => {
+    try {
+      requireKitRoot(root, command);
+    } catch (e) {
+      die(e);
+    }
+  };
 
   switch (cmd) {
     case "list-layers":
     case "layers": {
+      cliArgs(args, {});
+      needKit("rig list-layers");
       const layers = await listLayers(root);
       console.log("Layers:");
       for (const layer of layers) {
@@ -132,6 +167,8 @@ async function main(): Promise<void> {
     }
     case "list-agents":
     case "agents": {
+      cliArgs(args, {});
+      needKit("rig list-agents");
       const agents = await listAgents(root);
       console.log("Agents:");
       for (const agent of agents) {
@@ -140,27 +177,34 @@ async function main(): Promise<void> {
       break;
     }
     case "inspect": {
-      const name = args[0];
+      const { positionals } = cliArgs(args, {});
+      const name = positionals[0];
       if (!name) {
         console.error("error: inspect requires a layer or agent name");
         process.exit(1);
       }
+      needKit("rig inspect");
       await inspectTarget(root, name);
       break;
     }
     case "stack": {
-      const name = args[0];
+      const { positionals } = cliArgs(args, {});
+      const name = positionals[0];
       if (!name) {
         console.error("error: stack requires an agent name");
         process.exit(1);
       }
+      needKit("rig stack");
       const stack = await stackOf(root, name);
       console.log(stack.join(" "));
       break;
     }
     case "shell": {
-      const { value: supervisor, rest: afterSup } = takeFlag(args, "--supervisor");
-      const id = afterSup[0];
+      const { values, positionals } = cliArgs(args, {
+        supervisor: { type: "string" },
+      });
+      const supervisor = values.supervisor;
+      const id = positionals[0];
       if (!id || id.startsWith("--")) {
         console.error("error: rig shell requires a session name or id");
         process.exit(1);
@@ -190,11 +234,13 @@ async function main(): Promise<void> {
       break;
     }
     case "secrets": {
-      const agent = args[0];
+      const { positionals } = cliArgs(args, {});
+      const agent = positionals[0];
       if (!agent) {
         console.error("error: secrets requires an agent name");
         process.exit(1);
       }
+      needKit("rig secrets");
       const { evalAgent } = await import("./lib/nix-eval.ts");
       const { runSecretsCheck } = await import("./lib/devenv.ts");
       const resolved = await evalAgent(root, agent);
@@ -202,6 +248,7 @@ async function main(): Promise<void> {
       break;
     }
     case "publish": {
+      needKit("rig publish");
       const { formatPublishLine, parsePublishArgs, publishAll, publishImage } =
         await import("./lib/publish.ts");
       let parsed;
@@ -212,27 +259,33 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       const { createLiveTransfer } = await import("./lib/transfer-live.ts");
-      if (parsed.mode === "all") {
-        const results = await publishAll(root, parsed.repo, parsed.tags);
-        for (const result of results) console.log(formatPublishLine(result));
-        break;
+      try {
+        if (parsed.mode === "all") {
+          const results = await publishAll(root, parsed.repo, parsed.tags);
+          for (const result of results) console.log(formatPublishLine(result));
+          break;
+        }
+        const tui = createLiveTransfer();
+        const result = await publishImage(root, parsed.image, undefined, undefined, {
+          onTransfer: tui.update,
+        });
+        tui.finish(undefined);
+        console.log(formatPublishLine(result));
+      } catch (e) {
+        await dieSecretSpec(e);
       }
-      const tui = createLiveTransfer();
-      const result = await publishImage(root, parsed.image, undefined, undefined, {
-        onTransfer: tui.update,
-      });
-      tui.finish(undefined);
-      console.log(formatPublishLine(result));
       break;
     }
     case "card": {
-      if (args[0] !== "serve") {
+      const { values, positionals } = cliArgs(args, {
+        port: { type: "string" },
+      });
+      if (positionals[0] !== "serve") {
         console.error("error: usage: rig card serve [--port N]");
         process.exit(1);
       }
-      const { value: portFlag, rest } = takeFlag(args.slice(1), "--port");
-      void rest;
-      const port = Number(portFlag ?? "43191");
+      needKit("rig card serve");
+      const port = Number(values.port ?? "43191");
       const { generateLocalCards } = await import("./lib/card-serve.ts");
       const outDir = join(root, ".rig", "cards");
       await generateLocalCards(root, outDir);
@@ -255,21 +308,16 @@ async function main(): Promise<void> {
       break;
     }
     case "pull": {
-      const ref = args[0];
+      const { positionals } = cliArgs(args, {});
+      const ref = positionals[0];
       if (!ref) {
         console.error("error: pull requires an image or layer ref");
         process.exit(1);
       }
       const configPath = findKitConfig(root) ?? join(root, "rig.toml");
       const cfg = loadKitConfig(configPath);
-      const looksLikeImage =
-        ref.startsWith("s3://") ||
-        /^https?:\/\//i.test(ref) ||
-        /\/(agents|layers)\//.test(ref) ||
-        /^[A-Za-z0-9.-]+\.[A-Za-z0-9.-]+\//.test(ref) ||
-        (cfg.repositories.length > 0 && !ref.includes("/"));
-      if (looksLikeImage) {
-        const { pullImage } = await import("./lib/pull-image.ts");
+      const { isImagePullRef, pullImage } = await import("./lib/pull-image.ts");
+      if (isImagePullRef(ref, cfg)) {
         try {
           const { realizePulledImage } = await import("./lib/realize-image.ts");
           const { createLiveTransfer } = await import("./lib/transfer-live.ts");
@@ -300,13 +348,10 @@ async function main(): Promise<void> {
               ? `pulled ${result.image} storePath=${result.storePath} cache=${result.cacheUrl}`
               : `pulled ${result.image} (no session root) cache=${result.cacheUrl}`,
           );
-          break;
         } catch (e) {
-          if (ref.startsWith("s3://") || /\/(agents|layers)\//.test(ref)) {
-            console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
-            process.exit(1);
-          }
+          die(e);
         }
+        break;
       }
       const cache = envFirst("RIG_CACHE_DIR", "KIT_CACHE_DIR") ?? defaultCacheDir();
       const dest = await pullLayer(ref, cfg, cache);
@@ -314,8 +359,9 @@ async function main(): Promise<void> {
       break;
     }
     case "push": {
-      const ref = args[0];
-      const pathArg = args[1];
+      const { positionals } = cliArgs(args, {});
+      const ref = positionals[0];
+      const pathArg = positionals[1];
       if (!ref) {
         console.error("error: push requires <image> [path]");
         process.exit(1);
@@ -341,8 +387,12 @@ async function main(): Promise<void> {
           kitRoot: root,
         });
         const { formatPublishLine, publishImage } = await import("./lib/publish.ts");
-        const result = await publishImage(root, formatImageRef(imageRef));
-        console.log(formatPublishLine(result));
+        try {
+          const result = await publishImage(root, formatImageRef(imageRef));
+          console.log(formatPublishLine(result));
+        } catch (e) {
+          await dieSecretSpec(e);
+        }
         break;
       }
       const parsed = parseLayerRef(ref);
@@ -358,12 +408,16 @@ async function main(): Promise<void> {
       break;
     }
     case "build": {
-      const { value: harness, rest } = takeFlag(args, "--harness");
-      const agent = rest[0];
+      const { values, positionals } = cliArgs(args, {
+        harness: { type: "string" },
+      });
+      const harness = values.harness;
+      const agent = positionals[0];
       if (!agent) {
         console.error("error: build requires an agent name");
         process.exit(1);
       }
+      needKit("rig build");
       if (harness && harness !== "opencode" && harness !== "claude") {
         console.error(`error: unknown harness '${harness}' (supported: opencode, claude)`);
         process.exit(1);
@@ -421,9 +475,13 @@ async function main(): Promise<void> {
       break;
     }
     case "attach": {
-      const { value: supervisor, rest: afterSup } = takeFlag(args, "--supervisor");
-      const { value: scriptFlag, rest: afterScript } = takeFlag(afterSup, "--script");
-      const target = afterScript[0] ?? args[0];
+      const { values, positionals } = cliArgs(args, {
+        supervisor: { type: "string" },
+        script: { type: "string" },
+      });
+      const supervisor = values.supervisor;
+      const scriptFlag = values.script;
+      const target = positionals[0];
       if (!target || target.startsWith("--")) {
         console.error("error: attach requires a session name or id");
         process.exit(1);
@@ -454,7 +512,10 @@ async function main(): Promise<void> {
       break;
     }
     case "nuke": {
-      if (!args.includes("--confirm")) {
+      const { values } = cliArgs(args, {
+        confirm: { type: "boolean" },
+      });
+      if (!values.confirm) {
         console.error("error: rig nuke requires --confirm");
         process.exit(1);
       }
@@ -479,15 +540,14 @@ async function main(): Promise<void> {
       break;
     }
     case "version": {
-      const { formatVersion, resolveBuildInfo } = await import(
-        "./lib/release-version.ts"
-      );
-      console.log(formatVersion(resolveBuildInfo(root)));
+      cliArgs(args, {});
+      await printVersion(root);
       break;
     }
     case "help":
     case "-h":
     case "--help":
+      cliArgs(args, {});
       console.log(USAGE);
       break;
     default:
@@ -497,10 +557,19 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+try {
+  await main();
+} catch (e) {
+  die(e);
+}
 
 async function handleRuntime(root: string, args: string[]): Promise<void> {
-  const [sub, ...rest] = args;
+  const { values, positionals } = cliArgs(args, {
+    port: { type: "string" },
+    foreground: { type: "boolean", short: "f" },
+  });
+  const [sub] = positionals;
+  const port = values.port ? Number(values.port) : undefined;
   const {
     ensureRuntimeBackground,
     restartRuntimeBackground,
@@ -517,14 +586,7 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
       break;
     }
     case "start": {
-      const foreground =
-        rest.includes("--foreground") || rest.includes("-f");
-      const withoutFg = rest.filter(
-        (a) => a !== "--foreground" && a !== "-f",
-      );
-      const { value: portFlag } = takeFlag(withoutFg, "--port");
-      const port = portFlag ? Number(portFlag) : undefined;
-      if (foreground) {
+      if (values.foreground) {
         await serveRuntime({
           root,
           port,
@@ -543,10 +605,9 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
       break;
     }
     case "restart": {
-      const { value: portFlag } = takeFlag(rest, "--port");
       const r = await restartRuntimeBackground({
         root,
-        port: portFlag ? Number(portFlag) : undefined,
+        port,
       });
       console.log(`runtime restarted → ${r.url}`);
       console.log(`  config ${r.connectPath}`);
@@ -593,17 +654,16 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
 }
 
 async function handlePulled(kind: "agent" | "layer", args: string[]): Promise<void> {
-  const { value: supervisor, rest: afterSupervisor } = takeFlag(
-    args,
-    "--supervisor",
-  );
-  if (supervisor) {
-    process.env.RIG_RUNTIME_URL = supervisor;
-    process.env.KIT_RUNTIME_URL = supervisor;
+  const { values, positionals } = cliArgs(args, {
+    supervisor: { type: "string" },
+    force: { type: "boolean" },
+  });
+  if (values.supervisor) {
+    process.env.RIG_RUNTIME_URL = values.supervisor;
+    process.env.KIT_RUNTIME_URL = values.supervisor;
   }
-  const force = afterSupervisor.includes("--force");
-  const rest = afterSupervisor.filter((a) => a !== "--force");
-  const [sub, ...more] = rest;
+  const force = Boolean(values.force);
+  const [sub, ...more] = positionals;
   const { kitDataDir } = await import("../../runtime/src/session-fs.ts");
   const {
     openRigDb,
@@ -685,28 +745,35 @@ async function handlePulled(kind: "agent" | "layer", args: string[]): Promise<vo
 }
 
 async function handleSessions(args: string[]): Promise<void> {
-  const { value: supervisor, rest: afterSupervisor } = takeFlag(
-    args,
-    "--supervisor",
-  );
+  const { values, positionals } = cliArgs(args, {
+    supervisor: { type: "string" },
+    agent: { type: "string" },
+    name: { type: "string" },
+    backend: { type: "string" },
+    prompt: { type: "string" },
+    "workdir-host": { type: "string" },
+    "workdir-clone": { type: "string" },
+    "workdir-persistent": { type: "string" },
+    "workdir-ref": { type: "string" },
+  });
+  const supervisor = values.supervisor;
   if (supervisor) {
     process.env.RIG_RUNTIME_URL = supervisor;
     process.env.KIT_RUNTIME_URL = supervisor;
   }
-  const [sub, ...rest] = afterSupervisor;
+  const [sub, ...rest] = positionals;
   const root = resolveRoot();
 
   let createAgentName: string | undefined;
   if (sub === "create") {
-    const peek = takeFlag(rest, "--agent");
-    if (!peek.value) {
+    if (!values.agent) {
       console.error("error: session create requires --agent");
       process.exit(1);
     }
     try {
       const { kitDataDir } = await import("../../runtime/src/session-fs.ts");
       const { resolveSessionAgent } = await import("./lib/session-agent.ts");
-      const resolved = await resolveSessionAgent(peek.value, {
+      const resolved = await resolveSessionAgent(values.agent, {
         root,
         dataDir: kitDataDir(),
       });
@@ -748,7 +815,7 @@ async function handleSessions(args: string[]): Promise<void> {
         /SELF_SIGNED|self.?signed|CERT|certificate/i.test(msg)
           ? "\nhint: pull latest rig — localhost self-signed certs are accepted automatically"
           : /fetch|ECONNREFUSED|connection|Failed to connect|Unable to connect|Network/i.test(msg)
-            ? "\nhint: run `bun run rig -- runtime start` or retry session create (auto-starts runtime)"
+            ? "\nhint: run `rig runtime start` or retry session create (auto-starts runtime)"
             : "";
       console.error(`error: ${msg}${hint}`);
       process.exit(1);
@@ -789,20 +856,16 @@ async function handleSessions(args: string[]): Promise<void> {
       break;
     }
     case "create": {
-      const agent = takeFlag(rest, "--agent");
-      const name = takeFlag(agent.rest, "--name");
-      const backend = takeFlag(name.rest, "--backend");
-      const prompt = takeFlag(backend.rest, "--prompt");
-      const host = takeFlag(prompt.rest, "--workdir-host");
-      const clone = takeFlag(host.rest, "--workdir-clone");
-      const persistent = takeFlag(clone.rest, "--workdir-persistent");
-      const ref = takeFlag(persistent.rest, "--workdir-ref");
-      if (!agent.value) {
+      if (!values.agent) {
         console.error("error: session create requires --agent");
         process.exit(1);
       }
-      const agentName = createAgentName ?? agent.value;
-      const workdirKinds = [host.value, clone.value, persistent.value].filter(
+      const host = values["workdir-host"];
+      const clone = values["workdir-clone"];
+      const persistent = values["workdir-persistent"];
+      const ref = values["workdir-ref"];
+      const agentName = createAgentName ?? values.agent;
+      const workdirKinds = [host, clone, persistent].filter(
         (value): value is string => value !== undefined,
       );
       if (workdirKinds.length > 1) {
@@ -811,28 +874,28 @@ async function handleSessions(args: string[]): Promise<void> {
         );
         process.exit(1);
       }
-      if (ref.value && !clone.value) {
+      if (ref && !clone) {
         console.error("error: --workdir-ref requires --workdir-clone");
         process.exit(1);
       }
       let workdir: WorkdirSpec | undefined;
-      if (host.value) workdir = { kind: "host", path: host.value };
-      else if (clone.value) {
+      if (host) workdir = { kind: "host", path: host };
+      else if (clone) {
         workdir = {
           kind: "clone",
-          url: clone.value,
-          ...(ref.value ? { ref: ref.value } : {}),
+          url: clone,
+          ...(ref ? { ref } : {}),
         };
-      } else if (persistent.value) {
-        workdir = { kind: "persistent", name: persistent.value };
+      } else if (persistent) {
+        workdir = { kind: "persistent", name: persistent };
       }
       const created = await withRuntime(() =>
         client.createSession({
           agent: agentName,
-          image: agent.value,
-          name: name.value,
-          backend: (backend.value as "nix" | "firecracker" | undefined) ?? "nix",
-          work: prompt.value ? { prompt: prompt.value } : undefined,
+          image: values.agent,
+          name: values.name,
+          backend: (values.backend as "nix" | "firecracker" | undefined) ?? "nix",
+          work: values.prompt ? { prompt: values.prompt } : undefined,
           workdir,
         }),
       );
@@ -887,23 +950,27 @@ async function handleSupervisor(args: string[]): Promise<void> {
 
   switch (sub) {
     case "login": {
-      const tokenFlag = takeFlag(rest, "--token");
-      const nameFlag = takeFlag(tokenFlag.rest, "--name");
-      const url = nameFlag.rest[0];
+      const { values, positionals } = cliArgs(rest, {
+        token: { type: "string" },
+        name: { type: "string" },
+      });
+      const url = positionals[0];
       if (!url) fail("supervisor login requires a URL");
       const token =
-        tokenFlag.value || envFirst("RIG_RUNTIME_TOKEN", "KIT_RUNTIME_TOKEN");
+        values.token || envFirst("RIG_RUNTIME_TOKEN", "KIT_RUNTIME_TOKEN");
       if (!token) fail("supervisor login requires --token or RIG_RUNTIME_TOKEN");
-      const saved = loginSupervisor({ url, token, name: nameFlag.value });
+      const saved = loginSupervisor({ url, token, name: values.name });
       console.error(`rig: supervisor ${saved.name} → ${saved.url} (current)`);
       break;
     }
     case "list": {
+      cliArgs(rest, {});
       console.log(formatSupervisorList());
       break;
     }
     case "switch": {
-      let name = rest[0];
+      const { positionals } = cliArgs(rest, {});
+      let name = positionals[0];
       if (!name) {
         const book = loadSupervisorBook();
         const { switchPreview } = await import("./lib/supervisors.ts");

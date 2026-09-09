@@ -11,6 +11,14 @@ export function isKitRoot(dir: string): boolean {
   );
 }
 
+/** Commands that eval the local flake (build, inspect, catalog lists). */
+export function requireKitRoot(root: string, command: string): void {
+  if (isKitRoot(root)) return;
+  throw new Error(
+    `${command} needs a kit workspace (agents/ + layers/, or RIG_ROOT). Pulled images: rig agent list / rig layer list`,
+  );
+}
+
 /**
  * Resolve the monorepo root from a start directory (usually `import.meta.url`).
  * Compiled binaries live outside the checkout; their virtual paths walk up to

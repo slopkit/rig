@@ -1,0 +1,122 @@
+/** Per-command help. `rig <cmd> --help` prints these; `rig help` prints the full usage. */
+
+export function isHelpFlag(arg: string): boolean {
+  return arg === "--help" || arg === "-h";
+}
+
+export function isVersionFlag(arg: string): boolean {
+  return arg === "--version" || arg === "-V";
+}
+
+const COMMAND_HELP: Record<string, string> = {
+  pull: `rig pull <image|ref>
+
+Pull a published agent or layer into the local dest store.
+
+  rig pull https://repo.slopkit.dev/agents/agency-tester@latest
+  rig pull repo.slopkit.dev/agency-tester:latest
+  rig pull agency-tester@latest
+
+Bare name@tag tries https://repo.slopkit.dev, then repositories in
+$XDG_CONFIG_HOME/rig/config.toml. Named registry flake refs stay
+registry/name@tag (project rig.toml).
+`,
+  push: `rig push <image> [path]
+
+Publish a local agent or layer to an image repo.
+
+  rig push repo.slopkit.dev/deepwriter:latest
+  rig push repo.slopkit.dev/base:latest ./layers/base
+
+Needs a kit workspace (or a path to the agent/layer directory) and
+secretspec S3 credentials (scopes.s3).
+`,
+  publish: `rig publish <image>
+rig publish --all <repo> [--tag TAG]…
+
+Build NARs and upload to S3 (Bun.S3Client + secretspec s3 scope).
+Needs a kit workspace.
+`,
+  build: `rig build <agent> [--harness opencode|claude]
+
+nix build .#agents-<agent> -o .agent
+
+Needs a kit workspace (agents/ + layers/, or RIG_ROOT).
+`,
+  "list-layers": `rig list-layers
+
+List layers from the local flake catalog (kit workspace).
+Pulled images: rig layer list
+`,
+  "list-agents": `rig list-agents
+
+List agents from the local flake catalog (kit workspace).
+Pulled images: rig agent list
+`,
+  inspect: `rig inspect <name>
+
+Show layer or agent metadata from the local flake catalog.
+Needs a kit workspace.
+`,
+  stack: `rig stack <agent>
+
+Print the layer stack for a local catalog agent.
+Needs a kit workspace.
+`,
+  session: `rig session create --agent <name|image> [options]
+rig session list|get|suspend|resume <name|id>
+
+Create uses a pulled agent (rig agent list), an image URL, or a local
+catalog name. Local runtime starts automatically; no kit workspace needed
+for pulled images.
+
+  rig session create --agent agency-tester --workdir-host "$PWD"
+`,
+  runtime: `rig runtime start [--port N] [--foreground|-f]
+rig runtime restart|stop|status
+
+Start the local supervisor (TLS + token=dev). Does not need a kit
+workspace. Compiled rig re-execs itself as the server.
+`,
+  agent: `rig agent list
+rig agent remove <name|image> [--force] [--supervisor URL]
+
+List or delete pulled agents. Unused layer store paths go too.
+`,
+  layer: `rig layer list
+rig layer remove <name|image> [--force] [--supervisor URL]
+
+List or delete pulled layers.
+`,
+  secrets: `rig secrets <agent>
+
+secretspec check for an agent manifest in the kit workspace.
+`,
+  attach: `rig attach <name|id> [--script 'cmd;…'] [--supervisor URL]
+
+Attach to a session PTY over WSS.
+`,
+  shell: `rig shell <name|id> [--supervisor URL]
+
+Attach to the session shell. The supervisor runs bwrap.
+`,
+  supervisor: `rig supervisor login <url> [--name <n>] [--token <t>]
+rig supervisor switch [name]
+rig supervisor list
+`,
+  card: `rig card serve [--port N]
+
+Preview repo / agent / layer business cards locally.
+Needs a kit workspace.
+`,
+  version: `rig version
+rig --version
+rig -V
+
+Print release version, build date, and commit.
+`,
+};
+
+export function commandHelp(cmd: string): string | undefined {
+  return COMMAND_HELP[cmd];
+}
