@@ -111,13 +111,6 @@ publish-cli:
           --upload-file install.sh \
           "$url"
       done
-  artifacts:
-    paths:
-      - dist/rig-linux-x64
-      - dist/rig-linux-arm64
-      - dist/rig-darwin-arm64
-      - dist/rig-darwin-x64
-    expire_in: 1 week
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
