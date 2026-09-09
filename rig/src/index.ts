@@ -263,10 +263,14 @@ async function main(): Promise<void> {
           const { createLiveTransfer } = await import("./lib/transfer-live.ts");
           const { kitDataDir } = await import("../../runtime/src/session-fs.ts");
           const tui = createLiveTransfer();
+          const { resolveNix } = await import("./lib/nix-bin.ts");
+          const log = (message: string) => {
+            if (!process.stderr.isTTY) console.error(`rig: ${message}`);
+          };
+          log("ensuring nix");
+          await resolveNix();
           const result = await pullImage(ref, cfg, {
-            onProgress: (message) => {
-              if (!process.stderr.isTTY) console.error(`rig: ${message}`);
-            },
+            onProgress: log,
           });
           await realizePulledImage(result, join(kitDataDir(), "store"), {
             onTransfer: tui.update,

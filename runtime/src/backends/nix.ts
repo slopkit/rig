@@ -222,6 +222,8 @@ async function resolveAgentOutputs(
     const proc = Bun.spawn(
       [
         nix,
+        "--extra-experimental-features",
+        "nix-command flakes",
         "build",
         `${workspaceRoot}#${attribute}`,
         "--print-out-paths",

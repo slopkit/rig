@@ -91,6 +91,7 @@ publish-cli:
       set -euo pipefail
       ls -lh dist/rig-linux-x64 dist/rig-linux-arm64 dist/rig-darwin-arm64 dist/rig-darwin-x64
       # GitLab occasionally returns 500 mid-upload for the ~135MiB compiled binary.
+      # nix-portable is fetched from GitHub by install.sh; do not upload it here.
       for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64; do
         for tag in "${CI_COMMIT_SHORT_SHA}" latest; do
           url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"

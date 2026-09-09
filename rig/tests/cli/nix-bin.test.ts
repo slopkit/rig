@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import {
-  officialNixTarballUrl,
-  PINNED_NIX_VERSION,
+  ensureNixExperimental,
+  NIX_PORTABLE_VERSION,
+  portableNixUrl,
   resolveNix,
 } from "../../src/lib/nix-bin.ts";
 
@@ -40,6 +41,19 @@ describe("resolveNix", () => {
     expect(nix).toBe(join(dest, "bin", "nix"));
   });
 
+  test("uses ~/.local/bin/nix when PATH has no nix", async () => {
+    const bin = "/home/agent/.local/bin/nix";
+    const nix = await resolveNix({
+      env: { HOME: "/home/agent" },
+      which: () => null,
+      exists: (p) => p === bin,
+      install: async () => {
+        throw new Error("should not install");
+      },
+    });
+    expect(nix).toBe(bin);
+  });
+
   test("reuses an existing Rig-owned prefix without installing", async () => {
     const dest = "/tmp/rig-nix-home-reuse";
     let installed = "";
@@ -55,9 +69,25 @@ describe("resolveNix", () => {
     expect(nix).toBe(join(dest, "bin", "nix"));
   });
 
-  test("pinned tarball URL is official", () => {
-    expect(officialNixTarballUrl(PINNED_NIX_VERSION)).toContain(
-      `nix-${PINNED_NIX_VERSION}-x86_64-linux.tar.xz`,
+  test("enables nix-command and flakes on NIX_CONFIG", () => {
+    const env: NodeJS.ProcessEnv = {};
+    ensureNixExperimental(env);
+    expect(env.NIX_CONFIG).toContain("nix-command");
+    expect(env.NIX_CONFIG).toContain("flakes");
+  });
+
+  test("keeps existing NIX_CONFIG keys when enabling features", () => {
+    const env: NodeJS.ProcessEnv = { NIX_CONFIG: "max-jobs = 2" };
+    ensureNixExperimental(env);
+    expect(env.NIX_CONFIG).toContain("max-jobs = 2");
+    expect(env.NIX_CONFIG).toContain("nix-command");
+  });
+
+  test("pins DavHau nix-portable for Linux", () => {
+    expect(portableNixUrl("linux", "x64")).toBe(
+      `https://github.com/DavHau/nix-portable/releases/download/${NIX_PORTABLE_VERSION}/nix-portable-x86_64`,
     );
+    expect(portableNixUrl("linux", "arm64")).toContain("nix-portable-aarch64");
+    expect(portableNixUrl("darwin", "arm64")).toBeNull();
   });
 });

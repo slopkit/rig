@@ -109,7 +109,7 @@ async function nixEvalJson<T>(root: string, installable: string): Promise<T> {
   if (cache.has(key)) return cache.get(key) as T;
 
   const nix = await resolveNix();
-  const result = await $`${nix} eval --json --no-update-lock-file --no-write-lock-file ${installable}`
+  const result = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes eval --json --no-update-lock-file --no-write-lock-file ${installable}`
     .cwd(root)
     .quiet()
     .nothrow();

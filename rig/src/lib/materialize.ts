@@ -56,7 +56,7 @@ export async function materializeAgent(
   }
 
   const nix = await resolveNix();
-  const result = await $`${nix} build --no-update-lock-file --no-write-lock-file ${installable} -o ${outDir}`
+  const result = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes build --no-update-lock-file --no-write-lock-file ${installable} -o ${outDir}`
     .cwd(root)
     .quiet()
     .nothrow();

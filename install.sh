@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install the latest Rig CLI into ~/.local/bin/rig
+# Install the latest Rig CLI into ~/.local/bin/rig.
+# On Linux, also install nix-portable as ~/.local/bin/nix when none is present.
 # Usage: curl -fsSL https://rig.slopkit.dev/install.sh | bash
 set -euo pipefail
 
@@ -35,6 +36,53 @@ rig_cli_artifact() {
   esac
 }
 
+# DavHau nix-portable (virtual /nix). Linux only — macOS still needs a real /nix.
+NIX_PORTABLE_VERSION="v012"
+rig_nix_download_url() {
+  local os="$1"
+  local arch="$2"
+  local asset=""
+  case "$os" in
+    Linux)
+      case "$arch" in
+        x86_64|amd64) asset="nix-portable-x86_64" ;;
+        aarch64|arm64) asset="nix-portable-aarch64" ;;
+        *)
+          echo "rig: no portable Nix for Linux ${arch}" >&2
+          return 1
+          ;;
+      esac
+      ;;
+    *)
+      echo "rig: no portable Nix for ${os} (need Linux x86_64 or aarch64)" >&2
+      return 1
+      ;;
+  esac
+  printf '%s\n' "https://github.com/DavHau/nix-portable/releases/download/${NIX_PORTABLE_VERSION}/${asset}"
+}
+
+# ELF or a shebang script (nix-portable is a self-extracting #!/bin/sh).
+rig_linux_exec_ok() {
+  local magic="$1"
+  case "$magic" in
+    7f454c46) return 0 ;;
+    2321*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# 0 = download a bundled nix; 1 = already have one.
+rig_want_nix() {
+  local dest="$1"
+  if command -v nix >/dev/null 2>&1; then
+    return 1
+  fi
+  if [ -e "$dest" ]; then
+    return 1
+  fi
+  return 0
+}
+
 if [ "${RIG_INSTALL_SOURCED:-}" = 1 ]; then
   return 0
 fi
@@ -43,6 +91,7 @@ GITLAB_HOST="${RIG_GITLAB_HOST:-gitlab.techtailors.net}"
 PROJECT="${RIG_GITLAB_PROJECT:-slopkit%2Frig}"
 VERSION="${RIG_VERSION:-latest}"
 DEST="${RIG_BIN:-$HOME/.local/bin/rig}"
+NIX_DEST="${RIG_NIX_BIN:-$HOME/.local/bin/nix}"
 FILE="$(rig_cli_artifact "$(uname -s)" "$(uname -m)")"
 
 if ! command -v curl >/dev/null 2>&1; then
@@ -50,48 +99,80 @@ if ! command -v curl >/dev/null 2>&1; then
   exit 1
 fi
 
-url="https://${GITLAB_HOST}/api/v4/projects/${PROJECT}/packages/generic/rig/${VERSION}/${FILE}"
 dir="$(dirname "$DEST")"
 mkdir -p "$dir"
 
-tmp="$(mktemp)"
-cleanup() { rm -f "$tmp"; }
-trap cleanup EXIT
-
-echo "rig: downloading ${FILE} ${VERSION} from ${GITLAB_HOST}"
 curl_flags=(-fL --retry 5 --retry-delay 2)
 if [ -t 2 ]; then
   curl_flags+=(--progress-bar)
 else
   curl_flags+=(-sS)
 fi
-curl "${curl_flags[@]}" -o "$tmp" "$url"
 
-magic="$(od -An -N4 -tx1 "$tmp" | tr -d ' \n')"
-os="$(uname -s)"
-case "$os" in
-  Linux)
-    if [ "$magic" != "7f454c46" ]; then
-      echo "rig: download was not an ELF binary" >&2
-      exit 1
-    fi
-    ;;
-  Darwin)
-    case "$magic" in
-      cffaedfe|feedfacf|cafebabe) ;;
-      *)
-        echo "rig: download was not a Mach-O binary" >&2
+download_url() {
+  local url="$1"
+  local dest="$2"
+  local label="$3"
+  local tmp
+  tmp="$(mktemp)"
+  echo "rig: downloading ${label}"
+  curl "${curl_flags[@]}" -o "$tmp" "$url"
+
+  local magic
+  magic="$(od -An -N4 -tx1 "$tmp" | tr -d ' \n')"
+  local os
+  os="$(uname -s)"
+  case "$os" in
+    Linux)
+      if ! rig_linux_exec_ok "$magic"; then
+        echo "rig: download was not an ELF or shebang executable" >&2
+        rm -f "$tmp"
         exit 1
-        ;;
-    esac
-    ;;
-esac
+      fi
+      ;;
+    Darwin)
+      case "$magic" in
+        cffaedfe|feedfacf|cafebabe) ;;
+        *)
+          echo "rig: download was not a Mach-O binary" >&2
+          rm -f "$tmp"
+          exit 1
+          ;;
+      esac
+      ;;
+  esac
 
-chmod 0755 "$tmp"
-mv "$tmp" "$DEST"
-trap - EXIT
+  chmod 0755 "$tmp"
+  mv "$tmp" "$dest"
+}
 
+download_package_file() {
+  local file="$1"
+  local dest="$2"
+  download_url \
+    "https://${GITLAB_HOST}/api/v4/projects/${PROJECT}/packages/generic/rig/${VERSION}/${file}" \
+    "$dest" \
+    "${file} ${VERSION} from ${GITLAB_HOST}"
+}
+
+download_package_file "$FILE" "$DEST"
 echo "rig: installed ${DEST} (${FILE})"
+
+if ! rig_want_nix "$NIX_DEST"; then
+  if command -v nix >/dev/null 2>&1; then
+    echo "rig: nix already on PATH ($(command -v nix)); skipping"
+  else
+    echo "rig: nix already at ${NIX_DEST}; skipping"
+  fi
+elif NIX_URL="$(rig_nix_download_url "$(uname -s)" "$(uname -m)" 2>/dev/null)"; then
+  mkdir -p "$(dirname "$NIX_DEST")"
+  download_url "$NIX_URL" "$NIX_DEST" "nix-portable ${NIX_PORTABLE_VERSION}"
+  ln -sfn "$(basename "$NIX_DEST")" "$(dirname "$NIX_DEST")/nix-store"
+  ln -sfn "$(basename "$NIX_DEST")" "$(dirname "$NIX_DEST")/nix-build"
+  echo "rig: installed ${NIX_DEST} (nix-portable ${NIX_PORTABLE_VERSION})"
+else
+  echo "rig: no portable Nix for this host — install Nix to pull images" >&2
+fi
 
 case ":${PATH}:" in
   *":${dir}:"*) ;;

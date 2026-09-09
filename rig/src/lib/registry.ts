@@ -166,7 +166,7 @@ function unquote(v: string): string {
 /** Run `nix flake metadata --json` and extract lock fields. */
 export async function flakeMetadata(url: string, cwd?: string): Promise<FlakeLockInfo> {
   const nix = await resolveNix();
-  const result = await $`${nix} flake metadata --json ${url}`.cwd(cwd).quiet().nothrow();
+  const result = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes flake metadata --json ${url}`.cwd(cwd).quiet().nothrow();
   if (result.exitCode !== 0) {
     const stderr = result.stderr.toString().trim();
     const stdout = result.stdout.toString().trim();
