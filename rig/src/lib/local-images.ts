@@ -2,7 +2,7 @@
  * Local pulled-image index in `$RIG_DATA_DIR/rigdb.sqlite`.
  */
 import { Database } from "bun:sqlite";
-import { mkdirSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { parseImageRef } from "./image-ref.ts";
 import type { PullResult } from "./pull-image.ts";
@@ -204,6 +204,8 @@ export function findLocalAgent(db: Database, raw: string): LocalImage {
     .all(trimmed) as (LocalImage & { store_path: string | null })[];
   if (matches.length === 1) return rowToLocal(matches[0]!);
   if (matches.length > 1) {
+    const latest = matches.find((m) => m.tag === "latest");
+    if (latest) return rowToLocal(latest);
     const tags = matches.map((m) => `${m.name}@${m.tag}`).join(", ");
     throw new Error(`ambiguous agent '${trimmed}': ${tags}`);
   }
@@ -245,6 +247,29 @@ export function realizedStorePath(destStore: string, storePath: string): string 
   return join(destStore, "nix", "store", basename(storePath));
 }
 
+/** Nix dest-store paths are 0555; chmod then rm so `rig agent remove --force` can GC. */
+export function removeStorePath(path: string): void {
+  if (!existsSync(path)) return;
+  chmodTreeWritable(path);
+  rmSync(path, { recursive: true, force: true });
+}
+
+function chmodTreeWritable(path: string): void {
+  try {
+    chmodSync(path, 0o755);
+  } catch {
+    return;
+  }
+  try {
+    if (!lstatSync(path).isDirectory()) return;
+  } catch {
+    return;
+  }
+  for (const name of readdirSync(path)) {
+    chmodTreeWritable(join(path, name));
+  }
+}
+
 export type RemoveLocalAgentOpts = {
   destStore: string;
   force?: boolean;
@@ -268,7 +293,7 @@ export type LocalLayer = {
 };
 
 type LayerCardBits = {
-  layers?: { name: string; tag?: string; image?: string }[];
+  layers?: { name: string; tag?: string; image?: string; storePath?: string }[];
 };
 
 function layerTagFromCard(cardJson: string, layerName: string): string | null {
@@ -341,6 +366,35 @@ export function listLocalLayers(db: Database): LocalLayer[] {
     }
     if (unit.kind === "agent" && !entry.usedBy.includes(unit.parent_name)) {
       entry.usedBy.push(unit.parent_name);
+    }
+  }
+
+  const agentRows = db
+    .query("SELECT name, card_json FROM images WHERE kind = 'agent'")
+    .all() as { name: string; card_json: string }[];
+  for (const row of agentRows) {
+    let card: LayerCardBits;
+    try {
+      card = JSON.parse(row.card_json) as LayerCardBits;
+    } catch {
+      continue;
+    }
+    for (const layer of card.layers ?? []) {
+      const tag = layer.tag ?? "latest";
+      const key = `${layer.name}@${tag}`;
+      let entry = byKey.get(key);
+      if (!entry) {
+        entry = {
+          id: null,
+          name: layer.name,
+          tag,
+          image: layer.image || `${layer.name}@${tag}`,
+          storePath: layer.storePath || null,
+          usedBy: [],
+        };
+        byKey.set(key, entry);
+      }
+      if (!entry.usedBy.includes(row.name)) entry.usedBy.push(row.name);
     }
   }
 
@@ -425,7 +479,7 @@ export async function removeLocalLayer(
     }
   }
 
-  const rm = opts.removePath ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
+  const rm = opts.removePath ?? removeStorePath;
   const dropped: string[] = [];
   const kept: string[] = [];
 
@@ -502,7 +556,7 @@ export async function removeLocalAgent(
 
   const dropped: string[] = [];
   const kept: string[] = [];
-  const rm = opts.removePath ?? ((path: string) => rmSync(path, { recursive: true, force: true }));
+  const rm = opts.removePath ?? removeStorePath;
 
   for (const unit of units) {
     const others = db

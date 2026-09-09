@@ -220,4 +220,22 @@ describe("realizePulledImage", () => {
     expect(copied).toEqual(["/nix/store/shell-root"]);
     expect(out.root).toBe("/data/store");
   });
+
+  test("skips copy and narinfo walk when every store path is already local", async () => {
+    const copied: string[] = [];
+    const frames: TransferState[] = [];
+    await realizePulledImage(pulled(), "/data/store", {
+      destExists: () => true,
+      walkClosure: async () => {
+        throw new Error("should not walk remote narinfo");
+      },
+      copyFromCache: async (_cache, _dest, storePath) => {
+        copied.push(storePath);
+        return storePath;
+      },
+      onTransfer: (state) => frames.push(state),
+    });
+    expect(copied).toEqual([]);
+    expect(frames.at(-1)?.units.every((u) => u.status === "skipped")).toBe(true);
+  });
 });

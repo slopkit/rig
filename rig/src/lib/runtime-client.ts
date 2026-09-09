@@ -123,7 +123,7 @@ export class RuntimeClient {
       }
       if (/ECONNREFUSED|Failed to connect|Unable to connect|fetch failed/i.test(msg)) {
         throw new Error(
-          `${msg}\nhint: is runtime up? Run \`bun run rig -- runtime start\` in another terminal.`,
+          `${msg}\nhint: is runtime up? Run \`rig runtime start\` in another terminal.`,
         );
       }
       throw e;

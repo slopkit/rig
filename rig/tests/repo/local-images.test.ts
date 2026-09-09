@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ArtifactCard } from "../../src/lib/card.ts";
@@ -191,7 +191,7 @@ describe("findLocalAgent", () => {
         }),
       ),
     );
-    expect(() => findLocalAgent(db, "deepwriter")).toThrow(/ambiguous/);
+    expect(findLocalAgent(db, "deepwriter").tag).toBe("latest");
     expect(findLocalAgent(db, "deepwriter@abc123").tag).toBe("abc123");
     db.close();
   });
@@ -290,6 +290,22 @@ describe("removeLocalAgent", () => {
     expect(listLocalAgents(db).map((a) => a.name)).toEqual(["beta"]);
     db.close();
   });
+
+  test("--force deletes a 0555 dest-store path", async () => {
+    const dest = join(DIR, "store");
+    mkdirSync(DIR, { recursive: true });
+    const db = openRigDb(DIR);
+    recordPulledImage(
+      db,
+      pulled(card({ name: "alpha", layers: [], storePath: alphaRoot })),
+    );
+    const realized = touchStore(dest, alphaRoot);
+    chmodSync(realized, 0o555);
+    const result = await removeLocalAgent(db, "alpha", { destStore: dest, force: true });
+    expect(result.dropped).toEqual(["root"]);
+    expect(existsSync(realized)).toBe(false);
+    db.close();
+  });
 });
 
 describe("listLocalLayers", () => {
@@ -314,6 +330,27 @@ describe("listLocalLayers", () => {
     expect(listed.map((l) => l.name).sort()).toEqual(["base", "unslop"]);
     expect(listed.find((l) => l.name === "base")!.usedBy).toEqual(["alpha"]);
     expect(listed.find((l) => l.name === "unslop")!.usedBy).toEqual([]);
+    db.close();
+  });
+
+  test("package-less stack layers still show used by the agent", () => {
+    mkdirSync(DIR, { recursive: true });
+    const db = openRigDb(DIR);
+    recordPulledImage(
+      db,
+      pulled(
+        card({
+          name: "agency-developer",
+          layers: [
+            { name: "base", storePath: "/nix/store/bbbb-base" },
+            { name: "unslop", storePath: "" },
+          ],
+          storePath: "/nix/store/aaaa-alpha-root",
+        }),
+      ),
+    );
+    const listed = listLocalLayers(db);
+    expect(listed.find((l) => l.name === "unslop")!.usedBy).toEqual(["agency-developer"]);
     db.close();
   });
 });

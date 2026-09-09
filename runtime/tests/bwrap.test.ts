@@ -251,10 +251,29 @@ describe("bwrapEnterArgs", () => {
     const previousPath = process.env.PATH;
     process.env.PATH = "";
     try {
-      expect(() => resolveBwrap()).toThrow(/RIG_BWRAP/);
+      expect(() =>
+        resolveBwrap({
+          env: { HOME: "/tmp/no-home-here" },
+          which: () => null,
+          exists: () => false,
+        }),
+      ).toThrow(/RIG_BWRAP/);
     } finally {
       restore("PATH", previousPath);
     }
+  });
+
+  test("resolveBwrap uses nix-portable's bundled static bwrap", () => {
+    delete process.env.KIT_BWRAP;
+    delete process.env.RIG_BWRAP;
+    const bundled = "/home/agent/.nix-portable/bin/bwrap";
+    expect(
+      resolveBwrap({
+        env: { HOME: "/home/agent" },
+        which: () => null,
+        exists: (p) => p === bundled,
+      }),
+    ).toBe(bundled);
   });
 
   test("integration: enters a generated root with home content and script", () => {

@@ -108,11 +108,14 @@ export function userConfigPath(): string {
   return join(defaultConfigDir(), "config.toml");
 }
 
-/** Ordered `repositories` from the user-global config. Missing file → empty list. */
+/** Ordered `repositories` from the user-global config. Missing file → public default. */
+export const DEFAULT_IMAGE_REPOSITORY = "https://repo.slopkit.dev";
+
 export function loadUserRepositories(): string[] {
   const path = userConfigPath();
-  if (!existsSync(path)) return [];
-  return parseRepositoryList(readFileSync(path, "utf8"));
+  if (!existsSync(path)) return [DEFAULT_IMAGE_REPOSITORY];
+  const list = parseRepositoryList(readFileSync(path, "utf8"));
+  return list.length > 0 ? list : [DEFAULT_IMAGE_REPOSITORY];
 }
 
 /** Project rig.toml. Missing or empty file → empty registries; still merges user repositories. */

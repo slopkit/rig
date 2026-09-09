@@ -8,6 +8,7 @@ import {
   splitS3Repo,
   websiteUrl,
 } from "../../src/lib/image-ref.ts";
+import { isImagePullRef, resolveImageName } from "../../src/lib/pull-image.ts";
 import { parseRepositoryList } from "../../src/lib/registry.ts";
 import { formatPublishLine, formatPushBytes } from "../../src/lib/publish.ts";
 
@@ -21,8 +22,17 @@ describe("parseImageRef", () => {
     });
   });
 
-  test("parses host/name:tag as an https layer image", () => {
-    expect(parseImageRef("repo.slopkit.dev/base:latest")).toEqual({
+  test("parses host/name:tag as an https agent image", () => {
+    expect(parseImageRef("repo.slopkit.dev/agency-developer:latest")).toEqual({
+      repo: "https://repo.slopkit.dev",
+      kind: "agent",
+      name: "agency-developer",
+      tag: "latest",
+    });
+  });
+
+  test("parses host/name:tag as a layer when kind is layer", () => {
+    expect(parseImageRef("repo.slopkit.dev/base:latest", undefined, "layer")).toEqual({
       repo: "https://repo.slopkit.dev",
       kind: "layer",
       name: "base",
@@ -220,5 +230,43 @@ describe("isSessionImageRef", () => {
     expect(isSessionImageRef("deepwriter")).toBe(false);
     expect(isSessionImageRef("devops")).toBe(false);
     expect(isSessionImageRef("nope")).toBe(false);
+  });
+});
+
+describe("resolveImageName", () => {
+  const cfg = { registries: {}, repositories: ["https://repo.slopkit.dev"] };
+
+  test("host/name:tag tries agent then layer (agency session refs)", () => {
+    const refs = resolveImageName("repo.slopkit.dev/agency-developer:latest", cfg);
+    expect(refs.map((r) => `${r.kind}:${r.name}`)).toEqual([
+      "agent:agency-developer",
+      "layer:agency-developer",
+    ]);
+  });
+
+  test("https agents URL stays a single agent candidate", () => {
+    const refs = resolveImageName(
+      "https://repo.slopkit.dev/agents/agency-tester@latest",
+      cfg,
+    );
+    expect(refs).toEqual([
+      {
+        repo: "https://repo.slopkit.dev",
+        kind: "agent",
+        name: "agency-tester",
+        tag: "latest",
+      },
+    ]);
+  });
+});
+
+describe("isImagePullRef", () => {
+  const cfg = { registries: {}, repositories: ["https://repo.slopkit.dev"] };
+
+  test("flags host/name:tag and flags, not --help", () => {
+    expect(isImagePullRef("repo.slopkit.dev/agency-tester:latest", cfg)).toBe(true);
+    expect(isImagePullRef("agency-tester@latest", cfg)).toBe(true);
+    expect(isImagePullRef("--help", cfg)).toBe(false);
+    expect(isImagePullRef("local/gitlab@latest", cfg)).toBe(false);
   });
 });

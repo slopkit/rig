@@ -51,8 +51,8 @@ describe("user-global repositories", () => {
     expect(userConfigPath()).toBe(join(FIXTURE, "custom.toml"));
   });
 
-  test("missing user config yields empty repositories", () => {
-    expect(loadUserRepositories()).toEqual([]);
+  test("missing user config defaults to repo.slopkit.dev", () => {
+    expect(loadUserRepositories()).toEqual(["https://repo.slopkit.dev"]);
   });
 
   test("loadKitConfig merges user repositories, ignores project rig.toml list", () => {

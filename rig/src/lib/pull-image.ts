@@ -2,6 +2,7 @@ import type { ArtifactCard } from "./card.ts";
 import { cacheUrl } from "./nix-cache.ts";
 import {
   formatImageRef,
+  isImageRepoRef,
   objectPrefix,
   parseImageRef,
   publicObjectUrl,
@@ -21,9 +22,29 @@ export type PullResult = {
   reused: string[];
 };
 
+/** True when `rig pull` should treat `ref` as a published image, not a flake-ref. */
+export function isImagePullRef(ref: string, cfg: KitConfig): boolean {
+  if (ref.startsWith("-")) return false;
+  return (
+    /^s3:\/\//i.test(ref) ||
+    /^https?:\/\//i.test(ref) ||
+    /\/(agents|layers)\//.test(ref) ||
+    isImageRepoRef(ref) ||
+    (cfg.repositories.length > 0 && !ref.includes("/"))
+  );
+}
+
 export function resolveImageName(raw: string, cfg: KitConfig, kind?: ImageKind): ImageRef[] {
   try {
-    return [parseImageRef(raw, undefined, kind ?? "layer")];
+    const parsed = parseImageRef(raw, undefined, kind ?? "agent");
+    if (kind || /\/(agents|layers)\//.test(raw)) return [parsed];
+    if (isImageRepoRef(raw)) {
+      return [
+        parseImageRef(raw, undefined, "agent"),
+        parseImageRef(raw, undefined, "layer"),
+      ];
+    }
+    return [parsed];
   } catch {
     // bare name@tag — try configured repositories
   }

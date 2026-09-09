@@ -30,10 +30,11 @@ rec {
         }
         ''
           set -euo pipefail
+          mkdir -p "$out"
           if [ -d "${fetched}/skills/${skillName}" ]; then
-            cp -a "${fetched}/skills/${skillName}" "$out"
+            cp -R "${fetched}/skills/${skillName}/." "$out/"
           elif [ -d "${fetched}/${skillName}" ]; then
-            cp -a "${fetched}/${skillName}" "$out"
+            cp -R "${fetched}/${skillName}/." "$out/"
           else
             echo "skill '${skillName}' not found under fetched repo (tried skills/${skillName} and ${skillName})" >&2
             find "${fetched}" -maxdepth 2 -type d >&2 || true

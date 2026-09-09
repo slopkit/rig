@@ -83,6 +83,26 @@ rig_want_nix() {
   return 0
 }
 
+# nix-portable ships a static bwrap; link it when the host has none.
+rig_link_nix_portable_bwrap() {
+  local nix_bin="$1"
+  local dest="${2:-$HOME/.local/bin/bwrap}"
+  if type -P bwrap >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -e "$dest" ]; then
+    return 0
+  fi
+  # First nix invocation extracts the static bwrap nix-portable ships.
+  "$nix_bin" --version >/dev/null 2>&1 || true
+  local bundled="${NP_LOCATION:-$HOME}/.nix-portable/bin/bwrap"
+  if [ -x "$bundled" ]; then
+    mkdir -p "$(dirname "$dest")"
+    ln -sfn "$bundled" "$dest"
+    echo "rig: linked ${dest} (nix-portable bwrap)"
+  fi
+}
+
 if [ "${RIG_INSTALL_SOURCED:-}" = 1 ]; then
   return 0
 fi
@@ -172,6 +192,12 @@ elif NIX_URL="$(rig_nix_download_url "$(uname -s)" "$(uname -m)" 2>/dev/null)"; 
   echo "rig: installed ${NIX_DEST} (nix-portable ${NIX_PORTABLE_VERSION})"
 else
   echo "rig: no portable Nix for this host — install Nix to pull images" >&2
+fi
+
+if command -v nix >/dev/null 2>&1; then
+  rig_link_nix_portable_bwrap "$(command -v nix)"
+elif [ -x "$NIX_DEST" ]; then
+  rig_link_nix_portable_bwrap "$NIX_DEST"
 fi
 
 case ":${PATH}:" in

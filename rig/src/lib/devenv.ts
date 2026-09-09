@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { SecretSpec } from "secretspec";
+import { formatSecretSpecError } from "./secretspec-s3.ts";
 
 function resolveExecutable(cmd: string): string | null {
   return Bun.which(cmd);
@@ -37,14 +38,19 @@ export async function runSecretsCheck(root: string, agent: string): Promise<void
     process.exit(1);
   }
 
-  const report = await SecretSpec.builder()
-    .withPath(manifest)
-    .withProfile("development")
-    .withReason("rig secrets")
-    .reportAsync();
+  try {
+    const report = await SecretSpec.builder()
+      .withPath(manifest)
+      .withProfile("development")
+      .withReason("rig secrets")
+      .reportAsync();
 
-  console.log(`secretspec ${report.profile}${report.scope ? ` scope=${report.scope}` : ""}`);
-  for (const secret of report.secrets) {
-    console.log(`  ${secret.name}\t${secret.status}${secret.required ? " required" : ""}`);
+    console.log(`secretspec ${report.profile}${report.scope ? ` scope=${report.scope}` : ""}`);
+    for (const secret of report.secrets) {
+      console.log(`  ${secret.name}\t${secret.status}${secret.required ? " required" : ""}`);
+    }
+  } catch (e) {
+    console.error(`error: ${formatSecretSpecError(e)}`);
+    process.exit(1);
   }
 }

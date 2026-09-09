@@ -1,4 +1,5 @@
 import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 /** Join an absolute guest path onto a host session-root directory. */
@@ -81,14 +82,33 @@ export function nixStoreBind(rootStorePath: string): string[] {
   return ["--ro-bind", nixStoreSource(rootStorePath), "/nix/store"];
 }
 
-/** Host bubblewrap binary (`RIG_BWRAP` / `KIT_BWRAP` or `bwrap` on PATH). */
-export function resolveBwrap(): string {
-  const override = process.env.RIG_BWRAP || process.env.KIT_BWRAP;
+export type BwrapResolveDeps = {
+  env?: NodeJS.ProcessEnv;
+  which?: (name: string) => string | null;
+  exists?: (path: string) => boolean;
+};
+
+/** Host bubblewrap binary (`RIG_BWRAP` / `KIT_BWRAP`, PATH, or nix-portable's static bwrap). */
+export function resolveBwrap(deps: BwrapResolveDeps = {}): string {
+  const env = deps.env ?? process.env;
+  const exists = deps.exists ?? ((p: string) => existsSync(p));
+  const which = deps.which ?? ((name: string) => Bun.which(name));
+  const override = env.RIG_BWRAP || env.KIT_BWRAP;
   if (override && override.length > 0) return override;
-  const found = Bun.which("bwrap");
+  const found = which("bwrap");
   if (found) return found;
+  const home = env.HOME && env.HOME.length > 0 ? env.HOME : homedir();
+  const npRoot = env.NP_LOCATION && env.NP_LOCATION.length > 0 ? env.NP_LOCATION : home;
+  const candidates = [
+    join(home, ".local", "bin", "bwrap"),
+    join(npRoot, ".nix-portable", "bin", "bwrap"),
+    join(npRoot, "bin", "bwrap"),
+  ];
+  for (const path of candidates) {
+    if (exists(path)) return path;
+  }
   throw new Error(
-    "bubblewrap (bwrap) is not on PATH — install it (devenv includes pkgs.bubblewrap) or set RIG_BWRAP=/path/to/bwrap",
+    "bubblewrap (bwrap) is not on PATH — install.sh links nix-portable's static bwrap, or set RIG_BWRAP=/path/to/bwrap",
   );
 }
 

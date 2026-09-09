@@ -42,7 +42,7 @@ function withHttps(repo: string): string {
 export function parseImageRef(
   raw: string,
   fallbackRepo?: string,
-  defaultKind: ImageKind = "layer",
+  defaultKind: ImageKind = "agent",
 ): ImageRef {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("empty image name");

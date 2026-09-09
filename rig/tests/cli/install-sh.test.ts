@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -92,28 +92,28 @@ describe("install.sh nix-portable download", () => {
     expect(nixUrl("Linux", "arm64").file).toContain("nix-portable-aarch64");
   });
 
-  test("has no portable Nix for macOS or unknown Linux", () => {
-    for (const host of [
-      ["Darwin", "arm64"],
-      ["Darwin", "x86_64"],
-      ["Linux", "riscv64"],
-    ] as const) {
-      const got = nixUrl(host[0], host[1]);
-      expect(got.status).not.toBe(0);
-      expect(got.file).toBe("");
-      expect(got.err).toContain("no portable Nix");
-    }
+  test.each([
+    ["Darwin", "arm64"],
+    ["Darwin", "x86_64"],
+    ["Linux", "riscv64"],
+  ] as const)("has no portable Nix for %s %s", (os, arch) => {
+    const got = nixUrl(os, arch);
+    expect(got.status).not.toBe(0);
+    expect(got.file).toBe("");
+    expect(got.err).toContain("no portable Nix");
   });
 });
 
 describe("install.sh Linux executable magic", () => {
-  test("accepts ELF and shebang (nix-portable is a script)", () => {
-    const ok = (magic: string) =>
-      sourced('rig_linux_exec_ok "$2"', [magic]);
-    expect(ok("7f454c46").status).toBe(0);
-    expect(ok("23212f62").status).toBe(0);
-    expect(ok("23212f73").status).toBe(0);
-    expect(ok("cafebabe").status).not.toBe(0);
+  test.each(["7f454c46", "23212f62", "23212f73"])(
+    "accepts linux exec magic %s (ELF or shebang)",
+    (magic) => {
+      expect(sourced('rig_linux_exec_ok "$2"', [magic]).status).toBe(0);
+    },
+  );
+
+  test("rejects non-ELF non-shebang magic cafebabe", () => {
+    expect(sourced('rig_linux_exec_ok "$2"', ["cafebabe"]).status).not.toBe(0);
   });
 });
 
@@ -134,5 +134,51 @@ describe("install.sh skips nix when already present", () => {
   test("wants a download when PATH and dest are empty", () => {
     const dest = join(tmpdir(), `rig-nix-missing-${process.pid}-${Date.now()}`);
     expect(wantNix(dest, "").status).toBe(0);
+  });
+});
+
+describe("install.sh nix-portable bwrap", () => {
+  test("links nix-portable bwrap when bwrap is missing", () => {
+    const home = join(tmpdir(), `rig-bwrap-link-${process.pid}-${Date.now()}`);
+    mkdirSync(join(home, "bin"), { recursive: true });
+    const nix = join(home, "bin", "nix");
+    writeFileSync(
+      nix,
+      `#!/bin/sh
+mkdir -p "$HOME/.nix-portable/bin"
+printf '#!/bin/sh\\n' > "$HOME/.nix-portable/bin/bwrap"
+chmod 0755 "$HOME/.nix-portable/bin/bwrap"
+`,
+      { mode: 0o755 },
+    );
+    const dest = join(home, "local", "bwrap");
+    const pathWithoutBwrap = [join(home, "bin")]
+      .concat(
+        (process.env.PATH ?? "")
+          .split(":")
+          .filter((dir) => dir.length > 0 && !existsSync(join(dir, "bwrap"))),
+      )
+      .join(":");
+    const run = Bun.spawnSync(
+      [
+        "bash",
+        "-c",
+        `export HOME="$2" PATH="$3" NP_LOCATION="$2"
+hash -r
+RIG_INSTALL_SOURCED=1 source "$1"
+rig_link_nix_portable_bwrap "$4" "$5"`,
+        "_",
+        INSTALL,
+        home,
+        pathWithoutBwrap,
+        nix,
+        dest,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(`${run.stderr}${run.stdout}`).not.toContain("command not found");
+    expect(run.exitCode).toBe(0);
+    expect(`${run.stdout}`).toContain("nix-portable bwrap");
+    expect(existsSync(dest)).toBe(true);
   });
 });

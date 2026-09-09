@@ -12,7 +12,7 @@ import {
   type TransferState,
 } from "./transfer.ts";
 import { existsSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 export function outputsFromUnpackedImage(unpacked: string): {
   materialize: string;
@@ -67,29 +67,48 @@ export async function realizePulledImage(
   };
   opts.onTransfer?.(state);
 
+  const destExists = opts.destExists ?? existsSync;
+  const realizedOf = (storePath: string) =>
+    join(destStore, "nix", "store", basename(storePath));
+  const pending = [
+    ...layers.map((layer) => ({ name: layer.name, storePath: layer.storePath! })),
+    ...(pulled.storePath ? [{ name: "root", storePath: pulled.storePath }] : []),
+    ...(pulled.materializeStorePath
+      ? [{ name: "home", storePath: pulled.materializeStorePath }]
+      : []),
+  ];
+  const allPresent = pending.every((unit) => destExists(realizedOf(unit.storePath)));
+
   const walk = opts.walkClosure ?? ((url, path) => walkRemoteClosure(url, path));
-  const refineSizes = (async () => {
-    const walked = await Promise.all([
-      ...layers.map(async (layer) => ({
-        name: layer.name,
-        entries: await walk(pulled.cacheUrl, layer.storePath!),
-      })),
-      ...(pulled.storePath
-        ? [
-            walk(pulled.cacheUrl, pulled.storePath).then((entries) => ({
-              name: "root",
-              entries,
-            })),
-          ]
-        : []),
-    ]);
-    if (!walked.some((unit) => unit.entries.length > 0)) return;
-    for (const unit of remainingIncremental(walked, destStore, opts.destExists ?? existsSync)) {
-      apply(unit.name, { sizeBytes: unit.sizeBytes });
-    }
-  })();
+  const refineSizes = allPresent
+    ? Promise.resolve()
+    : (async () => {
+        const walked = await Promise.all([
+          ...layers.map(async (layer) => ({
+            name: layer.name,
+            entries: await walk(pulled.cacheUrl, layer.storePath!),
+          })),
+          ...(pulled.storePath
+            ? [
+                walk(pulled.cacheUrl, pulled.storePath).then((entries) => ({
+                  name: "root",
+                  entries,
+                })),
+              ]
+            : []),
+        ]);
+        if (!walked.some((unit) => unit.entries.length > 0)) return;
+        for (const unit of remainingIncremental(walked, destStore, destExists)) {
+          apply(unit.name, { sizeBytes: unit.sizeBytes });
+        }
+      })();
 
   const copyOne = async (name: string, storePath: string): Promise<string> => {
+    const dest = realizedOf(storePath);
+    if (destExists(dest)) {
+      apply(name, { status: "skipped" });
+      return dest;
+    }
     apply(name, { status: "pushing" });
     const realized = await copy(pulled.cacheUrl, destStore, storePath, (progress) => {
       const cap = state.units.find((unit) => unit.name === name)?.sizeBytes;

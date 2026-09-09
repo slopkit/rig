@@ -77,6 +77,7 @@ export function currentReleaseVersion(root: string): string {
     const v = packageVersion(readFileSync(path, "utf8"));
     if (v) found.push(v);
   }
+  if (found.length === 0) return "unknown";
   return maxSemver(found);
 }
 
