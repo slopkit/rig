@@ -25,7 +25,17 @@ const USAGE = `rig — SlopKit Rig: layered agent compositions (Nix modules + se
 
 Usage:
   rig list-layers              List available layers
-  rig list-agents              List agent compositions
+  rig list-agents              List agent compositions (local flake)
+  rig agent list               List pulled agents
+  rig agent remove <name|image> [--force] [--supervisor URL]
+                               Delete a pulled agent; unused layers go too.
+                               Refuses if a session uses it, or if the
+                               supervisor is down, unless --force.
+  rig layer list               List pulled layers
+  rig layer remove <name|image> [--force] [--supervisor URL]
+                               Delete a pulled layer if no agent uses it.
+                               Refuses if a session uses it, or if the
+                               supervisor is down, unless --force.
   rig inspect <name>           Show layer or agent metadata
   rig stack <agent>            Print layer stack for an agent
   rig pull <image|ref>         Pull NAR + card (https://…/agents/name@tag or s3://…/name@tag) or layer flake-ref;
@@ -275,6 +285,13 @@ async function main(): Promise<void> {
           await realizePulledImage(result, join(kitDataDir(), "store"), {
             onTransfer: tui.update,
           });
+          const { openRigDb, recordPulledImage } = await import("./lib/local-images.ts");
+          const db = openRigDb(kitDataDir());
+          try {
+            recordPulledImage(db, result);
+          } finally {
+            db.close();
+          }
           tui.finish();
           console.log(
             result.storePath
@@ -383,6 +400,14 @@ async function main(): Promise<void> {
         }
         console.log(`  Claude settings → ${settingsPath}`);
       }
+      break;
+    }
+    case "agent": {
+      await handlePulled("agent", args);
+      break;
+    }
+    case "layer": {
+      await handlePulled("layer", args);
       break;
     }
     case "session": {
@@ -524,6 +549,98 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
     }
     default:
       console.error("usage: rig runtime start|restart|stop|status");
+      process.exit(1);
+  }
+}
+
+async function handlePulled(kind: "agent" | "layer", args: string[]): Promise<void> {
+  const { value: supervisor, rest: afterSupervisor } = takeFlag(
+    args,
+    "--supervisor",
+  );
+  if (supervisor) {
+    process.env.RIG_RUNTIME_URL = supervisor;
+    process.env.KIT_RUNTIME_URL = supervisor;
+  }
+  const force = afterSupervisor.includes("--force");
+  const rest = afterSupervisor.filter((a) => a !== "--force");
+  const [sub, ...more] = rest;
+  const { kitDataDir } = await import("../../runtime/src/session-fs.ts");
+  const {
+    openRigDb,
+    listLocalAgents,
+    listLocalLayers,
+    removeLocalAgent,
+    removeLocalLayer,
+  } = await import("./lib/local-images.ts");
+
+  switch (sub) {
+    case "list": {
+      const db = openRigDb(kitDataDir());
+      try {
+        if (kind === "agent") {
+          const agents = listLocalAgents(db);
+          if (agents.length === 0) {
+            console.log("No pulled agents.");
+            break;
+          }
+          console.log("Pulled agents:");
+          for (const agent of agents) {
+            const stack = agent.stack.length ? agent.stack.join(" ") : "(none)";
+            console.log(`  ${pad(agent.name)} ${agent.tag}  stack: ${stack}`);
+          }
+          break;
+        }
+        const layers = listLocalLayers(db);
+        if (layers.length === 0) {
+          console.log("No pulled layers.");
+          break;
+        }
+        console.log("Pulled layers:");
+        for (const layer of layers) {
+          const used = layer.usedBy.length ? layer.usedBy.join(" ") : "(none)";
+          console.log(`  ${pad(layer.name)} ${layer.tag}  used by: ${used}`);
+        }
+      } finally {
+        db.close();
+      }
+      break;
+    }
+    case "remove": {
+      const target = more[0];
+      if (!target || target.startsWith("--")) {
+        console.error(`error: ${kind} remove requires a name, name@tag, or image URL`);
+        process.exit(1);
+      }
+      const db = openRigDb(kitDataDir());
+      try {
+        const remove = kind === "agent" ? removeLocalAgent : removeLocalLayer;
+        const result = await remove(db, target, {
+          destStore: join(kitDataDir(), "store"),
+          force,
+          listSessions: force
+            ? undefined
+            : () => runtimeFromEnv().list(),
+        });
+        console.log(`removed ${result.image}`);
+        for (const name of result.dropped) {
+          console.log(`  dropped ${name}`);
+        }
+        for (const name of result.kept) {
+          console.log(`  kept ${name} (used by other images)`);
+        }
+      } catch (e) {
+        console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+        process.exit(1);
+      } finally {
+        db.close();
+      }
+      break;
+    }
+    default:
+      console.error(
+        `usage: rig ${kind} list|remove <name|image> [--force] [--supervisor URL]`,
+      );
       process.exit(1);
   }
 }

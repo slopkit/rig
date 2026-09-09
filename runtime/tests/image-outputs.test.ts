@@ -39,8 +39,12 @@ describe("outputsFromUnpackedImage", () => {
 describe("resolveImageOutputs", () => {
   test("realizes the card storePath from the binary cache", async () => {
     const destStore = join(tmpdir(), `kit-img-store-${process.pid}`);
+    const dataDir = join(tmpdir(), `kit-img-data-${process.pid}`);
+    const prevData = process.env.RIG_DATA_DIR;
+    process.env.RIG_DATA_DIR = dataDir;
     const realized = join(destStore, "nix", "store", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-root");
     rmSync(destStore, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
     mkdirSync(join(realized, "home", "agent"), { recursive: true });
     mkdirSync(join(realized, "bin"), { recursive: true });
     writeFileSync(join(realized, "home", "agent", "AGENTS.md"), "pulled\n");
@@ -74,5 +78,8 @@ describe("resolveImageOutputs", () => {
     expect(readFileSync(join(out.materialize, "AGENTS.md"), "utf8")).toBe("pulled\n");
 
     rmSync(destStore, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+    if (prevData === undefined) delete process.env.RIG_DATA_DIR;
+    else process.env.RIG_DATA_DIR = prevData;
   });
 });

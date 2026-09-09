@@ -48,11 +48,19 @@ export async function resolveImageOutputs(
   if (!pulled.storePath) {
     throw new Error(`card for ${pulled.image} has no storePath`);
   }
-  return realizePulledImage(pulled, storeRootDir(opts.storeRoot), {
+  const realized = await realizePulledImage(pulled, storeRootDir(opts.storeRoot), {
     copyFromCache: opts.copyFromCache,
     onTransfer: (state) => {
       runtimeLog(renderTransferLine(state));
       reportTransfer(state);
     },
   });
+  const { openRigDb, recordPulledImage } = await import("../../rig/src/lib/local-images.ts");
+  const db = openRigDb(kitDataDir());
+  try {
+    recordPulledImage(db, pulled);
+  } finally {
+    db.close();
+  }
+  return realized;
 }
