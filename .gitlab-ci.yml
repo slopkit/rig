@@ -56,14 +56,14 @@ publish-cli:
     - bun run compile:rig
     - |
       set -euo pipefail
-      interp="$(readelf -l dist/rig-linux-x64 | sed -n 's/.*\[Requesting program interpreter: \(.*\)\]/\1/p')"
-      case "$interp" in
-        /lib64/ld-linux-x86-64.so.2) ;;
-        *)
-          echo "ERROR: linux binary interpreter is not FHS: ${interp}"
-          exit 1
-          ;;
-      esac
+      bun -e '
+        import { LINUX_FHS_X64_INTERPRETER, linuxProgramInterpreter } from "./rig/src/lib/compile-rig.ts";
+        const interp = linuxProgramInterpreter("dist/rig-linux-x64");
+        if (interp !== LINUX_FHS_X64_INTERPRETER) {
+          console.error(`ERROR: linux binary interpreter is not FHS: ${interp}`);
+          process.exit(1);
+        }
+      '
     - |
       set -euo pipefail
       # Do not execute the portable FHS binary on NixOS (stub-ld / segfault).
