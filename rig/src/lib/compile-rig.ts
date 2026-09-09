@@ -1,10 +1,13 @@
 /**
  * Single-file `rig` executables for machines that are not NixOS.
  *
- * `bun build --compile` copies the host Bun runtime. On NixOS that runtime
- * is patchelf'd onto a /nix/store glibc loader, so the output only starts
- * there. Cross-compile with `--target` embeds the official Bun for that
- * platform, then we rewrite any leftover Nix PT_INTERP to the FHS path.
+ * `bun build --compile --bytecode --format=esm` copies the host Bun
+ * runtime and embeds a JSC bytecode cache so the published CLI skips
+ * parse on startup (`--bytecode` defaults to CommonJS, which rejects
+ * top-level await). On NixOS that runtime is patchelf'd onto a
+ * /nix/store glibc loader, so the output only starts there. Cross-compile
+ * with `--target` embeds the official Bun for that platform, then we
+ * rewrite any leftover Nix PT_INTERP to the FHS path.
  */
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -120,6 +123,32 @@ export function rewriteLinuxInterpreterToFhs(path: string): string | null {
   return next;
 }
 
+export function rigCompileBunArgv(opts: {
+  outfile: string;
+  bunTarget?: string;
+  version: string;
+  date: string;
+  sha: string;
+  entry?: string;
+}): string[] {
+  return [
+    "bun",
+    "build",
+    "--compile",
+    "--bytecode",
+    "--format=esm",
+    ...(opts.bunTarget ? [`--target=${opts.bunTarget}`] : []),
+    `--outfile=${opts.outfile}`,
+    `--define`,
+    `process.env.RIG_RELEASE_VERSION=${JSON.stringify(opts.version)}`,
+    `--define`,
+    `process.env.RIG_BUILD_DATE=${JSON.stringify(opts.date)}`,
+    `--define`,
+    `process.env.RIG_BUILD_SHA=${JSON.stringify(opts.sha)}`,
+    opts.entry ?? "./rig/src/index.ts",
+  ];
+}
+
 export function compileRigTarget(
   id: RigCompileId,
   outDir: string,
@@ -132,20 +161,13 @@ export function compileRigTarget(
   const nodePath = [bunModules, process.env.NODE_PATH].filter(Boolean).join(":");
   const build = resolveBuildInfo(cwd);
   const result = Bun.spawnSync(
-    [
-      "bun",
-      "build",
-      "--compile",
-      `--target=${spec.bunTarget}`,
-      `--outfile=${outfile}`,
-      `--define`,
-      `process.env.RIG_RELEASE_VERSION=${JSON.stringify(build.version)}`,
-      `--define`,
-      `process.env.RIG_BUILD_DATE=${JSON.stringify(build.date)}`,
-      `--define`,
-      `process.env.RIG_BUILD_SHA=${JSON.stringify(build.sha)}`,
-      "./rig/src/index.ts",
-    ],
+    rigCompileBunArgv({
+      outfile,
+      bunTarget: spec.bunTarget,
+      version: build.version,
+      date: build.date,
+      sha: build.sha,
+    }),
     {
       cwd,
       stdout: "pipe",

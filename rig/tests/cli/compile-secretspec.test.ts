@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { rigCompileBunArgv } from "../../src/lib/compile-rig.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
 const linuxGnu = process.platform === "linux" && process.arch === "x64";
@@ -14,13 +15,12 @@ describe("compiled rig secretspec NAPI", () => {
       // machine. Portable FHS output is covered by compile-portable.test.ts.
       const outfile = join(tmpdir(), `rig-napi-${process.pid}-${Date.now()}`);
       const build = Bun.spawnSync(
-        [
-          "bun",
-          "build",
-          "--compile",
-          `--outfile=${outfile}`,
-          join(ROOT, "rig/src/index.ts"),
-        ],
+        rigCompileBunArgv({
+          outfile,
+          version: "test",
+          date: "test",
+          sha: "test",
+        }),
         { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
       );
       expect(build.exitCode).toBe(0);

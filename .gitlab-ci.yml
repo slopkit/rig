@@ -129,7 +129,7 @@ publish-cli:
       # Do not execute the portable FHS binary on NixOS (stub-ld / segfault).
       # Host compile embeds the same secretspec addon the published targets use.
       hostbin="$(mktemp)"
-      bun build --compile --outfile="$hostbin" ./rig/src/index.ts
+      bun build --compile --bytecode --format=esm --outfile="$hostbin" ./rig/src/index.ts
       chmod +x "$hostbin"
       "$hostbin" help
       # `help` does not import secretspec. `publish` with no args does, and

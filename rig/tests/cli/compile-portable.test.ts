@@ -8,6 +8,7 @@ import {
   LINUX_FHS_X64_INTERPRETER,
   linuxProgramInterpreter,
   rewriteLinuxInterpreterToFhs,
+  rigCompileBunArgv,
 } from "../../src/lib/compile-rig.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
@@ -21,6 +22,21 @@ describe("compiled rig portability", () => {
       "darwin-arm64",
       "darwin-x64",
     ]);
+  });
+
+  test("compile embeds bytecode for faster CLI startup", () => {
+    const args = rigCompileBunArgv({
+      outfile: "/tmp/rig",
+      bunTarget: "bun-linux-x64-baseline",
+      version: "0.0.0",
+      date: "1970-01-01",
+      sha: "deadbeef",
+    });
+    expect(args).toContain("--compile");
+    expect(args).toContain("--bytecode");
+    expect(args).toContain("--format=esm");
+    expect(args).toContain("--target=bun-linux-x64-baseline");
+    expect(args).toContain("--outfile=/tmp/rig");
   });
 
   test.skipIf(!linuxGnu)("rewrites a Nix PT_INTERP to the FHS loader", () => {
