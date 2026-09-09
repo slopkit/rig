@@ -8,6 +8,7 @@
  */
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { resolveBuildInfo } from "./release-version.ts";
 
 export const LINUX_FHS_X64_INTERPRETER = "/lib64/ld-linux-x86-64.so.2";
 export const LINUX_FHS_ARM64_INTERPRETER = "/lib/ld-linux-aarch64.so.1";
@@ -129,6 +130,7 @@ export function compileRigTarget(
   const outfile = join(outDir, spec.file);
   const bunModules = join(cwd, "node_modules/.bun/node_modules");
   const nodePath = [bunModules, process.env.NODE_PATH].filter(Boolean).join(":");
+  const build = resolveBuildInfo(cwd);
   const result = Bun.spawnSync(
     [
       "bun",
@@ -136,6 +138,12 @@ export function compileRigTarget(
       "--compile",
       `--target=${spec.bunTarget}`,
       `--outfile=${outfile}`,
+      `--define`,
+      `process.env.RIG_RELEASE_VERSION=${JSON.stringify(build.version)}`,
+      `--define`,
+      `process.env.RIG_BUILD_DATE=${JSON.stringify(build.date)}`,
+      `--define`,
+      `process.env.RIG_BUILD_SHA=${JSON.stringify(build.sha)}`,
       "./rig/src/index.ts",
     ],
     {

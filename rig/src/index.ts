@@ -77,6 +77,7 @@ Usage:
                                Save a supervisor and make it current (kept in supervisors.json)
   rig supervisor switch [name] Switch the current supervisor; no name opens a TUI picker
   rig supervisor list          List saved supervisors (* = current)
+  rig version                  Print release version, build date, and commit
   rig help                     Show this help
 
 Runtime defaults (local): RIG_RUNTIME_URL=https://127.0.0.1:7443,
@@ -474,6 +475,13 @@ async function main(): Promise<void> {
       for (const path of removed) {
         console.log(`removed ${path}`);
       }
+      break;
+    }
+    case "version": {
+      const { formatVersion, resolveBuildInfo } = await import(
+        "./lib/release-version.ts"
+      );
+      console.log(formatVersion(resolveBuildInfo(root)));
       break;
     }
     case "help":

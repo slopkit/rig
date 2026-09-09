@@ -44,12 +44,72 @@ stages:
       bun --version
       bun install --frozen-lockfile
 
+# Patch bump on every default-branch pipeline. The follow-up commit uses
+# `[skip ci]` so it does not start another pipeline.
+set-version:
+  extends: .install_bun
+  tags:
+    - nix
+  stage: sync
+  script:
+    - bun run ./scripts/bump-version.ts patch
+    - |
+      set -euo pipefail
+      version="$(cat VERSION)"
+      printf 'RIG_RELEASE_VERSION=%s\n' "$version" > version.env
+      printf 'RIG_BUILD_DATE=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> version.env
+      printf 'RIG_BUILD_SHA=%s\n' "$CI_COMMIT_SHA" >> version.env
+      cat version.env
+  artifacts:
+    reports:
+      dotenv: version.env
+    paths:
+      - VERSION
+      - version.env
+      - package.json
+      - rig/package.json
+      - runtime/package.json
+      - client/package.json
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+commit-version:
+  stage: sync
+  tags:
+    - nix
+  needs:
+    - set-version
+  script:
+    - |
+      set -euo pipefail
+      token="${CI_PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
+      if [ -z "$token" ]; then
+        echo "ERROR: set CI_PUSH_TOKEN (or GITLAB_TOKEN) to push version bumps"
+        exit 1
+      fi
+      git checkout -B "$CI_DEFAULT_BRANCH" "$CI_COMMIT_SHA"
+      git add VERSION package.json rig/package.json runtime/package.json client/package.json
+      if git diff --cached --quiet; then
+        echo "version files already committed"
+        exit 0
+      fi
+      git config user.email "ci@${CI_SERVER_HOST}"
+      git config user.name "rig-ci"
+      git commit -m "chore(release): ${RIG_RELEASE_VERSION} [skip ci]"
+      git push \
+        "https://gitlab-ci-token:${token}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" \
+        "HEAD:${CI_DEFAULT_BRANCH}"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
 # Single-file `rig` for Agency CI (`RIG_CLI_URL` → generic package).
 publish-cli:
   extends: .install_bun
   tags:
     - nix
   stage: package
+  needs:
+    - set-version
   script:
     - bun install --frozen-lockfile --os '*' --cpu '*'
     - mkdir -p dist
@@ -92,8 +152,12 @@ publish-cli:
       ls -lh dist/rig-linux-x64 dist/rig-linux-arm64 dist/rig-darwin-arm64 dist/rig-darwin-x64
       # GitLab occasionally returns 500 mid-upload for the ~135MiB compiled binary.
       # nix-portable is fetched from GitHub by install.sh; do not upload it here.
+      tags=("${CI_COMMIT_SHORT_SHA}" latest)
+      if [ -n "${RIG_RELEASE_VERSION:-}" ]; then
+        tags+=("${RIG_RELEASE_VERSION}")
+      fi
       for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64; do
-        for tag in "${CI_COMMIT_SHORT_SHA}" latest; do
+        for tag in "${tags[@]}"; do
           url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
           echo "uploading ${bin} → ${tag}"
           curl --fail --show-error \
@@ -103,7 +167,7 @@ publish-cli:
             "$url"
         done
       done
-      for tag in "${CI_COMMIT_SHORT_SHA}" latest; do
+      for tag in "${tags[@]}"; do
         url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/install.sh"
         echo "uploading install.sh → ${tag}"
         curl --fail --show-error \
@@ -121,6 +185,8 @@ publish-npm:
   tags:
     - nix
   stage: package
+  needs:
+    - set-version
   before_script:
     - !reference [.install_bun, before_script]
     - |
@@ -184,11 +250,105 @@ publish-images:
 
 deploy:
   extends: .push:deploy
-  # Runtime image is built from this commit; do not wait on publish-images
-  # (full catalog push can take a long time and has blocked auth hotfixes).
-  needs: []
+  # Wait for the patch bump so the image embeds the same release version.
+  # Do not wait on publish-images (catalog push is slow).
+  needs:
+    - set-version
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   environment:
     name: production
     url: https://rig-runtime.slopkit.dev
+
+.release_manual:
+  extends: .install_bun
+  tags:
+    - nix
+  stage: package
+  needs: []
+  script:
+    - bun install --frozen-lockfile --os '*' --cpu '*'
+    - |
+      set -euo pipefail
+      token="${CI_PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
+      if [ -z "$token" ]; then
+        echo "ERROR: set CI_PUSH_TOKEN (or GITLAB_TOKEN) to tag a release"
+        exit 1
+      fi
+      git fetch origin "$CI_DEFAULT_BRANCH"
+      git checkout -B "$CI_DEFAULT_BRANCH" "origin/${CI_DEFAULT_BRANCH}"
+      bun run ./scripts/bump-version.ts "$RELEASE_BUMP"
+      export RIG_RELEASE_VERSION
+      RIG_RELEASE_VERSION="$(cat VERSION)"
+      git add VERSION package.json rig/package.json runtime/package.json client/package.json
+      git config user.email "ci@${CI_SERVER_HOST}"
+      git config user.name "rig-ci"
+      git commit -m "chore(release): ${RIG_RELEASE_VERSION} [skip ci]"
+      git tag "v${RIG_RELEASE_VERSION}"
+      export RIG_BUILD_DATE
+      RIG_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      export RIG_BUILD_SHA
+      RIG_BUILD_SHA="$(git rev-parse HEAD)"
+      bun run compile:rig
+      export RIG_PKG_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${RIG_RELEASE_VERSION}"
+      tags=("${CI_COMMIT_SHORT_SHA}" latest "${RIG_RELEASE_VERSION}")
+      for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64; do
+        for tag in "${tags[@]}"; do
+          url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
+          echo "uploading ${bin} → ${tag}"
+          curl --fail --show-error \
+            --retry 5 --retry-delay 5 --retry-all-errors \
+            --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+            --upload-file "dist/${bin}" \
+            "$url"
+        done
+      done
+      for tag in "${tags[@]}"; do
+        url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/install.sh"
+        echo "uploading install.sh → ${tag}"
+        curl --fail --show-error \
+          --retry 5 --retry-delay 5 --retry-all-errors \
+          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+          --upload-file install.sh \
+          "$url"
+      done
+      git push \
+        "https://gitlab-ci-token:${token}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" \
+        "HEAD:${CI_DEFAULT_BRANCH}" \
+        "v${RIG_RELEASE_VERSION}"
+      bun -e '
+        const v = process.env.RIG_RELEASE_VERSION;
+        const pkg = process.env.RIG_PKG_URL;
+        const files = ["install.sh", "rig-linux-x64", "rig-linux-arm64", "rig-darwin-arm64", "rig-darwin-x64"];
+        const body = {
+          name: v,
+          tag_name: `v${v}`,
+          description: `Rig ${v}`,
+          assets: {
+            links: files.map((name) => ({
+              name,
+              url: `${pkg}/${name}`,
+              link_type: name === "install.sh" ? "other" : "package",
+            })),
+          },
+        };
+        await Bun.write("/tmp/release.json", JSON.stringify(body));
+      '
+      curl --fail --show-error \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        --header "Content-Type: application/json" \
+        --data @/tmp/release.json \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+
+release-minor:
+  extends: .release_manual
+  variables:
+    RELEASE_BUMP: minor
+
+release-major:
+  extends: .release_manual
+  variables:
+    RELEASE_BUMP: major
