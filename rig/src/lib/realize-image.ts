@@ -55,31 +55,39 @@ export async function realizePulledImage(
     ...(pulled.materializeStorePath ? ["home"] : []),
   ];
   let state = createTransfer("pull", pulled.card.name || pulled.image, names);
-  const walk = opts.walkClosure ?? ((url, path) => walkRemoteClosure(url, path));
-  const units: { name: string; entries: NarinfoEntry[] }[] = [];
   for (const layer of layers) {
-    units.push({ name: layer.name, entries: await walk(pulled.cacheUrl, layer.storePath!) });
+    if (layer.sizeBytes) state = setUnit(state, layer.name, { sizeBytes: layer.sizeBytes });
   }
-  if (pulled.storePath) {
-    units.push({ name: "root", entries: await walk(pulled.cacheUrl, pulled.storePath) });
-  }
-  if (units.some((unit) => unit.entries.length > 0)) {
-    for (const unit of remainingIncremental(units, destStore, opts.destExists ?? existsSync)) {
-      state = setUnit(state, unit.name, { sizeBytes: unit.sizeBytes });
-    }
-  } else {
-    for (const layer of layers) {
-      if (layer.sizeBytes) state = setUnit(state, layer.name, { sizeBytes: layer.sizeBytes });
-    }
-    if (pulled.storePath && pulled.card.sizeBytes) {
-      state = setUnit(state, "root", { sizeBytes: pulled.card.sizeBytes });
-    }
+  if (pulled.storePath && pulled.card.sizeBytes) {
+    state = setUnit(state, "root", { sizeBytes: pulled.card.sizeBytes });
   }
   const apply = (name: string, patch: Parameters<typeof setUnit>[2]) => {
     state = setUnit(state, name, patch);
     opts.onTransfer?.(state);
   };
   opts.onTransfer?.(state);
+
+  const walk = opts.walkClosure ?? ((url, path) => walkRemoteClosure(url, path));
+  const refineSizes = (async () => {
+    const walked = await Promise.all([
+      ...layers.map(async (layer) => ({
+        name: layer.name,
+        entries: await walk(pulled.cacheUrl, layer.storePath!),
+      })),
+      ...(pulled.storePath
+        ? [
+            walk(pulled.cacheUrl, pulled.storePath).then((entries) => ({
+              name: "root",
+              entries,
+            })),
+          ]
+        : []),
+    ]);
+    if (!walked.some((unit) => unit.entries.length > 0)) return;
+    for (const unit of remainingIncremental(walked, destStore, opts.destExists ?? existsSync)) {
+      apply(unit.name, { sizeBytes: unit.sizeBytes });
+    }
+  })();
 
   const copyOne = async (name: string, storePath: string): Promise<string> => {
     apply(name, { status: "pushing" });
@@ -95,9 +103,10 @@ export async function realizePulledImage(
     return realized;
   };
 
-  await Promise.all(
-    layers.map((layer) => copyOne(layer.name, layer.storePath!)),
-  );
+  await Promise.all([
+    refineSizes,
+    Promise.all(layers.map((layer) => copyOne(layer.name, layer.storePath!))),
+  ]);
 
   if (!pulled.storePath) {
     return { root: destStore, materialize: destStore };

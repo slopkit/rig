@@ -53,6 +53,26 @@ function pulled(): PullResult {
 }
 
 describe("realizePulledImage", () => {
+  test("starts layer copies before a slow closure walk finishes", async () => {
+    let walked = false;
+    let copying = false;
+    await realizePulledImage(pulled(), "/data/store", {
+      walkClosure: async () => {
+        await Bun.sleep(40);
+        walked = true;
+        return [];
+      },
+      copyFromCache: async (_cache, _dest, storePath) => {
+        if (!copying) {
+          expect(walked).toBe(false);
+          copying = true;
+        }
+        return storePath;
+      },
+    });
+    expect(copying).toBe(true);
+  });
+
   test("copies layer store paths in parallel before the agent root", async () => {
     const inflight: string[] = [];
     let release!: () => void;
@@ -153,11 +173,12 @@ describe("realizePulledImage", () => {
       },
       destExists: (path) => path.includes("glibc"),
     });
-    expect(frames[0]?.units.map((unit) => ({ name: unit.name, sizeBytes: unit.sizeBytes }))).toEqual([
-      { name: "git", sizeBytes: 100 },
-      { name: "shell", sizeBytes: 80 },
-      { name: "root", sizeBytes: 50 },
-    ]);
+    const sizeOf = (name: string) =>
+      frames.find((frame) => frame.units.some((unit) => unit.name === name && unit.sizeBytes < 999))
+        ?.units.find((unit) => unit.name === name)?.sizeBytes;
+    expect(sizeOf("git")).toBe(100);
+    expect(sizeOf("shell")).toBe(80);
+    expect(sizeOf("root")).toBe(50);
   });
 
   test("forwards nix download bytes onto the pulling unit", async () => {

@@ -140,7 +140,7 @@ export async function walkRemoteClosure(
     const entry = parseNarinfo(text);
     if (!entry.hash) entry.hash = hash;
     out.push(entry);
-    for (const ref of entry.references) await visit(ref);
+    await Promise.all(entry.references.map((ref) => visit(ref)));
   };
   await visit(storePathHash(storePath));
   return out;

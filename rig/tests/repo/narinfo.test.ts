@@ -158,6 +158,44 @@ describe("walkRemoteClosure", () => {
     );
     expect(entries.reduce((n, e) => n + e.fileSize, 0)).toBe(500);
   });
+
+  test("fetches sibling references in parallel", async () => {
+    const left = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const right = "ffffffffffffffffffffffffffffffff";
+    let inflight = 0;
+    let maxInflight = 0;
+    const files = new Map([
+      [
+        `https://cache.test/cache/${GIT}.narinfo`,
+        narinfo({
+          hash: GIT,
+          name: "git-root",
+          fileSize: 10,
+          refs: [`${left}-left`, `${right}-right`],
+        }),
+      ],
+      [
+        `https://cache.test/cache/${left}.narinfo`,
+        narinfo({ hash: left, name: "left", fileSize: 1 }),
+      ],
+      [
+        `https://cache.test/cache/${right}.narinfo`,
+        narinfo({ hash: right, name: "right", fileSize: 1 }),
+      ],
+    ]);
+    await walkRemoteClosure(
+      "https://cache.test/cache",
+      `/nix/store/${GIT}-git-root`,
+      async (url) => {
+        inflight++;
+        maxInflight = Math.max(maxInflight, inflight);
+        await Bun.sleep(20);
+        inflight--;
+        return files.get(url) ?? null;
+      },
+    );
+    expect(maxInflight).toBeGreaterThan(1);
+  });
 });
 
 describe("storePathHash", () => {
