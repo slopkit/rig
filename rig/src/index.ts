@@ -451,6 +451,31 @@ async function main(): Promise<void> {
       await handleRuntime(root, args);
       break;
     }
+    case "nuke": {
+      if (!args.includes("--confirm")) {
+        console.error("error: rig nuke requires --confirm");
+        process.exit(1);
+      }
+      try {
+        const { stopBackgroundRuntime } = await import("./lib/serve.ts");
+        await stopBackgroundRuntime();
+      } catch {
+        /* runtime may already be down */
+      }
+      const { collectNukePaths, nukeLocal } = await import("./lib/nuke.ts");
+      const removed = nukeLocal({
+        confirm: true,
+        paths: collectNukePaths(process.env),
+      });
+      if (removed.length === 0) {
+        console.log("nothing to remove");
+        break;
+      }
+      for (const path of removed) {
+        console.log(`removed ${path}`);
+      }
+      break;
+    }
     case "help":
     case "-h":
     case "--help":
