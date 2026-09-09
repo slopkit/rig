@@ -181,4 +181,15 @@ rig_link_nix_portable_bwrap "$4" "$5"`,
     expect(`${run.stdout}`).toContain("nix-portable bwrap");
     expect(existsSync(dest)).toBe(true);
   });
+
+  test("warns when AppArmor restricts unprivileged userns", () => {
+    const flag = join(tmpdir(), `rig-apparmor-${process.pid}`);
+    writeFileSync(flag, "1\n");
+    const run = sourced('rig_warn_apparmor_bwrap "$2"', [flag]);
+    expect(run.status).toBe(0);
+    expect(run.file).toContain("AppArmor");
+    expect(run.file).toContain("apparmor_restrict_unprivileged_userns=0");
+    writeFileSync(flag, "0\n");
+    expect(sourced('rig_warn_apparmor_bwrap "$2"', [flag]).file).toBe("");
+  });
 });

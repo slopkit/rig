@@ -2,7 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import type { SessionRecord } from "./backends/types.ts";
-import { bwrapEnterArgs } from "./bwrap.ts";
+import { bwrapEnterArgs, formatBwrapSpawnHint } from "./bwrap.ts";
 import { runtimeLog } from "./log.ts";
 import {
   getSessionLogStore,
@@ -233,8 +233,11 @@ export async function startSessionServices(
       });
       pids.add(child.pid);
       child.unref();
+      let stderrText = "";
       void pumpProcessStream(child.stdout, session.id, "stdout", logs);
-      void pumpProcessStream(child.stderr, session.id, "stderr", logs);
+      void pumpProcessStream(child.stderr, session.id, "stderr", logs, (text) => {
+        stderrText += text;
+      });
       void child.exited.then((code) => {
         if (code !== 0) {
           console.error(
@@ -244,10 +247,19 @@ export async function startSessionServices(
         pids.delete(child.pid);
       });
       if (service.ready?.tcp) {
-        await waitTcpReady(
-          service.ready.tcp,
-          service.ready.timeoutMs ?? 60_000,
-        );
+        const timeoutMs = service.ready.timeoutMs ?? 60_000;
+        const outcome = await Promise.race([
+          child.exited.then((code) => ({ kind: "exit" as const, code })),
+          waitTcpReady(service.ready.tcp, timeoutMs).then(() => ({
+            kind: "ready" as const,
+          })),
+        ]);
+        if (outcome.kind === "exit") {
+          await Bun.sleep(50);
+          throw new Error(
+            `service '${name}' exited with code ${outcome.code}${formatBwrapSpawnHint(stderrText)}`,
+          );
+        }
       }
     }
   } catch (error) {
@@ -262,25 +274,28 @@ async function pumpProcessStream(
   sessionId: string,
   channel: ProcessChannel,
   logs: SessionLogStore,
+  onText?: (text: string) => void,
 ): Promise<void> {
   if (!stream) return;
   const reader = stream.getReader();
   const decoder = new TextDecoder();
+  const emit = (text: string) => {
+    if (!text) return;
+    onText?.(text);
+    logs.append(sessionId, {
+      stream: "process",
+      channel,
+      text,
+    });
+  };
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       if (!value?.byteLength) continue;
-      logs.append(sessionId, {
-        stream: "process",
-        channel,
-        text: decoder.decode(value, { stream: true }),
-      });
+      emit(decoder.decode(value, { stream: true }));
     }
-    const rest = decoder.decode();
-    if (rest) {
-      logs.append(sessionId, { stream: "process", channel, text: rest });
-    }
+    emit(decoder.decode());
   } catch {
     /* process exited / stream closed */
   }

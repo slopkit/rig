@@ -99,16 +99,32 @@ export function bumpReleaseVersion(root: string, kind: VersionBump): string {
   return next;
 }
 
+function bakedReleaseVersion(): string | undefined {
+  // Literal `process.env.RIG_*` so `bun build --define` can inline CI values
+  // into compiled binaries. Aliasing onto `env` leaves define a no-op.
+  return process.env.RIG_RELEASE_VERSION;
+}
+
+function bakedBuildDate(): string | undefined {
+  return process.env.RIG_BUILD_DATE;
+}
+
+function bakedBuildSha(): string | undefined {
+  return process.env.RIG_BUILD_SHA;
+}
+
 export function gitBuildMeta(
   cwd: string,
   env: NodeJS.ProcessEnv = process.env,
 ): { date: string; sha: string } {
   const sha =
+    bakedBuildSha() ||
     env.RIG_BUILD_SHA ||
     env.CI_COMMIT_SHA ||
     git(cwd, ["rev-parse", "HEAD"]) ||
     "dirty";
   const date =
+    bakedBuildDate() ||
     env.RIG_BUILD_DATE ||
     git(cwd, ["show", "-s", "--format=%cI", "HEAD"]) ||
     new Date().toISOString();
@@ -126,7 +142,10 @@ export function resolveBuildInfo(
   root: string,
   env: NodeJS.ProcessEnv = process.env,
 ): BuildInfo {
-  const version = env.RIG_RELEASE_VERSION || currentReleaseVersion(root);
+  const version =
+    bakedReleaseVersion() ||
+    env.RIG_RELEASE_VERSION ||
+    currentReleaseVersion(root);
   const meta = gitBuildMeta(root, env);
   return { version, ...meta };
 }

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bwrapEnterArgs,
+  formatBwrapSpawnHint,
   hostCommandOverlay,
   hostResolverBinds,
   resolveBwrap,
@@ -274,6 +275,13 @@ describe("bwrapEnterArgs", () => {
         exists: (p) => p === bundled,
       }),
     ).toBe(bundled);
+  });
+
+  test("formatBwrapSpawnHint names Ubuntu AppArmor uid-map denials", () => {
+    expect(formatBwrapSpawnHint("bwrap: setting up uid map: Permission denied")).toMatch(
+      /apparmor_restrict_unprivileged_userns/,
+    );
+    expect(formatBwrapSpawnHint("flue: missing FLUE_DATABASE_URL")).toBe("");
   });
 
   test("integration: enters a generated root with home content and script", () => {

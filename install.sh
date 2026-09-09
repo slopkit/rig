@@ -103,6 +103,19 @@ rig_link_nix_portable_bwrap() {
   fi
 }
 
+# Ubuntu 24.04+ AppArmor blocks unprivileged user namespaces unless this is 0.
+rig_warn_apparmor_bwrap() {
+  local f="${1:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
+  if [ ! -r "$f" ]; then
+    return 0
+  fi
+  if [ "$(cat "$f")" != 1 ]; then
+    return 0
+  fi
+  echo "rig: AppArmor blocks unprivileged bwrap (Ubuntu 24.04+)."
+  echo "     Sessions need: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
+}
+
 if [ "${RIG_INSTALL_SOURCED:-}" = 1 ]; then
   return 0
 fi
@@ -199,6 +212,7 @@ if command -v nix >/dev/null 2>&1; then
 elif [ -x "$NIX_DEST" ]; then
   rig_link_nix_portable_bwrap "$NIX_DEST"
 fi
+rig_warn_apparmor_bwrap
 
 case ":${PATH}:" in
   *":${dir}:"*) ;;

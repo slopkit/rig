@@ -25,6 +25,20 @@ describe("compiled rig secretspec NAPI", () => {
       );
       expect(build.exitCode).toBe(0);
       chmodSync(outfile, 0o755);
+      const env = { ...process.env };
+      delete env.RIG_RELEASE_VERSION;
+      delete env.RIG_BUILD_DATE;
+      delete env.RIG_BUILD_SHA;
+      delete env.CI_COMMIT_SHA;
+      const version = Bun.spawnSync([outfile, "version"], {
+        cwd: tmpdir(),
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(version.stdout.toString().trim()).toBe(
+        ["version: test", "built: test", "commit: test"].join("\n"),
+      );
       const run = Bun.spawnSync([outfile, "publish"], {
         cwd: ROOT,
         stdout: "pipe",

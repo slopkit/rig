@@ -112,6 +112,15 @@ export function resolveBwrap(deps: BwrapResolveDeps = {}): string {
   );
 }
 
+/** Hint when nix-portable bwrap cannot create a user namespace (Ubuntu 24.04 AppArmor). */
+export function formatBwrapSpawnHint(stderr: string): string {
+  if (!/setting up uid map: Permission denied/i.test(stderr)) return "";
+  return (
+    " AppArmor is blocking unprivileged user namespaces (Ubuntu 24.04+). " +
+    "Run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
+  );
+}
+
 export function bwrapEnterArgs(opts: {
   rootStorePath: string;
   homeDir: string;

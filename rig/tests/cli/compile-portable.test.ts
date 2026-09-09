@@ -37,6 +37,9 @@ describe("compiled rig portability", () => {
     expect(args).toContain("--format=esm");
     expect(args).toContain("--target=bun-linux-x64-baseline");
     expect(args).toContain("--outfile=/tmp/rig");
+    expect(args).toContain(`process.env.RIG_RELEASE_VERSION=${JSON.stringify("0.0.0")}`);
+    expect(args).toContain(`process.env.RIG_BUILD_DATE=${JSON.stringify("1970-01-01")}`);
+    expect(args).toContain(`process.env.RIG_BUILD_SHA=${JSON.stringify("deadbeef")}`);
   });
 
   test.skipIf(!linuxGnu)("rewrites a Nix PT_INTERP to the FHS loader", () => {
