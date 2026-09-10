@@ -6,6 +6,7 @@ import {
   getAttachInfo,
   getSessionById,
   getSessionByName,
+  getShellInfo,
   listSessions,
   postAcp,
   resumeSession,
@@ -30,6 +31,9 @@ export function sessionRoutes(deps: RuntimeDeps) {
     )
     .get("/sessions/:id/attach", ({ params, request, set }) =>
       getAttachInfo(deps.store, params.id, new URL(request.url).origin, set),
+    )
+    .get("/sessions/:id/shell", ({ params, request, set }) =>
+      getShellInfo(deps.store, params.id, new URL(request.url).origin, set),
     )
     .post("/sessions/:id/acp", async ({ params, body, set }) =>
       postAcp(deps.store, deps.acp, params.id, body, set),

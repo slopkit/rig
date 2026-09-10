@@ -5,6 +5,7 @@ import {
   createSession,
   getAttachInfo,
   getSessionByName,
+  getShellInfo,
   listSessions,
   postAcp,
   resumeSession,
@@ -64,6 +65,16 @@ describe("handlers/sessions", () => {
     }) as { live: boolean; sessionId: string; status: string };
     expect(info.live).toBe(true);
     expect(info.sessionId).toBe(created.id);
+    expect(
+      (getAttachInfo(store, "attach-me", "https://runtime.test", {
+        status: 200,
+      }) as { websocketPath: string }).websocketPath,
+    ).toBe(`/v1/sessions/${created.id}/attach/ws`);
+    expect(
+      (getShellInfo(store, "attach-me", "https://runtime.test", {
+        status: 200,
+      }) as { websocketPath: string }).websocketPath,
+    ).toBe(`/v1/sessions/${created.id}/shell/ws`);
   });
 
   test("authorizeAttachUpgrade refuses suspended sessions", async () => {

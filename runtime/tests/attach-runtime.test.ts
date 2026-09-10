@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   chmodSync,
   mkdirSync,
@@ -10,14 +10,45 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  closeAttachPty,
   createAttachSink,
   openAttachPty,
+  openShellPty,
   resolveAttachRuntime,
   resolveAttachShell,
   writeAttachPty,
+  writeShellPty,
 } from "../src/attach.ts";
 import { encodeAttachResize } from "../src/attach-resize.ts";
 import type { SessionRecord } from "../src/backends/types.ts";
+import { getSessionLogStore } from "../src/session-logs.ts";
+import {
+  startSessionServices,
+  stopSessionServices,
+  sessionHasAgentProcess,
+} from "../src/session-services.ts";
+
+function mockAttachWs(id: string) {
+  const chunks: string[] = [];
+  let closed: { code?: number; reason?: string } | undefined;
+  let resolveClosed!: () => void;
+  const done = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
+  });
+  const ws = {
+    data: { id },
+    send(data: string | ArrayBuffer | Uint8Array) {
+      chunks.push(
+        typeof data === "string" ? data : Buffer.from(data).toString("utf8"),
+      );
+    },
+    close(code?: number, reason?: string) {
+      closed = { code, reason };
+      resolveClosed();
+    },
+  };
+  return { ws, chunks, closed: () => closed, done };
+}
 
 describe("createAttachSink", () => {
   test("coalesces many PTY writes into one websocket send", async () => {
@@ -64,6 +95,258 @@ describe("createAttachSink", () => {
     expect(sent).toHaveLength(1);
     expect(Buffer.isBuffer(sent[0])).toBe(true);
     expect(sent[0]!.toString()).toBe("[rig-runtime] pty ready\r\n");
+  });
+});
+
+describe("attach to agent process", () => {
+  test("refuses attach when the session has no agent process", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kit-attach-no-agent-"));
+    const stub = join(root, "stub-shell");
+    writeFileSync(stub, "#!/bin/sh\nread _\nexit 0\n");
+    chmodSync(stub, 0o755);
+    const previousShell = process.env.RIG_ATTACH_SHELL;
+    const previousKitShell = process.env.KIT_ATTACH_SHELL;
+    process.env.RIG_ATTACH_SHELL = stub;
+    delete process.env.KIT_ATTACH_SHELL;
+    try {
+      const { ws, chunks, closed, done } = mockAttachWs("attach-no-agent");
+      const session: SessionRecord = {
+        id: "session-no-agent",
+        agent: "test-agent",
+        backend: "nix",
+        status: "running",
+        createdAt: new Date().toISOString(),
+      };
+
+      await openAttachPty(ws, session);
+      await Promise.race([
+        done,
+        Bun.sleep(500).then(() => undefined),
+      ]);
+
+      const output = chunks.join("");
+      expect(output).toContain("no agent process");
+      expect(output).not.toContain("shell=");
+      expect(closed()?.code).toBe(1008);
+      closeAttachPty(ws);
+    } finally {
+      if (previousShell === undefined) delete process.env.RIG_ATTACH_SHELL;
+      else process.env.RIG_ATTACH_SHELL = previousShell;
+      if (previousKitShell === undefined) delete process.env.KIT_ATTACH_SHELL;
+      else process.env.KIT_ATTACH_SHELL = previousKitShell;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("replays agent process logs instead of a shell", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kit-attach-logs-"));
+    const homeDir = join(root, "home");
+    mkdirSync(homeDir, { recursive: true });
+    writeFileSync(
+      join(homeDir, "services.json"),
+      JSON.stringify({
+        services: {
+          flue: { command: ["flue-agent-server"] },
+        },
+      }),
+    );
+    const session: SessionRecord = {
+      id: `session-logs-${process.pid}-${Date.now()}`,
+      agent: "test-agent",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      fs: {
+        rootStorePath: "/",
+        homeDir,
+        workdirHostPath: join(root, "work"),
+      },
+    };
+    mkdirSync(session.fs!.workdirHostPath, { recursive: true });
+    const fakeBwrap = join(root, "bwrap");
+    writeFileSync(fakeBwrap, "#!/bin/sh\nexit 0\n");
+    chmodSync(fakeBwrap, 0o755);
+    const previousBwrap = process.env.KIT_BWRAP;
+    const previousRigBwrap = process.env.RIG_BWRAP;
+    process.env.KIT_BWRAP = fakeBwrap;
+    process.env.RIG_BWRAP = fakeBwrap;
+    const child = Bun.spawn(["sh", "-c", "printf 'AGENT_LOG\\n'; exec sleep 60"], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() => child) as typeof Bun.spawn,
+    );
+    try {
+      await startSessionServices(session);
+      const logs = getSessionLogStore();
+      const started = Date.now();
+      while (!logs.backlog(session.id, "process").some((f) => f.text.includes("AGENT_LOG"))) {
+        if (Date.now() - started > 2000) {
+          throw new Error("process log never arrived");
+        }
+        await Bun.sleep(10);
+      }
+
+      const { ws, chunks } = mockAttachWs("attach-logs");
+      await openAttachPty(ws, session);
+      await Bun.sleep(40);
+      const output = chunks.join("");
+      expect(output).toContain("AGENT_LOG");
+      expect(output).not.toContain("shell=");
+      closeAttachPty(ws);
+    } finally {
+      spawn.mockRestore();
+      await stopSessionServices(session);
+      try {
+        child.kill();
+      } catch {
+        /* */
+      }
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      if (previousRigBwrap === undefined) delete process.env.RIG_BWRAP;
+      else process.env.RIG_BWRAP = previousRigBwrap;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("forwards attach stdin to the agent process", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kit-attach-stdin-"));
+    const homeDir = join(root, "home");
+    mkdirSync(homeDir, { recursive: true });
+    writeFileSync(
+      join(homeDir, "services.json"),
+      JSON.stringify({
+        services: {
+          flue: { command: ["flue-agent-server"] },
+        },
+      }),
+    );
+    const session: SessionRecord = {
+      id: `session-stdin-${process.pid}-${Date.now()}`,
+      agent: "test-agent",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      fs: {
+        rootStorePath: "/",
+        homeDir,
+        workdirHostPath: join(root, "work"),
+      },
+    };
+    mkdirSync(session.fs!.workdirHostPath, { recursive: true });
+    const fakeBwrap = join(root, "bwrap");
+    writeFileSync(fakeBwrap, "#!/bin/sh\nexit 0\n");
+    chmodSync(fakeBwrap, 0o755);
+    const previousBwrap = process.env.KIT_BWRAP;
+    const previousRigBwrap = process.env.RIG_BWRAP;
+    process.env.KIT_BWRAP = fakeBwrap;
+    process.env.RIG_BWRAP = fakeBwrap;
+    const child = Bun.spawn(
+      ["sh", "-c", "IFS= read -r line; printf 'GOT:%s\\n' \"$line\"; exec sleep 60"],
+      { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+    );
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() => child) as typeof Bun.spawn,
+    );
+    try {
+      await startSessionServices(session);
+      const { ws, chunks } = mockAttachWs("attach-stdin");
+      await openAttachPty(ws, session);
+      writeAttachPty(ws, "hello\n");
+      const started = Date.now();
+      while (!chunks.join("").includes("GOT:hello")) {
+        if (Date.now() - started > 2000) {
+          throw new Error(`stdin never reached agent: ${chunks.join("")}`);
+        }
+        await Bun.sleep(10);
+      }
+      expect(chunks.join("")).toContain("GOT:hello");
+      closeAttachPty(ws);
+    } finally {
+      spawn.mockRestore();
+      await stopSessionServices(session);
+      try {
+        child.kill();
+      } catch {
+        /* */
+      }
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      if (previousRigBwrap === undefined) delete process.env.RIG_BWRAP;
+      else process.env.RIG_BWRAP = previousRigBwrap;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("closing attach does not kill the agent process", async () => {
+    const root = mkdtempSync(join(tmpdir(), "kit-attach-keep-"));
+    const homeDir = join(root, "home");
+    mkdirSync(homeDir, { recursive: true });
+    writeFileSync(
+      join(homeDir, "services.json"),
+      JSON.stringify({
+        services: {
+          flue: { command: ["flue-agent-server"] },
+        },
+      }),
+    );
+    const session: SessionRecord = {
+      id: `session-keep-${process.pid}-${Date.now()}`,
+      agent: "test-agent",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      fs: {
+        rootStorePath: "/",
+        homeDir,
+        workdirHostPath: join(root, "work"),
+      },
+    };
+    mkdirSync(session.fs!.workdirHostPath, { recursive: true });
+    const fakeBwrap = join(root, "bwrap");
+    writeFileSync(fakeBwrap, "#!/bin/sh\nexit 0\n");
+    chmodSync(fakeBwrap, 0o755);
+    const previousBwrap = process.env.KIT_BWRAP;
+    const previousRigBwrap = process.env.RIG_BWRAP;
+    process.env.KIT_BWRAP = fakeBwrap;
+    process.env.RIG_BWRAP = fakeBwrap;
+    const child = Bun.spawn(["sh", "-c", "exec sleep 60"], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() => child) as typeof Bun.spawn,
+    );
+    try {
+      await startSessionServices(session);
+      const { ws } = mockAttachWs("attach-keep");
+      await openAttachPty(ws, session);
+      closeAttachPty(ws);
+      expect(sessionHasAgentProcess(session.id)).toBe(true);
+      let exited = false;
+      void child.exited.then(() => {
+        exited = true;
+      });
+      await Bun.sleep(50);
+      expect(exited).toBe(false);
+    } finally {
+      spawn.mockRestore();
+      await stopSessionServices(session);
+      try {
+        child.kill();
+      } catch {
+        /* */
+      }
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      if (previousRigBwrap === undefined) delete process.env.RIG_BWRAP;
+      else process.env.RIG_BWRAP = previousRigBwrap;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 
@@ -137,11 +420,17 @@ describe("resolveAttachRuntime", () => {
     const fakeBwrap = join(binDir, "bwrap");
     writeFileSync(
       fakeBwrap,
-      `#!/bin/bash
+      `#!/bin/sh
 set -euo pipefail
-[[ "$SHELL" == "$KIT_EXPECTED_SHELL" ]]
-[[ "$*" == *"--bind $KIT_TEST_HOME /home/agent"* ]]
-[[ "$*" == *"--bind $KIT_TEST_WORKDIR /home/agent/workdir"* ]]
+[ "$SHELL" = "$KIT_EXPECTED_SHELL" ]
+case "$*" in
+  *"--bind $KIT_TEST_HOME /home/agent"*) ;;
+  *) exit 1 ;;
+esac
+case "$*" in
+  *"--bind $KIT_TEST_WORKDIR /home/agent/workdir"*) ;;
+  *) exit 1 ;;
+esac
 test -f "$KIT_TEST_HOME/stack.json"
 IFS= read -r _
 printf '/home/agent\\n/home/agent/workdir\\n'
@@ -187,8 +476,8 @@ printf '/home/agent\\n/home/agent/workdir\\n'
         fs: { rootStorePath: "/", homeDir, workdirHostPath },
       };
 
-      await openAttachPty(ws, session, root);
-      writeAttachPty(
+      await openShellPty(ws, session, root);
+      writeShellPty(
         ws,
         "echo $HOME; pwd; test -f $HOME/stack.json; exit\n",
       );
@@ -269,7 +558,7 @@ exit 1
         fs: { rootStorePath: "/", homeDir, workdirHostPath },
       };
 
-      await openAttachPty(ws, session, root);
+      await openShellPty(ws, session, root);
       await Promise.race([
         closed,
         Bun.sleep(5000).then(() => {
@@ -337,8 +626,8 @@ exit 0
         createdAt: new Date().toISOString(),
       };
 
-      await openAttachPty(ws, session, root);
-      writeAttachPty(ws, "hello\n");
+      await openShellPty(ws, session, root);
+      writeShellPty(ws, "hello\n");
       await Promise.race([
         closed,
         Bun.sleep(5000).then(() => {
@@ -407,8 +696,8 @@ exit 0
         createdAt: new Date().toISOString(),
       };
 
-      writeAttachPty(ws, encodeAttachResize({ cols: 100, rows: 30 }));
-      await openAttachPty(ws, session, root);
+      writeShellPty(ws, encodeAttachResize({ cols: 100, rows: 30 }));
+      await openShellPty(ws, session, root);
       await Promise.race([
         closed,
         Bun.sleep(5000).then(() => {
@@ -478,7 +767,7 @@ exit 0
         createdAt: new Date().toISOString(),
       };
 
-      await openAttachPty(ws, session, root);
+      await openShellPty(ws, session, root);
       const started = Date.now();
       while (!chunks.join("").includes("[rig-runtime] pty ready")) {
         if (Date.now() - started > 2000) {
@@ -486,11 +775,11 @@ exit 0
         }
         await Bun.sleep(10);
       }
-      writeAttachPty(
+      writeShellPty(
         ws,
         new TextEncoder().encode('{"type":"resize","cols":132,"rows":43}'),
       );
-      writeAttachPty(ws, "\n");
+      writeShellPty(ws, "\n");
       await Promise.race([
         closed,
         Bun.sleep(5000).then(() => {

@@ -38,4 +38,10 @@ describe("CLI parseArgs", () => {
       expect(result.stderr).not.toContain("hint: run in a TTY");
     });
   }
+
+  test("attach rejects --script (that flag belongs to rig shell)", () => {
+    const result = runRig("attach", "s1", "--script", "echo hi");
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("Unknown option '--script'");
+  });
 });

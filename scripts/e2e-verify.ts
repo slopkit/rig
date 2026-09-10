@@ -202,7 +202,7 @@ async function main(): Promise<void> {
       "bun",
       "run",
       "./rig/src/index.ts",
-      "attach",
+      "shell",
       "e2e-demo",
       "--supervisor",
       `https://127.0.0.1:${PORT}`,
@@ -213,7 +213,7 @@ async function main(): Promise<void> {
   );
   const attachOut = await new Response(attach.stdout).text();
   await attach.exited;
-  check("attach PTY", attach.exitCode === 0 && attachOut.includes("E2E_ATTACH_OK"), attachOut.slice(-200));
+  check("shell PTY", attach.exitCode === 0 && attachOut.includes("E2E_ATTACH_OK"), attachOut.slice(-200));
 
   const sus = Bun.spawn(
     ["bun", "run", "./rig/src/index.ts", "session", "suspend", "e2e-demo"],

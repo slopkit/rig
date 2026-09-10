@@ -91,7 +91,7 @@ bun run rig -- session list
 bun run rig -- shell deepwriter
 # inside: opencode --version && git --version
 
-# Attach opens a PTY in the same session root (not host checkout PATH):
+# Attach maps stdin/stdout to the agent process (logs for HTTP harnesses):
 bun run rig -- attach deepwriter
 
 # optional: start supervisor (background by default; --foreground to attach)
@@ -99,7 +99,7 @@ bun run rig -- runtime start
 # bun run rig -- runtime start --foreground
 ```
 
-Session shell and attach require **bubblewrap** on the host (`rig shell` / attach run `bwrap` outside the session). `devenv shell` / direnv puts `bwrap` on PATH and sets `RIG_BWRAP`. Override with `RIG_BWRAP=/path/to/bwrap`.
+Session shell requires **bubblewrap** on the host (`rig shell` runs `bwrap` on the supervisor). `devenv shell` / direnv puts `bwrap` on PATH and sets `RIG_BWRAP`. Override with `RIG_BWRAP=/path/to/bwrap`.
 
 Restart a stale background supervisor:
 

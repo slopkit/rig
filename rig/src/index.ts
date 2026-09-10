@@ -65,9 +65,9 @@ Usage:
   rig session list [--supervisor URL]
   rig session get <name|id> [--supervisor URL]
   rig session suspend|resume <name|id> [--supervisor URL]
-  rig attach <name|id> [--script 'cmd;…'] [--supervisor URL]
-                               Attach to session PTY over WSS (interactive TTY)
-  rig shell <name|id> [--supervisor URL]
+  rig attach <name|id> [--supervisor URL]
+                               Attach to the agent process (logs for HTTP harnesses)
+  rig shell <name|id> [--script 'cmd;…'] [--supervisor URL]
                                Attach to the session shell; the supervisor runs bwrap
   rig secrets <agent>          secretspec check for an agent manifest
   rig runtime start [--port N] [--foreground|-f]
@@ -202,8 +202,10 @@ async function main(): Promise<void> {
     case "shell": {
       const { values, positionals } = cliArgs(args, {
         supervisor: { type: "string" },
+        script: { type: "string" },
       });
       const supervisor = values.supervisor;
+      const scriptFlag = values.script;
       const id = positionals[0];
       if (!id || id.startsWith("--")) {
         console.error("error: rig shell requires a session name or id");
@@ -220,12 +222,20 @@ async function main(): Promise<void> {
       }
       const { attachSession } = await import("./lib/attach.ts");
       try {
-        if (!process.stdin.isTTY) {
-          const info = await runtimeFromEnv().attachInfo(id);
+        if (scriptFlag) {
+          const lines = scriptFlag.split(";").map((s) => s.trim()).filter(Boolean);
+          const { output } = await attachSession(id, {
+            surface: "shell",
+            scriptLines: [...lines, "exit"],
+            timeoutMs: 15000,
+          });
+          process.stdout.write(output);
+        } else if (!process.stdin.isTTY) {
+          const info = await runtimeFromEnv().shellInfo(id);
           console.log(JSON.stringify(info, null, 2));
           console.error("hint: run in a TTY to attach the session shell");
         } else {
-          await attachSession(id);
+          await attachSession(id, { surface: "shell" });
         }
       } catch (e) {
         console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
@@ -477,10 +487,8 @@ async function main(): Promise<void> {
     case "attach": {
       const { values, positionals } = cliArgs(args, {
         supervisor: { type: "string" },
-        script: { type: "string" },
       });
       const supervisor = values.supervisor;
-      const scriptFlag = values.script;
       const target = positionals[0];
       if (!target || target.startsWith("--")) {
         console.error("error: attach requires a session name or id");
@@ -491,19 +499,17 @@ async function main(): Promise<void> {
         process.env.KIT_RUNTIME_URL = supervisor;
       }
       const { attachSession } = await import("./lib/attach.ts");
-      if (scriptFlag) {
-        const lines = scriptFlag.split(";").map((s) => s.trim()).filter(Boolean);
-        const { output } = await attachSession(target, {
-          scriptLines: [...lines, "exit"],
-          timeoutMs: 15000,
-        });
-        process.stdout.write(output);
-      } else if (!process.stdin.isTTY) {
-        const info = await runtimeFromEnv().attachInfo(target);
-        console.log(JSON.stringify(info, null, 2));
-        console.error("hint: run in a TTY for interactive attach, or pass --script 'printf hi'");
-      } else {
-        await attachSession(target);
+      try {
+        if (!process.stdin.isTTY) {
+          const info = await runtimeFromEnv().attachInfo(target);
+          console.log(JSON.stringify(info, null, 2));
+          console.error("hint: run in a TTY for interactive attach");
+        } else {
+          await attachSession(target);
+        }
+      } catch (e) {
+        console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+        process.exit(1);
       }
       break;
     }

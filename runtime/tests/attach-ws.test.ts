@@ -13,7 +13,7 @@ const KEY = join(DIR, "key.pem");
 const TOKEN = "attach-ws-token";
 const PORT = 18443 + (process.pid % 500);
 
-describe("attach websocket", () => {
+describe("shell websocket", () => {
   test("enters the session filesystem for a nix session over wss", async () => {
     mkdirSync(DIR, { recursive: true });
     const homeDir = join(DIR, "home");
@@ -26,11 +26,20 @@ describe("attach websocket", () => {
     const fakeBwrap = join(binDir, "bwrap");
     writeFileSync(
       fakeBwrap,
-      `#!/bin/bash
+      `#!/bin/sh
 set -euo pipefail
-[[ "$*" == *"--ro-bind / /"* ]]
-[[ "$*" == *"--bind $KIT_TEST_HOME /home/agent"* ]]
-[[ "$*" == *"--bind $KIT_TEST_WORKDIR /home/agent/workdir"* ]]
+case "$*" in
+  *"--ro-bind / /"*) ;;
+  *) exit 1 ;;
+esac
+case "$*" in
+  *"--bind $KIT_TEST_HOME /home/agent"*) ;;
+  *) exit 1 ;;
+esac
+case "$*" in
+  *"--bind $KIT_TEST_WORKDIR /home/agent/workdir"*) ;;
+  *) exit 1 ;;
+esac
 test -f "$KIT_TEST_HOME/stack.json"
 IFS= read -r _
 printf '/home/agent\\n/home/agent/workdir\\n'
@@ -113,7 +122,7 @@ printf '/home/agent\\n/home/agent/workdir\\n'
     expect(created.status).toBe(201);
     const session = (await created.json()) as { id: string };
     const info = await fetch(
-      `https://127.0.0.1:${PORT}/v1/sessions/${session.id}/attach`,
+      `https://127.0.0.1:${PORT}/v1/sessions/${session.id}/shell`,
       {
         headers: { authorization: `Bearer ${TOKEN}` },
         tls: { rejectUnauthorized: false },

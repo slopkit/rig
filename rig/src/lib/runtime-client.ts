@@ -211,6 +211,30 @@ export class RuntimeClient {
     };
   }
 
+  async shellInfo(idOrName: string): Promise<{
+    mode: string;
+    status: string;
+    sessionId: string;
+    name?: string;
+    websocketPath: string;
+    live?: boolean;
+    note?: string;
+  }> {
+    const session = await this.get(idOrName);
+    const path = `/v1/sessions/${session.id}/shell`;
+    const res = await this.request(path);
+    if (!res.ok) throw new Error(`shell failed: ${res.status}`);
+    return (await res.json()) as {
+      mode: string;
+      status: string;
+      sessionId: string;
+      name?: string;
+      websocketPath: string;
+      live?: boolean;
+      note?: string;
+    };
+  }
+
   /** Open attach WebSocket URL for a session. */
   attachWsUrl(sessionId: string, websocketPath: string): string {
     const base = this.opts.baseUrl.replace(/^http/i, "ws").replace(/\/$/, "");

@@ -48,7 +48,9 @@ bun run runtime
 | POST | `/v1/sessions/:id/suspend` | Suspend (`nix` → idle; `firecracker` stub → suspended) |
 | POST | `/v1/sessions/:id/resume` | Resume |
 | GET | `/v1/sessions/:id/attach` | Attach info (`live`, `websocketPath`) |
-| GET | `/v1/sessions/:id/attach/ws` | **WebSocket PTY** (`?access_token=` or Bearer) |
+| GET | `/v1/sessions/:id/attach/ws` | **WebSocket** agent process stdio / logs |
+| GET | `/v1/sessions/:id/shell` | Shell info (`live`, `websocketPath`) |
+| GET | `/v1/sessions/:id/shell/ws` | **WebSocket PTY** bash in the session root |
 | POST | `/v1/sessions/:id/acp` | ACP JSON-RPC (`initialize`, `session/new`, `session/prompt`, …) |
 
 ## rig client
@@ -60,8 +62,9 @@ export RIG_RUNTIME_INSECURE_TLS=1
 
 bun run rig -- session create --agent devops --prompt "review"   # name: devops, then devops-alpha, …
 bun run rig -- session list
-bun run rig -- attach review-mr-42                    # interactive TTY
-bun run rig -- attach review-mr-42 --script "uname -a"  # non-interactive
+bun run rig -- attach review-mr-42                    # agent process stdio / logs
+bun run rig -- shell review-mr-42                     # interactive bash
+bun run rig -- shell review-mr-42 --script "uname -a"  # non-interactive shell
 ```
 
 See root `AGENTS.md`.

@@ -152,8 +152,8 @@ On `session create`, the runtime prepares a per-session volume tree and records 
 - **On disk:** `$RIG_DATA_DIR/sessions/<id>/home` (persisted `$HOME`), `workdir/` (clone/persistent kinds), `root-path` (Nix store path of the devenv-evaluated root), `meta.json`.
 - **Inside the root** (bubblewrap today; Firecracker guest later): `/` = devenv-evaluated env; `$HOME=/home/agent` with materialized agent files at the home root (no `.agent` wrapper); cwd `/home/agent/workdir` (bind of host path, clone, or persistent volume).
 - **Workdir kinds:** `host` (bind host path), `clone` (`url` + optional `ref`), `persistent` (named dir under `$RIG_DATA_DIR/workdirs/<name>`). Default if omitted: `{ kind: "persistent", name: "<session-id>" }`. CLI: `--workdir-host`, `--workdir-clone`, `--workdir-persistent`, `--workdir-ref` (clone only). Clone URLs and refs are argv for `git`, so the runtime rejects leading `-`, restricts transports to `http(s)`, `ssh`, `git`, `git+ssh`, `file` (or scp-like `[user@]host:path`), and passes `--` before positionals.
-- **`rig shell <session>`** — attaches to the session PTY; the **supervisor** runs `bwrapEnterArgs` (interactive `/bin/bash -i`). Same `--supervisor` / `RIG_RUNTIME_URL` as `rig attach`. Refused for `stopped` / `failed` / `suspended` sessions. Do not bwrap relay `/data` paths on the laptop.
-- **`rig attach <session>`** — PTY spawn uses the **same session root** this milestone (not host `$SHELL` / checkout `.agent` PATH). `RIG_ATTACH_SHELL` remains a debug escape hatch only.
+- **`rig shell <session>`** — supervisor bash PTY (`bwrapEnterArgs` interactive `/bin/bash -i`) over `/v1/sessions/:id/shell/ws`. Same `--supervisor` / `RIG_RUNTIME_URL` as attach. `--script` runs commands in that shell. Refused for `stopped` / `failed` / `suspended` sessions. Do not bwrap relay `/data` paths on the laptop.
+- **`rig attach <session>`** — stdin/stdout of the running agent process (process log ring for HTTP harnesses). Disconnect does not kill the agent. No agent process → error. `RIG_ATTACH_SHELL` is a debug escape hatch for `rig shell` only.
 - **Enter helper:** `RIG_BWRAP` overrides the bubblewrap binary; otherwise `bwrap` on PATH is used. Layer processes (MCP, etc.) start inside the same root.
 - **Environment isolation:** `bwrapEnterArgs` passes `--clearenv` by default, so `rig shell`, attach and session processes see only `HOME`, `PATH`, `TERM` and explicitly declared variables (MCP `env` arrives via `--setenv`) — host tokens and agent sockets never cross into the session. `RIG_BWRAP_KEEP_ENV=1` keeps the host environment for debugging.
 - **Layer processes:** MCP servers spawn detached inside the session root. A server that exits non-zero is logged (`[rig-runtime] MCP server '<name>' … exited with code N`) and dropped — it never fails an already-created session. Restart is not implemented.
@@ -219,7 +219,7 @@ Details in `docs/superpowers/roadmap.md`.
 
 `rig attach <name|id>` must work from a **remote machine**, not only localhost.
 
-- Supervisor exposes an authenticated **attach endpoint** (WebSocket or SSH gateway) that relays a **PTY** to the session’s harness UI (inside the session root via bwrap on `nix`, guest on `firecracker`).
+- Supervisor exposes an authenticated **attach endpoint** (WebSocket) that relays stdin/stdout of the session’s agent process (process logs for HTTP harnesses). `rig shell` uses a separate **shell** WebSocket PTY (`/bin/bash -i` inside the session root via bwrap on `nix`).
 - CLI: `rig attach review-mr-42 --supervisor https://workers.example.com` (API token over TLS).
 - ACP remains the structured stream for editors/CI; attach remains the **interactive harness** path (TTY; web per agent — see Sessions).
 

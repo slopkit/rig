@@ -9,6 +9,8 @@ export type AttachOptions = {
   scriptLines?: string[];
   timeoutMs?: number;
   client?: RuntimeClient;
+  /** `shell` opens the session bash PTY; default is the agent process. */
+  surface?: "attach" | "shell";
 };
 
 export async function attachSession(
@@ -16,10 +18,14 @@ export async function attachSession(
   opts: AttachOptions = {},
 ): Promise<{ output: string }> {
   const client = opts.client ?? runtimeFromEnv();
-  const info = await client.attachInfo(idOrName);
+  const surface = opts.surface ?? "attach";
+  const info =
+    surface === "shell"
+      ? await client.shellInfo(idOrName)
+      : await client.attachInfo(idOrName);
   if (!info.live) {
     throw new Error(
-      `cannot attach: session status is '${info.status}' (attach requires running or idle)`,
+      `cannot ${surface}: session status is '${info.status}' (${surface} requires running or idle)`,
     );
   }
   const url = client.attachWsUrl(info.sessionId, info.websocketPath);

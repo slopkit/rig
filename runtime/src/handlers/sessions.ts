@@ -7,7 +7,7 @@ import {
   type JsonRpcRequest,
   type RunHarnessFn,
 } from "../acp.ts";
-import { attachInfo } from "../attach.ts";
+import { attachInfo, shellInfo } from "../attach.ts";
 import { createSessionBodySchema } from "../schemas.ts";
 import { runtimeLog } from "../log.ts";
 import { getSessionLogStore } from "../session-logs.ts";
@@ -135,6 +135,20 @@ export function getAttachInfo(
     return { error: "not found" };
   }
   return attachInfo(session, origin);
+}
+
+export function getShellInfo(
+  store: SessionStore,
+  idOrName: string,
+  origin: string,
+  set: HandlerSet,
+) {
+  const session = store.get(idOrName) ?? store.getByName(idOrName);
+  if (!session) {
+    set.status = 404;
+    return { error: "not found" };
+  }
+  return shellInfo(session, origin);
 }
 
 export async function suspendSession(

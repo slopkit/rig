@@ -57,7 +57,7 @@ describe("session shell", () => {
     mkdirSync(xdg, { recursive: true });
 
     const paths = {
-      attach: 0,
+      shell: 0,
       session: 0,
     };
     const mock = Bun.serve({
@@ -88,14 +88,14 @@ describe("session shell", () => {
             },
           });
         }
-        if (path === "/v1/sessions/remote-latest/attach") {
-          paths.attach += 1;
+        if (path === "/v1/sessions/remote-latest/shell") {
+          paths.shell += 1;
           return Response.json({
             mode: "tty",
             status: "running",
             sessionId: "remote-latest",
             name: "latest",
-            websocketPath: "/v1/sessions/remote-latest/attach/ws",
+            websocketPath: "/v1/sessions/remote-latest/shell/ws",
             live: true,
           });
         }
@@ -136,7 +136,7 @@ describe("session shell", () => {
     expect(stderr).not.toContain("filesystem is incomplete");
     expect(stderr).not.toContain("starting runtime");
     expect(paths.session).toBeGreaterThan(0);
-    expect(paths.attach).toBeGreaterThan(0);
+    expect(paths.shell).toBeGreaterThan(0);
     expect(stdout).toContain("remote-latest");
     expect(exitCode).toBe(0);
   });

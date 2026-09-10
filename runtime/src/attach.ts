@@ -1,8 +1,10 @@
 /**
- * Host-side PTY attach for the `nix` backend (and future guests).
- * Uses Bun's native PTY (`Bun.spawn({ terminal })`) and relays bytes over WebSocket.
+ * Session attach and shell over WebSocket.
  *
- * Env comes from (in order):
+ * `openAttachPty` relays the agent process stdin/stdout (process log ring
+ * for HTTP harnesses). `openShellPty` spawns an interactive bash PTY.
+ *
+ * Shell env comes from (in order):
  * - `RIG_ATTACH_SHELL` / `RIG_ATTACH_PATH` (or `KIT_ATTACH_*`) overrides
  * - `.agent/runtime.json` from materialize (`path` = union of layer packages)
  * - fallback shell `/bin/bash` with host PATH
@@ -13,6 +15,8 @@ import type { SessionRecord } from "./backends/types.ts";
 import { parseAttachResize, type AttachResize } from "./attach-resize.ts";
 import { bwrapEnterArgs } from "./bwrap.ts";
 import { bytesToUtf8 } from "./bytes.ts";
+import { getSessionLogStore } from "./session-logs.ts";
+import { sessionHasAgentProcess, writeAgentStdin } from "./session-services.ts";
 
 const encoder = new TextEncoder();
 
@@ -97,6 +101,9 @@ type PtyProc = ReturnType<typeof Bun.spawn>;
 const procs = new Map<string, PtyProc>();
 const ready = new Map<string, boolean>();
 const pendingSize = new Map<string, AttachResize>();
+const attachUnsub = new Map<string, () => void>();
+const attachSinks = new Map<string, AttachSink>();
+const attachSessionByConn = new Map<string, string>();
 
 function connKey(ws: WsLike): string {
   return ws.data?.id ?? ws.data?.params?.id ?? "unknown";
@@ -171,9 +178,37 @@ export function attachInfo(
     live,
     note: live
       ? "Open websocketPath with ?access_token=<RIG_RUNTIME_TOKEN> (or Authorization on HTTP upgrade). " +
-        "nix backend: host PTY shell; firecracker: guest PTY (when VMM is wired). " +
+        "Relays the agent process stdin/stdout (HTTP harnesses: process logs). " +
         (baseUrl ? `Base: ${baseUrl}` : "")
       : `Attach unavailable while session status is '${session.status}'`,
+  };
+}
+
+export function shellInfo(
+  session: SessionRecord,
+  baseUrl?: string,
+): {
+  mode: "tty";
+  status: string;
+  sessionId: string;
+  name?: string;
+  websocketPath: string;
+  live: boolean;
+  note: string;
+} {
+  const live = session.status === "running" || session.status === "idle";
+  return {
+    mode: "tty",
+    status: session.status,
+    sessionId: session.id,
+    name: session.name,
+    websocketPath: `/v1/sessions/${session.id}/shell/ws`,
+    live,
+    note: live
+      ? "Open websocketPath with ?access_token=<RIG_RUNTIME_TOKEN> (or Authorization on HTTP upgrade). " +
+        "nix backend: host PTY shell; firecracker: guest PTY (when VMM is wired). " +
+        (baseUrl ? `Base: ${baseUrl}` : "")
+      : `Shell unavailable while session status is '${session.status}'`,
   };
 }
 
@@ -192,8 +227,67 @@ function attachBytes(
   return encoder.encode(bytesToUtf8(message));
 }
 
-/** Spawn an interactive shell in a Bun-native PTY, pipe to the websocket. */
+function refuseSessionSocket(
+  ws: WsLike,
+  kind: "attach" | "shell",
+  reason: string,
+  code = 1008,
+): void {
+  sendText(ws, `\r\n[rig-runtime] refuse ${kind}: ${reason}\r\n`);
+  try {
+    ws.close(code, reason);
+  } catch {
+    /* */
+  }
+}
+
+/** Relay stdin/stdout of the session's agent process (logs for HTTP harnesses). */
 export async function openAttachPty(
+  ws: WsLike,
+  session: SessionRecord,
+  _workspaceRoot = process.cwd(),
+): Promise<void> {
+  if (
+    session.status === "stopped" ||
+    session.status === "suspended" ||
+    session.status === "failed" ||
+    session.status === "creating"
+  ) {
+    refuseSessionSocket(ws, "attach", `session status is '${session.status}'`);
+    return;
+  }
+
+  if (!sessionHasAgentProcess(session.id)) {
+    refuseSessionSocket(ws, "attach", "no agent process");
+    return;
+  }
+
+  const key = connKey(ws);
+  const logs = getSessionLogStore();
+  const sink = createAttachSink((payload) => {
+    try {
+      ws.send(payload);
+    } catch {
+      /* closed */
+    }
+  });
+  attachSinks.set(key, sink);
+  for (const frame of logs.backlog(session.id, "process")) {
+    sink.write(frame.text);
+  }
+  sink.flush();
+  const unsub = logs.subscribe(session.id, (frame) => {
+    if (frame.stream !== "process") return;
+    sink.write(frame.text);
+  });
+  attachUnsub.set(key, unsub);
+  attachSessionByConn.set(key, session.id);
+  sink.write("[rig-runtime] attach ready\r\n");
+  sink.flush();
+}
+
+/** Spawn an interactive shell in a Bun-native PTY, pipe to the websocket. */
+export async function openShellPty(
   ws: WsLike,
   session: SessionRecord,
   workspaceRoot = process.cwd(),
@@ -204,15 +298,7 @@ export async function openAttachPty(
     session.status === "failed" ||
     session.status === "creating"
   ) {
-    sendText(
-      ws,
-      `\r\n[rig-runtime] refuse attach: session status is '${session.status}'\r\n`,
-    );
-    try {
-      ws.close(1008, `session ${session.status}`);
-    } catch {
-      /* */
-    }
+    refuseSessionSocket(ws, "shell", `session status is '${session.status}'`);
     return;
   }
 
@@ -224,7 +310,7 @@ export async function openAttachPty(
 
   sendText(
     ws,
-    `\r\n[rig-runtime] attach ${session.name ?? session.id} ` +
+    `\r\n[rig-runtime] shell ${session.name ?? session.id} ` +
       `(agent=${session.agent} backend=${session.backend} shell=${shell}` +
       (pathPrefix ? ` path=${pathPrefix}` : "") +
       `)\r\n`,
@@ -372,7 +458,7 @@ function applyAttachResize(key: string, size: AttachResize): void {
   pendingSize.set(key, size);
 }
 
-export function writeAttachPty(
+export function writeShellPty(
   ws: WsLike,
   message: string | Buffer | ArrayBuffer | Uint8Array | unknown,
 ): void {
@@ -397,7 +483,17 @@ export function writeAttachPty(
   sink.flush?.();
 }
 
-export function closeAttachPty(ws: WsLike): void {
+export function writeAttachPty(
+  ws: WsLike,
+  message: string | Buffer | ArrayBuffer | Uint8Array | unknown,
+): void {
+  if (parseAttachResize(message)) return;
+  const sessionId = attachSessionByConn.get(connKey(ws));
+  if (!sessionId) return;
+  writeAgentStdin(sessionId, attachBytes(message));
+}
+
+export function closeShellPty(ws: WsLike): void {
   const key = connKey(ws);
   const proc = procs.get(key);
   if (!proc) return;
@@ -419,6 +515,18 @@ export function closeAttachPty(ws: WsLike): void {
   procs.delete(key);
   ready.delete(key);
   pendingSize.delete(key);
+}
+
+export function closeAttachPty(ws: WsLike): void {
+  const key = connKey(ws);
+  attachUnsub.get(key)?.();
+  attachUnsub.delete(key);
+  attachSessionByConn.delete(key);
+  const sink = attachSinks.get(key);
+  if (sink) {
+    sink.flush();
+    attachSinks.delete(key);
+  }
 }
 
 export type AttachSocketData = {

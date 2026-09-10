@@ -27,6 +27,22 @@ export type ServicesFile = {
 };
 
 const pidsBySession = new Map<string, Set<number>>();
+const stdinBySession = new Map<
+  string,
+  { write: (data: Uint8Array) => void }
+>();
+
+export function sessionHasAgentProcess(sessionId: string): boolean {
+  const pids = pidsBySession.get(sessionId);
+  return pids !== undefined && pids.size > 0;
+}
+
+export function writeAgentStdin(sessionId: string, data: Uint8Array): boolean {
+  const stdin = stdinBySession.get(sessionId);
+  if (!stdin) return false;
+  stdin.write(data);
+  return true;
+}
 
 export function readServicesJson(homeDir: string): ServicesFile | null {
   const path = join(homeDir, "services.json");
@@ -227,12 +243,21 @@ export async function startSessionServices(
           "\n",
       });
       const child = Bun.spawn(argv, {
-        stdin: "ignore",
+        stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
       });
       pids.add(child.pid);
       child.unref();
+      const input = child.stdin;
+      if (input && (service.work || !stdinBySession.has(session.id))) {
+        stdinBySession.set(session.id, {
+          write(data) {
+            input.write(data);
+            (input as { flush?: () => number | void }).flush?.();
+          },
+        });
+      }
       let stderrText = "";
       void pumpProcessStream(child.stdout, session.id, "stdout", logs);
       void pumpProcessStream(child.stderr, session.id, "stderr", logs, (text) => {
@@ -245,6 +270,7 @@ export async function startSessionServices(
           );
         }
         pids.delete(child.pid);
+        if (pids.size === 0) stdinBySession.delete(session.id);
       });
       if (service.ready?.tcp) {
         const timeoutMs = service.ready.timeoutMs ?? 60_000;
@@ -265,6 +291,7 @@ export async function startSessionServices(
   } catch (error) {
     terminatePids(pids);
     pidsBySession.delete(session.id);
+    stdinBySession.delete(session.id);
     throw error;
   }
 }
@@ -307,6 +334,7 @@ export async function stopSessionServices(
   const pids = pidsBySession.get(session.id);
   if (!pids) return;
   pidsBySession.delete(session.id);
+  stdinBySession.delete(session.id);
   terminatePids(pids);
 }
 
