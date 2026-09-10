@@ -123,6 +123,26 @@ describe("test-rig-vms args and cleanup", () => {
     expect(differ.out).toBe("1");
   });
 
+  test("reuses a disk already cached under the guest-arch filename", () => {
+    const { out, status, err } = sourced(`
+      d=$(mktemp -d)
+      export XDG_CACHE_HOME="$d"
+      mkdir -p "$d/rig/vm-images"
+      echo leftover > "$d/rig/vm-images/ubuntu-latest-x86_64-20260909_07:42-disk.qcow2"
+      p=$(vm_cached_disk ubuntu-latest x86_64 ubuntu/resolute/amd64/cloud 20260909_07:42)
+      echo "PATH=$p"
+      vm_download http://127.0.0.1:1/missing "$p"
+      echo "BYTES=$(wc -c < "$p")"
+      rm -rf "$d"
+    `);
+    expect(err).toBe("");
+    expect(status).toBe(0);
+    expect(out).toContain("using cached");
+    expect(out).toContain("ubuntu-resolute-amd64-cloud-20260909_07:42-disk.qcow2");
+    expect(out).toContain("BYTES=9");
+    expect(out).not.toContain("downloading");
+  });
+
   test("cleanup deletes qemu overlays, not cached images", () => {
     const { out, status } = sourced(
       "vm_cache_dir; echo ---; vm_cleanup_targets /tmp/rig-vm-debian-aarch64.overlay.qcow2",
@@ -133,6 +153,17 @@ describe("test-rig-vms args and cleanup", () => {
     expect(targets.join(" ")).toContain("overlay");
     expect(targets.join(" ")).not.toContain("incus");
     expect(targets.some((t) => t.includes("vm-images") && !t.includes("overlay"))).toBe(false);
+  });
+
+  test("seed includes NoCloud DHCP so Incus images bring the NIC up", () => {
+    const { out, status } = sourced(
+      'd=$(mktemp -d) && vm_write_seed "$d" testhost "ssh-ed25519 AAAA test" && rg -l . "$d" && echo --- && rg -n "dhcp4" "$d/network-config" "$d/user-data"',
+    );
+    expect(status).toBe(0);
+    expect(out).toContain("network-config");
+    expect(out).toContain("user-data");
+    expect(out).toContain("meta-data");
+    expect(out).toContain("dhcp4");
   });
 
   test(" --keep leaves instances alone", () => {

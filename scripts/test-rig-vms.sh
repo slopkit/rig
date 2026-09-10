@@ -104,6 +104,28 @@ vm_cache_dir() {
   printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/rig/vm-images"
 }
 
+# Canonical cache name from the Incus relpath. Also accept the older
+# ${guest}-${arch}-${date}-disk.qcow2 files from before that rename.
+vm_cached_disk() {
+  local guest="$1"
+  local arch="$2"
+  local relpath="$3"
+  local date="$4"
+  local cache dest legacy
+  cache="$(vm_cache_dir)"
+  mkdir -p "$cache"
+  dest="${cache}/$(printf '%s' "$relpath" | tr / -)-${date}-disk.qcow2"
+  legacy="${cache}/${guest}-${arch}-${date}-disk.qcow2"
+  if [ -s "$dest" ]; then
+    printf '%s\n' "$dest"
+    return 0
+  fi
+  if [ -s "$legacy" ]; then
+    ln "$legacy" "$dest" 2>/dev/null || mv "$legacy" "$dest"
+  fi
+  printf '%s\n' "$dest"
+}
+
 vm_cleanup_targets() {
   local t
   for t in "$@"; do
@@ -313,6 +335,55 @@ vm_ovmf() {
   return 1
 }
 
+vm_write_seed() {
+  local dir="$1"
+  local hostname="$2"
+  local pubkey="$3"
+  mkdir -p "$dir"
+  printf 'instance-id: %s\nlocal-hostname: %s\n' "$hostname" "$hostname" >"${dir}/meta-data"
+  cat >"${dir}/network-config" <<'EOF'
+version: 2
+ethernets:
+  id0:
+    match:
+      name: "en*"
+    dhcp4: true
+EOF
+  cat >"${dir}/user-data" <<EOF
+#cloud-config
+# Incus images disable cloud-init networking (Incus attaches NICs).
+# Force DHCP on qemu user-net so hostfwd SSH works.
+write_files:
+  - path: /etc/netplan/99-rig-dhcp.yaml
+    permissions: "0644"
+    content: |
+      network:
+        version: 2
+        ethernets:
+          id0:
+            match:
+              name: "en*"
+            dhcp4: true
+users:
+  - name: ${VM_SSH_USER}
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    groups: sudo,wheel
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ${pubkey}
+    shell: /bin/bash
+ssh_pwauth: false
+package_update: true
+packages:
+  - curl
+  - ca-certificates
+  - openssh-server
+runcmd:
+  - [ sh, -c, "netplan apply 2>/dev/null || true" ]
+  - [ sh, -c, "for n in /sys/class/net/en*; do ip link set \$(basename \$n) up; done; dhclient -1 || true" ]
+EOF
+}
+
 vm_make_cidata() {
   local dir="$1"
   local iso="$2"
@@ -380,18 +451,17 @@ vm_wait_ssh() {
 vm_launch_qemu() {
   local guest="$1"
   local arch="$2"
-  local name relpath date url cache base overlay seed work port firmware qemu_bin accel cpu_arg
+  local name relpath date url base overlay seed work port firmware qemu_bin accel cpu_arg
   name="$(vm_instance_name "$guest" "$arch")"
   relpath="$(vm_lxc_relpath "$guest" "$arch")"
   date="$(vm_lxc_latest "$relpath")"
   url="${VM_LXC_BASE}/${relpath}/${date}/disk.qcow2"
-  cache="$(vm_cache_dir)"
-  mkdir -p "$cache"
-  base="${cache}/${guest}-${arch}-${date}-disk.qcow2"
+  base="$(vm_cached_disk "$guest" "$arch" "$relpath" "$date")"
   vm_download "$url" "$base"
 
   work="${VM_QEMU_WORKDIR}/${name}"
-  mkdir -p "$work"
+  seed_dir="${work}/seed"
+  mkdir -p "$work" "$seed_dir"
   overlay="${work}/disk.overlay.qcow2"
   seed="${work}/cidata.iso"
   port=$((22000 + ${#VM_QEMU_PIDS[@]}))
@@ -399,25 +469,8 @@ vm_launch_qemu() {
   qemu-img create -f qcow2 -F qcow2 -b "$base" "$overlay" >/dev/null
   qemu-img resize "$overlay" 20G >/dev/null
 
-  cat >"${work}/user-data" <<EOF
-#cloud-config
-users:
-  - name: ${VM_SSH_USER}
-    sudo: ALL=(ALL) NOPASSWD:ALL
-    groups: sudo,wheel
-    lock_passwd: true
-    ssh_authorized_keys:
-      - $(cat "${VM_QEMU_WORKDIR}/id_ed25519.pub")
-    shell: /bin/bash
-ssh_pwauth: false
-package_update: true
-packages:
-  - curl
-  - ca-certificates
-  - openssh-server
-EOF
-  printf 'instance-id: %s\nlocal-hostname: %s\n' "$name" "$name" >"${work}/meta-data"
-  vm_make_cidata "$work" "$seed"
+  vm_write_seed "$seed_dir" "$name" "$(cat "${VM_QEMU_WORKDIR}/id_ed25519.pub")"
+  vm_make_cidata "$seed_dir" "$seed"
 
   accel="$(vm_accel "$arch")"
   if [ "$accel" = "kvm" ] && [ ! -r /dev/kvm ]; then
@@ -580,12 +633,12 @@ vm_run() {
         echo "==> $(vm_instance_name "$guest" "$arch")  skip (same image as ${seen_fp[$key]})"
         continue
       fi
+      seen_fp[$key]="${guest}/${arch}"
       if ! vm_launch_qemu "$guest" "$arch"; then
         echo "FAIL ${guest} ${arch}"
         failures=$((failures + 1))
         continue
       fi
-      seen_fp[$key]="${guest}/${arch}"
       echo "OK  ${guest} ${arch}"
     done < <(vm_selected_arches_for "$guest")
   done
