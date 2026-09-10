@@ -34,7 +34,13 @@ in
     pkgs.nodejs_22
     bun
     pkgs.direnv
-  ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.bubblewrap ];
+  ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+    pkgs.bubblewrap
+    pkgs.qemu
+    pkgs.xorriso
+    pkgs.openssh
+    pkgs.curl
+  ];
 
   languages.javascript.bun.enable = true;
   languages.javascript.bun.package = bun;
@@ -44,10 +50,15 @@ in
   scripts.rig.exec = ''
     exec bun run "$DEVENV_ROOT/rig/src/index.ts" "$@"
   '';
+  scripts.test-rig-vms.exec = ''
+    exec bash "$DEVENV_ROOT/scripts/test-rig-vms.sh" "$@"
+  '';
   enterShell = ''
     export RIG_ROOT="$DEVENV_ROOT"
     ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
       export RIG_BWRAP="${lib.getExe pkgs.bubblewrap}"
+      export RIG_VM_OVMF="${pkgs.qemu}/share/qemu/edk2-x86_64-code.fd"
+      export RIG_VM_AAVMF="${pkgs.qemu}/share/qemu/edk2-aarch64-code.fd"
     ''}
   '';
 }
