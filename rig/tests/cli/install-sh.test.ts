@@ -137,6 +137,38 @@ describe("install.sh skips nix when already present", () => {
   });
 });
 
+describe("install.sh NixOS FHS wrap", () => {
+  test("looks up the glibc loader name for this arch", () => {
+    const { file, status } = sourced('rig_glibc_ldso || true; echo ---; type rig_wrap_fhs_if_needed', []);
+    expect(status).toBe(0);
+    expect(file).toContain("rig_wrap_fhs_if_needed");
+  });
+
+  test("does not mutate /lib64 or install host packages", async () => {
+    const src = await Bun.file(INSTALL).text();
+    expect(src).not.toContain("mkdir -p /lib64");
+    expect(src).not.toContain("/etc/profile.d");
+    expect(src).not.toContain("nixpkgs#");
+    expect(src).not.toContain("nix build");
+    expect(src).not.toContain("nix profile");
+    expect(src).toContain("nix-portable");
+    expect(src).toContain("#!/usr/bin/env bash\nexport RIG_CLI_WRAPPER");
+  });
+
+  test("skips wrap when the host is not NixOS", () => {
+    const dir = join(tmpdir(), `rig-fhs-wrap-${process.pid}-${Date.now()}`);
+    mkdirSync(dir, { recursive: true });
+    const dest = join(dir, "rig");
+    writeFileSync(dest, "#!/bin/sh\necho not-nixos\n", { mode: 0o755 });
+    const run = sourced(
+      'rig_wrap_fhs_if_needed "$2"; if [ -e "$2.fhs" ]; then echo WRAPPED; else echo SKIPPED; fi',
+      [dest],
+    );
+    expect(run.status).toBe(0);
+    expect(run.file).toContain("SKIPPED");
+  });
+});
+
 describe("install.sh nix-portable bwrap", () => {
   test("links nix-portable bwrap when bwrap is missing", () => {
     const home = join(tmpdir(), `rig-bwrap-link-${process.pid}-${Date.now()}`);

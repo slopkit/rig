@@ -29,10 +29,20 @@ export type ServeOptions = {
 let testProc: ReturnType<typeof Bun.spawn> | undefined;
 
 /** argv used to re-exec this CLI (compiled binary or `bun run index.ts`). */
-export function thisCli(argv = process.argv, execPath = process.execPath): string[] {
+export function thisCli(
+  argv = process.argv,
+  execPath = process.execPath,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
   const entry = argv[1];
   if (entry && /\.(ts|js|tsx|mjs|cjs)$/.test(entry)) {
     return [execPath, entry];
+  }
+  // install.sh wraps the FHS ELF on NixOS; re-exec must go through that script,
+  // not process.execPath (the unpatched .fhs binary).
+  const wrap = env.RIG_CLI_WRAPPER;
+  if (wrap) {
+    return [wrap];
   }
   return [execPath];
 }

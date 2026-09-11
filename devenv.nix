@@ -38,6 +38,7 @@ in
     pkgs.bubblewrap
     pkgs.qemu
     pkgs.xorriso
+    pkgs.e2fsprogs
     pkgs.openssh
     pkgs.curl
   ];

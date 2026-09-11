@@ -84,6 +84,7 @@ rig_want_nix() {
 }
 
 # nix-portable ships a static bwrap; link it when the host has none.
+# Pass the nix-portable binary (not a system nix) so --version extracts bwrap.
 rig_link_nix_portable_bwrap() {
   local nix_bin="$1"
   local dest="${2:-$HOME/.local/bin/bwrap}"
@@ -93,7 +94,7 @@ rig_link_nix_portable_bwrap() {
   if [ -e "$dest" ]; then
     return 0
   fi
-  # First nix invocation extracts the static bwrap nix-portable ships.
+  # First nix-portable invocation extracts the static bwrap it ships.
   "$nix_bin" --version >/dev/null 2>&1 || true
   local bundled="${NP_LOCATION:-$HOME}/.nix-portable/bin/bwrap"
   if [ -x "$bundled" ]; then
@@ -101,6 +102,12 @@ rig_link_nix_portable_bwrap() {
     ln -sfn "$bundled" "$dest"
     echo "rig: linked ${dest} (nix-portable bwrap)"
   fi
+}
+
+# When the host already has nix, we still may need nix-portable's bwrap.
+# Keep that binary under share/ so it never replaces system nix.
+rig_portable_sidecar() {
+  printf '%s\n' "${RIG_NIX_PORTABLE:-$HOME/.local/share/rig/nix-portable}"
 }
 
 # Ubuntu 24.04+ AppArmor blocks unprivileged user namespaces unless this is 0.
@@ -116,6 +123,58 @@ rig_warn_apparmor_bwrap() {
   echo "     Sessions need: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
 }
 
+# Portable Bun builds use the FHS glibc loader. NixOS has no /lib64/ld-linux.
+rig_glibc_ldso() {
+  local so f
+  case "$(uname -m)" in
+    x86_64 | amd64) so="ld-linux-x86-64.so.2" ;;
+    aarch64 | arm64) so="ld-linux-aarch64.so.1" ;;
+    *) return 1 ;;
+  esac
+  for f in "/lib64/${so}" "/lib/${so}" "/usr/lib64/${so}" "/usr/lib/${so}"; do
+    if [ -x "$f" ]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  for f in /nix/store/*-glibc-*/lib/"$so"; do
+    if [ -x "$f" ]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+rig_wrap_fhs_if_needed() {
+  local dest="$1"
+  local real ldso lib
+  if [ ! -e "$dest" ]; then
+    return 0
+  fi
+  if [ ! -e /run/current-system ] && [ ! -e /etc/NIXOS ]; then
+    return 0
+  fi
+  if "$dest" version >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! ldso="$(rig_glibc_ldso)"; then
+    echo "rig: NixOS cannot run the FHS ${dest} (no glibc loader in the store)" >&2
+    return 1
+  fi
+  lib="$(dirname "$ldso")"
+  real="${dest}.fhs"
+  mv -f "$dest" "$real"
+  cat >"$dest" <<EOF
+#!/usr/bin/env bash
+export RIG_CLI_WRAPPER=$(printf '%q' "$dest")
+export LD_LIBRARY_PATH=$(printf '%q' "$lib")\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}
+exec $(printf '%q' "$ldso") --library-path $(printf '%q' "$lib") $(printf '%q' "$real") "\$@"
+EOF
+  chmod 0755 "$dest"
+  echo "rig: wrapped ${dest} with ${ldso}"
+}
+
 if [ "${RIG_INSTALL_SOURCED:-}" = 1 ]; then
   return 0
 fi
@@ -126,6 +185,8 @@ VERSION="${RIG_VERSION:-latest}"
 DEST="${RIG_BIN:-$HOME/.local/bin/rig}"
 NIX_DEST="${RIG_NIX_BIN:-$HOME/.local/bin/nix}"
 FILE="$(rig_cli_artifact "$(uname -s)" "$(uname -m)")"
+
+export PATH="${HOME}/.local/bin:/run/current-system/sw/bin:${PATH}"
 
 if ! command -v curl >/dev/null 2>&1; then
   echo "rig: curl is required" >&2
@@ -190,6 +251,7 @@ download_package_file() {
 
 download_package_file "$FILE" "$DEST"
 echo "rig: installed ${DEST} (${FILE})"
+rig_wrap_fhs_if_needed "$DEST"
 
 if ! rig_want_nix "$NIX_DEST"; then
   if command -v nix >/dev/null 2>&1; then
@@ -207,10 +269,27 @@ else
   echo "rig: no portable Nix for this host — install Nix to pull images" >&2
 fi
 
-if command -v nix >/dev/null 2>&1; then
-  rig_link_nix_portable_bwrap "$(command -v nix)"
-elif [ -x "$NIX_DEST" ]; then
-  rig_link_nix_portable_bwrap "$NIX_DEST"
+# bwrap comes from the host or from nix-portable's bundled static binary —
+# never from nixpkgs / the host package manager.
+if ! type -P bwrap >/dev/null 2>&1; then
+  np=""
+  if [ -x "$NIX_DEST" ]; then
+    np="$NIX_DEST"
+  else
+    sidecar="$(rig_portable_sidecar)"
+    if [ ! -x "$sidecar" ]; then
+      if NIX_URL="$(rig_nix_download_url "$(uname -s)" "$(uname -m)" 2>/dev/null)"; then
+        mkdir -p "$(dirname "$sidecar")"
+        download_url "$NIX_URL" "$sidecar" "nix-portable ${NIX_PORTABLE_VERSION} (bwrap)"
+      fi
+    fi
+    if [ -x "$sidecar" ]; then
+      np="$sidecar"
+    fi
+  fi
+  if [ -n "${np:-}" ]; then
+    rig_link_nix_portable_bwrap "$np"
+  fi
 fi
 rig_warn_apparmor_bwrap
 

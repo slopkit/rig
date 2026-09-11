@@ -14,6 +14,16 @@ describe("thisCli", () => {
     ]);
   });
 
+  test("NixOS FHS wrapper re-execs the shell wrapper, not the ELF", () => {
+    expect(
+      thisCli(
+        ["/root/.local/bin/rig.fhs", "session", "create"],
+        "/root/.local/bin/rig.fhs",
+        { RIG_CLI_WRAPPER: "/root/.local/bin/rig" },
+      ),
+    ).toEqual(["/root/.local/bin/rig"]);
+  });
+
   test("bun run keeps the TypeScript entry", () => {
     expect(thisCli(["bun", "/repo/rig/src/index.ts", "session"], "bun")).toEqual([
       "bun",

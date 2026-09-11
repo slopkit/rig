@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const ROOT = join(import.meta.dir, "../../..");
@@ -28,7 +30,6 @@ describe("test-rig-vms guest catalog", () => {
     expect(err).toBe("");
     expect(out.split("\n")).toEqual([
       "ubuntu-latest",
-      "ubuntu-lts",
       "debian",
       "arch",
       "nixos",
@@ -38,14 +39,31 @@ describe("test-rig-vms guest catalog", () => {
   });
 
   test("names instances with a rig-vm- prefix that includes arch", () => {
-    const { out, status } = sourced("vm_instance_name ubuntu-lts x86_64");
+    const { out, status } = sourced("vm_instance_name ubuntu-latest x86_64");
     expect(status).toBe(0);
-    expect(out).toBe("rig-vm-ubuntu-lts-x86_64");
+    expect(out).toBe("rig-vm-ubuntu-latest-x86_64");
+  });
+
+  test("uses root SSH on nixos and gentoo, rig elsewhere", () => {
+    const cloud = sourced("vm_ssh_user_for ubuntu-latest; echo ---; vm_ssh_user_for debian");
+    const inject = sourced("vm_ssh_user_for nixos; echo ---; vm_ssh_user_for gentoo");
+    expect(cloud.out.split("\n")).toEqual(["rig", "---", "rig"]);
+    expect(inject.out.split("\n")).toEqual(["root", "---", "root"]);
+    expect(sourced("vm_needs_disk_inject nixos; echo $?").out).toBe("0");
+    expect(sourced("vm_needs_disk_inject ubuntu-latest; echo $?").out).toBe("1");
+  });
+
+  test("TCG guests SSH as root because cloud-init is too slow", () => {
+    const { out, status } = sourced("vm_ssh_user_for ubuntu-latest aarch64", {
+      RIG_VM_HOST_ARCH: "x86_64",
+    });
+    expect(status).toBe(0);
+    expect(out).toBe("root");
   });
 
   test("runs aarch64 for ubuntu debian fedora nixos, not arch or gentoo", () => {
     const yes = sourced(
-      "vm_arches_for ubuntu-lts; echo ---; vm_arches_for debian; echo ---; vm_arches_for fedora; echo ---; vm_arches_for nixos",
+      "vm_arches_for ubuntu-latest; echo ---; vm_arches_for debian; echo ---; vm_arches_for fedora; echo ---; vm_arches_for nixos",
     );
     const no = sourced("vm_arches_for arch; echo ---; vm_arches_for gentoo");
     expect(yes.status).toBe(0);
@@ -79,9 +97,31 @@ describe("test-rig-vms backends", () => {
     expect(out).toBe("tcg");
   });
 
+  test("TCG aarch64 uses cortex-a72 instead of cpu max", async () => {
+    const src = await Bun.file(SCRIPT).text();
+    expect(src).toContain('cpu_arg="cortex-a72"');
+    expect(src).toContain("crash guest sshd");
+  });
+
+  test("finds qemu-system-aarch64 even when PATH only has host-cpu qemu", () => {
+    const { out, status, err } = sourced("PATH=/usr/bin:/bin vm_qemu_bin aarch64");
+    expect(status).toBe(0);
+    expect(err).toBe("");
+    expect(out).toContain("qemu-system-aarch64");
+  });
+
+  test("honors RIG_VM_QEMU_AARCH64", () => {
+    const fake = join(tmpdir(), `qemu-aarch64-${process.pid}`);
+    writeFileSync(fake, "", { mode: 0o755 });
+    const { out, status, err } = sourced("vm_qemu_bin aarch64", { RIG_VM_QEMU_AARCH64: fake });
+    expect(status).toBe(0);
+    expect(err).toBe("");
+    expect(out).toBe(fake);
+  });
+
   test("points at linuxcontainers VM disks, not an Incus daemon", () => {
     const { out, status } = sourced(
-      "vm_lxc_relpath ubuntu-latest x86_64; echo ---; vm_lxc_relpath debian x86_64; echo ---; vm_lxc_relpath arch x86_64; echo ---; vm_lxc_relpath nixos x86_64; echo ---; vm_lxc_relpath fedora x86_64; echo ---; vm_lxc_relpath gentoo x86_64; echo ---; vm_lxc_relpath ubuntu-lts x86_64; echo ---; vm_lxc_relpath ubuntu-latest aarch64",
+      "vm_lxc_relpath ubuntu-latest x86_64; echo ---; vm_lxc_relpath debian x86_64; echo ---; vm_lxc_relpath arch x86_64; echo ---; vm_lxc_relpath nixos x86_64; echo ---; vm_lxc_relpath fedora x86_64; echo ---; vm_lxc_relpath gentoo x86_64; echo ---; vm_lxc_relpath ubuntu-latest aarch64",
     );
     expect(status).toBe(0);
     expect(out.split("\n")).toEqual([
@@ -97,8 +137,6 @@ describe("test-rig-vms backends", () => {
       "---",
       "gentoo/current/amd64/openrc",
       "---",
-      "ubuntu/resolute/amd64/cloud",
-      "---",
       "ubuntu/resolute/arm64/cloud",
     ]);
     expect(out).not.toContain("images:");
@@ -108,14 +146,14 @@ describe("test-rig-vms backends", () => {
 describe("test-rig-vms args and cleanup", () => {
   test(" --only keeps the named guests", () => {
     const { out, status } = sourced(
-      'vm_parse_args --only ubuntu-lts,debian && printf "%s\\n" "${VM_SELECTED[@]}"',
+      'vm_parse_args --only ubuntu-latest,debian && printf "%s\\n" "${VM_SELECTED[@]}"',
     );
     expect(status).toBe(0);
-    expect(out.split("\n")).toEqual(["ubuntu-lts", "debian"]);
+    expect(out.split("\n")).toEqual(["ubuntu-latest", "debian"]);
   });
 
   test("skips a second guest when image fingerprints match", () => {
-    const match = sourced("vm_skip_duplicate ubuntu-latest ubuntu-lts abc abc; echo $?");
+    const match = sourced("vm_skip_duplicate ubuntu-latest debian abc abc; echo $?");
     const differ = sourced("vm_skip_duplicate ubuntu-latest debian abc def; echo $?");
     expect(match.status).toBe(0);
     expect(differ.status).toBe(0);
@@ -155,6 +193,32 @@ describe("test-rig-vms args and cleanup", () => {
     expect(targets.some((t) => t.includes("vm-images") && !t.includes("overlay"))).toBe(false);
   });
 
+  test("ctrl-c runs cleanup and removes guest data first", () => {
+    const traps = sourced("vm_install_traps; trap -p INT; echo ---; trap -p TERM; echo ---; trap -p EXIT");
+    expect(traps.status).toBe(0);
+    expect(traps.out).toContain("vm_on_interrupt");
+    expect(traps.out).toContain("vm_cleanup");
+
+    const { out, status, err } = sourced(`
+      d=$(mktemp -d)
+      VM_QEMU_WORKDIR="$d"
+      VM_KEEP=0
+      VM_CLEANING=0
+      mkdir -p "$d/guest"
+      echo overlay > "$d/guest/disk.overlay.qcow2"
+      echo 999999 > "$d/guest/qemu.pid"
+      VM_QEMU_PIDS=(999999)
+      VM_QEMU_OVERLAYS=("$d/guest/disk.overlay.qcow2")
+      VM_QEMU_SEEDS=()
+      vm_cleanup
+      if [ -e "$d" ]; then echo STILL_THERE; else echo GONE; fi
+    `);
+    expect(status).toBe(0);
+    expect(`${out}\n${err}`).toContain("removing guest data");
+    expect(out).toContain("GONE");
+    expect(out).not.toContain("STILL_THERE");
+  });
+
   test("seed includes NoCloud DHCP so Incus images bring the NIC up", () => {
     const { out, status } = sourced(
       'd=$(mktemp -d) && vm_write_seed "$d" testhost "ssh-ed25519 AAAA test" && rg -l . "$d" && echo --- && rg -n "dhcp4" "$d/network-config" "$d/user-data"',
@@ -168,13 +232,54 @@ describe("test-rig-vms args and cleanup", () => {
 
   test("seed stops Ubuntu sshd from ignoring home authorized_keys", () => {
     const { out, status } = sourced(
-      'd=$(mktemp -d) && vm_write_seed "$d" testhost "ssh-ed25519 AAAA test" && rg -n "sshd -i|lock_passwd|package_update" "$d/user-data"',
+      'd=$(mktemp -d) && vm_write_seed "$d" testhost "ssh-ed25519 AAAA test" && rg -n "sshd -i|lock_passwd|hashed_passwd|package_update|bootcmd|openssh-server|10.0.2.3|mask --now|wait-online" "$d/user-data"',
     );
     expect(status).toBe(0);
     expect(out).toContain("sshd -i");
     expect(out).toContain("lock_passwd: false");
+    expect(out).toContain('hashed_passwd: "*"');
     expect(out).toContain("package_update: false");
+    expect(out).toContain("bootcmd:");
+    expect(out).toContain("openssh-server");
+    expect(out).toContain("10.0.2.3");
+    expect(out).toContain("mask --now");
+    expect(out).toContain("wait-online");
     expect(out).not.toContain("CREDENTIALS_DIRECTORY");
+  });
+
+  test("disk inject writes an ssh host key so sshd can speak before cloud-init", async () => {
+    const src = await Bun.file(SCRIPT).text();
+    expect(src).toContain("ssh_host_ed25519_key");
+    expect(src).toContain("PermitRootLogin prohibit-password");
+  });
+
+  test("guest bootstrap pins qemu user-net DNS", () => {
+    const { out, status } = sourced("vm_guest_bootstrap_script");
+    expect(status).toBe(0);
+    expect(out).toContain("10.0.2.3");
+    expect(out).toContain("/run/current-system/sw/bin");
+  });
+
+  test("injected guest net script uses env bash", async () => {
+    const src = await Bun.file(SCRIPT).text();
+    expect(src).toContain("#!/usr/bin/env bash\nfor n in /sys/class/net/en*");
+    expect(src).not.toContain("#!/bin/sh");
+  });
+
+  test("guest smoke prefers the local install.sh copy", () => {
+    const { out, status } = sourced("vm_guest_smoke_script https://example.test/install.sh agent@latest");
+    expect(status).toBe(0);
+    expect(out).toContain("/tmp/rig-install.sh");
+  });
+
+  test("guest smoke wraps the pushed binary and does not copy it back over the wrapper", () => {
+    const { out, status } = sourced("vm_guest_smoke_script https://example.test/install.sh agent@latest");
+    expect(status).toBe(0);
+    expect(out).toContain("rig_wrap_fhs_if_needed");
+    const wrapAt = out.lastIndexOf("rig_wrap_fhs_if_needed");
+    const lastCopy = out.lastIndexOf("cp /tmp/rig-local");
+    expect(lastCopy).toBeGreaterThan(-1);
+    expect(wrapAt).toBeGreaterThan(lastCopy);
   });
 
   test("SSH client uses only the guest key", () => {

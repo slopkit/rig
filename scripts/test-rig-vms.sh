@@ -8,7 +8,7 @@
 #
 # Usage:
 #   bash scripts/test-rig-vms.sh
-#   bash scripts/test-rig-vms.sh --only ubuntu-lts,debian --arch x86_64
+#   bash scripts/test-rig-vms.sh --only ubuntu-latest,debian --arch x86_64
 #   bash scripts/test-rig-vms.sh --binary dist/rig-linux-x64 --keep
 if [ "${RIG_VM_TEST_SOURCED:-}" != 1 ]; then
   set -euo pipefail
@@ -16,7 +16,6 @@ fi
 
 VM_GUESTS=(
   ubuntu-latest
-  ubuntu-lts
   debian
   arch
   nixos
@@ -30,7 +29,7 @@ VM_KEEP=0
 VM_BINARY=""
 VM_AGENT="${RIG_VM_AGENT:-agency-tester@latest}"
 VM_INSTALL_URL="${RIG_VM_INSTALL_URL:-https://rig.slopkit.dev/install.sh}"
-VM_SSH_USER="${RIG_VM_SSH_USER:-rig}"
+VM_SSH_USER="${RIG_VM_SSH_USER:-}"
 VM_LXC_BASE="${RIG_VM_LXC_BASE:-https://images.linuxcontainers.org/images}"
 
 VM_QEMU_PIDS=()
@@ -54,7 +53,7 @@ vm_instance_name() {
 vm_arches_for() {
   case "$1" in
     arch | gentoo) printf '%s\n' "x86_64" ;;
-    ubuntu-latest | ubuntu-lts | debian | fedora | nixos)
+    ubuntu-latest | debian | fedora | nixos)
       printf '%s\n' "x86_64"
       printf '%s\n' "aarch64"
       ;;
@@ -81,7 +80,7 @@ vm_lxc_relpath() {
     cpu="arm64"
   fi
   case "$guest" in
-    ubuntu-latest | ubuntu-lts) printf '%s\n' "ubuntu/resolute/${cpu}/cloud" ;;
+    ubuntu-latest) printf '%s\n' "ubuntu/resolute/${cpu}/cloud" ;;
     debian) printf '%s\n' "debian/trixie/${cpu}/cloud" ;;
     arch) printf '%s\n' "archlinux/current/${cpu}/cloud" ;;
     nixos) printf '%s\n' "nixos/26.05/${cpu}/default" ;;
@@ -176,7 +175,7 @@ vm_parse_args() {
         cat <<'EOF'
 Usage: scripts/test-rig-vms.sh [options]
 
-  --only ubuntu-lts,debian   Subset of guests
+  --only ubuntu-latest,debian   Subset of guests
   --arch x86_64|aarch64       Default: both (KVM if native, else TCG)
   --binary PATH              Push this rig over install.sh's download
   --agent name@tag          Default: agency-tester@latest
@@ -227,6 +226,265 @@ vm_need_cmd() {
   fi
 }
 
+# Host-cpu-only qemu has no aarch64 emulator. Full nixpkgs qemu does.
+vm_qemu_bin() {
+  local arch="$1"
+  local name envn cand d
+  if [ "$arch" = aarch64 ]; then
+    name=qemu-system-aarch64
+    envn="${RIG_VM_QEMU_AARCH64:-}"
+  else
+    name=qemu-system-x86_64
+    envn="${RIG_VM_QEMU_X86_64:-}"
+    if [ -z "$envn" ] && command -v qemu-kvm >/dev/null 2>&1; then
+      command -v qemu-kvm
+      return 0
+    fi
+  fi
+  if [ -n "$envn" ] && [ -x "$envn" ]; then
+    printf '%s\n' "$envn"
+    return 0
+  fi
+  if command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"
+    return 0
+  fi
+  for d in /nix/store/*-qemu-[0-9]*/bin; do
+    cand="${d}/${name}"
+    if [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  echo "rig: missing ${name} (set RIG_VM_QEMU_${arch^^} or install qemu with that emulator)" >&2
+  return 1
+}
+
+# cloud-init guests use user `rig` on KVM. TCG is too slow for that user
+# to exist before sshd is up, so we log in as root with the injected key.
+vm_ssh_user_for() {
+  if [ -n "${RIG_VM_SSH_USER:-}" ]; then
+    printf '%s\n' "$RIG_VM_SSH_USER"
+    return 0
+  fi
+  case "$1" in
+    nixos | gentoo) printf 'root\n' ;;
+    *)
+      if [ -n "${2:-}" ] && [ "$(vm_accel "$2")" = tcg ]; then
+        printf 'root\n'
+      else
+        printf 'rig\n'
+      fi
+      ;;
+  esac
+}
+
+vm_needs_disk_inject() {
+  case "$1" in
+    nixos | gentoo) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+vm_debugfs_bin() {
+  if command -v debugfs >/dev/null 2>&1; then
+    command -v debugfs
+    return 0
+  fi
+  local f
+  for f in /nix/store/*e2fsprogs*-bin/bin/debugfs; do
+    if [ -x "$f" ]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  echo "rig: need debugfs (e2fsprogs) to inject SSH into non-cloud images" >&2
+  return 1
+}
+
+# Print "<offset-bytes> <size-bytes>" for the largest non-ESP GPT partition.
+vm_gpt_linux_part() {
+  python3 - "$1" <<'PY'
+import json, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as fh:
+    table = json.load(fh)["partitiontable"]
+sector = int(table.get("sectorsize") or 512)
+esp = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+linux = [p for p in table["partitions"] if str(p.get("type", "")).upper() != esp]
+if not linux:
+    raise SystemExit("no linux gpt partition")
+part = max(linux, key=lambda p: int(p["size"]))
+print(int(part["start"]) * sector, int(part["size"]) * sector)
+PY
+}
+
+vm_qsd_stop() {
+  local pidfile="$1"
+  local mount="$2"
+  local pid=""
+  if [ -f "$pidfile" ]; then
+    pid="$(cat "$pidfile" 2>/dev/null || true)"
+  fi
+  if [ -n "$pid" ]; then
+    kill "$pid" >/dev/null 2>&1 || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  if [ -n "$mount" ]; then
+    fusermount3 -u "$mount" >/dev/null 2>&1 || fusermount -u "$mount" >/dev/null 2>&1 || true
+  fi
+}
+
+# NixOS/Gentoo have no cloud-init. Write root authorized_keys and a
+# systemd-networkd file that matches qemu's enp0s2 (images pin enp5s0).
+vm_inject_guest_access() {
+  local overlay="$1"
+  local pubkey_file="$2"
+  local work debugfs raw part start size pidfile
+  vm_need_cmd qemu-storage-daemon
+  vm_need_cmd sfdisk
+  vm_need_cmd python3
+  debugfs="$(vm_debugfs_bin)"
+  work="$(mktemp -d /tmp/rig-inject-XXXXXX)"
+  raw="${work}/disk.raw"
+  part="${work}/part.img"
+  pidfile="${work}/qsd.pid"
+  touch "$raw"
+  if ! qemu-storage-daemon \
+    --blockdev "driver=file,filename=${overlay},node-name=file" \
+    --blockdev "driver=qcow2,file=file,node-name=disk" \
+    --export "type=fuse,id=exp,node-name=disk,mountpoint=${raw},writable=on" \
+    --pidfile "$pidfile" \
+    --daemonize; then
+    echo "rig: qemu-storage-daemon failed to export ${overlay}" >&2
+    rm -rf "$work"
+    return 1
+  fi
+  if ! sfdisk -J "$raw" >"${work}/gpt.json"; then
+    vm_qsd_stop "$pidfile" "$raw"
+    rm -rf "$work"
+    return 1
+  fi
+  vm_qsd_stop "$pidfile" "$raw"
+  read -r start size < <(vm_gpt_linux_part "${work}/gpt.json")
+  if [ -z "$start" ] || [ -z "$size" ]; then
+    echo "rig: could not find a linux partition in ${overlay}" >&2
+    rm -rf "$work"
+    return 1
+  fi
+  touch "$part"
+  if ! qemu-storage-daemon \
+    --blockdev "driver=file,filename=${overlay},node-name=file" \
+    --blockdev "driver=qcow2,file=file,node-name=disk" \
+    --blockdev "driver=raw,file=disk,offset=${start},size=${size},node-name=part" \
+    --export "type=fuse,id=exp,node-name=part,mountpoint=${part},writable=on" \
+    --pidfile "$pidfile" \
+    --daemonize; then
+    echo "rig: qemu-storage-daemon failed to export linux partition" >&2
+    rm -rf "$work"
+    return 1
+  fi
+  cat >"${work}/20-rig.network" <<'EOF'
+[Match]
+Name=en*
+
+[Network]
+DHCP=no
+Address=10.0.2.15/24
+Gateway=10.0.2.2
+DNS=10.0.2.3
+EOF
+  cat >"${work}/rig.nmconnection" <<'EOF'
+[connection]
+id=rig-qemu
+type=ethernet
+autoconnect=true
+
+[ipv4]
+method=manual
+address1=10.0.2.15/24,10.0.2.2
+dns=10.0.2.3
+
+[ipv6]
+method=disabled
+EOF
+  cat >"${work}/rig-net.start" <<'EOF'
+#!/usr/bin/env bash
+for n in /sys/class/net/en* /sys/class/net/eth*; do
+  [ -e "$n" ] || continue
+  d=$(basename "$n")
+  ip link set "$d" up
+  ip addr add 10.0.2.15/24 dev "$d" 2>/dev/null || true
+  ip route replace default via 10.0.2.2 dev "$d" 2>/dev/null || true
+done
+rm -f /etc/resolv.conf
+printf 'nameserver 10.0.2.3\n' >/etc/resolv.conf
+rc-service sshd start 2>/dev/null || rc-update add sshd default 2>/dev/null || true
+exit 0
+EOF
+  "$debugfs" -w -R "mkdir /root/.ssh" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "mkdir /etc/systemd/network" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "mkdir /etc/local.d" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "mkdir /etc/NetworkManager" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "mkdir /etc/NetworkManager/system-connections" "$part" >/dev/null 2>&1 || true
+  if ! "$debugfs" -w -R "write ${pubkey_file} /root/.ssh/authorized_keys" "$part" >/dev/null; then
+    echo "rig: debugfs could not write authorized_keys" >&2
+    vm_qsd_stop "$pidfile" "$part"
+    rm -rf "$work"
+    return 1
+  fi
+  "$debugfs" -w -R "sif /root/.ssh mode 040700" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "sif /root/.ssh/authorized_keys mode 0100600" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "write ${work}/20-rig.network /etc/systemd/network/20-rig.network" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "write ${work}/rig.nmconnection /etc/NetworkManager/system-connections/rig.nmconnection" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "sif /etc/NetworkManager/system-connections/rig.nmconnection mode 0100600" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "write ${work}/rig-net.start /etc/local.d/rig-net.start" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "sif /etc/local.d/rig-net.start mode 0100755" "$part" >/dev/null 2>&1 || true
+  ssh-keygen -q -t ed25519 -f "${work}/ssh_host_ed25519_key" -N ""
+  printf 'HostKey /etc/ssh/ssh_host_ed25519_key\nPermitRootLogin prohibit-password\nPasswordAuthentication no\nPubkeyAuthentication yes\n' >"${work}/99-rig-sshd.conf"
+  "$debugfs" -w -R "mkdir /etc/ssh" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "mkdir /etc/ssh/sshd_config.d" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "write ${work}/ssh_host_ed25519_key /etc/ssh/ssh_host_ed25519_key" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "write ${work}/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ed25519_key.pub" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "sif /etc/ssh/ssh_host_ed25519_key mode 0100600" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "write ${work}/99-rig-sshd.conf /etc/ssh/sshd_config.d/99-rig.conf" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "symlink /etc/init.d/sshd /etc/runlevels/default/sshd" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "symlink /etc/init.d/local /etc/runlevels/default/local" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -R "dump /etc/shadow ${work}/shadow" "$part" >/dev/null 2>&1 || true
+  if [ -s "${work}/shadow" ]; then
+    python3 - "${work}/shadow" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+out = []
+for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    if line.startswith("root:"):
+        parts = line.split(":")
+        pw = parts[1] if len(parts) > 1 else "*"
+        if pw in {"*", "!", "!!", ""} or pw.startswith("!"):
+            # dummy SHA512 hash so OpenSSH does not treat the account as locked
+            parts[1] = "$6$rigvm$AtkY0fR4kQ8vN1p2s3u4v5w6x7y8z9a0b1c2d3e4f5g6h7i8j9k0l1m2n3o4p5"
+            if len(parts) < 9:
+                parts += [""] * (9 - len(parts))
+            line = ":".join(parts)
+    out.append(line)
+p.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+    "$debugfs" -w -R "write ${work}/shadow /etc/shadow" "$part" >/dev/null 2>&1 || true
+    "$debugfs" -w -R "sif /etc/shadow mode 0100640" "$part" >/dev/null 2>&1 || true
+  fi
+  sync
+  if ! "$debugfs" -R "stat /root/.ssh/authorized_keys" "$part" >/dev/null; then
+    echo "rig: authorized_keys missing after inject" >&2
+    vm_qsd_stop "$pidfile" "$part"
+    rm -rf "$work"
+    return 1
+  fi
+  vm_qsd_stop "$pidfile" "$part"
+  rm -rf "$work"
+  echo "rig: injected SSH key and qemu network into overlay"
+}
+
 vm_lxc_latest() {
   local relpath="$1"
   local html dates
@@ -251,7 +509,11 @@ vm_disk_url() {
 vm_guest_bootstrap_script() {
   cat <<'EOF'
 set -euo pipefail
-export PATH="$HOME/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="$HOME/.local/bin:/run/current-system/sw/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:+:$PATH}"
+if command -v rm >/dev/null 2>&1; then
+  rm -f /etc/resolv.conf 2>/dev/null || true
+fi
+printf 'nameserver 10.0.2.3\n' >/etc/resolv.conf 2>/dev/null || true
 if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
   if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" = 1 ]; then
     if [ "$(id -u)" -eq 0 ]; then
@@ -261,7 +523,7 @@ if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
     fi
   fi
 fi
-if ! command -v curl >/dev/null 2>&1; then
+if ! command -v curl >/dev/null 2>&1 || { [ ! -e /etc/ssl/certs/ca-certificates.crt ] && [ ! -e /etc/ssl/certs/ca-bundle.crt ]; }; then
   if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
@@ -276,6 +538,7 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 if ! command -v curl >/dev/null 2>&1; then
   echo "rig: curl is not installed in this guest" >&2
+  echo "rig: PATH=$PATH" >&2
   exit 1
 fi
 EOF
@@ -286,14 +549,30 @@ vm_guest_smoke_script() {
   local agent="$2"
   cat <<EOF
 set -euo pipefail
-export PATH="\$HOME/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-curl -fsSL ${install_url} | bash
+export PATH="\$HOME/.local/bin:/run/current-system/sw/bin:/usr/sbin:/usr/bin:/sbin:/bin\${PATH:+:\$PATH}"
+if command -v rm >/dev/null 2>&1; then
+  rm -f /etc/resolv.conf 2>/dev/null || true
+fi
+printf 'nameserver 10.0.2.3\\n' >/etc/resolv.conf 2>/dev/null || true
+if [ -f /tmp/rig-install.sh ]; then
+  bash /tmp/rig-install.sh
+else
+  curl -fsSL ${install_url} | bash
+fi
 export PATH="\$HOME/.local/bin:\$PATH"
 hash -r
 if [ -x /tmp/rig-local ]; then
   cp /tmp/rig-local "\$HOME/.local/bin/rig"
   chmod 0755 "\$HOME/.local/bin/rig"
 fi
+if [ -f /tmp/rig-install.sh ]; then
+  RIG_INSTALL_SOURCED=1
+  # shellcheck disable=SC1091
+  source /tmp/rig-install.sh
+  rig_wrap_fhs_if_needed "\$HOME/.local/bin/rig"
+fi
+export PATH="\$HOME/.local/bin:\$PATH"
+hash -r
 command -v rig >/dev/null
 rig version
 rig pull ${agent}
@@ -352,9 +631,12 @@ EOF
   cat >"${dir}/user-data" <<EOF
 #cloud-config
 # Incus images disable cloud-init networking (Incus attaches NICs).
-# Force DHCP on qemu user-net so hostfwd SSH works.
+# Force DHCP on qemu user-net so hostfwd SSH works. Do this in bootcmd
+# so apt can install openssh-server (Debian otherwise has no sshd).
 # Ubuntu 26.04 sshd@.service passes AuthorizedKeysFile via systemd
 # credentials, which hides ~/.ssh/authorized_keys for non-root.
+# OpenSSH refuses pubkey for locked accounts (leading '!' in shadow);
+# hashed_passwd "*" with lock_passwd false is "no password", not locked.
 write_files:
   - path: /etc/netplan/99-rig-dhcp.yaml
     permissions: "0644"
@@ -366,6 +648,15 @@ write_files:
             match:
               name: "en*"
             dhcp4: true
+  - path: /etc/systemd/network/20-rig-dhcp.network
+    permissions: "0644"
+    content: |
+      [Match]
+      Name=en*
+      [Network]
+      DNS=10.0.2.3
+      Address=10.0.2.15/24
+      Gateway=10.0.2.2
   - path: /etc/systemd/system/sshd@.service.d/99-rig.conf
     permissions: "0644"
     content: |
@@ -378,24 +669,42 @@ write_files:
       [Service]
       ExecStart=
       ExecStart=/usr/sbin/sshd -i
+  - path: /run/systemd/system/systemd-networkd-wait-online.service.d/99-rig.conf
+    permissions: "0644"
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/bin/true
+  - path: /run/systemd/system/NetworkManager-wait-online.service.d/99-rig.conf
+    permissions: "0644"
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/bin/true
+bootcmd:
+  - [ sh, -c, "exec >/dev/ttyS0 2>&1; echo '=== rig bootcmd ==='; mkdir -p /run/systemd/system/systemd-networkd-wait-online.service.d /run/systemd/system/NetworkManager-wait-online.service.d; printf '[Service]\\nExecStart=\\nExecStart=/bin/true\\n' >/run/systemd/system/systemd-networkd-wait-online.service.d/99-rig.conf; printf '[Service]\\nExecStart=\\nExecStart=/bin/true\\n' >/run/systemd/system/NetworkManager-wait-online.service.d/99-rig.conf; systemctl daemon-reload 2>/dev/null || true; systemctl mask --now --runtime systemd-networkd-wait-online.service systemd-networkd-wait-online.any.service NetworkManager-wait-online.service 2>/dev/null || true; i=0; while [ \$i -lt 40 ]; do for n in /sys/class/net/en* /sys/class/net/eth*; do [ -e \"\$n\" ] || continue; d=\$(basename \$n); ip link set \$d up; ip addr add 10.0.2.15/24 dev \$d 2>/dev/null || true; ip route replace default via 10.0.2.2 dev \$d 2>/dev/null || true; done; ip -4 addr show | grep -q 10.0.2.15 && break; i=\$((i+1)); sleep 0.5; done; rm -f /etc/resolv.conf; printf 'nameserver 10.0.2.3\\n' >/etc/resolv.conf; ip -br addr || true; cat /etc/resolv.conf; echo '=== end bootcmd ==='" ]
 users:
-  - name: ${VM_SSH_USER}
+  - name: ${VM_SSH_USER:-rig}
     sudo: ALL=(ALL) NOPASSWD:ALL
     groups: sudo,wheel
     lock_passwd: false
+    hashed_passwd: "*"
     ssh_authorized_keys:
       - ${pubkey}
     shell: /bin/bash
 ssh_pwauth: false
 package_update: false
 packages:
-  - openssh-server
+  - curl
+  - ca-certificates
 runcmd:
   - [ sh, -c, "netplan apply 2>/dev/null || true" ]
-  - [ sh, -c, "for n in /sys/class/net/en*; do [ -e \"\$n\" ] || continue; ip link set \$(basename \$n) up; done; command -v dhclient >/dev/null && dhclient -1 || true" ]
+  - [ sh, -c, "for n in /sys/class/net/en* /sys/class/net/eth*; do [ -e \"\$n\" ] || continue; d=\$(basename \$n); ip link set \$d up; ip addr add 10.0.2.15/24 dev \$d 2>/dev/null || true; ip route replace default via 10.0.2.2 dev \$d 2>/dev/null || true; done; rm -f /etc/resolv.conf; printf 'nameserver 10.0.2.3\\n' >/etc/resolv.conf" ]
+  - [ sh, -c, "if ! command -v sshd >/dev/null; then export DEBIAN_FRONTEND=noninteractive; (apt-get update -qq && apt-get install -y -qq openssh-server) || dnf install -y openssh-server || pacman -Sy --noconfirm openssh || true; fi" ]
   - [ systemctl, daemon-reload ]
-  - [ sh, -c, "systemctl restart ssh.socket 2>/dev/null || true; systemctl restart sshd.socket 2>/dev/null || true; systemctl try-restart ssh 2>/dev/null || true; systemctl try-restart sshd 2>/dev/null || true" ]
-  - [ sh, -c, "exec >/dev/ttyS0 2>&1; echo '=== rig guest ==='; ip -br addr || true; ss -lnt || true; getent passwd ${VM_SSH_USER} || true; ls -la /home/${VM_SSH_USER}/.ssh || true; echo '=== end ==='" ]
+  - [ sh, -c, "systemctl restart ssh.socket 2>/dev/null || true; systemctl restart sshd.socket 2>/dev/null || true; systemctl try-restart ssh 2>/dev/null || true; systemctl try-restart sshd 2>/dev/null || true; systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd 2>/dev/null || true" ]
+  - [ sh, -c, "passwd -u ${VM_SSH_USER:-rig} 2>/dev/null || usermod -U ${VM_SSH_USER:-rig} 2>/dev/null || true" ]
+  - [ sh, -c, "exec >/dev/ttyS0 2>&1; echo '=== rig guest ==='; ip -br addr || true; ss -lnt || true; cat /etc/resolv.conf || true; getent passwd ${VM_SSH_USER:-rig} || true; passwd -S ${VM_SSH_USER:-rig} || true; command -v sshd || true; ls -la /home/${VM_SSH_USER:-rig}/.ssh || true; echo '=== end ==='" ]
 EOF
 }
 
@@ -465,7 +774,7 @@ vm_wait_ssh() {
   local tries="${2:-180}"
   local serial="${3:-}"
   local sleep_for="${VM_SSH_WAIT_SLEEP:-1}"
-  local i err kind last=""
+  local i err kind last="" serial_pos=0 sz
   echo "rig: waiting for SSH ${VM_SSH_USER}@127.0.0.1:${port}"
   if [ -n "$serial" ]; then
     echo "rig: serial ${serial}"
@@ -488,13 +797,25 @@ vm_wait_ssh() {
       echo "rig: SSH wait ${i}/${tries}  ${err:-no output}"
       last="$err"
       if [ -n "$serial" ] && [ -s "$serial" ]; then
-        grep -aE 'cloud-init\[|login:|=== rig|ci-info: \| enp|Finished' "$serial" 2>/dev/null | tail -n 2 | sed 's/^/rig:   /'
+        sz="$(wc -c < "$serial" | tr -d ' ')"
+        if [ "$sz" -gt "$serial_pos" ]; then
+          tail -c +"$((serial_pos + 1))" "$serial" | grep -aE 'cloud-init\[|login:|=== rig|ci-info: \| enp|Finished|Hit:|Err:' | sed 's/^/rig:   /' || true
+          serial_pos="$sz"
+        fi
       fi
     fi
     sleep "$sleep_for"
   done
   echo "rig: SSH on 127.0.0.1:${port} never came up" >&2
   return 1
+}
+
+vm_ssh_tries() {
+  if [ "$(vm_accel "$1")" = tcg ]; then
+    printf '%s\n' "${VM_SSH_TRIES_TCG:-900}"
+  else
+    printf '%s\n' "${VM_SSH_TRIES:-180}"
+  fi
 }
 
 vm_launch_qemu() {
@@ -518,6 +839,11 @@ vm_launch_qemu() {
   qemu-img create -f qcow2 -F qcow2 -b "$base" "$overlay" >/dev/null
   qemu-img resize "$overlay" 20G >/dev/null
 
+  VM_SSH_USER="$(vm_ssh_user_for "$guest" "$arch")"
+  # Every Incus image needs qemu slirp (10.0.2.15 / DNS 10.0.2.3) before
+  # systemd-networkd-wait-online. NixOS/Gentoo also get root SSH keys.
+  vm_inject_guest_access "$overlay" "${VM_QEMU_WORKDIR}/id_ed25519.pub"
+
   vm_write_seed "$seed_dir" "$name" "$(cat "${VM_QEMU_WORKDIR}/id_ed25519.pub")"
   vm_make_cidata "$seed_dir" "$seed"
 
@@ -526,13 +852,14 @@ vm_launch_qemu() {
     echo "rig: /dev/kvm missing, falling back to tcg"
     accel="tcg"
   fi
+  qemu_bin="$(vm_qemu_bin "$arch")" || return 1
   if [ "$arch" = "aarch64" ]; then
-    qemu_bin="qemu-system-aarch64"
-    firmware="$(vm_aavmf)"
+    firmware="$(vm_aavmf)" || return 1
     if [ "$accel" = "kvm" ]; then
       cpu_arg="host"
     else
-      cpu_arg="max"
+      # TCG -cpu max enables SVE and other features that crash guest sshd (kex reset).
+      cpu_arg="cortex-a72"
     fi
     qemu_args=(
       -machine virt
@@ -540,8 +867,7 @@ vm_launch_qemu() {
       -bios "$firmware"
     )
   else
-    qemu_bin="qemu-system-x86_64"
-    firmware="$(vm_ovmf)"
+    firmware="$(vm_ovmf)" || return 1
     if [ "$accel" = "kvm" ]; then
       cpu_arg="host"
     else
@@ -553,11 +879,10 @@ vm_launch_qemu() {
       -drive if=pflash,format=raw,readonly=on,file="$firmware"
     )
   fi
-  vm_need_cmd "$qemu_bin"
-  vm_need_cmd qemu-img
+  vm_need_cmd qemu-img || return 1
 
   echo "==> ${name}  qemu-${accel}  ${relpath}/${date}/disk.qcow2"
-  "$qemu_bin" \
+  if ! "$qemu_bin" \
     "${qemu_args[@]}" \
     -accel "$accel" \
     -smp 2 \
@@ -569,7 +894,14 @@ vm_launch_qemu() {
     -device virtio-net-pci,netdev=n0 \
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:${port}-:22" \
     -pidfile "${work}/qemu.pid" \
-    -daemonize
+    -daemonize; then
+    echo "rig: ${qemu_bin} failed to start" >&2
+    return 1
+  fi
+  if [ ! -s "${work}/qemu.pid" ]; then
+    echo "rig: ${qemu_bin} did not write a pidfile" >&2
+    return 1
+  fi
 
   VM_QEMU_PIDS+=("$(cat "${work}/qemu.pid")")
   VM_QEMU_OVERLAYS+=("$overlay")
@@ -578,11 +910,19 @@ vm_launch_qemu() {
 
   local ok=0 wrap
   wrap="sudo -n bash -lc"
-  if vm_wait_ssh "$port" 180 "${work}/serial.log"; then
+  if vm_wait_ssh "$port" "$(vm_ssh_tries "$arch")" "${work}/serial.log"; then
     if vm_qemu_ssh "$port" "test \$(id -u) -eq 0"; then
       wrap="bash -lc"
     fi
     if vm_qemu_ssh "$port" "$wrap $(printf '%q' "$(vm_guest_bootstrap_script)")"; then
+      scp -i "${VM_QEMU_WORKDIR}/id_ed25519" \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR \
+        -P "$port" \
+        "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/install.sh" \
+        "${VM_SSH_USER}@127.0.0.1:/tmp/rig-install.sh"
       if [ -n "$VM_BINARY" ]; then
         scp -i "${VM_QEMU_WORKDIR}/id_ed25519" \
           -o IdentitiesOnly=yes \
@@ -628,17 +968,44 @@ vm_teardown_qemu() {
   echo "rig: stopped qemu $(basename "$(dirname "$overlay")")"
 }
 
+vm_install_traps() {
+  trap vm_cleanup EXIT
+  trap vm_on_interrupt INT TERM
+}
+
+vm_on_interrupt() {
+  echo "rig: interrupted — removing guest data" >&2
+  vm_cleanup
+  trap - EXIT INT TERM
+  exit 130
+}
+
 vm_cleanup() {
-  local pid overlay seed
+  local pid overlay seed work
+  local -a pids=()
   if [ "$VM_KEEP" = 1 ]; then
     echo "rig: --keep, leaving instances"
     return 0
   fi
+  if [ "${VM_CLEANING:-0}" = 1 ]; then
+    return 0
+  fi
+  VM_CLEANING=1
+
   for pid in "${VM_QEMU_PIDS[@]+"${VM_QEMU_PIDS[@]}"}"; do
     [ -n "$pid" ] || continue
-    kill "$pid" >/dev/null 2>&1 || true
-    wait "$pid" 2>/dev/null || true
+    pids+=("$pid")
   done
+  work="${VM_QEMU_WORKDIR:-}"
+  if [ -n "$work" ]; then
+    for pidfile in "$work"/*/qemu.pid; do
+      [ -f "$pidfile" ] || continue
+      pid="$(cat "$pidfile" 2>/dev/null || true)"
+      [ -n "$pid" ] && pids+=("$pid")
+    done
+  fi
+
+  echo "rig: removing guest data"
   for overlay in "${VM_QEMU_OVERLAYS[@]+"${VM_QEMU_OVERLAYS[@]}"}"; do
     [ -n "$overlay" ] || continue
     rm -f "$overlay"
@@ -647,9 +1014,14 @@ vm_cleanup() {
     [ -n "$seed" ] || continue
     rm -f "$seed"
   done
-  if [ -n "${VM_QEMU_WORKDIR:-}" ]; then
-    rm -rf "$VM_QEMU_WORKDIR"
+  if [ -n "$work" ]; then
+    rm -rf "$work"
   fi
+
+  for pid in "${pids[@]}"; do
+    [ -n "$pid" ] || continue
+    kill "$pid" >/dev/null 2>&1 || true
+  done
 }
 
 vm_run() {
@@ -661,7 +1033,7 @@ vm_run() {
     return 0
   fi
 
-  trap vm_cleanup EXIT
+  vm_install_traps
 
   vm_need_cmd curl
   vm_need_cmd ssh
