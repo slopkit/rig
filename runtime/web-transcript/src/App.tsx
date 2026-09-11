@@ -23,11 +23,18 @@ import {
   ToolOutput,
 } from "@/components/ai-elements/tool";
 import type { ToolUIPart } from "ai";
-import { mergeFrames, type LogFrame } from "./merge-frames";
+import { mergeFrames, userPromptNav, type LogFrame } from "./merge-frames";
 
 function wsUrl(path: string): string {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${location.host}${path}`;
+}
+
+function jumpToPrompt(id: string) {
+  document.getElementById(id)?.scrollIntoView({
+    block: "start",
+    behavior: "smooth",
+  });
 }
 
 export function App() {
@@ -76,73 +83,119 @@ export function App() {
   }, [path]);
 
   const items = useMemo(() => mergeFrames(frames), [frames]);
+  const prompts = useMemo(() => userPromptNav(items), [items]);
+
+  let promptIndex = 0;
 
   return (
-    <div className="flex h-full flex-col">
-      <Conversation className="h-full">
-        <ConversationContent>
-          {items.length === 0 ? (
-            <ConversationEmptyState />
-          ) : (
-            items.map((item, index) => {
-              if (item.kind === "thought") {
-                return (
-                  <Reasoning
-                    defaultOpen
-                    isStreaming={index === items.length - 1}
-                    key={item.key}
-                  >
-                    <ReasoningTrigger />
-                    <ReasoningContent>{item.text}</ReasoningContent>
-                  </Reasoning>
-                );
-              }
-              if (item.kind === "tool" && item.tool) {
-                const tool = item.tool;
-                const type = `tool-${tool.name}` as ToolUIPart["type"];
-                return (
-                  <Tool
-                    defaultOpen={
-                      tool.state === "output-available" ||
-                      tool.state === "output-error"
-                    }
-                    key={item.key}
-                  >
-                    <ToolHeader
-                      state={tool.state}
-                      title={tool.name}
-                      type={type}
-                    />
-                    <ToolContent>
-                      {tool.input !== undefined && (
-                        <ToolInput input={tool.input} />
-                      )}
-                      <ToolOutput
-                        errorText={tool.errorText}
-                        output={tool.output}
+    <div className="flex h-full min-h-0">
+      {prompts.length > 0 && (
+        <nav
+          aria-label="Jump to prompt"
+          className="flex w-44 shrink-0 flex-col gap-1 overflow-y-auto border-r border-border bg-card/60 p-2"
+        >
+          <p className="px-1 pb-1 font-medium text-[0.65rem] text-muted-foreground uppercase tracking-wider">
+            Prompts
+          </p>
+          {prompts.map((prompt, index) => (
+            <button
+              className="rounded-md px-2 py-1.5 text-left text-xs leading-snug text-muted-foreground hover:bg-muted hover:text-foreground"
+              key={prompt.id}
+              onClick={() => jumpToPrompt(prompt.id)}
+              type="button"
+            >
+              <span className="mr-1.5 font-mono text-[0.65rem] text-primary">
+                {index + 1}
+              </span>
+              {prompt.preview}
+            </button>
+          ))}
+        </nav>
+      )}
+      <div className="relative flex min-w-0 flex-1 flex-col">
+        <Conversation className="h-full">
+          <ConversationContent>
+            {items.length === 0 ? (
+              <ConversationEmptyState />
+            ) : (
+              items.map((item, index) => {
+                if (item.kind === "thought") {
+                  return (
+                    <Reasoning
+                      defaultOpen
+                      isStreaming={index === items.length - 1}
+                      key={item.key}
+                    >
+                      <ReasoningTrigger />
+                      <ReasoningContent>{item.text}</ReasoningContent>
+                    </Reasoning>
+                  );
+                }
+                if (item.kind === "tool" && item.tool) {
+                  const tool = item.tool;
+                  const type = `tool-${tool.name}` as ToolUIPart["type"];
+                  return (
+                    <Tool
+                      defaultOpen={
+                        tool.state === "output-available" ||
+                        tool.state === "output-error"
+                      }
+                      key={item.key}
+                    >
+                      <ToolHeader
+                        state={tool.state}
+                        title={tool.name}
+                        type={type}
                       />
-                    </ToolContent>
-                  </Tool>
+                      <ToolContent>
+                        {tool.input !== undefined && (
+                          <ToolInput input={tool.input} />
+                        )}
+                        <ToolOutput
+                          errorText={tool.errorText}
+                          output={tool.output}
+                        />
+                      </ToolContent>
+                    </Tool>
+                  );
+                }
+                if (item.kind === "user") {
+                  const prompt = prompts[promptIndex++] ?? {
+                    id: `prompt-${promptIndex}`,
+                    preview: "",
+                  };
+                  const body = item.text.startsWith("› ")
+                    ? item.text.slice(2)
+                    : item.text;
+                  return (
+                    <Message
+                      className="scroll-mt-3"
+                      from="user"
+                      id={prompt.id}
+                      key={item.key}
+                    >
+                      <MessageContent>
+                        <MessageResponse>{body}</MessageResponse>
+                      </MessageContent>
+                    </Message>
+                  );
+                }
+                return (
+                  <Message from="assistant" key={item.key}>
+                    <MessageContent>
+                      <MessageResponse>{item.text}</MessageResponse>
+                    </MessageContent>
+                  </Message>
                 );
-              }
-              const from = item.kind === "user" ? "user" : "assistant";
-              const body =
-                item.kind === "user" && item.text.startsWith("› ")
-                  ? item.text.slice(2)
-                  : item.text;
-              return (
-                <Message from={from} key={item.key}>
-                  <MessageContent>
-                    <MessageResponse>{body}</MessageResponse>
-                  </MessageContent>
-                </Message>
-              );
-            })
-          )}
-        </ConversationContent>
-        <ConversationScrollButton />
-      </Conversation>
-      <p className="px-4 py-2 text-muted-foreground text-xs">{status}</p>
+              })
+            )}
+          </ConversationContent>
+          <ConversationScrollButton />
+        </Conversation>
+        <p className="pointer-events-none absolute right-3 bottom-2 rounded-md bg-background/80 px-2 py-1 text-muted-foreground text-[0.65rem]">
+          {status}
+        </p>
+      </div>
     </div>
   );
 }

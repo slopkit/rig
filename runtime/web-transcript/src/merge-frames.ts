@@ -25,6 +25,29 @@ export type Item = {
   tool?: SessionTool;
 };
 
+export type UserPrompt = {
+  id: string;
+  preview: string;
+};
+
+const PROMPT_PREVIEW = 80;
+
+function promptPreview(text: string): string {
+  const body = text.startsWith("› ") ? text.slice(2) : text;
+  const preview = body.replace(/\s+/g, " ").trim();
+  if (preview.length <= PROMPT_PREVIEW) return preview;
+  return `${preview.slice(0, 77)}…`;
+}
+
+export function userPromptNav(items: Item[]): UserPrompt[] {
+  return items
+    .filter((item) => item.kind === "user")
+    .map((item, index) => ({
+      id: `prompt-${index}`,
+      preview: promptPreview(item.text) || `Prompt ${index + 1}`,
+    }));
+}
+
 function patchTool(prev: SessionTool | undefined, next: SessionTool): SessionTool {
   const name =
     next.name && next.name !== "tool" ? next.name : (prev?.name ?? next.name);

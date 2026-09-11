@@ -81,6 +81,46 @@ describe("runtime summary page", () => {
     expect(html).toContain(">Logs<");
   });
 
+  test("GET / uses a slim vk-navbar whose brand links to the sessions list", async () => {
+    const html = await (
+      await appWithStore().handle(new Request("http://runtime.test/"))
+    ).text();
+    expect(html).toContain("<vk-navbar");
+    expect(html).toContain('brand-href="/"');
+    expect(html).toContain('slot="brand"');
+    expect(html).toContain("brand-slot");
+    expect(html).not.toContain('class="logo-text"');
+    expect(html).not.toContain('class="logo-mark"');
+  });
+
+  test("GET /sessions/:name has breadcrumbs back to sessions", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const html = await (
+      await appWithStore(store).handle(
+        new Request("http://runtime.test/sessions/deepwriter-alpha"),
+      )
+    ).text();
+    expect(html).toContain("<vk-breadcrumb");
+    expect(html).toMatch(/items="[^"]*Sessions\|\/,/);
+    expect(html).toContain("deepwriter-alpha");
+    expect(html).toContain('brand-href="/"');
+  });
+
+  test("GET /sessions/:name fills the viewport with log panes", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const html = await (
+      await appWithStore(store).handle(
+        new Request("http://runtime.test/sessions/deepwriter-alpha"),
+      )
+    ).text();
+    expect(html).toContain("session-page");
+    expect(html).toContain("session-stage");
+    expect(html).not.toMatch(/<h[12] class="hero-title"/);
+    expect(html).not.toContain('class="site-footer"');
+  });
+
   test("GET /sessions/:name renders Session and Process tabs", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
@@ -107,6 +147,15 @@ describe("runtime summary page", () => {
     const html = await res.text();
     expect(html).toContain('id="root"');
     expect(html).toContain("/transcript/assets/");
+  });
+
+  test("transcript App renders a jump list for user prompts", async () => {
+    const src = await Bun.file(
+      new URL("../web-transcript/src/App.tsx", import.meta.url),
+    ).text();
+    expect(src).toContain("userPromptNav");
+    expect(src).toContain("Jump to prompt");
+    expect(src).toContain("id={prompt.id}");
   });
 
   test("transcript App renders thought chunks with Elements Reasoning", async () => {
