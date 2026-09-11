@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { init } from "@flue/runtime";
 import { start } from "@flue/runtime/node";
 import { acpUpdateFromChunk, acpUpdatesFromChunks } from "./acp-updates.mjs";
+import { describeError } from "./describe-error.mjs";
 
 const DEFAULT_LISTEN = "127.0.0.1:3583";
 const DEFAULT_AGENT_MODULE_ROOTS = "/lib/node_modules";
@@ -119,7 +120,7 @@ async function handle(request, response) {
       updates: acpUpdatesFromChunks(chunks),
     });
   } catch (error) {
-    const output = describe(error);
+    const output = describeError(error);
     log(`prompt failed: ${output}`);
     const result = {
       ok: false,
@@ -153,7 +154,7 @@ async function importModule(modulePath) {
   try {
     return await import(pathToFileURL(modulePath).href);
   } catch (error) {
-    fail(`cannot load ${modulePath}: ${describe(error)}`);
+    fail(`cannot load ${modulePath}: ${describeError(error)}`);
   }
 }
 
@@ -198,7 +199,7 @@ function respondJson(response, status, payload) {
 }
 
 function respondError(response, error) {
-  const output = describe(error);
+  const output = describeError(error);
   log(`prompt failed: ${output}`);
   if (response.headersSent) {
     response.end();
@@ -218,13 +219,9 @@ async function shutdown() {
   try {
     await flue.stop();
   } catch (error) {
-    log(`shutdown: ${describe(error)}`);
+    log(`shutdown: ${describeError(error)}`);
   }
   process.exit(0);
-}
-
-function describe(error) {
-  return error instanceof Error ? (error.stack ?? error.message) : String(error);
 }
 
 function log(message) {
