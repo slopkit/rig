@@ -345,7 +345,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - Prefer layers to declare language/runtime deps via generic language modules so agent and workspace installs do not conflict.
 - Pulled agents and the local runtime must work without a workspace `flake.nix`; a workspace is only required when developing custom images.
 - User-facing names are `rig` (`rig build`, not `compose` or `kit`); keep the Nix contract names (`kitLayers`, `kitAgent`, `lib.evalKit`).
-- Compile and ship portable `rig` binaries for glibc Linux and macOS (FHS loaders, not a `/nix/store` interpreter, not musl/Alpine); bake `rig version` with `--define process.env.RIG_*` as those exact identifiers (do not alias `process.env`); `install.sh` and CI must select/publish `rig-linux-x64`, `rig-linux-arm64`, `rig-darwin-arm64`, and `rig-darwin-x64`.
+- Compile and ship portable `rig` binaries for glibc Linux and macOS (FHS loaders, not a `/nix/store` interpreter, not musl/Alpine); bake `rig version` with `--define process.env.RIG_*` as those exact identifiers (do not alias `process.env`); `install.sh` and CI must select/publish `rig-linux-x64`, `rig-linux-arm64`, `rig-darwin-arm64`, and `rig-darwin-x64`. Cross-distro smoke of the Linux binaries uses QEMU only (`scripts/test-rig-vms.sh`; not Incus; no macOS in that harness); cache disk images and destroy VM runtime data after the run.
 
 ## Learned Workspace Facts
 

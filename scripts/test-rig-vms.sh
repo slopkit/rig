@@ -353,6 +353,8 @@ EOF
 #cloud-config
 # Incus images disable cloud-init networking (Incus attaches NICs).
 # Force DHCP on qemu user-net so hostfwd SSH works.
+# Ubuntu 26.04 sshd@.service passes AuthorizedKeysFile via systemd
+# credentials, which hides ~/.ssh/authorized_keys for non-root.
 write_files:
   - path: /etc/netplan/99-rig-dhcp.yaml
     permissions: "0644"
@@ -364,23 +366,36 @@ write_files:
             match:
               name: "en*"
             dhcp4: true
+  - path: /etc/systemd/system/sshd@.service.d/99-rig.conf
+    permissions: "0644"
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/usr/sbin/sshd -i
+  - path: /etc/systemd/system/ssh@.service.d/99-rig.conf
+    permissions: "0644"
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/usr/sbin/sshd -i
 users:
   - name: ${VM_SSH_USER}
     sudo: ALL=(ALL) NOPASSWD:ALL
     groups: sudo,wheel
-    lock_passwd: true
+    lock_passwd: false
     ssh_authorized_keys:
       - ${pubkey}
     shell: /bin/bash
 ssh_pwauth: false
-package_update: true
+package_update: false
 packages:
-  - curl
-  - ca-certificates
   - openssh-server
 runcmd:
   - [ sh, -c, "netplan apply 2>/dev/null || true" ]
-  - [ sh, -c, "for n in /sys/class/net/en*; do ip link set \$(basename \$n) up; done; dhclient -1 || true" ]
+  - [ sh, -c, "for n in /sys/class/net/en*; do [ -e \"\$n\" ] || continue; ip link set \$(basename \$n) up; done; command -v dhclient >/dev/null && dhclient -1 || true" ]
+  - [ systemctl, daemon-reload ]
+  - [ sh, -c, "systemctl restart ssh.socket 2>/dev/null || true; systemctl restart sshd.socket 2>/dev/null || true; systemctl try-restart ssh 2>/dev/null || true; systemctl try-restart sshd 2>/dev/null || true" ]
+  - [ sh, -c, "exec >/dev/ttyS0 2>&1; echo '=== rig guest ==='; ip -br addr || true; ss -lnt || true; getent passwd ${VM_SSH_USER} || true; ls -la /home/${VM_SSH_USER}/.ssh || true; echo '=== end ==='" ]
 EOF
 }
 
@@ -425,24 +440,58 @@ vm_qemu_ssh() {
   local port="$1"
   shift
   ssh -i "${VM_QEMU_WORKDIR}/id_ed25519" \
+    -o IdentitiesOnly=yes \
+    -o BatchMode=yes \
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
-    -o ConnectTimeout=5 \
+    -o ConnectTimeout=2 \
     -o LogLevel=ERROR \
     -p "$port" \
     "${VM_SSH_USER}@127.0.0.1" \
     "$@"
 }
 
+# ok | auth | wait — auth means sshd answered and rejected us (do not keep polling).
+vm_ssh_err_kind() {
+  case "$1" in
+    "") printf 'ok\n' ;;
+    *"Permission denied"*|*"Too many authentication"*) printf 'auth\n' ;;
+    *) printf 'wait\n' ;;
+  esac
+}
+
 vm_wait_ssh() {
   local port="$1"
   local tries="${2:-180}"
-  local i
+  local serial="${3:-}"
+  local sleep_for="${VM_SSH_WAIT_SLEEP:-1}"
+  local i err kind last=""
+  echo "rig: waiting for SSH ${VM_SSH_USER}@127.0.0.1:${port}"
+  if [ -n "$serial" ]; then
+    echo "rig: serial ${serial}"
+  fi
   for i in $(seq 1 "$tries"); do
-    if vm_qemu_ssh "$port" true >/dev/null 2>&1; then
+    if err="$(vm_qemu_ssh "$port" true 2>&1)"; then
+      echo "rig: SSH is up (${i}/${tries})"
       return 0
     fi
-    sleep 2
+    kind="$(vm_ssh_err_kind "$err")"
+    if [ "$kind" = auth ]; then
+      echo "rig: SSH rejected the key after ${i} attempt(s)" >&2
+      echo "$err" >&2
+      if [ -n "$serial" ]; then
+        echo "rig: serial ${serial}" >&2
+      fi
+      return 1
+    fi
+    if [ "$err" != "$last" ] || [ $((i % 5)) -eq 1 ]; then
+      echo "rig: SSH wait ${i}/${tries}  ${err:-no output}"
+      last="$err"
+      if [ -n "$serial" ] && [ -s "$serial" ]; then
+        grep -aE 'cloud-init\[|login:|=== rig|ci-info: \| enp|Finished' "$serial" 2>/dev/null | tail -n 2 | sed 's/^/rig:   /'
+      fi
+    fi
+    sleep "$sleep_for"
   done
   echo "rig: SSH on 127.0.0.1:${port} never came up" >&2
   return 1
@@ -525,16 +574,18 @@ vm_launch_qemu() {
   VM_QEMU_PIDS+=("$(cat "${work}/qemu.pid")")
   VM_QEMU_OVERLAYS+=("$overlay")
   VM_QEMU_SEEDS+=("$seed")
+  echo "rig: pid $(cat "${work}/qemu.pid")  ssh ${VM_SSH_USER}@127.0.0.1:${port}  serial ${work}/serial.log"
 
   local ok=0 wrap
   wrap="sudo -n bash -lc"
-  if vm_wait_ssh "$port"; then
+  if vm_wait_ssh "$port" 180 "${work}/serial.log"; then
     if vm_qemu_ssh "$port" "test \$(id -u) -eq 0"; then
       wrap="bash -lc"
     fi
     if vm_qemu_ssh "$port" "$wrap $(printf '%q' "$(vm_guest_bootstrap_script)")"; then
       if [ -n "$VM_BINARY" ]; then
         scp -i "${VM_QEMU_WORKDIR}/id_ed25519" \
+          -o IdentitiesOnly=yes \
           -o StrictHostKeyChecking=no \
           -o UserKnownHostsFile=/dev/null \
           -o LogLevel=ERROR \

@@ -166,6 +166,56 @@ describe("test-rig-vms args and cleanup", () => {
     expect(out).toContain("dhcp4");
   });
 
+  test("seed stops Ubuntu sshd from ignoring home authorized_keys", () => {
+    const { out, status } = sourced(
+      'd=$(mktemp -d) && vm_write_seed "$d" testhost "ssh-ed25519 AAAA test" && rg -n "sshd -i|lock_passwd|package_update" "$d/user-data"',
+    );
+    expect(status).toBe(0);
+    expect(out).toContain("sshd -i");
+    expect(out).toContain("lock_passwd: false");
+    expect(out).toContain("package_update: false");
+    expect(out).not.toContain("CREDENTIALS_DIRECTORY");
+  });
+
+  test("SSH client uses only the guest key", () => {
+    const { out, status } = sourced("type vm_qemu_ssh | rg IdentitiesOnly");
+    expect(status).toBe(0);
+    expect(out).toContain("IdentitiesOnly=yes");
+  });
+
+  test("SSH wait treats permission denied as a hard failure", () => {
+    const { out, status, err } = sourced(`
+      VM_SSH_WAIT_SLEEP=0
+      vm_qemu_ssh() { echo 'rig@127.0.0.1: Permission denied (publickey,keyboard-interactive).' >&2; return 1; }
+      vm_wait_ssh 22000 30 /tmp/does-not-exist
+    `);
+    expect(status).not.toBe(0);
+    expect(`${out}\n${err}`).toContain("Permission denied");
+    expect(`${out}\n${err}`).not.toContain("never came up");
+  });
+
+  test("SSH wait retries banner timeouts and prints progress", () => {
+    const { out, status, err } = sourced(`
+      VM_SSH_WAIT_SLEEP=0
+      c=$(mktemp)
+      echo 0 > "$c"
+      vm_qemu_ssh() {
+        n=$(cat "$c")
+        n=$((n+1))
+        echo "$n" > "$c"
+        if [ "$n" -lt 3 ]; then
+          echo 'Connection timed out during banner exchange' >&2
+          return 1
+        fi
+        return 0
+      }
+      vm_wait_ssh 22000 10 /tmp/does-not-exist
+      rm -f "$c"
+    `);
+    expect(status).toBe(0);
+    expect(`${out}\n${err}`).toMatch(/SSH wait/i);
+  });
+
   test(" --keep leaves instances alone", () => {
     const { out, status } = sourced('vm_parse_args --keep && echo "$VM_KEEP"');
     expect(status).toBe(0);
