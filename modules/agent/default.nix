@@ -76,6 +76,7 @@ let
   agentMeta = {
     name = cfg.name;
     description = cfg.description;
+    avatar = cfg.avatar;
     stack = orderedLayerNames;
     skills = skillsManifest;
     mcp = mcpManifest;

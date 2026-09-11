@@ -437,6 +437,31 @@ describe("runtime summary page", () => {
     expect(html).toContain(`src="${image}/avatar.svg"`);
   });
 
+  test("GET / uses agent.avatar from the pulled card", async () => {
+    const specUrl = "https://agency.slopkit.dev/avatars/richard.png";
+    const store = new SessionStore({
+      nix: {
+        id: "nix",
+        async create(spec: SessionSpec): Promise<SessionRecord> {
+          return {
+            ...spec,
+            status: "running",
+            createdAt: new Date().toISOString(),
+            avatarUrl: specUrl,
+          };
+        },
+      },
+    });
+    await store.create({
+      name: "spec-face",
+      agent: "https://repo.slopkit.dev/agents/agency-scaffolder@latest",
+    });
+    const html = await (
+      await appWithStore(store).handle(new Request("http://runtime.test/"))
+    ).text();
+    expect(html).toContain(`src="${specUrl}"`);
+  });
+
   test("GET / uses catalog page chrome", async () => {
     const html = await (
       await appWithStore().handle(new Request("http://runtime.test/"))

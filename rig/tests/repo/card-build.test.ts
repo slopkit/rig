@@ -195,6 +195,7 @@ describe("buildAgentCard", () => {
     const agent: NixAgent = {
       name: "devops",
       description: "Cross-forge devops agent.",
+      avatar: "https://agency.slopkit.dev/avatars/richard.png",
       stackDeclared: ["gitlab"],
       stack: ["gitlab"],
       harnesses: ["opencode", "claude"],
@@ -216,6 +217,7 @@ describe("buildAgentCard", () => {
       ],
     });
     expect(card.description).toBe("Cross-forge devops agent.");
+    expect(card.avatarUrl).toBe("https://agency.slopkit.dev/avatars/richard.png");
     expect(card.layers[0]?.packages).toEqual(["glab-1.53.0"]);
     expect(card.layers[0]?.hooks?.[0]?.id).toBe("tool.before");
     expect(card.mcp).toEqual(["gitlab"]);

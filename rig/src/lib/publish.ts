@@ -97,15 +97,27 @@ function versionsFor(catalog: RepoCatalog, kind: "agent" | "layer", name: string
   return list.find((e) => e.name === name)?.versions ?? [];
 }
 
+function isRepoHostedAvatar(avatarUrl: string, repo: string): boolean {
+  try {
+    const repoUrl = repo.startsWith("http") ? repo : `https://${repo}`;
+    return new URL(avatarUrl).host === new URL(repoUrl).host;
+  } catch {
+    return false;
+  }
+}
+
 /** Copy a card onto another tag without leaving the source tag in @latest JSON. */
 export function retargetCard(card: ArtifactCard, ref: ImageRef): ArtifactCard {
   const image = formatImageRef(ref);
   const avatarName = card.avatarUrl.split("/").pop() || "avatar.svg";
+  const avatarUrl = isRepoHostedAvatar(card.avatarUrl, ref.repo)
+    ? publicObjectUrl(ref.repo, `${objectPrefix(ref)}/${avatarName}`)
+    : card.avatarUrl;
   return {
     ...card,
     tag: ref.tag,
     image,
-    avatarUrl: publicObjectUrl(ref.repo, `${objectPrefix(ref)}/${avatarName}`),
+    avatarUrl,
     pullCommand: `rig pull ${image}`,
     runCommands: card.runCommands.map((cmd) =>
       cmd.label === "Pull" ? { ...cmd, command: `rig pull ${image}` } : cmd,

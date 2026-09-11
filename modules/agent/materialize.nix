@@ -189,7 +189,7 @@ let
   };
 
   stackJson = builtins.toJSON {
-    inherit (agent) name description;
+    inherit (agent) name description avatar;
     stack = agent.stack;
     stackDeclared = agent.stackDeclared;
     skills = map (s: s.name) agent.skills;

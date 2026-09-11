@@ -38,7 +38,7 @@ export function summaryPageHtml(
         name: session.name ?? session.id,
         status: session.status,
         progress: session.progress,
-        avatarSrc: avatarSrc(session.agent),
+        avatarSrc: avatarSrc(session),
         imageHtml: imageLink(session.agent),
         uptime: formatUptime(session.createdAt),
         home: home === null ? "—" : formatSize(home),
@@ -63,7 +63,7 @@ export function sessionDetailPageHtml(
     id: session.id,
     status: session.status,
     agent: session.agent,
-    avatarSrc: avatarSrc(session.agent),
+    avatarSrc: avatarSrc(session),
     imageHtml: imageLink(session.agent),
     uptime: formatUptime(session.createdAt),
     logsWsPath: `/v1/sessions/${encodeURIComponent(session.id)}/logs/ws`,
@@ -83,15 +83,17 @@ function imageLink(agent: string): string {
   }
 }
 
-function avatarSrc(agent: string): string {
-  if (isSessionImageRef(agent)) {
+function avatarSrc(session: { agent: string; avatarUrl?: string }): string {
+  const spec = (session.avatarUrl ?? "").trim();
+  if (/^https?:\/\//i.test(spec) || spec.startsWith("/")) return spec;
+  if (isSessionImageRef(session.agent)) {
     try {
-      return `${websiteUrl(parseImageRef(agent, undefined, "agent"))}/avatar.svg`;
+      return `${websiteUrl(parseImageRef(session.agent, undefined, "agent"))}/avatar.svg`;
     } catch {
       // fall through to a generated avatar
     }
   }
-  return `/avatars/${encodeURIComponent(localAgentName(agent))}.svg`;
+  return `/avatars/${encodeURIComponent(localAgentName(session.agent))}.svg`;
 }
 
 function localAgentName(agent: string): string {

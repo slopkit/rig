@@ -17,6 +17,12 @@ in
       description = "What this agent is for.";
     };
 
+    avatar = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      description = "Public HTTPS URL for this agent's avatar. Empty falls back to assets/avatars/avatar-<name>.png or a generated SVG.";
+    };
+
     layers = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule layerType);
       default = { };

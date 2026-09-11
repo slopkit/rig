@@ -3,7 +3,9 @@ import {
   catalogPublishImages,
   parsePublishArgs,
   publishAll,
+  retargetCard,
 } from "../../src/lib/publish.ts";
+import type { ArtifactCard } from "../../src/lib/card.ts";
 
 describe("parsePublishArgs", () => {
   test("keeps a single image publish", () => {
@@ -110,5 +112,62 @@ describe("publishAll", () => {
       },
     ]);
     expect(results).toHaveLength(2);
+  });
+});
+
+describe("retargetCard", () => {
+  const base = {
+    kind: "agent" as const,
+    name: "agency-scaffolder",
+    tag: "abc",
+    description: "",
+    repo: "https://repo.slopkit.dev",
+    image: "https://repo.slopkit.dev/agents/agency-scaffolder@abc",
+    stack: [],
+    depends: [],
+    layers: [],
+    secrets: [],
+    skills: [],
+    mcp: [],
+    sandbox: { networkAllow: 0, writeAllow: 0 },
+    sizeBytes: 1,
+    sizeMiB: 0,
+    pulls: 0,
+    versions: [],
+    publishedAt: "2026-09-11T00:00:00.000Z",
+    pullCommand: "rig pull x",
+    runCommands: [{ label: "Pull", command: "rig pull x" }],
+  } satisfies Partial<ArtifactCard> as ArtifactCard;
+
+  test("keeps an external agent.avatar URL", () => {
+    const card = retargetCard(
+      { ...base, avatarUrl: "https://agency.slopkit.dev/avatars/richard.png" },
+      {
+        repo: "https://repo.slopkit.dev",
+        kind: "agent",
+        name: "agency-scaffolder",
+        tag: "latest",
+      },
+    );
+    expect(card.avatarUrl).toBe("https://agency.slopkit.dev/avatars/richard.png");
+    expect(card.tag).toBe("latest");
+  });
+
+  test("rewrites a repo-hosted avatar onto the new tag prefix", () => {
+    const card = retargetCard(
+      {
+        ...base,
+        avatarUrl: "https://repo.slopkit.dev/agents/agency-scaffolder@abc/avatar.svg",
+      },
+      {
+        repo: "https://repo.slopkit.dev",
+        kind: "agent",
+        name: "agency-scaffolder",
+        tag: "latest",
+      },
+    );
+    expect(card.avatarUrl).toBe(
+      "https://repo.slopkit.dev/agents/agency-scaffolder@latest/avatar.svg",
+    );
   });
 });

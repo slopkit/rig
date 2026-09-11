@@ -31,6 +31,8 @@ export type SessionRecord = SessionSpec & {
   attachUrl?: string;
   acpUrl?: string;
   webUrl?: string;
+  /** Public avatar from `agent.avatar` / the pulled card. */
+  avatarUrl?: string;
   error?: string;
   /** Applied sandbox policy summary (default-deny + grants). */
   sandbox?: {

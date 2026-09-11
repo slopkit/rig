@@ -151,6 +151,7 @@ rec {
       {
         name = cfg.name;
         description = cfg.description;
+        avatar = cfg.avatar;
         stackDeclared = cfg.stack;
         inherit stack;
         layers = layersExport;

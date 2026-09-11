@@ -17,6 +17,13 @@ import { formatImageRef, objectPrefix, publicObjectUrl, websiteUrl, type ImageRe
 import { avatarFile } from "./avatar.ts";
 import type { NixAgent, NixCatalog, NixLayer, NixSandbox, NixSkill } from "./nix-eval.ts";
 
+/** Spec `agent.avatar` wins when it is an absolute http(s) URL. */
+export function specAvatarUrl(avatar: string | undefined): string | null {
+  const value = (avatar ?? "").trim();
+  if (/^https?:\/\//i.test(value)) return value;
+  return null;
+}
+
 export function parseSecretspecSecrets(text: string): CardSecret[] {
   const section = text.match(/\[profiles\.default\]([\s\S]*?)(?=\n\[|$)/);
   const body = section ? section[1] : text;
@@ -222,7 +229,10 @@ export function buildAgentCard(opts: {
   const ref: ImageRef = { repo: opts.repo, kind: "agent", name: opts.agent.name, tag: opts.tag };
   const image = formatImageRef(ref);
   const prefix = objectPrefix(ref);
-  const avatar = avatarFile(opts.root, opts.agent.name);
+  const specAvatar = specAvatarUrl(opts.agent.avatar);
+  const avatar = specAvatar
+    ? { file: "avatar.png" }
+    : avatarFile(opts.root, opts.agent.name);
   const layers = opts.layerRefs.map((layerRefCard) => {
     const layer = opts.agent.layers[layerRefCard.name] ?? opts.catalog.layers[layerRefCard.name];
     return detailFromLayer(opts.root, layerRefCard, layer);
@@ -246,7 +256,8 @@ export function buildAgentCard(opts: {
     description: opts.agent.description,
     repo: opts.repo,
     image,
-    avatarUrl: publicObjectUrl(opts.repo, `${prefix}/${avatar.file}`),
+    avatarUrl: specAvatar ??
+      publicObjectUrl(opts.repo, `${prefix}/${avatar.file}`),
     stack: opts.agent.stack,
     depends: [],
     layers,

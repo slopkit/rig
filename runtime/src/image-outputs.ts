@@ -28,7 +28,7 @@ export async function resolveImageOutputs(
       storePath: string,
     ) => Promise<string>;
   } = {},
-): Promise<{ materialize: string; root: string }> {
+): Promise<{ materialize: string; root: string; avatarUrl?: string }> {
   if (!isSessionImageRef(raw)) {
     throw new Error(`not an image ref: ${raw}`);
   }
@@ -62,5 +62,5 @@ export async function resolveImageOutputs(
   } finally {
     db.close();
   }
-  return realized;
+  return { ...realized, avatarUrl: pulled.card.avatarUrl };
 }

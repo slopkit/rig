@@ -80,6 +80,8 @@ export type NixLayer = {
 export type NixAgent = {
   name: string;
   description: string;
+  /** Public HTTPS avatar URL from `agent.avatar`. Empty when unset. */
+  avatar?: string;
   stackDeclared: string[];
   stack: string[];
   skills?: NixSkill[];
@@ -94,6 +96,7 @@ export type NixCatalog = {
     {
       name: string;
       description: string;
+      avatar?: string;
       stackDeclared: string[];
       stack: string[];
       skills?: NixSkill[];
@@ -116,9 +119,8 @@ async function nixEvalJson<T>(root: string, installable: string): Promise<T> {
   if (result.exitCode !== 0) {
     const stderr = result.stderr.toString().trim();
     const stdout = result.stdout.toString().trim();
-    throw new Error(
-      `nix eval ${installable} failed: ${stderr || stdout || `exit ${result.exitCode}`}`,
-    );
+    const detail = [stderr, stdout].filter(Boolean).join("\n") || `exit ${result.exitCode}`;
+    throw new Error(`nix eval ${installable} failed: ${detail}`);
   }
   const stdout = result.stdout.toString();
   let parsed: T;

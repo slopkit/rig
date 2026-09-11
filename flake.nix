@@ -92,16 +92,16 @@
           inherit layers;
           agents = {
             devops = {
-              inherit (devops) name description stackDeclared stack skills harnesses;
+              inherit (devops) name description avatar stackDeclared stack skills harnesses;
             };
             gitlab-only = {
-              inherit (gitlabOnly) name description stackDeclared stack skills harnesses;
+              inherit (gitlabOnly) name description avatar stackDeclared stack skills harnesses;
             };
             github-skill-demo = {
-              inherit (ghSkill) name description stackDeclared stack skills harnesses;
+              inherit (ghSkill) name description avatar stackDeclared stack skills harnesses;
             };
             deepwriter = {
-              inherit (deepwriterEval) name description stackDeclared stack skills harnesses;
+              inherit (deepwriterEval) name description avatar stackDeclared stack skills harnesses;
             };
           };
         };

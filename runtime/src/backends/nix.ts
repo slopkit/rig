@@ -1,7 +1,7 @@
 import { isSessionImageRef } from "../../../rig/src/lib/image-ref.ts";
 import { resolveNix } from "../../../rig/src/lib/nix-bin.ts";
 import { evalCatalog } from "../../../rig/src/lib/nix-eval.ts";
-import { resolveAgentName } from "../../../rig/src/lib/resolve-agent.ts";
+import { findCatalogAgent } from "../../../rig/src/lib/resolve-agent.ts";
 import { resolveImageOutputs } from "../image-outputs.ts";
 import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
 import { applySandboxPolicy } from "../sandbox.ts";
@@ -66,7 +66,7 @@ export function createNixBackend(
         workspaceRoot?: string;
         resolveOutputs?: (
           agent: string,
-        ) => Promise<{ materialize: string; root: string }>;
+        ) => Promise<{ materialize: string; root: string; avatarUrl?: string }>;
       }
     | string = {},
 ): Backend {
@@ -130,6 +130,7 @@ export function createNixBackend(
         attachUrl: `/v1/sessions/${spec.id}/attach`,
         acpUrl: `/v1/sessions/${spec.id}/acp`,
         sandbox,
+        ...(outputs.avatarUrl ? { avatarUrl: outputs.avatarUrl } : {}),
       };
       await startSessionProcesses(session);
       // Session services are the harness in service mode — they need the same
@@ -213,7 +214,7 @@ export function createNixBackend(
 async function resolveAgentOutputs(
   workspaceRoot: string,
   agent: string,
-): Promise<{ materialize: string; root: string }> {
+): Promise<{ materialize: string; root: string; avatarUrl?: string }> {
   if (isSessionImageRef(agent)) {
     return resolveImageOutputs(agent);
   }
@@ -247,10 +248,12 @@ async function resolveAgentOutputs(
   };
 
   const catalog = await evalCatalog(workspaceRoot);
-  const resolved = resolveAgentName(agent, Object.values(catalog.agents));
+  const resolved = findCatalogAgent(catalog.agents, agent);
   const name = resolved.name;
+  const avatar = (resolved.avatar ?? "").trim();
   return {
     materialize: await build(`agents-${name}`),
     root: await build(`agents-${name}-root`),
+    ...( /^https?:\/\//i.test(avatar) ? { avatarUrl: avatar } : {}),
   };
 }
