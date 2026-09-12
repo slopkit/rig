@@ -68,6 +68,7 @@ export function sessionDetailPageHtml(
     uptime: formatUptime(session.createdAt),
     logsWsPath: `/v1/sessions/${encodeURIComponent(session.id)}/logs/ws`,
     tokenState,
+    progress: session.progress,
   });
 }
 

@@ -468,6 +468,7 @@ export type SessionDetailView = {
   name: string;
   id: string;
   status: string;
+  progress?: string;
   agent: string;
   avatarSrc: string;
   imageHtml: string;
@@ -475,6 +476,16 @@ export type SessionDetailView = {
   logsWsPath: string;
   tokenState: TokenState;
 };
+
+function transcriptIframeSrc(view: SessionDetailView): string {
+  const qs = new URLSearchParams({
+    ws: view.logsWsPath,
+    status: view.status,
+    name: view.name,
+  });
+  if (view.progress) qs.set("progress", view.progress);
+  return `/transcript?${qs.toString()}`;
+}
 
 function pageScripts(extra = ""): string {
   return `<script type="module">import '@slopkit/vk-all.js';</script>
@@ -494,17 +505,26 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
       : "Set an API token in Settings to stream logs.";
   const crumbName = crumbLabel(view.name);
   const extra = `
+    function selectTab(tab) {
+      document.querySelectorAll("[data-tab]").forEach((b) => {
+        b.setAttribute("aria-selected", b.getAttribute("data-tab") === tab ? "true" : "false");
+      });
+      document.querySelectorAll(".log-pane").forEach((pane) => {
+        pane.classList.toggle("active", pane.getAttribute("data-stream") === tab);
+      });
+    }
+    function applyHashTab() {
+      selectTab(location.hash === "#process" ? "process" : "session");
+    }
     document.querySelectorAll("[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const tab = btn.getAttribute("data-tab");
-        document.querySelectorAll("[data-tab]").forEach((b) => {
-          b.setAttribute("aria-selected", b === btn ? "true" : "false");
-        });
-        document.querySelectorAll(".log-pane").forEach((pane) => {
-          pane.classList.toggle("active", pane.getAttribute("data-stream") === tab);
-        });
+        selectTab(tab);
+        history.replaceState(null, "", tab === "process" ? "#process" : location.pathname + location.search);
       });
     });
+    applyHashTab();
+    window.addEventListener("hashchange", applyHashTab);
     const processPane = document.getElementById("pane-process");
     const statusEl = document.getElementById("stream-status");
     const wsPath = ${JSON.stringify(view.logsWsPath)};
@@ -586,6 +606,7 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
   return `${documentHead({
     title: `${view.name} — SlopKit Rig`,
     extraCss: DETAIL_CSS,
+    refresh: view.status === "creating",
   })}
 <body class="session-page">
   ${siteNavbar("session")}
@@ -614,7 +635,7 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
       role="tabpanel"
       data-stream="session"
       title="Session"
-      src="/transcript?ws=${encodeURIComponent(view.logsWsPath)}"
+      src="${escapeHtml(transcriptIframeSrc(view))}"
     ></iframe>
     <pre id="pane-process" class="log-pane" role="tabpanel" data-stream="process"></pre>
   </div>

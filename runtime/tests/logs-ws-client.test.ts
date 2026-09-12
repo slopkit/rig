@@ -124,6 +124,64 @@ describe("logs websocket client", () => {
     stop();
   });
 
+  test("applies backlog when timers reject a non-Window this", () => {
+    FakeSocket.instances = [];
+    const original = {
+      setTimeout: globalThis.setTimeout,
+      clearTimeout: globalThis.clearTimeout,
+      setInterval: globalThis.setInterval,
+      clearInterval: globalThis.clearInterval,
+    };
+    const requireWindow = (self: unknown, name: string) => {
+      if (self !== globalThis) {
+        throw new TypeError(
+          `'${name}' called on an object that does not implement interface Window.`,
+        );
+      }
+    };
+    globalThis.setTimeout = function (this: unknown, fn: TimerHandler) {
+      requireWindow(this, "setTimeout");
+      return 1 as unknown as ReturnType<typeof setTimeout>;
+    } as typeof setTimeout;
+    globalThis.clearTimeout = function (this: unknown) {
+      requireWindow(this, "clearTimeout");
+    } as typeof clearTimeout;
+    globalThis.setInterval = function (this: unknown, fn: TimerHandler) {
+      requireWindow(this, "setInterval");
+      return 1 as unknown as ReturnType<typeof setInterval>;
+    } as typeof setInterval;
+    globalThis.clearInterval = function (this: unknown) {
+      requireWindow(this, "clearInterval");
+    } as typeof clearInterval;
+
+    const backlog: unknown[] = [];
+    try {
+      const stop = openLogsWebSocket({
+        url: "ws://runtime.test/logs",
+        WebSocket: FakeSocket,
+        onBacklog(frames) {
+          backlog.push(...frames);
+        },
+        onFrame() {},
+        onStatus() {},
+      });
+      const ws = FakeSocket.instances[0]!;
+      expect(() => {
+        ws.onopen?.();
+        ws.onmessage?.({
+          data: '{"type":"backlog","frames":[{"type":"frame","stream":"session"}]}',
+        });
+      }).not.toThrow();
+      stop();
+    } finally {
+      globalThis.setTimeout = original.setTimeout;
+      globalThis.clearTimeout = original.clearTimeout;
+      globalThis.setInterval = original.setInterval;
+      globalThis.clearInterval = original.clearInterval;
+    }
+    expect(backlog).toEqual([{ type: "frame", stream: "session" }]);
+  });
+
   test("reconnects when no message arrives before the stale timeout", () => {
     FakeSocket.instances = [];
     const timers = clock();

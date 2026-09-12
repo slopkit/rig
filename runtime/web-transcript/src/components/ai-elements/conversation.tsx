@@ -37,6 +37,7 @@ export type ConversationEmptyStateProps = ComponentProps<"div"> & {
   title?: string;
   description?: string;
   icon?: React.ReactNode;
+  action?: React.ReactNode;
 };
 
 export const ConversationEmptyState = ({
@@ -44,6 +45,7 @@ export const ConversationEmptyState = ({
   title = "No messages yet",
   description = "Session transcript appears here when the agent runs.",
   icon,
+  action,
   children,
   ...props
 }: ConversationEmptyStateProps) => (
@@ -63,6 +65,7 @@ export const ConversationEmptyState = ({
             <p className="text-muted-foreground text-sm">{description}</p>
           )}
         </div>
+        {action}
       </>
     )}
   </div>

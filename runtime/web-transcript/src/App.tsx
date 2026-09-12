@@ -24,6 +24,7 @@ import {
 } from "@/components/ai-elements/tool";
 import type { ToolUIPart } from "ai";
 import { openLogsWebSocket } from "../../src/web/logs-ws-client.ts";
+import { emptyTranscriptCopy } from "./empty-transcript";
 import { mergeFrames, userPromptNav, type LogFrame } from "./merge-frames";
 
 function wsUrl(path: string): string {
@@ -39,7 +40,11 @@ function jumpToPrompt(id: string) {
 }
 
 export function App() {
-  const path = new URLSearchParams(location.search).get("ws") ?? "";
+  const params = new URLSearchParams(location.search);
+  const path = params.get("ws") ?? "";
+  const sessionStatus = params.get("status") ?? "";
+  const sessionName = params.get("name") ?? "";
+  const progress = params.get("progress") ?? "";
   const [frames, setFrames] = useState<LogFrame[]>([]);
   const [status, setStatus] = useState(
     path ? "Connecting…" : "Missing ?ws= path",
@@ -58,6 +63,13 @@ export function App() {
 
   const items = useMemo(() => mergeFrames(frames), [frames]);
   const prompts = useMemo(() => userPromptNav(items), [items]);
+  const empty = emptyTranscriptCopy({
+    wsPath: path,
+    streamStatus: status,
+    sessionStatus,
+    sessionName,
+    progress,
+  });
 
   let promptIndex = 0;
 
@@ -90,7 +102,21 @@ export function App() {
         <Conversation className="h-full">
           <ConversationContent>
             {items.length === 0 ? (
-              <ConversationEmptyState />
+              <ConversationEmptyState
+                action={
+                  empty.processLogsHref ? (
+                    <a
+                      className="text-sm font-medium text-primary underline-offset-4 hover:underline"
+                      href={empty.processLogsHref}
+                      target="_parent"
+                    >
+                      View process logs
+                    </a>
+                  ) : undefined
+                }
+                description={empty.description}
+                title={empty.title}
+              />
             ) : (
               items.map((item, index) => {
                 if (item.kind === "thought") {

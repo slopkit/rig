@@ -37,10 +37,10 @@ export function openLogsWebSocket(opts: {
   const staleMs = opts.staleMs ?? LOGS_WS_STALE_MS;
   const reconnectMs = opts.reconnectMs ?? LOGS_WS_RECONNECT_MS;
   const clock = opts.clock ?? {
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
   };
   let stopped = false;
   let socket: LogsWebSocket | null = null;
