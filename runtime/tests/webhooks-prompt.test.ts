@@ -350,4 +350,53 @@ describe("webhook prompt delivery", () => {
     const texts = prompts.map((p) => p.prompt).sort();
     expect(texts).toEqual(["A9", "B9"]);
   });
+
+  test("creating session that settles to failed yields 409 and no prompt", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-p-"));
+    writeFixtureHome(home, [slackProvider], [
+      {
+        name: "mention",
+        provider: "slack",
+        kind: "app_mention",
+        prompt: "triggers/prompts/mention.md",
+      },
+    ]);
+    writePrompt(home, "triggers/prompts/mention.md", "hi");
+    const failingBackend = {
+      id: "nix" as const,
+      async create(spec: {
+        id: string;
+        name?: string;
+        agent: string;
+        backend: "nix" | "firecracker";
+      }): Promise<SessionRecord> {
+        await Bun.sleep(10);
+        return {
+          ...spec,
+          status: "failed" as const,
+          createdAt: new Date().toISOString(),
+          error: "boom",
+        };
+      },
+    };
+    const store = new SessionStore({ nix: failingBackend });
+    const { app, prompts } = newApp(home, { store });
+    // Start a create that will settle to `failed` after a short delay.
+    const record = store.beginCreate({
+      name: "flaky",
+      image: "support",
+      agent: "support",
+      backend: "nix",
+    });
+    void store.runCreate(record.id);
+    // Webhook arrives while the session is still `creating`.
+    const body = JSON.stringify({
+      event: { type: "app_mention" },
+      event_id: "evt-f1",
+    });
+    const res = await postSlack(app, body, "?session=flaky");
+    expect(res.status).toBe(409);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(prompts).toHaveLength(0);
+  });
 });

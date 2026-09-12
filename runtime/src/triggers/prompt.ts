@@ -150,6 +150,12 @@ async function upsertAndPrompt(args: {
     if (session.status === "suspended" || session.status === "idle") {
       session = await store.resume(session.id);
     }
+    if (session.status === "stopped" || session.status === "failed") {
+      runtimeLog(
+        `trigger prompt rejected: session '${session.name ?? session.id}' settled to ${session.status}`,
+      );
+      return { status: 409 };
+    }
   } else {
     const record = store.beginCreate({
       name: args.sessionName,
