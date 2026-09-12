@@ -2,8 +2,9 @@
  * Load agent secrets for session enter / create.
  * Uses the secretspec SDK — never process.env for values.
  *
- * Values come from dotenv then the env provider. Requiredness comes from
- * each layer's **default** profile (development is soft for devenv DX).
+ * Values come from dotenv, then the env provider (always merged; dotenv
+ * wins on overlap). Requiredness comes from each layer's **default**
+ * profile (development is soft for devenv DX).
  */
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -131,13 +132,13 @@ export function loadSecretsFromManifest(
   if (!existsSync(path)) return emptySecrets();
 
   const dotenv = loadValues(path, dotenvProvider(dotenvRoot));
-  let values = dotenv.values;
-  let missing = dotenv.missing;
-  if (missing.length > 0) {
-    const fromEnv = loadValues(path, "env");
-    values = { ...fromEnv.values, ...dotenv.values };
-    missing = dotenv.missing.filter((name) => !values[name]);
-  }
+  const fromEnv = loadValues(path, "env");
+  // Always merge env. Materialized development profiles omit empty defaults,
+  // so dotenv with no `.env` reports nothing missing and used to skip env.
+  const values = { ...fromEnv.values, ...dotenv.values };
+  const missing = [...new Set([...dotenv.missing, ...fromEnv.missing])].filter(
+    (name) => !values[name],
+  );
 
   const required = requiredSecretNames(path);
   const missingRequired = required.filter((name) => !values[name]);

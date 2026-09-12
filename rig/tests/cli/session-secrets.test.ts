@@ -137,6 +137,54 @@ secrets = ["DEMO_TOKEN"]
     expect(result.exitCode).toBe(0);
   });
 
+  test("env fills a materialized secret with no development default and no .env", () => {
+    const home = join(FIXTURE, "materialize-home");
+    mkdirSync(join(home, "secrets"), { recursive: true });
+    writeFileSync(
+      join(home, "secrets", "slack-triggers.secretspec.toml"),
+      `
+[project]
+name = "layer-slack-triggers"
+revision = "1.0"
+
+[profiles.default]
+SLACK_SIGNING_SECRET = { description = "signing", required = true }
+
+[profiles.development]
+SLACK_SIGNING_SECRET = { description = "signing", required = false }
+
+[scopes.slack-triggers]
+secrets = ["SLACK_SIGNING_SECRET"]
+`,
+    );
+    writeFileSync(
+      join(home, "secretspec.toml"),
+      `
+[project]
+name = "agent-slack-agent"
+revision = "1.0"
+extends = ["./secrets/slack-triggers.secretspec.toml"]
+
+[profiles.default]
+
+[profiles.development]
+`,
+    );
+    const script = `
+      import { join } from "node:path";
+      import { loadSecretsFromManifest } from ${JSON.stringify(join(import.meta.dir, "../../src/lib/session-secrets.ts"))};
+      const home = ${JSON.stringify(home)};
+      const loaded = loadSecretsFromManifest(join(home, "secretspec.toml"), home);
+      if (loaded.values.SLACK_SIGNING_SECRET !== "from-os-env") process.exit(2);
+      if (loaded.missingRequired.length !== 0) process.exit(3);
+    `;
+    const result = Bun.spawnSync(["bun", "-e", script], {
+      cwd: home,
+      env: { ...process.env, SLACK_SIGNING_SECRET: "from-os-env" },
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("missing manifest yields empty secrets", () => {
     expect(loadAgentSecretsSync(FIXTURE, "nope")).toEqual({
       values: {},
