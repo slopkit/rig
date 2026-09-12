@@ -42,6 +42,20 @@ export type TriggerProvidersFile = {
   providers: TriggerProvider[];
 };
 
+/**
+ * `materialize.nix` writes `providers` as an id-keyed attrset (`{ slack: {…} }`)
+ * because that is the shape the engine `triggers-catalog` check asserts. The
+ * runtime works with a list, so normalize here — the provider `id` field is
+ * authoritative, the key is the fallback.
+ */
+function normalizeProviders(value: unknown): TriggerProvider[] | null {
+  if (Array.isArray(value)) return value as TriggerProvider[];
+  if (!value || typeof value !== "object") return null;
+  return Object.entries(value as Record<string, TriggerProvider>).map(
+    ([id, provider]) => ({ ...provider, id: provider.id ?? id }),
+  );
+}
+
 export type TriggersFile = {
   triggers: Array<{
     name: string;
@@ -57,9 +71,11 @@ export function readTriggerProviders(home: string): TriggerProvidersFile | null 
   if (!existsSync(file)) return null;
   try {
     const raw = readFileSync(file, "utf8");
-    const parsed = JSON.parse(raw) as TriggerProvidersFile;
-    if (!parsed || !Array.isArray(parsed.providers)) return null;
-    return parsed;
+    const parsed = JSON.parse(raw) as { providers?: unknown };
+    if (!parsed) return null;
+    const providers = normalizeProviders(parsed.providers);
+    if (!providers) return null;
+    return { providers };
   } catch {
     return null;
   }

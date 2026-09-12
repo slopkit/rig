@@ -153,6 +153,10 @@
                   kinds.app_mention = {
                     match.payload."event.type" = "app_mention";
                   };
+                  # Header-only kind: the export must keep the bare header name.
+                  kinds.retry = {
+                    match.headers."x-slack-retry-num" = "1";
+                  };
                 };
               };
             })
@@ -271,6 +275,34 @@
             }
           );
 
+          # A provider with neither auth.header nor auth.hmac must fail evalKit,
+          # not just a direct read of the submodule `_validated` option.
+          triggersOpenAuth = builtins.tryEval (
+            engine.evalKit {
+              layerModules = [
+                ({ ... }: {
+                  agent.layers.p = {
+                    enable = true;
+                    triggerProvider = {
+                      id = "open";
+                      auth.env = "X";
+                      routes = [{ path = "webhooks/open"; }];
+                      kinds.any = { };
+                    };
+                  };
+                })
+              ];
+              agentModules = [
+                ({ ... }: {
+                  agent.name = "open";
+                  agent.stack = [ "p" ];
+                  agent.layers.p.enable = true;
+                })
+              ];
+              mode = "agent";
+            }
+          );
+
           # files."triggers/..." collision must fail evalKit.
           triggersFilesCollision = builtins.tryEval (
             engine.evalKit {
@@ -328,7 +360,10 @@
               jq -e '.providers.slack.auth.env == "SLACK_SIGNING_SECRET"' "$triggersCatalogMat/trigger-providers.json" >/dev/null
               jq -e '(.providers.slack.auth | has("value")) | not' "$triggersCatalogMat/trigger-providers.json" >/dev/null
               jq -e '.providers.slack.routes[0].path == "webhooks/slack"' "$triggersCatalogMat/trigger-providers.json" >/dev/null
-              jq -e '.providers.slack.kinds.app_mention.match.payload."event.type" == "app_mention"' "$triggersCatalogMat/trigger-providers.json" >/dev/null
+              # match is flat: `payload.<json path>` and bare header names.
+              jq -e '.providers.slack.kinds.app_mention.match."payload.event.type" == "app_mention"' "$triggersCatalogMat/trigger-providers.json" >/dev/null
+              jq -e '.providers.slack.kinds.app_mention.match | has("payload") | not' "$triggersCatalogMat/trigger-providers.json" >/dev/null
+              jq -e '.providers.slack.kinds.retry.match."x-slack-retry-num" == "1"' "$triggersCatalogMat/trigger-providers.json" >/dev/null
               # triggers.json: list wrapper with relative paths.
               jq -e '.triggers | length == 2' "$triggersCatalogMat/triggers.json" >/dev/null
               eyesHandler=$(jq -r '.triggers[] | select(.name=="eyes") | .handler' "$triggersCatalogMat/triggers.json")
@@ -362,6 +397,10 @@
               ''}
               ${lib.optionalString triggersFilesCollision.success ''
                 echo "expected evalKit to fail on files under triggers/" >&2
+                exit 1
+              ''}
+              ${lib.optionalString triggersOpenAuth.success ''
+                echo "expected evalKit to fail on a provider without header/hmac" >&2
                 exit 1
               ''}
               touch "$out"

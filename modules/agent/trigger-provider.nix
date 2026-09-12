@@ -32,7 +32,9 @@ in
               description = "HMAC signature header name.";
             };
             algorithm = lib.mkOption {
-              type = lib.types.str;
+              # Enum, not str: the runtime verifier only implements sha256 and
+              # fails closed on anything else. Reject it at eval time instead.
+              type = lib.types.enum [ "sha256" ];
               default = "sha256";
               description = "HMAC algorithm (sha256 in v1).";
             };

@@ -57,30 +57,40 @@ let
 
   # Export a trigger provider without secret values. `auth.env` is the
   # secretspec key NAME only — never a value — so it is safe to ship.
-  exportTriggerProvider = p: {
-    inherit (p) id;
-    auth = {
-      inherit (p.auth) env;
-      header = p.auth.header;
-      hmac = if p.auth.hmac == null then null else {
-        inherit (p.auth.hmac) header algorithm prefix message;
+  #
+  # `match` is flattened to the keys the matcher consumes: header names stay
+  # as-is, JSON paths are prefixed with `payload.`. A provider with neither
+  # `auth.header` nor `auth.hmac` would be an open endpoint — throw here
+  # because this export is forced by `evalKit` (the submodule `_validated`
+  # assertion only fires when someone reads that option).
+  exportTriggerProvider = p:
+    if p.auth.header == null && p.auth.hmac == null then
+      throw "triggerProvider '${p.id}': auth needs at least one of header or hmac (an unverified webhook route is never allowed)."
+    else {
+      inherit (p) id;
+      auth = {
+        inherit (p.auth) env;
+        header = p.auth.header;
+        hmac = if p.auth.hmac == null then null else {
+          inherit (p.auth.hmac) header algorithm prefix message;
+        };
       };
+      routes = map (r: { inherit (r) path; }) p.routes;
+      kinds = lib.mapAttrs
+        (_: k: {
+          match =
+            (lib.mapAttrs' (name: v: lib.nameValuePair "payload.${name}" v) k.match.payload)
+            // k.match.headers;
+          dedup = {
+            header = k.dedup.header;
+            payload = k.dedup.payload;
+          };
+          respond = if k.respond == null then null else {
+            inherit (k.respond) contentType body;
+          };
+        })
+        p.kinds;
     };
-    routes = map (r: { inherit (r) path; }) p.routes;
-    kinds = lib.mapAttrs (_: k: {
-      match = {
-        headers = k.match.headers;
-        payload = k.match.payload;
-      };
-      dedup = {
-        header = k.dedup.header;
-        payload = k.dedup.payload;
-      };
-      respond = if k.respond == null then null else {
-        inherit (k.respond) contentType body;
-      };
-    }) p.kinds;
-  };
 
   # Export a trigger. prompt/handler stay as path values (or null) so the
   # materialize derivation picks them up as store inputs when interpolated.
