@@ -207,6 +207,7 @@ export async function defaultSpawnHarness(
       logs.append(opts.sessionId, {
         stream: "process",
         channel: "stdout",
+        category: "harness",
         text: stdout,
       });
     }
@@ -214,6 +215,7 @@ export async function defaultSpawnHarness(
       logs.append(opts.sessionId, {
         stream: "process",
         channel: "stderr",
+        category: "harness",
         text: stderr,
       });
     }

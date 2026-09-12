@@ -1,4 +1,5 @@
 import { RUNTIME_VERSION } from "../version.ts";
+import { LOG_CATEGORIES } from "../session-logs.ts";
 import {
   LOGS_WS_HEARTBEAT_MS,
   LOGS_WS_RECONNECT_MS,
@@ -332,6 +333,30 @@ body.session-page {
   color: var(--text);
 }
 .log-pane.active { display: block; }
+.log-frame-time { color: var(--text-muted); }
+.log-frame-cat { display: none; color: var(--rig-primary); font-weight: 600; }
+.log-pane.multi-category .log-frame-cat { display: inline; }
+.process-toolbar {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.4rem 1rem;
+  border-bottom: 1px solid var(--surface-divider);
+  background: #0e1016;
+}
+.process-toolbar.active { display: flex; }
+.process-chip {
+  appearance: none; font: inherit; font-size: 0.7rem; font-weight: 600;
+  padding: 0.15rem 0.55rem; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--surface-border); background: transparent;
+  color: var(--text-muted);
+}
+.process-chip[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--rig-primary) 40%, var(--surface-border));
+  background: color-mix(in srgb, var(--rig-primary) 12%, transparent);
+  color: var(--rig-primary);
+}
 iframe.log-pane {
   width: 100%;
   height: 100%;
@@ -505,6 +530,10 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
       : "Set an API token in Settings to stream logs.";
   const crumbName = crumbLabel(view.name);
   const extra = `
+    const processPane = document.getElementById("pane-process");
+    const processToolbar = document.getElementById("process-toolbar");
+    const CATEGORIES = ${JSON.stringify(LOG_CATEGORIES)};
+    const selectedCategories = new Set(CATEGORIES);
     function selectTab(tab) {
       document.querySelectorAll("[data-tab]").forEach((b) => {
         b.setAttribute("aria-selected", b.getAttribute("data-tab") === tab ? "true" : "false");
@@ -512,6 +541,7 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
       document.querySelectorAll(".log-pane").forEach((pane) => {
         pane.classList.toggle("active", pane.getAttribute("data-stream") === tab);
       });
+      processToolbar?.classList.toggle("active", tab === "process");
     }
     function applyHashTab() {
       selectTab(location.hash === "#process" ? "process" : "session");
@@ -525,14 +555,56 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
     });
     applyHashTab();
     window.addEventListener("hashchange", applyHashTab);
-    const processPane = document.getElementById("pane-process");
+    function frameTime(at) {
+      const date = at ? new Date(at) : new Date();
+      if (Number.isNaN(date.getTime())) return "--:--:--";
+      const pad = (n) => String(n).padStart(2, "0");
+      return pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
+    }
+    function syncCategoryChips() {
+      document.querySelectorAll("[data-category-chip]").forEach((chip) => {
+        const on = selectedCategories.has(chip.getAttribute("data-category-chip"));
+        chip.setAttribute("aria-pressed", on ? "true" : "false");
+      });
+      // The category label only earns its space once frames from more than one
+      // category are on screen.
+      processPane?.classList.toggle("multi-category", selectedCategories.size > 1);
+    }
+    function applyCategoryFilter() {
+      processPane?.querySelectorAll("[data-category]").forEach((frame) => {
+        frame.style.display = selectedCategories.has(frame.getAttribute("data-category")) ? "" : "none";
+      });
+    }
+    document.querySelectorAll("[data-category-chip]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const category = chip.getAttribute("data-category-chip");
+        if (selectedCategories.has(category)) selectedCategories.delete(category);
+        else selectedCategories.add(category);
+        syncCategoryChips();
+        applyCategoryFilter();
+      });
+    });
+    syncCategoryChips();
     const statusEl = document.getElementById("stream-status");
     const wsPath = ${JSON.stringify(view.logsWsPath)};
     function appendProcess(frame) {
       if (!processPane || frame.stream !== "process") return;
+      const category = frame.category || "supervisor";
       const line = document.createElement("span");
-      if (frame.channel === "stderr") line.className = "log-line-err";
-      line.textContent = frame.text;
+      line.className = "log-frame";
+      line.setAttribute("data-category", category);
+      if (frame.channel === "stderr") line.classList.add("log-line-err");
+      // One timestamp for the whole frame — not one per embedded newline.
+      const at = document.createElement("span");
+      at.className = "log-frame-time";
+      at.textContent = frameTime(frame.at) + " ";
+      const label = document.createElement("span");
+      label.className = "log-frame-cat";
+      label.textContent = category + " ";
+      const text = document.createElement("span");
+      text.textContent = frame.text;
+      line.append(at, label, text);
+      if (!selectedCategories.has(category)) line.style.display = "none";
       processPane.appendChild(line);
       processPane.scrollTop = processPane.scrollHeight;
     }
@@ -627,6 +699,12 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
       </div>
       <p class="stream-status" id="stream-status">${escapeHtml(authHint)}</p>
     </div>
+  </div>
+  <div class="process-toolbar" id="process-toolbar" role="group" aria-label="Process categories">
+    ${LOG_CATEGORIES.map(
+      (category) =>
+        `<button type="button" class="process-chip" data-category-chip="${category}" aria-pressed="true">${category}</button>`,
+    ).join("\n    ")}
   </div>
   <div class="session-stage">
     <iframe

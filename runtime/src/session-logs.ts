@@ -9,10 +9,25 @@ import {
 export type LogStream = "session" | "process";
 export type ProcessChannel = "stdout" | "stderr";
 
+/** Who wrote a Process frame. Missing reads as `supervisor`. */
+export type LogCategory = "supervisor" | "harness" | "service" | "trigger";
+
+/** Chip order in the Process tab; also the client-side filter set. */
+export const LOG_CATEGORIES: readonly LogCategory[] = [
+  "supervisor",
+  "harness",
+  "service",
+  "trigger",
+];
+
+export const DEFAULT_LOG_CATEGORY: LogCategory = "supervisor";
+
 export type LogFrame = {
   stream: LogStream;
   /** Set for process frames. */
   channel?: ProcessChannel;
+  /** Set for process frames; ACP session frames carry none. */
+  category?: LogCategory;
   text: string;
   at: string;
   kind?: SessionPartKind;
@@ -25,6 +40,7 @@ export type SessionLogStore = {
     frame: {
       stream: LogStream;
       channel?: ProcessChannel;
+      category?: LogCategory;
       text: string;
       at?: string;
       kind?: SessionPartKind;
@@ -71,9 +87,15 @@ export function createSessionLogStore(
 
   return {
     append(sessionId, frame) {
+      // Every process frame names its writer, so readers (the Process pane,
+      // the logs WebSocket) never have to guess. ACP frames stay untouched.
+      const category =
+        frame.category ??
+        (frame.stream === "process" ? DEFAULT_LOG_CATEGORY : undefined);
       const item: LogFrame = {
         stream: frame.stream,
         ...(frame.channel ? { channel: frame.channel } : {}),
+        ...(category ? { category } : {}),
         text: frame.text,
         at: frame.at ?? new Date().toISOString(),
         ...(frame.kind ? { kind: frame.kind } : {}),

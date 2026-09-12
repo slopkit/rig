@@ -10,9 +10,14 @@
  * `{ headers, query, payload, body }`. Env is a minimal host allowlist plus the
  * agent's secretspec values. cwd is the materialized agent root. A handler that
  * exits non-zero is logged and does not fail sibling triggers or change the 202.
+ *
+ * When the caller resolved a target session (`logs` + `sessionId`), the child's
+ * stdout/stderr is teed onto that session as `trigger` process frames, so the
+ * Process tab shows the handler without `kubectl logs`.
  */
 import { join } from "node:path";
 
+import type { ProcessChannel, SessionLogStore } from "../session-logs.ts";
 import type { TriggersFile } from "./catalog.ts";
 
 export type HandlerSpawnOptions = {
@@ -28,6 +33,9 @@ export type HandlerSpawnOptions = {
   timeoutMs?: number;
   /** Sink for non-zero exit / timeout notices. Defaults to console.error. */
   log?: (msg: string) => void;
+  /** Tee the child's stdout/stderr onto this session. */
+  logs?: SessionLogStore;
+  sessionId?: string;
 };
 
 export type HandlerSpawnResult = {
@@ -58,6 +66,11 @@ function handlerEnv(secrets: Record<string, string>): Record<string, string> {
  * Writes the stdin JSON, waits for exit, and kills the child on timeout. A
  * non-zero exit (or timeout) is logged via `log` and never throws — the caller
  * returns 202 regardless.
+ *
+ * With `logs` + `sessionId` the child's stdout/stderr is teed onto the session
+ * as `trigger` frames, so a webhook's handler work shows up in the Process tab.
+ * Without them stdio is inherited, which is the only place handler output can go
+ * when the request targeted no session.
  */
 export async function spawnHandler(
   opts: HandlerSpawnOptions,
@@ -65,12 +78,25 @@ export async function spawnHandler(
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const log = opts.log ?? ((m: string) => console.error(m));
   const handlerPath = join(opts.home, opts.handlerRelPath);
+  const sink =
+    opts.logs && opts.sessionId
+      ? { logs: opts.logs, sessionId: opts.sessionId }
+      : undefined;
 
   const proc = Bun.spawn(["bun", handlerPath], {
     stdin: "pipe",
+    stdout: sink ? "pipe" : "inherit",
+    stderr: sink ? "pipe" : "inherit",
     env: handlerEnv(opts.secrets),
     cwd: opts.home,
   });
+
+  const pumps = sink
+    ? [
+        pumpHandlerStream(proc.stdout, sink, "stdout"),
+        pumpHandlerStream(proc.stderr, sink, "stderr"),
+      ]
+    : [];
 
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -80,9 +106,9 @@ export async function spawnHandler(
     } catch {
       /* already dead */
     }
-    log(
-      `[rig-runtime] trigger handler '${opts.handlerRelPath}' timed out after ${timeoutMs}ms and was killed`,
-    );
+    const msg = `[rig-runtime] trigger handler '${opts.handlerRelPath}' timed out after ${timeoutMs}ms and was killed`;
+    log(msg);
+    appendTrigger(sink, `${msg}\n`);
   }, timeoutMs);
 
   try {
@@ -91,14 +117,57 @@ export async function spawnHandler(
       await proc.stdin.end();
     }
     const exitCode = await proc.exited;
+    await Promise.all(pumps);
     if (!timedOut && exitCode !== 0) {
-      log(
-        `[rig-runtime] trigger handler '${opts.handlerRelPath}' exited with code ${exitCode}`,
-      );
+      const msg = `[rig-runtime] trigger handler '${opts.handlerRelPath}' exited with code ${exitCode}`;
+      log(msg);
+      appendTrigger(sink, `${msg}\n`);
     }
     return { exitCode, timedOut };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+type HandlerLogSink = { logs: SessionLogStore; sessionId: string };
+
+function appendTrigger(sink: HandlerLogSink | undefined, text: string): void {
+  if (!sink) return;
+  sink.logs.append(sink.sessionId, {
+    stream: "process",
+    channel: "stdout",
+    category: "trigger",
+    text,
+  });
+}
+
+async function pumpHandlerStream(
+  stream: ReadableStream<Uint8Array> | null | undefined,
+  sink: HandlerLogSink,
+  channel: ProcessChannel,
+): Promise<void> {
+  if (!stream) return;
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  const emit = (text: string) => {
+    if (!text) return;
+    sink.logs.append(sink.sessionId, {
+      stream: "process",
+      channel,
+      category: "trigger",
+      text,
+    });
+  };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      emit(decoder.decode(value, { stream: true }));
+    }
+    emit(decoder.decode());
+  } catch {
+    /* process exited / stream closed */
   }
 }
 
@@ -121,6 +190,9 @@ export async function runMatchingHandlers(args: {
   stdin: string;
   timeoutMs?: number;
   log?: (msg: string) => void;
+  /** Tee every handler's stdout/stderr onto this session as `trigger` frames. */
+  logs?: SessionLogStore;
+  sessionId?: string;
 }): Promise<void> {
   const triggerParam = args.routeParams?.trigger;
   const targets = args.triggers.filter((t) => {
@@ -140,6 +212,8 @@ export async function runMatchingHandlers(args: {
         stdin: args.stdin,
         timeoutMs: args.timeoutMs,
         log: args.log,
+        logs: args.logs,
+        sessionId: args.sessionId,
       }),
     ),
   );

@@ -15,7 +15,12 @@ import {
   recordDedup,
 } from "../triggers/dedup.ts";
 import { renderTemplate } from "../triggers/mustache.ts";
-import { deliverTriggerPrompts } from "../triggers/prompt.ts";
+import {
+  deliverTriggerPrompts,
+  promptSessionTarget,
+  resolveTriggerSession,
+  selectPromptTriggers,
+} from "../triggers/prompt.ts";
 import { kitDataDir } from "../session-fs.ts";
 import { storeRootDir } from "../image-outputs.ts";
 import {
@@ -33,8 +38,8 @@ import {
  * Dispatch order: resolve the agent, match a provider route, resolve the
  * provider secret (503 when missing), verify token / HMAC (401), parse the JSON
  * body, match kinds (204 on no match), render a `respond` kind (200), drop
- * duplicates (204), then fan out — handler triggers as `bun` children, prompt
- * triggers as session upserts — and return 202.
+ * duplicates (204), resolve the prompt target session, tee handler triggers
+ * (`bun` children) onto it, queue the rendered prompts, and return 202.
  *
  * Registered via `onRequest` so we control path matching without relying on
  * Elysia param-wildcard routing.
@@ -142,6 +147,38 @@ export function webhookRoutes(deps: RuntimeDeps) {
     if (triggersFile && triggersFile.triggers.length > 0) {
       const matchedKindNames = matched.map((m) => m.name);
       const stdin = JSON.stringify({ headers, query: queryRecord(url.searchParams), payload, body });
+      const renderCtx = {
+        payload,
+        headers,
+        query: url.searchParams,
+        body,
+      };
+      const promptDeps = {
+        store: deps.store,
+        acp: deps.acp,
+        runHarness: deps.triggerRunHarness,
+        logs: deps.logs,
+      };
+
+      // Resolve the prompt target before the handler fan-out, so handler IO can
+      // be teed onto the session the webhook targets (including when the prompt
+      // path answers 409). A request with no matching prompt trigger resolves no
+      // session — never create one just to hold handler logs.
+      const promptTargets = selectPromptTriggers({
+        triggers: triggersFile.triggers,
+        providerId: provider.id,
+        matchedKindNames,
+        routeParams: match.params,
+      });
+      const resolvedSession =
+        promptTargets.length > 0
+          ? await resolveTriggerSession({
+              agent,
+              ...promptSessionTarget(agent, renderCtx),
+              deps: promptDeps,
+            })
+          : undefined;
+
       await runMatchingHandlers({
         home,
         triggers: triggersFile.triggers,
@@ -150,12 +187,13 @@ export function webhookRoutes(deps: RuntimeDeps) {
         routeParams: match.params,
         secrets,
         stdin,
+        logs: deps.logs,
+        sessionId: resolvedSession?.session?.id,
       });
 
-      // Fan out prompt triggers — render with Mustache,
-      // upsert the session, and queue the harness run per session id. The
-      // 202 is returned once prompts are accepted; a stopped/failed session
-      // flips the response to 409.
+      // Queue the rendered prompts against the session resolved above — the
+      // harness run is fire-and-forget, so the 202 is returned once prompts are
+      // accepted. A stopped/failed session flips the response to 409.
       const promptResult = await deliverTriggerPrompts({
         home,
         triggers: triggersFile.triggers,
@@ -163,12 +201,10 @@ export function webhookRoutes(deps: RuntimeDeps) {
         matchedKindNames,
         routeParams: match.params,
         agent,
-        renderCtx: { payload, headers, query: url.searchParams, body },
-        deps: {
-          store: deps.store,
-          acp: deps.acp,
-          runHarness: deps.triggerRunHarness,
-        },
+        renderCtx,
+        deps: promptDeps,
+        targets: promptTargets,
+        resolved: resolvedSession,
       });
       if (promptResult.status === 409) {
         return json(409, { error: "session is not running" });

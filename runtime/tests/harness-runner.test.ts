@@ -12,6 +12,7 @@ import {
   agencySessionSecrets,
   agencyMrEnvFromWork,
   buildHarnessArgv,
+  defaultSpawnHarness,
   deliverHttpWork,
   enqueueSessionWork,
   readHarnessJson,
@@ -20,6 +21,7 @@ import {
   serviceWorkTimeoutMs,
   summarizeHarnessCommand,
 } from "../src/harness-runner.ts";
+import { createSessionLogStore } from "../src/session-logs.ts";
 
 describe("harness-runner", () => {
   test("agencyMrEnvFromWork maps relay event fields to CI_* vars", () => {
@@ -474,6 +476,20 @@ describe("harness-runner", () => {
       if (prevBwrap === undefined) delete process.env.RIG_BWRAP;
       else process.env.RIG_BWRAP = prevBwrap;
     }
+  });
+
+  test("defaultSpawnHarness tags process frames as harness output", async () => {
+    const logs = createSessionLogStore();
+    const result = await defaultSpawnHarness(
+      ["/bin/sh", "-c", "echo h-out; echo h-err 1>&2"],
+      { sessionId: "sess-harness", logs },
+    );
+    expect(result.code).toBe(0);
+    const frames = logs.backlog("sess-harness", "process");
+    expect(frames.map((f) => f.category)).toEqual(["harness", "harness"]);
+    expect(frames.map((f) => f.channel).sort()).toEqual(["stderr", "stdout"]);
+    expect(frames.some((f) => f.text === "h-out\n")).toBe(true);
+    expect(frames.some((f) => f.text === "h-err\n")).toBe(true);
   });
 });
 
