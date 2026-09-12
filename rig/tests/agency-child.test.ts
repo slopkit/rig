@@ -56,3 +56,14 @@ describe("slopkit-agency skill", () => {
     expect(skill).not.toContain("disable-model-invocation: true");
   });
 });
+
+describe("AGENTS.md agency loop", () => {
+  test("records the three-way ask and production webhook", () => {
+    const md = read("AGENTS.md");
+    expect(md).toContain("Keep in Cursor");
+    expect(md).toContain("Dispatch to Rig");
+    expect(md).toContain("Execute without the Agency skill");
+    expect(md).toContain("https://relay.slopkit.dev/hooks/gitlab");
+    expect(md).toContain(".slopkit/");
+  });
+});
