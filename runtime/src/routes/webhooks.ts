@@ -3,7 +3,9 @@ import type { RuntimeDeps } from "../app/deps.ts";
 import {
   matchRoute,
   readTriggerProviders,
+  readTriggers,
 } from "../triggers/catalog.ts";
+import { resolveHandlerSecrets, runMatchingHandlers } from "../triggers/handler.ts";
 import {
   interpolateMessage,
   verifyProviderAuth,
@@ -26,7 +28,8 @@ import { renderTemplate } from "../triggers/mustache.ts";
  *
  * Task 5: resolve agent, match route, verify auth.
  * Task 6: parse body, match kinds, render `respond` (200), dedup (204), else
- * accept (202). Handler spawn and session upsert land in later tasks.
+ * accept (202). Task 7: fan out handler triggers as `bun` children. Session
+ * upsert / Mustache prompts land in Task 8.
  *
  * Registered via `onRequest` so we control path matching without relying on
  * Elysia param-wildcard routing.
@@ -128,9 +131,33 @@ export function webhookRoutes(deps: RuntimeDeps) {
       recordDedup(agent, first.name, key);
     }
 
-    // Task 6: accept. Handler spawn / session upsert land in later tasks.
+    // Step 9: fan out handler triggers (Task 7). Prompt-only triggers are
+    // ignored here; session upsert / Mustache prompts land in Task 8. A
+    // non-zero handler exit is logged and never changes the 202.
+    const triggersFile = readTriggers(home);
+    if (triggersFile && triggersFile.triggers.length > 0) {
+      const matchedKindNames = matched.map((m) => m.name);
+      const secrets = resolveHandlerSecrets(home, agent, resolveSecret);
+      const stdin = JSON.stringify({ headers, query: queryRecord(url.searchParams), payload, body });
+      await runMatchingHandlers({
+        home,
+        triggers: triggersFile.triggers,
+        providerId: provider.id,
+        matchedKindNames,
+        routeParams: match.params,
+        secrets,
+        stdin,
+      });
+    }
+
     return json(202, { ok: true });
   });
+}
+
+function queryRecord(query: URLSearchParams): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of query) out[k] = v;
+  return out;
 }
 
 function json(status: number, body: unknown): Response {
