@@ -31,7 +31,8 @@ Trigger work is also invisible on the session page:
 
 OpenCode agents emit a one-shot harness runner, so `runSessionHarness` can start
 `opencode run` with the prompt. Flue keeps owning `harness.json` when the Flue
-layer is on the stack.
+layer is on the stack. One rig conversation keeps one OpenCode session, so the
+second mention in a Slack thread continues where the first left off.
 
 Process frames gain a `category`, and the Process tab renders `at` plus filter
 chips. Trigger handler IO and the trigger enqueue/reject lines land on the
@@ -45,6 +46,10 @@ session the webhook targeted.
   mention reply; categorized frames plus the filtered pane make trigger work
   readable. The runtime frame work and the pane ship together, because neither
   is demonstrable alone, and the runner is independent of both.
+- Tasks at epic split (confirmed by the human on this MR):
+  `opencode-one-shot-runner` (harness.json, helper, `./` path rule, session-id
+  continuity) and `process-log-categories` (category field and writers, trigger
+  tee, Process tab timestamps and chips).
 
 ## User Stories
 
@@ -59,6 +64,9 @@ session the webhook targeted.
    hide supervisor noise while a trigger runs.
 5. As an operator with more than one category selected, I want a category label
    on each frame, so that I can tell trigger output from harness stdout.
+6. As someone continuing a Slack thread, I want the agent to stay in the same
+   OpenCode session across mentions, so that the conversation does not restart
+   from scratch.
 
 ## Acceptance
 
@@ -70,6 +78,10 @@ session the webhook targeted.
 - A Slack mention on `slack-agent` produces an `opencode run` invocation whose
   prompt is the rendered mention, and the run's stdout reaches the session
   transcript and the Process tab.
+- A second mention for the same conversation id reuses the OpenCode session id
+  from the first run, through a stored mapping under
+  `$XDG_STATE_HOME/opencode-run/` when the CLI needs one. A stale stored id still
+  runs, on a fresh session.
 - Every Process frame carries `category`; harness output is `harness`, session
   services are `service`, trigger IO and trigger notices are `trigger`, and
   everything else is `supervisor`.
@@ -98,12 +110,40 @@ session the webhook targeted.
   an exec bit, so the run argv names `bash` (always present in the session root,
   and `bwrapEnterArgs` sets `PATH=/bin:/usr/bin`) and never relies on `chmod +x`.
 - `run.sh` parses `--id`, `--message`, and `--data`, and maps the message onto
-  `opencode run` as a positional argument. It accepts and ignores `--id`:
-  `conversationId` is the rig session id (`runtime/src/harness-runner.ts`), not an
-  OpenCode session id, so each prompt starts a fresh OpenCode session. Do not
-  invent a session-continuation mapping now. `--data` has no OpenCode equivalent
+  `opencode run` as a positional argument. `--data` has no OpenCode equivalent
   and is ignored. The helper prints nothing of its own and exits with OpenCode's
   code, so `end_turn`/`error` still reflect the run.
+- One rig conversation id keeps one OpenCode session. The helper receives the id
+  as `--id` (`buildHarnessArgv`; `conversationIdFromWork` in
+  `runtime/src/harness-runner.ts` falls back to the rig session id, so trigger
+  prompts always carry one). Try these mechanisms in order and take the first the
+  pinned CLI actually supports; do not carry two of them at once.
+  1. Pass the id straight through. If `opencode run --session <unknown id>`
+     creates the session instead of rejecting it, forward `--id` as `--session`
+     and store nothing. Verify in a session root: run the same id twice and check
+     the second run continues rather than errors. This is the preferred outcome,
+     because both sides then share one id by construction.
+  2. Store the mapping in the session home. The home is the persisted per-session
+     copy (`$RIG_DATA_DIR/sessions/<id>/home` on the relay PVC), it is writable at
+     run time, and `sandbox.json` `fs.writeAllow` is advisory on the nix backend,
+     so state survives suspend/resume and supervisor restarts.
+     - Path `$XDG_STATE_HOME/opencode-run/<conversationId>`, one OpenCode session
+       id per line, written atomically (`printf` to a temp name, then `mv`).
+       `bwrapEnterArgs` already sets `XDG_STATE_HOME=/home/agent/.local/state`.
+     - Stored id present → `opencode run --session <stored> <message...>`. Absent,
+       or no `--id` → run without `--session`; record the id only when `--id` was
+       given.
+     - Learn the created id from a surface the pinned CLI promises: the run's own
+       output (tee stdout, match the session id it prints) or OpenCode's own
+       session store under `$XDG_DATA_HOME/opencode` for this home. Confirm which
+       one exists before relying on it; do not parse a log format the CLI does not
+       guarantee.
+     - A stale or rejected stored id falls back to a fresh run and rewrites the
+       file. Continuity must never turn a mention into a failure.
+     - Nothing else keys the file, and the helper writes only inside the session
+       home.
+  3. If neither works, run without `--session` and record the limitation in the
+     helper comment. Do not fake continuity.
 - A mention run must not stall on a permission prompt. `slack-agent` already sets
   `disableNativeTools`, which writes an explicit `permission` block
   (`"*" = "deny"`, layer tools `"allow"`), so layer tools never ask. The helper
@@ -193,6 +233,11 @@ helper internals line by line.
     `.mode == "service"` in `harness.json` (write order).
   - Run the helper with a stub `opencode` earlier on `PATH`: it receives `run`, the
     message, and exits with the stub's code.
+  - Session continuity with the same stub, which prints a session id and appends
+    its argv to a file: first run with `--id A` passes no `--session` and stores
+    the printed id; a second run with `--id A` passes `--session <stored>`; a
+    pre-seeded id the stub rejects falls back to a run without `--session` and
+    rewrites the file; a run with no `--id` stores nothing.
 - Runtime (`bun test runtime/tests`):
   - `./harness/opencode/run.sh` resolves to `/home/agent/harness/opencode/run.sh`
     while `flue-agent-server` and absolute paths are untouched.
@@ -220,7 +265,8 @@ helper internals line by line.
 - Changing webhook auth, kinds, Mustache rendering, or Slack HMAC.
 - AG-UI, a third log tab, or server-side log filtering.
 - Auto-pull of an agent on a webhook 404.
-- OpenCode session continuity across mentions.
+- Reading or resuming an OpenCode session from the CLI or the session page. The
+  mapping goes one way: the helper owns it, the supervisor never sees it.
 
 ## Further Notes
 
@@ -228,14 +274,17 @@ helper internals line by line.
   `defaultSpawnHarness` already tags process frames with `channel` and `at`;
   `handlers/logs-ws.ts` serialises whole frames, so `category` needs no protocol
   work beyond the field; nothing outside `runtime/` consumes log frames.
-- Unverifiable from here: the pinned OpenCode CLI's auto-approve flag and whether
-  `opencode run` prints the assistant text to stdout. Confirm both inside a
-  session root (`rig shell`) before finishing the helper; the mention reply only
-  reaches Slack if the tool call actually happens.
-- Session homes are a copy of the materialize store path, so a session created
-  before the republish keeps the old home and still fails. Verify with a session
-  created after the new image lands, for example the documented `?session=<name>`
-  query on the webhook URL, rather than the live default-named session.
-- The relay runs the supervisor from the default-branch deploy; the automatic
-  version bump is what recycles it, so `rig runtime status` should show the new
-  version before a live mention test.
+- Unverifiable from here: the pinned OpenCode CLI's auto-approve flag, whether
+  `opencode run` prints the assistant text to stdout, and whether `--session`
+  accepts an unknown id. Confirm all three inside a session root (`rig shell`)
+  before finishing the helper; the mention reply only reaches Slack if the tool
+  call actually happens, and the continuity mechanism depends on the third
+  answer.
+- Acceptance stops at CI: green `test:nix`, runtime tests, and the static-page
+  tests. A live mention is operator work, not a task deliverable. Two things
+  matter if someone does run one: session homes are a copy of the materialize
+  store path, so a session created before the republish keeps the old home and
+  still fails (use a session created after the new image lands, for example the
+  documented `?session=<name>` query on the webhook URL), and the relay runs the
+  default-branch deploy, whose automatic version bump is what recycles the
+  supervisor.
