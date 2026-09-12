@@ -12,8 +12,8 @@
       id = "slack";
       auth = {
         env = "SLACK_SIGNING_SECRET";
-        # Optional shared-token compare (Slack apps may set x-slack-token).
-        header = "x-slack-token";
+        # Slack's contract is HMAC only — no shared-token header.
+        header = null;
         hmac = {
           header = "x-slack-signature";
           algorithm = "sha256";
