@@ -28,6 +28,7 @@ import {
   beginSessionTurn,
   completeSessionTurn,
   getAcpBridge,
+  type RunHarnessFn,
 } from "../acp.ts";
 import { getSessionLogStore } from "../session-logs.ts";
 
@@ -62,16 +63,15 @@ function clipOutput(output: string, max = 4000): string {
 }
 
 /** Debug backend: records sessions without MicroVM (no RAM suspend). */
-export function createNixBackend(
-  opts:
-    | {
-        workspaceRoot?: string;
-        resolveOutputs?: (
-          agent: string,
-        ) => Promise<{ materialize: string; root: string; avatarUrl?: string }>;
-      }
-    | string = {},
-): Backend {
+type NixBackendOpts = {
+  workspaceRoot?: string;
+  resolveOutputs?: (
+    agent: string,
+  ) => Promise<{ materialize: string; root: string; avatarUrl?: string }>;
+  runHarness?: RunHarnessFn;
+};
+
+export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
   const workspaceRoot =
     typeof opts === "string"
       ? opts
@@ -80,6 +80,8 @@ export function createNixBackend(
     typeof opts === "string" || opts.resolveOutputs === undefined
       ? (agent: string) => resolveAgentOutputs(workspaceRoot, agent)
       : opts.resolveOutputs;
+  const runHarness =
+    typeof opts === "string" ? undefined : opts.runHarness;
 
   return {
     id: "nix",
@@ -145,47 +147,47 @@ export function createNixBackend(
           CI_API_V4_URL: `https://${secrets.GITLAB_HOST || "gitlab.techtailors.net"}/api/v4`,
         },
       });
-      if (spec.work?.prompt) {
+      const prompt = spec.work?.prompt;
+      if (prompt) {
         runtimeLog(`session ${label} harness enqueue`);
         noteProcess(session.id, "harness enqueue");
         const bridge = getAcpBridge();
-        beginSessionTurn(bridge, session.id, spec.work.prompt);
-        const result = await enqueueSessionWork(session.id, () =>
-          runSessionHarness(session, spec.work, {
+        const run = runHarness ?? runSessionHarness;
+        // Same as trigger prompts: create returns running; the first turn is queued.
+        void enqueueSessionWork(session.id, async () => {
+          beginSessionTurn(bridge, session.id, prompt);
+          const result = await run(session, spec.work, {
             onUpdate: (update) => {
               bridge.pushUpdate(session.id, update);
             },
-          }),
-        );
-        completeSessionTurn(
-          bridge,
-          session.id,
-          result.output,
-          result.updates,
-          { streamedUpdates: result.streamedUpdates },
-        );
-        if (result.stopReason === "error") {
-          runtimeLog(
-            `session ${label} harness failed (code ${result.code}): ` +
-              clipOutput(result.output),
-          );
-          noteProcess(
+          });
+          completeSessionTurn(
+            bridge,
             session.id,
-            `harness failed code=${result.code}`,
+            result.output,
+            result.updates,
+            { streamedUpdates: result.streamedUpdates },
           );
-        } else {
-          runtimeLog(
-            `session ${label} harness ok (code ${result.code}) ` +
-              `outputBytes=${Buffer.byteLength(result.output, "utf8")}` +
-              (result.output
-                ? ` preview=${JSON.stringify(clipOutput(result.output, 200))}`
-                : ""),
-          );
-          noteProcess(
-            session.id,
-            `harness ok code=${result.code} outputBytes=${Buffer.byteLength(result.output, "utf8")}`,
-          );
-        }
+          if (result.stopReason === "error") {
+            runtimeLog(
+              `session ${label} harness failed (code ${result.code}): ` +
+                clipOutput(result.output),
+            );
+            noteProcess(session.id, `harness failed code=${result.code}`);
+          } else {
+            runtimeLog(
+              `session ${label} harness ok (code ${result.code}) ` +
+                `outputBytes=${Buffer.byteLength(result.output, "utf8")}` +
+                (result.output
+                  ? ` preview=${JSON.stringify(clipOutput(result.output, 200))}`
+                  : ""),
+            );
+            noteProcess(
+              session.id,
+              `harness ok code=${result.code} outputBytes=${Buffer.byteLength(result.output, "utf8")}`,
+            );
+          }
+        });
       } else {
         runtimeLog(`session ${label} no initial work.prompt — harness skipped`);
         noteProcess(session.id, "harness skipped — no initial work.prompt");
