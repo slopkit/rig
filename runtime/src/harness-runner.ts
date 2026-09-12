@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { bwrapEnterArgs } from "./bwrap.ts";
+import { GUEST_HOME, bwrapEnterArgs } from "./bwrap.ts";
 import { applySecretGuard } from "./secret-guard.ts";
 import type { SessionRecord } from "./backends/types.ts";
 import { runtimeLog } from "./log.ts";
@@ -138,6 +138,24 @@ export function agencyMrEnvFromWork(
     out.CI_PROJECT_NAMESPACE = rec.namespace.trim();
   }
   return out;
+}
+
+/**
+ * Harness-agnostic rule: a `./`-prefixed entry in `run` resolves against the
+ * session home (`./harness/opencode/run.sh` → `/home/agent/harness/opencode/run.sh`),
+ * because the runner executes inside bwrap where the host home path does not
+ * exist. Bare names (`flue-agent-server`, `bash`) and absolute paths pass
+ * through unchanged.
+ */
+export function resolveHarnessRun(
+  run: string[],
+  guestHome: string = GUEST_HOME,
+): string[] {
+  return run.map((part) =>
+    part.startsWith("./")
+      ? `${guestHome}/${part.slice(2)}`
+      : part
+  );
 }
 
 export function buildHarnessArgv(
@@ -451,7 +469,11 @@ export async function runSessionHarness(
     );
     return result;
   }
-  const command = buildHarnessArgv(harness.run, work, session.id);
+  const command = buildHarnessArgv(
+    resolveHarnessRun(harness.run),
+    work,
+    session.id,
+  );
   runtimeLog(
     `session ${label} harness start cmd=${summarizeHarnessCommand(command)} ` +
       `cwd=${session.fs.workdirHostPath} root=${session.fs.rootStorePath}`,

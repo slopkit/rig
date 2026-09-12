@@ -150,6 +150,18 @@ let
     if !disableNativeTools then { }
     else exclusiveDeny // lib.genAttrs toolNames (_: "allow");
 
+  # One-shot runner for `rig` prompts (triggers, CI work). Gated on a declared
+  # model: an agent with no model layer has nothing to answer a prompt with, and
+  # only a model layer brings the `opencode` CLI, so the runtime keeps reporting
+  # the honest `no harness.json` skip instead of spawning a missing binary.
+  # `bash` is named in argv because materialize writes files without an exec bit;
+  # `/bin/bash` and `PATH=/bin:/usr/bin` come from the session root + bwrap.
+  runMode = models.default != null;
+  runnerJson = builtins.toJSON {
+    mode = "run";
+    run = [ "bash" "./harness/opencode/run.sh" ];
+  } + "\n";
+
   opencodeJson = builtins.toJSON (
     {
       "$schema" = "https://opencode.ai/config.json";
@@ -170,6 +182,9 @@ in
   files = {
     "opencode.json" = opencodeJson + "\n";
     "harness/opencode/opencode-kit-hooks.js" = plugin;
+  } // lib.optionalAttrs runMode {
+    "harness.json" = runnerJson;
+    "harness/opencode/run.sh" = builtins.readFile ./opencode-run.sh;
   } // lib.optionalAttrs (kitToolsPlugin != null) {
     ".opencode/plugins/kit-tools.ts" = kitToolsPlugin;
   };

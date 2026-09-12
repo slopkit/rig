@@ -15,7 +15,9 @@ import {
   defaultSpawnHarness,
   deliverHttpWork,
   enqueueSessionWork,
+  harnessProcessId,
   readHarnessJson,
+  resolveHarnessRun,
   roleFromAgentName,
   runSessionHarness,
   serviceWorkTimeoutMs,
@@ -133,6 +135,106 @@ describe("harness-runner", () => {
     releaseFirst();
     await Promise.all([a, b]);
     expect(order).toEqual([1, 2]);
+  });
+
+  test("resolveHarnessRun maps ./ entries onto the session home", () => {
+    expect(
+      resolveHarnessRun(["bash", "./harness/opencode/run.sh"]),
+    ).toEqual(["bash", "/home/agent/harness/opencode/run.sh"]);
+    // Bare names and absolute paths are untouched.
+    expect(resolveHarnessRun(["flue-agent-server"])).toEqual([
+      "flue-agent-server",
+    ]);
+    expect(resolveHarnessRun(["/usr/bin/env", "opencode"])).toEqual([
+      "/usr/bin/env",
+      "opencode",
+    ]);
+    expect(
+      resolveHarnessRun(["./harness/opencode/run.sh"], "/somewhere/else"),
+    ).toEqual(["/somewhere/else/harness/opencode/run.sh"]);
+  });
+
+  test("harnessProcessId keeps harness:opencode for the resolved runner argv", () => {
+    const argv = buildHarnessArgv(
+      resolveHarnessRun(["bash", "./harness/opencode/run.sh"]),
+      { prompt: "hi" },
+      "slack-agent",
+    );
+    expect(argv).toEqual([
+      "bash",
+      "/home/agent/harness/opencode/run.sh",
+      "--id",
+      "slack-agent",
+      "--message",
+      "hi",
+    ]);
+    expect(
+      harnessProcessId(
+        { mode: "run", run: ["bash", "./harness/opencode/run.sh"] },
+        argv,
+      ),
+    ).toBe("harness:opencode");
+  });
+
+  test("runSessionHarness resolves the opencode helper against the session home", async () => {
+    const prevBwrap = process.env.RIG_BWRAP;
+    process.env.RIG_BWRAP = "/usr/bin/true";
+    const home = mkdtempSync(join(tmpdir(), "home-"));
+    const work = mkdtempSync(join(tmpdir(), "work-"));
+    const root = mkdtempSync(join(tmpdir(), "root-"));
+    mkdirSync(join(root, "bin"), { recursive: true });
+    mkdirSync(join(home, "harness", "opencode"), { recursive: true });
+    writeFileSync(
+      join(home, "harness.json"),
+      JSON.stringify({
+        mode: "run",
+        run: ["bash", "./harness/opencode/run.sh"],
+      }),
+    );
+    writeFileSync(join(home, "harness", "opencode", "run.sh"), "# helper\n");
+    const session: SessionRecord = {
+      id: "sess-oc",
+      name: "slack-agent",
+      agent: "slack-agent",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      fs: { homeDir: home, workdirHostPath: work, rootStorePath: root },
+    };
+    const seen: string[][] = [];
+    try {
+      const result = await runSessionHarness(
+        session,
+        {
+          prompt: "mention text",
+          event: { conversationId: "C123:169.42" },
+        },
+        {
+          spawn: async (argv) => {
+            seen.push(argv);
+            return { code: 0, output: "pong" };
+          },
+        },
+      );
+      expect(result).toEqual({
+        code: 0,
+        stopReason: "end_turn",
+        output: "pong",
+      });
+      expect(seen[0]?.includes("bash")).toBe(true);
+      expect(seen[0]?.includes("/home/agent/harness/opencode/run.sh")).toBe(
+        true,
+      );
+      expect(seen[0]?.includes("--message")).toBe(true);
+      expect(seen[0]?.includes("mention text")).toBe(true);
+      expect(seen[0]?.includes("--id")).toBe(true);
+      expect(seen[0]?.includes("C123:169.42")).toBe(true);
+      // The helper stays a `./` path in harness.json, not a guest absolute path.
+      expect(seen[0]?.includes("./harness/opencode/run.sh")).toBe(false);
+    } finally {
+      if (prevBwrap === undefined) delete process.env.RIG_BWRAP;
+      else process.env.RIG_BWRAP = prevBwrap;
+    }
   });
 
   test("runSessionHarness passes session id as --id when work has no conversationId", async () => {

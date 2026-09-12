@@ -7,6 +7,15 @@ function pathInRoot(root: string, guestPath: string): string {
   return join(root, ...guestPath.split("/").filter(Boolean));
 }
 
+/**
+ * Guest path the session home is bound onto. Harness argv that leaves paths to
+ * the guest (a `./`-prefixed `harness.json` `run` entry) resolves against this.
+ */
+export const GUEST_HOME = "/home/agent";
+
+/** Guest working directory — the bind of the session's workdir. */
+export const GUEST_WORKDIR = `${GUEST_HOME}/workdir`;
+
 /** Host directory that bwrap binds onto `/nix/store`. */
 export function nixStoreSource(rootStorePath: string): string {
   const marker = "/nix/store/";
@@ -165,7 +174,7 @@ export function bwrapEnterArgs(opts: {
     "--dir",
     "/home",
     "--dir",
-    "/home/agent",
+    GUEST_HOME,
     // Writable scratch — root /tmp is read-only under --ro-bind.
     "--tmpfs",
     "/tmp",
@@ -180,21 +189,21 @@ export function bwrapEnterArgs(opts: {
     ...nixStoreBind(opts.rootStorePath),
     "--bind",
     opts.homeDir,
-    "/home/agent",
+    GUEST_HOME,
     "--dir",
-    "/home/agent/workdir",
+    GUEST_WORKDIR,
     "--bind",
     opts.workdirHostPath,
-    "/home/agent/workdir",
+    GUEST_WORKDIR,
     "--dev",
     "/dev",
     "--proc",
     "/proc",
     "--chdir",
-    "/home/agent/workdir",
+    GUEST_WORKDIR,
     "--setenv",
     "HOME",
-    "/home/agent",
+    GUEST_HOME,
     "--setenv",
     "PATH",
     "/bin:/usr/bin",
@@ -203,13 +212,13 @@ export function bwrapEnterArgs(opts: {
     "/tmp",
     "--setenv",
     "XDG_CACHE_HOME",
-    "/home/agent/.cache",
+    `${GUEST_HOME}/.cache`,
     "--setenv",
     "XDG_STATE_HOME",
-    "/home/agent/.local/state",
+    `${GUEST_HOME}/.local/state`,
     "--setenv",
     "XDG_DATA_HOME",
-    "/home/agent/.local/share",
+    `${GUEST_HOME}/.local/share`,
     ...Object.entries(SESSION_TLS_ENV).flatMap(([key, value]) => [
       "--setenv",
       key,
