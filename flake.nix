@@ -465,6 +465,7 @@
               touch "$out"
             '';
         }
+        // engine.checks.${system}
       );
     };
 }

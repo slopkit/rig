@@ -55,6 +55,41 @@ let
       m.providers;
   };
 
+  # Export a trigger provider without secret values. `auth.env` is the
+  # secretspec key NAME only — never a value — so it is safe to ship.
+  exportTriggerProvider = p: {
+    inherit (p) id;
+    auth = {
+      inherit (p.auth) env;
+      header = p.auth.header;
+      hmac = if p.auth.hmac == null then null else {
+        inherit (p.auth.hmac) header algorithm prefix message;
+      };
+    };
+    routes = map (r: { inherit (r) path; }) p.routes;
+    kinds = lib.mapAttrs (_: k: {
+      match = {
+        headers = k.match.headers;
+        payload = k.match.payload;
+      };
+      dedup = {
+        header = k.dedup.header;
+        payload = k.dedup.payload;
+      };
+      respond = if k.respond == null then null else {
+        inherit (k.respond) contentType body;
+      };
+    }) p.kinds;
+  };
+
+  # Export a trigger with prompt/handler as store path strings (or null).
+  exportTrigger = n: t: {
+    name = n;
+    inherit (t) provider kind;
+    prompt = if t.prompt == null then null else toString t.prompt;
+    handler = if t.handler == null then null else toString t.handler;
+  };
+
   exportLayer = n: l: {
     name = n;
     inherit (l) description depends enable image;
@@ -76,6 +111,10 @@ let
       mergeable = f.mergeable;
     }) l.files;
     hooks = map (h: { inherit (h) id command; }) l.hooks;
+    triggerProvider =
+      if l.triggerProvider == null then null
+      else exportTriggerProvider l.triggerProvider;
+    triggers = lib.mapAttrs exportTrigger l.triggers;
     dir = "kitLayers.${n}";
   };
 
@@ -106,6 +145,52 @@ let
       )
       { default = null; providers = { }; }
       stack;
+
+  # Collect trigger providers across the stack. Later stack entries win on
+  # `id`. Fail if two enabled providers emit the same route path for one agent.
+  collectTriggerProviders = layersExport: stack:
+    let
+      ordered = lib.concatMap
+        (n:
+          let p = layersExport.${n}.triggerProvider;
+          in if p == null then [ ] else [ p ]
+        )
+        stack;
+      byId = lib.foldl' (acc: p: acc // { ${p.id} = p; }) { } ordered;
+      all = lib.attrValues byId;
+      allPaths = lib.concatMap (p: map (r: r.path) p.routes) all;
+      uniquePaths = lib.unique allPaths;
+    in
+    if builtins.length uniquePaths != builtins.length allPaths then
+      throw "triggerProvider: duplicate route paths across providers on the same agent: ${builtins.toJSON allPaths}"
+    else byId;
+
+  # Collect triggers across the stack then `agent.triggers`. Later entries
+  # win on the same name (same rule as skills). Fail if a trigger's provider
+  # or kind is missing from the collected providers. Validation is forced
+  # eagerly so unknown provider/kind throws during `evalKit` (not later when
+  # a consumer reads the list).
+  collectTriggers = layersExport: stack: agentTriggers: providers:
+    let
+      fromLayers = lib.concatMap
+        (n: lib.mapAttrsToList (name: t: t // { inherit name; }) layersExport.${n}.triggers)
+        stack;
+      fromAgent = lib.mapAttrsToList (name: t: t // { inherit name; }) agentTriggers;
+      all = fromLayers ++ fromAgent;
+      names = lib.unique (map (t: t.name) all);
+      byName = lib.foldl' (acc: t: acc // { ${t.name} = t; }) { } all;
+      collected = map (n: byName.${n}) names;
+      validate = t:
+        if !providers ? ${t.provider} then
+          throw "trigger '${t.name}': unknown provider '${t.provider}'"
+        else if !(providers.${t.provider}.kinds ? ${t.kind}) then
+          throw "trigger '${t.name}': unknown kind '${t.kind}' on provider '${t.provider}'"
+        else if (t.prompt != null) == (t.handler != null) then
+          throw "trigger '${t.name}': exactly one of prompt or handler must be set"
+        else t;
+      validated = map validate collected;
+    in
+    builtins.deepSeq validated validated;
 
   harnessLib = import ../harness { inherit lib; };
 
@@ -147,7 +232,23 @@ rec {
         stack = resolveDepends layersExport (
           if layersExport ? base then lib.unique ([ "base" ] ++ cfg.stack) else cfg.stack
         );
+        triggerProviders = collectTriggerProviders layersExport stack;
+        triggers = collectTriggers layersExport stack cfg.triggers triggerProviders;
+        # Force validation eagerly so unknown provider/kind and duplicate
+        # provider routes throw during `evalKit` (catchable by `tryEval`),
+        # not later when a consumer reads the lazy fields.
+        _forceProviders = builtins.deepSeq triggerProviders true;
+        _forceTriggers = builtins.deepSeq triggers true;
+        # `files."triggers/…"` collisions are owned by the triggers entity.
+        filesUnderTriggers = lib.concatMap
+          (n: lib.filter (f: lib.hasPrefix "triggers/" f.path) layersExport.${n}.files)
+          stack;
+        filesOk =
+          if filesUnderTriggers != [ ] then
+            throw "files under triggers/ are owned by triggers: ${builtins.toJSON (map (f: f.path) filesUnderTriggers)}"
+          else true;
       in
+      assert _forceProviders && _forceTriggers && filesOk;
       {
         name = cfg.name;
         description = cfg.description;
@@ -158,6 +259,7 @@ rec {
         skills = collectSkills layersExport stack;
         hooks = collectHooks layersExport stack;
         models = collectModels layersExport stack;
+        inherit triggerProviders triggers;
         harnesses = harnessLib.names;
       }
     else throw "evalKit: unknown mode '${mode}' (layers|layer|agent)";

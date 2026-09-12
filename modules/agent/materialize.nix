@@ -186,9 +186,7 @@ let
     backend = "nix";
     note = "Best-effort host controls; Firecracker enforces via guest net/LSM when VMM is wired.";
     policy = sandbox;
-  };
-
-  stackJson = builtins.toJSON {
+  };  stackJson = builtins.toJSON {
     inherit (agent) name description avatar;
     stack = agent.stack;
     stackDeclared = agent.stackDeclared;
@@ -198,6 +196,40 @@ let
     mcpServers = lib.attrNames mcpMerged;
     materializedBy = "modules/agent/materialize.nix";
   };
+
+  # Trigger catalogs. `trigger-providers.json` carries no secret values
+  # (auth.env is the secretspec key name only). `triggers.json` lists each
+  # trigger with prompt/handler as paths relative to the agent root.
+  triggerProvidersJson = builtins.toJSON {
+    providers = agent.triggerProviders;
+  };
+  triggersJson = builtins.toJSON {
+    triggers = map (t: {
+      inherit (t) name provider kind;
+      prompt = if t.prompt == null then null else "triggers/prompts/${t.name}.md";
+      handler = if t.handler == null then null else "triggers/handlers/${t.name}.ts";
+    }) agent.triggers;
+  };
+
+  # Prompt files are copied raw (Mustache is rendered by the runtime, not here).
+  # Handler files are copied as `.ts` even if the source was `.mjs`.
+  triggerPromptCopies = lib.concatMapStrings
+    (t:
+      lib.optionalString (t.prompt != null) ''
+        mkdir -p "$out/triggers/prompts"
+        cp -a "${t.prompt}" "$out/triggers/prompts/${t.name}.md"
+      ''
+    )
+    agent.triggers;
+
+  triggerHandlerCopies = lib.concatMapStrings
+    (t:
+      lib.optionalString (t.handler != null) ''
+        mkdir -p "$out/triggers/handlers"
+        cp -a "${t.handler}" "$out/triggers/handlers/${t.name}.ts"
+      ''
+    )
+    agent.triggers;
 
   secretspecExtends = lib.concatMap
     (layer:
@@ -309,11 +341,15 @@ pkgs.runCommand "kit-agent-${name}"
     ${fileWrites}
     ${harnessFileWrites}
     ${harnessSkillLinks}
+    ${triggerPromptCopies}
+    ${triggerHandlerCopies}
 
     printf '%s\n' ${lib.escapeShellArg mcpJson} > "$out/mcp.json"
     printf '%s\n' ${lib.escapeShellArg sandboxJson} > "$out/sandbox.json"
     printf '%s\n' ${lib.escapeShellArg enforceJson} > "$out/sandbox.enforce.json"
     printf '%s\n' ${lib.escapeShellArg stackJson} > "$out/stack.json"
+    printf '%s\n' ${lib.escapeShellArg triggerProvidersJson} > "$out/trigger-providers.json"
+    printf '%s\n' ${lib.escapeShellArg triggersJson} > "$out/triggers.json"
     ${lib.optionalString (secretspecToml != null) ''
       printf '%s\n' ${lib.escapeShellArg secretspecToml} > "$out/secretspec.toml"
     ''}
