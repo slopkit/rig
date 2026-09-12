@@ -25,10 +25,17 @@ function queryRecord(query: URLSearchParams): Record<string, string> {
 }
 
 export function renderTemplate(template: string, ctx: RenderContext): string {
-  return Mustache.render(template, {
-    payload: ctx.payload ?? {},
-    headers: ctx.headers,
-    query: queryRecord(ctx.query),
-    body: ctx.body,
-  });
+  return Mustache.render(
+    template,
+    {
+      payload: ctx.payload ?? {},
+      headers: ctx.headers,
+      query: queryRecord(ctx.query),
+      body: ctx.body,
+    },
+    {},
+    // These templates render prompts, HMAC messages and JSON response bodies —
+    // never HTML. Slack mention text (`<@U1>`, `&`, quotes) has to survive.
+    { escape: (value: unknown) => String(value) },
+  );
 }

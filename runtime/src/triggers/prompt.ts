@@ -1,5 +1,5 @@
 /**
- * Trigger prompt delivery (Task 8).
+ * Trigger prompt delivery.
  *
  * After auth + match + dedup, the webhook ingress fans out one rendered
  * prompt per matching trigger that declares a `prompt`. The supervisor is
@@ -7,7 +7,8 @@
  * and the request render context.
  *
  * Session upsert:
- *   - Name = `?session` query or the auto-allocated name from the agent image.
+ *   - Name = `?session` query, else the agent image name (what `session create`
+ *     picks when no name is given).
  *   - Exists running / idle / creating → prompt.
  *   - Exists suspended → resume then prompt.
  *   - Exists stopped / failed → 409 (no prompt).
@@ -37,6 +38,7 @@ import {
   runSessionHarness,
 } from "../harness-runner.ts";
 import { runtimeLog } from "../log.ts";
+import { imageNameBase } from "../session-names.ts";
 import { renderTemplate, type RenderContext } from "./mustache.ts";
 import type { TriggersFile } from "./catalog.ts";
 
@@ -76,6 +78,13 @@ export async function deliverTriggerPrompts(args: {
   const targets = selectPromptTriggers(args);
   if (targets.length === 0) return { status: 202 };
 
+  // Resolve the target name once. Without `?session` this is the same default
+  // `session create` would pick from the image, so the documented webhook URL
+  // (no query at all) keeps talking to one session instead of allocating
+  // support, support-alpha, support-bravo, … per event.
+  const targetName =
+    args.renderCtx.query.get("session") ?? defaultSessionName(args.agent);
+
   let status: 202 | 409 = 202;
   let sessionName: string | undefined;
 
@@ -88,7 +97,7 @@ export async function deliverTriggerPrompts(args: {
       const prompt = renderTemplate(template, args.renderCtx);
       const result = await upsertAndPrompt({
         agent: args.agent,
-        sessionName: args.renderCtx.query.get("session") ?? undefined,
+        sessionName: targetName,
         workdir: workdirFromQuery(args.renderCtx.query),
         prompt,
         deps: args.deps,
@@ -102,6 +111,19 @@ export async function deliverTriggerPrompts(args: {
   );
 
   return { status, session: sessionName };
+}
+
+/**
+ * Session name for a webhook with no `?session`: the agent image name, which is
+ * what `session create` allocates first for that image. An image ref that has
+ * no usable leaf falls back to the raw agent string.
+ */
+function defaultSessionName(agent: string): string {
+  try {
+    return imageNameBase(agent);
+  } catch {
+    return agent;
+  }
 }
 
 function selectPromptTriggers(
@@ -118,21 +140,19 @@ function selectPromptTriggers(
 }
 
 /**
- * Upsert a session by name (or auto-allocate), then queue the rendered prompt
- * through `enqueueSessionWork` + `runSessionHarness`. The create / resume is
- * awaited; the harness run is fire-and-forget.
+ * Upsert the named session, then queue the rendered prompt through
+ * `enqueueSessionWork` + `runSessionHarness`. The create / resume is awaited;
+ * the harness run is fire-and-forget.
  */
 async function upsertAndPrompt(args: {
   agent: string;
-  sessionName?: string;
+  sessionName: string;
   workdir?: WorkdirSpec;
   prompt: string;
   deps: PromptDeps;
 }): Promise<{ status: 202 | 409; session?: string }> {
   const { store, acp, runHarness } = args.deps;
-  const existing = args.sessionName
-    ? store.getByName(args.sessionName)
-    : undefined;
+  const existing = store.getByName(args.sessionName);
 
   let session: SessionRecord;
   if (existing) {

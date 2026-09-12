@@ -152,6 +152,37 @@ describe("webhook prompt delivery", () => {
     expect(prompts[0]!.prompt).toBe("hi ping");
   });
 
+  test("without ?session the agent's default name is reused, not re-allocated", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-p-"));
+    writeFixtureHome(home, [slackProvider], [
+      {
+        name: "mention",
+        provider: "slack",
+        kind: "app_mention",
+        prompt: "triggers/prompts/mention.md",
+      },
+    ]);
+    writePrompt(home, "triggers/prompts/mention.md", "n{{payload.event.i}}");
+    const { app, store, prompts } = newApp(home);
+    const send = async (i: number, eventId: string) =>
+      postSlack(
+        app,
+        JSON.stringify({ event: { type: "app_mention", i }, event_id: eventId }),
+      );
+
+    const first = await send(1, "evt-name-1");
+    expect(first.status).toBe(202);
+    expect((await first.json()).session).toBe("support");
+
+    const second = await send(2, "evt-name-2");
+    expect(second.status).toBe(202);
+    expect((await second.json()).session).toBe("support");
+
+    await waitPrompts(prompts, 2);
+    expect(prompts.map((p) => p.session)).toEqual(["support", "support"]);
+    expect(store.list().map((s) => s.name)).toEqual(["support"]);
+  });
+
   test("existing running session is prompted", async () => {
     const home = mkdtempSync(join(tmpdir(), "rig-wh-p-"));
     writeFixtureHome(home, [slackProvider], [
