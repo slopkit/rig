@@ -9,6 +9,13 @@ import {
   verifyProviderAuth,
   type AuthContext,
 } from "../triggers/auth.ts";
+import { matchKinds } from "../triggers/match.ts";
+import {
+  dedupKey,
+  isDuplicate,
+  recordDedup,
+} from "../triggers/dedup.ts";
+import { renderTemplate } from "../triggers/mustache.ts";
 
 /**
  * Webhook ingress: `POST /v1/agents/:agent/<route>`.
@@ -17,9 +24,9 @@ import {
  * runtime is vendor-blind: it reads `trigger-providers.json` from the
  * materialized agent home and matches the route + auth declared there.
  *
- * Task 5 scope: resolve agent, match route, verify auth, return 202. Kind
- * match, respond challenge, dedup, handler spawn, and session upsert land in
- * later tasks.
+ * Task 5: resolve agent, match route, verify auth.
+ * Task 6: parse body, match kinds, render `respond` (200), dedup (204), else
+ * accept (202). Handler spawn and session upsert land in later tasks.
  *
  * Registered via `onRequest` so we control path matching without relying on
  * Elysia param-wildcard routing.
@@ -70,7 +77,58 @@ export function webhookRoutes(deps: RuntimeDeps) {
       return json(401, { error: "unauthorized" });
     }
 
-    // Task 5: auth passed. Kind match, respond, dedup, dispatch are later tasks.
+    // Parse JSON payload when the content type says so (or is absent — real
+    // webhooks through proxies sometimes drop the header). Otherwise payload
+    // is null and `body` stays the raw string (HMAC already verified above).
+    const contentType = headers["content-type"] ?? "";
+    let payload: unknown = null;
+    if (body.length > 0 && (contentType === "" || contentType.includes("json"))) {
+      try {
+        payload = JSON.parse(body);
+      } catch {
+        payload = null;
+      }
+    }
+
+    // No kinds declared → provider accepts everything (Task 5 behavior).
+    const kindEntries = Object.entries(provider.kinds);
+    if (kindEntries.length === 0) {
+      return json(202, { ok: true });
+    }
+
+    const matched = matchKinds(provider, { headers, payload });
+    if (matched.length === 0) {
+      return new Response(null, { status: 204 });
+    }
+
+    // Step 7: a kind with `respond` short-circuits with a 200.
+    const responder = matched.find((m) => m.kind.respond);
+    if (responder?.kind.respond) {
+      const rendered = renderTemplate(responder.kind.respond.body, {
+        payload,
+        headers,
+        query: url.searchParams,
+        body,
+      });
+      return new Response(rendered, {
+        status: 200,
+        headers: {
+          "content-type": responder.kind.respond.contentType ?? "application/json",
+        },
+      });
+    }
+
+    // Step 8: dedup. The first matching kind supplies the dedup config.
+    const first = matched[0]!;
+    const key = dedupKey(first.kind, { headers, payload });
+    if (key !== undefined) {
+      if (isDuplicate(agent, first.name, key)) {
+        return new Response(null, { status: 204 });
+      }
+      recordDedup(agent, first.name, key);
+    }
+
+    // Task 6: accept. Handler spawn / session upsert land in later tasks.
     return json(202, { ok: true });
   });
 }
@@ -94,5 +152,5 @@ function defaultSecretsFor(_agent: string, _env: string): string | undefined {
   return undefined;
 }
 
-// Re-export for Task 6 (respond challenge will use Mustache over payload).
+// Re-export for Task 6 (respond challenge renders via Mustache over payload).
 export { interpolateMessage };

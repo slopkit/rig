@@ -221,4 +221,132 @@ describe("webhook ingress", () => {
     );
     expect(res.status).toBe(404);
   });
+
+  test("kind match miss is 204", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-"));
+    writeFixtureHome(home, [
+      {
+        ...slackProvider,
+        kinds: {
+          app_mention: { match: { "payload.event.type": "app_mention" } },
+        },
+      },
+    ]);
+    const secret = "shush";
+    const app = createRuntimeApp({
+      token: "rt",
+      agentHomeFor: () => home,
+      secretsFor: (_a, env) => (env === "SLACK_SIGNING_SECRET" ? secret : undefined),
+    });
+    // push event does not match app_mention
+    const body = JSON.stringify({ event: { type: "push" } });
+    const ts = "1700000000";
+    const sig = slackSignature(secret, ts, body);
+    const res = await app.handle(
+      new Request("http://x/v1/agents/support/webhooks/slack", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-slack-signature": sig,
+          "x-slack-request-timestamp": ts,
+        },
+        body,
+      }),
+    );
+    expect(res.status).toBe(204);
+  });
+
+  test("url_verification returns challenge and does not prompt", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-"));
+    writeFixtureHome(home, [
+      {
+        ...slackProvider,
+        kinds: {
+          url_verification: {
+            match: { "payload.type": "url_verification" },
+            respond: {
+              contentType: "application/json",
+              body: '{"challenge":"{{payload.challenge}}"}',
+            },
+          },
+        },
+      },
+    ]);
+    const secret = "shush";
+    const app = createRuntimeApp({
+      token: "rt",
+      agentHomeFor: () => home,
+      secretsFor: (_a, env) => (env === "SLACK_SIGNING_SECRET" ? secret : undefined),
+    });
+    const challenge = "abc-123-challenge";
+    const body = JSON.stringify({ type: "url_verification", challenge });
+    const ts = "1700000000";
+    const sig = slackSignature(secret, ts, body);
+    const res = await app.handle(
+      new Request("http://x/v1/agents/support/webhooks/slack", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-slack-signature": sig,
+          "x-slack-request-timestamp": ts,
+        },
+        body,
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/json");
+    expect(await res.json()).toEqual({ challenge });
+  });
+
+  test("duplicate dedup key is 204", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "rig-data-"));
+    const prevData = process.env.RIG_DATA_DIR;
+    process.env.RIG_DATA_DIR = dataDir;
+    try {
+      const home = mkdtempSync(join(tmpdir(), "rig-wh-"));
+      writeFixtureHome(home, [
+        {
+          ...slackProvider,
+          kinds: {
+            app_mention: {
+              match: { "payload.event.type": "app_mention" },
+              dedup: { header: null, payload: "event_id" },
+            },
+          },
+        },
+      ]);
+      const secret = "shush";
+      const app = createRuntimeApp({
+        token: "rt",
+        agentHomeFor: () => home,
+        secretsFor: (_a, env) => (env === "SLACK_SIGNING_SECRET" ? secret : undefined),
+      });
+      const send = async () => {
+        const body = JSON.stringify({
+          event: { type: "app_mention" },
+          event_id: "evt-1",
+        });
+        const ts = "1700000000";
+        const sig = slackSignature(secret, ts, body);
+        return await app.handle(
+          new Request("http://x/v1/agents/support/webhooks/slack", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-slack-signature": sig,
+              "x-slack-request-timestamp": ts,
+            },
+            body,
+          }),
+        );
+      };
+      const first = await send();
+      expect(first.status).toBe(202);
+      const second = await send();
+      expect(second.status).toBe(204);
+    } finally {
+      if (prevData === undefined) delete process.env.RIG_DATA_DIR;
+      else process.env.RIG_DATA_DIR = prevData;
+    }
+  });
 });
