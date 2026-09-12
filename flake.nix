@@ -107,6 +107,45 @@
             };
           };
         };
+
+      # pkgsCross: build on this host, produce a foreign closure. Do not use
+      # `nix build --system` / qemu-user — that *runs* the target, it does not
+      # cross-compile. Darwin is only under `cross`, never `checks`.
+      crossTargets = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+      crossPkgsFor = buildSystem: target:
+        let
+          pkgs = nixpkgs.legacyPackages.${buildSystem};
+          names = {
+            aarch64-linux = "aarch64-multiplatform";
+            x86_64-linux = "gnu64";
+            aarch64-darwin = "aarch64-darwin";
+            x86_64-darwin = "x86_64-darwin";
+          };
+        in pkgs.pkgsCross.${names.${target}};
+
+      mkRootPackages = pkgs:
+        let
+          eng = engine.lib.forPkgs pkgs;
+          layerRootPackages = nixpkgs.lib.mapAttrs' (name: mod: {
+            name = "layers-${name}-root";
+            value = eng.sessionRootLayer {
+              layerModules = [ mod ];
+              inherit name;
+            };
+          }) kitLayers;
+        in
+        {
+          agents-devops = agentDevops.lib.materialize { inherit pkgs; };
+          agents-devops-opencode = agentDevops.lib.materialize { inherit pkgs; };
+          agents-devops-root = agentDevops.lib.sessionRoot { inherit pkgs; };
+          agents-gitlab-only = agentGitlabOnly.lib.materialize { inherit pkgs; };
+          agents-gitlab-only-root = agentGitlabOnly.lib.sessionRoot { inherit pkgs; };
+          agents-github-skill-demo = agentGithubSkill.lib.materialize { inherit pkgs; };
+          agents-github-skill-demo-root = agentGithubSkill.lib.sessionRoot { inherit pkgs; };
+          agents-deepwriter = agentDeepwriter.lib.materialize { inherit pkgs; };
+          agents-deepwriter-opencode = agentDeepwriter.lib.materialize { inherit pkgs; };
+          agents-deepwriter-root = agentDeepwriter.lib.sessionRoot { inherit pkgs; };
+        } // layerRootPackages;
     in
     {
       inherit (engine) kitModules lib;
@@ -117,18 +156,6 @@
       packages = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          deepwriterRoot = agentDeepwriter.packages.${system}.root;
-          devopsRoot = agentDevops.packages.${system}.root;
-          gitlabOnlyRoot = agentGitlabOnly.packages.${system}.root;
-          ghSkillRoot = agentGithubSkill.packages.${system}.root;
-          eng = engine.lib.forPkgs pkgs;
-          layerRootPackages = nixpkgs.lib.mapAttrs' (name: mod: {
-            name = "layers-${name}-root";
-            value = eng.sessionRootLayer {
-              layerModules = [ mod ];
-              inherit name;
-            };
-          }) kitLayers;
           publish = name: pkgs.writeShellApplication {
             name = "publish-agents-${name}";
             runtimeInputs = [ pkgs.bun pkgs.nix ];
@@ -139,23 +166,17 @@
               exec bun run ./rig/src/index.ts publish "$image"
             '';
           };
+          cross = nixpkgs.lib.genAttrs
+            (builtins.filter (t: t != system) crossTargets)
+            (target: mkRootPackages (crossPkgsFor system target));
         in
-        {
-          agents-devops = agentDevops.packages.${system}.default;
-          agents-devops-opencode = agentDevops.packages.${system}.opencode;
-          agents-devops-root = devopsRoot;
+        mkRootPackages pkgs // {
+          inherit cross;
           publish-agents-devops = publish "devops";
-          agents-gitlab-only = agentGitlabOnly.packages.${system}.default;
-          agents-gitlab-only-root = gitlabOnlyRoot;
           publish-agents-gitlab-only = publish "gitlab-only";
-          agents-github-skill-demo = agentGithubSkill.packages.${system}.default;
-          agents-github-skill-demo-root = ghSkillRoot;
           publish-agents-github-skill-demo = publish "github-skill-demo";
-          agents-deepwriter = agentDeepwriter.packages.${system}.default;
-          agents-deepwriter-opencode = agentDeepwriter.packages.${system}.opencode;
-          agents-deepwriter-root = deepwriterRoot;
           publish-agents-deepwriter = publish "deepwriter";
-        } // layerRootPackages);
+        });
 
       checks = forAllSystems (system:
         let

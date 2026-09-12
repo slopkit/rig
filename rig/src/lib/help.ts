@@ -31,15 +31,17 @@ Publish a local agent or layer to an image repo.
 Needs a kit workspace (or a path to the agent/layer directory) and
 secretspec S3 credentials (scopes.s3).
 `,
-  publish: `rig publish <image>
-rig publish --all <repo> [--tag TAG]…
+  publish: `rig publish <image> [--system SYSTEM]
+rig publish --all <repo> [--tag TAG]… [--system SYSTEM]
 
 Build NARs and upload to S3 (Bun.S3Client + secretspec s3 scope).
-Needs a kit workspace.
+Needs a kit workspace. --system aarch64-linux (or aarch64-darwin)
+cross-builds via pkgsCross; it does not run a foreign ELF.
 `,
-  build: `rig build <agent> [--harness opencode|claude]
+  build: `rig build <agent> [--harness opencode|claude] [--system SYSTEM]
 
 nix build .#agents-<agent> -o .agent
+Cross: nix build .#cross.<system>.agents-<agent> -o .agent
 
 Needs a kit workspace (agents/ + layers/, or RIG_ROOT).
 `,

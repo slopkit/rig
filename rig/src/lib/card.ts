@@ -1,3 +1,5 @@
+import type { CardSystems } from "./nix-system.ts";
+
 export type CardSecret = {
   name: string;
   required: boolean;
@@ -95,6 +97,10 @@ export type ArtifactCard = {
   /** Session-root store path. Pull key for `nix copy`. Omitted on package-less layers. */
   storePath?: string;
   materializeStorePath?: string;
+  /** Nix system of the top-level storePath. Set on every published card. */
+  system?: string;
+  /** Per-system closures for the same name@tag. Pull uses the host entry. */
+  systems?: CardSystems;
   cacheUrl?: string;
   narHash?: string;
   /** @deprecated unused — materialize is a store path in the cache */

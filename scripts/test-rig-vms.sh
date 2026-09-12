@@ -260,23 +260,184 @@ vm_qemu_bin() {
   return 1
 }
 
-# cloud-init guests use user `rig` on KVM. TCG is too slow for that user
-# to exist before sshd is up, so we log in as root with the injected key.
+# qemu-storage-daemon FUSE + debugfs can write regular files but cannot
+# create symlinks, so systemd enablement must not use debugfs `symlink`.
+vm_debugfs_has_file() {
+  local debugfs="$1"
+  local part="$2"
+  local guest_path="$3"
+  local dest="$4"
+  rm -f "$dest"
+  "$debugfs" -R "dump ${guest_path} ${dest}" "$part" >/dev/null 2>&1 || return 1
+  [ -s "$dest" ]
+}
+
+# Incus ubuntu/debian cloud images ship no sshd. apt postinst hangs behind
+# systemd-firstboot; inject a static musl dropbear instead.
+vm_dropbear_static() {
+  local arch="$1"
+  local f out pkg
+  case "$arch" in
+    aarch64) pkg="nixpkgs#pkgsCross.aarch64-multiplatform.pkgsStatic.dropbear" ;;
+    x86_64) pkg="nixpkgs#pkgsStatic.dropbear" ;;
+    *) return 1 ;;
+  esac
+  if [ -n "${RIG_VM_DROPBEAR:-}" ] && [ -x "${RIG_VM_DROPBEAR}" ]; then
+    printf '%s\n' "$RIG_VM_DROPBEAR"
+    return 0
+  fi
+  for f in /nix/store/*-dropbear-static-${arch}-unknown-linux-musl-*/bin/dropbear; do
+    if [ -x "$f" ]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  if command -v nix >/dev/null 2>&1; then
+    echo "rig: building static ${arch} dropbear" >&2
+    if out="$(nix build --no-link --print-out-paths "$pkg")"; then
+      if [ -x "${out}/bin/dropbear" ]; then
+        printf '%s\n' "${out}/bin/dropbear"
+        return 0
+      fi
+    fi
+  fi
+  echo "rig: missing static ${arch} dropbear (set RIG_VM_DROPBEAR)" >&2
+  return 1
+}
+
+vm_host_dropbearkey() {
+  local f
+  if command -v dropbearkey >/dev/null 2>&1; then
+    command -v dropbearkey
+    return 0
+  fi
+  for f in /nix/store/*-dropbear-202*/bin/dropbearkey; do
+    case "$f" in
+      *aarch64* | *arm* | *musl*) continue ;;
+    esac
+    if [ -x "$f" ]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  echo "rig: missing host dropbearkey" >&2
+  return 1
+}
+
+# debugfs cannot write through usr-merge symlinks (Fedora: sbin -> bin).
+# Copy via a short host path; dump back and compare size so a failed write
+# cannot look like success (debugfs often exits 0 after "inode is not a directory").
+vm_debugfs_write_file() {
+  local debugfs="$1"
+  local part="$2"
+  local src="$3"
+  local dest="$4"
+  local mode="${5:-}"
+  local dumped want got
+  "$debugfs" -w -R "rm ${dest}" "$part" >/dev/null 2>&1 || true
+  if ! "$debugfs" -w -R "write ${src} ${dest}" "$part" >/dev/null; then
+    return 1
+  fi
+  if [ -n "$mode" ]; then
+    "$debugfs" -w -R "sif ${dest} mode ${mode}" "$part" >/dev/null 2>&1 || true
+  fi
+  dumped="$(mktemp "${TMPDIR:-/tmp}/rig-debugfs-XXXXXX")"
+  if ! "$debugfs" -R "dump ${dest} ${dumped}" "$part" >/dev/null 2>&1; then
+    rm -f "$dumped"
+    return 1
+  fi
+  want="$(wc -c < "$src")"
+  got="$(wc -c < "$dumped")"
+  rm -f "$dumped"
+  [ "$want" -eq "$got" ]
+}
+
+vm_inject_dropbear() {
+  local debugfs="$1"
+  local part="$2"
+  local work="$3"
+  local arch="${4:-}"
+  local db dk
+  if vm_debugfs_has_file "$debugfs" "$part" /usr/sbin/sshd "${work}/sshd-probe" \
+    || vm_debugfs_has_file "$debugfs" "$part" /usr/bin/sshd "${work}/sshd-probe" \
+    || vm_debugfs_has_file "$debugfs" "$part" /usr/lib/systemd/system/sshd.service "${work}/sshd-unit" \
+    || vm_debugfs_has_file "$debugfs" "$part" /lib/systemd/system/sshd.service "${work}/sshd-unit"; then
+    echo "rig: guest already has sshd, skipping dropbear"
+    return 0
+  fi
+  db="$(vm_dropbear_static "$arch")" || return 1
+  dk="$(vm_host_dropbearkey)" || return 1
+  cp -f "$db" "${work}/dropbear"
+  chmod 0755 "${work}/dropbear"
+  "$dk" -t ed25519 -f "${work}/dropbear_ed25519_host_key" >/dev/null
+  # debugfs-on-FUSE cannot create symlinks, so do not rely on .wants/
+  # enablement. /etc/rc.local is a regular file; systemd-rc-local-generator
+  # (already in the image) turns it into a unit. Daemonize so rc.local exits.
+  # Do not write through usr-merge sbin->bin; rm on the symlink deletes the
+  # real file. /root is a real directory on every guest we boot.
+  cat >"${work}/rc.local" <<'EOF'
+#!/usr/bin/env bash
+if [ -f /root/dropbear ]; then
+  chmod 0755 /root/dropbear 2>/dev/null || true
+  /root/dropbear -E -s -p 22 -r /etc/dropbear/dropbear_ed25519_host_key
+fi
+exit 0
+EOF
+  cat >"${work}/rig-dropbear-networkd.conf" <<'EOF'
+[Service]
+ExecStartPost=-/root/dropbear -E -s -p 22 -r /etc/dropbear/dropbear_ed25519_host_key
+EOF
+  cat >"${work}/rig-dropbear-generator" <<'EOF'
+#!/usr/bin/env bash
+normal="${1:-/run/systemd/generator}"
+mkdir -p "${normal}/sysinit.target.wants"
+unit="${normal}/rig-dropbear.service"
+cat >"$unit" <<'UNIT'
+[Unit]
+Description=rig injected dropbear
+DefaultDependencies=no
+
+[Service]
+ExecStart=/root/dropbear -F -E -s -p 22 -r /etc/dropbear/dropbear_ed25519_host_key
+Restart=always
+RestartSec=1
+UNIT
+ln -sf "$unit" "${normal}/sysinit.target.wants/rig-dropbear.service"
+EOF
+  printf '#!/usr/bin/env bash\nexit 0\n' >"${work}/ssh-generator-noop"
+  "$debugfs" -w -R "mkdir /root" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "mkdir /etc/dropbear" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "mkdir /etc/systemd/system" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "mkdir /etc/systemd/system/systemd-networkd.service.d" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "mkdir /etc/systemd/system-generators" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -w -R "mkdir /usr/lib/systemd/system-generators" "$part" >/dev/null 2>&1 || true
+  if ! vm_debugfs_write_file "$debugfs" "$part" "${work}/dropbear" /root/dropbear 0100755; then
+    echo "rig: debugfs could not write dropbear" >&2
+    return 1
+  fi
+  vm_debugfs_write_file "$debugfs" "$part" "${work}/dropbear_ed25519_host_key" \
+    /etc/dropbear/dropbear_ed25519_host_key 0100600 || true
+  vm_debugfs_write_file "$debugfs" "$part" "${work}/rc.local" /etc/rc.local 0100755 || true
+  vm_debugfs_write_file "$debugfs" "$part" "${work}/rig-dropbear-networkd.conf" \
+    /etc/systemd/system/systemd-networkd.service.d/rig-dropbear.conf || true
+  vm_debugfs_write_file "$debugfs" "$part" "${work}/rig-dropbear-generator" \
+    /etc/systemd/system-generators/rig-dropbear 0100755 || true
+  # /etc generators do not replace /usr/lib ones; systemd runs both.
+  vm_debugfs_write_file "$debugfs" "$part" "${work}/ssh-generator-noop" \
+    /usr/lib/systemd/system-generators/systemd-ssh-generator 0100755 || true
+  vm_debugfs_write_file "$debugfs" "$part" "${work}/ssh-generator-noop" \
+    /etc/systemd/system-generators/systemd-ssh-generator 0100755 || true
+  echo "rig: injected static dropbear (sshd is missing on this image)"
+}
+
+# Injected dropbear only has root authorized_keys. Guests with sshd also
+# get that key. Always log in as root.
 vm_ssh_user_for() {
   if [ -n "${RIG_VM_SSH_USER:-}" ]; then
     printf '%s\n' "$RIG_VM_SSH_USER"
     return 0
   fi
-  case "$1" in
-    nixos | gentoo) printf 'root\n' ;;
-    *)
-      if [ -n "${2:-}" ] && [ "$(vm_accel "$2")" = tcg ]; then
-        printf 'root\n'
-      else
-        printf 'rig\n'
-      fi
-      ;;
-  esac
+  printf 'root\n'
 }
 
 vm_needs_disk_inject() {
@@ -340,6 +501,7 @@ vm_qsd_stop() {
 vm_inject_guest_access() {
   local overlay="$1"
   local pubkey_file="$2"
+  local arch="${3:-}"
   local work debugfs raw part start size pidfile
   vm_need_cmd qemu-storage-daemon
   vm_need_cmd sfdisk
@@ -448,6 +610,26 @@ EOF
   "$debugfs" -w -R "write ${work}/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_ed25519_key.pub" "$part" >/dev/null 2>&1 || true
   "$debugfs" -w -R "sif /etc/ssh/ssh_host_ed25519_key mode 0100600" "$part" >/dev/null 2>&1 || true
   "$debugfs" -w -R "write ${work}/99-rig-sshd.conf /etc/ssh/sshd_config.d/99-rig.conf" "$part" >/dev/null 2>&1 || true
+  "$debugfs" -R "dump /etc/machine-id ${work}/machine-id" "$part" >/dev/null 2>&1 || true
+  mid=""
+  if [ -s "${work}/machine-id" ]; then
+    mid="$(tr -d ' \n\r' < "${work}/machine-id" || true)"
+  fi
+  if [ -z "$mid" ] || [ "$mid" = uninitialized ]; then
+    python3 -c 'import uuid; print(uuid.uuid4().hex)' >"${work}/machine-id-new"
+    "$debugfs" -w -R "rm /etc/machine-id" "$part" >/dev/null 2>&1 || true
+    if "$debugfs" -w -R "write ${work}/machine-id-new /etc/machine-id" "$part" >/dev/null; then
+      "$debugfs" -w -R "sif /etc/machine-id mode 0100444" "$part" >/dev/null 2>&1 || true
+      echo "rig: wrote /etc/machine-id so systemd-firstboot will not block serial"
+    else
+      echo "rig: debugfs could not replace uninitialized /etc/machine-id" >&2
+    fi
+  fi
+  if ! vm_inject_dropbear "$debugfs" "$part" "$work" "$arch"; then
+    vm_qsd_stop "$pidfile" "$part"
+    rm -rf "$work"
+    return 1
+  fi
   "$debugfs" -w -R "symlink /etc/init.d/sshd /etc/runlevels/default/sshd" "$part" >/dev/null 2>&1 || true
   "$debugfs" -w -R "symlink /etc/init.d/local /etc/runlevels/default/local" "$part" >/dev/null 2>&1 || true
   "$debugfs" -R "dump /etc/shadow ${work}/shadow" "$part" >/dev/null 2>&1 || true
@@ -574,9 +756,14 @@ fi
 export PATH="\$HOME/.local/bin:\$PATH"
 hash -r
 command -v rig >/dev/null
+echo "rig: running rig version"
 rig version
 rig pull ${agent}
-rig session create --agent ${agent%%@*} --workdir-persistent smoke --prompt ping
+if ! rig session create --agent ${agent%%@*} --workdir-persistent smoke --prompt ping; then
+  echo "rig: session create failed; runtime.log:" >&2
+  tail -n 80 "\$HOME/.config/rig/runtime.log" 2>/dev/null || true
+  exit 1
+fi
 rig session list
 EOF
 }
@@ -632,7 +819,7 @@ EOF
 #cloud-config
 # Incus images disable cloud-init networking (Incus attaches NICs).
 # Force DHCP on qemu user-net so hostfwd SSH works. Do this in bootcmd
-# so apt can install openssh-server (Debian otherwise has no sshd).
+# so wait-online cannot stall the guest before dropbear or sshd listens.
 # Ubuntu 26.04 sshd@.service passes AuthorizedKeysFile via systemd
 # credentials, which hides ~/.ssh/authorized_keys for non-root.
 # OpenSSH refuses pubkey for locked accounts (leading '!' in shadow);
@@ -682,7 +869,7 @@ write_files:
       ExecStart=
       ExecStart=/bin/true
 bootcmd:
-  - [ sh, -c, "exec >/dev/ttyS0 2>&1; echo '=== rig bootcmd ==='; mkdir -p /run/systemd/system/systemd-networkd-wait-online.service.d /run/systemd/system/NetworkManager-wait-online.service.d; printf '[Service]\\nExecStart=\\nExecStart=/bin/true\\n' >/run/systemd/system/systemd-networkd-wait-online.service.d/99-rig.conf; printf '[Service]\\nExecStart=\\nExecStart=/bin/true\\n' >/run/systemd/system/NetworkManager-wait-online.service.d/99-rig.conf; systemctl daemon-reload 2>/dev/null || true; systemctl mask --now --runtime systemd-networkd-wait-online.service systemd-networkd-wait-online.any.service NetworkManager-wait-online.service 2>/dev/null || true; i=0; while [ \$i -lt 40 ]; do for n in /sys/class/net/en* /sys/class/net/eth*; do [ -e \"\$n\" ] || continue; d=\$(basename \$n); ip link set \$d up; ip addr add 10.0.2.15/24 dev \$d 2>/dev/null || true; ip route replace default via 10.0.2.2 dev \$d 2>/dev/null || true; done; ip -4 addr show | grep -q 10.0.2.15 && break; i=\$((i+1)); sleep 0.5; done; rm -f /etc/resolv.conf; printf 'nameserver 10.0.2.3\\n' >/etc/resolv.conf; ip -br addr || true; cat /etc/resolv.conf; echo '=== end bootcmd ==='" ]
+  - [ sh, -c, "for d in /dev/console /dev/ttyAMA0 /dev/ttyS0; do [ -c \$d ] || continue; exec >\$d 2>&1; break; done; echo '=== rig bootcmd ==='; mkdir -p /run/systemd/system/systemd-networkd-wait-online.service.d /run/systemd/system/NetworkManager-wait-online.service.d; printf '[Service]\\nExecStart=\\nExecStart=/bin/true\\n' >/run/systemd/system/systemd-networkd-wait-online.service.d/99-rig.conf; printf '[Service]\\nExecStart=\\nExecStart=/bin/true\\n' >/run/systemd/system/NetworkManager-wait-online.service.d/99-rig.conf; systemctl daemon-reload 2>/dev/null || true; systemctl mask --now --runtime systemd-networkd-wait-online.service systemd-networkd-wait-online.any.service NetworkManager-wait-online.service 2>/dev/null || true; i=0; while [ \$i -lt 40 ]; do for n in /sys/class/net/en* /sys/class/net/eth*; do [ -e \"\$n\" ] || continue; d=\$(basename \$n); ip link set \$d up; ip addr add 10.0.2.15/24 dev \$d 2>/dev/null || true; ip route replace default via 10.0.2.2 dev \$d 2>/dev/null || true; done; ip -4 addr show | grep -q 10.0.2.15 && break; i=\$((i+1)); sleep 0.5; done; rm -f /etc/resolv.conf; printf 'nameserver 10.0.2.3\\n' >/etc/resolv.conf; ip -br addr || true; cat /etc/resolv.conf; chmod 0755 /root/dropbear 2>/dev/null || true; [ -f /root/dropbear ] && /root/dropbear -E -s -p 22 -r /etc/dropbear/dropbear_ed25519_host_key; echo '=== end bootcmd ==='" ]
 users:
   - name: ${VM_SSH_USER:-rig}
     sudo: ALL=(ALL) NOPASSWD:ALL
@@ -700,11 +887,8 @@ packages:
 runcmd:
   - [ sh, -c, "netplan apply 2>/dev/null || true" ]
   - [ sh, -c, "for n in /sys/class/net/en* /sys/class/net/eth*; do [ -e \"\$n\" ] || continue; d=\$(basename \$n); ip link set \$d up; ip addr add 10.0.2.15/24 dev \$d 2>/dev/null || true; ip route replace default via 10.0.2.2 dev \$d 2>/dev/null || true; done; rm -f /etc/resolv.conf; printf 'nameserver 10.0.2.3\\n' >/etc/resolv.conf" ]
-  - [ sh, -c, "if ! command -v sshd >/dev/null; then export DEBIAN_FRONTEND=noninteractive; (apt-get update -qq && apt-get install -y -qq openssh-server) || dnf install -y openssh-server || pacman -Sy --noconfirm openssh || true; fi" ]
-  - [ systemctl, daemon-reload ]
-  - [ sh, -c, "systemctl restart ssh.socket 2>/dev/null || true; systemctl restart sshd.socket 2>/dev/null || true; systemctl try-restart ssh 2>/dev/null || true; systemctl try-restart sshd 2>/dev/null || true; systemctl enable --now ssh 2>/dev/null || systemctl enable --now sshd 2>/dev/null || true" ]
   - [ sh, -c, "passwd -u ${VM_SSH_USER:-rig} 2>/dev/null || usermod -U ${VM_SSH_USER:-rig} 2>/dev/null || true" ]
-  - [ sh, -c, "exec >/dev/ttyS0 2>&1; echo '=== rig guest ==='; ip -br addr || true; ss -lnt || true; cat /etc/resolv.conf || true; getent passwd ${VM_SSH_USER:-rig} || true; passwd -S ${VM_SSH_USER:-rig} || true; command -v sshd || true; ls -la /home/${VM_SSH_USER:-rig}/.ssh || true; echo '=== end ==='" ]
+  - [ sh, -c, "for d in /dev/console /dev/ttyAMA0 /dev/ttyS0; do [ -c \$d ] || continue; exec >\$d 2>&1; break; done; echo '=== rig guest ==='; ip -br addr || true; ss -lnt || true; cat /etc/resolv.conf || true; getent passwd ${VM_SSH_USER:-rig} || true; passwd -S ${VM_SSH_USER:-rig} || true; command -v sshd || true; ls -la /home/${VM_SSH_USER:-rig}/.ssh || true; echo '=== end ==='" ]
 EOF
 }
 
@@ -754,10 +938,39 @@ vm_qemu_ssh() {
     -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null \
     -o ConnectTimeout=2 \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=120 \
     -o LogLevel=ERROR \
     -p "$port" \
     "${VM_SSH_USER}@127.0.0.1" \
     "$@"
+}
+
+# Nixpkgs dropbear is built with SFTPSERVER_PATH=/run/current-system/sw/...
+# which does not exist on Ubuntu/Debian. Legacy SCP (-O) or a cat pipe.
+vm_qemu_push() {
+  local port="$1"
+  local src="$2"
+  local dest="$3"
+  if scp -O -i "${VM_QEMU_WORKDIR}/id_ed25519" \
+    -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR \
+    -P "$port" \
+    "$src" "${VM_SSH_USER}@127.0.0.1:${dest}"; then
+    return 0
+  fi
+  ssh -i "${VM_QEMU_WORKDIR}/id_ed25519" \
+    -o IdentitiesOnly=yes \
+    -o BatchMode=yes \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o ConnectTimeout=10 \
+    -o LogLevel=ERROR \
+    -p "$port" \
+    "${VM_SSH_USER}@127.0.0.1" \
+    "cat >$(printf '%q' "$dest")" <"$src"
 }
 
 # ok | auth | wait — auth means sshd answered and rejected us (do not keep polling).
@@ -842,7 +1055,7 @@ vm_launch_qemu() {
   VM_SSH_USER="$(vm_ssh_user_for "$guest" "$arch")"
   # Every Incus image needs qemu slirp (10.0.2.15 / DNS 10.0.2.3) before
   # systemd-networkd-wait-online. NixOS/Gentoo also get root SSH keys.
-  vm_inject_guest_access "$overlay" "${VM_QEMU_WORKDIR}/id_ed25519.pub"
+  vm_inject_guest_access "$overlay" "${VM_QEMU_WORKDIR}/id_ed25519.pub" "$arch"
 
   vm_write_seed "$seed_dir" "$name" "$(cat "${VM_QEMU_WORKDIR}/id_ed25519.pub")"
   vm_make_cidata "$seed_dir" "$seed"
@@ -915,22 +1128,11 @@ vm_launch_qemu() {
       wrap="bash -lc"
     fi
     if vm_qemu_ssh "$port" "$wrap $(printf '%q' "$(vm_guest_bootstrap_script)")"; then
-      scp -i "${VM_QEMU_WORKDIR}/id_ed25519" \
-        -o IdentitiesOnly=yes \
-        -o StrictHostKeyChecking=no \
-        -o UserKnownHostsFile=/dev/null \
-        -o LogLevel=ERROR \
-        -P "$port" \
+      vm_qemu_push "$port" \
         "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/install.sh" \
-        "${VM_SSH_USER}@127.0.0.1:/tmp/rig-install.sh"
+        /tmp/rig-install.sh
       if [ -n "$VM_BINARY" ]; then
-        scp -i "${VM_QEMU_WORKDIR}/id_ed25519" \
-          -o IdentitiesOnly=yes \
-          -o StrictHostKeyChecking=no \
-          -o UserKnownHostsFile=/dev/null \
-          -o LogLevel=ERROR \
-          -P "$port" \
-          "$VM_BINARY" "${VM_SSH_USER}@127.0.0.1:/tmp/rig-local"
+        vm_qemu_push "$port" "$VM_BINARY" /tmp/rig-local
       fi
       if vm_qemu_ssh "$port" "$wrap $(printf '%q' "$(vm_guest_smoke_script "$VM_INSTALL_URL" "$VM_AGENT")")"; then
         ok=1

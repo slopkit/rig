@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { $ } from "bun";
 import { resolveNix } from "./nix-bin.ts";
 import type { SandboxPolicy } from "./sandbox.ts";
+import { flakeInstallable, hostNixSystem, type NixSystem } from "./nix-system.ts";
 
 export type MaterializeOptions = {
   /** Flake attribute; default `default`. `opencode` is an alias of default. */
@@ -21,6 +22,8 @@ export type MaterializeOptions = {
    * `.#agents-<name>-opencode`).
    */
   flakeRef?: string;
+  /** Target Nix system. Cross uses `.#cross.<system>.agents-<name>`. */
+  system?: NixSystem;
 };
 
 export type MaterializeResult = {
@@ -34,10 +37,19 @@ export type MaterializeResult = {
 };
 
 /** Map agent name + attr → root flake package installable. */
-export function monorepoAgentInstallable(agentName: string, attr = "default"): string {
-  if (attr === "opencode") return `.#agents-${agentName}-opencode`;
-  if (attr === "default") return `.#agents-${agentName}`;
-  return `./agents/${agentName}#${attr}`;
+export function monorepoAgentInstallable(
+  agentName: string,
+  attr = "default",
+  system: NixSystem = hostNixSystem(),
+): string {
+  const name =
+    attr === "opencode"
+      ? `agents-${agentName}-opencode`
+      : attr === "default"
+        ? `agents-${agentName}`
+        : null;
+  if (!name) return `./agents/${agentName}#${attr}`;
+  return flakeInstallable(".", name, system);
 }
 
 export async function materializeAgent(
@@ -49,7 +61,7 @@ export async function materializeAgent(
   const attr = opts.attr ?? "default";
   const installable = opts.flakeRef
     ? `${opts.flakeRef}#${attr}`
-    : monorepoAgentInstallable(agentName, attr);
+    : monorepoAgentInstallable(agentName, attr, opts.system);
 
   if (await Bun.file(outDir).exists()) {
     rmSync(outDir, { recursive: true, force: true });

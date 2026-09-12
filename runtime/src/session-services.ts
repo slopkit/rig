@@ -292,7 +292,8 @@ export async function startSessionServices(
         if (outcome.kind === "exit") {
           await Bun.sleep(50);
           throw new Error(
-            `service '${name}' exited with code ${outcome.code}${formatBwrapSpawnHint(stderrText)}`,
+            `service '${name}' exited with code ${outcome.code}${formatBwrapSpawnHint(stderrText)}` +
+              (stderrText.trim() ? `: ${stderrText.trim().slice(-800)}` : ""),
           );
         }
       }

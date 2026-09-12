@@ -28,6 +28,7 @@ function card(name: string, layers: { name: string; storePath: string }[]): Arti
     skills: [],
     mcp: [],
     sandbox: { networkAllow: 0, writeAllow: 0 },
+    system: "x86_64-linux",
     storePath: agentRoot,
     cacheUrl: "https://cache.test/cache",
     sizeBytes: 1,
@@ -58,7 +59,7 @@ describe("pull binary cache card", () => {
     }) as typeof fetch;
 
     const cfg: KitConfig = { registries: {}, repositories: ["https://cache.test"] };
-    const result = await pullImage("alpha@1.0.0", cfg, { kind: "agent" });
+    const result = await pullImage("alpha@1.0.0", cfg, { kind: "agent", system: "x86_64-linux" });
     expect(result.storePath).toBe(agentRoot);
     expect(result.cacheUrl).toBe("https://cache.test/cache");
     expect(downloads.every((u) => !u.includes("/nars/") && !u.includes("/nar/"))).toBe(true);
@@ -83,6 +84,7 @@ describe("pull binary cache card", () => {
           skills: ["unslop"],
           mcp: [],
           sandbox: { networkAllow: 0, writeAllow: 0 },
+          system: "x86_64-linux",
           cacheUrl: "https://cache.test/cache",
           sizeBytes: 0,
           sizeMiB: 0,
@@ -97,7 +99,7 @@ describe("pull binary cache card", () => {
     }) as typeof fetch;
 
     const cfg: KitConfig = { registries: {}, repositories: ["https://cache.test"] };
-    const result = await pullImage("unslop@latest", cfg, { kind: "layer" });
+    const result = await pullImage("unslop@latest", cfg, { kind: "layer", system: "x86_64-linux" });
     expect(result.card.name).toBe("unslop");
     expect(result.storePath).toBeUndefined();
   });
@@ -112,8 +114,23 @@ describe("pull binary cache card", () => {
     }) as typeof fetch;
 
     const cfg: KitConfig = { registries: {}, repositories: ["https://cache.test"] };
-    await expect(pullImage("alpha@1.0.0", cfg, { kind: "agent" })).rejects.toThrow(
-      /has no storePath/,
+    await expect(pullImage("alpha@1.0.0", cfg, { kind: "agent", system: "x86_64-linux" })).rejects.toThrow(
+      /has no storePath|no x86_64-linux closure/,
+    );
+  });
+
+  test("refuses an x86-only agent on aarch64 instead of emulating it", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/agents/alpha@") && url.endsWith("card.json")) {
+        return new Response(JSON.stringify(card("alpha", [{ name: "git", storePath: gitRoot }])));
+      }
+      return new Response("missing", { status: 404 });
+    }) as typeof fetch;
+
+    const cfg: KitConfig = { registries: {}, repositories: ["https://cache.test"] };
+    await expect(pullImage("alpha@1.0.0", cfg, { kind: "agent", system: "aarch64-linux" })).rejects.toThrow(
+      /no aarch64-linux closure/,
     );
   });
 });

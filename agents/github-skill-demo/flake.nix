@@ -33,6 +33,8 @@
         stack = [ "secretGuard" "github-skill" ];
       };
 
+      lib = { inherit materialize sessionRoot; };
+
       packages = forAllSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system};
         in {

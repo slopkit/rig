@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { S3Client } from "bun";
 import { emptyCatalog } from "../../src/lib/card.ts";
 import { publishLayerImage, samePublishedStore } from "../../src/lib/publish.ts";
+import { flakeInstallable } from "../../src/lib/nix-system.ts";
 import type { NixLayer } from "../../src/lib/nix-eval.ts";
 
 function nixLayer(partial: Partial<NixLayer> & Pick<NixLayer, "name">): NixLayer {
@@ -39,20 +40,37 @@ function fakeS3(writes?: string[]): S3Client {
 
 describe("samePublishedStore", () => {
   test("matches equal storePath and empty package-less cards", () => {
-    expect(samePublishedStore(null, "/nix/store/a")).toBe(false);
+    expect(samePublishedStore(null, "/nix/store/a", "x86_64-linux")).toBe(false);
     expect(
       samePublishedStore(
-        { storePath: "/nix/store/a" } as never,
+        { storePath: "/nix/store/a", system: "x86_64-linux" } as never,
         "/nix/store/a",
+        "x86_64-linux",
       ),
     ).toBe(true);
     expect(
-      samePublishedStore({ storePath: "/nix/store/a" } as never, "/nix/store/b"),
+      samePublishedStore(
+        { storePath: "/nix/store/a", system: "x86_64-linux" } as never,
+        "/nix/store/b",
+        "x86_64-linux",
+      ),
     ).toBe(false);
-    expect(samePublishedStore({} as never, "")).toBe(true);
-    expect(samePublishedStore({ storePath: "/nix/store/a" } as never, "")).toBe(
+    expect(samePublishedStore({} as never, "", "x86_64-linux")).toBe(true);
+    expect(
+      samePublishedStore({ storePath: "/nix/store/a", system: "x86_64-linux" } as never, "", "x86_64-linux"),
+    ).toBe(
       false,
     );
+  });
+
+  test("does not treat an x86 card as unchanged when publishing aarch64", () => {
+    expect(
+      samePublishedStore(
+        { storePath: "/nix/store/a", system: "x86_64-linux" } as never,
+        "/nix/store/a",
+        "aarch64-linux",
+      ),
+    ).toBe(false);
   });
 });
 
@@ -120,6 +138,7 @@ describe("publishLayerImage session root", () => {
       kind: "layer" as const,
       name: "shell",
       tag: "latest",
+      system: "x86_64-linux",
       storePath,
       sizeBytes: 12_345,
     };
@@ -143,6 +162,7 @@ describe("publishLayerImage session root", () => {
         return { uploaded: 1 };
       },
       readRemoteCard: async () => remoteCard as never,
+      system: "x86_64-linux",
     });
     expect(pushed).toBe(0);
     expect(writes).toEqual([]);
@@ -205,12 +225,14 @@ describe("publishLayerImage session root", () => {
             kind: "layer",
             name: "shell",
             tag: "latest",
+            system: "x86_64-linux",
             storePath,
             sizeBytes: 12_345,
           } as never;
         }
         return null;
       },
+      system: "x86_64-linux",
     });
     expect(pushed).toBe(0);
     expect(writes).toEqual([]);
@@ -249,6 +271,7 @@ describe("publishLayerImage session root", () => {
             kind: "layer",
             name: "shell",
             tag: "latest",
+            system: "x86_64-linux",
             storePath: "/nix/store/oldoldoldoldoldoldoldoldoldoldoldo-kit-layer-shell-root",
             sizeBytes: 1,
           } as never;
@@ -261,5 +284,31 @@ describe("publishLayerImage session root", () => {
     expect(published.uploaded).toBe(2);
     expect(writes.some((k) => k.includes("layers/shell@latest"))).toBe(true);
     expect(writes.some((k) => k.includes("layers/shell@abc1234"))).toBe(true);
+  });
+
+  test("cross-builds via pkgsCross installable, not nix --system", async () => {
+    const built: string[] = [];
+    await publishLayerImage({
+      root: "/kit",
+      client: fakeS3(),
+      repo: "https://repo.slopkit.dev",
+      name: "shell",
+      tag: "latest",
+      catalog: emptyCatalog("https://repo.slopkit.dev"),
+      log: () => {},
+      evalLayer: async () =>
+        nixLayer({
+          name: "shell",
+          packages: ["/nix/store/abcdefghijklmnopqrstuvwxyz012345-bash-interactive-5.3"],
+        }),
+      nixBuild: async (installable) => {
+        built.push(installable);
+        return "/nix/store/dddddddddddddddddddddddddddddddd-kit-layer-shell-root";
+      },
+      cachePullSize: async () => 1,
+      pushStorePaths: async () => ({ uploaded: 1 }),
+      system: "aarch64-linux",
+    });
+    expect(built).toEqual([flakeInstallable("/kit", "layers-shell-root", "aarch64-linux")]);
   });
 });

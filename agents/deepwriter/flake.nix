@@ -38,6 +38,8 @@
         stack = [ "secretGuard" "shell" "git" "git-ssh" "unslop" "deepseek" ];
       };
 
+      lib = { inherit materialize sessionRoot; };
+
       packages = forAllSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system};
         in {

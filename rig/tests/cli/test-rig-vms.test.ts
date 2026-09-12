@@ -44,11 +44,23 @@ describe("test-rig-vms guest catalog", () => {
     expect(out).toBe("rig-vm-ubuntu-latest-x86_64");
   });
 
-  test("uses root SSH on nixos and gentoo, rig elsewhere", () => {
-    const cloud = sourced("vm_ssh_user_for ubuntu-latest; echo ---; vm_ssh_user_for debian");
-    const inject = sourced("vm_ssh_user_for nixos; echo ---; vm_ssh_user_for gentoo");
-    expect(cloud.out.split("\n")).toEqual(["rig", "---", "rig"]);
-    expect(inject.out.split("\n")).toEqual(["root", "---", "root"]);
+  test("SSH is always root unless RIG_VM_SSH_USER is set", () => {
+    const users = sourced(
+      "vm_ssh_user_for ubuntu-latest; echo ---; vm_ssh_user_for debian; echo ---; vm_ssh_user_for arch; echo ---; vm_ssh_user_for fedora; echo ---; vm_ssh_user_for nixos; echo ---; vm_ssh_user_for gentoo",
+    );
+    expect(users.out.split("\n")).toEqual([
+      "root",
+      "---",
+      "root",
+      "---",
+      "root",
+      "---",
+      "root",
+      "---",
+      "root",
+      "---",
+      "root",
+    ]);
     expect(sourced("vm_needs_disk_inject nixos; echo $?").out).toBe("0");
     expect(sourced("vm_needs_disk_inject ubuntu-latest; echo $?").out).toBe("1");
   });
@@ -232,7 +244,7 @@ describe("test-rig-vms args and cleanup", () => {
 
   test("seed stops Ubuntu sshd from ignoring home authorized_keys", () => {
     const { out, status } = sourced(
-      'd=$(mktemp -d) && vm_write_seed "$d" testhost "ssh-ed25519 AAAA test" && rg -n "sshd -i|lock_passwd|hashed_passwd|package_update|bootcmd|openssh-server|10.0.2.3|mask --now|wait-online" "$d/user-data"',
+      'd=$(mktemp -d) && vm_write_seed "$d" testhost "ssh-ed25519 AAAA test" && rg -n "sshd -i|lock_passwd|hashed_passwd|package_update|bootcmd|apt-get install|10.0.2.3|mask --now|wait-online" "$d/user-data"',
     );
     expect(status).toBe(0);
     expect(out).toContain("sshd -i");
@@ -240,10 +252,11 @@ describe("test-rig-vms args and cleanup", () => {
     expect(out).toContain('hashed_passwd: "*"');
     expect(out).toContain("package_update: false");
     expect(out).toContain("bootcmd:");
-    expect(out).toContain("openssh-server");
+    expect(out).toContain("ttyAMA0");
     expect(out).toContain("10.0.2.3");
     expect(out).toContain("mask --now");
     expect(out).toContain("wait-online");
+    expect(out).not.toContain("apt-get install");
     expect(out).not.toContain("CREDENTIALS_DIRECTORY");
   });
 
@@ -251,6 +264,30 @@ describe("test-rig-vms args and cleanup", () => {
     const src = await Bun.file(SCRIPT).text();
     expect(src).toContain("ssh_host_ed25519_key");
     expect(src).toContain("PermitRootLogin prohibit-password");
+    expect(src).toContain("/etc/machine-id");
+  });
+
+  test("aarch64 inject uses a static musl dropbear", () => {
+    const { out, status } = sourced("vm_dropbear_static aarch64");
+    expect(status).toBe(0);
+    expect(out).toContain("dropbear");
+    expect(out).toContain("aarch64");
+  });
+
+  test("x86_64 inject uses a static musl dropbear", () => {
+    const { out, status } = sourced("vm_dropbear_static x86_64");
+    expect(status).toBe(0);
+    expect(out).toContain("dropbear");
+    expect(out).toContain("x86_64");
+  });
+
+  test("dropbear is enabled by rc.local because debugfs cannot symlink", async () => {
+    const src = await Bun.file(SCRIPT).text();
+    expect(src).toContain("/etc/rc.local");
+    expect(src).toContain("/etc/systemd/system-generators/rig-dropbear");
+    expect(src).toContain("/root/dropbear");
+    expect(src).toContain("/usr/lib/systemd/system-generators/systemd-ssh-generator");
+    expect(src).not.toContain("symlink /etc/systemd/system/rig-dropbear.service");
   });
 
   test("guest bootstrap pins qemu user-net DNS", () => {
@@ -282,10 +319,24 @@ describe("test-rig-vms args and cleanup", () => {
     expect(wrapAt).toBeGreaterThan(lastCopy);
   });
 
+  test("guest smoke does not emulate x86_64 on aarch64", () => {
+    const { out, status } = sourced("vm_guest_smoke_script https://example.test/install.sh agent@latest");
+    expect(status).toBe(0);
+    expect(out).not.toContain("binfmt");
+    expect(out).not.toContain("qemu-x86_64");
+    expect(out).toContain("rig pull");
+  });
+
   test("SSH client uses only the guest key", () => {
     const { out, status } = sourced("type vm_qemu_ssh | rg IdentitiesOnly");
     expect(status).toBe(0);
     expect(out).toContain("IdentitiesOnly=yes");
+  });
+
+  test("file push uses legacy SCP so nixpkgs dropbear does not need sftp-server", async () => {
+    const src = await Bun.file(SCRIPT).text();
+    expect(src).toContain("scp -O");
+    expect(src).toContain("cat >");
   });
 
   test("SSH wait treats permission denied as a hard failure", () => {

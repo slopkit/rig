@@ -1,5 +1,6 @@
 import type { ArtifactCard } from "./card.ts";
 import { cacheUrl } from "./nix-cache.ts";
+import { applyHostClosure, hostNixSystem, type NixSystem } from "./nix-system.ts";
 import {
   formatImageRef,
   isImageRepoRef,
@@ -78,7 +79,7 @@ export type PullLogger = (message: string) => void;
 export async function pullImage(
   raw: string,
   cfg: KitConfig,
-  opts: { kind?: ImageKind; onProgress?: PullLogger } = {},
+  opts: { kind?: ImageKind; onProgress?: PullLogger; system?: NixSystem } = {},
 ): Promise<PullResult> {
   const log = opts.onProgress ?? (() => {});
   const candidates = resolveImageName(raw, cfg, opts.kind);
@@ -102,18 +103,20 @@ export async function pullImage(
       `could not pull '${raw}' from ${candidates.length} candidate(s)${errors.length ? `: ${errors[0]}` : ""}`,
     );
   }
-  if (!card.storePath && card.kind !== "layer") {
+  const host = opts.system ?? hostNixSystem();
+  const selected = applyHostClosure(card, host);
+  if (!selected.storePath && selected.kind !== "layer") {
     throw new Error(`card for ${formatImageRef(ref)} has no storePath — republish the image`);
   }
-  const substituter = card.cacheUrl || cacheUrl(ref.repo);
-  if (card.storePath) log(`cache ${substituter} storePath=${card.storePath}`);
+  const substituter = selected.cacheUrl || cacheUrl(ref.repo);
+  if (selected.storePath) log(`cache ${substituter} storePath=${selected.storePath} system=${host}`);
   else log(`card-only ${formatImageRef(ref)} (no session root)`);
   return {
     image: formatImageRef(ref),
-    card,
-    storePath: card.storePath,
+    card: selected,
+    storePath: selected.storePath,
     cacheUrl: substituter,
-    materializeStorePath: card.materializeStorePath,
+    materializeStorePath: selected.materializeStorePath,
     fetched: [],
     reused: [],
   };

@@ -59,6 +59,20 @@ describe("parsePublishArgs", () => {
       parsePublishArgs(["https://repo.slopkit.dev/agents/deepwriter@latest", "--dry-run"]),
     ).toThrow(/Unknown option '--dry-run'/);
   });
+
+  test("parses --system for a cross publish", () => {
+    expect(
+      parsePublishArgs([
+        "https://repo.slopkit.dev/agents/deepwriter@latest",
+        "--system",
+        "aarch64-linux",
+      ]),
+    ).toEqual({
+      mode: "one",
+      image: "https://repo.slopkit.dev/agents/deepwriter@latest",
+      system: "aarch64-linux",
+    });
+  });
 });
 
 describe("catalogPublishImages", () => {

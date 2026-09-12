@@ -30,6 +30,14 @@ import {
 } from "./nix-cache.ts";
 import { assignIncremental, localClosureFileSize, walkLocalClosure } from "./narinfo.ts";
 import { nixBuild } from "./nix-nar.ts";
+import {
+  flakeInstallable,
+  hostNixSystem,
+  parseNixSystem,
+  stampPublishedCard,
+  tryClosureForSystem,
+  type NixSystem,
+} from "./nix-system.ts";
 import { evalAgent, evalCatalog, evalLayer, type NixLayer } from "./nix-eval.ts";
 import {
   createTransfer,
@@ -160,14 +168,21 @@ export async function readRemoteCard(
   return JSON.parse(raw) as ArtifactCard;
 }
 
-/** True when the remote card already points at the same store path we would publish. */
+/** True when the remote card already has this system's store path. */
 export function samePublishedStore(
   remote: ArtifactCard | null,
   storePath: string,
+  system: NixSystem = hostNixSystem(),
+  materializeStorePath?: string,
 ): boolean {
   if (!remote) return false;
-  if (!storePath) return !remote.storePath;
-  return remote.storePath === storePath;
+  const existing = tryClosureForSystem(remote, system);
+  if (!storePath) return !existing?.storePath;
+  if (existing?.storePath !== storePath) return false;
+  if (materializeStorePath !== undefined) {
+    return (existing.materializeStorePath ?? "") === materializeStorePath;
+  }
+  return true;
 }
 
 async function writeRepoHome(client: S3Client, root: string, catalog: RepoCatalog): Promise<void> {
@@ -192,30 +207,34 @@ export type PublishOpts = {
    * Unchanged images skip cache and do not create new SHA tags.
    */
   tags?: string[];
+  /** Target Nix system. Default: this host. Cross uses `.#cross.<system>.*`. */
+  system?: NixSystem;
 };
 
 export type PublishAllArgs =
-  | { mode: "one"; image: string }
-  | { mode: "all"; repo: string; tags: string[] };
+  | { mode: "one"; image: string; system?: NixSystem }
+  | { mode: "all"; repo: string; tags: string[]; system?: NixSystem };
 
 export function parsePublishArgs(args: string[]): PublishAllArgs {
   const { values, positionals } = parseCli(args, {
     all: { type: "boolean" },
     tag: { type: "string", multiple: true },
+    system: { type: "string" },
   });
   const tags = values.tag ?? [];
+  const system = values.system ? parseNixSystem(values.system) : undefined;
   if (values.all) {
     const repo = positionals[0];
     if (!repo) throw new Error("publish --all requires a repository (https://repo.slopkit.dev)");
     if (positionals.length > 1) {
       throw new Error(`publish --all extra arguments: ${positionals.slice(1).join(" ")}`);
     }
-    return { mode: "all", repo, tags: tags.length > 0 ? tags : ["latest"] };
+    return { mode: "all", repo, tags: tags.length > 0 ? tags : ["latest"], ...(system ? { system } : {}) };
   }
   if (tags.length > 0) throw new Error("publish --tag requires --all");
   const image = positionals[0];
   if (!image) throw new Error("publish requires an image or --all <repo>");
-  return { mode: "one", image };
+  return { mode: "one", image, ...(system ? { system } : {}) };
 }
 
 /**
@@ -256,6 +275,7 @@ export type PublishAllDeps = {
     image: string,
     tags?: string[],
   ) => Promise<PublishResult>;
+  system?: NixSystem;
 };
 
 export async function publishAll(
@@ -270,7 +290,8 @@ export async function publishAll(
   const images = catalogPublishImages(repo, publishTags, layers, agents);
   const publish =
     deps.publishImage ??
-    ((r, image, t) => publishImage(r, image, undefined, undefined, { tags: t }));
+    ((r, image, t) =>
+      publishImage(r, image, undefined, undefined, { tags: t, system: deps.system }));
   const results: PublishResult[] = [];
   for (const image of images) {
     results.push(await publish(root, image, publishTags));
@@ -305,6 +326,7 @@ export async function publishLayerImage(opts: {
   cachePullSize?: (storePath: string) => Promise<number>;
   pushStorePaths?: (storePaths: string[]) => Promise<{ uploaded: number }>;
   readRemoteCard?: (ref: ImageRef) => Promise<ArtifactCard | null>;
+  system?: NixSystem;
 }): Promise<{
   ref: ImageRef;
   storePath: string;
@@ -317,6 +339,7 @@ export async function publishLayerImage(opts: {
   const loadLayer = opts.evalLayer ?? evalLayer;
   const loadRemote = opts.readRemoteCard ?? ((r: ImageRef) => readRemoteCard(opts.client, r));
   const tagsToWrite = normalizePublishTags(opts.tags ?? [opts.tag]);
+  const system = opts.system ?? hostNixSystem();
   log(`layer ${opts.name}: evaluating`);
   const layer = await loadLayer(opts.root, opts.name);
   const substituter = cacheUrl(opts.repo);
@@ -329,12 +352,12 @@ export async function publishLayerImage(opts: {
   let uploaded = 0;
   if (layer.packages.length > 0) {
     opts.onStatus?.("building");
-    storePath = await build(`${opts.root}#layers-${opts.name}-root`);
+    storePath = await build(flakeInstallable(opts.root, `layers-${opts.name}-root`, system));
   }
 
   // Tag-on-change default: skip when @latest already points at this storePath.
   const remoteLatest = await loadRemote(latestRef);
-  if (samePublishedStore(remoteLatest, storePath)) {
+  if (samePublishedStore(remoteLatest, storePath, system)) {
     log(`layer ${opts.name}: unchanged (${storePath || "no storePath"})`);
     opts.onStatus?.("skipped", sizeBytes || remoteLatest?.sizeBytes || 0);
     return {
@@ -374,16 +397,21 @@ export async function publishLayerImage(opts: {
   let card: ArtifactCard | null = null;
   for (const tag of tagsToWrite) {
     const tagRef: ImageRef = { ...ref, tag };
-    card = buildLayerCard({
-      root: opts.root,
-      repo: opts.repo,
-      layer,
-      tag,
-      storePath: storePath || undefined,
-      cacheUrl: substituter,
-      sizeBytes,
-      versions: nextVersions,
-    });
+    card = stampPublishedCard(
+      buildLayerCard({
+        root: opts.root,
+        repo: opts.repo,
+        layer,
+        tag,
+        storePath: storePath || undefined,
+        cacheUrl: substituter,
+        sizeBytes,
+        versions: nextVersions,
+      }),
+      system,
+      { storePath: storePath || undefined, sizeBytes },
+      remoteLatest,
+    );
     log(`layer ${opts.name}: writing card @${tag}`);
     await writeCardObjects(opts.client, opts.root, tagRef, card, {
       mirrorLatest: mirrorLatest && tag === tagsToWrite[tagsToWrite.length - 1],
@@ -403,6 +431,7 @@ export async function publishImage(
   const ref = parseImageRef(image);
   const build = opts.nixBuild ?? nixBuild;
   const tagsToWrite = normalizePublishTags(opts.tags ?? [ref.tag]);
+  const system = opts.system ?? hostNixSystem();
   log(`push ${formatImageRef(ref)}`);
   if (!client) log("loading S3 credentials");
   const creds = client ? null : await loadS3Credentials(root);
@@ -429,6 +458,7 @@ export async function publishImage(
       log,
       onStatus: apply,
       nixBuild: build,
+      system,
     });
     if (!published.unchanged) {
       log("writing catalog");
@@ -473,6 +503,7 @@ export async function publishImage(
         log,
         nixBuild: build,
         onStatus: (status, sizeBytes) => apply(layerName, status, sizeBytes),
+        system,
       }),
     ),
   );
@@ -481,16 +512,12 @@ export async function publishImage(
   apply("home", "building");
   const [layerResults, storePath, materializePath] = await Promise.all([
     layerWork,
-    build(`${root}#agents-${ref.name}-root`),
-    build(`${root}#agents-${ref.name}`),
+    build(flakeInstallable(root, `agents-${ref.name}-root`, system)),
+    build(flakeInstallable(root, `agents-${ref.name}`, system)),
   ]);
   const latestRef: ImageRef = { ...ref, tag: "latest" };
   const remoteLatest = await readRemoteCard(s3, latestRef);
-  if (
-    remoteLatest &&
-    remoteLatest.storePath === storePath &&
-    remoteLatest.materializeStorePath === materializePath
-  ) {
+  if (samePublishedStore(remoteLatest, storePath, system, materializePath)) {
     log(`agent ${ref.name}: unchanged (${storePath})`);
     apply("root", "skipped");
     apply("home", "skipped");
@@ -561,27 +588,47 @@ export async function publishImage(
   const mirrorLatest = !tagsToWrite.includes("latest");
   let card: ArtifactCard | null = null;
   for (const tag of tagsToWrite) {
-    card = buildAgentCard({
-      root,
-      repo: ref.repo,
-      agent,
-      catalog: nixCatalog,
-      tag,
-      storePath,
-      materializeStorePath: materializePath,
-      cacheUrl: substituter,
-      sizeBytes,
-      layerRefs: layerResults.map((published) =>
-        layerRef(
-          ref.repo,
-          published.ref.name,
-          tag,
-          published.storePath,
-          sizeByName.get(published.ref.name) ?? published.card.sizeBytes,
+    card = stampPublishedCard(
+      buildAgentCard({
+        root,
+        repo: ref.repo,
+        agent,
+        catalog: nixCatalog,
+        tag,
+        storePath,
+        materializeStorePath: materializePath,
+        cacheUrl: substituter,
+        sizeBytes,
+        layerRefs: layerResults.map((published) =>
+          layerRef(
+            ref.repo,
+            published.ref.name,
+            tag,
+            published.storePath,
+            sizeByName.get(published.ref.name) ?? published.card.sizeBytes,
+          ),
         ),
-      ),
-      versions: nextVersions,
-    });
+        versions: nextVersions,
+      }),
+      system,
+      {
+        storePath,
+        materializeStorePath: materializePath,
+        sizeBytes,
+        layers: Object.fromEntries(
+          layerResults
+            .filter((published) => published.storePath)
+            .map((published) => [
+              published.ref.name,
+              {
+                storePath: published.storePath,
+                sizeBytes: sizeByName.get(published.ref.name) ?? published.card.sizeBytes,
+              },
+            ]),
+        ),
+      },
+      remoteLatest,
+    );
     log(`writing card @${tag}`);
     await writeCardObjects(s3, root, { ...ref, tag }, card, {
       mirrorLatest: mirrorLatest && tag === tagsToWrite[tagsToWrite.length - 1],

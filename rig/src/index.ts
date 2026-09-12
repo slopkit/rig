@@ -42,17 +42,22 @@ Usage:
   rig stack <agent>            Print layer stack for an agent
   rig pull <image|ref>         Pull NAR + card (https://…/agents/name@tag or s3://…/name@tag) or layer flake-ref;
                                bare name@tag tries https://repo.slopkit.dev, then ~/.config/rig/config.toml repositories
-  rig publish <image>          Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
-  rig publish --all <repo> [--tag TAG]…
+  rig publish <image> [--system SYSTEM]
+                               Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
+  rig publish --all <repo> [--tag TAG]… [--system SYSTEM]
                                Publish every kitCatalog layer, then every agent, once.
                                Extra --tag values are written only when that image's
                                storePath changes vs @latest (SHA pins = last change).
+                               --system selects a pkgsCross output (aarch64-linux,
+                               aarch64-darwin, x86_64-darwin) instead of running a
+                               foreign ELF.
   rig card serve [--port N]    Preview repo / agent / layer business cards locally
   rig push <image> [path]      Publish to an image repo or filesystem registry.
                                Image: repo.slopkit.dev/deepthinker:latest
                                Path optional — cwd is searched for agent/layer config.
-  rig build <agent> [--harness opencode|claude]
+  rig build <agent> [--harness opencode|claude] [--system SYSTEM]
                                nix build .#agents-<agent>[-opencode] -o .agent
+                               Cross: .#cross.<system>.agents-<agent> (pkgsCross)
   rig session create --agent <name|image> [--name <n>] [--backend nix|firecracker] [--prompt <text>]
                                name is a pulled agent (rig agent list) or a local flake catalog
                                agent; image is host/name:tag, https://…/agents/name@tag,
@@ -276,13 +281,16 @@ async function main(): Promise<void> {
       const { createLiveTransfer } = await import("./lib/transfer-live.ts");
       try {
         if (parsed.mode === "all") {
-          const results = await publishAll(root, parsed.repo, parsed.tags);
+          const results = await publishAll(root, parsed.repo, parsed.tags, {
+            system: parsed.system,
+          });
           for (const result of results) console.log(formatPublishLine(result));
           break;
         }
         const tui = createLiveTransfer();
         const result = await publishImage(root, parsed.image, undefined, undefined, {
           onTransfer: tui.update,
+          system: parsed.system,
         });
         tui.finish(undefined);
         console.log(formatPublishLine(result));
@@ -425,6 +433,7 @@ async function main(): Promise<void> {
     case "build": {
       const { values, positionals } = cliArgs(args, {
         harness: { type: "string" },
+        system: { type: "string" },
       });
       const harness = values.harness;
       const agent = positionals[0];
@@ -437,6 +446,14 @@ async function main(): Promise<void> {
         console.error(`error: unknown harness '${harness}' (supported: opencode, claude)`);
         process.exit(1);
       }
+      let system;
+      try {
+        const { parseNixSystem } = await import("./lib/nix-system.ts");
+        system = values.system ? parseNixSystem(values.system) : undefined;
+      } catch (e) {
+        console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+        process.exit(1);
+      }
       const { evalAgent } = await import("./lib/nix-eval.ts");
       const evaluated = await evalAgent(root, agent);
       const agentName = evaluated.name;
@@ -444,6 +461,7 @@ async function main(): Promise<void> {
       const { materializeAgent } = await import("./lib/materialize.ts");
       const mat = await materializeAgent(root, agentName, join(root, ".agent"), {
         attr: "default",
+        system,
       });
       if (mat.errors.length) {
         console.error("materialize errors:");
