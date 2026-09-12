@@ -1,8 +1,9 @@
-import { isSessionImageRef } from "../../../rig/src/lib/image-ref.ts";
 import { resolveNix } from "../../../rig/src/lib/nix-bin.ts";
 import { evalCatalog } from "../../../rig/src/lib/nix-eval.ts";
 import { findCatalogAgent } from "../../../rig/src/lib/resolve-agent.ts";
+import { sessionAgentSource } from "../agent-source.ts";
 import { resolveImageOutputs } from "../image-outputs.ts";
+import { reportProgress } from "../progress.ts";
 import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
 import { applySandboxPolicy } from "../sandbox.ts";
 import { stopSecretGuardSocket } from "../secret-guard.ts";
@@ -217,9 +218,11 @@ async function resolveAgentOutputs(
   workspaceRoot: string,
   agent: string,
 ): Promise<{ materialize: string; root: string; avatarUrl?: string }> {
-  if (isSessionImageRef(agent)) {
-    return resolveImageOutputs(agent);
+  const source = sessionAgentSource(agent, workspaceRoot);
+  if (source.kind === "image") {
+    return resolveImageOutputs(source.ref);
   }
+  reportProgress(`evaluating catalog for ${source.name}`);
   const build = async (attribute: string): Promise<string> => {
     const nix = await resolveNix();
     const proc = Bun.spawn(
@@ -250,9 +253,10 @@ async function resolveAgentOutputs(
   };
 
   const catalog = await evalCatalog(workspaceRoot);
-  const resolved = findCatalogAgent(catalog.agents, agent);
+  const resolved = findCatalogAgent(catalog.agents, source.name);
   const name = resolved.name;
   const avatar = (resolved.avatar ?? "").trim();
+  reportProgress(`building agents-${name}`);
   return {
     materialize: await build(`agents-${name}`),
     root: await build(`agents-${name}-root`),
