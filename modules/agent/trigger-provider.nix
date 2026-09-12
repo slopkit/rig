@@ -115,12 +115,17 @@ in
       default = { };
       description = "Named event kinds with match, dedup, and optional respond rules.";
     };
-  };
 
-  config.assertions = [
-    {
-      assertion = config.auth.header != null || config.auth.hmac != null;
-      message = "triggerProvider.auth: at least one of header or hmac must be set.";
-    }
-  ];
+    _validated = lib.mkOption {
+      type = lib.types.bool;
+      internal = true;
+      visible = false;
+      default = true;
+      apply = v:
+        if config.auth.header != null || config.auth.hmac != null then
+          v
+        else
+          throw "triggerProvider.auth: at least one of header or hmac must be set.";
+    };
+  };
 }

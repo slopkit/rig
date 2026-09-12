@@ -23,12 +23,17 @@
       default = null;
       description = "TypeScript handler script (supervisor spawn, no model).";
     };
-  };
 
-  config.assertions = [
-    {
-      assertion = (config.prompt != null) != (config.handler != null);
-      message = "trigger: exactly one of prompt or handler must be set.";
-    }
-  ];
+    _validated = lib.mkOption {
+      type = lib.types.bool;
+      internal = true;
+      visible = false;
+      default = true;
+      apply = v:
+        if (config.prompt != null) != (config.handler != null) then
+          v
+        else
+          throw "trigger: exactly one of prompt or handler must be set.";
+    };
+  };
 }
