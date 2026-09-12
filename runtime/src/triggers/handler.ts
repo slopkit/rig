@@ -7,11 +7,10 @@
  *
  * The supervisor is vendor-blind: it only knows the handler relative path
  * from `triggers.json` and the agent's secretspec values. Stdin is JSON
- * `{ headers, query, payload, body }`. Env is `process.env` plus the agent's
- * secretspec values. cwd is the materialized agent root. A handler that exits
- * non-zero is logged and does not fail sibling triggers or change the 202.
+ * `{ headers, query, payload, body }`. Env is a minimal host allowlist plus the
+ * agent's secretspec values. cwd is the materialized agent root. A handler that
+ * exits non-zero is logged and does not fail sibling triggers or change the 202.
  */
-import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { TriggersFile } from "./catalog.ts";
@@ -21,7 +20,7 @@ export type HandlerSpawnOptions = {
   home: string;
   /** Handler path relative to `home` (from `triggers.json`). */
   handlerRelPath: string;
-  /** Secretspec values injected on top of `process.env`. */
+  /** Secretspec values, on top of the host env allowlist. */
   secrets: Record<string, string>;
   /** JSON string written to the child's stdin. */
   stdin: string;
@@ -39,6 +38,22 @@ export type HandlerSpawnResult = {
 const DEFAULT_TIMEOUT_MS = 10_000;
 
 /**
+ * Host variables a handler may see. Session processes run with `--clearenv`
+ * (AGENTS.md), so a webhook handler does not inherit the supervisor's
+ * environment either — its own tokens come from the agent's secretspec.
+ */
+const ENV_ALLOWLIST = ["PATH", "HOME", "TERM"] as const;
+
+function handlerEnv(secrets: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const name of ENV_ALLOWLIST) {
+    const value = process.env[name];
+    if (value !== undefined) env[name] = value;
+  }
+  return { ...env, ...secrets };
+}
+
+/**
  * Spawn `bun <home>/<handlerRelPath>` with stdin JSON, secrets in env, cwd=home.
  * Writes the stdin JSON, waits for exit, and kills the child on timeout. A
  * non-zero exit (or timeout) is logged via `log` and never throws — the caller
@@ -50,11 +65,10 @@ export async function spawnHandler(
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const log = opts.log ?? ((m: string) => console.error(m));
   const handlerPath = join(opts.home, opts.handlerRelPath);
-  const env = { ...process.env, ...opts.secrets };
 
   const proc = Bun.spawn(["bun", handlerPath], {
     stdin: "pipe",
-    env,
+    env: handlerEnv(opts.secrets),
     cwd: opts.home,
   });
 
@@ -131,71 +145,3 @@ export async function runMatchingHandlers(args: {
   );
 }
 
-/**
- * Read the env names declared across the materialized secretspec manifest and
- * its `extends` chain (`secrets/<layer>.secretspec.toml`). Each layer file's
- * `[profiles.default]` section lists `ENV_NAME = { ... }` entries. Returns the
- * union, de-duplicated, in declaration order. Returns `[]` when no manifest is
- * present (package-less agents / test fixtures).
- *
- * The runtime stays out of the secretspec SDK: it only needs the key names so
- * it can ask `deps.secretsFor` for each value. No secret values live on disk.
- */
-export function readSecretNames(home: string): string[] {
-  const manifest = join(home, "secretspec.toml");
-  if (!existsSync(manifest)) return [];
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const push = (name: string) => {
-    if (!seen.has(name)) {
-      seen.add(name);
-      out.push(name);
-    }
-  };
-
-  const manifestText = readFileSync(manifest, "utf8");
-  const extendsBlock = manifestText.match(/extends\s*=\s*\[([^\]]*)\]/s);
-  if (extendsBlock) {
-    for (const m of extendsBlock[1].matchAll(/"([^"]+)"/g)) {
-      const rel = m[1]!;
-      const layerPath = rel.startsWith("/")
-        ? rel
-        : join(home, rel.replace(/^\.\//, ""));
-      collectLayerSecretNames(layerPath, push);
-    }
-  }
-  return out;
-}
-
-function collectLayerSecretNames(
-  path: string,
-  push: (name: string) => void,
-): void {
-  if (!existsSync(path)) return;
-  const text = readFileSync(path, "utf8");
-  const section = text.match(/\[profiles\.default\]([\s\S]*?)(?=\n\[|$)/);
-  if (!section) return;
-  for (const line of section[1].split("\n")) {
-    const m = line.match(/^([A-Z][A-Z0-9_]*)\s*=/);
-    if (m) push(m[1]!);
-  }
-}
-
-/**
- * Resolve all secretspec values for an agent via `secretsFor`. Names come from
- * the materialized manifest (`readSecretNames`); values come from the injected
- * `secretsFor` dep (the secretspec SDK in production, a stub in tests). Only
- * non-empty values are passed to the handler env.
- */
-export function resolveHandlerSecrets(
-  home: string,
-  agent: string,
-  secretsFor: (agent: string, env: string) => string | undefined,
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const name of readSecretNames(home)) {
-    const value = secretsFor(agent, name);
-    if (value && value.length > 0) out[name] = value;
-  }
-  return out;
-}

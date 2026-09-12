@@ -5,7 +5,8 @@ import {
   readTriggerProviders,
   readTriggers,
 } from "../triggers/catalog.ts";
-import { resolveHandlerSecrets, runMatchingHandlers } from "../triggers/handler.ts";
+import { runMatchingHandlers } from "../triggers/handler.ts";
+import { agentSecretValues } from "../triggers/secrets.ts";
 import {
   interpolateMessage,
   verifyProviderAuth,
@@ -68,8 +69,8 @@ export function webhookRoutes(deps: RuntimeDeps) {
     if (!match) return json(404, { error: "no matching route" });
     const { provider } = match;
 
-    const resolveSecret = deps.secretsFor ?? defaultSecretsFor;
-    const secret = resolveSecret(agent, provider.auth.env);
+    const secrets = (deps.agentSecrets ?? defaultAgentSecrets)(agent, home);
+    const secret = secrets[provider.auth.env];
     if (!secret) return json(503, { error: `missing secret: ${provider.auth.env}` });
 
     const body = await request.text();
@@ -144,7 +145,6 @@ export function webhookRoutes(deps: RuntimeDeps) {
     const triggersFile = readTriggers(home);
     if (triggersFile && triggersFile.triggers.length > 0) {
       const matchedKindNames = matched.map((m) => m.name);
-      const secrets = resolveHandlerSecrets(home, agent, resolveSecret);
       const stdin = JSON.stringify({ headers, query: queryRecord(url.searchParams), payload, body });
       await runMatchingHandlers({
         home,
@@ -216,8 +216,9 @@ function defaultAgentHomeFor(agent: string): string | null {
   }
 }
 
-function defaultSecretsFor(_agent: string, _env: string): string | undefined {
-  return undefined;
+/** Production default: secretspec SDK over the materialized agent manifest. */
+function defaultAgentSecrets(_agent: string, home: string): Record<string, string> {
+  return agentSecretValues(home);
 }
 
 // Re-export for Task 6 (respond challenge renders via Mustache over payload).

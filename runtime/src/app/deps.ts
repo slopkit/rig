@@ -20,10 +20,11 @@ export type RuntimeDeps = {
    */
   agentHomeFor?: (agent: string) => string | null;
   /**
-   * Resolve a secretspec env value for an agent. Production uses the
-   * secretspec SDK; tests inject a stub.
+   * Resolve every secretspec value for an agent, given its materialized home.
+   * Production uses the secretspec SDK (`triggers/secrets.ts`); tests inject a
+   * stub. One call per webhook covers both provider auth and handler env.
    */
-  secretsFor?: (agent: string, env: string) => string | undefined;
+  agentSecrets?: (agent: string, home: string) => Record<string, string>;
   /**
    * Override the harness runner used by trigger prompt delivery. Production
    * leaves this unset (the default `runSessionHarness` is used); tests inject

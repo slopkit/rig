@@ -128,8 +128,7 @@ describe("trigger catalog reader (engine shape)", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) =>
-        env === "SLACK_SIGNING_SECRET" ? secret : undefined,
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: secret }),
     });
     const body = JSON.stringify({
       event: { type: "app_mention", text: "hi" },

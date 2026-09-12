@@ -10,7 +10,8 @@ import { join } from "node:path";
 
 export type HmacAuth = {
   header: string;
-  algorithm: "sha256";
+  /** `sha256` in v1; the verifier fails closed on anything else. */
+  algorithm?: string;
   prefix: string;
   message: string;
 };

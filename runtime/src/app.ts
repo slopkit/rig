@@ -27,7 +27,7 @@ export function createRuntimeApp(opts?: {
   logs?: SessionLogStore;
   procRoot?: string;
   agentHomeFor?: (agent: string) => string | null;
-  secretsFor?: (agent: string, env: string) => string | undefined;
+  agentSecrets?: (agent: string, home: string) => Record<string, string>;
   triggerRunHarness?: RunHarnessFn;
 }): Elysia {
   // Prefer the process singletons unless the caller injects replacements (tests).
@@ -44,7 +44,7 @@ export function createRuntimeApp(opts?: {
     acp,
     procRoot: opts?.procRoot,
     agentHomeFor: opts?.agentHomeFor,
-    secretsFor: opts?.secretsFor,
+    agentSecrets: opts?.agentSecrets,
     triggerRunHarness: opts?.triggerRunHarness,
   };
 

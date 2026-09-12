@@ -99,8 +99,7 @@ describe("webhook handler spawn", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) =>
-        env === "SLACK_SIGNING_SECRET" ? secret : undefined,
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: secret }),
     });
     const body = JSON.stringify({
       event: { type: "app_mention", channel: "C123" },
@@ -131,8 +130,7 @@ describe("webhook handler spawn", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) =>
-        env === "SLACK_SIGNING_SECRET" ? secret : undefined,
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: secret }),
     });
     const body = JSON.stringify({
       event: { type: "app_mention", channel: "C456" },
@@ -160,8 +158,7 @@ describe("webhook handler spawn", () => {
       token: "rt",
       store: new SessionStore({ nix: createTestNixBackend() }),
       agentHomeFor: () => home,
-      secretsFor: (_a, env) =>
-        env === "SLACK_SIGNING_SECRET" ? secret : undefined,
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: secret }),
       triggerRunHarness: async () => ({
         code: 0,
         stopReason: "end_turn",
@@ -174,6 +171,58 @@ describe("webhook handler spawn", () => {
     });
     const res = await postSlack(app, secret, body);
     expect(res.status).toBe(202);
+  });
+
+  test("handler env is an allowlist plus secrets, not the supervisor env", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-h-"));
+    writeFixtureHome(home, [slackProvider], [
+      {
+        name: "envdump",
+        provider: "slack",
+        kind: "app_mention",
+        handler: "triggers/handlers/envdump.ts",
+      },
+    ]);
+    writeHandler(
+      home,
+      "triggers/handlers/envdump.ts",
+      `import { writeFileSync } from "node:fs";
+await Bun.stdin.text();
+writeFileSync("./out-env.json", JSON.stringify(process.env));
+`,
+    );
+    const secret = "shush";
+    const prev = process.env.RIG_TEST_HOST_ONLY;
+    process.env.RIG_TEST_HOST_ONLY = "must-not-leak";
+    try {
+      const app = createRuntimeApp({
+        token: "rt",
+        agentHomeFor: () => home,
+        agentSecrets: () => ({
+          SLACK_SIGNING_SECRET: secret,
+          SLACK_BOT_TOKEN: "xoxb-test",
+        }),
+      });
+      const body = JSON.stringify({
+        event: { type: "app_mention", channel: "Cenv" },
+        event_id: "evt-handler-env",
+      });
+      const res = await postSlack(app, secret, body);
+      expect(res.status).toBe(202);
+      const env = JSON.parse(readFileSync(join(home, "out-env.json"), "utf8"));
+      expect(env.SLACK_BOT_TOKEN).toBe("xoxb-test");
+      expect(env.SLACK_SIGNING_SECRET).toBe(secret);
+      expect(env.RIG_TEST_HOST_ONLY).toBeUndefined();
+      expect(env.PATH).toBe(process.env.PATH);
+      expect(Object.keys(env).sort()).toEqual(
+        ["HOME", "PATH", "SLACK_BOT_TOKEN", "SLACK_SIGNING_SECRET", "TERM"]
+          .filter((k) => k !== "TERM" || process.env.TERM !== undefined)
+          .sort(),
+      );
+    } finally {
+      if (prev === undefined) delete process.env.RIG_TEST_HOST_ONLY;
+      else process.env.RIG_TEST_HOST_ONLY = prev;
+    }
   });
 
   test("fan-out runs every matching handler trigger", async () => {
@@ -212,8 +261,7 @@ writeFileSync("./out-wave.json", data);
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) =>
-        env === "SLACK_SIGNING_SECRET" ? secret : undefined,
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: secret }),
     });
     const body = JSON.stringify({
       event: { type: "app_mention", channel: "Cfan" },

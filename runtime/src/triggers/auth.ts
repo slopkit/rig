@@ -28,6 +28,9 @@ export function interpolateMessage(template: string, ctx: AuthContext): string {
   });
 }
 
+/** The only digest the verifier implements; `trigger-provider.nix` enforces it too. */
+const SUPPORTED_HMAC_ALGORITHM = "sha256";
+
 export function verifyHmac(
   provider: TriggerProvider,
   secret: string,
@@ -35,10 +38,13 @@ export function verifyHmac(
 ): boolean {
   const hmac = provider.auth.hmac;
   if (!hmac) return true;
+  const algorithm = hmac.algorithm ?? SUPPORTED_HMAC_ALGORITHM;
+  if (algorithm !== SUPPORTED_HMAC_ALGORITHM) return false;
   const header = ctx.headers[hmac.header.toLowerCase()];
   if (!header) return false;
   const message = interpolateMessage(hmac.message ?? "{{body}}", ctx);
-  const expected = hmac.prefix + createHmac("sha256", secret).update(message).digest("hex");
+  const expected =
+    hmac.prefix + createHmac(algorithm, secret).update(message).digest("hex");
   return tokensEqual(header, expected);
 }
 
@@ -54,11 +60,18 @@ export function verifyToken(
   return tokensEqual(header, secret);
 }
 
+/**
+ * Fail closed: a provider that declares neither a token header nor an HMAC has
+ * no credential to check, so the route is never open. `exportTriggerProvider`
+ * rejects that at eval time; this is the second gate for a hand-written or
+ * stale catalog.
+ */
 export function verifyProviderAuth(
   provider: TriggerProvider,
   secret: string,
   ctx: AuthContext,
 ): boolean {
+  if (!provider.auth.header && !provider.auth.hmac) return false;
   if (!verifyHmac(provider, secret, ctx)) return false;
   if (!verifyToken(provider, secret, ctx)) return false;
   return true;

@@ -76,7 +76,7 @@ describe("webhook ingress", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) => (env === "SLACK_SIGNING_SECRET" ? "shush" : undefined),
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: "shush" }),
     });
     const res = await app.handle(
       new Request("http://x/v1/agents/support/webhooks/slack", {
@@ -98,7 +98,7 @@ describe("webhook ingress", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) => (env === "SLACK_SIGNING_SECRET" ? secret : undefined),
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: secret }),
     });
     const body = JSON.stringify({ type: "event", event: { type: "app_mention" } });
     const ts = "1700000000";
@@ -123,7 +123,7 @@ describe("webhook ingress", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: () => undefined,
+      agentSecrets: () => ({}),
     });
     const res = await app.handle(
       new Request("http://x/v1/agents/support/webhooks/slack", {
@@ -145,7 +145,7 @@ describe("webhook ingress", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) => (env === "GITLAB_TOKEN" ? token : undefined),
+      agentSecrets: () => ({ GITLAB_TOKEN: token }),
     });
     const res = await app.handle(
       new Request("http://x/v1/agents/devops/webhooks/gitlab/merge_request", {
@@ -166,7 +166,7 @@ describe("webhook ingress", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) => (env === "GITLAB_TOKEN" ? "real" : undefined),
+      agentSecrets: () => ({ GITLAB_TOKEN: "real" }),
     });
     const res = await app.handle(
       new Request("http://x/v1/agents/devops/webhooks/gitlab/merge_request", {
@@ -185,7 +185,7 @@ describe("webhook ingress", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) => (env === "GITHUB_SECRET" ? secret : undefined),
+      agentSecrets: () => ({ GITHUB_SECRET: secret }),
     });
     const body = JSON.stringify({
       action: "opened",
@@ -211,7 +211,7 @@ describe("webhook ingress", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: () => "x",
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: "x" }),
     });
     const res = await app.handle(
       new Request("http://x/v1/agents/support/webhooks/unknown", {
@@ -236,7 +236,7 @@ describe("webhook ingress", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) => (env === "SLACK_SIGNING_SECRET" ? secret : undefined),
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: secret }),
     });
     // push event does not match app_mention
     const body = JSON.stringify({ event: { type: "push" } });
@@ -276,7 +276,7 @@ describe("webhook ingress", () => {
     const app = createRuntimeApp({
       token: "rt",
       agentHomeFor: () => home,
-      secretsFor: (_a, env) => (env === "SLACK_SIGNING_SECRET" ? secret : undefined),
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: secret }),
     });
     const challenge = "abc-123-challenge";
     const body = JSON.stringify({ type: "url_verification", challenge });
@@ -319,7 +319,7 @@ describe("webhook ingress", () => {
       const app = createRuntimeApp({
         token: "rt",
         agentHomeFor: () => home,
-        secretsFor: (_a, env) => (env === "SLACK_SIGNING_SECRET" ? secret : undefined),
+        agentSecrets: () => ({ SLACK_SIGNING_SECRET: secret }),
       });
       const send = async () => {
         const body = JSON.stringify({

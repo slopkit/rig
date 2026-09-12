@@ -143,6 +143,9 @@
             ({ ... }: {
               agent.layers.p = {
                 enable = true;
+                # The supervisor loads this manifest with the secretspec SDK to
+                # resolve `auth.env`, so the generated one has to be valid.
+                secretspec = ./fixtures/trigger-secretspec.toml;
                 triggerProvider = {
                   id = "slack";
                   auth = {
@@ -352,7 +355,7 @@
           triggers-catalog = pkgs.runCommand "kit-engine-triggers-catalog"
             {
               inherit triggersCatalogMat triggersCatalogEvalJson;
-              nativeBuildInputs = [ pkgs.jq ];
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
             }
             ''
               set -euo pipefail
@@ -382,6 +385,21 @@
               # evalKit export carries collected providers and triggers.
               jq -e '.triggerProviders.slack.auth.env == "SLACK_SIGNING_SECRET"' "$triggersCatalogEvalJson" >/dev/null
               jq -e '.triggers | length == 2' "$triggersCatalogEvalJson" >/dev/null
+              # secretspec.toml is a manifest the SDK can load: `extends` under
+              # [project], plus a profiles table (declarations come from layers).
+              python3 - "$triggersCatalogMat" <<'PY'
+              import sys, tomllib
+              from pathlib import Path
+              root = Path(sys.argv[1])
+              spec = tomllib.loads((root / "secretspec.toml").read_text())
+              assert spec["project"]["name"] == "agent-trig", spec
+              extends = spec["project"]["extends"]
+              assert extends == ["./secrets/p.secretspec.toml"], spec
+              assert "profiles" in spec, spec
+              for rel in extends:
+                  layer = tomllib.loads((root / rel).read_text())
+                  assert "FIXTURE_SIGNING_SECRET" in layer["profiles"]["default"], layer
+              PY
               touch "$out"
             '';
           triggers-unknown-kind = pkgs.runCommand "kit-engine-triggers-unknown-kind" { }

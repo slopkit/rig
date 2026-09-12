@@ -83,8 +83,7 @@ function newApp(
       token: "rt",
       store,
       agentHomeFor: () => home,
-      secretsFor: (_a: string, env: string) =>
-        env === "SLACK_SIGNING_SECRET" ? secret : undefined,
+      agentSecrets: () => ({ SLACK_SIGNING_SECRET: secret }),
       triggerRunHarness: runHarness,
     }),
   };
