@@ -243,9 +243,10 @@ export async function startSessionServices(
         `session ${label} service start name=${name}` +
           (service.ready?.tcp ? ` listen=${service.ready.tcp}` : ""),
       );
-      getSessionLogStore().append(session.id, {
+      logs.append(session.id, {
         stream: "process",
         channel: "stdout",
+        category: "service",
         text:
           `service start name=${name}` +
           (service.ready?.tcp ? ` listen=${service.ready.tcp}` : "") +
@@ -322,6 +323,7 @@ async function pumpProcessStream(
     logs.append(sessionId, {
       stream: "process",
       channel,
+      category: "service",
       text,
     });
   };

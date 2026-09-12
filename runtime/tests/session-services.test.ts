@@ -17,6 +17,7 @@ import {
   stopSessionServices,
   waitTcpReady,
 } from "../src/session-services.ts";
+import { createSessionLogStore } from "../src/session-logs.ts";
 import type { SessionRecord } from "../src/backends/types.ts";
 
 function makeSession(root: string, id = "sess-1"): SessionRecord {
@@ -228,6 +229,61 @@ describe("session-services", () => {
       );
     } finally {
       server.stop(true);
+      await stopSessionServices(session);
+      spawn.mockRestore();
+      kill.mockRestore();
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("service frames are tagged service on the session", async () => {
+    const root = mkdtempSync(join(tmpdir(), "svc-logs-"));
+    const session = makeSession(root, "sess-svc-logs");
+    const previousBwrap = process.env.KIT_BWRAP;
+    writeFileSync(
+      join(session.fs!.homeDir, "services.json"),
+      JSON.stringify({
+        services: {
+          flue: {
+            command: ["flue-agent-server"],
+            work: { kind: "http", url: "http://127.0.0.1:3583/v1/prompt" },
+          },
+        },
+      }),
+    );
+    process.env.KIT_BWRAP = "/test/bin/bwrap";
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() =>
+        ({
+          pid: 21,
+          exited: Promise.resolve(0),
+          unref: () => {},
+          stdout: new Response("svc-out\n").body,
+          stderr: new Response("svc-err\n").body,
+        }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
+    );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+    const logs = createSessionLogStore();
+    try {
+      await startSessionServices(session, { logs });
+      const deadline = Date.now() + 2000;
+      let frames = logs.backlog(session.id, "process");
+      while (
+        !frames.some((f) => f.text.includes("svc-out")) &&
+        Date.now() < deadline
+      ) {
+        await Bun.sleep(10);
+        frames = logs.backlog(session.id, "process");
+      }
+      expect(frames.map((f) => f.category)).toEqual(
+        frames.map(() => "service"),
+      );
+      expect(frames.some((f) => f.text === "svc-out\n" && f.channel === "stdout")).toBe(true);
+      expect(frames.some((f) => f.text === "svc-err\n" && f.channel === "stderr")).toBe(true);
+      expect(frames.some((f) => f.text.includes("service start name=flue"))).toBe(true);
+    } finally {
       await stopSessionServices(session);
       spawn.mockRestore();
       kill.mockRestore();

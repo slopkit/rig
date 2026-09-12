@@ -38,6 +38,7 @@ import {
   runSessionHarness,
 } from "../harness-runner.ts";
 import { runtimeLog } from "../log.ts";
+import { getSessionLogStore, type SessionLogStore } from "../session-logs.ts";
 import { imageNameBase } from "../session-names.ts";
 import { renderTemplate, type RenderContext } from "./mustache.ts";
 import type { TriggersFile } from "./catalog.ts";
@@ -54,16 +55,45 @@ export type PromptDeps = {
   acp: AcpBridge;
   /** Override the harness runner (tests inject a stub). */
   runHarness?: RunHarnessFn;
+  /** Process log sink for `trigger` frames. Defaults to the shared store. */
+  logs?: SessionLogStore;
 };
 
 /**
- * Fan out: render + upsert + queue one prompt per matching trigger that
- * declares a `prompt`. `:trigger` route params (when present) narrow to one
- * trigger name. Returns `{ status, session? }` for the webhook response.
+ * Session a webhook's prompts target, plus the workdir its create would use.
+ * `session name = ?session`, else the agent image name (what `session create`
+ * picks when no name is given).
+ */
+export type PromptSessionTarget = {
+  sessionName: string;
+  workdir?: WorkdirSpec;
+};
+
+export type ResolvedTriggerSession = {
+  /** 409 when the target session is stopped/failed; 202 otherwise. */
+  status: 202 | 409;
+  /** Present whenever a session record exists (including stopped/failed). */
+  session?: SessionRecord;
+};
+
+/** Filter args for prompt triggers — shared by the resolve and deliver steps. */
+export type PromptTriggerSelection = {
+  triggers: TriggersFile["triggers"];
+  providerId: string;
+  matchedKindNames: string[];
+  routeParams?: Record<string, string>;
+};
+
+/**
+ * Fan out: render + queue one prompt per matching trigger that declares a
+ * `prompt`. `:trigger` route params (when present) narrow to one trigger name.
+ * Returns `{ status, session? }` for the webhook response.
  *
  * The upsert (create / resume / whenSettled) is awaited; the harness run
  * itself is fire-and-forget (queued per session id) so a slow model does not
- * block the 202.
+ * block the 202. Callers that already resolved the session (webhook ingress
+ * resolves before handler fan-out so handler IO can be teed onto it) pass
+ * `targets` + `resolved` to skip a second upsert.
  */
 export async function deliverTriggerPrompts(args: {
   home: string;
@@ -74,43 +104,50 @@ export async function deliverTriggerPrompts(args: {
   agent: string;
   renderCtx: RenderContext;
   deps: PromptDeps;
+  /** Pre-filtered prompt triggers; selected again when omitted. */
+  targets?: TriggersFile["triggers"];
+  /** Session already upserted by `resolveTriggerSession`. */
+  resolved?: ResolvedTriggerSession;
 }): Promise<PromptDeliveryResult> {
-  const targets = selectPromptTriggers(args);
+  const targets = args.targets ?? selectPromptTriggers(args);
   if (targets.length === 0) return { status: 202 };
 
-  // Resolve the target name once. Without `?session` this is the same default
-  // `session create` would pick from the image, so the documented webhook URL
-  // (no query at all) keeps talking to one session instead of allocating
-  // support, support-alpha, support-bravo, … per event.
-  const targetName =
-    args.renderCtx.query.get("session") ?? defaultSessionName(args.agent);
+  const resolved =
+    args.resolved ??
+    (await resolveTriggerSession({
+      agent: args.agent,
+      ...promptSessionTarget(args.agent, args.renderCtx),
+      deps: args.deps,
+    }));
+  if (resolved.status === 409 || !resolved.session) return { status: 409 };
+  const session = resolved.session;
 
-  let status: 202 | 409 = 202;
-  let sessionName: string | undefined;
+  for (const t of targets) {
+    const promptPath = join(args.home, t.prompt!);
+    const template = existsSync(promptPath)
+      ? readFileSync(promptPath, "utf8")
+      : "";
+    enqueuePrompt(session, renderTemplate(template, args.renderCtx), args.deps);
+  }
 
-  await Promise.all(
-    targets.map(async (t) => {
-      const promptPath = join(args.home, t.prompt!);
-      const template = existsSync(promptPath)
-        ? readFileSync(promptPath, "utf8")
-        : "";
-      const prompt = renderTemplate(template, args.renderCtx);
-      const result = await upsertAndPrompt({
-        agent: args.agent,
-        sessionName: targetName,
-        workdir: workdirFromQuery(args.renderCtx.query),
-        prompt,
-        deps: args.deps,
-      });
-      if (result.status === 409) {
-        status = 409;
-        return;
-      }
-      if (sessionName === undefined) sessionName = result.session;
-    }),
-  );
+  return { status: 202, session: session.name ?? undefined };
+}
 
-  return { status, session: sessionName };
+/**
+ * Session name + workdir a webhook's prompt triggers target. Without
+ * `?session` the name is the default `session create` would pick from the
+ * image, so the documented webhook URL (no query at all) keeps talking to one
+ * session instead of allocating support, support-alpha, support-bravo, … per
+ * event.
+ */
+export function promptSessionTarget(
+  agent: string,
+  renderCtx: RenderContext,
+): PromptSessionTarget {
+  return {
+    sessionName: renderCtx.query.get("session") ?? defaultSessionName(agent),
+    workdir: workdirFromQuery(renderCtx.query),
+  };
 }
 
 /**
@@ -126,8 +163,8 @@ function defaultSessionName(agent: string): string {
   }
 }
 
-function selectPromptTriggers(
-  args: Parameters<typeof deliverTriggerPrompts>[0],
+export function selectPromptTriggers(
+  args: PromptTriggerSelection,
 ): TriggersFile["triggers"] {
   const triggerParam = args.routeParams?.trigger;
   return args.triggers.filter((t) => {
@@ -140,27 +177,27 @@ function selectPromptTriggers(
 }
 
 /**
- * Upsert the named session, then queue the rendered prompt through
- * `enqueueSessionWork` + `runSessionHarness`. The create / resume is awaited;
- * the harness run is fire-and-forget.
+ * Upsert (create / resume / wait for settle) the session a webhook's prompts
+ * target, once per request. Rejection is a 409 and never throws; the reject
+ * notice lands on the session as a `trigger` frame when a record exists.
  */
-async function upsertAndPrompt(args: {
+export async function resolveTriggerSession(args: {
   agent: string;
   sessionName: string;
   workdir?: WorkdirSpec;
-  prompt: string;
   deps: PromptDeps;
-}): Promise<{ status: 202 | 409; session?: string }> {
-  const { store, acp, runHarness } = args.deps;
+}): Promise<ResolvedTriggerSession> {
+  const { store } = args.deps;
   const existing = store.getByName(args.sessionName);
 
   let session: SessionRecord;
   if (existing) {
     if (existing.status === "stopped" || existing.status === "failed") {
-      runtimeLog(
-        `trigger prompt rejected: session '${existing.name ?? existing.id}' is ${existing.status}`,
+      return rejectTriggerSession(
+        args.deps,
+        existing,
+        `is ${existing.status}`,
       );
-      return { status: 409 };
     }
     if (existing.status === "creating") {
       session = await store.whenSettled(existing.id);
@@ -171,10 +208,11 @@ async function upsertAndPrompt(args: {
       session = await store.resume(session.id);
     }
     if (session.status === "stopped" || session.status === "failed") {
-      runtimeLog(
-        `trigger prompt rejected: session '${session.name ?? session.id}' settled to ${session.status}`,
+      return rejectTriggerSession(
+        args.deps,
+        session,
+        `settled to ${session.status}`,
       );
-      return { status: 409 };
     }
   } else {
     const record = store.beginCreate({
@@ -186,25 +224,48 @@ async function upsertAndPrompt(args: {
     });
     session = await store.runCreate(record.id);
     if (session.status === "failed") {
-      runtimeLog(
-        `trigger prompt rejected: session '${session.name ?? session.id}' failed to create: ${session.error ?? ""}`,
+      return rejectTriggerSession(
+        args.deps,
+        session,
+        `failed to create: ${session.error ?? ""}`,
       );
-      return { status: 409 };
     }
   }
 
-  const label = session.name ?? session.id;
-  runtimeLog(
-    `trigger prompt enqueue session=${label} promptBytes=${Buffer.byteLength(args.prompt, "utf8")}`,
-  );
+  return { status: 202, session };
+}
 
-  // Fire-and-forget: the harness run is queued per session id so an in-flight
-  // prompt on the same session runs after the current one. The 202 is
-  // returned once the prompt is accepted.
+function rejectTriggerSession(
+  deps: PromptDeps,
+  session: SessionRecord,
+  why: string,
+): ResolvedTriggerSession {
+  const message = `trigger prompt rejected: session '${session.name ?? session.id}' ${why}`;
+  runtimeLog(message);
+  appendTriggerFrame(deps, session.id, `${message}\n`);
+  return { status: 409, session };
+}
+
+/**
+ * Queue the rendered prompt through `enqueueSessionWork` + `runSessionHarness`.
+ * The run is fire-and-forget, so the webhook answers before the model does.
+ */
+function enqueuePrompt(
+  session: SessionRecord,
+  prompt: string,
+  deps: PromptDeps,
+): void {
+  const { acp, runHarness } = deps;
+  const message =
+    `trigger prompt enqueue session=${session.name ?? session.id} ` +
+    `promptBytes=${Buffer.byteLength(prompt, "utf8")}`;
+  runtimeLog(message);
+  appendTriggerFrame(deps, session.id, `${message}\n`);
+
   void enqueueSessionWork(session.id, async () => {
     const run = runHarness ?? runSessionHarness;
-    beginSessionTurn(acp, session.id, args.prompt);
-    const result = await run(session, { prompt: args.prompt }, {
+    beginSessionTurn(acp, session.id, prompt);
+    const result = await run(session, { prompt }, {
       onUpdate: (update) => {
         acp.pushUpdate(session.id, update);
       },
@@ -217,8 +278,21 @@ async function upsertAndPrompt(args: {
       { streamedUpdates: result.streamedUpdates },
     );
   });
+}
 
-  return { status: 202, session: session.name ?? undefined };
+/** Trigger notices ride the Process tab; the runtime log keeps the same text. */
+function appendTriggerFrame(
+  deps: PromptDeps,
+  sessionId: string,
+  text: string,
+): void {
+  const logs = deps.logs ?? getSessionLogStore();
+  logs.append(sessionId, {
+    stream: "process",
+    channel: "stdout",
+    category: "trigger",
+    text,
+  });
 }
 
 /**

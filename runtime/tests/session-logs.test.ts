@@ -65,4 +65,29 @@ describe("session log store", () => {
     logs.clear("s1");
     expect(logs.backlog("s1")).toEqual([]);
   });
+
+  test("process frames default to the supervisor category", () => {
+    const logs = createSessionLogStore();
+    const frame = logs.append("s1", {
+      stream: "process",
+      channel: "stdout",
+      text: "session booting\n",
+    });
+    expect(frame.category).toBe("supervisor");
+    expect(logs.backlog("s1", "process")[0]!.category).toBe("supervisor");
+  });
+
+  test("explicit categories survive and ACP frames carry none", () => {
+    const logs = createSessionLogStore();
+    logs.append("s1", {
+      stream: "process",
+      channel: "stdout",
+      category: "trigger",
+      text: "handler says hi\n",
+    });
+    logs.append("s1", { stream: "session", text: "user prompt" });
+    const [process, session] = logs.backlog("s1") as [LogFrame, LogFrame];
+    expect(process.category).toBe("trigger");
+    expect(session.category).toBeUndefined();
+  });
 });
