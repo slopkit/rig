@@ -344,7 +344,7 @@ pkgs.runCommand "kit-agent-${name}"
       printf '%s\n' ${lib.escapeShellArg secretspecToml} > "$out/secretspec.toml"
     ''}
     ${lib.optionalString (agent.secretGuard.enabled or false) ''
-      printf '%s\n' ${lib.escapeShellArg secretGuardJson} > "$out/secret-guard.json"
+      printf '%s\n' ${lib.escapeShellArg secretGuardJson} > "$out/secretGuard.json"
     ''}
 
     printf '%s\n' ${lib.escapeShellArg (builtins.toJSON {

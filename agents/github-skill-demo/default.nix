@@ -4,9 +4,9 @@
   agent = {
     name = "github-skill-demo";
     description = "Demonstrates Nix-fetched GitHub skills with rev + sha256 pin.";
-    stack = [ "secret-guard" "github-skill" ];
+    stack = [ "secretGuard" "github-skill" ];
     layers = {
-      "secret-guard".enable = true;
+      secretGuard.enable = true;
       "github-skill".enable = true;
     };
   };

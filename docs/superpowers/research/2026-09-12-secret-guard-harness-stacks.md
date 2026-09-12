@@ -1,9 +1,9 @@
-# Research: harness stacks vs secret-guard v1
+# Research: harness stacks vs secretGuard v1
 
 Date: 2026-09-12
 Purpose: Which coding harnesses the LD_PRELOAD wrap (libc exec + `SSL_write` on shared OpenSSL, fd 1/2) can actually protect. v1 ships that wrap only.
 
-Secret-guard design: plan `secret_guard_layer` (2026-09-12). Language limits: same plan, section 4.
+secretGuard design: plan `secret_guard_layer` (2026-09-12). Language limits: same plan, section 4.
 
 ## How to read the columns
 
@@ -17,32 +17,32 @@ Secret-guard design: plan `secret_guard_layer` (2026-09-12). Language limits: sa
 
 Materialize applies `opencode`, `claude`, and `flue` ([`modules/harness/default.nix`](../../modules/harness/default.nix)). Those are the only adapters that exist today.
 
-| Harness | Stack (as we run it) | Model HTTPS | Tool exec | Secret-guard v1 |
+| Harness | Stack (as we run it) | Model HTTPS | Tool exec | secretGuard v1 |
 |---|---|---|---|---|
 | **Flue** | `nodejs_26` exec of `server.mjs` ([`layers/flue/default.nix`](../../layers/flue/default.nix)) | Yes (`libssl`) | Yes | **Full** |
 | **OpenCode** | nixpkgs `opencode`: `bun …/script/build.ts --single` → one binary ([nixpkgs `package.nix`](https://github.com/NixOS/nixpkgs/blob/nixos-unstable/pkgs/by-name/op/opencode/package.nix) v1.18.29) | No (Bun + static BoringSSL) | Likely (glibc spawn) | **Partial** |
 | **Claude Code** | Native install / npm optional deps: Bun `--compile` binary. Does not invoke Node at runtime ([install docs](https://code.claude.com/docs/en/install)). Bun’s own site: Claude Code ships as a Bun single-file executable. | No | Likely | **Partial** |
 
-v1 rule: **one list on the secret-guard layer.** Other layers and agents change it (listOf concatenates; `lib.mkForce` replaces).
+v1 rule: **one list on the `secretGuard` layer.** Other layers and agents change it (listOf concatenates; `lib.mkForce` replaces).
 
 ```nix
-# layers/secret-guard/default.nix
-agent.layers.secret-guard.privileged = [ "harness:opencode" "harness:claude" ];
+# layers/secretGuard/default.nix
+agent.layers.secretGuard.privileged = [ "harness:opencode" "harness:claude" ];
 
-# another layer
-agent.layers.secret-guard.privileged = [ "mcp:gitlab" ];
+# another layer — only where the wrap cannot carry the fakes
+agent.layers.secretGuard.privileged = [ "mcp:someGoServer" ];
 
 # agent
-agent.layers.secret-guard.privileged = lib.mkForce [ "harness:opencode" ];
+agent.layers.secretGuard.privileged = lib.mkForce [ "harness:opencode" ];
 ```
 
-Ids: `harness:<name>`, `service:<name>`, `mcp:<name>`. Materialize unique-sorts into `secret-guard.json` and sets `privileged` on `harness.json` / `services.json` / `mcp.json`. A privileged process gets real `secret = true` env. Children still go through exec/stdio wrap. Flue is not on the default list. Codex later: append `"harness:codex"`.
+Ids: `harness:<name>`, `service:<name>`, `mcp:<name>`. Materialize unique-sorts into `secretGuard.json` and sets `privileged` on `harness.json` / `services.json` / `mcp.json`. A privileged process gets real `secret = true` env. Children still go through exec/stdio wrap. Flue is not on the default list. Codex later: append `"harness:codex"`.
 
-MCP servers spawned as Node (`npx` / `node`) stay unprivileged if they dynamically link `libssl`.
+MCP servers spawned as Node (`npx` / `node`) stay unprivileged: they dynamically link `libssl`, so the `SSL_write` wrap replaces the fake token on the wire. That covers the GitLab and GitHub MCP servers in this repo, which declare no privileged id.
 
 ## Popular harnesses (not all in rig)
 
-| Harness | Stack | Rig adapter | Secret-guard v1 |
+| Harness | Stack | Rig adapter | secretGuard v1 |
 |---|---|---|---|
 | **Gemini CLI** | TypeScript, `engines.node >= 20`, `node scripts/start.js` / `bundle/gemini.js` ([`google-gemini/gemini-cli` package.json](https://github.com/google-gemini/gemini-cli/blob/main/package.json)). Also has Node SEA (`build:binary`, `test:sea-launch`). Node SEA still typically uses shared OpenSSL. | Not in rig | Would be **full** if run as `node`, not a Bun compile |
 | **Aider** | Python ([Aider-AI/aider](https://github.com/Aider-AI/aider)) | Not in rig | Would be **full** (`_ssl` → `libssl`) |
@@ -57,7 +57,7 @@ MCP servers spawned as Node (`npx` / `node`) stay unprivileged if they dynamical
 
 ## What v1 will claim
 
-Support means: with `secret-guard` on the stack, in a `nix` backend session:
+Support means: with `secretGuard` on the stack, in a `nix` backend session:
 
 1. **Flue sessions: full** unless someone appends `service:flue`. Fake env; `SSL_write` and exec wrap restore reals on the wire and in children.
 2. **OpenCode / Claude Code: on the default privileged list.** Real secret env in the harness process; tools and stdout still wrapped. Agent `mkForce` can take them off.

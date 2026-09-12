@@ -1,5 +1,5 @@
 /**
- * secret-guard: format-preserving fakes for SecretSpec values.
+ * secretGuard: format-preserving fakes for SecretSpec values.
  * Map stays in supervisor memory and is served over a unix socket.
  */
 import { createHmac } from "node:crypto";
@@ -34,7 +34,7 @@ const ALPHABET =
 const sockets = new Map<string, { server: Server; path: string }>();
 
 export function readSecretGuardConfig(homeDir: string): SecretGuardConfig | null {
-  const path = join(homeDir, "secret-guard.json");
+  const path = join(homeDir, "secretGuard.json");
   if (!existsSync(path)) return null;
   const parsed = JSON.parse(readFileSync(path, "utf8")) as {
     enabled?: unknown;
@@ -43,14 +43,14 @@ export function readSecretGuardConfig(homeDir: string): SecretGuardConfig | null
   };
   if (parsed.enabled !== true) return null;
   if (!Array.isArray(parsed.protect) || parsed.protect.some((n) => typeof n !== "string")) {
-    throw new Error("secret-guard.json: protect must be a string array");
+    throw new Error("secretGuard.json: protect must be a string array");
   }
   if (
     parsed.privileged !== undefined &&
     (!Array.isArray(parsed.privileged) ||
       parsed.privileged.some((n) => typeof n !== "string"))
   ) {
-    throw new Error("secret-guard.json: privileged must be a string array");
+    throw new Error("secretGuard.json: privileged must be a string array");
   }
   return {
     enabled: true,
@@ -90,13 +90,13 @@ export function buildSecretMap(
     if (!real) continue;
     const fake = fakeSecret(sessionId, name, real);
     if (fake === real) {
-      throw new Error(`secret-guard: fake for ${name} equals the real value`);
+      throw new Error(`secretGuard: fake for ${name} equals the real value`);
     }
     if (fakes.has(fake)) {
-      throw new Error(`secret-guard: fake collision for ${name}`);
+      throw new Error(`secretGuard: fake collision for ${name}`);
     }
     if (reals.has(fake)) {
-      throw new Error(`secret-guard: fake for ${name} collides with another real`);
+      throw new Error(`secretGuard: fake for ${name} collides with another real`);
     }
     fakes.add(fake);
     pairs.push({ name, real, fake });
@@ -126,7 +126,7 @@ export function guestSecretEnv(
 }
 
 export function secretGuardSocketPath(homeDir: string): string {
-  return join(dirname(homeDir), "secret-guard.sock");
+  return join(dirname(homeDir), "secretGuard.sock");
 }
 
 export async function ensureSecretGuardSocket(
@@ -181,7 +181,7 @@ export async function applySecretGuard(opts: {
   if (opts.raw) return { env: opts.env, extraArgs: [] };
   const config = readSecretGuardConfig(opts.homeDir);
   if (!config) return { env: opts.env, extraArgs: [] };
-  const soHost = join(opts.rootStorePath, "lib", "libsecretguard.so");
+  const soHost = join(opts.rootStorePath, "lib", "libsecretGuard.so");
   if (!existsSync(soHost)) return { env: opts.env, extraArgs: [] };
   const map = buildSecretMap(opts.sessionId, config.protect, opts.env);
   if (map.length === 0) return { env: opts.env, extraArgs: [] };
@@ -189,13 +189,13 @@ export async function applySecretGuard(opts: {
   await ensureSecretGuardSocket(opts.sessionId, sockHost, map);
   const env = guestSecretEnv(config, opts.processId, opts.env, map);
   const preload = env.LD_PRELOAD
-    ? `/lib/libsecretguard.so:${env.LD_PRELOAD}`
-    : "/lib/libsecretguard.so";
+    ? `/lib/libsecretGuard.so:${env.LD_PRELOAD}`
+    : "/lib/libsecretGuard.so";
   return {
     env: {
       ...env,
       LD_PRELOAD: preload,
-      RIG_SECRET_GUARD_SOCK: "/run/secret-guard.sock",
+      RIG_SECRET_GUARD_SOCK: "/run/secretGuard.sock",
     },
     extraArgs: [
       // Root is `--ro-bind`; `--dir /run` cannot mkdir. Match `/tmp`.
@@ -203,7 +203,7 @@ export async function applySecretGuard(opts: {
       "/run",
       "--bind",
       sockHost,
-      "/run/secret-guard.sock",
+      "/run/secretGuard.sock",
     ],
   };
 }

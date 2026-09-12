@@ -32,7 +32,7 @@
         "git-ssh" = (layerOut ./layers/git-ssh).kitLayers."git-ssh";
         unslop = (layerOut ./layers/unslop).kitLayers.unslop;
         deepseek = (layerOut ./layers/deepseek).kitLayers.deepseek;
-        "secret-guard" = (layerOut ./layers/secret-guard).kitLayers."secret-guard";
+        secretGuard = (layerOut ./layers/secretGuard).kitLayers.secretGuard;
         flue = (layerOut ./layers/flue).kitLayers.flue;
         chromium = (layerOut ./layers/chromium).kitLayers.chromium;
         agent-browser = (layerOut ./layers/agent-browser).kitLayers.agent-browser;
@@ -48,7 +48,7 @@
         "git-ssh" = (layerOut ./layers/git-ssh).kitLayerMeta."git-ssh";
         unslop = (layerOut ./layers/unslop).kitLayerMeta.unslop;
         deepseek = (layerOut ./layers/deepseek).kitLayerMeta.deepseek;
-        "secret-guard" = (layerOut ./layers/secret-guard).kitLayerMeta."secret-guard";
+        secretGuard = (layerOut ./layers/secretGuard).kitLayerMeta.secretGuard;
         flue = (layerOut ./layers/flue).kitLayerMeta.flue;
         chromium = (layerOut ./layers/chromium).kitLayerMeta.chromium;
         agent-browser = (layerOut ./layers/agent-browser).kitLayerMeta.agent-browser;
@@ -213,14 +213,16 @@
                 [ -e "$devops/$f" ] || { echo "missing $f"; exit 1; }
               done
               jq -e '.mcpServers.gitlab' "$devops/mcp.json" >/dev/null
-              jq -e '.stack == ["base","secret-guard","git","gitlab","github"]' "$devops/stack.json" >/dev/null
-              [ -f "$devops/secret-guard.json" ]
-              jq -e '.enabled == true' "$devops/secret-guard.json" >/dev/null
-              jq -e '.protect | index("GITLAB_TOKEN")' "$devops/secret-guard.json" >/dev/null
-              jq -e '.protect | index("GITHUB_TOKEN")' "$devops/secret-guard.json" >/dev/null
-              jq -e '.privileged | index("harness:opencode")' "$devops/secret-guard.json" >/dev/null
-              jq -e '.privileged | index("mcp:gitlab")' "$devops/secret-guard.json" >/dev/null
-              jq -e '.mcpServers.gitlab.privileged == true' "$devops/mcp.json" >/dev/null
+              jq -e '.stack == ["base","secretGuard","git","gitlab","github"]' "$devops/stack.json" >/dev/null
+              [ -f "$devops/secretGuard.json" ]
+              jq -e '.enabled == true' "$devops/secretGuard.json" >/dev/null
+              jq -e '.protect | index("GITLAB_TOKEN")' "$devops/secretGuard.json" >/dev/null
+              jq -e '.protect | index("GITHUB_TOKEN")' "$devops/secretGuard.json" >/dev/null
+              jq -e '.privileged | index("harness:opencode")' "$devops/secretGuard.json" >/dev/null
+              # Node MCP servers link libssl dynamically, so exec/stdio/TLS wrap
+              # covers them: they stay unprivileged.
+              jq -e '.privileged | index("mcp:gitlab") | not' "$devops/secretGuard.json" >/dev/null
+              jq -e '.mcpServers.gitlab.privileged == false' "$devops/mcp.json" >/dev/null
               [ -f "$devops/secrets/gitlab.secretspec.toml" ]
               grep -q GITLAB_TOKEN "$devops/secrets/gitlab.secretspec.toml"
               [ -f "$devops/secretspec.toml" ]
@@ -319,7 +321,7 @@
             [ -e "$root/etc/resolv.conf" ]
             [ -e "$root/etc/hosts" ]
             [ -e "$root/bin/opencode" ] || [ -e "$root/usr/bin/opencode" ]
-            [ -e "$root/lib/libsecretguard.so" ]
+            [ -e "$root/lib/libsecretGuard.so" ]
             touch "$out"
           '';
 
@@ -328,7 +330,7 @@
           } ''
             set -euo pipefail
             [ -x "$root/bin/bash" ]
-            [ -e "$root/lib/libsecretguard.so" ]
+            [ -e "$root/lib/libsecretGuard.so" ]
             touch "$out"
           '';
           gitlab-only-root = checkRootEnterable "agent-gitlab-only" gitlabOnlyRoot;

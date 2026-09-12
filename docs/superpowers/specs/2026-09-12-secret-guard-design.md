@@ -1,4 +1,4 @@
-# Design: secret-guard layer
+# Design: secretGuard layer
 
 **Status:** Accepted
 **Date:** 2026-09-12
@@ -10,15 +10,15 @@ SecretSpec values are injected into every session process with `bwrap --setenv`.
 
 ## Decision
 
-An opt-in **`secret-guard` layer** wraps session processes with `LD_PRELOAD`. The supervisor holds a real↔fake map. Guest env is fakes unless the process id is on the privileged list.
+An opt-in **`secretGuard` layer** wraps session processes with `LD_PRELOAD`. The supervisor holds a real↔fake map. Guest env is fakes unless the process id is on the privileged list.
 
 ## Nix catalog
 
-Layers declare secrets in Nix. The engine submodule has `description`, `required`, and `default` only. secret-guard extends `secrets.*.secret` (default false).
+Layers declare secrets in Nix. The engine submodule has `description`, `required`, and `default` only. The `secretGuard` layer extends `secrets.*.secret` (default false).
 
 Materialize generates `secrets/<layer>.secretspec.toml` plus an agent `extends` file for the SecretSpec SDK. Repo-root `secretspec.toml` stays handwritten (`scopes.s3`). Layer and agent `secretspec.toml` files in git go away.
 
-Pulled agents read `secret-guard.json` from session home:
+Pulled agents read `secretGuard.json` from session home:
 
 ```json
 {
@@ -30,11 +30,13 @@ Pulled agents read `secret-guard.json` from session home:
 
 ## Privileged list
 
-One list on the secret-guard layer. Other layers and agents append (`listOf` merge). `lib.mkForce` replaces.
+One list on the `secretGuard` layer (`agent.layers.secretGuard.privileged`). Other layers and agents append (`listOf` merge). `lib.mkForce` replaces.
 
 Ids: `harness:<name>`, `service:<name>`, `mcp:<name>`.
 
 Default: `harness:opencode`, `harness:claude` (Bun `--compile`, static BoringSSL). Flue is not listed.
+
+Only processes whose TLS the wrap cannot reach belong here (static BoringSSL, Go, rustls). Node MCP servers (`npx`) stay off the list: they link `libssl` dynamically, so exec/stdio/`SSL_write` covers them.
 
 A privileged process gets real values for every `secret = true` name. Children still go through exec and fd 1/2 wrap.
 

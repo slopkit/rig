@@ -12,7 +12,7 @@ import {
   type SecretGuardConfig,
 } from "../src/secret-guard.ts";
 
-describe("secret-guard fakes", () => {
+describe("secretGuard fakes", () => {
   test("keeps GitLab / GitHub / OpenAI-style prefixes and length", () => {
     const sid = "sess-1";
     expect(fakeSecret(sid, "GITLAB_TOKEN", "glpat-abcdefghijklmnop")).toMatch(
@@ -80,14 +80,14 @@ describe("applySecretGuard", () => {
   });
 
   function fixture(): { root: string; home: string } {
-    const root = mkdtempSync(join(tmpdir(), "secret-guard-"));
+    const root = mkdtempSync(join(tmpdir(), "secretGuard-"));
     dirs.push(root);
     mkdirSync(join(root, "lib"));
-    writeFileSync(join(root, "lib", "libsecretguard.so"), "so");
+    writeFileSync(join(root, "lib", "libsecretGuard.so"), "so");
     const home = join(root, "home");
     mkdirSync(home);
     writeFileSync(
-      join(home, "secret-guard.json"),
+      join(home, "secretGuard.json"),
       JSON.stringify({
         enabled: true,
         protect: ["GITLAB_TOKEN"],
@@ -109,8 +109,8 @@ describe("applySecretGuard", () => {
     });
     expect(flue.env.GITLAB_TOKEN).not.toBe("glpat-abcdefghijklmnop");
     expect(flue.env.GITLAB_TOKEN.startsWith("glpat-")).toBe(true);
-    expect(flue.env.LD_PRELOAD).toBe("/lib/libsecretguard.so");
-    expect(flue.extraArgs).toContain("/run/secret-guard.sock");
+    expect(flue.env.LD_PRELOAD).toBe("/lib/libsecretGuard.so");
+    expect(flue.extraArgs).toContain("/run/secretGuard.sock");
     expect(flue.extraArgs).toContain("--tmpfs");
 
     const oc = await applySecretGuard({
@@ -121,7 +121,7 @@ describe("applySecretGuard", () => {
       env,
     });
     expect(oc.env.GITLAB_TOKEN).toBe("glpat-abcdefghijklmnop");
-    expect(oc.env.LD_PRELOAD).toBe("/lib/libsecretguard.so");
+    expect(oc.env.LD_PRELOAD).toBe("/lib/libsecretGuard.so");
 
     const raw = await applySecretGuard({
       sessionId: "s1",

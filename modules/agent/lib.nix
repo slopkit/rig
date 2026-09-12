@@ -175,10 +175,10 @@ rec {
                 )
               )
               stack;
-            priv = (cfg.layers.secret-guard or { privileged = [ ]; }).privileged or [ ];
+            priv = (cfg.layers.secretGuard or { privileged = [ ]; }).privileged or [ ];
           in
           {
-            enabled = lib.elem "secret-guard" stack;
+            enabled = lib.elem "secretGuard" stack;
             protect = sortUnique protect;
             privileged = sortUnique priv;
           };

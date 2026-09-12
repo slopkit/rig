@@ -31,8 +31,8 @@ describe("nixEval (flake kitCatalog)", () => {
   test("evalAgent devops expands depends into stack", async () => {
     clearNixEvalCache();
     const agent = await evalAgent(ROOT, "devops");
-    expect(agent.stack).toEqual(["base", "secret-guard", "git", "gitlab", "github"]);
-    expect(agent.stackDeclared).toEqual(["secret-guard", "gitlab", "github"]);
+    expect(agent.stack).toEqual(["base", "secretGuard", "git", "gitlab", "github"]);
+    expect(agent.stackDeclared).toEqual(["secretGuard", "gitlab", "github"]);
   });
 
   test("evalCatalog lists layers and agents", async () => {
@@ -49,7 +49,7 @@ describe("nixEval (flake kitCatalog)", () => {
       "github",
       "github-skill",
       "gitlab",
-      "secret-guard",
+      "secretGuard",
       "shell",
       "unslop",
     ]);
