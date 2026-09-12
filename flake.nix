@@ -35,6 +35,9 @@
         flue = (layerOut ./layers/flue).kitLayers.flue;
         chromium = (layerOut ./layers/chromium).kitLayers.chromium;
         agent-browser = (layerOut ./layers/agent-browser).kitLayers.agent-browser;
+        slack-triggers = (layerOut ./layers/slack-triggers).kitLayers.slack-triggers;
+        gitlab-triggers = (layerOut ./layers/gitlab-triggers).kitLayers.gitlab-triggers;
+        github-triggers = (layerOut ./layers/github-triggers).kitLayers.github-triggers;
       };
 
       kitLayerMeta = {
@@ -50,6 +53,9 @@
         flue = (layerOut ./layers/flue).kitLayerMeta.flue;
         chromium = (layerOut ./layers/chromium).kitLayerMeta.chromium;
         agent-browser = (layerOut ./layers/agent-browser).kitLayerMeta.agent-browser;
+        slack-triggers = (layerOut ./layers/slack-triggers).kitLayerMeta.slack-triggers;
+        gitlab-triggers = (layerOut ./layers/gitlab-triggers).kitLayerMeta.gitlab-triggers;
+        github-triggers = (layerOut ./layers/github-triggers).kitLayerMeta.github-triggers;
       };
 
       agentOut = path: (import (path + "/flake.nix")).outputs {
