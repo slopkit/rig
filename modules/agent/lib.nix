@@ -130,6 +130,12 @@ let
       mergeable = f.mergeable;
     }) l.files;
     hooks = map (h: { inherit (h) id command; }) l.hooks;
+    # Keep `source` as a path (same lesson as trigger handlers): `toString`
+    # drops store-path context and `cp -a` then fails in the sandbox.
+    tools = lib.mapAttrs
+      (_: t: { inherit (t) description; source = t.source; })
+      l.tools;
+    inherit (l) disableNativeTools;
     triggerProvider =
       if l.triggerProvider == null then null
       else exportTriggerProvider l.triggerProvider;
@@ -211,6 +217,13 @@ let
     in
     builtins.deepSeq validated validated;
 
+  # Later stack entries win on the same tool name (same rule as skills).
+  collectTools = layersExport: stack:
+    lib.foldl' (acc: n: acc // layersExport.${n}.tools) { } stack;
+
+  collectDisableNativeTools = layersExport: stack: agentDisable:
+    agentDisable || lib.any (n: layersExport.${n}.disableNativeTools) stack;
+
   harnessLib = import ../harness { inherit lib; };
 
   evalModules' = { layerModules, agentModules ? [ ] }:
@@ -278,6 +291,8 @@ rec {
         skills = collectSkills layersExport stack;
         hooks = collectHooks layersExport stack;
         models = collectModels layersExport stack;
+        tools = collectTools layersExport stack;
+        disableNativeTools = collectDisableNativeTools layersExport stack cfg.disableNativeTools;
         inherit triggerProviders triggers;
         harnesses = harnessLib.names;
         secretGuard =

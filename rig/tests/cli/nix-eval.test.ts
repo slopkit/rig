@@ -55,6 +55,7 @@ describe("nixEval (flake kitCatalog)", () => {
       "shell",
       "slack-mention-reactions",
       "slack-triggers",
+      "slackChat",
       "unslop",
     ]);
     expect(catalog.layers["agent-browser"].depends).toEqual(["chromium"]);
@@ -90,5 +91,9 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(catalog.agents.support).toBeTruthy();
     expect(catalog.agents.support.stack).toContain("slack-triggers");
     expect(catalog.agents.support.stack).toContain("slack-mention-reactions");
+    expect(catalog.agents["slack-agent"]).toBeTruthy();
+    expect(catalog.agents["slack-agent"].stack).toContain("slackChat");
+    expect(catalog.agents["slack-agent"].stack).toContain("deepseek");
+    expect(catalog.agents["slack-agent"].stack).toContain("secretGuard");
   });
 });

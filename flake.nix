@@ -38,6 +38,7 @@
         agent-browser = (layerOut ./layers/agent-browser).kitLayers.agent-browser;
         slack-triggers = (layerOut ./layers/slack-triggers).kitLayers.slack-triggers;
         "slack-mention-reactions" = (layerOut ./layers/slack-mention-reactions).kitLayers."slack-mention-reactions";
+        slackChat = (layerOut ./layers/slackChat).kitLayers.slackChat;
         gitlab-triggers = (layerOut ./layers/gitlab-triggers).kitLayers.gitlab-triggers;
         github-triggers = (layerOut ./layers/github-triggers).kitLayers.github-triggers;
       };
@@ -58,6 +59,7 @@
         agent-browser = (layerOut ./layers/agent-browser).kitLayerMeta.agent-browser;
         slack-triggers = (layerOut ./layers/slack-triggers).kitLayerMeta.slack-triggers;
         "slack-mention-reactions" = (layerOut ./layers/slack-mention-reactions).kitLayerMeta."slack-mention-reactions";
+        slackChat = (layerOut ./layers/slackChat).kitLayerMeta.slackChat;
         gitlab-triggers = (layerOut ./layers/gitlab-triggers).kitLayerMeta.gitlab-triggers;
         github-triggers = (layerOut ./layers/github-triggers).kitLayerMeta.github-triggers;
       };
@@ -72,6 +74,7 @@
       agentGithubSkill = agentOut ./agents/github-skill-demo;
       agentDeepwriter = agentOut ./agents/deepwriter;
       agentSupport = agentOut ./agents/support;
+      agentSlackAgent = agentOut ./agents/slack-agent;
 
       kitAgents = {
         devops = agentDevops.kitAgent;
@@ -79,6 +82,7 @@
         github-skill-demo = agentGithubSkill.kitAgent;
         deepwriter = agentDeepwriter.kitAgent;
         support = agentSupport.kitAgent;
+        slack-agent = agentSlackAgent.kitAgent;
       };
 
       kitCatalogFor = system:
@@ -100,6 +104,7 @@
           ghSkill = evalAgent (import ./agents/github-skill-demo);
           deepwriterEval = evalAgent (import ./agents/deepwriter);
           supportEval = evalAgent (import ./agents/support);
+          slackAgentEval = evalAgent (import ./agents/slack-agent);
         in
         {
           inherit layers;
@@ -118,6 +123,9 @@
             };
             support = {
               inherit (supportEval) name description avatar stackDeclared stack skills harnesses;
+            };
+            slack-agent = {
+              inherit (slackAgentEval) name description avatar stackDeclared stack skills harnesses;
             };
           };
         };
@@ -162,6 +170,9 @@
           agents-support = agentSupport.lib.materialize { inherit pkgs; };
           agents-support-opencode = agentSupport.lib.materialize { inherit pkgs; };
           agents-support-root = agentSupport.lib.sessionRoot { inherit pkgs; };
+          agents-slack-agent = agentSlackAgent.lib.materialize { inherit pkgs; };
+          agents-slack-agent-opencode = agentSlackAgent.lib.materialize { inherit pkgs; };
+          agents-slack-agent-root = agentSlackAgent.lib.sessionRoot { inherit pkgs; };
         } // layerRootPackages;
     in
     {
@@ -194,6 +205,7 @@
           publish-agents-github-skill-demo = publish "github-skill-demo";
           publish-agents-deepwriter = publish "deepwriter";
           publish-agents-support = publish "support";
+          publish-agents-slack-agent = publish "slack-agent";
         });
 
       checks = forAllSystems (system:
@@ -212,6 +224,8 @@
           deepwriterRoot = agentDeepwriter.packages.${system}.root;
           support = agentSupport.packages.${system}.default;
           supportRoot = agentSupport.packages.${system}.root;
+          slackAgent = agentSlackAgent.packages.${system}.default;
+          slackAgentRoot = agentSlackAgent.packages.${system}.root;
           unslopRoot = eng.sessionRootLayer {
             layerModules = [ kitLayers.unslop ];
             name = "unslop";
@@ -458,6 +472,60 @@
             '';
 
           support-root = checkRootEnterable "agent-support" supportRoot;
+
+          slack-agent = pkgs.runCommand "check-agent-slack-agent"
+            {
+              inherit slackAgent;
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+            }
+            ''
+              set -euo pipefail
+              jq -e '.triggers | length == 2' "$slackAgent/triggers.json" >/dev/null
+              eyesHandler=$(jq -r '.triggers[] | select(.name=="eyes") | .handler' "$slackAgent/triggers.json")
+              mentionPrompt=$(jq -r '.triggers[] | select(.name=="mention") | .prompt' "$slackAgent/triggers.json")
+              test -f "$slackAgent/$eyesHandler"
+              test -f "$slackAgent/$mentionPrompt"
+              [[ "$eyesHandler" == triggers/handlers/eyes.ts ]]
+              [[ "$mentionPrompt" == triggers/prompts/mention.md ]]
+              grep -q 'slack.send-message' "$slackAgent/$mentionPrompt"
+              grep -q '{{payload.event.channel}}' "$slackAgent/$mentionPrompt"
+              grep -q '{{payload.event.ts}}' "$slackAgent/$mentionPrompt"
+              # Reply tool is a harness tool named slack.send-message, not MCP.
+              [ -f "$slackAgent/.opencode/tools/slack.send-message.ts" ]
+              grep -q 'slack.send-message' "$slackAgent/.opencode/tools/slack.send-message.ts"
+              grep -q 'chat.postMessage' "$slackAgent/.opencode/tools/slack.send-message.ts"
+              ! grep -q 'mcp' "$slackAgent/.opencode/tools/slack.send-message.ts"
+              [ -f "$slackAgent/.opencode/plugins/kit-tools.ts" ]
+              grep -q '"slack.send-message"' "$slackAgent/.opencode/plugins/kit-tools.ts"
+              jq -e '.mcpServers == {}' "$slackAgent/mcp.json" >/dev/null
+              jq -e '.permission["*"] == "deny"' "$slackAgent/opencode.json" >/dev/null
+              jq -e '.permission["slack.send-message"] == "allow"' "$slackAgent/opencode.json" >/dev/null
+              jq -e '.permission.bash == "deny"' "$slackAgent/opencode.json" >/dev/null
+              jq -e '.plugin | index("./.opencode/plugins/kit-tools.ts")' "$slackAgent/opencode.json" >/dev/null
+              jq -e '.provider.deepseek' "$slackAgent/opencode.json" >/dev/null
+              jq -e '.model == "deepseek/deepseek-chat"' "$slackAgent/opencode.json" >/dev/null
+              test ! -e "${./layers/slackChat}/opencode.json"
+              jq -e '.stack | index("slackChat")' "$slackAgent/stack.json" >/dev/null
+              jq -e '.stack | index("secretGuard")' "$slackAgent/stack.json" >/dev/null
+              jq -e '.stack | index("deepseek")' "$slackAgent/stack.json" >/dev/null
+              jq -e '.stack | index("slack-triggers")' "$slackAgent/stack.json" >/dev/null
+              jq -e '.stack | index("slack-mention-reactions")' "$slackAgent/stack.json" >/dev/null
+              [ -f "$slackAgent/secretGuard.json" ]
+              grep -q 'SLACK_BOT_TOKEN' "$slackAgent/secrets/slack-mention-reactions.secretspec.toml"
+              grep -q 'DEEPSEEK_API_KEY' "$slackAgent/secrets/deepseek.secretspec.toml"
+              python3 - "$slackAgent" <<'PY'
+              import sys, tomllib
+              from pathlib import Path
+              root = Path(sys.argv[1])
+              spec = tomllib.loads((root / "secretspec.toml").read_text())
+              assert "./secrets/slack-triggers.secretspec.toml" in spec["project"]["extends"]
+              assert "./secrets/slack-mention-reactions.secretspec.toml" in spec["project"]["extends"]
+              assert "./secrets/deepseek.secretspec.toml" in spec["project"]["extends"]
+              PY
+              touch "$out"
+            '';
+
+          slack-agent-root = checkRootEnterable "agent-slack-agent" slackAgentRoot;
 
           harness-modules = pkgs.runCommand "check-harness-modules"
             {

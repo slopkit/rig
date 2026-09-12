@@ -49,5 +49,11 @@ in
       default = { };
       description = "Agent-level triggers. Applied after the layer stack (later name wins).";
     };
+
+    disableNativeTools = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "If true, deny built-in harness tools and allow only collected layer tools. Combined with any layer `disableNativeTools` (OR).";
+    };
   };
 }

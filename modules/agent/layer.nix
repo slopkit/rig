@@ -155,6 +155,34 @@
       description = "Portable hooks; each harness module maps these into vendor config.";
     };
 
+    tools = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule ({ ... }: {
+        options = {
+          description = lib.mkOption {
+            type = lib.types.str;
+            description = "What the tool does (shown to the harness).";
+          };
+          source = lib.mkOption {
+            type = lib.types.path;
+            description = "TypeScript implementation. Export `default tool({...})` from `@opencode-ai/plugin`. Keep this a path (not `toString`) so materialize can `cp` it.";
+          };
+        };
+      }));
+      default = { };
+      description = ''
+        Harness tools this layer contributes. Later stack entries win on the
+        same name. The attr key is the tool name (e.g. `slack.send-message`).
+        Do not put `opencode.json` or MCP servers here — harness modules install
+        each source as `.opencode/tools/<name>.ts`.
+      '';
+    };
+
+    disableNativeTools = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "If true, deny built-in harness tools and allow only collected layer tools. Later stack entries (or the agent) may set this.";
+    };
+
     triggerProvider = lib.mkOption {
       type = lib.types.nullOr (lib.types.submodule (import ./trigger-provider.nix));
       default = null;

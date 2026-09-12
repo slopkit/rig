@@ -232,6 +232,18 @@ let
     )
     agent.triggers;
 
+  # Native harness tools. Attr key is the tool name (filename = name), and
+  # `source` stays a path so this `cp` keeps store-path context.
+  toolCopies = lib.concatMapStrings
+    (name:
+      let t = agent.tools.${name};
+      in ''
+        mkdir -p "$out/.opencode/tools"
+        cp -a "${t.source}" "$out/.opencode/tools/${name}.ts"
+      ''
+    )
+    (lib.attrNames (agent.tools or { }));
+
   escapeToml = s: lib.replaceStrings [ "\\" "\"" ] [ "\\\\" "\\\"" ] s;
 
   tomlSecretLine = name: s:
@@ -374,6 +386,7 @@ pkgs.runCommand "kit-agent-${name}"
     ${harnessSkillLinks}
     ${triggerPromptCopies}
     ${triggerHandlerCopies}
+    ${toolCopies}
 
     printf '%s\n' ${lib.escapeShellArg mcpJson} > "$out/mcp.json"
     printf '%s\n' ${lib.escapeShellArg sandboxJson} > "$out/sandbox.json"
