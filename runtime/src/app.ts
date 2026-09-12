@@ -26,6 +26,8 @@ export function createRuntimeApp(opts?: {
   acp?: ReturnType<typeof createAcpBridge>;
   logs?: SessionLogStore;
   procRoot?: string;
+  agentHomeFor?: (agent: string) => string | null;
+  secretsFor?: (agent: string, env: string) => string | undefined;
 }): Elysia {
   // Prefer the process singletons unless the caller injects replacements (tests).
   const logs = opts?.logs ?? defaultDeps.logs;
@@ -40,6 +42,8 @@ export function createRuntimeApp(opts?: {
     logs,
     acp,
     procRoot: opts?.procRoot,
+    agentHomeFor: opts?.agentHomeFor,
+    secretsFor: opts?.secretsFor,
   };
 
   return new Elysia({

@@ -12,4 +12,15 @@ export type RuntimeDeps = {
   logs: SessionLogStore;
   /** `/proc` overlay for session RSS; tests pass a fixture tree. */
   procRoot?: string;
+  /**
+   * Resolve a pulled agent's materialized home directory, or null if the agent
+   * is not pulled locally. Production looks up pulled images via `local-images`;
+   * tests inject a temp dir.
+   */
+  agentHomeFor?: (agent: string) => string | null;
+  /**
+   * Resolve a secretspec env value for an agent. Production uses the
+   * secretspec SDK; tests inject a stub.
+   */
+  secretsFor?: (agent: string, env: string) => string | undefined;
 };
