@@ -35,7 +35,7 @@ let
       orderedLayers;
 
   secretspecExtends =
-    lib.filter (p: p != null) (map (l: l.secretspec) orderedLayers);
+    lib.concatMap (l: if l.secrets == { } then [ ] else [ l.name ]) orderedLayers;
 
   mcpProcesses = lib.mapAttrs'
     (server: mcp:

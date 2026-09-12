@@ -5,7 +5,12 @@
     enable = lib.mkDefault false;
     description = "Git with SSH; GIT_SSH_PRIVATE_KEY from secretspec.";
     depends = [ "git" ];
-    secretspec = ./secretspec.toml;
+    secrets = {
+      GIT_SSH_PRIVATE_KEY = {
+        description = "PEM/OpenSSH private key for git over SSH";
+        required = true;
+      };
+    };
     sandbox = {
       network.allow = [
         { domain = "github.com"; }

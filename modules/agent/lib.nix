@@ -63,7 +63,13 @@ let
     skills = map exportSkill l.skills;
     models = exportModels l.models;
     mcp = lib.mapAttrs exportMcp l.mcp;
-    secretspec = if l.secretspec == null then null else toString l.secretspec;
+    secrets = lib.mapAttrs
+      (_: s: {
+        inherit (s) description required secret;
+        default = s.default;
+      })
+      l.secrets;
+    privileged = l.privileged;
     sandbox = {
       networkAllow = l.sandbox.network.allow;
       networkDeny = l.sandbox.network.deny;
@@ -159,6 +165,23 @@ rec {
         hooks = collectHooks layersExport stack;
         models = collectModels layersExport stack;
         harnesses = harnessLib.names;
+        secretGuard =
+          let
+            sortUnique = xs: lib.sort (a: b: a < b) (lib.unique xs);
+            protect = lib.concatMap
+              (n:
+                lib.attrNames (
+                  lib.filterAttrs (_: s: s.secret) layersExport.${n}.secrets
+                )
+              )
+              stack;
+            priv = (cfg.layers.secret-guard or { privileged = [ ]; }).privileged or [ ];
+          in
+          {
+            enabled = lib.elem "secret-guard" stack;
+            protect = sortUnique protect;
+            privileged = sortUnique priv;
+          };
       }
     else throw "evalKit: unknown mode '${mode}' (layers|layer|agent)";
 

@@ -1,6 +1,4 @@
 import { join } from "node:path";
-import { SecretSpec } from "secretspec";
-import { formatSecretSpecError } from "./secretspec-s3.ts";
 
 function resolveExecutable(cmd: string): string | null {
   return Bun.which(cmd);
@@ -32,25 +30,34 @@ export async function runDevenv(
 }
 
 export async function runSecretsCheck(root: string, agent: string): Promise<void> {
-  const manifest = join(root, "agents", agent, "secretspec.toml");
-  if (!(await Bun.file(manifest).exists())) {
-    console.error(`error: missing ${manifest}`);
+  const { evalAgent } = await import("./nix-eval.ts");
+  let evaluated;
+  try {
+    evaluated = await evalAgent(root, agent);
+  } catch (e) {
+    console.error(`error: unknown agent '${agent}': ${e instanceof Error ? e.message : String(e)}`);
     process.exit(1);
   }
 
-  try {
-    const report = await SecretSpec.builder()
-      .withPath(manifest)
-      .withProfile("development")
-      .withReason("rig secrets")
-      .reportAsync();
-
-    console.log(`secretspec ${report.profile}${report.scope ? ` scope=${report.scope}` : ""}`);
-    for (const secret of report.secrets) {
-      console.log(`  ${secret.name}\t${secret.status}${secret.required ? " required" : ""}`);
+  const names: { name: string; required: boolean; description: string }[] = [];
+  const seen = new Set<string>();
+  for (const layerName of evaluated.stack) {
+    const layer = evaluated.layers[layerName];
+    if (!layer) continue;
+    for (const [name, s] of Object.entries(layer.secrets)) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      names.push({ name, required: s.required, description: s.description });
     }
-  } catch (e) {
-    console.error(`error: ${formatSecretSpecError(e)}`);
-    process.exit(1);
+  }
+
+  const { loadSessionSecrets } = await import("./session-secrets.ts");
+  const loaded = loadSessionSecrets(root, agent, join(root, ".agent"));
+  console.log(`secrets ${agent}`);
+  for (const secret of names) {
+    const status = loaded.values[secret.name] ? "found" : "missing";
+    console.log(
+      `  ${secret.name}\t${status}${secret.required ? " required" : ""}`,
+    );
   }
 }

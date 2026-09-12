@@ -32,6 +32,7 @@
         "git-ssh" = (layerOut ./layers/git-ssh).kitLayers."git-ssh";
         unslop = (layerOut ./layers/unslop).kitLayers.unslop;
         deepseek = (layerOut ./layers/deepseek).kitLayers.deepseek;
+        "secret-guard" = (layerOut ./layers/secret-guard).kitLayers."secret-guard";
         flue = (layerOut ./layers/flue).kitLayers.flue;
         chromium = (layerOut ./layers/chromium).kitLayers.chromium;
         agent-browser = (layerOut ./layers/agent-browser).kitLayers.agent-browser;
@@ -47,6 +48,7 @@
         "git-ssh" = (layerOut ./layers/git-ssh).kitLayerMeta."git-ssh";
         unslop = (layerOut ./layers/unslop).kitLayerMeta.unslop;
         deepseek = (layerOut ./layers/deepseek).kitLayerMeta.deepseek;
+        "secret-guard" = (layerOut ./layers/secret-guard).kitLayerMeta."secret-guard";
         flue = (layerOut ./layers/flue).kitLayerMeta.flue;
         chromium = (layerOut ./layers/chromium).kitLayerMeta.chromium;
         agent-browser = (layerOut ./layers/agent-browser).kitLayerMeta.agent-browser;
@@ -192,7 +194,7 @@
           checkRootEnterable = name: root: pkgs.runCommand "check-${name}-root" { inherit root; } ''
             set -euo pipefail
             [ -x "$root/bin/bash" ]
-            for d in home/agent tmp dev proc nix/store; do
+            for d in home/agent tmp run dev proc nix/store; do
               [ -d "$root/$d" ] || { echo "missing $d in $root"; exit 1; }
             done
             touch "$out"
@@ -211,7 +213,19 @@
                 [ -e "$devops/$f" ] || { echo "missing $f"; exit 1; }
               done
               jq -e '.mcpServers.gitlab' "$devops/mcp.json" >/dev/null
-              jq -e '.stack == ["base","git","gitlab","github"]' "$devops/stack.json" >/dev/null
+              jq -e '.stack == ["base","secret-guard","git","gitlab","github"]' "$devops/stack.json" >/dev/null
+              [ -f "$devops/secret-guard.json" ]
+              jq -e '.enabled == true' "$devops/secret-guard.json" >/dev/null
+              jq -e '.protect | index("GITLAB_TOKEN")' "$devops/secret-guard.json" >/dev/null
+              jq -e '.protect | index("GITHUB_TOKEN")' "$devops/secret-guard.json" >/dev/null
+              jq -e '.privileged | index("harness:opencode")' "$devops/secret-guard.json" >/dev/null
+              jq -e '.privileged | index("mcp:gitlab")' "$devops/secret-guard.json" >/dev/null
+              jq -e '.mcpServers.gitlab.privileged == true' "$devops/mcp.json" >/dev/null
+              [ -f "$devops/secrets/gitlab.secretspec.toml" ]
+              grep -q GITLAB_TOKEN "$devops/secrets/gitlab.secretspec.toml"
+              [ -f "$devops/secretspec.toml" ]
+              grep -q '\[project\]' "$devops/secretspec.toml"
+              grep -q '\[profiles.default\]' "$devops/secretspec.toml"
               jq -e '.harnesses == ["opencode","claude","flue"]' "$devops/agent.json" >/dev/null
               # devops does not stack flue — no service contract is emitted.
               [ ! -e "$devops/harness.json" ]
@@ -305,10 +319,18 @@
             [ -e "$root/etc/resolv.conf" ]
             [ -e "$root/etc/hosts" ]
             [ -e "$root/bin/opencode" ] || [ -e "$root/usr/bin/opencode" ]
+            [ -e "$root/lib/libsecretguard.so" ]
             touch "$out"
           '';
 
-          devops-root = checkRootEnterable "agent-devops" devopsRoot;
+          devops-root = pkgs.runCommand "check-agent-devops-root" {
+            root = devopsRoot;
+          } ''
+            set -euo pipefail
+            [ -x "$root/bin/bash" ]
+            [ -e "$root/lib/libsecretguard.so" ]
+            touch "$out"
+          '';
           gitlab-only-root = checkRootEnterable "agent-gitlab-only" gitlabOnlyRoot;
           github-skill-demo-root = checkRootEnterable "agent-github-skill-demo" ghSkillRoot;
 
@@ -327,6 +349,7 @@
               [ -f "$deepwriterOc/harness/opencode/opencode-kit-hooks.js" ]
               [ -f "$deepwriterOc/bin/kit-ssh-setup" ]
               [ -f "$deepwriterOc/secretspec.toml" ]
+              grep -q '\[project\]' "$deepwriterOc/secretspec.toml"
               [ -f "$deepwriterOc/runtime.json" ]
               [ -L "$deepwriterOc/packages" ] || [ -d "$deepwriterOc/packages" ]
               jq -e '.provider.deepseek' "$deepwriterOc/opencode.json" >/dev/null
@@ -412,8 +435,9 @@
             }
             ''
               set -euo pipefail
-              jq -e '.mode == "service"' "$flueAgent/harness.json" >/dev/null
+              jq -e '.mode == "service" and .privileged == false' "$flueAgent/harness.json" >/dev/null
               jq -e '.services.flue.command == ["flue-agent-server"]' "$flueAgent/services.json" >/dev/null
+              jq -e '.services.flue.privileged == false' "$flueAgent/services.json" >/dev/null
               jq -e '.services.flue.env == {
                 "CI_PROJECT_DIR":"/home/agent/workdir",
                 "FLUE_AGENT_MODULE":"/lib/node_modules/@slopkit/agency/src/agents/developer.ts",

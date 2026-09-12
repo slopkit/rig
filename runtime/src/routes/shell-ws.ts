@@ -1,4 +1,4 @@
-import { Elysia } from "elysia";
+import { Elysia, t } from "elysia";
 import type { RuntimeDeps } from "../app/deps.ts";
 import type { AttachWs } from "../handlers/attach-ws.ts";
 import {
@@ -11,6 +11,11 @@ import {
 /** Session shell PTY WebSocket route. */
 export function shellWsRoutes(deps: RuntimeDeps) {
   return new Elysia({ name: "shell-ws" }).ws("/v1/sessions/:id/shell/ws", {
+    query: t.Object({
+      access_token: t.Optional(t.String()),
+      token: t.Optional(t.String()),
+      raw_secrets: t.Optional(t.String()),
+    }),
     beforeHandle({ request, params, set }) {
       return authorizeShellUpgrade(request, params.id, deps.token, deps.store, set);
     },

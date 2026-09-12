@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { SessionRecord } from "./backends/types.ts";
 import { bwrapEnterArgs } from "./bwrap.ts";
+import { applySecretGuard } from "./secret-guard.ts";
 
 type McpServer = {
   command: string;
@@ -13,6 +14,7 @@ const pidsBySession = new Map<string, Set<number>>();
 
 export async function startSessionProcesses(
   session: SessionRecord,
+  opts: { env?: Record<string, string> } = {},
 ): Promise<void> {
   if (!session.fs) {
     throw new Error(`session ${session.id} has no filesystem`);
@@ -52,11 +54,20 @@ export async function startSessionProcesses(
       // Declared `env` goes through bwrap --setenv, not the host environment:
       // with --clearenv this is the only way the server sees its config, and
       // nothing else from the host leaks into it.
+      const merged = { ...(opts.env ?? {}), ...(server.env ?? {}) };
+      const guard = await applySecretGuard({
+        sessionId: session.id,
+        homeDir: session.fs.homeDir,
+        rootStorePath: session.fs.rootStorePath,
+        processId: `mcp:${name}`,
+        env: merged,
+      });
       const argv = bwrapEnterArgs({
         ...session.fs,
         command: [server.command, ...(server.args ?? [])],
         clearEnv: true,
-        ...(server.env ? { env: server.env } : {}),
+        env: guard.env,
+        extraArgs: guard.extraArgs,
       });
       const child = Bun.spawn(argv, {
         stdin: "ignore",

@@ -21,7 +21,13 @@
       env = { };
     };
 
-    secretspec = ./secretspec.toml;
+    secrets = {
+      GITHUB_TOKEN = {
+        description = "GitHub personal access token or fine-grained token";
+        required = true;
+        secret = true;
+      };
+    };
 
     sandbox = {
       network.allow = [
@@ -47,4 +53,6 @@
       fi
     '';
   };
+
+  agent.layers.secret-guard.privileged = [ "mcp:github" ];
 }

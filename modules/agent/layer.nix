@@ -63,9 +63,38 @@
       default = { };
     };
 
-    secretspec = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
-      default = null;
+    secrets = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          description = lib.mkOption {
+            type = lib.types.str;
+            description = "Human-readable purpose of this secret.";
+          };
+          required = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Required on the layer default profile.";
+          };
+          default = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Optional default value (non-secret config such as a host).";
+          };
+          secret = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "When secret-guard is stacked, fake this value in unprivileged processes. Layers should only set true when secret-guard is in layerModules.";
+          };
+        };
+      });
+      default = { };
+      description = "SecretSpec catalog for this layer. Materialize generates TOML for the SecretSpec SDK.";
+    };
+
+    privileged = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Privileged process ids. Only agent.layers.secret-guard.privileged is consumed. Other layers append with agent.layers.secret-guard.privileged = [ \"mcp:name\" ].";
     };
 
     sandbox = {

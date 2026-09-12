@@ -23,7 +23,18 @@
       };
     };
 
-    secretspec = ./secretspec.toml;
+    secrets = {
+      GITLAB_TOKEN = {
+        description = "GitLab personal access or project token";
+        required = true;
+        secret = true;
+      };
+      GITLAB_HOST = {
+        description = "GitLab host (e.g. gitlab.com)";
+        required = false;
+        default = "gitlab.com";
+      };
+    };
 
     sandbox = {
       network.allow = [
@@ -56,4 +67,6 @@
       fi
     '';
   };
+
+  agent.layers.secret-guard.privileged = [ "mcp:gitlab" ];
 }

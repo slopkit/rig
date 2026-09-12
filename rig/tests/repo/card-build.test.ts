@@ -1,7 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
 import {
   buildAgentCard,
   detailFromLayer,
@@ -25,7 +22,8 @@ function nixLayer(partial: Partial<NixLayer> & Pick<NixLayer, "name">): NixLayer
     skills: [],
     models: { default: null, providers: {} },
     mcp: {},
-    secretspec: null,
+    secrets: {},
+    privileged: [],
     sandbox: { networkAllow: [], networkDeny: [], fsWriteAllow: [], fsWriteDeny: [] },
     files: [],
     hooks: [],
@@ -64,27 +62,21 @@ DEEPSEEK_API_KEY = { description = "DeepSeek API key for local agents", required
     ]);
   });
 
-  test("falls back to layers/<name>/secretspec.toml when the nix path is missing", () => {
-    const root = join(tmpdir(), `rig-secrets-${process.pid}`);
-    mkdirSync(join(root, "layers", "deepseek"), { recursive: true });
-    writeFileSync(
-      join(root, "layers", "deepseek", "secretspec.toml"),
-      `DEEPSEEK_API_KEY = { description = "DeepSeek API token", required = true }\n`,
-    );
-    try {
-      const secrets = layerSecrets(
-        root,
-        nixLayer({
-          name: "deepseek",
-          secretspec: "/nix/store/missing-source/layers/deepseek/secretspec.toml",
-        }),
-      );
-      expect(secrets).toEqual([
-        { name: "DEEPSEEK_API_KEY", required: true, description: "DeepSeek API token" },
-      ]);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+  test("reads secrets from the Nix layer catalog", () => {
+    const secrets = layerSecrets("unused", nixLayer({
+      name: "deepseek",
+      secrets: {
+        DEEPSEEK_API_KEY: {
+          description: "DeepSeek API token",
+          required: true,
+          default: null,
+          secret: true,
+        },
+      },
+    }));
+    expect(secrets).toEqual([
+      { name: "DEEPSEEK_API_KEY", required: true, description: "DeepSeek API token" },
+    ]);
   });
 });
 

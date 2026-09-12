@@ -6,6 +6,7 @@ import {
   assertRequiredSecrets,
   formatMissingRequired,
   loadAgentSecretsSync,
+  loadSessionSecrets,
 } from "../../src/lib/session-secrets.ts";
 
 const FIXTURE = join(tmpdir(), `kit-session-secrets-${process.pid}`);
@@ -112,13 +113,14 @@ secrets = ["DEMO_TOKEN"]
     );
   });
 
-  test("deepseek layer secretspec does not mention the governor 401", () => {
-    const spec = readFileSync(
-      join(import.meta.dir, "../../../layers/deepseek/secretspec.toml"),
+  test("deepseek layer secret description does not mention the governor 401", () => {
+    const layer = readFileSync(
+      join(import.meta.dir, "../../../layers/deepseek/default.nix"),
       "utf8",
     );
-    expect(spec).not.toContain("governor");
-    expect(spec).not.toContain("Authentication Fails");
+    expect(layer).not.toContain("governor");
+    expect(layer).not.toContain("Authentication Fails");
+    expect(layer).toContain("DEEPSEEK_API_KEY");
   });
 
   test("falls back to secretspec env provider", () => {
@@ -142,5 +144,26 @@ secrets = ["DEMO_TOKEN"]
       missingRequired: [],
       hints: {},
     });
+  });
+
+  test("loadSessionSecrets prefers session home secretspec.toml", () => {
+    mkdirSync(join(FIXTURE, "home"), { recursive: true });
+    writeFileSync(
+      join(FIXTURE, "home", "secretspec.toml"),
+      `
+[project]
+name = "home"
+revision = "1.0"
+
+[profiles.default]
+HOME_TOKEN = { description = "from home", required = true }
+
+[profiles.development]
+HOME_TOKEN = { description = "from home", required = false, default = "" }
+`,
+    );
+    writeFileSync(join(FIXTURE, ".env"), "HOME_TOKEN=from-home\n");
+    const loaded = loadSessionSecrets(FIXTURE, "missing-agent", join(FIXTURE, "home"));
+    expect(loaded.values.HOME_TOKEN).toBe("from-home");
   });
 });

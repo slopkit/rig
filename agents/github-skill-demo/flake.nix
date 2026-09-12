@@ -13,6 +13,7 @@
       forAllSystems = nixpkgs.lib.genAttrs systems;
       layerModules = [
         (import ../../layers/base/default.nix)
+        (import ../../layers/secret-guard/default.nix)
         (import ../../layers/github-skill/default.nix)
       ];
       agentModule = import ./default.nix;
@@ -29,7 +30,7 @@
       kitAgent = {
         name = "github-skill-demo";
         description = "Demonstrates Nix-fetched GitHub skills with rev + sha256 pin.";
-        stack = [ "github-skill" ];
+        stack = [ "secret-guard" "github-skill" ];
       };
 
       packages = forAllSystems (system:

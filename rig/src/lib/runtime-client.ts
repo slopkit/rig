@@ -236,10 +236,18 @@ export class RuntimeClient {
   }
 
   /** Open attach WebSocket URL for a session. */
-  attachWsUrl(sessionId: string, websocketPath: string): string {
+  attachWsUrl(
+    sessionId: string,
+    websocketPath: string,
+    extraQuery: Record<string, string> = {},
+  ): string {
     const base = this.opts.baseUrl.replace(/^http/i, "ws").replace(/\/$/, "");
     const path = websocketPath.startsWith("/") ? websocketPath : `/${websocketPath}`;
-    return `${base}${path}?access_token=${encodeURIComponent(this.opts.token)}`;
+    const query = new URLSearchParams({
+      access_token: this.opts.token,
+      ...extraQuery,
+    });
+    return `${base}${path}?${query.toString()}`;
   }
 
   async acp(idOrName: string, rpc: unknown): Promise<unknown> {

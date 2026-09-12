@@ -142,6 +142,8 @@ export function bwrapEnterArgs(opts: {
   unsharePid?: boolean;
   /** Kill the sandbox when the supervisor exits, instead of orphaning it. */
   dieWithParent?: boolean;
+  /** Extra bwrap args inserted before the command (secret-guard socket bind). */
+  extraArgs?: string[];
 }): string[] {
   const bwrap = resolveBwrap();
   const clearEnv = (opts.clearEnv ?? true) && !bwrapKeepHostEnv();
@@ -221,6 +223,7 @@ export function bwrapEnterArgs(opts: {
       key,
       value,
     ]),
+    ...(opts.extraArgs ?? []),
     ...overlay,
     ...command,
   ];

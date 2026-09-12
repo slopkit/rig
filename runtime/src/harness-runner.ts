@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bwrapEnterArgs } from "./bwrap.ts";
+import { applySecretGuard } from "./secret-guard.ts";
 import type { SessionRecord } from "./backends/types.ts";
 import { runtimeLog } from "./log.ts";
 import {
@@ -67,6 +68,17 @@ export function readHarnessJson(homeDir: string): HarnessJson {
     throw new Error("harness.json: run must be a string array");
   }
   return { run: parsed.run };
+}
+
+export function harnessProcessId(
+  harness: HarnessJson,
+  command: string[],
+): string {
+  if (harness.mode === "service") return `harness:${harness.service ?? "flue"}`;
+  const joined = command.join(" ");
+  if (/\bclaude\b/.test(joined)) return "harness:claude";
+  if (/\bopencode\b/.test(joined)) return "harness:opencode";
+  return "harness:run";
 }
 
 /** Role from a bare agent name or image ref (`repo…/agency-scaffolder:latest`). */
@@ -444,16 +456,25 @@ export async function runSessionHarness(
   const mrEnv = agencyMrEnvFromWork(
     work?.event !== undefined ? { event: work.event } : session.work,
   );
-  const argv = bwrapEnterArgs({
-    ...session.fs,
-    command,
-    clearEnv: true,
+  const processId = harnessProcessId(harness, command);
+  const guard = await applySecretGuard({
+    sessionId: session.id,
+    homeDir: session.fs.homeDir,
+    rootStorePath: session.fs.rootStorePath,
+    processId,
     env: {
       ...secrets,
       ...mrEnv,
       CI_PROJECT_DIR: "/home/agent/workdir",
       CI_API_V4_URL: `https://${secrets.GITLAB_HOST || "gitlab.techtailors.net"}/api/v4`,
     },
+  });
+  const argv = bwrapEnterArgs({
+    ...session.fs,
+    command,
+    clearEnv: true,
+    env: guard.env,
+    extraArgs: guard.extraArgs,
   });
   const started = Date.now();
   const spawned = await (deps.spawn ?? defaultSpawnHarness)(argv, {

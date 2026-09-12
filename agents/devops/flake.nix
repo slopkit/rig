@@ -13,6 +13,7 @@
       forAllSystems = nixpkgs.lib.genAttrs systems;
       layerModules = [
         (import ../../layers/base/default.nix)
+        (import ../../layers/secret-guard/default.nix)
         (import ../../layers/git/default.nix)
         (import ../../layers/gitlab/default.nix)
         (import ../../layers/github/default.nix)
@@ -31,7 +32,7 @@
       kitAgent = {
         name = "devops";
         description = "Cross-forge devops agent: GitLab and GitHub skills, MCP, and secrets.";
-        stack = [ "gitlab" "github" ];
+        stack = [ "secret-guard" "gitlab" "github" ];
       };
 
       packages = forAllSystems (system:

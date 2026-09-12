@@ -33,6 +33,13 @@ export type NixModels = {
   providers: Record<string, NixModelProvider>;
 };
 
+export type NixSecret = {
+  description: string;
+  required: boolean;
+  default: string | null;
+  secret: boolean;
+};
+
 export type NixMcpServer = {
   command: string;
   args: string[];
@@ -70,7 +77,8 @@ export type NixLayer = {
   skills: NixSkill[];
   models: NixModels;
   mcp: Record<string, NixMcpServer>;
-  secretspec: string | null;
+  secrets: Record<string, NixSecret>;
+  privileged: string[];
   sandbox: NixSandbox;
   files: NixFile[];
   hooks: NixHook[];
@@ -86,6 +94,11 @@ export type NixAgent = {
   stack: string[];
   skills?: NixSkill[];
   harnesses?: string[];
+  secretGuard?: {
+    enabled: boolean;
+    protect: string[];
+    privileged: string[];
+  };
   layers: Record<string, NixLayer>;
 };
 

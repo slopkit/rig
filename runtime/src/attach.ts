@@ -10,10 +10,11 @@
  * - fallback shell `/bin/bash` with host PATH
  */
 import { join } from "node:path";
-import { loadAgentSecretsSync } from "../../rig/src/lib/session-secrets.ts";
+import { loadSessionSecrets } from "../../rig/src/lib/session-secrets.ts";
 import type { SessionRecord } from "./backends/types.ts";
 import { parseAttachResize, type AttachResize } from "./attach-resize.ts";
 import { bwrapEnterArgs } from "./bwrap.ts";
+import { applySecretGuard } from "./secret-guard.ts";
 import { bytesToUtf8 } from "./bytes.ts";
 import { getSessionLogStore } from "./session-logs.ts";
 import { sessionHasAgentProcess, writeAgentStdin } from "./session-services.ts";
@@ -291,6 +292,7 @@ export async function openShellPty(
   ws: WsLike,
   session: SessionRecord,
   workspaceRoot = process.cwd(),
+  rawSecrets = false,
 ): Promise<void> {
   if (
     session.status === "stopped" ||
@@ -319,7 +321,11 @@ export async function openShellPty(
   const shellArgs = [shell, "--noprofile", "--norc", "-i"];
   let secretEnv: Record<string, string> = {};
   try {
-    secretEnv = loadAgentSecretsSync(workspaceRoot, session.agent).values;
+    secretEnv = loadSessionSecrets(
+      workspaceRoot,
+      session.agent,
+      session.fs?.homeDir,
+    ).values;
   } catch {
     secretEnv = {};
   }
@@ -338,6 +344,29 @@ export async function openShellPty(
     ...(pathEnv ? { PATH: pathEnv } : {}),
     ...secretEnv,
   };
+  const bwrapEnv = {
+    SHELL: shell,
+    PS1: "rig> ",
+    RIG_SESSION_ID: session.id,
+    RIG_SESSION_NAME: session.name ?? "",
+    RIG_AGENT: session.agent,
+    KIT_SESSION_ID: session.id,
+    KIT_SESSION_NAME: session.name ?? "",
+    KIT_AGENT: session.agent,
+    PAGER: "cat",
+    GIT_PAGER: "cat",
+    ...secretEnv,
+  };
+  const guard = session.fs
+    ? await applySecretGuard({
+        sessionId: session.id,
+        homeDir: session.fs.homeDir,
+        rootStorePath: session.fs.rootStorePath,
+        processId: "shell",
+        env: bwrapEnv,
+        raw: rawSecrets,
+      })
+    : { env: bwrapEnv, extraArgs: [] as string[] };
 
   const command = session.fs
     ? bwrapEnterArgs({
@@ -346,19 +375,8 @@ export async function openShellPty(
         workdirHostPath: session.fs.workdirHostPath,
         command: shellArgs,
         clearEnv: true,
-        env: {
-          SHELL: shell,
-          PS1: "rig> ",
-          RIG_SESSION_ID: session.id,
-          RIG_SESSION_NAME: session.name ?? "",
-          RIG_AGENT: session.agent,
-          KIT_SESSION_ID: session.id,
-          KIT_SESSION_NAME: session.name ?? "",
-          KIT_AGENT: session.agent,
-          PAGER: "cat",
-          GIT_PAGER: "cat",
-          ...secretEnv,
-        },
+        env: guard.env,
+        extraArgs: guard.extraArgs,
       })
     : shellArgs;
 

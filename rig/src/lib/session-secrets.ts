@@ -107,7 +107,23 @@ export function requiredSecretNames(path: string): string[] {
 export function loadAgentSecretsSync(repoRoot: string, agent: string): AgentSecrets {
   const path = agentSecretspecPath(repoRoot, agent);
   if (!existsSync(path)) return emptySecrets();
+  return loadSecretsFromManifest(path, repoRoot);
+}
 
+/** Session home `secretspec.toml` (pulled agents) wins over the workspace agent file. */
+export function loadSessionSecrets(
+  repoRoot: string,
+  agent: string,
+  homeDir?: string,
+): AgentSecrets {
+  if (homeDir) {
+    const home = join(homeDir, "secretspec.toml");
+    if (existsSync(home)) return loadSecretsFromManifest(home, repoRoot);
+  }
+  return loadAgentSecretsSync(repoRoot, agent);
+}
+
+function loadSecretsFromManifest(path: string, repoRoot: string): AgentSecrets {
   const dotenv = loadValues(path, dotenvProvider(repoRoot));
   let values = dotenv.values;
   let missing = dotenv.missing;
