@@ -44,3 +44,15 @@ describe("deploy.nix preview isolation", () => {
     expect(nix).toContain("privileged = true");
   });
 });
+
+describe("slopkit-agency skill", () => {
+  test("asks local vs dispatch vs execute without the skill", () => {
+    const skill = read(".cursor/skills/slopkit-agency/SKILL.md");
+    expect(skill).toContain("name: slopkit-agency");
+    expect(skill).toContain("Keep in Cursor");
+    expect(skill).toContain("Dispatch to Rig");
+    expect(skill).toContain("Execute without the Agency skill");
+    expect(skill).not.toContain("mr_set_status");
+    expect(skill).not.toContain("disable-model-invocation: true");
+  });
+});
