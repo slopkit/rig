@@ -66,6 +66,34 @@ export type NixHook = {
   command: string;
 };
 
+export type NixTriggerProvider = {
+  id: string;
+  auth: {
+    env: string;
+    header: string | null;
+    hmac: {
+      header: string;
+      algorithm: string;
+      prefix: string;
+      message: string;
+    } | null;
+  };
+  routes: { path: string }[];
+  kinds: Record<string, {
+    match: { headers: Record<string, string | string[]>; payload: Record<string, string | string[]> };
+    dedup: { header: string | null; payload: string | null };
+    respond: { contentType: string; body: string } | null;
+  }>;
+};
+
+export type NixTrigger = {
+  name: string;
+  provider: string;
+  kind: string;
+  prompt: string | null;
+  handler: string | null;
+};
+
 export type NixLayer = {
   name: string;
   description: string;
@@ -82,6 +110,8 @@ export type NixLayer = {
   sandbox: NixSandbox;
   files: NixFile[];
   hooks: NixHook[];
+  triggerProvider: NixTriggerProvider | null;
+  triggers: Record<string, NixTrigger>;
   dir: string;
 };
 
@@ -100,6 +130,10 @@ export type NixAgent = {
     privileged: string[];
   };
   layers: Record<string, NixLayer>;
+  /** Collected trigger providers keyed by id (agent mode only). */
+  triggerProviders?: Record<string, NixTriggerProvider>;
+  /** Collected triggers in stack-then-agent order (agent mode only). */
+  triggers?: NixTrigger[];
 };
 
 export type NixCatalog = {

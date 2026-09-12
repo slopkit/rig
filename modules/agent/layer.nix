@@ -155,6 +155,18 @@
       description = "Portable hooks; each harness module maps these into vendor config.";
     };
 
+    triggerProvider = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule (import ./trigger-provider.nix));
+      default = null;
+      description = "Vendor webhook ingress: auth, kinds, routes. Null if this layer is not a provider.";
+    };
+
+    triggers = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule (import ./trigger.nix));
+      default = { };
+      description = "Triggers this layer contributes. Later stack entries win on the same name.";
+    };
+
     packages = lib.mkOption {
       type = lib.types.listOf lib.types.package;
       default = [ ];

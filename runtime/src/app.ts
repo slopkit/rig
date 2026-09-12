@@ -1,6 +1,6 @@
 import { Elysia } from "elysia";
 import { SessionStore } from "./sessions.ts";
-import { createAcpBridge, setAcpBridge } from "./acp.ts";
+import { createAcpBridge, setAcpBridge, type RunHarnessFn } from "./acp.ts";
 import type { RuntimeDeps } from "./app/deps.ts";
 import { registerRoutes } from "./routes/index.ts";
 import {
@@ -26,6 +26,9 @@ export function createRuntimeApp(opts?: {
   acp?: ReturnType<typeof createAcpBridge>;
   logs?: SessionLogStore;
   procRoot?: string;
+  agentHomeFor?: (agent: string) => string | null;
+  agentSecrets?: (agent: string, home: string) => Record<string, string>;
+  triggerRunHarness?: RunHarnessFn;
 }): Elysia {
   // Prefer the process singletons unless the caller injects replacements (tests).
   const logs = opts?.logs ?? defaultDeps.logs;
@@ -40,6 +43,9 @@ export function createRuntimeApp(opts?: {
     logs,
     acp,
     procRoot: opts?.procRoot,
+    agentHomeFor: opts?.agentHomeFor,
+    agentSecrets: opts?.agentSecrets,
+    triggerRunHarness: opts?.triggerRunHarness,
   };
 
   return new Elysia({

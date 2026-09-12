@@ -96,7 +96,7 @@ Canonical copy for agents: **`AGENTS.md`** at repo root.
 
 ### Capabilities
 
-`depends`, `skills`, `packages`, `mcp`, `secrets`/`secretspec`, `env`, `files`, `sandbox`, `services`, `processes`, `hooks`, `module`.
+`depends`, `skills`, `packages`, `mcp`, `secrets`/`secretspec`, `env`, `files`, `sandbox`, `services`, `processes`, `hooks`, `triggers`, `triggerProvider`, `module`.
 
 ### Skills
 

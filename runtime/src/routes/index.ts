@@ -6,6 +6,7 @@ import { attachWsRoutes } from "./attach-ws.ts";
 import { logsWsRoutes } from "./logs-ws.ts";
 import { shellWsRoutes } from "./shell-ws.ts";
 import { webRoutes } from "./web.ts";
+import { webhookRoutes } from "./webhooks.ts";
 
 /** Compose all HTTP + WebSocket route modules. */
 export function registerRoutes(deps: RuntimeDeps) {
@@ -15,5 +16,6 @@ export function registerRoutes(deps: RuntimeDeps) {
     .use(attachWsRoutes(deps))
     .use(shellWsRoutes(deps))
     .use(logsWsRoutes(deps))
-    .use(sessionRoutes(deps));
+    .use(sessionRoutes(deps))
+    .use(webhookRoutes(deps));
 }

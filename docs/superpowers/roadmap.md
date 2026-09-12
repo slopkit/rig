@@ -88,7 +88,7 @@ There is **no** stock kubelet “Firecracker module.” Integration options (pic
 - [ ] Multi-tenant supervisor fleet / autoscaling workers.
 - [ ] Session search, retention policies, audit export.
 - [ ] **Audit log** — append-only session/tool/access audit (roadmap; not v1).
-- [ ] Webhook ingress packs as installable layers (GitLab notes, Slack, Linear) — productized.
+- [x] Webhook ingress as installable layers — see [`specs/2026-09-12-layer-triggers-design.md`](./specs/2026-09-12-layer-triggers-design.md).
 - [ ] **TTY ↔ web harness fallback** — if only web is up, TTY attach shows URL; if only TTY is up, web UI shows web shell.
 
 ## Protocols & clients

@@ -8,6 +8,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { SecretSpec } from "secretspec";
+import { parse as parseToml } from "smol-toml";
 
 export type AgentSecrets = {
   values: Record<string, string>;
@@ -70,24 +71,36 @@ function resolveExtendPath(fromManifest: string, rel: string): string {
   return asFile;
 }
 
+type ManifestToml = {
+  project?: { extends?: unknown };
+  profiles?: Record<string, Record<string, unknown>>;
+};
+
+function readManifest(path: string): ManifestToml | null {
+  if (!existsSync(path)) return null;
+  try {
+    return parseToml(readFileSync(path, "utf8")) as ManifestToml;
+  } catch {
+    return null;
+  }
+}
+
+function manifestExtends(manifest: ManifestToml): string[] {
+  const value = manifest.project?.extends;
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
+}
+
 /** `profiles.default` descriptions, walking `extends` so layer copy wins. */
 export function secretDescriptionsFromManifest(path: string): Record<string, string> {
-  if (!existsSync(path)) return {};
-  const text = readFileSync(path, "utf8");
+  const manifest = readManifest(path);
+  if (!manifest) return {};
   const out: Record<string, string> = {};
-  const extendsBlock = text.match(/extends\s*=\s*\[([^\]]*)\]/s);
-  if (extendsBlock) {
-    for (const m of extendsBlock[1].matchAll(/"([^"]+)"/g)) {
-      Object.assign(out, secretDescriptionsFromManifest(resolveExtendPath(path, m[1])));
-    }
+  for (const rel of manifestExtends(manifest)) {
+    Object.assign(out, secretDescriptionsFromManifest(resolveExtendPath(path, rel)));
   }
-  const section = text.match(/\[profiles\.default\]([\s\S]*?)(?=\n\[|$)/);
-  if (!section) return out;
-  for (const line of section[1].split("\n")) {
-    const m = line.match(/^([A-Z][A-Z0-9_]*)\s*=\s*\{([^}]*)\}/);
-    if (!m) continue;
-    const desc = m[2].match(/description\s*=\s*"([^"]*)"/);
-    if (desc?.[1]) out[m[1]] = desc[1];
+  for (const [name, decl] of Object.entries(manifest.profiles?.default ?? {})) {
+    const description = (decl as { description?: unknown } | null)?.description;
+    if (typeof description === "string" && description) out[name] = description;
   }
   return out;
 }
@@ -104,10 +117,36 @@ export function requiredSecretNames(path: string): string[] {
   return report.secrets.filter((s) => s.required).map((s) => s.name).sort();
 }
 
-export function loadAgentSecretsSync(repoRoot: string, agent: string): AgentSecrets {
-  const path = agentSecretspecPath(repoRoot, agent);
+/**
+ * Load every secret declared by one manifest (and its `extends` chain).
+ *
+ * `dotenvRoot` only picks the `.env` file for the dotenv provider; the manifest
+ * itself may live anywhere, including a read-only Nix store path (that is how
+ * the supervisor resolves webhook secrets for a pulled agent).
+ */
+export function loadSecretsFromManifest(
+  path: string,
+  dotenvRoot = process.cwd(),
+): AgentSecrets {
   if (!existsSync(path)) return emptySecrets();
-  return loadSecretsFromManifest(path, repoRoot);
+
+  const dotenv = loadValues(path, dotenvProvider(dotenvRoot));
+  let values = dotenv.values;
+  let missing = dotenv.missing;
+  if (missing.length > 0) {
+    const fromEnv = loadValues(path, "env");
+    values = { ...fromEnv.values, ...dotenv.values };
+    missing = dotenv.missing.filter((name) => !values[name]);
+  }
+
+  const required = requiredSecretNames(path);
+  const missingRequired = required.filter((name) => !values[name]);
+  const descriptions = secretDescriptionsFromManifest(path);
+  const hints: Record<string, string> = {};
+  for (const name of missingRequired) {
+    if (descriptions[name]) hints[name] = descriptions[name];
+  }
+  return { values, missing, missingRequired, hints };
 }
 
 /** Merge manifests in order: later sources win per name, earlier ones fill gaps. */
@@ -157,24 +196,8 @@ export function loadSessionSecrets(
   return parts.length === 0 ? emptySecrets() : mergeSecrets(parts);
 }
 
-function loadSecretsFromManifest(path: string, repoRoot: string): AgentSecrets {
-  const dotenv = loadValues(path, dotenvProvider(repoRoot));
-  let values = dotenv.values;
-  let missing = dotenv.missing;
-  if (missing.length > 0) {
-    const fromEnv = loadValues(path, "env");
-    values = { ...fromEnv.values, ...dotenv.values };
-    missing = dotenv.missing.filter((name) => !values[name]);
-  }
-
-  const required = requiredSecretNames(path);
-  const missingRequired = required.filter((name) => !values[name]);
-  const descriptions = secretDescriptionsFromManifest(path);
-  const hints: Record<string, string> = {};
-  for (const name of missingRequired) {
-    if (descriptions[name]) hints[name] = descriptions[name];
-  }
-  return { values, missing, missingRequired, hints };
+export function loadAgentSecretsSync(repoRoot: string, agent: string): AgentSecrets {
+  return loadSecretsFromManifest(agentSecretspecPath(repoRoot, agent), repoRoot);
 }
 
 export async function loadAgentSecrets(

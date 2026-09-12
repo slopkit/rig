@@ -31,7 +31,9 @@
       checks = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          engine = import ./lib.nix { inherit pkgs; lib = pkgs.lib; };
+          lib = pkgs.lib;
+          engine = import ./lib.nix { inherit pkgs lib; };
+          optionsModule = import ./options.nix { inherit lib; };
           # Minimal smoke: options module evaluates empty agent.
           smoke = engine.evalKit {
             layerModules = [ ];
@@ -52,11 +54,377 @@
               agent.stack = [ ];
             });
           };
+          triggerLayerModule = { ... }: {
+            agent.layers.trigger-smoke = {
+              enable = true;
+              triggerProvider = {
+                id = "smoke";
+                auth = {
+                  env = "SMOKE_SIGNING_SECRET";
+                  hmac = {
+                    header = "x-smoke-signature";
+                    prefix = "v0=";
+                  };
+                };
+                routes = [ { path = "webhooks/smoke"; } ];
+                kinds.app_mention = {
+                  match.payload.type = "app_mention";
+                };
+              };
+              triggers.eyes = {
+                provider = "smoke";
+                kind = "app_mention";
+                handler = ./fixtures/trigger-handler.ts;
+              };
+            };
+          };
+          triggerAgentModule = { ... }: {
+            agent.name = "trigger-smoke";
+            agent.stack = [ "trigger-smoke" ];
+            agent.layers.trigger-smoke.enable = true;
+            agent.triggers.mention = {
+              provider = "smoke";
+              kind = "app_mention";
+              prompt = ./fixtures/trigger-prompt.md;
+            };
+          };
+          # Read trigger options so submodule assertions (auth, prompt/handler, id) run.
+          triggerEvaled = lib.evalModules {
+            modules = [ optionsModule triggerLayerModule triggerAgentModule ];
+            specialArgs = { inherit pkgs; };
+          };
+          triggerLayer = triggerEvaled.config.agent.layers."trigger-smoke";
+          triggerProvider = triggerLayer.triggerProvider;
+
+          rejectNoAuth = builtins.tryEval (
+            let
+              evaled = lib.evalModules {
+                modules = [
+                  optionsModule
+                  ({ ... }: {
+                    agent.layers.bad = {
+                      enable = true;
+                      triggerProvider = {
+                        id = "bad";
+                        auth.env = "X";
+                      };
+                    };
+                  })
+                ];
+                specialArgs = { inherit pkgs; };
+              };
+            in
+            evaled.config.agent.layers.bad.triggerProvider._validated
+          );
+
+          rejectNoPromptHandler = builtins.tryEval (
+            let
+              evaled = lib.evalModules {
+                modules = [
+                  optionsModule
+                  ({ ... }: {
+                    agent.layers.bad = {
+                      enable = true;
+                      triggers.t = {
+                        provider = "x";
+                        kind = "y";
+                      };
+                    };
+                  })
+                ];
+                specialArgs = { inherit pkgs; };
+              };
+            in
+            evaled.config.agent.layers.bad.triggers.t._validated
+          );
+
+          # Task 2: collect + materialize trigger catalogs.
+          triggersCatalogModules = [
+            ({ ... }: {
+              agent.layers.p = {
+                enable = true;
+                secrets.FIXTURE_SIGNING_SECRET = {
+                  description = "fixture webhook signing secret";
+                  required = true;
+                  secret = true;
+                };
+                triggerProvider = {
+                  id = "slack";
+                  auth = {
+                    env = "SLACK_SIGNING_SECRET";
+                    hmac = { header = "x-slack-signature"; };
+                  };
+                  routes = [{ path = "webhooks/slack"; }];
+                  kinds.app_mention = {
+                    match.payload."event.type" = "app_mention";
+                  };
+                  # Header-only kind: the export must keep the bare header name.
+                  kinds.retry = {
+                    match.headers."x-slack-retry-num" = "1";
+                  };
+                };
+              };
+            })
+            ({ ... }: {
+              agent.layers.b = {
+                enable = true;
+                depends = [ "p" ];
+                triggers.eyes = {
+                  provider = "slack";
+                  kind = "app_mention";
+                  handler = builtins.toFile "eyes.ts" "export {}\n";
+                };
+              };
+            })
+          ];
+          triggersCatalogAgent = { ... }: {
+            agent.name = "trig";
+            agent.stack = [ "p" "b" ];
+            agent.layers.p.enable = true;
+            agent.layers.b.enable = true;
+            agent.triggers.mention = {
+              provider = "slack";
+              kind = "app_mention";
+              prompt = builtins.toFile "mention.md" "hi {{payload.event.text}}";
+            };
+          };
+          triggersCatalogMat = engine.materializeAgent {
+            layerModules = triggersCatalogModules;
+            agentModule = triggersCatalogAgent;
+          };
+          triggersCatalogEval = engine.evalKit {
+            layerModules = triggersCatalogModules;
+            agentModules = [ triggersCatalogAgent ];
+            mode = "agent";
+          };
+          triggersCatalogEvalJson = pkgs.writeText "triggers-catalog-eval.json"
+            (builtins.toJSON triggersCatalogEval);
+
+          # Unknown provider/kind must fail evalKit.
+          triggersUnknownKind = builtins.tryEval (
+            engine.evalKit {
+              layerModules = [
+                ({ ... }: {
+                  agent.layers.p = {
+                    enable = true;
+                    triggerProvider = {
+                      id = "slack";
+                      auth = {
+                        env = "SLACK_SIGNING_SECRET";
+                        hmac = { header = "x-slack-signature"; };
+                      };
+                      routes = [{ path = "webhooks/slack"; }];
+                      kinds.app_mention = { };
+                    };
+                  };
+                })
+              ];
+              agentModules = [
+                ({ ... }: {
+                  agent.name = "bad";
+                  agent.stack = [ "p" ];
+                  agent.layers.p.enable = true;
+                  agent.triggers.mention = {
+                    provider = "slack";
+                    kind = "nope";
+                    prompt = builtins.toFile "mention.md" "hi";
+                  };
+                })
+              ];
+              mode = "agent";
+            }
+          );
+
+          # Duplicate provider routes on the same agent must fail evalKit.
+          triggersDupRoutes = builtins.tryEval (
+            engine.evalKit {
+              layerModules = [
+                ({ ... }: {
+                  agent.layers.p1 = {
+                    enable = true;
+                    triggerProvider = {
+                      id = "slack";
+                      auth = {
+                        env = "SLACK_SIGNING_SECRET";
+                        hmac = { header = "x-slack-signature"; };
+                      };
+                      routes = [{ path = "webhooks/slack"; }];
+                      kinds.app_mention = { };
+                    };
+                  };
+                })
+                ({ ... }: {
+                  agent.layers.p2 = {
+                    enable = true;
+                    triggerProvider = {
+                      id = "gitlab";
+                      auth = {
+                        env = "GITLAB_TOKEN";
+                        header = "x-gitlab-token";
+                      };
+                      routes = [{ path = "webhooks/slack"; }];
+                      kinds.merge_request = { };
+                    };
+                  };
+                })
+              ];
+              agentModules = [
+                ({ ... }: {
+                  agent.name = "dup";
+                  agent.stack = [ "p1" "p2" ];
+                  agent.layers.p1.enable = true;
+                  agent.layers.p2.enable = true;
+                })
+              ];
+              mode = "agent";
+            }
+          );
+
+          # A provider with neither auth.header nor auth.hmac must fail evalKit,
+          # not just a direct read of the submodule `_validated` option.
+          triggersOpenAuth = builtins.tryEval (
+            engine.evalKit {
+              layerModules = [
+                ({ ... }: {
+                  agent.layers.p = {
+                    enable = true;
+                    triggerProvider = {
+                      id = "open";
+                      auth.env = "X";
+                      routes = [{ path = "webhooks/open"; }];
+                      kinds.any = { };
+                    };
+                  };
+                })
+              ];
+              agentModules = [
+                ({ ... }: {
+                  agent.name = "open";
+                  agent.stack = [ "p" ];
+                  agent.layers.p.enable = true;
+                })
+              ];
+              mode = "agent";
+            }
+          );
+
+          # files."triggers/..." collision must fail evalKit.
+          triggersFilesCollision = builtins.tryEval (
+            engine.evalKit {
+              layerModules = [
+                ({ ... }: {
+                  agent.layers.p = {
+                    enable = true;
+                    files."triggers/foo.md".source = builtins.toFile "foo.md" "x";
+                  };
+                })
+              ];
+              agentModules = [
+                ({ ... }: {
+                  agent.name = "coll";
+                  agent.stack = [ "p" ];
+                  agent.layers.p.enable = true;
+                })
+              ];
+              mode = "agent";
+            }
+          );
         in
         {
           eval-empty = pkgs.runCommand "kit-engine-eval-empty" { } ''
             echo ${smoke.name} > "$out"
           '';
+          eval-triggers-options = pkgs.runCommand "kit-engine-eval-triggers-options" { } ''
+            set -euo pipefail
+            test "${triggerProvider.id}" = "smoke"
+            test "${triggerProvider.auth.hmac.algorithm}" = "sha256"
+            test "${triggerProvider.auth.hmac.message}" = "{{body}}"
+            test "${lib.boolToString triggerProvider._validated}" = "true"
+            test "${lib.boolToString triggerLayer.triggers.eyes._validated}" = "true"
+            test -n "${toString triggerLayer.triggers.eyes.handler}"
+            test "${lib.boolToString triggerEvaled.config.agent.triggers.mention._validated}" = "true"
+            test -n "${toString triggerEvaled.config.agent.triggers.mention.prompt}"
+            ${lib.optionalString rejectNoAuth.success ''
+              echo "expected triggerProvider without header/hmac to fail" >&2
+              exit 1
+            ''}
+            ${lib.optionalString rejectNoPromptHandler.success ''
+              echo "expected trigger without prompt/handler to fail" >&2
+              exit 1
+            ''}
+            echo trigger-smoke > "$out"
+          '';
+          triggers-catalog = pkgs.runCommand "kit-engine-triggers-catalog"
+            {
+              inherit triggersCatalogMat triggersCatalogEvalJson;
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+            }
+            ''
+              set -euo pipefail
+              # trigger-providers.json: keyed wrapper, no secret values.
+              jq -e '.providers.slack.auth.env == "SLACK_SIGNING_SECRET"' "$triggersCatalogMat/trigger-providers.json" >/dev/null
+              jq -e '(.providers.slack.auth | has("value")) | not' "$triggersCatalogMat/trigger-providers.json" >/dev/null
+              jq -e '.providers.slack.routes[0].path == "webhooks/slack"' "$triggersCatalogMat/trigger-providers.json" >/dev/null
+              # match is flat: `payload.<json path>` and bare header names.
+              jq -e '.providers.slack.kinds.app_mention.match."payload.event.type" == "app_mention"' "$triggersCatalogMat/trigger-providers.json" >/dev/null
+              jq -e '.providers.slack.kinds.app_mention.match | has("payload") | not' "$triggersCatalogMat/trigger-providers.json" >/dev/null
+              jq -e '.providers.slack.kinds.retry.match."x-slack-retry-num" == "1"' "$triggersCatalogMat/trigger-providers.json" >/dev/null
+              # triggers.json: list wrapper with relative paths.
+              jq -e '.triggers | length == 2' "$triggersCatalogMat/triggers.json" >/dev/null
+              eyesHandler=$(jq -r '.triggers[] | select(.name=="eyes") | .handler' "$triggersCatalogMat/triggers.json")
+              test -n "$eyesHandler"
+              test -f "$triggersCatalogMat/$eyesHandler"
+              eyesKind=$(jq -r '.triggers[] | select(.name=="eyes") | .kind' "$triggersCatalogMat/triggers.json")
+              test "$eyesKind" = "app_mention"
+              mentionPrompt=$(jq -r '.triggers[] | select(.name=="mention") | .prompt' "$triggersCatalogMat/triggers.json")
+              test -n "$mentionPrompt"
+              test -f "$triggersCatalogMat/$mentionPrompt"
+              # Prompt file keeps raw Mustache (not rendered at build time).
+              grep -q '{{payload.event.text}}' "$triggersCatalogMat/$mentionPrompt"
+              # Handler copied as .ts even if source was .mjs.
+              [[ "$eyesHandler" == triggers/handlers/eyes.ts ]]
+              [[ "$mentionPrompt" == triggers/prompts/mention.md ]]
+              # evalKit export carries collected providers and triggers.
+              jq -e '.triggerProviders.slack.auth.env == "SLACK_SIGNING_SECRET"' "$triggersCatalogEvalJson" >/dev/null
+              jq -e '.triggers | length == 2' "$triggersCatalogEvalJson" >/dev/null
+              # secretspec.toml is a manifest the SDK can load: `extends` under
+              # [project], plus a profiles table (declarations come from layers).
+              python3 - "$triggersCatalogMat" <<'PY'
+              import sys, tomllib
+              from pathlib import Path
+              root = Path(sys.argv[1])
+              spec = tomllib.loads((root / "secretspec.toml").read_text())
+              assert spec["project"]["name"] == "agent-trig", spec
+              extends = spec["project"]["extends"]
+              assert extends == ["./secrets/p.secretspec.toml"], spec
+              assert "profiles" in spec, spec
+              for rel in extends:
+                  layer = tomllib.loads((root / rel).read_text())
+                  assert "FIXTURE_SIGNING_SECRET" in layer["profiles"]["default"], layer
+              PY
+              touch "$out"
+            '';
+          triggers-unknown-kind = pkgs.runCommand "kit-engine-triggers-unknown-kind" { }
+            ''
+              set -euo pipefail
+              ${lib.optionalString triggersUnknownKind.success ''
+                echo "expected evalKit to fail on unknown trigger kind" >&2
+                exit 1
+              ''}
+              ${lib.optionalString triggersDupRoutes.success ''
+                echo "expected evalKit to fail on duplicate provider routes" >&2
+                exit 1
+              ''}
+              ${lib.optionalString triggersFilesCollision.success ''
+                echo "expected evalKit to fail on files under triggers/" >&2
+                exit 1
+              ''}
+              ${lib.optionalString triggersOpenAuth.success ''
+                echo "expected evalKit to fail on a provider without header/hmac" >&2
+                exit 1
+              ''}
+              touch "$out"
+            '';
           empty-harnesses = pkgs.runCommand "kit-engine-empty-harnesses"
             {
               inherit emptyMat;

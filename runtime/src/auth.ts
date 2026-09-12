@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 
 /** Constant-time compare for bearer tokens (avoids early-exit length leaks when equal length). */
-function tokensEqual(a: string, b: string): boolean {
+export function tokensEqual(a: string, b: string): boolean {
   const aBuf = Buffer.from(a);
   const bBuf = Buffer.from(b);
   if (aBuf.length !== bBuf.length) {

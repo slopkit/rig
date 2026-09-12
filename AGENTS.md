@@ -39,7 +39,7 @@ rig build/pull/push  ──►  named registries  ◄──  hub (browse/publish
 
 ## Product shape (cross-cutting)
 
-- **Layers** compose skills, MCP, secrets, packages, configs, sandbox policy, hooks, and layer dependencies.
+- **Layers** compose skills, MCP, secrets, packages, configs, sandbox policy, hooks, triggers, trigger providers, and layer dependencies.
 - **Nix is the source of truth**; OCI images are an optional export of the same build.
 - **Named registries** may expose nix binary-cache and/or OCI transports under one name.
 - **ACP** is the streaming API for editors/CI (full agentic context). **AG-UI** is deferred (roadmap).
@@ -143,7 +143,7 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
   `POST /v1/sessions { name?, agent, backend, work?: { prompt | event }, … }`
 
 - Idle policy may **suspend** (`firecracker`) or leave warm (`nix`).
-- CI and webhooks **attach** to named/id sessions; they do not spawn ad-hoc runtimes outside the supervisor.
+- CI **attaches** to named/id sessions. Webhook ingress **upserts** named sessions (create if missing, prompt if running/resumed, 409 if stopped/failed); they do not spawn ad-hoc runtimes outside the supervisor.
 
 ### Session filesystem (`nix` backend)
 
@@ -311,7 +311,7 @@ Each **harness module** maps them into vendor files (OpenCode plugin, Claude `se
 
 ### Capabilities
 
-`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
+`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, `triggers`, `triggerProvider`, plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
 
 ### Remote layers (v1 — core)
 
@@ -329,6 +329,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 | [`docs/adr/2026-08-30-flake-architecture-adr.md`](./docs/adr/2026-08-30-flake-architecture-adr.md) | Flake-native layers & agents |
 | [`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md) | Root devenv = monorepo DX only |
 | [`docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md`](./docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md) | Native skills + harness modules |
+| [`docs/superpowers/specs/2026-09-12-layer-triggers-design.md`](./docs/superpowers/specs/2026-09-12-layer-triggers-design.md) | Layer webhook triggers + trigger providers |
 | `docs/superpowers/roadmap.md` | Deferred / unlocked features |
 | `docs/superpowers/research/` | Protocol, suspend, MicroVM notes |
 
