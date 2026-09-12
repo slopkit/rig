@@ -93,6 +93,17 @@ describe("harness-runner", () => {
     expect(secrets.GITLAB_HOST).toBe("gitlab.techtailors.net");
   });
 
+  test("copies Slack bot secrets into the session env", () => {
+    const secrets = agencySessionSecrets("slack-agent", {
+      SLACK_SIGNING_SECRET: "shush",
+      SLACK_BOT_TOKEN: "xoxb-test",
+      DEEPSEEK_API_KEY: "sk-ds",
+    });
+    expect(secrets.SLACK_SIGNING_SECRET).toBe("shush");
+    expect(secrets.SLACK_BOT_TOKEN).toBe("xoxb-test");
+    expect(secrets.DEEPSEEK_API_KEY).toBe("sk-ds");
+  });
+
   test("image refs still map KIT_TOKEN_<ROLE> for clone and Flue", () => {
     const secrets = agencySessionSecrets(
       "repo.slopkit.dev/agency-scaffolder:latest",

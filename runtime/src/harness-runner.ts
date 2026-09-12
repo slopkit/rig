@@ -43,6 +43,8 @@ const AGENCY_SECRET_KEYS = [
   "OPENAI_API_KEY",
   "ANTHROPIC_API_KEY",
   "FLUE_MODEL",
+  "SLACK_SIGNING_SECRET",
+  "SLACK_BOT_TOKEN",
 ] as const;
 
 export function readHarnessJson(homeDir: string): HarnessJson {

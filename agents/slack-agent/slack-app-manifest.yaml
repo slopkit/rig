@@ -1,0 +1,40 @@
+# Slack app manifest for agents/slack-agent.
+# Create from manifest: https://api.slack.com/apps → Create New App → From a manifest
+# After install, put Signing Secret in SLACK_SIGNING_SECRET and the Bot User
+# OAuth Token in SLACK_BOT_TOKEN. Invite the bot to each channel it should hear.
+
+_metadata:
+  major_version: 1
+  minor_version: 1
+
+display_information:
+  name: slack-agent
+  description: Reacts to @mentions with eyes and replies in the thread.
+  background_color: "#1a1d23"
+
+features:
+  bot_user:
+    display_name: slack-agent
+    always_online: true
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: false
+    messages_tab_read_only_enabled: true
+
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - chat:write
+      - reactions:write
+
+settings:
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
+  event_subscriptions:
+    request_url: https://rig-runtime.slopkit.dev/v1/agents/slack-agent/webhooks/slack
+    bot_events:
+      - app_mention
+  incoming_webhooks:
+    incoming_webhooks_enabled: false

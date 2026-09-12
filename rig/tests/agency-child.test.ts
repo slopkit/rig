@@ -41,6 +41,8 @@ describe("deploy.nix preview isolation", () => {
     expect(nix).toMatch(/KIT_TOKEN_SCAFFOLDER/);
     expect(nix).toMatch(/FLUE_DATABASE_URL/);
     expect(nix).toContain("DEEPSEEK_API_KEY");
+    expect(nix).toContain("SLACK_SIGNING_SECRET");
+    expect(nix).toContain("SLACK_BOT_TOKEN");
     expect(nix).toContain("privileged = true");
   });
 });
