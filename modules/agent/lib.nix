@@ -82,12 +82,15 @@ let
     }) p.kinds;
   };
 
-  # Export a trigger with prompt/handler as store path strings (or null).
+  # Export a trigger. prompt/handler stay as path values (or null) so the
+  # materialize derivation picks them up as store inputs when interpolated.
+  # `toString` on flake-internal paths drops the store-path context, which
+  # makes `cp -a "${t.handler}"` fail in the sandbox — keep paths as paths.
   exportTrigger = n: t: {
     name = n;
     inherit (t) provider kind;
-    prompt = if t.prompt == null then null else toString t.prompt;
-    handler = if t.handler == null then null else toString t.handler;
+    prompt = t.prompt;
+    handler = t.handler;
   };
 
   exportLayer = n: l: {

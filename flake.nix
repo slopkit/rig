@@ -36,6 +36,7 @@
         chromium = (layerOut ./layers/chromium).kitLayers.chromium;
         agent-browser = (layerOut ./layers/agent-browser).kitLayers.agent-browser;
         slack-triggers = (layerOut ./layers/slack-triggers).kitLayers.slack-triggers;
+        "slack-mention-reactions" = (layerOut ./layers/slack-mention-reactions).kitLayers."slack-mention-reactions";
         gitlab-triggers = (layerOut ./layers/gitlab-triggers).kitLayers.gitlab-triggers;
         github-triggers = (layerOut ./layers/github-triggers).kitLayers.github-triggers;
       };
@@ -54,6 +55,7 @@
         chromium = (layerOut ./layers/chromium).kitLayerMeta.chromium;
         agent-browser = (layerOut ./layers/agent-browser).kitLayerMeta.agent-browser;
         slack-triggers = (layerOut ./layers/slack-triggers).kitLayerMeta.slack-triggers;
+        "slack-mention-reactions" = (layerOut ./layers/slack-mention-reactions).kitLayerMeta."slack-mention-reactions";
         gitlab-triggers = (layerOut ./layers/gitlab-triggers).kitLayerMeta.gitlab-triggers;
         github-triggers = (layerOut ./layers/github-triggers).kitLayerMeta.github-triggers;
       };
@@ -67,12 +69,14 @@
       agentGitlabOnly = agentOut ./agents/gitlab-only;
       agentGithubSkill = agentOut ./agents/github-skill-demo;
       agentDeepwriter = agentOut ./agents/deepwriter;
+      agentSupport = agentOut ./agents/support;
 
       kitAgents = {
         devops = agentDevops.kitAgent;
         gitlab-only = agentGitlabOnly.kitAgent;
         github-skill-demo = agentGithubSkill.kitAgent;
         deepwriter = agentDeepwriter.kitAgent;
+        support = agentSupport.kitAgent;
       };
 
       kitCatalogFor = system:
@@ -93,6 +97,7 @@
           gitlabOnly = evalAgent (import ./agents/gitlab-only);
           ghSkill = evalAgent (import ./agents/github-skill-demo);
           deepwriterEval = evalAgent (import ./agents/deepwriter);
+          supportEval = evalAgent (import ./agents/support);
         in
         {
           inherit layers;
@@ -108,6 +113,9 @@
             };
             deepwriter = {
               inherit (deepwriterEval) name description avatar stackDeclared stack skills harnesses;
+            };
+            support = {
+              inherit (supportEval) name description avatar stackDeclared stack skills harnesses;
             };
           };
         };
@@ -125,6 +133,7 @@
           devopsRoot = agentDevops.packages.${system}.root;
           gitlabOnlyRoot = agentGitlabOnly.packages.${system}.root;
           ghSkillRoot = agentGithubSkill.packages.${system}.root;
+          supportRoot = agentSupport.packages.${system}.root;
           eng = engine.lib.forPkgs pkgs;
           layerRootPackages = nixpkgs.lib.mapAttrs' (name: mod: {
             name = "layers-${name}-root";
@@ -159,6 +168,10 @@
           agents-deepwriter-opencode = agentDeepwriter.packages.${system}.opencode;
           agents-deepwriter-root = deepwriterRoot;
           publish-agents-deepwriter = publish "deepwriter";
+          agents-support = agentSupport.packages.${system}.default;
+          agents-support-opencode = agentSupport.packages.${system}.opencode;
+          agents-support-root = supportRoot;
+          publish-agents-support = publish "support";
         } // layerRootPackages);
 
       checks = forAllSystems (system:
@@ -175,6 +188,8 @@
           deepwriter = agentDeepwriter.packages.${system}.default;
           deepwriterOc = agentDeepwriter.packages.${system}.opencode;
           deepwriterRoot = agentDeepwriter.packages.${system}.root;
+          support = agentSupport.packages.${system}.default;
+          supportRoot = agentSupport.packages.${system}.root;
           unslopRoot = eng.sessionRootLayer {
             layerModules = [ kitLayers.unslop ];
             name = "unslop";
@@ -346,6 +361,45 @@
               test -x "$(jq -r .path "$deepwriterOc/runtime.json")/git"
               touch "$out"
             '';
+
+          support = pkgs.runCommand "check-agent-support"
+            {
+              inherit support;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              # Both triggers are present: eyes (handler) + mention (prompt).
+              jq -e '.triggers | length == 2' "$support/triggers.json" >/dev/null
+              eyesHandler=$(jq -r '.triggers[] | select(.name=="eyes") | .handler' "$support/triggers.json")
+              mentionPrompt=$(jq -r '.triggers[] | select(.name=="mention") | .prompt' "$support/triggers.json")
+              test -n "$eyesHandler"
+              test -f "$support/$eyesHandler"
+              test -n "$mentionPrompt"
+              test -f "$support/$mentionPrompt"
+              [[ "$eyesHandler" == triggers/handlers/eyes.ts ]]
+              [[ "$mentionPrompt" == triggers/prompts/mention.md ]]
+              grep -q '{{payload.event.channel}}' "$support/$mentionPrompt"
+              grep -q '{{payload.event.user}}' "$support/$mentionPrompt"
+              grep -q '{{payload.event.text}}' "$support/$mentionPrompt"
+              # Slack provider on the stack with the webhooks/slack route.
+              jq -e '.providers.slack.auth.env == "SLACK_SIGNING_SECRET"' "$support/trigger-providers.json" >/dev/null
+              jq -e '(.providers.slack.auth | has("value")) | not' "$support/trigger-providers.json" >/dev/null
+              jq -e '.providers.slack.routes[0].path == "webhooks/slack"' "$support/trigger-providers.json" >/dev/null
+              jq -e '.providers.slack.kinds.app_mention.match.payload."event.type" == "app_mention"' "$support/trigger-providers.json" >/dev/null
+              # Stack includes both trigger layers (base is auto-prepended).
+              jq -e '.stack | index("slack-triggers")' "$support/stack.json" >/dev/null
+              jq -e '.stack | index("slack-mention-reactions")' "$support/stack.json" >/dev/null
+              # Both layers' secretspec fragments are materialized; the bot
+              # token lives on this behavior layer, not on slack-triggers.
+              [ -f "$support/secrets/slack-triggers.secretspec.toml" ]
+              [ -f "$support/secrets/slack-mention-reactions.secretspec.toml" ]
+              grep -q 'SLACK_BOT_TOKEN' "$support/secrets/slack-mention-reactions.secretspec.toml"
+              ! grep -q 'SLACK_BOT_TOKEN' "$support/secrets/slack-triggers.secretspec.toml"
+              touch "$out"
+            '';
+
+          support-root = checkRootEnterable "agent-support" supportRoot;
 
           harness-modules = pkgs.runCommand "check-harness-modules"
             {
