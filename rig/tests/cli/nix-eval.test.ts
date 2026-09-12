@@ -46,8 +46,12 @@ describe("nixEval (flake kitCatalog)", () => {
       "git-ssh",
       "github",
       "github-skill",
+      "github-triggers",
       "gitlab",
+      "gitlab-triggers",
       "shell",
+      "slack-mention-reactions",
+      "slack-triggers",
       "unslop",
     ]);
     expect(catalog.layers["agent-browser"].depends).toEqual(["chromium"]);
@@ -80,5 +84,8 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(catalog.agents.devops.harnesses).toEqual(["opencode", "claude", "flue"]);
     expect(catalog.agents.deepwriter.stack).toContain("shell");
     expect(catalog.agents.deepwriter.stack).toContain("unslop");
+    expect(catalog.agents.support).toBeTruthy();
+    expect(catalog.agents.support.stack).toContain("slack-triggers");
+    expect(catalog.agents.support.stack).toContain("slack-mention-reactions");
   });
 });
