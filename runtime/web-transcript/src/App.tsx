@@ -23,6 +23,7 @@ import {
   ToolOutput,
 } from "@/components/ai-elements/tool";
 import type { ToolUIPart } from "ai";
+import { openLogsWebSocket } from "../../src/web/logs-ws-client.ts";
 import { mergeFrames, userPromptNav, type LogFrame } from "./merge-frames";
 
 function wsUrl(path: string): string {
@@ -46,40 +47,13 @@ export function App() {
 
   useEffect(() => {
     if (!path) return;
-    let closed = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const connect = () => {
-      const ws = new WebSocket(wsUrl(path));
-      ws.onopen = () => {
-        if (!closed) setStatus("Streaming live.");
-      };
-      ws.onclose = () => {
-        if (closed) return;
-        setStatus("Disconnected — retrying…");
-        timer = setTimeout(connect, 2000);
-      };
-      ws.onerror = () => {
-        if (!closed) setStatus("Stream error — check API token in Settings.");
-      };
-      ws.onmessage = (ev) => {
-        let msg: { type?: string; frames?: LogFrame[]; stream?: string };
-        try {
-          msg = JSON.parse(String(ev.data));
-        } catch {
-          return;
-        }
-        if (msg.type === "backlog" && Array.isArray(msg.frames)) {
-          setFrames(msg.frames);
-        } else if (msg.type === "frame") {
-          setFrames((prev) => [...prev, msg as LogFrame]);
-        }
-      };
-    };
-    connect();
-    return () => {
-      closed = true;
-      if (timer) clearTimeout(timer);
-    };
+    return openLogsWebSocket({
+      url: wsUrl(path),
+      WebSocket,
+      onBacklog: (frames) => setFrames(frames as LogFrame[]),
+      onFrame: (msg) => setFrames((prev) => [...prev, msg as LogFrame]),
+      onStatus: setStatus,
+    });
   }, [path]);
 
   const items = useMemo(() => mergeFrames(frames), [frames]);

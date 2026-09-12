@@ -14,7 +14,9 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(layer.mcp.gitlab.env?.GITLAB_API_URL).toContain("gitlab.com");
     expect(layer.hooks.some((h) => h.id === "tool.before")).toBe(true);
     expect(layer.sandbox.networkAllow.some((n) => n.domain === "gitlab.com")).toBe(true);
-    expect(layer.secretspec).toContain("secretspec.toml");
+    expect(layer.secrets.GITLAB_TOKEN.required).toBe(true);
+    expect(layer.secrets.GITLAB_TOKEN.secret).toBe(true);
+    expect(layer.secrets.GITLAB_HOST.secret).toBe(false);
   });
 
   test("evalAgent requires the exact agent name", async () => {
@@ -29,8 +31,8 @@ describe("nixEval (flake kitCatalog)", () => {
   test("evalAgent devops expands depends into stack", async () => {
     clearNixEvalCache();
     const agent = await evalAgent(ROOT, "devops");
-    expect(agent.stack).toEqual(["base", "git", "gitlab", "github"]);
-    expect(agent.stackDeclared).toEqual(["gitlab", "github"]);
+    expect(agent.stack).toEqual(["base", "secretGuard", "git", "gitlab", "github"]);
+    expect(agent.stackDeclared).toEqual(["secretGuard", "gitlab", "github"]);
   });
 
   test("evalCatalog lists layers and agents", async () => {
@@ -49,6 +51,7 @@ describe("nixEval (flake kitCatalog)", () => {
       "github-triggers",
       "gitlab",
       "gitlab-triggers",
+      "secretGuard",
       "shell",
       "slack-mention-reactions",
       "slack-triggers",

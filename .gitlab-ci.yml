@@ -16,6 +16,9 @@ stages:
   - package
   - deploy
 
+variables:
+  KIT_WEBHOOK_URL: https://relay.slopkit.dev/hooks/gitlab
+
 # Official bun installer on NixOS: unzip to unpack, patchelf so the glibc
 # binary can run (same as Dockerfile). Do not use nixpkgs.bun.
 .install_bun:
@@ -259,6 +262,22 @@ deploy:
   environment:
     name: production
     url: https://rig-runtime.slopkit.dev
+
+deploy_review:
+  extends: .push:review
+  before_script:
+    - !reference [.push:ci-before, before_script]
+    - |
+      set -euo pipefail
+      export RIG_RUNTIME_TOKEN="$(openssl rand -hex 32)"
+  environment:
+    name: review/$CI_COMMIT_REF_SLUG
+    url: $PUSH_ENVIRONMENT_URL
+    on_stop: stop_review
+    auto_stop_in: 1 day
+
+stop_review:
+  extends: .push:stop-review
 
 .release_manual:
   extends: .install_bun

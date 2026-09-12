@@ -1,5 +1,3 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   bytesToMiB,
   fakePulls,
@@ -39,16 +37,12 @@ export function parseSecretspecSecrets(text: string): CardSecret[] {
   return out;
 }
 
-export function layerSecrets(root: string, layer: NixLayer): CardSecret[] {
-  const candidates = [
-    layer.secretspec,
-    join(root, "layers", layer.name, "secretspec.toml"),
-  ].filter((p): p is string => Boolean(p));
-  for (const path of candidates) {
-    if (!existsSync(path)) continue;
-    return parseSecretspecSecrets(readFileSync(path, "utf8"));
-  }
-  return [];
+export function layerSecrets(_root: string, layer: NixLayer): CardSecret[] {
+  return Object.entries(layer.secrets ?? {}).map(([name, s]) => ({
+    name,
+    required: s.required,
+    description: s.description,
+  }));
 }
 
 /** Last path segment of a Nix store path, without the hash prefix. `…/hash-gh-2.67.0` → `gh-2.67.0`. */

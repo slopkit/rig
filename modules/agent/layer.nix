@@ -63,9 +63,38 @@
       default = { };
     };
 
-    secretspec = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
-      default = null;
+    secrets = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options = {
+          description = lib.mkOption {
+            type = lib.types.str;
+            description = "Human-readable purpose of this secret.";
+          };
+          required = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Required on the layer default profile.";
+          };
+          default = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+            description = "Optional default value (non-secret config such as a host).";
+          };
+          secret = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "When the secretGuard layer is stacked, fake this value in unprivileged processes. Layers should only set true when secretGuard is in layerModules.";
+          };
+        };
+      });
+      default = { };
+      description = "SecretSpec catalog for this layer. Materialize generates TOML for the SecretSpec SDK.";
+    };
+
+    privileged = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Process ids (`harness:`/`service:`/`mcp:`) that get real secret env. Only `agent.layers.secretGuard.privileged` is consumed; other layers and agents append to it (listOf merge, `lib.mkForce` replaces). Use it only where the LD_PRELOAD wrap cannot carry the fakes (static BoringSSL, Go, rustls).";
     };
 
     sandbox = {

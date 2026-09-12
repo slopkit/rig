@@ -67,7 +67,7 @@ Usage:
   rig session suspend|resume <name|id> [--supervisor URL]
   rig attach <name|id> [--supervisor URL]
                                Attach to the agent process (logs for HTTP harnesses)
-  rig shell <name|id> [--script 'cmd;…'] [--supervisor URL]
+  rig shell <name|id> [--script 'cmd;…'] [--supervisor URL] [--raw-secrets]
                                Attach to the session shell; the supervisor runs bwrap
   rig secrets <agent>          secretspec check for an agent manifest
   rig runtime start [--port N] [--foreground|-f]
@@ -203,6 +203,7 @@ async function main(): Promise<void> {
       const { values, positionals } = cliArgs(args, {
         supervisor: { type: "string" },
         script: { type: "string" },
+        "raw-secrets": { type: "boolean", default: false },
       });
       const supervisor = values.supervisor;
       const scriptFlag = values.script;
@@ -228,6 +229,7 @@ async function main(): Promise<void> {
             surface: "shell",
             scriptLines: [...lines, "exit"],
             timeoutMs: 15000,
+            rawSecrets: Boolean(values["raw-secrets"]),
           });
           process.stdout.write(output);
         } else if (!process.stdin.isTTY) {
@@ -235,7 +237,10 @@ async function main(): Promise<void> {
           console.log(JSON.stringify(info, null, 2));
           console.error("hint: run in a TTY to attach the session shell");
         } else {
-          await attachSession(id, { surface: "shell" });
+          await attachSession(id, {
+            surface: "shell",
+            rawSecrets: Boolean(values["raw-secrets"]),
+          });
         }
       } catch (e) {
         console.error(`error: ${e instanceof Error ? e.message : String(e)}`);

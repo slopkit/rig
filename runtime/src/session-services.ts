@@ -3,6 +3,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import type { SessionRecord } from "./backends/types.ts";
 import { bwrapEnterArgs, formatBwrapSpawnHint } from "./bwrap.ts";
+import { applySecretGuard } from "./secret-guard.ts";
 import { runtimeLog } from "./log.ts";
 import {
   getSessionLogStore,
@@ -221,6 +222,13 @@ export async function startSessionServices(
 
   try {
     for (const [name, service] of Object.entries(bound.services)) {
+      const guard = await applySecretGuard({
+        sessionId: session.id,
+        homeDir: session.fs.homeDir,
+        rootStorePath: session.fs.rootStorePath,
+        processId: `service:${name}`,
+        env: { ...opts.env, ...service.env },
+      });
       const argv = bwrapEnterArgs({
         ...session.fs,
         command: service.command,
@@ -228,7 +236,8 @@ export async function startSessionServices(
         // Best effort: bwrap tears the sandbox down with the supervisor.
         unsharePid: true,
         dieWithParent: true,
-        env: { ...opts.env, ...service.env },
+        env: guard.env,
+        extraArgs: guard.extraArgs,
       });
       runtimeLog(
         `session ${label} service start name=${name}` +

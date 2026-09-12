@@ -5,6 +5,7 @@ import { findCatalogAgent } from "../../../rig/src/lib/resolve-agent.ts";
 import { resolveImageOutputs } from "../image-outputs.ts";
 import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
 import { applySandboxPolicy } from "../sandbox.ts";
+import { stopSecretGuardSocket } from "../secret-guard.ts";
 import { prepareSessionFs } from "../session-fs.ts";
 import {
   startSessionProcesses,
@@ -132,7 +133,7 @@ export function createNixBackend(
         sandbox,
         ...(outputs.avatarUrl ? { avatarUrl: outputs.avatarUrl } : {}),
       };
-      await startSessionProcesses(session);
+      await startSessionProcesses(session, { env: secrets });
       // Session services are the harness in service mode — they need the same
       // secrets a run-mode harness process gets.
       await startSessionServices(session, {
@@ -206,6 +207,7 @@ export function createNixBackend(
     async stop(session: SessionRecord): Promise<SessionRecord> {
       await stopSessionProcesses(session);
       await stopSessionServices(session);
+      stopSecretGuardSocket(session.id);
       return { ...session, status: "stopped" };
     },
   };

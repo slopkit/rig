@@ -149,6 +149,53 @@ export function loadSecretsFromManifest(
   return { values, missing, missingRequired, hints };
 }
 
+/** Merge manifests in order: later sources win per name, earlier ones fill gaps. */
+function mergeSecrets(parts: AgentSecrets[]): AgentSecrets {
+  const values: Record<string, string> = {};
+  const missing = new Set<string>();
+  const missingRequired = new Set<string>();
+  const hints: Record<string, string> = {};
+  for (const part of parts) {
+    Object.assign(values, part.values);
+    for (const name of part.missing) missing.add(name);
+    for (const name of part.missingRequired) missingRequired.add(name);
+    Object.assign(hints, part.hints);
+  }
+  for (const name of Object.keys(values)) {
+    missing.delete(name);
+    missingRequired.delete(name);
+  }
+  for (const name of Object.keys(hints)) {
+    if (!missingRequired.has(name)) delete hints[name];
+  }
+  return {
+    values,
+    missing: [...missing].sort(),
+    missingRequired: [...missingRequired].sort(),
+    hints,
+  };
+}
+
+/**
+ * Session secrets: the workspace agent manifest merged with the session home
+ * `secretspec.toml` (pulled agents). Either side may declare names the other
+ * does not; the home manifest wins on the same name.
+ */
+export function loadSessionSecrets(
+  repoRoot: string,
+  agent: string,
+  homeDir?: string,
+): AgentSecrets {
+  const parts: AgentSecrets[] = [];
+  const workspace = agentSecretspecPath(repoRoot, agent);
+  if (existsSync(workspace)) parts.push(loadSecretsFromManifest(workspace, repoRoot));
+  if (homeDir) {
+    const home = join(homeDir, "secretspec.toml");
+    if (existsSync(home)) parts.push(loadSecretsFromManifest(home, repoRoot));
+  }
+  return parts.length === 0 ? emptySecrets() : mergeSecrets(parts);
+}
+
 export function loadAgentSecretsSync(repoRoot: string, agent: string): AgentSecrets {
   return loadSecretsFromManifest(agentSecretspecPath(repoRoot, agent), repoRoot);
 }

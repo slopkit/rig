@@ -11,6 +11,8 @@ export type AttachOptions = {
   client?: RuntimeClient;
   /** `shell` opens the session bash PTY; default is the agent process. */
   surface?: "attach" | "shell";
+  /** Real SecretSpec values, no LD_PRELOAD (`rig shell --raw-secrets`). */
+  rawSecrets?: boolean;
 };
 
 export async function attachSession(
@@ -28,7 +30,11 @@ export async function attachSession(
       `cannot ${surface}: session status is '${info.status}' (${surface} requires running or idle)`,
     );
   }
-  const url = client.attachWsUrl(info.sessionId, info.websocketPath);
+  const url = client.attachWsUrl(
+    info.sessionId,
+    info.websocketPath,
+    surface === "shell" && opts.rawSecrets ? { raw_secrets: "1" } : {},
+  );
 
   const ws = new WebSocket(url, {
     // @ts-expect-error Bun TLS

@@ -64,7 +64,26 @@ export function nixCopyFromCacheArgs(
   ];
 }
 
+/** nix-portable races on ~/.nix-portable/tmpbin if two copies run at once. */
+let nixChain: Promise<void> = Promise.resolve();
+
+function withNixLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = nixChain.then(fn, fn);
+  nixChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 async function runNix(
+  argv: string[],
+  onProgress?: (progress: CopyProgress) => void,
+): Promise<void> {
+  return withNixLock(() => runNixUnlocked(argv, onProgress));
+}
+
+async function runNixUnlocked(
   argv: string[],
   onProgress?: (progress: CopyProgress) => void,
 ): Promise<void> {

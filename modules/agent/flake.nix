@@ -143,9 +143,11 @@
             ({ ... }: {
               agent.layers.p = {
                 enable = true;
-                # The supervisor loads this manifest with the secretspec SDK to
-                # resolve `auth.env`, so the generated one has to be valid.
-                secretspec = ./fixtures/trigger-secretspec.toml;
+                secrets.FIXTURE_SIGNING_SECRET = {
+                  description = "fixture webhook signing secret";
+                  required = true;
+                  secret = true;
+                };
                 triggerProvider = {
                   id = "slack";
                   auth = {

@@ -55,6 +55,8 @@ function writeManifest(home: string, value?: string): void {
       'revision = "1.0"',
       'extends = ["./secrets/probe-triggers.secretspec.toml"]',
       "",
+      "[profiles.default]",
+      "",
       "[profiles.development]",
       "",
     ].join("\n"),

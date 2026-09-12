@@ -4,7 +4,13 @@
   agent.layers.deepseek = {
     enable = lib.mkDefault false;
     description = "DeepSeek API; DEEPSEEK_API_KEY from secretspec. Harnesses map models.* to vendor config.";
-    secretspec = ./secretspec.toml;
+    secrets = {
+      DEEPSEEK_API_KEY = {
+        description = "DeepSeek API key (https://platform.deepseek.com)";
+        required = true;
+        secret = true;
+      };
+    };
     sandbox = {
       network.allow = [
         { domain = "api.deepseek.com"; }

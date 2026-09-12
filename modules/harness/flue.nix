@@ -22,7 +22,10 @@ let
     else
       role;
 
-  harnessJson = builtins.toJSON { mode = "service"; } + "\n";
+  harnessJson = builtins.toJSON {
+    mode = "service";
+    privileged = lib.elem "harness:flue" (agent.secretGuard.privileged or [ ]);
+  } + "\n";
 
   serviceEnv = {
     FLUE_LISTEN = listen;
@@ -40,6 +43,7 @@ let
     services.flue = {
       command = [ "flue-agent-server" ];
       env = serviceEnv;
+      privileged = lib.elem "service:flue" (agent.secretGuard.privileged or [ ]);
       ready = {
         tcp = listen;
         timeoutMs = 60000;

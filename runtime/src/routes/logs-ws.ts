@@ -2,6 +2,7 @@ import { Elysia } from "elysia";
 import type { RuntimeDeps } from "../app/deps.ts";
 import {
   authorizeLogsUpgrade,
+  onLogsMessage,
   onLogsOpen,
   type LogsWs,
 } from "../handlers/logs-ws.ts";
@@ -27,6 +28,9 @@ export function logsWsRoutes(deps: RuntimeDeps) {
         deps.logs,
       );
       unsubs.set(ws as object, unsub);
+    },
+    message(ws, message) {
+      onLogsMessage(ws as unknown as LogsWs, message);
     },
     close(ws) {
       const unsub = unsubs.get(ws as object);

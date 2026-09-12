@@ -6,7 +6,11 @@
     description = "Slack webhook trigger provider: HMAC v0 auth, event kinds, /webhooks/slack route.";
     depends = [ ];
 
-    secretspec = ./secretspec.toml;
+    secrets.SLACK_SIGNING_SECRET = {
+      description = "Slack app signing secret used to verify webhook HMAC signatures";
+      required = true;
+      secret = true;
+    };
 
     triggerProvider = {
       id = "slack";

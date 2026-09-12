@@ -9,7 +9,11 @@ import { accessTokenOk, extractAccessToken } from "../auth.ts";
 export type AttachWs = {
   send: (data: string | ArrayBuffer | Uint8Array) => unknown;
   close: (code?: number, reason?: string) => unknown;
-  data: { params: { id: string }; id?: string };
+  data: {
+    params: { id: string };
+    id?: string;
+    query?: { raw_secrets?: string; access_token?: string; token?: string };
+  };
 };
 
 export function authorizeAttachUpgrade(

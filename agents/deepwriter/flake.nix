@@ -14,6 +14,7 @@
       forAllSystems = nixpkgs.lib.genAttrs systems;
       layerModules = [
         (import ../../layers/base/default.nix)
+        (import ../../layers/secretGuard/default.nix)
         (import ../../layers/shell/default.nix)
         (import ../../layers/git/default.nix)
         (import ../../layers/git-ssh/default.nix)
@@ -34,7 +35,7 @@
       kitAgent = {
         name = "deepwriter";
         description = "OpenCode + DeepSeek + pstack unslop + git/SSH secrets.";
-        stack = [ "shell" "git" "git-ssh" "unslop" "deepseek" ];
+        stack = [ "secretGuard" "shell" "git" "git-ssh" "unslop" "deepseek" ];
       };
 
       packages = forAllSystems (system:

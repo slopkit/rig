@@ -7,7 +7,11 @@
     description = "Slack app_mention behavior: react with the eyes emoji via reactions.add.";
     depends = [ "slack-triggers" ];
 
-    secretspec = ./secretspec.toml;
+    secrets.SLACK_BOT_TOKEN = {
+      description = "Slack bot OAuth token used by the eyes handler to call reactions.add";
+      required = true;
+      secret = true;
+    };
 
     sandbox = {
       network.allow = [

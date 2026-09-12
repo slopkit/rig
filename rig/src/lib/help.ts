@@ -97,9 +97,10 @@ secretspec check for an agent manifest in the kit workspace.
 Attach stdin/stdout to the session's agent process over WSS.
 HTTP harnesses stream process logs. Disconnect does not stop the agent.
 `,
-  shell: `rig shell <name|id> [--script 'cmd;…'] [--supervisor URL]
+  shell: `rig shell <name|id> [--script 'cmd;…'] [--supervisor URL] [--raw-secrets]
 
 Attach to the session shell. The supervisor runs bwrap.
+--raw-secrets skips secretGuard (real env, no LD_PRELOAD).
 `,
   supervisor: `rig supervisor login <url> [--name <n>] [--token <t>]
 rig supervisor switch [name]

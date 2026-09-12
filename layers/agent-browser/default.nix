@@ -40,7 +40,13 @@ in
     description = "agent-browser CLI plus skills extracted from `agent-browser skills get --full`.";
     image = "repo.slopkit.dev/agent-browser:latest";
     depends = [ "chromium" ];
-    secretspec = ./secretspec.toml;
+    secrets = {
+      AGENT_BROWSER_ALLOWED_DOMAINS = {
+        description = "Comma-separated domain patterns for agent-browser navigation";
+        required = false;
+        default = "slopkit.dev,*.slopkit.dev";
+      };
+    };
 
     packages = [
       pkgs.agent-browser

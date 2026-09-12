@@ -1,6 +1,4 @@
-import { join } from "node:path";
-import { evalCatalog, evalLayer, evalAgent, type NixLayer } from "./nix-eval.ts";
-import { highlightSecrets } from "./parse.ts";
+import { evalCatalog, evalAgent, type NixLayer } from "./nix-eval.ts";
 
 export async function inspectTarget(root: string, name: string): Promise<void> {
   const catalog = await evalCatalog(root);
@@ -8,13 +6,12 @@ export async function inspectTarget(root: string, name: string): Promise<void> {
   if (catalog.layers[name]) {
     const layer = catalog.layers[name];
     printLayer(layer);
-    if (layer.secretspec) {
-      const secrets = Bun.file(layer.secretspec);
-      if (await secrets.exists()) {
-        console.log("--- secrets ---");
-        for (const line of highlightSecrets(await secrets.text())) {
-          console.log(line);
-        }
+    if (Object.keys(layer.secrets).length > 0) {
+      console.log("--- secrets ---");
+      for (const [name, s] of Object.entries(layer.secrets)) {
+        const req = s.required ? " required" : "";
+        const guarded = s.secret ? " secret" : "";
+        console.log(`${name}${req}${guarded}: ${s.description}`);
       }
     }
     return;
@@ -67,7 +64,8 @@ function printLayer(layer: NixLayer): void {
   );
   console.log(`files: ${layer.files.map((f) => f.path).join(", ") || "(none)"}`);
   console.log(`hooks: ${layer.hooks.map((h) => h.id).join(", ") || "(none)"}`);
-  if (layer.secretspec) console.log(`secretspec: ${layer.secretspec}`);
+  const secretNames = Object.keys(layer.secrets);
+  if (secretNames.length > 0) console.log(`secrets: ${secretNames.join(", ")}`);
 }
 
 /** Resolved stack for an agent (depends expanded) via Nix eval. */

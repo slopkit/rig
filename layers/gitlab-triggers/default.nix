@@ -6,7 +6,11 @@
     description = "GitLab webhook trigger provider: x-gitlab-token auth, X-Gitlab-Event kinds, /webhooks/gitlab/:trigger route.";
     depends = [ ];
 
-    secretspec = ./secretspec.toml;
+    secrets.GITLAB_WEBHOOK_TOKEN = {
+      description = "GitLab webhook secret token (configured per webhook in GitLab)";
+      required = true;
+      secret = true;
+    };
 
     triggerProvider = {
       id = "gitlab";

@@ -30,6 +30,7 @@ pkgs.runCommand name { } ''
   mkdir -p \
     "$out/home/agent" \
     "$out/tmp" \
+    "$out/run" \
     "$out/dev" \
     "$out/proc" \
     "$out/nix/store" \

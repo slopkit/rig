@@ -13,6 +13,7 @@
       forAllSystems = nixpkgs.lib.genAttrs systems;
       layerModules = [
         (import ../../layers/base/default.nix)
+        (import ../../layers/secretGuard/default.nix)
         (import ../../layers/git/default.nix)
         (import ../../layers/gitlab/default.nix)
       ];
@@ -30,7 +31,7 @@
       kitAgent = {
         name = "gitlab-only";
         description = "GitLab-focused agent without GitHub layer.";
-        stack = [ "gitlab" ];
+        stack = [ "secretGuard" "gitlab" ];
       };
 
       packages = forAllSystems (system:
