@@ -247,6 +247,31 @@ export function realizedStorePath(destStore: string, storePath: string): string 
   return join(destStore, "nix", "store", basename(storePath));
 }
 
+/**
+ * Resolve the realized materialize home path for a pulled agent, or null when
+ * the agent is not pulled / has no materialize store path. Used by the runtime
+ * webhook ingress to locate `trigger-providers.json` / `triggers.json` without
+ * auto-pulling (404 until `rig pull`). `destStore` is the runtime store root.
+ */
+export function findAgentMaterializePath(
+  db: Database,
+  raw: string,
+  destStore: string,
+): string | null {
+  try {
+    const agent = findLocalAgent(db, raw);
+    if (agent.kind !== "agent") return null;
+    const row = db
+      .query("SELECT materialize_store_path FROM images WHERE id = ?")
+      .get(agent.id) as { materialize_store_path: string | null } | null;
+    const mat = row?.materialize_store_path;
+    if (!mat) return null;
+    return realizedStorePath(destStore, mat);
+  } catch {
+    return null;
+  }
+}
+
 /** Nix dest-store paths are 0555; chmod then rm so `rig agent remove --force` can GC. */
 export function removeStorePath(path: string): void {
   if (!existsSync(path)) return;

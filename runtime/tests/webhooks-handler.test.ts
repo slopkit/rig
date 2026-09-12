@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHmac } from "node:crypto";
 import { createRuntimeApp } from "../src/app.ts";
+import { SessionStore } from "../src/sessions.ts";
+import { createTestNixBackend } from "./test-backends.ts";
 
 function writeFixtureHome(
   dir: string,
@@ -141,7 +143,7 @@ describe("webhook handler spawn", () => {
     expect(await res.json()).toEqual({ ok: true });
   });
 
-  test("prompt-only triggers are ignored this task", async () => {
+  test("prompt-only triggers are now delivered (Task 8) and still yield 202", async () => {
     const home = mkdtempSync(join(tmpdir(), "rig-wh-h-"));
     writeFixtureHome(home, [slackProvider], [
       {
@@ -151,12 +153,20 @@ describe("webhook handler spawn", () => {
         prompt: "triggers/prompts/mention.md",
       },
     ]);
+    mkdirSync(join(home, "triggers", "prompts"), { recursive: true });
+    writeFileSync(join(home, "triggers/prompts/mention.md"), "hi");
     const secret = "shush";
     const app = createRuntimeApp({
       token: "rt",
+      store: new SessionStore({ nix: createTestNixBackend() }),
       agentHomeFor: () => home,
       secretsFor: (_a, env) =>
         env === "SLACK_SIGNING_SECRET" ? secret : undefined,
+      triggerRunHarness: async () => ({
+        code: 0,
+        stopReason: "end_turn",
+        output: "ok",
+      }),
     });
     const body = JSON.stringify({
       event: { type: "app_mention", channel: "C789" },

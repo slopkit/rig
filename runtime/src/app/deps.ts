@@ -4,6 +4,7 @@
 import type { SessionStore } from "../sessions.ts";
 import type { AcpBridge } from "../acp.ts";
 import type { SessionLogStore } from "../session-logs.ts";
+import type { RunHarnessFn } from "../acp.ts";
 
 export type RuntimeDeps = {
   token: string;
@@ -23,4 +24,10 @@ export type RuntimeDeps = {
    * secretspec SDK; tests inject a stub.
    */
   secretsFor?: (agent: string, env: string) => string | undefined;
+  /**
+   * Override the harness runner used by trigger prompt delivery. Production
+   * leaves this unset (the default `runSessionHarness` is used); tests inject
+   * a stub so they do not need a real bwrap/harness.json fixture.
+   */
+  triggerRunHarness?: RunHarnessFn;
 };

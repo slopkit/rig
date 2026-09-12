@@ -18,6 +18,13 @@ import {
   recordDedup,
 } from "../triggers/dedup.ts";
 import { renderTemplate } from "../triggers/mustache.ts";
+import { deliverTriggerPrompts } from "../triggers/prompt.ts";
+import { kitDataDir } from "../session-fs.ts";
+import { storeRootDir } from "../image-outputs.ts";
+import {
+  findAgentMaterializePath,
+  openRigDb,
+} from "../../../rig/src/lib/local-images.ts";
 
 /**
  * Webhook ingress: `POST /v1/agents/:agent/<route>`.
@@ -148,6 +155,34 @@ export function webhookRoutes(deps: RuntimeDeps) {
         secrets,
         stdin,
       });
+
+      // Step 9b (Task 8): fan out prompt triggers — render with Mustache,
+      // upsert the session, and queue the harness run per session id. The
+      // 202 is returned once prompts are accepted; a stopped/failed session
+      // flips the response to 409.
+      const promptResult = await deliverTriggerPrompts({
+        home,
+        triggers: triggersFile.triggers,
+        providerId: provider.id,
+        matchedKindNames,
+        routeParams: match.params,
+        agent,
+        renderCtx: { payload, headers, query: url.searchParams, body },
+        deps: {
+          store: deps.store,
+          acp: deps.acp,
+          runHarness: deps.triggerRunHarness,
+        },
+      });
+      if (promptResult.status === 409) {
+        return json(409, { error: "session is not running" });
+      }
+      return json(202, {
+        ok: true,
+        ...(promptResult.session !== undefined
+          ? { session: promptResult.session }
+          : {}),
+      });
     }
 
     return json(202, { ok: true });
@@ -168,11 +203,17 @@ function json(status: number, body: unknown): Response {
 }
 
 /** Production default: look up pulled images via `local-images`. */
-function defaultAgentHomeFor(_agent: string): string | null {
-  // Task 5: tests always inject. Production wiring to local-images is a
-  // follow-up; returning null here means a missing injection is a 404, not a
-  // crash.
-  return null;
+function defaultAgentHomeFor(agent: string): string | null {
+  try {
+    const db = openRigDb(kitDataDir());
+    try {
+      return findAgentMaterializePath(db, agent, storeRootDir());
+    } finally {
+      db.close();
+    }
+  } catch {
+    return null;
+  }
 }
 
 function defaultSecretsFor(_agent: string, _env: string): string | undefined {
