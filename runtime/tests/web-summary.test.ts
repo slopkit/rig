@@ -139,6 +139,20 @@ describe("runtime summary page", () => {
     expect(html).toContain("<pre id=\"pane-process\"");
   });
 
+  test("GET /sessions/:name process stream sends application pings", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const html = await (
+      await appWithStore(store).handle(
+        new Request("http://runtime.test/sessions/deepwriter-alpha", {
+          headers: { cookie: "rig-runtime-token=secret-token" },
+        }),
+      )
+    ).text();
+    expect(html).toContain('JSON.stringify({ type: "ping" })');
+    expect(html).toContain("Disconnected — retrying…");
+  });
+
   test("GET /transcript serves the Elements session UI", async () => {
     const res = await appWithStore().handle(
       new Request("http://runtime.test/transcript"),
@@ -156,6 +170,7 @@ describe("runtime summary page", () => {
     expect(src).toContain("userPromptNav");
     expect(src).toContain("Jump to prompt");
     expect(src).toContain("id={prompt.id}");
+    expect(src).toContain("openLogsWebSocket");
   });
 
   test("transcript App renders thought chunks with Elements Reasoning", async () => {

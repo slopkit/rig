@@ -1,4 +1,9 @@
 import { RUNTIME_VERSION } from "../version.ts";
+import {
+  LOGS_WS_HEARTBEAT_MS,
+  LOGS_WS_RECONNECT_MS,
+  LOGS_WS_STALE_MS,
+} from "./logs-ws-client.ts";
 
 const RIG_LIME = "#84cc16";
 const RIG_LIME_DEEP = "#4d7c0f";
@@ -511,15 +516,64 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
       processPane.appendChild(line);
       processPane.scrollTop = processPane.scrollHeight;
     }
+    const HEARTBEAT_MS = ${LOGS_WS_HEARTBEAT_MS};
+    const STALE_MS = ${LOGS_WS_STALE_MS};
+    const RECONNECT_MS = ${LOGS_WS_RECONNECT_MS};
+    let stopped = false;
+    let socket = null;
+    let heartbeat;
+    let stale;
+    let reconnect;
+    function clearTimers() {
+      if (heartbeat !== undefined) clearInterval(heartbeat);
+      if (stale !== undefined) clearTimeout(stale);
+      if (reconnect !== undefined) clearTimeout(reconnect);
+      heartbeat = stale = reconnect = undefined;
+    }
+    function detach() {
+      if (!socket) return;
+      socket.onopen = socket.onclose = socket.onerror = socket.onmessage = null;
+      try { socket.close(); } catch {}
+      socket = null;
+    }
+    function scheduleReconnect() {
+      clearTimers();
+      detach();
+      if (stopped) return;
+      if (statusEl) statusEl.textContent = "Disconnected — retrying…";
+      reconnect = setTimeout(connect, RECONNECT_MS);
+    }
+    function armStale() {
+      if (stale !== undefined) clearTimeout(stale);
+      stale = setTimeout(scheduleReconnect, STALE_MS);
+    }
     function connect() {
+      clearTimers();
+      detach();
+      if (stopped) return;
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(proto + "//" + location.host + wsPath);
-      ws.onopen = () => { statusEl.textContent = "Streaming live."; };
-      ws.onclose = () => { statusEl.textContent = "Disconnected — retrying…"; setTimeout(connect, 2000); };
-      ws.onerror = () => { statusEl.textContent = "Stream error — check API token in Settings."; };
-      ws.onmessage = (ev) => {
+      socket = new WebSocket(proto + "//" + location.host + wsPath);
+      socket.onopen = () => {
+        if (stopped) return;
+        if (statusEl) statusEl.textContent = "Streaming live.";
+        heartbeat = setInterval(() => {
+          try { socket.send(JSON.stringify({ type: "ping" })); } catch {}
+        }, HEARTBEAT_MS);
+        armStale();
+      };
+      socket.onclose = () => { if (!stopped) scheduleReconnect(); };
+      socket.onerror = () => {
+        if (statusEl) statusEl.textContent = "Stream error — check API token in Settings.";
+      };
+      socket.onmessage = (ev) => {
+        armStale();
         let msg;
         try { msg = JSON.parse(ev.data); } catch { return; }
+        if (msg.type === "ping") {
+          try { socket.send(JSON.stringify({ type: "pong" })); } catch {}
+          return;
+        }
+        if (msg.type === "pong") return;
         if (msg.type === "backlog" && Array.isArray(msg.frames)) {
           for (const frame of msg.frames) appendProcess(frame);
         } else if (msg.type === "frame") {
