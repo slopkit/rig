@@ -100,8 +100,12 @@ On session stop / wipe: kill the service process set (same as MCP PIDs today).
 **Harness-runner** only: read harness/services metadata, spawn argv, HTTP/unix
 POST for work, collect result. No `@flue` paths, no `NODE_PATH` hacks.
 
-OpenCode/Claude keep `harness.json` `run` one-shot (or PTY attach) until a
-later design; flue is the first service-backed harness.
+The OpenCode harness now emits its own `run`-mode `harness.json` and shells out
+to `opencode run` — one OpenCode session per rig conversation id, see the
+[Process tab trigger logs spec](./process-tab-trigger-logs/SPEC.md); Claude keeps
+PTY attach until a later design. Flue is the first service-backed harness, and its
+`harness.json` wins on a stack that carries both, because the harness modules are
+applied `opencode` → `claude` → `flue`.
 
 ---
 

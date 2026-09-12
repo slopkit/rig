@@ -455,6 +455,11 @@
               [ -f "$support/secrets/slack-mention-reactions.secretspec.toml" ]
               grep -q 'SLACK_BOT_TOKEN' "$support/secrets/slack-mention-reactions.secretspec.toml"
               ! grep -q 'SLACK_BOT_TOKEN' "$support/secrets/slack-triggers.secretspec.toml"
+              # No model layer and no flue: the mention prompt keeps failing with
+              # the honest `no harness.json` notice.
+              [ ! -e "$support/harness.json" ]
+              [ ! -e "$support/services.json" ]
+              [ ! -e "$support/harness/opencode/run.sh" ]
               # The supervisor resolves webhook secrets by loading this manifest
               # with the secretspec SDK, so `extends` belongs to [project].
               python3 - "$support" <<'PY'
@@ -498,6 +503,12 @@
               [ -f "$slackAgent/.opencode/plugins/kit-tools.ts" ]
               grep -q '"slack.send-message"' "$slackAgent/.opencode/plugins/kit-tools.ts"
               jq -e '.mcpServers == {}' "$slackAgent/mcp.json" >/dev/null
+              # A mention reaches `opencode run`: the OpenCode harness emits the
+              # one-shot runner because the stack carries the deepseek model.
+              jq -e '.mode == "run" and .run == ["bash","./harness/opencode/run.sh"]' \
+                "$slackAgent/harness.json" >/dev/null
+              test -f "$slackAgent/harness/opencode/run.sh"
+              [ ! -e "$slackAgent/services.json" ]
               jq -e '.permission["*"] == "deny"' "$slackAgent/opencode.json" >/dev/null
               jq -e '.permission["slack.send-message"] == "allow"' "$slackAgent/opencode.json" >/dev/null
               jq -e '.permission.bash == "deny"' "$slackAgent/opencode.json" >/dev/null
@@ -535,19 +546,28 @@
             ''
               set -euo pipefail
               # Default packages include every supported harness (not an opencode-only attr).
-              for agent in "$devops" "$deepwriter" "$ghSkill"; do
+              # No model layer in these stacks: no runner, no service contract.
+              for agent in "$devops" "$ghSkill"; do
                 jq -e '.harnesses == ["opencode","claude","flue"]' "$agent/agent.json" >/dev/null
                 [ -f "$agent/opencode.json" ]
                 [ -f "$agent/harness/opencode/opencode-kit-hooks.js" ]
                 [ -f "$agent/.claude/settings.json" ]
-                # None of these stack flue: the flue harness emits nothing.
+                # None of these stack flue or a model: both harnesses stay inert.
                 [ ! -e "$agent/harness.json" ]
                 [ ! -e "$agent/services.json" ]
+                [ ! -e "$agent/harness/opencode/run.sh" ]
                 [ ! -e "$agent/.flue" ]
                 [ -L "$agent/.config/opencode/skills" ] || [ -d "$agent/.config/opencode/skills" ]
                 [ -L "$agent/.agents/skills" ] || [ -d "$agent/.agents/skills" ]
                 [ -L "$agent/.claude/skills" ] || [ -d "$agent/.claude/skills" ]
               done
+              # A model layer brings the one-shot OpenCode runner.
+              jq -e '.harnesses == ["opencode","claude","flue"]' "$deepwriter/agent.json" >/dev/null
+              jq -e '.mode == "run" and .run == ["bash","./harness/opencode/run.sh"]' \
+                "$deepwriter/harness.json" >/dev/null
+              [ -f "$deepwriter/harness/opencode/run.sh" ]
+              grep -q 'opencode run' "$deepwriter/harness/opencode/run.sh"
+              [ ! -e "$deepwriter/services.json" ]
               # Models → OpenCode provider (no layer-owned opencode.json).
               jq -e '.provider.deepseek.options.apiKey == "{env:DEEPSEEK_API_KEY}"' "$deepwriter/opencode.json" >/dev/null
               test ! -e "${./layers/deepseek}/opencode.json"
@@ -610,6 +630,175 @@
               jq -e '.services.flue.ready == {"tcp":"127.0.0.1:3583","timeoutMs":60000}' "$flueAgent/services.json" >/dev/null
               jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt"}' "$flueAgent/services.json" >/dev/null
               [ -L "$flueAgent/.flue/skills" ] || [ -d "$flueAgent/.flue/skills" ]
+              touch "$out"
+            '';
+
+          # Harness write order is load-bearing: opencode emits the run-mode
+          # runner, flue is applied last and overwrites harness.json, so a stack
+          # with both flue and a model stays service mode.
+          flue-model-harness-order = pkgs.runCommand "check-flue-model-harness-order"
+            {
+              agent = eng.materializeAgent {
+                layerModules = [ kitLayers.flue kitLayers.deepseek ];
+                agentModule = { ... }: {
+                  agent.name = "flue-deepseek-smoke";
+                  agent.description = "Flue + model harness write order";
+                  agent.stack = [ "flue" "deepseek" ];
+                  agent.layers.flue.enable = true;
+                  agent.layers.deepseek.enable = true;
+                };
+              };
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              jq -e '.mode == "service"' "$agent/harness.json" >/dev/null
+              [ -f "$agent/services.json" ]
+              # The opencode module still materializes its helper; only the
+              # harness.json service contract wins.
+              [ -f "$agent/harness/opencode/run.sh" ]
+              touch "$out"
+            '';
+
+          # The materialized helper against a stub opencode CLI: argv mapping,
+          # exit-code passthrough, and conversation → session continuity.
+          opencode-run-helper = pkgs.runCommand "check-opencode-run-helper"
+            {
+              helper = ./modules/harness/opencode-run.sh;
+              nativeBuildInputs = [ pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              work="''${TMPDIR:-$(pwd)}/helper"
+              stubdir="$work/stub"
+              mkdir -p "$stubdir"
+              export STUB_STORE="$work/store"
+              export XDG_STATE_HOME="$work/state"
+              : > "$STUB_STORE"
+
+              cat > "$stubdir/opencode" <<'STUB'
+              #!${pkgs.bash}/bin/bash
+              # Stub of the pinned opencode surfaces the helper relies on:
+              # `run` (with --auto/--session/--) and `session list --format json`
+              # (newest first). Unknown --session ids are rejected like the real CLI.
+              set -uo pipefail
+              printf '%s\n' "$*" >> "$STUB_ARGV_LOG"
+              store="$STUB_STORE"
+              [ -f "$store" ] || : > "$store"
+              case "''${1:-}" in
+                session)
+                  max=0
+                  shift
+                  while [ $# -gt 0 ]; do
+                    case "$1" in
+                      --max-count) max="$2"; shift 2 ;;
+                      *) shift ;;
+                    esac
+                  done
+                  if [ "$max" -gt 0 ]; then
+                    ids="$(head -n "$max" "$store")"
+                  else
+                    ids="$(cat "$store")"
+                  fi
+                  printf '[\n'
+                  first=1
+                  while IFS= read -r id; do
+                    [ -n "$id" ] || continue
+                    if [ "$first" = 1 ]; then first=0; else printf ',\n'; fi
+                    printf '  {"id": "%s", "title": "stub"}' "$id"
+                  done <<< "$ids"
+                  printf '\n]\n'
+                  exit 0
+                  ;;
+                run)
+                  shift
+                  session=""
+                  while [ $# -gt 0 ]; do
+                    case "$1" in
+                      --session) session="$2"; shift 2 ;;
+                      --auto) shift ;;
+                      --) shift; break ;;
+                      *) shift ;;
+                    esac
+                  done
+                  if [ -n "$session" ]; then
+                    grep -qx -- "$session" "$store" || {
+                      echo "Error: Session not found" >&2
+                      exit 1
+                    }
+                    echo "stub: continued $session"
+                    exit "''${STUB_RUN_EXIT:-0}"
+                  fi
+                  next="ses_stub$(( $(wc -l < "$store") + 1 ))"
+                  printf '%s\n' "$next" | cat - "$store" > "$store.next"
+                  mv "$store.next" "$store"
+                  echo "$next"
+                  exit "''${STUB_RUN_EXIT:-0}"
+                  ;;
+              esac
+              echo "stub opencode: unsupported: $*" >&2
+              exit 64
+              STUB
+              chmod +x "$stubdir/opencode"
+              export PATH="$stubdir:$PATH"
+
+              # 1. First run for a conversation: no --session, --data dropped,
+              #    the created session id is stored.
+              STUB_ARGV_LOG="$work/argv1" bash "$helper" \
+                --id conv-a --message "hello one" --data '{"channel":"C1"}' \
+                > "$work/out1" 2>&1
+              [ "$(cat "$work/out1")" = "ses_stub1" ]
+              grep -q -- 'run --auto -- hello one' "$work/argv1"
+              if grep -q -- '--session' "$work/argv1"; then
+                echo "first run must not pass --session" >&2; exit 1
+              fi
+              if grep -q -- '--data' "$work/argv1"; then
+                echo "--data must be dropped" >&2; exit 1
+              fi
+              [ "$(cat "$XDG_STATE_HOME/opencode-run/conv-a")" = "ses_stub1" ]
+
+              # 2. Same conversation again: the stored id is continued, nothing new.
+              STUB_ARGV_LOG="$work/argv2" bash "$helper" \
+                --id conv-a --message "hello two" > "$work/out2" 2>&1
+              grep -q -- '--session ses_stub1' "$work/argv2"
+              [ "$(cat "$work/out2")" = "stub: continued ses_stub1" ]
+              [ "$(wc -l < "$STUB_STORE" | tr -d ' ')" = 1 ]
+              [ "$(cat "$XDG_STATE_HOME/opencode-run/conv-a")" = "ses_stub1" ]
+
+              # 3. A stored id the CLI no longer knows falls back to a fresh run
+              #    and rewrites the mapping.
+              printf 'ses_stale\n' > "$XDG_STATE_HOME/opencode-run/conv-b"
+              STUB_ARGV_LOG="$work/argv3" bash "$helper" \
+                --id conv-b --message "hello three" > "$work/out3" 2>&1
+              if grep -q -- '--session' "$work/argv3"; then
+                echo "stale id must not be passed to --session" >&2; exit 1
+              fi
+              [ "$(cat "$XDG_STATE_HOME/opencode-run/conv-b")" = "ses_stub2" ]
+
+              # 4. No --id: nothing is stored.
+              STUB_ARGV_LOG="$work/argv4" XDG_STATE_HOME="$work/state4" \
+                bash "$helper" --message "no id" > "$work/out4" 2>&1
+              [ ! -e "$work/state4/opencode-run" ]
+
+              # 5. Exit status and a leading-dash prompt survive.
+              STUB_ARGV_LOG="$work/argv5" STUB_RUN_EXIT=3 XDG_STATE_HOME="$work/state5" \
+                bash "$helper" --id conv-c --message "-dash prompt" > "$work/out5" 2>&1 || code=$?
+              [ "''${code:-0}" = 3 ]
+              grep -q -- '-- -dash prompt' "$work/argv5"
+              [ "$(cat "$work/state5/opencode-run/conv-c")" = "ses_stub4" ]
+
+              # 6. Missing --message is a usage error, not a run.
+              if STUB_ARGV_LOG="$work/argv6" bash "$helper" --id conv-d > /dev/null 2>&1; then
+                echo "missing --message must fail" >&2; exit 1
+              fi
+
+              # 7. An id that cannot be a file name gets no continuity.
+              STUB_ARGV_LOG="$work/argv7" XDG_STATE_HOME="$work/state7" bash "$helper" \
+                --id 'slack:C1/169.42' --message "weird id" > "$work/out7" 2>&1
+              if grep -q -- '--session' "$work/argv7"; then
+                echo "unusable conversation id must not continue a session" >&2; exit 1
+              fi
+              [ ! -e "$work/state7/opencode-run" ]
               touch "$out"
             '';
 
