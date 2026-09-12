@@ -25,6 +25,19 @@ describe("agency child wiring", () => {
     expect(ci).toContain("auto_stop_in: 1 day");
     expect(ci).toContain("on_stop: stop_review");
   });
+
+  test("generates a preview RIG_RUNTIME_TOKEN without openssl", () => {
+    const ci = read(".gitlab-ci.yml");
+    const start = ci.indexOf("deploy_review:");
+    const end = ci.indexOf("stop_review:");
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const review = ci.slice(start, end);
+    expect(review).toContain("RIG_RUNTIME_TOKEN");
+    expect(review).not.toContain("openssl");
+    expect(review).toContain("/dev/urandom");
+    expect(review).toContain("${#RIG_RUNTIME_TOKEN}");
+  });
 });
 
 describe("deploy.nix preview isolation", () => {

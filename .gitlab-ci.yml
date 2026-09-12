@@ -269,7 +269,12 @@ deploy_review:
     - !reference [.push:ci-before, before_script]
     - |
       set -euo pipefail
-      export RIG_RUNTIME_TOKEN="$(openssl rand -hex 32)"
+      RIG_RUNTIME_TOKEN="$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
+      if [ "${#RIG_RUNTIME_TOKEN}" -ne 64 ]; then
+        echo "ERROR: failed to generate RIG_RUNTIME_TOKEN"
+        exit 1
+      fi
+      export RIG_RUNTIME_TOKEN
   environment:
     name: review/$CI_COMMIT_REF_SLUG
     url: $PUSH_ENVIRONMENT_URL
