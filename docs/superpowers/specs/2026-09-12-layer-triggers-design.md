@@ -142,7 +142,16 @@ triggers/handlers/<name>.ts     # copied handler
 
 `trigger-providers.json` has no secret values. `secret.env` is the key name only.
 
+`trigger-providers.json` keys `providers` by provider id, and each `kinds.<kind>.match` is **flat**: a JSON path becomes `payload.<path>`, a header stays its own bare name. `match.headers` / `match.payload` are the Nix input shape only.
+
+```json
+{ "providers": { "slack": { "kinds": { "app_mention": {
+  "match": { "payload.event.type": "app_mention" } } } } } }
+```
+
 `triggers.json` lists `{ name, provider, kind, prompt?, handler? }` with paths relative to the agent root.
+
+`secretspec.toml` is a manifest the secretspec SDK can load — `[project]` with `extends` pointing at `secrets/<layer>.secretspec.toml` — because the supervisor loads it to resolve `auth.env` and the handler env.
 
 ## HTTP
 
@@ -182,12 +191,12 @@ GitLab/GitHub/Slack keep their native JSON body. Session/workdir ride on the que
 1. Name = `?session` or the usual auto name from the agent image.
 2. If a session with that name exists: resume when suspended; 409 if stopped/failed; if a prompt is in flight, queue this prompt.
 3. If missing: create with optional workdir query, then prompt.
-4. Render the prompt file with Mustache (`payload`, `headers`, `query`, `body`). Missing paths are empty. Sections (`#` / `^`) are supported (Mustache).
+4. Render the prompt file with Mustache (`payload`, `headers`, `query`, `body`). Missing paths are empty. Sections (`#` / `^`) are supported (Mustache). HTML escaping is off: `respond` bodies are JSON and mention text keeps `<`, `>` and `&`.
 5. Deliver through the existing harness path (`runSessionHarness` / ACP `session/prompt`).
 
 ### Handlers
 
-The supervisor spawns `bun <handlerPath>` as a short-lived process. Stdin is JSON `{ headers, query, payload, body }`. Env includes secretspec values for that agent. cwd is the materialized agent root. Timeout 10s. Non-zero exit is logged and does not fail sibling triggers or change the 202.
+The supervisor spawns `bun <handlerPath>` as a short-lived process. Stdin is JSON `{ headers, query, payload, body }`. Env is `PATH`, `HOME`, `TERM` plus the secretspec values for that agent — a handler does not inherit the supervisor environment. cwd is the materialized agent root. Timeout 10s. Non-zero exit is logged and does not fail sibling triggers or change the 202.
 
 Handlers do not require a session. `slack-mention-reactions` can add an eyes emoji before any session exists.
 

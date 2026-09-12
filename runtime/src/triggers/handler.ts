@@ -2,8 +2,8 @@
  * Trigger handler spawn.
  *
  * After auth + match + dedup, the webhook ingress fans out one `bun` child
- * process per matching trigger that declares a `handler`. Prompt-only
- * triggers are ignored here (Task 8 owns session upsert / Mustache prompts).
+ * process per matching trigger that declares a `handler`. Prompt-only triggers
+ * are ignored here — `triggers/prompt.ts` owns session upsert.
  *
  * The supervisor is vendor-blind: it only knows the handler relative path
  * from `triggers.json` and the agent's secretspec values. Stdin is JSON

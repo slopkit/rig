@@ -7,7 +7,7 @@
  * These fixtures are copied from the engine output shape on purpose — array
  * fixtures hid a 404/204 bug on every real webhook.
  */
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,6 +65,19 @@ const engineShapedCatalog = {
     },
   },
 };
+
+// The engine fixture declares `dedup.payload`, so keep the dedup table in a
+// temp dir instead of the developer's real `$XDG_DATA_HOME/rig`.
+const prevDataDir = process.env.RIG_DATA_DIR;
+
+beforeAll(() => {
+  process.env.RIG_DATA_DIR = mkdtempSync(join(tmpdir(), "rig-cat-data-"));
+});
+
+afterAll(() => {
+  if (prevDataDir === undefined) delete process.env.RIG_DATA_DIR;
+  else process.env.RIG_DATA_DIR = prevDataDir;
+});
 
 function writeEngineHome(): string {
   const home = mkdtempSync(join(tmpdir(), "rig-cat-"));

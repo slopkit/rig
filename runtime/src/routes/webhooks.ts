@@ -7,11 +7,7 @@ import {
 } from "../triggers/catalog.ts";
 import { runMatchingHandlers } from "../triggers/handler.ts";
 import { agentSecretValues } from "../triggers/secrets.ts";
-import {
-  interpolateMessage,
-  verifyProviderAuth,
-  type AuthContext,
-} from "../triggers/auth.ts";
+import { verifyProviderAuth, type AuthContext } from "../triggers/auth.ts";
 import { matchKinds } from "../triggers/match.ts";
 import {
   dedupKey,
@@ -34,10 +30,11 @@ import {
  * runtime is vendor-blind: it reads `trigger-providers.json` from the
  * materialized agent home and matches the route + auth declared there.
  *
- * Task 5: resolve agent, match route, verify auth.
- * Task 6: parse body, match kinds, render `respond` (200), dedup (204), else
- * accept (202). Task 7: fan out handler triggers as `bun` children. Session
- * upsert / Mustache prompts land in Task 8.
+ * Dispatch order: resolve the agent, match a provider route, resolve the
+ * provider secret (503 when missing), verify token / HMAC (401), parse the JSON
+ * body, match kinds (204 on no match), render a `respond` kind (200), drop
+ * duplicates (204), then fan out — handler triggers as `bun` children, prompt
+ * triggers as session upserts — and return 202.
  *
  * Registered via `onRequest` so we control path matching without relying on
  * Elysia param-wildcard routing.
@@ -101,7 +98,7 @@ export function webhookRoutes(deps: RuntimeDeps) {
       }
     }
 
-    // No kinds declared → provider accepts everything (Task 5 behavior).
+    // No kinds declared → the provider accepts everything.
     const kindEntries = Object.entries(provider.kinds);
     if (kindEntries.length === 0) {
       return json(202, { ok: true });
@@ -112,7 +109,7 @@ export function webhookRoutes(deps: RuntimeDeps) {
       return new Response(null, { status: 204 });
     }
 
-    // Step 7: a kind with `respond` short-circuits with a 200.
+    // A kind with `respond` short-circuits with a 200.
     const responder = matched.find((m) => m.kind.respond);
     if (responder?.kind.respond) {
       const rendered = renderTemplate(responder.kind.respond.body, {
@@ -129,7 +126,7 @@ export function webhookRoutes(deps: RuntimeDeps) {
       });
     }
 
-    // Step 8: dedup. The first matching kind supplies the dedup config.
+    // Dedup: the first matching kind supplies the dedup config.
     const first = matched[0]!;
     const key = dedupKey(first.kind, { headers, payload });
     if (key !== undefined) {
@@ -139,9 +136,8 @@ export function webhookRoutes(deps: RuntimeDeps) {
       recordDedup(agent, first.name, key);
     }
 
-    // Step 9: fan out handler triggers (Task 7). Prompt-only triggers are
-    // ignored here; session upsert / Mustache prompts land in Task 8. A
-    // non-zero handler exit is logged and never changes the 202.
+    // Fan out handler triggers. A non-zero handler exit is logged and never
+    // changes the 202.
     const triggersFile = readTriggers(home);
     if (triggersFile && triggersFile.triggers.length > 0) {
       const matchedKindNames = matched.map((m) => m.name);
@@ -156,7 +152,7 @@ export function webhookRoutes(deps: RuntimeDeps) {
         stdin,
       });
 
-      // Step 9b (Task 8): fan out prompt triggers — render with Mustache,
+      // Fan out prompt triggers — render with Mustache,
       // upsert the session, and queue the harness run per session id. The
       // 202 is returned once prompts are accepted; a stopped/failed session
       // flips the response to 409.
@@ -220,6 +216,3 @@ function defaultAgentHomeFor(agent: string): string | null {
 function defaultAgentSecrets(_agent: string, home: string): Record<string, string> {
   return agentSecretValues(home);
 }
-
-// Re-export for Task 6 (respond challenge renders via Mustache over payload).
-export { interpolateMessage };

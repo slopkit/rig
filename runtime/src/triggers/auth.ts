@@ -16,7 +16,11 @@ export type AuthContext = {
 
 /**
  * Small interpolator for `{{headers.*}}`, `{{query.*}}`, `{{body}}`.
- * Full Mustache (sections, `payload.*`) is Task 6.
+ *
+ * Deliberately not Mustache: an HMAC message must reproduce the vendor's bytes
+ * exactly, so it cannot go through a renderer with escaping, lambdas or
+ * sections. It also runs before the body is parsed, so `payload.*` is not
+ * available here — vendors sign the raw body, timestamps and headers.
  */
 export function interpolateMessage(template: string, ctx: AuthContext): string {
   return template.replace(/\{\{([^}]+)\}\}/g, (_match, key: string) => {

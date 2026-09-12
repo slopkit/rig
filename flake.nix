@@ -365,7 +365,7 @@
           support = pkgs.runCommand "check-agent-support"
             {
               inherit support;
-              nativeBuildInputs = [ pkgs.jq ];
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
             }
             ''
               set -euo pipefail
@@ -386,7 +386,7 @@
               jq -e '.providers.slack.auth.env == "SLACK_SIGNING_SECRET"' "$support/trigger-providers.json" >/dev/null
               jq -e '(.providers.slack.auth | has("value")) | not' "$support/trigger-providers.json" >/dev/null
               jq -e '.providers.slack.routes[0].path == "webhooks/slack"' "$support/trigger-providers.json" >/dev/null
-              jq -e '.providers.slack.kinds.app_mention.match.payload."event.type" == "app_mention"' "$support/trigger-providers.json" >/dev/null
+              jq -e '.providers.slack.kinds.app_mention.match."payload.event.type" == "app_mention"' "$support/trigger-providers.json" >/dev/null
               # Stack includes both trigger layers (base is auto-prepended).
               jq -e '.stack | index("slack-triggers")' "$support/stack.json" >/dev/null
               jq -e '.stack | index("slack-mention-reactions")' "$support/stack.json" >/dev/null
@@ -396,6 +396,19 @@
               [ -f "$support/secrets/slack-mention-reactions.secretspec.toml" ]
               grep -q 'SLACK_BOT_TOKEN' "$support/secrets/slack-mention-reactions.secretspec.toml"
               ! grep -q 'SLACK_BOT_TOKEN' "$support/secrets/slack-triggers.secretspec.toml"
+              # The supervisor resolves webhook secrets by loading this manifest
+              # with the secretspec SDK, so `extends` belongs to [project].
+              python3 - "$support" <<'PY'
+              import sys, tomllib
+              from pathlib import Path
+              root = Path(sys.argv[1])
+              spec = tomllib.loads((root / "secretspec.toml").read_text())
+              assert sorted(spec["project"]["extends"]) == [
+                  "./secrets/slack-mention-reactions.secretspec.toml",
+                  "./secrets/slack-triggers.secretspec.toml",
+              ], spec
+              assert "profiles" in spec, spec
+              PY
               touch "$out"
             '';
 
