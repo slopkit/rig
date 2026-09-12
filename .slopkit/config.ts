@@ -12,7 +12,7 @@ export default {
     reviewer: true,
     tester: true,
   },
-  previewEnvironments: false,
+  previewEnvironments: true,
   sync: {
     onPush: true,
     onWebhook: true,

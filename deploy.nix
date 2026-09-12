@@ -1,4 +1,10 @@
 { variables, ... }:
+let
+  preview =
+    (variables.PUSH_PREVIEW or "") == "1"
+    || (variables.PUSH_PREVIEW or "") == "true";
+  storageSize = if preview then "5Gi" else "20Gi";
+in
 {
   app = {
     name = "slopkit-rig";
@@ -11,6 +17,9 @@
       RIG_RUNTIME_TOKEN = variables.RIG_RUNTIME_TOKEN;
       RIG_DATA_DIR = "/data";
       GITLAB_HOST = "gitlab.techtailors.net";
+      DEEPSEEK_API_KEY = variables.DEEPSEEK_API_KEY;
+      SECRETSPEC_PROVIDER = "env";
+    } // (if preview then {} else {
       GITLAB_TOKEN = variables.GITLAB_GROUP_ACCESS_TOKEN or
         variables.GITLAB_TOKEN;
       KIT_TOKEN_SCAFFOLDER = variables.KIT_TOKEN_SCAFFOLDER;
@@ -18,20 +27,18 @@
       KIT_TOKEN_DEVELOPER = variables.KIT_TOKEN_DEVELOPER;
       KIT_TOKEN_REVIEWER = variables.KIT_TOKEN_REVIEWER;
       KIT_TOKEN_TESTER = variables.KIT_TOKEN_TESTER;
-      DEEPSEEK_API_KEY = variables.DEEPSEEK_API_KEY;
       # In-cluster Postgres (db-operator → postgresql.postgresql.svc).
       # Group FLUE_DATABASE_URL stays @127.0.0.1 for discworld kubectl-postgres-tunnel.
       FLUE_DATABASE_URL =
         "postgres://${variables.FLUE_PG_USER}:${variables.FLUE_PG_PASSWORD}@postgresql.postgresql.svc.cluster.local:5432/${variables.FLUE_PG_DATABASE}?sslmode=disable";
       DATABASE_URL =
         "postgres://${variables.FLUE_PG_USER}:${variables.FLUE_PG_PASSWORD}@postgresql.postgresql.svc.cluster.local:5432/${variables.FLUE_PG_DATABASE}?sslmode=disable";
-      SECRETSPEC_PROVIDER = "env";
-    };
+    });
 
-    # Keep at the live PVC size. fast-essential cannot expand volumes, so a
-    # larger claim fails the deploy with Forbidden on relay-data.
+    # Production must stay 20Gi (fast-essential cannot expand). Preview is 5Gi
+    # in a unique slopkit-rig-rev-* namespace; stop_review deletes that namespace.
     storage.enable = true;
-    storage.size = "20Gi";
+    storage.size = storageSize;
     storage.path = "/data";
 
     replicas = 1;
@@ -43,7 +50,7 @@
       healthPath = "/healthz";
       privileged = true;
       storage.enable = true;
-      storage.size = "20Gi";
+      storage.size = storageSize;
       storage.path = "/data";
     };
   };
