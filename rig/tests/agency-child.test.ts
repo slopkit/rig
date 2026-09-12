@@ -26,3 +26,21 @@ describe("agency child wiring", () => {
     expect(ci).toContain("on_stop: stop_review");
   });
 });
+
+describe("deploy.nix preview isolation", () => {
+  test("branches on PUSH_PREVIEW and uses a 5Gi preview volume", () => {
+    const nix = read("deploy.nix");
+    expect(nix).toContain("variables.PUSH_PREVIEW");
+    expect(nix).toContain("5Gi");
+    expect(nix).toContain("20Gi");
+  });
+
+  test("keeps GitLab and Flue secrets off the preview env", () => {
+    const nix = read("deploy.nix");
+    expect(nix).toContain("if preview then {} else");
+    expect(nix).toMatch(/KIT_TOKEN_SCAFFOLDER/);
+    expect(nix).toMatch(/FLUE_DATABASE_URL/);
+    expect(nix).toContain("DEEPSEEK_API_KEY");
+    expect(nix).toContain("privileged = true");
+  });
+});
