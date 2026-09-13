@@ -43,8 +43,8 @@ rig build/pull/push  ──►  named registries  ◄──  hub (browse/publish
 - **Nix is the source of truth**; OCI images are an optional export of the same build.
 - **Named registries** may expose nix binary-cache and/or OCI transports under one name.
 - **ACP** is the streaming API for editors/CI (full agentic context). **AG-UI** is deferred (roadmap).
-- **`rig attach`** targets a **runtime** session’s harness UI (incl. remote).
-- Active harnesses: **OpenCode** and **Claude Code**. Each is a module under `modules/harness/` that generates its own config from native skills, hooks, and models. Add a harness by adding a module — do not special-case tools in `materialize.nix`.
+- **`rig attach`** targets a **runtime** session’s harness UI (incl. remote). OpenCode ACP sessions have no harness TTY; `rig attach` shows Process output (stderr / trigger), the same as Flue.
+- Active harnesses: **Claude Code**. Claude is a module under `modules/harness/` that generates its own config from native skills, hooks, and models. OpenCode is the stacked `layers/opencode` layer, not a harness module. Agents that run OpenCode stack `opencode` (including `slack-agent` and `deepwriter`). Add a harness by adding a module — do not special-case tools in `materialize.nix`.
 
 ## Nix builds — do not reimplement in TypeScript
 
@@ -86,7 +86,7 @@ the **secretspec SDK** (`scopes.s3`). Pull is anonymous. Bare `name@tag` walks
 | Concern | Owner | Not allowed |
 |---|---|---|
 | Read layer/agent declarations (`depends`, skills, MCP, sandbox, files, hooks, secretspec, stack) | **`nix eval`** via engine flake `lib.evalKit` (wrapper: `rig/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix`; scanning a workspace tree as the API |
-| Compose + materialize `.agent/` (merged files, sandbox policy, native skills, `mcp.json`, secretspec extends, stack metadata, **all** harness configs) | **Nix derivation** via engine flake `lib.materializeAgent` / agent flake `packages.default` | Reimplementing merge/build in TypeScript; **copying store outputs with Bun/Node**; Bun-fetched skills; hand-written `opencode.json` in layers |
+| Compose + materialize `.agent/` (merged files, sandbox policy, native skills, `mcp.json`, collected `services.json`, secretspec extends, stack metadata, **all** harness configs) | **Nix derivation** via engine flake `lib.materializeAgent` / agent flake `packages.default` | Reimplementing merge/build in TypeScript; **copying store outputs with Bun/Node**; Bun-fetched skills; hand-written `opencode.json` in layers |
 | Registry pull/push (**flake refs + locks**), runtime HTTP/ACP/attach CLI | **`rig` (Bun)** | Embedding a second composition engine; injecting absolute cache dirs into materialize; treating registry pull as a source-tree copy for builds |
 
 Rules for agents and humans:
@@ -234,7 +234,7 @@ Skills are first-class composed data, not a harness-specific file drop.
 - Layers **declare** them (`agent.layers.<name>.skills` — local `path` or GitHub `repo`+`rev`+SRI `hash`).
 - `evalKit` **collects** them onto the agent (`agent.skills`; later stack entries win on the same name).
 - Materialize always installs the canonical tree at `skills/<name>/`.
-- **Every supported harness module** then installs that tree into the paths the tool actually scans (OpenCode: `.config/opencode/skills`, `.agents/skills`, plus `opencode.json` `"skills": ["~/skills"]`; Claude Code: `.claude/skills`). Defining a skill is enough — do not add per-harness copies or `files."opencode.json"`.
+- The `layers/opencode` layer installs that tree into `.config/opencode/skills`, `.agents/skills`, and `opencode.json` `"skills": ["~/skills"]`; Claude Code’s harness module installs it into `.claude/skills`. Defining a skill is enough — do not add per-harness copies or `files."opencode.json"`.
 
 GitHub skills are pinned with **`rev` + SRI `hash`** (`sha256-…`), resolved by Nix via `pkgs.fetchFromGitHub` in [`modules/agent/skill-src.nix`](./modules/agent/skill-src.nix) during `materialize.nix`. Optional `skill` selects a subdirectory (`skills/<name>` or `<name>`). Example:
 
@@ -256,16 +256,16 @@ Local and GitHub skills compose the same way in the stack.
 
 Layers declare `models.default` and `models.providers.<id>` (`kind`, `baseURL`, `apiKeyEnv`, model display names). Harness modules map that into vendor config. The DeepSeek layer is a model provider, not an OpenCode JSON file.
 
-### Harness modules
+### Harness modules and OpenCode
 
 Each harness is a Nix module in [`modules/harness/`](./modules/harness/) that receives the composed agent (`skills`, `hooks`, `models`) and returns generated `files` plus `skillLinks` to canonical `skills/`.
 
-| Harness | Skill install | Generated from |
+| Harness/module | Skill install | Generated from |
 |---|---|---|
-| **opencode** | `.config/opencode/skills`, `.agents/skills` | models → `opencode.json`; hooks → `harness/opencode/opencode-kit-hooks.js` |
 | **claude** | `.claude/skills` | hooks → `.claude/settings.json` |
+| **`layers/opencode`** | `.config/opencode/skills`, `.agents/skills` | models → `opencode.json`; hooks → OpenCode plugin; collected tools → `.opencode/tools/`; service → `services.opencode` |
 
-Materialize applies **all** of them. `packages.opencode` is an alias of `default`. `rig build --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
+Materialize applies the Claude harness module and the stacked OpenCode layer when present. `packages.opencode` is an alias of `default`. `rig build --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
 
 Cursor, Windsurf, Pi, Codex — add a module when needed (`docs/superpowers/roadmap.md`).
 
@@ -307,11 +307,11 @@ sandbox = {
 ### Hooks module (cross-harness)
 
 Layers declare **portable** hooks (`session.start|idle|end`, `prompt.submit`, `tool.before|after`, `permission.ask`, …).
-Each **harness module** maps them into vendor files (OpenCode plugin, Claude `settings.json`, …). Unknown hook ids for a given harness are skipped.
+Each harness module or vendor layer maps them into vendor files (Claude `settings.json`, OpenCode plugin, …). Unknown hook ids for a given surface are skipped.
 
 ### Capabilities
 
-`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, `triggers`, `triggerProvider`, `tools` (harness tools; OpenCode installs `.opencode/tools/<name>.ts` — the attr key is the tool name, e.g. `slack-send-message`; not MCP), `disableNativeTools` (deny built-in harness tools; keep collected layer tools), plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
+`depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `services` (collected like `mcp`; materialize writes `services.json`; service `work.kind` is `http` or `acp`), `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, `triggers`, `triggerProvider`, `tools` (harness tools; OpenCode installs `.opencode/tools/<name>.ts` — the attr key is the tool name, e.g. `slack-send-message`; not MCP), `disableNativeTools` (deny built-in harness tools; keep collected layer tools), plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
 
 ### Remote layers (v1 — core)
 
@@ -331,6 +331,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 | [`docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md`](./docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md) | Native skills + harness modules |
 | [`docs/superpowers/specs/2026-09-12-layer-triggers-design.md`](./docs/superpowers/specs/2026-09-12-layer-triggers-design.md) | Layer webhook triggers + trigger providers |
 | [`docs/superpowers/specs/2026-09-13-trigger-session-identity-design.md`](./docs/superpowers/specs/2026-09-13-trigger-session-identity-design.md) | Trigger `session` Mustache; Slack workspace+channel upsert |
+| [`docs/superpowers/specs/2026-09-13-opencode-acp-session-service-design.md`](./docs/superpowers/specs/2026-09-13-opencode-acp-session-service-design.md) | OpenCode ACP session service |
 | `docs/superpowers/roadmap.md` | Deferred / unlocked features |
 | `docs/superpowers/research/` | Protocol, suspend, MicroVM notes |
 
@@ -359,7 +360,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - Pulled agents and local runtime do not require a kit workspace (`flake.nix`); that is only for authoring custom images. Default session name from an agent image ref is the artifact name (`deepwriter`), not the tag (`latest`). A runtime tree with `flake.nix` but no `.git` (the container image) treats a bare agent name as `name@latest` and pulls it — do not nix-eval `/app`. A git checkout still builds from the catalog. Agent webhook routes 404 until that image is on the runtime.
 - Runtime image builds must `COPY patches/` before `bun install --frozen-lockfile` because `bun.lock` references patched deps (e.g. `secretspec@0.20.0.patch`).
 - `repo.slopkit.dev` is the default named registry (Garage website bucket); `loadCatalog` must prefer anonymous HTTPS `catalog.json` before S3 so publish does not wipe foreign home-page entries.
-- Opt-in `secretGuard` layer wraps session processes with `LD_PRELOAD`; the runtime holds the real↔fake map and guest env is fakes unless the process id is privileged. Default privileged: `harness:opencode`, `harness:claude` — Bun `--compile` binaries with a static BoringSSL, so the wrap cannot rewrite their own TLS. Flue and Node MCP servers run on a dynamic libssl, so exec/stdio/`SSL_write` covers them and they stay unprivileged. No MITM proxy. `rig shell --raw-secrets` is real env, no preload.
+- Opt-in `secretGuard` layer wraps session processes with `LD_PRELOAD`; the runtime holds the real↔fake map and guest env is fakes unless the process id is privileged. Default privileged: `service:opencode`, `harness:opencode`, `harness:claude` — Bun `--compile` binaries with a static BoringSSL, so the wrap cannot rewrite their own TLS. Flue and Node MCP servers run on a dynamic libssl, so exec/stdio/`SSL_write` covers them and they stay unprivileged. No MITM proxy. `rig shell --raw-secrets` is real env, no preload.
 - Compiled `rig` uses official Bun targets (`bun-linux-x64-baseline`, `bun-linux-arm64`, `bun-darwin-arm64`, `bun-darwin-x64-baseline`) so Linux loaders are FHS; never leave a `/nix/store` interpreter in the binary, and do not patchelf those portable Linux builds for NixOS.
 - Flue `/v1/prompt` maps conversation-stream chunks onto ACP `updates` (thought, tool_call, tool_call_update, assistant text). The harness runner forwards a generic `updates` array and stays Flue-blind; ACP pushes those instead of dumping `{ output }` when the array is non-empty. Flue agent-server prompt failures should print the settlement `cause`, not only the `AgentRunError` wrapper stack.
 - Local inventory is SQLite at `~/.local/share/rig/rigdb.sqlite` (`$XDG_DATA_HOME/rig/rigdb.sqlite`); pulled agents/layers and later local state share it.
