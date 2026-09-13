@@ -58,10 +58,21 @@ export function fakeAcpPeer(options: FakeOptions = {}) {
         if (message.method === "initialize" && message.id !== undefined) {
           expectParams(message.params, {
             protocolVersion: 1,
-            clientInfo: { name: "rig-runtime" },
           });
-          if ("clientCapabilities" in message.params) {
-            throw new Error("initialize must omit clientCapabilities");
+          if (message.params?.clientInfo?.name !== "rig-runtime") {
+            throw new Error(`unexpected clientInfo.name: ${JSON.stringify(message.params)}`);
+          }
+          if (
+            typeof message.params?.clientInfo?.version !== "string" ||
+            message.params.clientInfo.version.length === 0
+          ) {
+            throw new Error(`unexpected clientInfo.version: ${JSON.stringify(message.params)}`);
+          }
+          if (
+            message.params?.clientCapabilities?.fs !== undefined ||
+            message.params?.clientCapabilities?.terminal !== undefined
+          ) {
+            throw new Error("initialize must omit clientCapabilities.fs and terminal");
           }
           if (!options.hangInitialize) {
             send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1 } });

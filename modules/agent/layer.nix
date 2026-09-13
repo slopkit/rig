@@ -26,13 +26,13 @@
     skills = lib.mkOption {
       type = lib.types.listOf (lib.types.submodule (import ./skill.nix));
       default = [ ];
-      description = "Native skills contributed by this layer. Collected onto the agent and installed by every harness module.";
+      description = "Native skills contributed by this layer. Collected onto the agent; harness modules and vendor layers such as opencode install them in tool-native paths.";
     };
 
     models = lib.mkOption {
       type = lib.types.submodule (import ./model.nix);
       default = { };
-      description = "Portable model/provider declarations. Harness modules generate vendor config; do not ship opencode.json here.";
+      description = "Portable model/provider declarations. Harness modules and vendor layers such as opencode generate their own config from the collected models.";
     };
 
     mcp = lib.mkOption {
@@ -202,7 +202,7 @@
         };
       }));
       default = [ ];
-      description = "Portable hooks; each harness module maps these into vendor config.";
+      description = "Portable hooks; harness modules and vendor layers such as opencode map supported ids into vendor config.";
     };
 
     tools = lib.mkOption {
@@ -223,8 +223,8 @@
         Harness tools this layer contributes. Later stack entries win on the
         same name. The attr key is the tool name (e.g. `slack-send-message`).
         Names must match [a-zA-Z0-9_-]+ (OpenAI/DeepSeek function names).
-        Do not put `opencode.json` or MCP servers here — harness modules install
-        each source as `.opencode/tools/<name>.ts`.
+        Do not put `opencode.json` or MCP servers here. The opencode layer
+        installs each collected source as `.opencode/tools/<name>.ts`.
       '';
     };
 

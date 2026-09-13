@@ -1,3 +1,5 @@
+import { RUNTIME_VERSION } from "./version.ts";
+
 export type AcpPermissionOption = {
   optionId: string;
   name?: string;
@@ -205,7 +207,7 @@ export async function connectAcpWork(
   try {
     const initializeRequest = request("initialize", {
       protocolVersion: 1,
-      clientInfo: { name: "rig-runtime" },
+      clientInfo: { name: "rig-runtime", version: RUNTIME_VERSION },
     });
     const initialize = await withTimeout(
       initializeRequest.promise,
