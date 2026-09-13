@@ -149,7 +149,7 @@ export function bwrapEnterArgs(opts: {
    * this so SIGTERM to bwrap reaps everything the service forked.
    */
   unsharePid?: boolean;
-  /** Kill the sandbox when the supervisor exits, instead of orphaning it. */
+  /** Kill the sandbox when the runtime exits, instead of orphaning it. */
   dieWithParent?: boolean;
   /** Extra bwrap args inserted before the command (secretGuard socket bind). */
   extraArgs?: string[];

@@ -10,7 +10,7 @@ SecretSpec values are injected into every session process with `bwrap --setenv`.
 
 ## Decision
 
-An opt-in **`secretGuard` layer** wraps session processes with `LD_PRELOAD`. The supervisor holds a real↔fake map. Guest env is fakes unless the process id is on the privileged list.
+An opt-in **`secretGuard` layer** wraps session processes with `LD_PRELOAD`. The runtime holds a real↔fake map. Guest env is fakes unless the process id is on the privileged list.
 
 ## Nix catalog
 
@@ -49,7 +49,7 @@ A privileged process gets real values for every `secret = true` name. Children s
 - `send` / `write` on non-stdio fds: fake→real only
 - Never real→fake on the network path
 
-Map stays in supervisor memory. Guest gets a unix socket, not a map file.
+Map stays in runtime memory. Guest gets a unix socket, not a map file.
 
 `rig shell --raw-secrets` is real env, no preload. Attach stays wrapped.
 

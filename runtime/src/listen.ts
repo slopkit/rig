@@ -1,5 +1,5 @@
 /**
- * Listen as the rig runtime supervisor (TLS HTTP).
+ * Listen as the rig runtime (TLS HTTP).
  *
  * Used by `bun run runtime/src/server.ts` and by a compiled `rig runtime __listen`.
  *

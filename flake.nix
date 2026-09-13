@@ -462,7 +462,7 @@
               [ ! -e "$support/harness.json" ]
               [ ! -e "$support/services.json" ]
               [ ! -e "$support/harness/opencode/run.sh" ]
-              # The supervisor resolves webhook secrets by loading this manifest
+              # The runtime resolves webhook secrets by loading this manifest
               # with the secretspec SDK, so `extends` belongs to [project].
               python3 - "$support" <<'PY'
               import sys, tomllib

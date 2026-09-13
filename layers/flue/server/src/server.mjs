@@ -2,7 +2,7 @@
 // Warm Flue session service.
 //
 // One process per session: `start()` boots the Flue runtime once, then every
-// prompt is a `POST /v1/prompt` on loopback. The runtime supervisor starts this
+// prompt is a `POST /v1/prompt` on loopback. The runtime starts this
 // from `services.json` and delivers work to it — there is no `flue run` per
 // prompt, and the app root stays under `/lib` regardless of the session cwd.
 import http from "node:http";

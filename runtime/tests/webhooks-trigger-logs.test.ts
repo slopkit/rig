@@ -100,7 +100,7 @@ function recordingLogs(
 ): SessionLogStore {
   return {
     append(sessionId, frame) {
-      events.push(`frame:${frame.category ?? "supervisor"}`);
+      events.push(`frame:${frame.category ?? "runtime"}`);
       return inner.append(sessionId, frame);
     },
     backlog: (sessionId, stream) => inner.backlog(sessionId, stream),

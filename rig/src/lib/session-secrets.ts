@@ -123,7 +123,7 @@ export function requiredSecretNames(path: string): string[] {
  *
  * `dotenvRoot` only picks the `.env` file for the dotenv provider; the manifest
  * itself may live anywhere, including a read-only Nix store path (that is how
- * the supervisor resolves webhook secrets for a pulled agent).
+ * the runtime resolves webhook secrets for a pulled agent).
  */
 export function loadSecretsFromManifest(
   path: string,

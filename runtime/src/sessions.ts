@@ -10,7 +10,7 @@ function newId(): string {
   return crypto.randomUUID();
 }
 
-/** Create / supervisor progress lines for the Process tab. */
+/** Create / runtime progress lines for the Process tab. */
 function noteProcess(sessionId: string, text: string): void {
   const line = text.endsWith("\n") ? text : `${text}\n`;
   getSessionLogStore().append(sessionId, {

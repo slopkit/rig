@@ -19,7 +19,7 @@
 - Service crash between prompts: fail the prompt and log (no auto-restart in v1).
 - Keep `mcp.json` spawn as today (parallel to `services.json`); do not merge MCP in this plan.
 - Flue server implementation: **`start()` sidecar + Node HTTP**, not full Vite/Hono deploy, for v1.
-- When supervisor HTTP/API/attach contract changes, bump `runtime/package.json` `version`.
+- When runtime HTTP/API/attach contract changes, bump `runtime/package.json` `version`.
 - Nix owns composition; do not reimplement materialize merge in TypeScript.
 - Conventional commits; do not commit secrets or `node_modules`.
 - Repos: primarily `slopkit-rig`; Agency layer changes in `gitlab-agency`.
@@ -540,7 +540,7 @@ export async function deliverHttpWork(
 }
 ```
 
-Note: `fetch` from the supervisor host must reach `127.0.0.1:3583` **inside** the service’s network namespace. If bwrap isolates net so the host cannot connect, deliver work via a helper that runs **inside** bwrap (e.g. `bwrap … curl …`) or share net with the host. **v1 choice:** use the same network as today’s MCP (whatever `bwrapEnterArgs` already does). If loopback is not shared, implement `deliverHttpWork` by spawning `bwrapEnterArgs({ command: ["curl", "-fsS", …] })` and parsing stdout. Prefer curl-in-bwrap if a host `fetch` test against a bwrap-only listener fails in Task 2 integration. Document the chosen path in the commit message.
+Note: `fetch` from the runtime host must reach `127.0.0.1:3583` **inside** the service’s network namespace. If bwrap isolates net so the host cannot connect, deliver work via a helper that runs **inside** bwrap (e.g. `bwrap … curl …`) or share net with the host. **v1 choice:** use the same network as today’s MCP (whatever `bwrapEnterArgs` already does). If loopback is not shared, implement `deliverHttpWork` by spawning `bwrapEnterArgs({ command: ["curl", "-fsS", …] })` and parsing stdout. Prefer curl-in-bwrap if a host `fetch` test against a bwrap-only listener fails in Task 2 integration. Document the chosen path in the commit message.
 
 - [ ] **Step 4: Tests PASS; bump version to 0.3.14**
 

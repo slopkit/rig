@@ -1,12 +1,12 @@
 // Eyes handler — react to a Slack app_mention with the eyes emoji.
 //
-// The supervisor spawns `bun <handler>` with the webhook envelope on stdin:
+// The runtime spawns `bun <handler>` with the webhook envelope on stdin:
 //   { headers, query, payload, body }
 // where `payload.event` carries the Slack event fields. A raw Slack body
 // (top-level `event`) is also accepted so this file stays runnable from a
 // `curl | bun eyes.ts` smoke without the runtime wrapper.
 //
-// Env: SLACK_BOT_TOKEN (Bearer) — provided by secretspec on the supervisor.
+// Env: SLACK_BOT_TOKEN (Bearer) — provided by secretspec on the runtime.
 // Exit 1 if Slack's `ok` is false so the failure is observable in logs.
 
 const token = process.env.SLACK_BOT_TOKEN ?? "";

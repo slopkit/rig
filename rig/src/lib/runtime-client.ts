@@ -1,10 +1,10 @@
 /**
- * HTTPS client for the rig runtime supervisor.
+ * HTTPS client for the rig runtime.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { envFirst } from "./env.ts";
-import { currentSupervisor } from "./supervisors.ts";
+import { currentRuntime } from "./runtimes.ts";
 import type { TransferState } from "./transfer.ts";
 import { defaultConfigDir } from "./xdg.ts";
 
@@ -75,7 +75,7 @@ function isLocalHost(hostname: string): boolean {
   );
 }
 
-/** True when a supervisor URL points at this machine (auto-start is allowed). */
+/** True when a runtime URL points at this machine (auto-start is allowed). */
 export function isLocalRuntimeUrl(url: string): boolean {
   try {
     return isLocalHost(new URL(url).hostname);
@@ -276,13 +276,13 @@ export class RuntimeClient {
 /**
  * Resolve runtime connection:
  *   1. env (RIG_RUNTIME_* / KIT_RUNTIME_*)
- *   2. current entry in `$XDG_CONFIG_HOME/rig/supervisors.json`
+ *   2. current entry in `$XDG_CONFIG_HOME/rig/runtimes.json`
  *   3. `$XDG_CONFIG_HOME/rig/runtime.json` from `rig runtime start`
  *   4. localhost defaults (url + token=dev + insecure TLS)
  */
 export function runtimeFromEnv(): RuntimeClient {
   const file = readRuntimeConnectFile();
-  const saved = currentSupervisor();
+  const saved = currentRuntime();
   const baseUrl =
     envFirst("RIG_RUNTIME_URL", "KIT_RUNTIME_URL") ||
     saved?.url ||

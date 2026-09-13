@@ -18,7 +18,7 @@ branch URL.
 - Finish this repo as an Agency child, same shape as `slopkit/site`.
 - Add a project Cursor skill that can create Agency work and, when asked,
   dispatch implementation to remote agents on production Rig.
-- Ship MR review apps of the supervisor so Tester (and a human) can hit the
+- Ship MR review apps of the runtime so Tester (and a human) can hit the
   branch URL, including `rig session create` against that preview.
 - Tear review apps down so namespaces and PVCs do not linger.
 
@@ -27,7 +27,7 @@ branch URL.
 - A `rig agency` CLI or a second work tracker inside Rig.
 - Reimplementing Agency tools (`mr_set_status`, `spec_split_to_plans`) in
   this repo.
-- Pointing kit-relay at preview supervisors. Agency dispatch stays on production
+- Pointing kit-relay at preview runtimes. Agency dispatch stays on production
   Rig.
 - GitLab native Epics as the tracker. Tracker is Agency `kit::*` MRs.
 - Running `agency-*` role agents on preview (no `KIT_TOKEN_*`, no Flue DB on
@@ -129,7 +129,7 @@ fleet.
 - A `RIG_RUNTIME_TOKEN` generated in the review job.
 - Model keys (`DEEPSEEK_API_KEY`) so a harness can start.
 - No GitLab or Flue secrets. `GET /` stays public. Session create against the
-  preview URL uses the preview token (`rig supervisor login` / session create
+  preview URL uses the preview token (`rig runtime login` / session create
   on `https://slopkit-rig-rev-<slug>.slopkit.dev`).
 
 A pulled agent can run on preview. `agency-*` role images that comment as

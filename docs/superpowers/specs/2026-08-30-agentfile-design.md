@@ -72,7 +72,7 @@ Canonical copy for agents: **`AGENTS.md`** at repo root.
 | Topic | Decision |
 |---|---|
 | Definition | Nix modules + devenv + secretspec; Nix source of truth; OCI optional export |
-| Projects | **`rig`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website, **postponed** — scaffold + `hub/AGENTS.md`) |
+| Projects | **`rig`** (CLI), **`runtime`** (runtime/backends), **`hub`** (website, **postponed** — scaffold + `hub/AGENTS.md`) |
 | CLI | `rig` — does not embed runtime; calls runtime over TLS + token |
 | Registries | Named registries (nix +/or OCI); **remote layer fetch in v1** (core); **hub** website deferred (roadmap) |
 | Layers | depends, skills (local **or GitHub repo** via skills CLI model), packages, mcp, secrets, env, files, **sandbox**, hooks, … |
@@ -86,7 +86,7 @@ Canonical copy for agents: **`AGENTS.md`** at repo root.
 | Tags | Arbitrary tags; prefer **`name@latest`**; digests for pins |
 | Audit | **Roadmap** |
 | Streaming API | **ACP**; `rig attach` = harness UI (remote over TLS+token) |
-| Workers | Supervisor owns sessions; CI attaches |
+| Workers | Runtime owns sessions; CI attaches |
 | Backends | **`firecracker`**, **`nix`**; future backends unlocked |
 | Suspend (v1) | **Firecracker** only — durable microVM memory snapshots; `nix` has no RAM suspend |
 | Cross-platform MicroVM | **Deferred, unlocked** — see roadmap |
@@ -106,7 +106,7 @@ Canonical copy for agents: **`AGENTS.md`** at repo root.
 ### Sandbox (default deny)
 
 - **Network egress:** deny all unless allowed by domain, IP, or subnet (CIDR).
-- **Writes:** deny all except supervisor ephemeral paths + layer/agent `fs.writeAllow` paths.
+- **Writes:** deny all except runtime ephemeral paths + layer/agent `fs.writeAllow` paths.
 - Stack merge: **union of allows — later layers may widen**. Optional denies with later-wins on the same selector.
 - Enforced per backend (Firecracker + guest controls; `nix` best-effort / documented limits).
 
@@ -124,7 +124,7 @@ Portable hook ids → harness-native install. **v1 target: OpenCode** plugins. D
 
 `rig pull` / build resolves `registry:layer` refs through named registries into the local cache, then into the Nix layer graph. Local and remote layers compose identically.
 
-## Supervisor session API (sketch)
+## Runtime session API (sketch)
 
 ```
 POST /v1/sessions
@@ -137,7 +137,7 @@ POST /v1/sessions/:id/suspend|resume
 DELETE /v1/sessions/:id
 
 # Remote harness UI:
-#   rig attach <name|id> --supervisor <url>
+#   rig attach <name|id> --runtime <url>
 #   → authenticated WebSocket/SSH PTY relay to harness
 ```
 

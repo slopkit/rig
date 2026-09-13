@@ -1,5 +1,5 @@
 /**
- * Start the rig runtime (Elysia supervisor) as a child process.
+ * Start the rig runtime (Elysia HTTPS server) as a child process.
  * Ensures TLS certs exist unless RIG_TLS_* / KIT_TLS_* already set.
  * Writes `$XDG_CONFIG_HOME/rig/runtime.json` so clients need no env vars.
  */

@@ -1,6 +1,6 @@
 # runtime
 
-Supervisor and execution backends for SlopKit Rig agents (`firecracker`, `nix`, …).
+Runtime and execution backends for SlopKit Rig agents (`firecracker`, `nix`, …).
 
 - **Elysia** HTTPS API — sessions, attach WebSocket PTY, ACP JSON-RPC
 - Does **not** live inside the `rig` CLI — `rig` is a client

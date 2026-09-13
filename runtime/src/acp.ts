@@ -1,6 +1,6 @@
 /**
  * Minimal ACP (Agent Client Protocol) JSON-RPC bridge for the rig runtime.
- * Full remote ACP transport is still evolving; this supervisor endpoint
+ * Full remote ACP transport is still evolving; this runtime endpoint
  * accepts JSON-RPC over HTTPS so editors/CI can talk to a session.
  *
  * @see docs/superpowers/research/2026-08-30-agent-streaming-protocols.md

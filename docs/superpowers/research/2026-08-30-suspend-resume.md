@@ -62,7 +62,7 @@ Stop Postgres cleanly; WAL/data dir on volume; restart agent + DB.
 
 - Treat **sandbox = unit of suspend** (agent harness + layer services like Postgres), not the harness PID alone.
 - Prefer **microVM snapshots** when `backend=container` evolves to “secure worker”; use **Podman+CRIU** as a pragmatic Linux-host path.
-- API sketch: `kit suspend <session>` / `kit resume <session>` → supervisor checkpoints sandbox; ACP session id remains; clients reattach after resume.
+- API sketch: `kit suspend <session>` / `kit resume <session>` → runtime checkpoints sandbox; ACP session id remains; clients reattach after resume.
 - Document: external SaaS DBs ≠ preserved; only **in-layer** services in the sandbox memory image.
 
 ## References

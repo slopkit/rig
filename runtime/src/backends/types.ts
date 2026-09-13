@@ -1,4 +1,4 @@
-/** Pluggable execution backends for the runtime supervisor. */
+/** Pluggable execution backends for the runtime. */
 
 import type { TransferState } from "../../../rig/src/lib/transfer.ts";
 import type { WorkdirSpec } from "../session-fs.ts";

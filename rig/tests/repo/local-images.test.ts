@@ -219,7 +219,7 @@ describe("removeLocalAgent", () => {
   const alphaRoot = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-alpha-root";
   const betaRoot = "/nix/store/cccccccccccccccccccccccccccccccc-beta-root";
 
-  test("refuses when the supervisor is unreachable", async () => {
+  test("refuses when the runtime is unreachable", async () => {
     mkdirSync(DIR, { recursive: true });
     const db = openRigDb(DIR);
     recordPulledImage(
@@ -425,7 +425,7 @@ describe("removeLocalLayer", () => {
     db.close();
   });
 
-  test("refuses when the supervisor is unreachable", async () => {
+  test("refuses when the runtime is unreachable", async () => {
     mkdirSync(DIR, { recursive: true });
     const db = openRigDb(DIR);
     recordPulledImage(db, pulled(layerCard({ name: "git", storePath: layerRoot })));

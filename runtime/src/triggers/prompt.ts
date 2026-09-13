@@ -2,7 +2,7 @@
  * Trigger prompt delivery.
  *
  * After auth + match + dedup, the webhook ingress fans out one rendered
- * prompt per matching trigger that declares a `prompt`. The supervisor is
+ * prompt per matching trigger that declares a `prompt`. The runtime is
  * vendor-blind: it only knows the prompt relative path from `triggers.json`
  * and the request render context.
  *

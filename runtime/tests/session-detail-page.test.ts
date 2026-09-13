@@ -30,7 +30,7 @@ describe("session detail page", () => {
 
   test("Process pane ships four enabled category chips", () => {
     const html = detailPage();
-    for (const category of ["supervisor", "harness", "service", "trigger"]) {
+    for (const category of ["runtime", "harness", "service", "trigger"]) {
       expect(html).toContain(
         `data-category-chip="${category}" aria-pressed="true"`,
       );
@@ -44,7 +44,7 @@ describe("session detail page", () => {
     expect(html).toContain('"log-frame-time"');
     expect(html).toContain('"log-frame-cat"');
     expect(html).toContain('line.setAttribute("data-category", category)');
-    expect(html).toContain('frame.category || "supervisor"');
+    expect(html).toContain('frame.category || "runtime"');
     // One timestamp for the whole frame, not one per embedded newline.
     expect(html).toContain("frameTime(frame.at)");
   });

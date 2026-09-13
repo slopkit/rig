@@ -66,15 +66,15 @@ describe("session log store", () => {
     expect(logs.backlog("s1")).toEqual([]);
   });
 
-  test("process frames default to the supervisor category", () => {
+  test("process frames default to the runtime category", () => {
     const logs = createSessionLogStore();
     const frame = logs.append("s1", {
       stream: "process",
       channel: "stdout",
       text: "session booting\n",
     });
-    expect(frame.category).toBe("supervisor");
-    expect(logs.backlog("s1", "process")[0]!.category).toBe("supervisor");
+    expect(frame.category).toBe("runtime");
+    expect(logs.backlog("s1", "process")[0]!.category).toBe("runtime");
   });
 
   test("explicit categories survive and ACP frames carry none", () => {

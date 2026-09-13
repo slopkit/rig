@@ -51,8 +51,8 @@ describe("session shell", () => {
     );
   });
 
-  test("shell --supervisor attaches via the remote runtime instead of local bwrap", async () => {
-    const xdg = join(tmpdir(), `kit-shell-supervisor-${process.pid}`);
+  test("shell --runtime attaches via the remote runtime instead of local bwrap", async () => {
+    const xdg = join(tmpdir(), `kit-shell-runtime-${process.pid}`);
     rmSync(xdg, { recursive: true, force: true });
     mkdirSync(xdg, { recursive: true });
 
@@ -118,7 +118,7 @@ describe("session shell", () => {
         CLI,
         "shell",
         "latest",
-        "--supervisor",
+        "--runtime",
         `http://127.0.0.1:${mock.port}`,
       ],
       { stdout: "pipe", stderr: "pipe", stdin: "pipe", env },

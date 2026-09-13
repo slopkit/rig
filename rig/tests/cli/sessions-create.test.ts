@@ -72,7 +72,7 @@ describe("session create", () => {
         "create",
         "--agent",
         "deepwriter",
-        "--supervisor",
+        "--runtime",
         `http://127.0.0.1:${mock.port}`,
       ],
       {

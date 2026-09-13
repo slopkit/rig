@@ -1,6 +1,6 @@
 /**
  * secretGuard: format-preserving fakes for SecretSpec values.
- * Map stays in supervisor memory and is served over a unix socket.
+ * Map stays in runtime memory and is served over a unix socket.
  */
 import { createHmac } from "node:crypto";
 import { existsSync, readFileSync, unlinkSync } from "node:fs";

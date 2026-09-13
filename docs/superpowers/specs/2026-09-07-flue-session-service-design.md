@@ -113,7 +113,7 @@ applied `opencode` → `claude` → `flue`.
 
 **v1: HTTP inside the session network namespace** (loopback only).
 
-Request (supervisor → Flue service):
+Request (runtime → Flue service):
 
 ```http
 POST /v1/prompt
@@ -145,7 +145,7 @@ On failure: non-2xx or `{ ok: false, code, output }` → ACP/runtime maps to
 probes and curl debugging inside `rig shell`. Socket can be added later as
 `work.kind: "unix"`.
 
-**Why not ACP directly into Flue:** ACP stays the supervisor↔client bridge.
+**Why not ACP directly into Flue:** ACP stays the runtime↔client bridge.
 Flue speaks a small private work protocol so the runtime stays the only ACP
 server.
 
@@ -245,7 +245,7 @@ Workspace and agent trees must not be merged into `$HOME/node_modules`.
 | Prompt / ACP | HTTP work to service; keep FIFO |
 | `harness.json` | Service mode for flue; keep `run` for other harnesses |
 | Health / failure | If Flue service exits non-zero, mark session failed (or restart policy—plan chooses; v1 = fail the prompt and log) |
-| Version | Bump `runtime/package.json` when the supervisor contract changes |
+| Version | Bump `runtime/package.json` when the runtime contract changes |
 
 Relay / Agency webhook dispatch unchanged: still create/prompt named sessions.
 

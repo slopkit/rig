@@ -1,5 +1,5 @@
 /**
- * rig runtime — TLS HTTP supervisor entrypoint (Elysia).
+ * rig runtime — TLS HTTP entrypoint (Elysia).
  *
  * Env:
  *   RIG_RUNTIME_TOKEN / KIT_RUNTIME_TOKEN  — Bearer token (required)

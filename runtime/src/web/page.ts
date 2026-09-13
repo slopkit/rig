@@ -422,7 +422,7 @@ export function renderSummaryPage(
   <div class="page-shell">
     <div class="hero">
       <h1 class="hero-title">Sessions on this host</h1>
-      <p class="hero-lede">Creating, running, and idle agents on this supervisor.</p>
+      <p class="hero-lede">Creating, running, and idle agents on this runtime.</p>
     </div>
     <div class="stats-row">
       <vk-stat title="Agents" value="${String(sessions.length)}" variant="outlined"></vk-stat>
@@ -589,7 +589,7 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
     const wsPath = ${JSON.stringify(view.logsWsPath)};
     function appendProcess(frame) {
       if (!processPane || frame.stream !== "process") return;
-      const category = frame.category || "supervisor";
+      const category = frame.category || "runtime";
       const line = document.createElement("span");
       line.className = "log-frame";
       line.setAttribute("data-category", category);

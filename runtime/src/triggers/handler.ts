@@ -5,7 +5,7 @@
  * process per matching trigger that declares a `handler`. Prompt-only triggers
  * are ignored here — `triggers/prompt.ts` owns session upsert.
  *
- * The supervisor is vendor-blind: it only knows the handler relative path
+ * The runtime is vendor-blind: it only knows the handler relative path
  * from `triggers.json` and the agent's secretspec values. Stdin is JSON
  * `{ headers, query, payload, body }`. Env is a minimal host allowlist plus the
  * agent's secretspec values. cwd is the materialized agent root. A handler that
@@ -47,7 +47,7 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 
 /**
  * Host variables a handler may see. Session processes run with `--clearenv`
- * (AGENTS.md), so a webhook handler does not inherit the supervisor's
+ * (AGENTS.md), so a webhook handler does not inherit the runtime's
  * environment either — its own tokens come from the agent's secretspec.
  */
 const ENV_ALLOWLIST = ["PATH", "HOME", "TERM"] as const;

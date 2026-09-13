@@ -279,7 +279,7 @@ let
 
   # `extends` belongs to `[project]`, and secretspec rejects a manifest with no
   # `profiles` table at all — an empty `[profiles.development]` is enough, the
-  # declarations come from the extended layer manifests. The supervisor loads
+  # declarations come from the extended layer manifests. The runtime loads
   # this file with the secretspec SDK (webhook auth + handler env), so it has to
   # be a manifest the SDK accepts, not a note about the extends chain.
   secretspecToml =

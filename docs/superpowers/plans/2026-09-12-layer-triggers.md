@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Layers and agents declare webhook triggers; the supervisor authenticates vendor POSTs and runs Mustache prompts or short TypeScript handlers.
+**Goal:** Layers and agents declare webhook triggers; the runtime authenticates vendor POSTs and runs Mustache prompts or short TypeScript handlers.
 
 **Architecture:** Provider layers own auth, kinds, and routes. Behavior layers and `agent.triggers` subscribe to kinds. Nix materializes `trigger-providers.json`, `triggers.json`, and prompt/handler files. Runtime mounts `/v1/agents/:agent/<route>` without Bearer auth, then upserts sessions for prompts.
 
@@ -16,8 +16,8 @@
 - Runtime has no vendor name switches (`slack`, `gitlab`, `github` never appear in runtime source except tests/fixtures).
 - Webhook routes are not behind `bearerGuard`. Auth is `auth.env` via secretspec.
 - HMAC of the vendor body stays valid: session/workdir only on the query string.
-- Handler TypeScript is `bun <file>`, not `import()` into the supervisor.
-- When supervisor HTTP changes, bump `runtime/package.json` `version`.
+- Handler TypeScript is `bun <file>`, not `import()` into the runtime.
+- When runtime HTTP changes, bump `runtime/package.json` `version`.
 - Product docs go in GitLab `slopkit/rig-website`. Do not add `website/` in this repo.
 - Conventional commits. Do not commit secrets or `dist/rig-*`.
 
@@ -393,7 +393,7 @@ Render `hi {{payload.event.text}}` with payload `{ event: { text: "ping" } }` â†
 
 Create uses `store.beginCreate` + `runCreate` like `createSession`. If the session already exists and is `running`, call `runSessionHarness` (or ACP `session/prompt`) with `{ prompt }`. If `suspended`, `resumeSession` then prompt. `stopped`/`failed` â†’ 409.
 
-Queue: a per-session `Promise` chain on the supervisor (in-memory is enough for v1).
+Queue: a per-session `Promise` chain on the runtime (in-memory is enough for v1).
 
 - [ ] **Step 2: Implement until PASS**
 - [ ] **Step 3: Commit**

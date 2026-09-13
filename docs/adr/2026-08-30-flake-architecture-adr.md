@@ -149,7 +149,7 @@ nix build github:example/kit-agent-devops#default -o .agent
 
 | Concern | Owner |
 |---|---|
-| `rig/` CLI, `runtime/` supervisor | Separate packages/processes; consume flake outputs |
+| `rig/` CLI, `runtime/` | Separate packages/processes; consume flake outputs |
 | Session state, TLS certs, API tokens | Runtime / env |
 | User secrets (secretspec providers) | Runtime / devenv secrets — not flake.lock |
 | Hub website | Separate product (postponed) |

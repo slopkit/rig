@@ -532,7 +532,7 @@ git push -u origin main
 
 **Files:**
 - Create: `runtime/src/session-processes.ts`
-- Modify: `runtime/src/backends/nix.ts` — after prepare, start process supervisor inside bwrap (phase 1: record intent + spawn one smoke process if `mcp.json` has servers; or start `sleep infinity` keeper)
+- Modify: `runtime/src/backends/nix.ts` — after prepare, start session processes inside bwrap (phase 1: record intent + spawn one smoke process if `mcp.json` has servers; or start `sleep infinity` keeper)
 - Create: `runtime/tests/session-processes.test.ts`
 
 **Interfaces:**

@@ -61,8 +61,8 @@ Reasons:
 1. **Problem match** — built for coding agents in editors (diffs, permissions, sessions, MCP handoff), not generic chat.
 2. **Adoption trajectory** — Zed + JetBrains + official ACP Agent Registry; 20+ agents; Copilot CLI / Gemini / OpenCode in the mix.
 3. **Full agentic context** — `session/load` / `session/resume` with history replay (`replayFrom: start` in v2) is exactly what CI/observability needs.
-4. **Editor attach** — an ACP client (Zed/JetBrains/custom) can resume a session id exposed by the supervisor.
-5. **Remote path** — Streamable HTTP + WebSocket transport is an active RFD; until stable, **our supervisor bridges** stdio ACP ↔ HTTP/WS.
+4. **Editor attach** — an ACP client (Zed/JetBrains/custom) can resume a session id exposed by the runtime.
+5. **Remote path** — Streamable HTTP + WebSocket transport is an active RFD; until stable, **our runtime bridges** stdio ACP ↔ HTTP/WS.
 
 ### Do **not** use A2A for this
 Wrong layer (agent↔agent). Keep for later org-to-org delegation.
@@ -78,14 +78,14 @@ If we build a web hub/dashboard or Slack-native UX that is not an IDE, expose AG
 | Streaming API | **ACP** (`session/update` stream, load/resume) | CI jobs, editors, automation |
 | Tools | **MCP** from layers | Agent runtime |
 
-Supervisor owns session ids; CI **attaches via ACP**, it does not spawn a new agent.
+Runtime owns session ids; CI **attaches via ACP**, it does not spawn a new agent.
 
 ---
 
-## Implications for kit / supervisor
+## Implications for kit / runtime
 
 1. Each live worker session speaks **ACP** (harness run with ACP mode, or adapter wrapping Claude Code / Pi / …).
-2. Supervisor exposes session endpoint(s) implementing ACP remote transport (or a thin bridge until the RFD lands).
+2. Runtime exposes session endpoint(s) implementing ACP remote transport (or a thin bridge until the RFD lands).
 3. `kit attach` connects to the harness UI/TTY; `kit acp …` / editor config points at the same session over ACP.
 4. Document harness matrix: native ACP (OpenCode, Gemini, …) vs adapter-required (Claude Code, Pi→ACP shim).
 

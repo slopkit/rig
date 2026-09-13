@@ -483,7 +483,7 @@ export async function removeLocalLayer(
   if (!opts.force) {
     if (!opts.listSessions) {
       throw new Error(
-        "cannot list sessions (supervisor unreachable); pass --force to remove anyway",
+        "cannot list sessions (runtime unreachable); pass --force to remove anyway",
       );
     }
     let sessions: Array<{ id: string; name?: string; agent: string }>;
@@ -491,7 +491,7 @@ export async function removeLocalLayer(
       sessions = await opts.listSessions();
     } catch {
       throw new Error(
-        "cannot list sessions (supervisor unreachable); pass --force to remove anyway",
+        "cannot list sessions (runtime unreachable); pass --force to remove anyway",
       );
     }
     const blockers = sessions.filter((s) => sessionUsesImage(s, layer));
@@ -554,7 +554,7 @@ export async function removeLocalAgent(
   if (!opts.force) {
     if (!opts.listSessions) {
       throw new Error(
-        "cannot list sessions (supervisor unreachable); pass --force to remove anyway",
+        "cannot list sessions (runtime unreachable); pass --force to remove anyway",
       );
     }
     let sessions: Array<{ id: string; name?: string; agent: string }>;
@@ -562,7 +562,7 @@ export async function removeLocalAgent(
       sessions = await opts.listSessions();
     } catch {
       throw new Error(
-        "cannot list sessions (supervisor unreachable); pass --force to remove anyway",
+        "cannot list sessions (runtime unreachable); pass --force to remove anyway",
       );
     }
     const blockers = sessions.filter((s) => sessionUsesImage(s, image));

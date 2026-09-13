@@ -1,6 +1,6 @@
 # Flue
 
-Flue runs as a **warm session service**, not once per prompt. The supervisor
+Flue runs as a **warm session service**, not once per prompt. The runtime
 starts `flue-agent-server` from `services.json` and posts work to it:
 
 ```bash

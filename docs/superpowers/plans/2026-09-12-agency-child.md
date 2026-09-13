@@ -14,7 +14,7 @@
 
 - No `rig agency` CLI and no second work tracker inside Rig.
 - Do not reimplement Agency tools (`mr_set_status`, `spec_split_to_plans`) in this repo.
-- Kit-relay and Agency dispatch stay on production Rig (`https://relay.slopkit.dev/hooks/gitlab`). Do not point child webhooks at preview supervisors.
+- Kit-relay and Agency dispatch stay on production Rig (`https://relay.slopkit.dev/hooks/gitlab`). Do not point child webhooks at preview runtimes.
 - Tracker is Agency `kit::spec` / `kit::epic` / `kit::task` MRs, not GitLab native Epics.
 - Preview must not run `agency-*` role agents (no `KIT_TOKEN_*`, no Flue DB on preview).
 - Do not add `flue.config.ts`.

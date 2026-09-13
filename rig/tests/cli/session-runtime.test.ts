@@ -6,10 +6,10 @@ import type { ArtifactCard } from "../../src/lib/card.ts";
 import { openRigDb, recordPulledImage } from "../../src/lib/local-images.ts";
 
 const CLI = join(import.meta.dir, "../../src/index.ts");
-const XDG = join(tmpdir(), `kit-session-supervisor-${process.pid}`);
+const XDG = join(tmpdir(), `kit-session-runtime-${process.pid}`);
 
-describe("session --supervisor", () => {
-  test("lists sessions from the given supervisor instead of starting a local runtime", async () => {
+describe("session --runtime", () => {
+  test("lists sessions from the given runtime instead of starting a local runtime", async () => {
     rmSync(XDG, { recursive: true, force: true });
     mkdirSync(XDG, { recursive: true });
 
@@ -57,7 +57,7 @@ describe("session --supervisor", () => {
         CLI,
         "session",
         "list",
-        "--supervisor",
+        "--runtime",
         `http://127.0.0.1:${mock.port}`,
       ],
       {
@@ -80,7 +80,7 @@ describe("session --supervisor", () => {
     expect(stderr).not.toContain("starting runtime");
   });
 
-  test("accepts --supervisor=URL", async () => {
+  test("accepts --runtime=URL", async () => {
     rmSync(XDG, { recursive: true, force: true });
     mkdirSync(XDG, { recursive: true });
 
@@ -119,7 +119,7 @@ describe("session --supervisor", () => {
         CLI,
         "session",
         "list",
-        `--supervisor=http://127.0.0.1:${mock.port}`,
+        `--runtime=http://127.0.0.1:${mock.port}`,
       ],
       { stdout: "pipe", stderr: "pipe", env },
     );
@@ -185,7 +185,7 @@ describe("session --supervisor", () => {
         "create",
         "--agent",
         image,
-        "--supervisor",
+        "--runtime",
         `http://127.0.0.1:${mock.port}`,
       ],
       { stdout: "pipe", stderr: "pipe", env },
@@ -300,7 +300,7 @@ describe("session --supervisor", () => {
         "create",
         "--agent",
         "agency-developer",
-        "--supervisor",
+        "--runtime",
         `http://127.0.0.1:${mock.port}`,
       ],
       { stdout: "pipe", stderr: "pipe", env, cwd: emptyRoot },
@@ -399,7 +399,7 @@ describe("session --supervisor", () => {
         "create",
         "--agent",
         "deepwriter",
-        "--supervisor",
+        "--runtime",
         `http://127.0.0.1:${mock.port}`,
       ],
       { stdout: "pipe", stderr: "pipe", env },

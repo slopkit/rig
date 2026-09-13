@@ -182,7 +182,7 @@ publish-cli:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
-# Portable supervisor SDK for Agency (`npm i @slopkit/runtime-client`).
+# Portable runtime SDK for Agency (`npm i @slopkit/runtime-client`).
 publish-npm:
   extends: .install_bun
   tags:

@@ -21,7 +21,7 @@ const UNKNOWN_FLAG_CASES = [
   ["session", "list", "--dry-run"],
   ["runtime", "status", "--dry-run"],
   ["agent", "list", "--dry-run"],
-  ["supervisor", "list", "--dry-run"],
+  ["runtime", "list", "--dry-run"],
   ["nuke", "--confirm", "--dry-run"],
   ["card", "serve", "--dry-run"],
   ["inspect", "base", "--dry-run"],
@@ -43,5 +43,14 @@ describe("CLI parseArgs", () => {
     const result = runRig("attach", "s1", "--script", "echo hi");
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("Unknown option '--script'");
+  });
+
+  test("rejects the retired supervisor command and flag", () => {
+    const cmd = runRig("supervisor", "list");
+    expect(cmd.exitCode).toBe(1);
+    expect(cmd.stderr).toContain("unknown command: supervisor");
+    const flag = runRig("session", "list", "--supervisor", "https://example");
+    expect(flag.exitCode).toBe(1);
+    expect(flag.stderr).toContain("Unknown option '--supervisor'");
   });
 });

@@ -4,7 +4,7 @@
 
 **Goal:** Establish the **three-project** monorepo boundary and ship **`kit` CLI** v1 foundation (compose, registry client, materialize). Scaffold **`runtime`** as a separate package (TLS API stub + `nix` backend). **`hub`** is postponed: directory scaffold + `hub/AGENTS.md` only (roadmap).
 
-**Architecture:** `kit` never embeds the supervisor; it calls `runtime` over TLS + API token. Shared Nix `modules/` + `layers/` + `agents/` feed kit and runtime. Hub website is deferred (see roadmap).
+**Architecture:** `kit` never embeds the runtime; it calls `runtime` over TLS + API token. Shared Nix `modules/` + `layers/` + `agents/` feed kit and runtime. Hub website is deferred (see roadmap).
 
 **Tech Stack:** Bun/TypeScript (`kit`, `runtime`), Nix/devenv/secretspec. Hub stack TBD when unblocked.
 
@@ -85,13 +85,13 @@ Expected: PASS if `parse.ts` already correct; else FAIL missing module
   "scripts": {
     "kit": "bun run ./cli/src/index.ts",
     "test": "bun test",
-    "supervisor": "bun run ./supervisor/src/server.ts"
+    "runtime": "bun run ./runtime/src/server.ts"
   },
   "engines": { "bun": ">=1.1.0" }
 }
 ```
 
-- [ ] **Step 4: Rebrand CLI help to `kit`** in `cli/src/index.ts` (commands: `list-layers`, `list-agents`, `inspect`, `stack`, `compose`, `pull`, `supervisor` helpers later)
+- [ ] **Step 4: Rebrand CLI help to `kit`** in `cli/src/index.ts` (commands: `list-layers`, `list-agents`, `inspect`, `stack`, `compose`, `pull`, `runtime` helpers later)
 
 - [ ] **Step 5: Run tests + commit**
 
@@ -275,16 +275,16 @@ git push origin main
 
 ---
 
-### Task 5: Supervisor TLS API + nix backend + sessions
+### Task 5: Runtime TLS API + nix backend + sessions
 
 **Files:**
-- Create: `supervisor/src/server.ts`
-- Create: `supervisor/src/auth.ts`
-- Create: `supervisor/src/sessions.ts`
-- Create: `supervisor/src/backends/types.ts`
-- Create: `supervisor/src/backends/nix.ts`
-- Create: `supervisor/src/backends/firecracker.ts` (throws / notImplemented for run)
-- Create: `tests/supervisor/sessions.test.ts`
+- Create: `runtime/src/server.ts`
+- Create: `runtime/src/auth.ts`
+- Create: `runtime/src/sessions.ts`
+- Create: `runtime/src/backends/types.ts`
+- Create: `runtime/src/backends/nix.ts`
+- Create: `runtime/src/backends/firecracker.ts` (throws / notImplemented for run)
+- Create: `tests/runtime/sessions.test.ts`
 - Create: `scripts/gen-dev-certs.ts` or openssl one-liner in README
 
 **Interfaces:**
@@ -300,12 +300,12 @@ git push origin main
 
 - [ ] **Step 3: HTTPS server with token auth; integration test with `curl -k`**
 
-- [ ] **Step 4: `kit serve` / `bun run supervisor` documented**
+- [ ] **Step 4: `kit serve` / `bun run runtime` documented**
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git commit -m "feat: supervisor HTTPS API with nix backend and named sessions"
+git commit -m "feat: runtime HTTPS API with nix backend and named sessions"
 git push origin main
 ```
 
@@ -344,7 +344,7 @@ git push origin main
 | Layer compose files/sandbox/depends | 2 |
 | Nix layer options + examples | 3 |
 | Remote registry fetch | 4 |
-| Supervisor TLS+token, named sessions, create+work | 5 |
+| Runtime TLS+token, named sessions, create+work | 5 |
 | nix backend; firecracker stub | 5 |
 | OpenCode hooks | 6 |
 | Firecracker real VMM / ACP bridge / warm snapshots | roadmap (not this plan) |

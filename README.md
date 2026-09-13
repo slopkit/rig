@@ -5,7 +5,7 @@ Three products (see [`AGENTS.md`](./AGENTS.md)):
 | Project | Path | Role |
 |---|---|---|
 | **rig** | [`rig/`](./rig/) | CLI — build, pull/push, materialize, call runtime |
-| **runtime** | [`runtime/`](./runtime/) | Supervisor + backends (`firecracker`, `nix`, …) |
+| **runtime** | [`runtime/`](./runtime/) | Session lifecycle + backends (`firecracker`, `nix`, …) |
 | **hub** | [`hub/`](./hub/) | Website — **postponed** (scaffold; see [`hub/AGENTS.md`](./hub/AGENTS.md)) |
 
 Shared Nix: **separate flakes** — engine `modules/agent`, each `layers/*`, each `agents/*`, umbrella root (see [flake ADR](./docs/adr/2026-08-30-flake-architecture-adr.md)).
@@ -70,7 +70,7 @@ bun run rig -- card serve --port 43191
 
 Agent and layer pages include breadcrumbs back to the repo index, a central `rig pull` / `rig session create` / `rig shell` block, published tags with dates, and a per-layer breakdown (skills, secrets, hooks, packages, MCP, sandbox).
 
-## Runtime (supervisor)
+## Runtime (runtime)
 
 Local DX is zero-config. `session create` / `list` / … auto-start a background
 runtime if needed. Connection details go to `$XDG_CONFIG_HOME/rig/runtime.json`
@@ -94,14 +94,14 @@ bun run rig -- shell deepwriter
 # Attach maps stdin/stdout to the agent process (logs for HTTP harnesses):
 bun run rig -- attach deepwriter
 
-# optional: start supervisor (background by default; --foreground to attach)
+# optional: start runtime (background by default; --foreground to attach)
 bun run rig -- runtime start
 # bun run rig -- runtime start --foreground
 ```
 
-Session shell requires **bubblewrap** on the host (`rig shell` runs `bwrap` on the supervisor). `devenv shell` / direnv puts `bwrap` on PATH and sets `RIG_BWRAP`. Override with `RIG_BWRAP=/path/to/bwrap`.
+Session shell requires **bubblewrap** on the host (`rig shell` runs `bwrap` on the runtime). `devenv shell` / direnv puts `bwrap` on PATH and sets `RIG_BWRAP`. Override with `RIG_BWRAP=/path/to/bwrap`.
 
-Restart a stale background supervisor:
+Restart a stale background runtime:
 
 ```bash
 rig runtime start              # background (default)

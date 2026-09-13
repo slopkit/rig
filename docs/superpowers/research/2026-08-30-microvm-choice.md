@@ -19,7 +19,7 @@ Cross-platform (Win/macOS) backends are **deferred and unlocked** — see `docs/
 
 1. Durable memory snapshots (Postgres-in-guest stays hot across process exit).
 2. Proven agent-sandbox pattern (E2B-class).
-3. Supervisor API maps cleanly to pause / snapshot / load.
+3. Runtime API maps cleanly to pause / snapshot / load.
 4. Nix-built self-contained rootfs (accept no virtiofs).
 
 ## Constraints (Firecracker)

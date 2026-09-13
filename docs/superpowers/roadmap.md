@@ -9,7 +9,7 @@ Status key: **deferred** = planned later; **unlocked** = options under considera
 
 ## Projects & delivery
 
-Three products: **`rig`** (CLI), **`runtime`** (supervisor/backends), **`hub`** (website). See root `AGENTS.md`.
+Three products: **`rig`** (CLI), **`runtime`** (session lifecycle + backends), **`hub`** (website). See root `AGENTS.md`.
 
 | Project | Focus | Notes |
 |---|---|---|
@@ -78,14 +78,14 @@ Optional runtime backend id: **`container`** (Docker / Podman / stock K8s pods).
 
 There is **no** stock kubelet “Firecracker module.” Integration options (pick later; none locked):
 
-- [ ] **(1) Supervisor on KVM nodes** — privileged DaemonSet / static pods / bare-metal agents with `/dev/kvm`; we own lifecycle + **our** Firecracker snapshots (best fit for durable suspend).
+- [ ] **(1) Runtime on KVM nodes** — privileged DaemonSet / static pods / bare-metal agents with `/dev/kvm`; we own lifecycle + **our** Firecracker snapshots (best fit for durable suspend).
 - [ ] **(2) Kata Containers `kata-fc`** — RuntimeClass with Firecracker as VMM; container-shaped UX; integrate carefully with our session/snapshot model.
 - [ ] **(3) firecracker-containerd** — containerd → Firecracker shim; more plumbing between CRI and microVMs.
 - [ ] Compare (1)–(3) for ops cost, snapshot fidelity, and density; choose when we need cluster-native deploy.
 
-## Supervisor & sessions (beyond MVP)
+## Runtime & sessions (beyond MVP)
 
-- [ ] Multi-tenant supervisor fleet / autoscaling workers.
+- [ ] Multi-tenant runtime fleet / autoscaling workers.
 - [ ] Session search, retention policies, audit export.
 - [ ] **Audit log** — append-only session/tool/access audit (roadmap; not v1).
 - [x] Webhook ingress as installable layers — see [`specs/2026-09-12-layer-triggers-design.md`](./specs/2026-09-12-layer-triggers-design.md).

@@ -173,7 +173,7 @@ describe("webhook handler spawn", () => {
     expect(res.status).toBe(202);
   });
 
-  test("handler env is an allowlist plus secrets, not the supervisor env", async () => {
+  test("handler env is an allowlist plus secrets, not the runtime env", async () => {
     const home = mkdtempSync(join(tmpdir(), "rig-wh-h-"));
     writeFixtureHome(home, [slackProvider], [
       {

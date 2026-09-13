@@ -2,7 +2,7 @@
  * Secretspec values for a webhook.
  *
  * Provider auth (`auth.env`) and handler env come from the agent's secretspec
- * manifest, resolved on the supervisor host with the same SDK that session
+ * manifest, resolved on the runtime host with the same SDK that session
  * inject uses (`rig/src/lib/session-secrets.ts`). The manifest lives in the
  * materialized agent home, which is a read-only Nix store path — nothing is
  * written and no secret value is ever on the image.

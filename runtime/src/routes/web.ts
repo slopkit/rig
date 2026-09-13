@@ -18,7 +18,7 @@ import {
   transcriptContentType,
 } from "../web/transcript-static.ts";
 
-/** Public HTML summary of sessions on this supervisor. */
+/** Public HTML summary of sessions on this runtime. */
 export function webRoutes(deps: RuntimeDeps) {
   return new Elysia({ name: "web" })
     .get("/", ({ request, set }) => {

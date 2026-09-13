@@ -204,7 +204,7 @@ async function main(): Promise<void> {
       "./rig/src/index.ts",
       "shell",
       "e2e-demo",
-      "--supervisor",
+      "--runtime",
       `https://127.0.0.1:${PORT}`,
       "--script",
       "echo E2E_ATTACH_OK",

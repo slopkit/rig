@@ -19,7 +19,7 @@ handlers do not need a harness.
 Trigger work is also invisible on the session page:
 
 - `spawnHandler` (`runtime/src/triggers/handler.ts`) spawns `bun <handler>` with
-  inherited stdio, so handler output lands on the supervisor's stderr and is
+  inherited stdio, so handler output lands on the runtime's stderr and is
   dropped.
 - Prompt enqueue and rejection lines go to `runtimeLog` only
   (`runtime/src/triggers/prompt.ts`).
@@ -61,7 +61,7 @@ session the webhook targeted.
 3. As an operator reading the Process tab, I want a timestamp on every frame, so
    that I can line up a Slack event with a log line.
 4. As an operator, I want to filter Process frames by category, so that I can
-   hide supervisor noise while a trigger runs.
+   hide runtime noise while a trigger runs.
 5. As an operator with more than one category selected, I want a category label
    on each frame, so that I can tell trigger output from harness stdout.
 6. As someone continuing a Slack thread, I want the agent to stay in the same
@@ -84,7 +84,7 @@ session the webhook targeted.
   runs, on a fresh session.
 - Every Process frame carries `category`; harness output is `harness`, session
   services are `service`, trigger IO and trigger notices are `trigger`, and
-  everything else is `supervisor`.
+  everything else is `runtime`.
 - A webhook with a matching prompt trigger appends `trigger` frames (handler
   stdout/stderr, enqueue, reject) to the target session, and still returns 202,
   or 409 when the session is stopped/failed.
@@ -126,7 +126,7 @@ session the webhook targeted.
   2. Store the mapping in the session home. The home is the persisted per-session
      copy (`$RIG_DATA_DIR/sessions/<id>/home` on the relay PVC), it is writable at
      run time, and `sandbox.json` `fs.writeAllow` is advisory on the nix backend,
-     so state survives suspend/resume and supervisor restarts.
+     so state survives suspend/resume and runtime restarts.
      - Path `$XDG_STATE_HOME/opencode-run/<conversationId>`, one OpenCode session
        id per line, written atomically (`printf` to a temp name, then `mv`).
        `bwrapEnterArgs` already sets `XDG_STATE_HOME=/home/agent/.local/state`.
@@ -174,9 +174,9 @@ session the webhook targeted.
 
 ### Process log categories
 
-- `LogFrame` gains `category?: "supervisor" | "harness" | "service" | "trigger"`
-  (`runtime/src/session-logs.ts`). Missing category means `supervisor`, so the
-  existing supervisor progress writers (`sessions.ts`, `backends/nix.ts`,
+- `LogFrame` gains `category?: "runtime" | "harness" | "service" | "trigger"`
+  (`runtime/src/session-logs.ts`). Missing category means `runtime`, so the
+  existing runtime progress writers (`sessions.ts`, `backends/nix.ts`,
   `progress.ts`) need no change and old tests keep passing.
 - Explicit writers: harness stdout/stderr → `harness` (`defaultSpawnHarness`);
   session service output → `service` (`session-services.ts`); trigger handler IO,
@@ -189,9 +189,9 @@ session the webhook targeted.
   extract the upsert from `upsertAndPrompt` into a resolver that runs once per
   request, spawn handlers with that session id, then enqueue the prompt against
   the already-resolved session. Handler frames land on the target session
-  (including when the prompt path answers 409) instead of supervisor stderr.
+  (including when the prompt path answers 409) instead of runtime stderr.
 - A request with no matching prompt trigger resolves no session, creates none, and
-  leaves handler IO on supervisor stderr. Do not create a session to hold handler
+  leaves handler IO on runtime stderr. Do not create a session to hold handler
   logs.
 - Keep the existing `runtimeLog` lines for enqueue and reject; add the `trigger`
   frames next to them. Do not add new frames for harness start/exit or webhook
@@ -203,7 +203,7 @@ session the webhook targeted.
 
 - Each appended frame renders one compact local timestamp (`at`, hour:minute:second)
   followed by the text. One timestamp per frame, not per embedded newline.
-- Four chips (`supervisor`, `harness`, `service`, `trigger`) sit above the pane,
+- Four chips (`runtime`, `harness`, `service`, `trigger`) sit above the pane,
   all enabled by default. Filtering is client-side over the frames already in the
   DOM: every rendered frame carries `data-category` and chips toggle visibility.
   No server-side filter parameter.
@@ -213,7 +213,7 @@ session the webhook targeted.
   static HTML.
 - Keep the existing `stderr` styling, the Session tab, the creating-session
   notice, and the `#process` hash handling unchanged.
-- Categories ride on `/v1/sessions/:id/logs/ws` frames, so the supervisor
+- Categories ride on `/v1/sessions/:id/logs/ws` frames, so the runtime
   contract changes: the default-branch `set-version` job bumps
   `runtime/package.json` on merge. Do not hand-edit the version in this work.
 
@@ -246,7 +246,7 @@ helper internals line by line.
     spawn argv that starts with `bash` and the helper path and includes
     `--message`; a home without `harness.json` keeps the current skip message.
   - Categories: harness output is `harness`, service output is `service`, a frame
-    with no category reads `supervisor`, and the owner writers above set what
+    with no category reads `runtime`, and the owner writers above set what
     Acceptance states.
   - Webhook with a prompt trigger and a handler trigger: the session exists before
     the handler spawns, handler stdout lands as a `trigger` frame with channel
@@ -266,7 +266,7 @@ helper internals line by line.
 - AG-UI, a third log tab, or server-side log filtering.
 - Auto-pull of an agent on a webhook 404.
 - Reading or resuming an OpenCode session from the CLI or the session page. The
-  mapping goes one way: the helper owns it, the supervisor never sees it.
+  mapping goes one way: the helper owns it, the runtime never sees it.
 
 ## Further Notes
 
@@ -287,4 +287,4 @@ helper internals line by line.
   still fails (use a session created after the new image lands, for example the
   documented `?session=<name>` query on the webhook URL), and the relay runs the
   default-branch deploy, whose automatic version bump is what recycles the
-  supervisor.
+  runtime.

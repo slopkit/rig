@@ -7,14 +7,14 @@
 
 `kit` can pull/push layers and agents against named registries. Humans still need a
 place to **browse, search, publish, and copy install one-liners**. That surface is
-not the CLI and not the supervisor — it is its own product: **hub**.
+not the CLI and not the runtime — it is its own product: **hub**.
 
 ## Product boundary (locked)
 
 | Product | Is | Is not |
 |---|---|---|
 | **kit** | CLI / authoring / registry client | Not a website; does not host browse UX |
-| **runtime** | Supervisor + backends + TLS API | Not a marketplace; no public catalog UI |
+| **runtime** | Session lifecycle + backends + TLS API | Not a marketplace; no public catalog UI |
 | **hub** | Human-facing registry website | Not an agent runner; does not embed runtime |
 
 Hub talks to **registry backends / artifact indexes**. It does not start sessions.

@@ -20,9 +20,9 @@ It is a **first-class product**, peer to:
 | Sibling | Path | Role |
 |---|---|---|
 | **rig** | [`../rig/`](../rig/) | CLI — build, pull/push, materialize, call runtime |
-| **runtime** | [`../runtime/`](../runtime/) | Supervisor + backends — sessions, TLS API, ACP, attach |
+| **runtime** | [`../runtime/`](../runtime/) | Session lifecycle + backends — sessions, TLS API, ACP, attach |
 
-Hub is **not** the CLI and **not** the supervisor.
+Hub is **not** the CLI and **not** the runtime.
 
 ## What hub does
 
@@ -34,7 +34,7 @@ Hub is **not** the CLI and **not** the supervisor.
 ## What hub does not do
 
 - Run agent sessions or attach to harness UIs (that is **runtime** + **`rig attach`**).
-- Embed Firecracker, Nix builds, or the supervisor process.
+- Embed Firecracker, Nix builds, or the runtime process.
 - Live inside the `rig` binary or under `runtime/`.
 - Replace the registry transport — hub is UX (+ optional index), not the only way to pull.
 
@@ -48,7 +48,7 @@ authors ──rig push──► named registry ◄──rig pull── consumers
 ```
 
 - Do not put hub UI under `rig/` or `runtime/`.
-- Do not put supervisor or CLI logic under `hub/`.
+- Do not put runtime or CLI logic under `hub/`.
 - Shared Nix definitions stay in repo-root `modules/`, `layers/`, `agents/`.
 
 ## When implementing (later)

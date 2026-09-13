@@ -1,4 +1,4 @@
-/** Arrow-key picker for `rig supervisor switch` with no name. */
+/** Arrow-key picker for `rig runtime switch` with no name. */
 
 export type PickIO = {
   stdin: { read: (size: number) => Uint8Array | number | null; setRawMode?: (on: boolean) => void };

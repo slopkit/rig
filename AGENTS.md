@@ -10,7 +10,7 @@ backlog live under `docs/superpowers/`.
 
 We are building this from scratch and have **no users yet**. Do not keep
 backwards-compatibility shims for on-disk layouts, card fields, API shapes, or
-published image formats. Change the contract. When the supervisor HTTP/API/attach
+published image formats. Change the contract. When the runtime HTTP/API/attach
 contract changes, bump `runtime/package.json` `version`. When the image or store
 format changes, republish — do not detect and unpack an older layout.
 
@@ -21,7 +21,7 @@ This system is **at least three products**. Keep boundaries clear — do not con
 | Project | Responsibility | Talks to |
 |---|---|---|
 | **`rig` (CLI)** | Author, inspect, build, pull/push layers & agents; local `build` / materialize; talk to registries and to a running runtime | registries, **runtime** API, local Nix/devenv |
-| **`runtime`** | Supervisor + session lifecycle + backends (`firecracker`, `nix`, …); TLS API; ACP bridge; attach PTY; sandbox enforcement; suspend/resume | Firecracker/KVM or nix; clients via API |
+| **`runtime`** | Session lifecycle + backends (`firecracker`, `nix`, …); TLS API; ACP bridge; attach PTY; sandbox enforcement; suspend/resume | Firecracker/KVM or nix; clients via API |
 | **`hub` (website)** | Browse/search/publish agents & layers; docs; install one-liners; human-facing registry UX | registry backend / artifacts |
 
 Shared **definitions** (Nix modules, example `layers/`, `agents/`, SecretSpec fragments) are inputs consumed by `rig` and baked/run by `runtime` — not a fourth product, but a shared package of schemas/modules.
@@ -34,7 +34,7 @@ rig build/pull/push  ──►  named registries  ◄──  hub (browse/publish
 
 - **Remote layer fetch** is core for **`rig`** (registry client) from day one (does not require hub).
 - **Hub** is a **first-class product** but **postponed**: scaffold at `hub/` with [`hub/AGENTS.md`](./hub/AGENTS.md); design draft + roadmap item — do not implement the website in current foundation work.
-- **`rig` does not embed the supervisor**; it calls **runtime** over TLS + API token (local runtime optional for debug).
+- **`rig` does not embed the runtime**; it calls **runtime** over TLS + API token (local runtime optional for debug).
 - **Hub does not run agents**; when built, it browses/publishes registry UX and points install flows at `rig`.
 
 ## Product shape (cross-cutting)
@@ -105,14 +105,14 @@ Prefer a **monorepo** with three project roots (shared modules alongside):
 
 ```
 rig/                 # CLI (Bun) — build, pull/push, materialize, talk to runtime
-runtime/             # supervisor + backends (separate package/process)
+runtime/             # session lifecycle + backends (separate package/process)
 hub/                 # website (postponed; scaffold + hub/AGENTS.md)
 modules/ agent layers agents/   # shared Nix definitions + examples
 docs/adr/            # accepted Architecture Decision Records
 docs/superpowers/    # specs, plans, research, roadmap
 ```
 
-Do not put supervisor code under `rig/`. Do not put hub UI under `runtime/`.
+Do not put runtime code under `rig/`. Do not put hub UI under `runtime/`.
 
 ## Runtime backends (split; pluggable)
 
@@ -125,14 +125,14 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 | *future* | `qemu`, `quicksand`, OCI **`container`**, … | Per backend (container = **no** RAM resume) | See roadmap — **not locked** |
 
 - Select via **config default** and/or **CLI/API** (`--backend firecracker|nix`).
-- Same agent definition and (where applicable) same guest rootfs contract; only the runtime changes.
+- Same agent definition and (where applicable) same guest rootfs contract; only the backend changes.
 - Cross-platform MicroVM options (`qemu` / `quicksand` / …) are **deferred and unlocked** — `docs/superpowers/roadmap.md`.
 
-## Runtime version (supervisor contract)
+## Runtime version (runtime contract)
 
-`GET /healthz` and `rig runtime status` report `{ ok, service, version }` — **not** a capabilities list. Rig starts or recycles a background supervisor when that `version` does not match this checkout (`runtime/package.json` → `RUNTIME_VERSION` in `runtime/src/version.ts`). A mismatch prints `rig: background runtime version … ≠ … — restarting it`.
+`GET /healthz` and `rig runtime status` report `{ ok, service, version }` — **not** a capabilities list. Rig starts or recycles a background runtime when that `version` does not match this checkout (`runtime/package.json` → `RUNTIME_VERSION` in `runtime/src/version.ts`). A mismatch prints `rig: background runtime version … ≠ … — restarting it`.
 
-**When the supervisor HTTP/API/attach contract changes, bump `runtime/package.json` `version`.** That is how already-running background processes get replaced. Do not reintroduce capability negotiation.
+**When the runtime HTTP/API/attach contract changes, bump `runtime/package.json` `version`.** That is how already-running background processes get replaced. Do not reintroduce capability negotiation.
 
 ## Sessions
 
@@ -143,7 +143,7 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
   `POST /v1/sessions { name?, agent, backend, work?: { prompt | event }, … }`
 
 - Idle policy may **suspend** (`firecracker`) or leave warm (`nix`).
-- CI **attaches** to named/id sessions. Webhook ingress **upserts** a session from the trigger `session` Mustache (Slack: workspace + channel, prefixed with the agent leaf), else the agent image name; create if missing, prompt if running/resumed, live NATO sibling if that name is dead, 409 only when `?session=` pins a stopped/failed session. They do not spawn ad-hoc runtimes outside the supervisor.
+- CI **attaches** to named/id sessions. Webhook ingress **upserts** a session from the trigger `session` Mustache (Slack: workspace + channel, prefixed with the agent leaf), else the agent image name; create if missing, prompt if running/resumed, live NATO sibling if that name is dead, 409 only when `?session=` pins a stopped/failed session. They do not spawn ad-hoc runtimes outside the runtime.
 
 ### Session filesystem (`nix` backend)
 
@@ -152,7 +152,7 @@ On `session create`, the runtime prepares a per-session volume tree and records 
 - **On disk:** `$RIG_DATA_DIR/sessions/<id>/home` (persisted `$HOME`), `workdir/` (clone/persistent kinds), `root-path` (Nix store path of the devenv-evaluated root), `meta.json`.
 - **Inside the root** (bubblewrap today; Firecracker guest later): `/` = devenv-evaluated env; `$HOME=/home/agent` with materialized agent files at the home root (no `.agent` wrapper); cwd `/home/agent/workdir` (bind of host path, clone, or persistent volume).
 - **Workdir kinds:** `host` (bind host path), `clone` (`url` + optional `ref`), `persistent` (named dir under `$RIG_DATA_DIR/workdirs/<name>`). Default if omitted: `{ kind: "persistent", name: "<session-id>" }`. CLI: `--workdir-host`, `--workdir-clone`, `--workdir-persistent`, `--workdir-ref` (clone only). Clone URLs and refs are argv for `git`, so the runtime rejects leading `-`, restricts transports to `http(s)`, `ssh`, `git`, `git+ssh`, `file` (or scp-like `[user@]host:path`), and passes `--` before positionals.
-- **`rig shell <session>`** — supervisor bash PTY (`bwrapEnterArgs` interactive `/bin/bash -i`) over `/v1/sessions/:id/shell/ws`. Same `--supervisor` / `RIG_RUNTIME_URL` as attach. `--script` runs commands in that shell. Refused for `stopped` / `failed` / `suspended` sessions. Do not bwrap relay `/data` paths on the laptop.
+- **`rig shell <session>`** — runtime bash PTY (`bwrapEnterArgs` interactive `/bin/bash -i`) over `/v1/sessions/:id/shell/ws`. Same `--runtime` / `RIG_RUNTIME_URL` as attach. `--script` runs commands in that shell. Refused for `stopped` / `failed` / `suspended` sessions. Do not bwrap relay `/data` paths on the laptop.
 - **`rig attach <session>`** — stdin/stdout of the running agent process (process log ring for HTTP harnesses). Disconnect does not kill the agent. No agent process → error. `RIG_ATTACH_SHELL` is a debug escape hatch for `rig shell` only.
 - **Enter helper:** `RIG_BWRAP` overrides the bubblewrap binary; otherwise `bwrap` on PATH is used. Layer processes (MCP, etc.) start inside the same root.
 - **Environment isolation:** `bwrapEnterArgs` passes `--clearenv` by default, so `rig shell`, attach and session processes see only `HOME`, `PATH`, `TERM` and explicitly declared variables (MCP `env` arrives via `--setenv`) — host tokens and agent sockets never cross into the session. `RIG_BWRAP_KEEP_ENV=1` keeps the host environment for debugging.
@@ -164,7 +164,7 @@ Root devenv must not reintroduce agent profiles — [`2026-09-01-root-devenv-dx-
 
 ### Auth & transport
 
-- All supervisor API and attach/ACP endpoints: **TLS (SSL) required**.
+- All runtime API and attach/ACP endpoints: **TLS (SSL) required**.
 - Auth: **API token** (Bearer / basic token header) is enough for v1. No OIDC requirement in v1.
 
 ### Harness surfaces: TTY and web
@@ -179,28 +179,28 @@ Both should be possible. **Roadmap (not v1):** when only web is running, TTY att
 ### Warm vs cold
 
 - **Public / global templates:** start **cold** (no shared warm RAM snapshot of untrusted globals).
-- After an agent is started with its initial config, the supervisor **may warm** that session (and policy-allowed derivatives) — e.g. snapshot after boot+config for faster resume.
+- After an agent is started with its initial config, the runtime **may warm** that session (and policy-allowed derivatives) — e.g. snapshot after boot+config for faster resume.
 
 ### Registry addressing
 
 - Artifacts may carry **any tags**.
 - Prefer **`name@latest`** as the default moving tag; content digests remain the source of truth for pulls when pinned.
 
-## Supervisor deployment
+## Runtime deployment
 
-### Can the supervisor run in a container?
+### Can the runtime run in a container?
 
 **Yes, with limits:**
 
 - **API / control plane only** (schedule, session metadata, auth): fine as a normal container.
-- **Supervisor that launches Firecracker**: needs a **privileged** (or carefully capped) container on a **KVM host**: `/dev/kvm`, NET_ADMIN (TAP), cgroup access — same as E2B-style orchestrators. Often run as a **host systemd service** or privileged DaemonSet instead of a vanilla Deployment.
+- **Runtime that launches Firecracker**: needs a **privileged** (or carefully capped) container on a **KVM host**: `/dev/kvm`, NET_ADMIN (TAP), cgroup access — same as E2B-style orchestrators. Often run as a **host systemd service** or privileged DaemonSet instead of a vanilla Deployment.
 - Firecracker **cannot** nest inside another Firecracker guest (no `/dev/kvm` in guest by design).
 
 ### Firecracker on Kubernetes?
 
 Not a single “turn on Firecracker” core module. Practical paths:
 
-1. **Our supervisor on KVM nodes** (privileged pod / static pods / bare metal agents) — we own lifecycle + snapshots (preferred for durable suspend).
+1. **Our runtime on KVM nodes** (privileged pod / static pods / bare metal agents) — we own lifecycle + snapshots (preferred for durable suspend).
 2. **Kata Containers (`kata-fc`)** — K8s RuntimeClass; Firecracker as VMM behind container UX; good isolation, **not** the same as our first-class snapshot API unless we integrate carefully.
 3. **firecracker-containerd** — containerd → Firecracker; more plumbing, still not “stock kubelet feature.”
 
@@ -212,15 +212,15 @@ Easy on clusters without KVM; **must not** claim Firecracker-style RAM suspend. 
 ### Kubernetes + Firecracker
 
 **Roadmap (unlocked):** no stock kubelet Firecracker flag. Options to evaluate later:
-(1) supervisor on KVM nodes, (2) Kata `kata-fc`, (3) firecracker-containerd.
+(1) runtime on KVM nodes, (2) Kata `kata-fc`, (3) firecracker-containerd.
 Details in `docs/superpowers/roadmap.md`.
 
 ## Remote `rig attach`
 
 `rig attach <name|id>` must work from a **remote machine**, not only localhost.
 
-- Supervisor exposes an authenticated **attach endpoint** (WebSocket) that relays stdin/stdout of the session’s agent process (process logs for HTTP harnesses). `rig shell` uses a separate **shell** WebSocket PTY (`/bin/bash -i` inside the session root via bwrap on `nix`).
-- CLI: `rig attach review-mr-42 --supervisor https://workers.example.com` (API token over TLS).
+- Runtime exposes an authenticated **attach endpoint** (WebSocket) that relays stdin/stdout of the session’s agent process (process logs for HTTP harnesses). `rig shell` uses a separate **shell** WebSocket PTY (`/bin/bash -i` inside the session root via bwrap on the `nix` backend).
+- CLI: `rig attach review-mr-42 --runtime https://workers.example.com` (API token over TLS).
 - ACP remains the structured stream for editors/CI; attach remains the **interactive harness** path (TTY; web per agent — see Sessions).
 
 ## Layers (capability model)
@@ -276,11 +276,11 @@ Each layer may declare **sandbox** policy. **Default for an agent runtime: nothi
 | Policy | Default | Layer grants |
 |---|---|---|
 | **Egress network** | Deny all | Allow by **domain**, **IP**, or **subnet** (CIDR) |
-| **Filesystem writes** | Deny all (except runtime-managed ephemeral paths the supervisor defines) | Allow writes only under listed **paths** (globs or prefixes) |
+| **Filesystem writes** | Deny all (except runtime-managed ephemeral paths the runtime defines) | Allow writes only under listed **paths** (globs or prefixes) |
 
 Merge across the stack: **union of allow rules** from enabled layers — **later layers may widen** (add allows). An agent may set additional allows. Explicit **deny** lists (if present) apply after allows; later stack entries win on conflicting deny/allow for the same selector. Build fails on malformed selectors.
 
-Enforcement is backend-specific (Firecracker net + guest LSM/landlock / supervisor proxy; `nix` backend uses the best available host controls and must document gaps). No grant ⇒ no access.
+Enforcement is backend-specific (Firecracker net + guest LSM/landlock / runtime proxy; `nix` backend uses the best available host controls and must document gaps). No grant ⇒ no access.
 
 Example (`gitlab` layer):
 
@@ -340,7 +340,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - Keep the `nixos/nix` runtime image and install Bun 1.4 with the official installer; do not switch to Debian or use `nixpkgs.bun`; in CI use `bun` / `bun run`, not `bunx` (the official installer may omit `bunx`). Compile and ship portable `rig` binaries for glibc Linux and macOS (FHS loaders, not a `/nix/store` interpreter, not musl/Alpine); bake `rig version` with `--define process.env.RIG_*` as those exact identifiers (do not alias `process.env`); `install.sh` and CI must select/publish `rig-linux-x64`, `rig-linux-arm64`, `rig-darwin-arm64`, and `rig-darwin-x64`. `install.sh` must not install packages or modify the host (no ld-linux symlink); embed or use what is already on the system — on NixOS wrap the FHS binary and take `bwrap` from nix-portable. Bash scripts, including published `install.sh`, use `#!/usr/bin/env bash`. Cross-distro smoke of the Linux binaries uses QEMU only (`scripts/test-rig-vms.sh`; not Incus; no macOS in that harness; Ubuntu latest only, not a second LTS guest); cache disk images and destroy VM runtime data after the run. Cross-build ARM and Darwin images from Linux and push them; do not run x86 closures on ARM via qemu-user/binfmt; do not treat cards without a `system` field as x86_64-linux.
 - Do not add Authelia/SSO to the runtime hosted website; keep `GET /` public.
 - Session list has a Logs button to `/sessions/:name` with Session (ACP) and Process (stdout/stderr) tabs streamed over `/v1/sessions/:id/logs/ws` (cookie or bearer); Session tab is a same-origin iframe (`/transcript`) using native AI Elements Conversation / Message / Tool / Reasoning / Shiki CodeBlock (do not skip Shiki); warm-service stdio is teed into an in-memory ring buffer. The logs WebSocket must send application ping/pong so Cloudflare does not idle-drop it (~100s with no messages). Do not show “No messages yet” while connecting, on stream error, or while status is `creating` — creating should say the session is still starting and link to process logs with `href="/sessions/<name>#process" target="_parent"` (empty `href=""` navigates the parent to `/transcript`). Bind iframe timers to `Window` so Firefox does not drop the backlog.
-- Put session-root tools (find, htop, grep, vi, nano, which, clear) and CA certs in the base layer and republish; do not work around missing root contents in the supervisor.
+- Put session-root tools (find, htop, grep, vi, nano, which, clear) and CA certs in the base layer and republish; do not work around missing root contents in the runtime.
 - Keep `gitlab` as the only git remote (`gitlab.techtailors.net/slopkit/rig`); do not re-add Cursor `origin`.
 - On publish, reuse `$XDG_CACHE_HOME/rig/nix-cache` and skip `nix copy` when the closure is already there; skip cache upload and card rewrite when remote `card.json` `storePath` matches `@latest` (package-less: skip when the remote card already exists); extra SHA tags only on change (`--tag-on-change` default); do not rewrite third-party entries off the repo home page.
 - Keep the harness runner harness-agnostic (no Flue-specific knowledge); `@flue` and Flue Node layout belong in the flue layer. Prefer Flue as a warm session service, agent Node packages under `/lib` with Flue-only resolve, workspace deps under workdir/`node_modules`, and no HOME→`/lib` mapping. Prefer layers to declare language/runtime deps via generic language modules so agent and workspace installs do not conflict. Layer `tools` are harness tools (not MCP); OpenCode installs `.opencode/tools/<name>.ts` (attr key is the tool name, e.g. `slack-send-message`); `disableNativeTools` denies built-in harness tools and keeps collected layer tools.
@@ -352,14 +352,14 @@ Fetching layers from a **named registry** is required from day one (not deferred
 ## Learned Workspace Facts
 
 - Remote relay hostname is `https://rig-runtime.slopkit.dev` (not nested `relay.rig.slopkit.dev`; `*.slopkit.dev` does not cover two extra labels).
-- `rig attach` maps stdio to the agent process (harness), not a shell; `rig shell` is the interactive session shell. Both start on the supervisor and attach from the local machine (`--supervisor` / `RIG_RUNTIME_URL`); do not bwrap into relay `/data` paths on the laptop.
+- `rig attach` maps stdio to the agent process (harness), not a shell; `rig shell` is the interactive session shell. Both start on the runtime and attach from the local machine (`--runtime` / `RIG_RUNTIME_URL`); do not bwrap into relay `/data` paths on the laptop.
 - GitLab project is `gitlab.techtailors.net/slopkit/rig`; this repo replaces the previous relay. Agency child webhook is `https://relay.slopkit.dev/hooks/gitlab`. Overlays live under `.slopkit/` (`config.ts`, specs, plans). `kit:ensure-agent-members` is the manual default-branch job from the Agency template. Register the project webhook (push, issue, MR, note) with that URL; do not only document it. The product website lives in GitLab `slopkit/rig-website` (static slopkit UI, family header/footer, `https://rig.slopkit.dev`); do not add `website/` or a resources page in this monorepo. Public `install.sh` is served from that site and must pick the host artifact (`rig-linux-x64|arm64`, `rig-darwin-arm64|x64`); CI publishes those plus `install.sh` to the generic `rig` package. The live stub and fetched installer both use `#!/usr/bin/env bash`. When nix is missing, `install.sh` installs nix-portable to `~/.local/bin/nix` (do not upload nix-portable from CI).
 - Runtime deploy must stay `privileged = true` so bwrap user namespaces work on the relay; do not bind-mount the runtime container's host bash store path over the dest-store session root — the published root already provides `/bin/bash`. Session create skips `nix copy` when the agent store path already exists on the runtime PVC; first create after a republish (new hash) still pulls. Agency preview PVC is 5Gi (not prod's 20Gi). Prod and preview `deploy.nix` pass `SLACK_SIGNING_SECRET` and `SLACK_BOT_TOKEN` from GitLab CI variables the same way as `DEEPSEEK_API_KEY`.
 - Package-less layers (e.g. unslop) are not bwrap roots and must not include shell; they still merge into agent roots that are.
 - Pulled agents and local runtime do not require a kit workspace (`flake.nix`); that is only for authoring custom images. Default session name from an agent image ref is the artifact name (`deepwriter`), not the tag (`latest`). A runtime tree with `flake.nix` but no `.git` (the container image) treats a bare agent name as `name@latest` and pulls it — do not nix-eval `/app`. A git checkout still builds from the catalog. Agent webhook routes 404 until that image is on the runtime.
 - Runtime image builds must `COPY patches/` before `bun install --frozen-lockfile` because `bun.lock` references patched deps (e.g. `secretspec@0.20.0.patch`).
 - `repo.slopkit.dev` is the default named registry (Garage website bucket); `loadCatalog` must prefer anonymous HTTPS `catalog.json` before S3 so publish does not wipe foreign home-page entries.
-- Opt-in `secretGuard` layer wraps session processes with `LD_PRELOAD`; the supervisor holds the real↔fake map and guest env is fakes unless the process id is privileged. Default privileged: `harness:opencode`, `harness:claude` — Bun `--compile` binaries with a static BoringSSL, so the wrap cannot rewrite their own TLS. Flue and Node MCP servers run on a dynamic libssl, so exec/stdio/`SSL_write` covers them and they stay unprivileged. No MITM proxy. `rig shell --raw-secrets` is real env, no preload.
+- Opt-in `secretGuard` layer wraps session processes with `LD_PRELOAD`; the runtime holds the real↔fake map and guest env is fakes unless the process id is privileged. Default privileged: `harness:opencode`, `harness:claude` — Bun `--compile` binaries with a static BoringSSL, so the wrap cannot rewrite their own TLS. Flue and Node MCP servers run on a dynamic libssl, so exec/stdio/`SSL_write` covers them and they stay unprivileged. No MITM proxy. `rig shell --raw-secrets` is real env, no preload.
 - Compiled `rig` uses official Bun targets (`bun-linux-x64-baseline`, `bun-linux-arm64`, `bun-darwin-arm64`, `bun-darwin-x64-baseline`) so Linux loaders are FHS; never leave a `/nix/store` interpreter in the binary, and do not patchelf those portable Linux builds for NixOS.
 - Flue `/v1/prompt` maps conversation-stream chunks onto ACP `updates` (thought, tool_call, tool_call_update, assistant text). The harness runner forwards a generic `updates` array and stays Flue-blind; ACP pushes those instead of dumping `{ output }` when the array is non-empty. Flue agent-server prompt failures should print the settlement `cause`, not only the `AgentRunError` wrapper stack.
 - Local inventory is SQLite at `~/.local/share/rig/rigdb.sqlite` (`$XDG_DATA_HOME/rig/rigdb.sqlite`); pulled agents/layers and later local state share it.

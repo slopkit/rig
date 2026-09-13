@@ -6,7 +6,7 @@
 
 ## Problem
 
-Layers can ship skills, MCP, and hooks, but nothing in the agent image says “when this HTTP event arrives, run that prompt.” Forge and chat products already POST webhooks. Authors copy prompt text into CI or a sidecar. The supervisor has no typed ingress for that.
+Layers can ship skills, MCP, and hooks, but nothing in the agent image says “when this HTTP event arrives, run that prompt.” Forge and chat products already POST webhooks. Authors copy prompt text into CI or a sidecar. The runtime has no typed ingress for that.
 
 ## Decision
 
@@ -14,15 +14,15 @@ Triggers are a first-class composition entity.
 
 1. A **trigger provider** layer owns vendor HTTP: auth, event kinds, and route paths.
 2. A **behavior layer** or the **agent** declares triggers that subscribe to a provider kind. The action is a Mustache prompt (harness) or a short TypeScript handler (no model).
-3. Nix writes the catalog and prompt/handler files. The supervisor is vendor-blind: it mounts the declared routes, verifies auth, matches kinds, then runs every matching trigger.
+3. Nix writes the catalog and prompt/handler files. The runtime is vendor-blind: it mounts the declared routes, verifies auth, matches kinds, then runs every matching trigger.
 4. Docs for authors live on the product site (`slopkit/rig-website`, `https://rig.slopkit.dev`), not in a `website/` tree in this repo.
 
 ## Non-goals
 
 - Embedding GitLab, GitHub, or Slack code in the runtime.
-- Requiring the supervisor API Bearer token on webhook POSTs.
+- Requiring the runtime API Bearer token on webhook POSTs.
 - Rendering prompts at Nix build time.
-- Running handler TypeScript inside the supervisor process (`import()` of layer code).
+- Running handler TypeScript inside the runtime process (`import()` of layer code).
 - Auto-pulling an agent on a webhook miss (404 until `rig pull`).
 
 ## Ownership
@@ -35,7 +35,7 @@ Triggers are a first-class composition entity.
 | HTTP mount, HMAC/token verify, match, dedup, session upsert, Mustache, handler spawn | Runtime |
 | Author-facing explanation | `slopkit/rig-website` |
 
-The supervisor never switches on a vendor name. A new vendor is a layer that fills the same catalog shape.
+The runtime never switches on a vendor name. A new vendor is a layer that fills the same catalog shape.
 
 ## Nix schema
 
@@ -151,7 +151,7 @@ triggers/handlers/<name>.ts     # copied handler
 
 `triggers.json` lists `{ name, provider, kind, prompt?, handler? }` with paths relative to the agent root.
 
-`secretspec.toml` is a manifest the secretspec SDK can load — `[project]` with `extends` pointing at `secrets/<layer>.secretspec.toml` — because the supervisor loads it to resolve `auth.env` and the handler env.
+`secretspec.toml` is a manifest the secretspec SDK can load — `[project]` with `extends` pointing at `secrets/<layer>.secretspec.toml` — because the runtime loads it to resolve `auth.env` and the handler env.
 
 ## HTTP
 
@@ -194,13 +194,13 @@ Prompt files still render with Mustache (`payload`, `headers`, `query`, `body`) 
 
 ### Handlers
 
-The supervisor spawns `bun <handlerPath>` as a short-lived process. Stdin is JSON `{ headers, query, payload, body }`. Env is `PATH`, `HOME`, `TERM` plus the secretspec values for that agent — a handler does not inherit the supervisor environment. cwd is the materialized agent root. Timeout 10s. Non-zero exit is logged and does not fail sibling triggers or change the 202.
+The runtime spawns `bun <handlerPath>` as a short-lived process. Stdin is JSON `{ headers, query, payload, body }`. Env is `PATH`, `HOME`, `TERM` plus the secretspec values for that agent — a handler does not inherit the runtime environment. cwd is the materialized agent root. Timeout 10s. Non-zero exit is logged and does not fail sibling triggers or change the 202.
 
 A handler without `session` does not create a session (eyes can still react before any session exists). A handler that declares `session` upserts like a prompt trigger so Process logs have a target.
 
 ## Secrets
 
-Provider `auth.env` and handler tokens (`SLACK_BOT_TOKEN`) come from the agent’s secretspec, resolved on the supervisor host. They are never in `triggers.json`.
+Provider `auth.env` and handler tokens (`SLACK_BOT_TOKEN`) come from the agent’s secretspec, resolved on the runtime host. They are never in `triggers.json`.
 
 Add the webhook signing secret to the provider layer’s secretspec. Bot tokens used by handlers live on the behavior layer that needs them (or the same provider layer if the vendor uses one token for both).
 
@@ -265,12 +265,12 @@ Do not add `website/` or a resources page in `slopkit/rig`.
 
 ## Version
 
-New unauthenticated HTTP routes. Bump `runtime/package.json` `version` (supervisor recycle).
+New unauthenticated HTTP routes. Bump `runtime/package.json` `version` (runtime recycle).
 
 ## Out of scope
 
 - Path-token auth as the primary credential.
 - Handlebars helpers beyond Mustache sections.
-- Firecracker-specific webhook networking (ingress stays on the supervisor).
+- Firecracker-specific webhook networking (ingress stays on the runtime).
 - Hub UI for trigger URLs.
 - Linear/Discord layers in this change (the Slack layer is the template).

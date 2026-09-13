@@ -9,18 +9,18 @@ import {
 export type LogStream = "session" | "process";
 export type ProcessChannel = "stdout" | "stderr";
 
-/** Who wrote a Process frame. Missing reads as `supervisor`. */
-export type LogCategory = "supervisor" | "harness" | "service" | "trigger";
+/** Who wrote a Process frame. Missing reads as `runtime`. */
+export type LogCategory = "runtime" | "harness" | "service" | "trigger";
 
 /** Chip order in the Process tab; also the client-side filter set. */
 export const LOG_CATEGORIES: readonly LogCategory[] = [
-  "supervisor",
+  "runtime",
   "harness",
   "service",
   "trigger",
 ];
 
-export const DEFAULT_LOG_CATEGORY: LogCategory = "supervisor";
+export const DEFAULT_LOG_CATEGORY: LogCategory = "runtime";
 
 export type LogFrame = {
   stream: LogStream;

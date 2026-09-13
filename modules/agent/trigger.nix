@@ -21,7 +21,7 @@
     handler = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "TypeScript handler script (supervisor spawn, no model).";
+      description = "TypeScript handler script (runtime spawn, no model).";
     };
 
     session = lib.mkOption {

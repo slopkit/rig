@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + supervisor)
+ * rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + runtime)
  */
 import { join } from "node:path";
 import { isKitRoot, requireKitRoot, resolveRoot } from "./lib/root.ts";
@@ -23,21 +23,21 @@ import {
 import { envFirst } from "./lib/env.ts";
 import { parseCli } from "./lib/cli-args.ts";
 
-const USAGE = `rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + supervisor)
+const USAGE = `rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + runtime)
 
 Usage:
   rig list-layers              List available layers
   rig list-agents              List agent compositions (local flake)
   rig agent list               List pulled agents
-  rig agent remove <name|image> [--force] [--supervisor URL]
+  rig agent remove <name|image> [--force] [--runtime URL]
                                Delete a pulled agent; unused layers go too.
                                Refuses if a session uses it, or if the
-                               supervisor is down, unless --force.
+                               runtime is down, unless --force.
   rig layer list               List pulled layers
-  rig layer remove <name|image> [--force] [--supervisor URL]
+  rig layer remove <name|image> [--force] [--runtime URL]
                                Delete a pulled layer if no agent uses it.
                                Refuses if a session uses it, or if the
-                               supervisor is down, unless --force.
+                               runtime is down, unless --force.
   rig inspect <name>           Show layer or agent metadata
   rig stack <agent>            Print layer stack for an agent
   rig pull <image|ref>         Pull NAR + card (https://…/agents/name@tag or s3://…/name@tag) or layer flake-ref;
@@ -65,15 +65,15 @@ Usage:
                                default --name is the image (exact --agent), then -alpha … -zulu, then -alpha-alpha
                       [--workdir-host <path> | --workdir-clone <url> |
                        --workdir-persistent <name>] [--workdir-ref <ref>]
-                      [--supervisor URL]
-                               Auto-starts a local runtime unless --supervisor (or RIG_RUNTIME_URL) is remote
-  rig session list [--supervisor URL]
-  rig session get <name|id> [--supervisor URL]
-  rig session suspend|resume <name|id> [--supervisor URL]
-  rig attach <name|id> [--supervisor URL]
+                      [--runtime URL]
+                               Auto-starts a local runtime unless --runtime (or RIG_RUNTIME_URL) is remote
+  rig session list [--runtime URL]
+  rig session get <name|id> [--runtime URL]
+  rig session suspend|resume <name|id> [--runtime URL]
+  rig attach <name|id> [--runtime URL]
                                Attach to the agent process (logs for HTTP harnesses)
-  rig shell <name|id> [--script 'cmd;…'] [--supervisor URL] [--raw-secrets]
-                               Attach to the session shell; the supervisor runs bwrap
+  rig shell <name|id> [--script 'cmd;…'] [--runtime URL] [--raw-secrets]
+                               Attach to the session shell; the runtime runs bwrap
   rig secrets <agent>          secretspec check for an agent manifest
   rig runtime start [--port N] [--foreground|-f]
                                Start local runtime in the background (TLS + token=dev);
@@ -81,10 +81,10 @@ Usage:
   rig runtime restart          Stop background runtime (if any) and start a fresh one
   rig runtime stop             Stop background runtime
   rig runtime status           Show whether local runtime is up (+ version)
-  rig supervisor login <url> [--name <n>] [--token <t>]
-                               Save a supervisor and make it current (kept in supervisors.json)
-  rig supervisor switch [name] Switch the current supervisor; no name opens a TUI picker
-  rig supervisor list          List saved supervisors (* = current)
+  rig runtime login <url> [--name <n>] [--token <t>]
+                               Save a runtime and make it current (kept in runtimes.json)
+  rig runtime switch [name]    Switch the current runtime; no name opens a TUI picker
+  rig runtime list              List saved runtimes (* = current)
   rig version                  Print release version, build date, and commit
   rig --version | -V           Same as rig version
   rig <cmd> --help              Per-command help
@@ -92,11 +92,11 @@ Usage:
 
 Runtime defaults (local): RIG_RUNTIME_URL=https://127.0.0.1:7443,
   RIG_RUNTIME_TOKEN=dev, insecure TLS on for localhost.
-  Remote relay: rig supervisor login https://rig-runtime.slopkit.dev
-  or RIG_RUNTIME_URL / --supervisor. Current supervisor is remembered in
-  $XDG_CONFIG_HOME/rig/supervisors.json.
+  Remote relay: rig runtime login https://rig-runtime.slopkit.dev
+  or RIG_RUNTIME_URL / --runtime. Current runtime is remembered in
+  $XDG_CONFIG_HOME/rig/runtimes.json.
   rig runtime start writes $XDG_CONFIG_HOME/rig/runtime.json for local clients.
-  session create starts a local runtime in the background if the supervisor is local.
+  session create starts a local runtime in the background if the runtime is local.
 `;
 
 function pad(name: string, width = 16): string {
@@ -112,6 +112,12 @@ function cliArgs<T extends Parameters<typeof parseCli>[1]>(
   } catch (e) {
     die(e);
   }
+}
+
+function applyRuntimeFlag(url: string | undefined): void {
+  if (!url) return;
+  process.env.RIG_RUNTIME_URL = url;
+  process.env.KIT_RUNTIME_URL = url;
 }
 
 function die(e: unknown): never {
@@ -206,23 +212,19 @@ async function main(): Promise<void> {
     }
     case "shell": {
       const { values, positionals } = cliArgs(args, {
-        supervisor: { type: "string" },
+        runtime: { type: "string" },
         script: { type: "string" },
         "raw-secrets": { type: "boolean", default: false },
       });
-      const supervisor = values.supervisor;
+      applyRuntimeFlag(values.runtime);
       const scriptFlag = values.script;
       const id = positionals[0];
       if (!id || id.startsWith("--")) {
         console.error("error: rig shell requires a session name or id");
         process.exit(1);
       }
-      if (supervisor) {
-        process.env.RIG_RUNTIME_URL = supervisor;
-        process.env.KIT_RUNTIME_URL = supervisor;
-      }
       const target = runtimeFromEnv().baseUrl;
-      if (!supervisor && isLocalRuntimeUrl(target)) {
+      if (!values.runtime && isLocalRuntimeUrl(target)) {
         const { ensureRuntimeBackground } = await import("./lib/serve.ts");
         await ensureRuntimeBackground({ root });
       }
@@ -503,23 +505,15 @@ async function main(): Promise<void> {
       await handleSessions(args);
       break;
     }
-    case "supervisor": {
-      await handleSupervisor(args);
-      break;
-    }
     case "attach": {
       const { values, positionals } = cliArgs(args, {
-        supervisor: { type: "string" },
+        runtime: { type: "string" },
       });
-      const supervisor = values.supervisor;
+      applyRuntimeFlag(values.runtime);
       const target = positionals[0];
       if (!target || target.startsWith("--")) {
         console.error("error: attach requires a session name or id");
         process.exit(1);
-      }
-      if (supervisor) {
-        process.env.RIG_RUNTIME_URL = supervisor;
-        process.env.KIT_RUNTIME_URL = supervisor;
       }
       const { attachSession } = await import("./lib/attach.ts");
       try {
@@ -593,11 +587,16 @@ try {
 }
 
 async function handleRuntime(root: string, args: string[]): Promise<void> {
+  const sub = args[0];
+  if (sub === "login" || sub === "list" || sub === "switch") {
+    await handleRuntimeBook(args);
+    return;
+  }
   const { values, positionals } = cliArgs(args, {
     port: { type: "string" },
     foreground: { type: "boolean", short: "f" },
   });
-  const [sub] = positionals;
+  const [cmd] = positionals;
   const port = values.port ? Number(values.port) : undefined;
   const {
     ensureRuntimeBackground,
@@ -608,7 +607,7 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
     runtimeLogPath,
   } = await import("./lib/serve.ts");
 
-  switch (sub) {
+  switch (cmd) {
     case "__listen": {
       const { listenRuntime } = await import("../../runtime/src/listen.ts");
       await listenRuntime();
@@ -677,20 +676,19 @@ async function handleRuntime(root: string, args: string[]): Promise<void> {
       break;
     }
     default:
-      console.error("usage: rig runtime start|restart|stop|status");
+      console.error(
+        "usage: rig runtime start|restart|stop|status|login|switch|list",
+      );
       process.exit(1);
   }
 }
 
 async function handlePulled(kind: "agent" | "layer", args: string[]): Promise<void> {
   const { values, positionals } = cliArgs(args, {
-    supervisor: { type: "string" },
+    runtime: { type: "string" },
     force: { type: "boolean" },
   });
-  if (values.supervisor) {
-    process.env.RIG_RUNTIME_URL = values.supervisor;
-    process.env.KIT_RUNTIME_URL = values.supervisor;
-  }
+  applyRuntimeFlag(values.runtime);
   const force = Boolean(values.force);
   const [sub, ...more] = positionals;
   const { kitDataDir } = await import("../../runtime/src/session-fs.ts");
@@ -767,7 +765,7 @@ async function handlePulled(kind: "agent" | "layer", args: string[]): Promise<vo
     }
     default:
       console.error(
-        `usage: rig ${kind} list|remove <name|image> [--force] [--supervisor URL]`,
+        `usage: rig ${kind} list|remove <name|image> [--force] [--runtime URL]`,
       );
       process.exit(1);
   }
@@ -775,7 +773,7 @@ async function handlePulled(kind: "agent" | "layer", args: string[]): Promise<vo
 
 async function handleSessions(args: string[]): Promise<void> {
   const { values, positionals } = cliArgs(args, {
-    supervisor: { type: "string" },
+    runtime: { type: "string" },
     agent: { type: "string" },
     name: { type: "string" },
     backend: { type: "string" },
@@ -785,11 +783,7 @@ async function handleSessions(args: string[]): Promise<void> {
     "workdir-persistent": { type: "string" },
     "workdir-ref": { type: "string" },
   });
-  const supervisor = values.supervisor;
-  if (supervisor) {
-    process.env.RIG_RUNTIME_URL = supervisor;
-    process.env.KIT_RUNTIME_URL = supervisor;
-  }
+  applyRuntimeFlag(values.runtime);
   const [sub, ...rest] = positionals;
   const root = resolveRoot();
 
@@ -820,10 +814,10 @@ async function handleSessions(args: string[]): Promise<void> {
   }
 
   // session create (and other session cmds) auto-start a local runtime only.
-  // --supervisor / a remote RIG_RUNTIME_URL is the relay; do not spawn localhost.
+  // --runtime / a remote RIG_RUNTIME_URL is the relay; do not spawn localhost.
   if (sub === "create" || sub === "list" || sub === "get" || sub === "suspend" || sub === "resume") {
     const target = runtimeFromEnv().baseUrl;
-    if (!supervisor && isLocalRuntimeUrl(target)) {
+    if (!values.runtime && isLocalRuntimeUrl(target)) {
       const { ensureRuntimeBackground } = await import("./lib/serve.ts");
       try {
         await ensureRuntimeBackground({ root });
@@ -857,7 +851,7 @@ async function handleSessions(args: string[]): Promise<void> {
         console.log("(no sessions)");
         return;
       }
-      const { formatSessionRows } = await import("./lib/supervisors.ts");
+      const { formatSessionRows } = await import("./lib/runtimes.ts");
       console.log(formatSessionRows(sessions));
       break;
     }
@@ -963,14 +957,14 @@ async function handleSessions(args: string[]): Promise<void> {
   }
 }
 
-async function handleSupervisor(args: string[]): Promise<void> {
+async function handleRuntimeBook(args: string[]): Promise<void> {
   const [sub, ...rest] = args;
   const {
-    formatSupervisorList,
-    loadSupervisorBook,
-    loginSupervisor,
-    switchSupervisor,
-  } = await import("./lib/supervisors.ts");
+    formatRuntimeList,
+    loadRuntimeBook,
+    loginRuntime,
+    switchRuntime,
+  } = await import("./lib/runtimes.ts");
 
   const fail = (message: string): never => {
     console.error(`error: ${message}`);
@@ -984,25 +978,25 @@ async function handleSupervisor(args: string[]): Promise<void> {
         name: { type: "string" },
       });
       const url = positionals[0];
-      if (!url) fail("supervisor login requires a URL");
+      if (!url) fail("runtime login requires a URL");
       const token =
         values.token || envFirst("RIG_RUNTIME_TOKEN", "KIT_RUNTIME_TOKEN");
-      if (!token) fail("supervisor login requires --token or RIG_RUNTIME_TOKEN");
-      const saved = loginSupervisor({ url, token, name: values.name });
-      console.error(`rig: supervisor ${saved.name} → ${saved.url} (current)`);
+      if (!token) fail("runtime login requires --token or RIG_RUNTIME_TOKEN");
+      const saved = loginRuntime({ url, token, name: values.name });
+      console.error(`rig: runtime ${saved.name} → ${saved.url} (current)`);
       break;
     }
     case "list": {
       cliArgs(rest, {});
-      console.log(formatSupervisorList());
+      console.log(formatRuntimeList());
       break;
     }
     case "switch": {
       const { positionals } = cliArgs(rest, {});
       let name = positionals[0];
       if (!name) {
-        const book = loadSupervisorBook();
-        const { switchPreview } = await import("./lib/supervisors.ts");
+        const book = loadRuntimeBook();
+        const { switchPreview } = await import("./lib/runtimes.ts");
         const preview = await switchPreview({
           book,
           listSessions:
@@ -1016,19 +1010,19 @@ async function handleSupervisor(args: string[]): Promise<void> {
           process.stdin.isTTY === true &&
           process.stderr.isTTY === true;
         if (!canPick) {
-          fail("rig supervisor switch requires a name (not a TTY)");
+          fail("rig runtime switch requires a name (not a TTY)");
         }
-        const { pickLabel } = await import("./lib/supervisor-pick.ts");
-        const labels = book.supervisors.map((entry) => entry.name);
+        const { pickLabel } = await import("./lib/runtime-pick.ts");
+        const labels = book.runtimes.map((entry) => entry.name);
         const picked = await pickLabel(labels);
         if (!picked) fail("cancelled");
         name = picked;
       }
-      const selected = switchSupervisor(name);
-      console.error(`rig: current supervisor: ${selected.name} (${selected.url})`);
+      const selected = switchRuntime(name);
+      console.error(`rig: current runtime: ${selected.name} (${selected.url})`);
       break;
     }
     default:
-      fail("usage: rig supervisor login|switch|list");
+      fail("usage: rig runtime login|switch|list");
   }
 }

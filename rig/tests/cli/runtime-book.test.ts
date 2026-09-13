@@ -4,19 +4,19 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   defaultNameForUrl,
-  formatSupervisorList,
-  loadSupervisorBook,
-  loginSupervisor,
+  formatRuntimeList,
+  loadRuntimeBook,
+  loginRuntime,
   switchPreview,
-  switchSupervisor,
-} from "../../src/lib/supervisors.ts";
+  switchRuntime,
+} from "../../src/lib/runtimes.ts";
 import { runtimeFromEnv } from "../../src/lib/runtime-client.ts";
-import { pickLabel, renderPicker } from "../../src/lib/supervisor-pick.ts";
+import { pickLabel, renderPicker } from "../../src/lib/runtime-pick.ts";
 
 const CLI = join(import.meta.dir, "../../src/index.ts");
-const XDG = join(tmpdir(), `kit-supervisor-${process.pid}`);
+const XDG = join(tmpdir(), `kit-runtime-${process.pid}`);
 
-describe("supervisor book", () => {
+describe("runtime book", () => {
   const prev = {
     xdg: process.env.XDG_CONFIG_HOME,
     url: process.env.RIG_RUNTIME_URL,
@@ -49,32 +49,32 @@ describe("supervisor book", () => {
     else process.env.KIT_RUNTIME_TOKEN = prev.kitToken;
   });
 
-  test("names a supervisor from the URL hostname", () => {
+  test("names a runtime from the URL hostname", () => {
     expect(defaultNameForUrl("https://rig-runtime.slopkit.dev")).toBe(
       "rig-runtime.slopkit.dev",
     );
   });
 
   test("login writes the book and switch changes current", () => {
-    loginSupervisor({
+    loginRuntime({
       url: "https://rig-runtime.slopkit.dev",
       token: "relay-token",
     });
-    loginSupervisor({
+    loginRuntime({
       url: "https://other.example",
       token: "other-token",
       name: "other",
     });
-    expect(loadSupervisorBook().current).toBe("other");
-    switchSupervisor("rig-runtime.slopkit.dev");
-    const book = loadSupervisorBook();
+    expect(loadRuntimeBook().current).toBe("other");
+    switchRuntime("rig-runtime.slopkit.dev");
+    const book = loadRuntimeBook();
     expect(book.current).toBe("rig-runtime.slopkit.dev");
-    expect(formatSupervisorList(book)).toContain("* rig-runtime.slopkit.dev");
-    expect(formatSupervisorList(book)).toContain("  other");
+    expect(formatRuntimeList(book)).toContain("* rig-runtime.slopkit.dev");
+    expect(formatRuntimeList(book)).toContain("  other");
   });
 
-  test("switch preview lists supervisors and remote sessions", async () => {
-    loginSupervisor({
+  test("switch preview lists runtimes and remote sessions", async () => {
+    loginRuntime({
       url: "https://rig-runtime.slopkit.dev",
       token: "relay-token",
       name: "relay",
@@ -98,8 +98,8 @@ describe("supervisor book", () => {
     expect(text).toContain("downloading session root 120.0 MiB");
   });
 
-  test("runtimeFromEnv uses the current saved supervisor", () => {
-    loginSupervisor({
+  test("runtimeFromEnv uses the current saved runtime", () => {
+    loginRuntime({
       url: "https://rig-runtime.slopkit.dev",
       token: "relay-token",
     });
@@ -123,8 +123,8 @@ describe("supervisor book", () => {
     expect(picked).toBe("other");
   });
 
-  test("RIG_RUNTIME_URL still overrides the saved supervisor", () => {
-    loginSupervisor({
+  test("RIG_RUNTIME_URL still overrides the saved runtime", () => {
+    loginRuntime({
       url: "https://rig-runtime.slopkit.dev",
       token: "relay-token",
     });
@@ -136,7 +136,7 @@ describe("supervisor book", () => {
   });
 });
 
-describe("rig supervisor CLI", () => {
+describe("rig runtime CLI", () => {
   beforeEach(() => {
     rmSync(XDG, { recursive: true, force: true });
     mkdirSync(XDG, { recursive: true });
@@ -160,7 +160,7 @@ describe("rig supervisor CLI", () => {
         "bun",
         "run",
         CLI,
-        "supervisor",
+        "runtime",
         "login",
         "https://rig-runtime.slopkit.dev",
         "--token",
@@ -171,14 +171,14 @@ describe("rig supervisor CLI", () => {
       { stdout: "pipe", stderr: "pipe", env },
     );
     expect(login.exitCode).toBe(0);
-    expect(login.stderr.toString()).toContain("rig: supervisor relay");
+    expect(login.stderr.toString()).toContain("rig: runtime relay");
 
     const second = Bun.spawnSync(
       [
         "bun",
         "run",
         CLI,
-        "supervisor",
+        "runtime",
         "login",
         "https://other.example",
         "--token",
@@ -191,13 +191,13 @@ describe("rig supervisor CLI", () => {
     expect(second.exitCode).toBe(0);
 
     const switched = Bun.spawnSync(
-      ["bun", "run", CLI, "supervisor", "switch", "relay"],
+      ["bun", "run", CLI, "runtime", "switch", "relay"],
       { stdout: "pipe", stderr: "pipe", env },
     );
     expect(switched.exitCode).toBe(0);
-    expect(switched.stderr.toString()).toContain("current supervisor: relay");
+    expect(switched.stderr.toString()).toContain("current runtime: relay");
 
-    const listed = Bun.spawnSync(["bun", "run", CLI, "supervisor", "list"], {
+    const listed = Bun.spawnSync(["bun", "run", CLI, "runtime", "list"], {
       stdout: "pipe",
       stderr: "pipe",
       env,
@@ -207,7 +207,7 @@ describe("rig supervisor CLI", () => {
     expect(listed.stdout.toString()).toContain("https://rig-runtime.slopkit.dev");
   });
 
-  test("switch without a name prints the supervisor list and requires a TTY", async () => {
+  test("switch without a name prints the runtime list and requires a TTY", async () => {
     const env = {
       ...process.env,
       XDG_CONFIG_HOME: XDG,
@@ -223,7 +223,7 @@ describe("rig supervisor CLI", () => {
         "bun",
         "run",
         CLI,
-        "supervisor",
+        "runtime",
         "login",
         "https://rig-runtime.slopkit.dev",
         "--token",
@@ -235,7 +235,7 @@ describe("rig supervisor CLI", () => {
     );
     expect(loggedIn.exitCode).toBe(0);
 
-    const result = Bun.spawnSync(["bun", "run", CLI, "supervisor", "switch"], {
+    const result = Bun.spawnSync(["bun", "run", CLI, "runtime", "switch"], {
       stdout: "pipe",
       stderr: "pipe",
       stdin: "ignore",

@@ -70,23 +70,27 @@ rig session list|get|suspend|resume <name|id>
 
 Create uses a pulled agent (rig agent list), an image URL, or a local
 catalog name. Local runtime starts automatically; no kit workspace needed
-for pulled images.
+for pulled images. --runtime URL targets a remote runtime.
 
   rig session create --agent agency-tester --workdir-host "$PWD"
 `,
   runtime: `rig runtime start [--port N] [--foreground|-f]
 rig runtime restart|stop|status
+rig runtime login <url> [--name <n>] [--token <t>]
+rig runtime switch [name]
+rig runtime list
 
-Start the local supervisor (TLS + token=dev). Does not need a kit
-workspace. Compiled rig re-execs itself as the server.
+Start the local runtime (TLS + token=dev), or save/switch remote
+runtimes. Does not need a kit workspace. Compiled rig re-execs itself
+as the server.
 `,
   agent: `rig agent list
-rig agent remove <name|image> [--force] [--supervisor URL]
+rig agent remove <name|image> [--force] [--runtime URL]
 
 List or delete pulled agents. Unused layer store paths go too.
 `,
   layer: `rig layer list
-rig layer remove <name|image> [--force] [--supervisor URL]
+rig layer remove <name|image> [--force] [--runtime URL]
 
 List or delete pulled layers.
 `,
@@ -94,19 +98,15 @@ List or delete pulled layers.
 
 secretspec check for an agent manifest in the kit workspace.
 `,
-  attach: `rig attach <name|id> [--supervisor URL]
+  attach: `rig attach <name|id> [--runtime URL]
 
 Attach stdin/stdout to the session's agent process over WSS.
 HTTP harnesses stream process logs. Disconnect does not stop the agent.
 `,
-  shell: `rig shell <name|id> [--script 'cmd;…'] [--supervisor URL] [--raw-secrets]
+  shell: `rig shell <name|id> [--script 'cmd;…'] [--runtime URL] [--raw-secrets]
 
-Attach to the session shell. The supervisor runs bwrap.
+Attach to the session shell. The runtime runs bwrap.
 --raw-secrets skips secretGuard (real env, no LD_PRELOAD).
-`,
-  supervisor: `rig supervisor login <url> [--name <n>] [--token <t>]
-rig supervisor switch [name]
-rig supervisor list
 `,
   card: `rig card serve [--port N]
 

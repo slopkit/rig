@@ -233,7 +233,7 @@ export async function startSessionServices(
         ...session.fs,
         command: service.command,
         clearEnv: true,
-        // Best effort: bwrap tears the sandbox down with the supervisor.
+        // Best effort: bwrap tears the sandbox down with the runtime.
         unsharePid: true,
         dieWithParent: true,
         env: guard.env,
