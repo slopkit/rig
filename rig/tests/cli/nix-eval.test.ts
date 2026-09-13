@@ -51,6 +51,7 @@ describe("nixEval (flake kitCatalog)", () => {
       "github-triggers",
       "gitlab",
       "gitlab-triggers",
+      "opencode",
       "secretGuard",
       "shell",
       "slack-mention-reactions",
@@ -73,8 +74,14 @@ describe("nixEval (flake kitCatalog)", () => {
     );
     expect(catalog.layers.shell.packages.some((p) => p.includes("bash"))).toBe(true);
     expect(catalog.layers.git.packages.some((p) => p.includes("git"))).toBe(true);
-    expect(catalog.layers.deepseek.packages.some((p) => p.includes("opencode"))).toBe(true);
+    expect(catalog.layers.deepseek.packages.some((p) => p.includes("opencode"))).toBe(
+      false,
+    );
+    expect(catalog.layers.opencode.packages.some((p) => p.includes("opencode"))).toBe(
+      true,
+    );
     expect(catalog.agents.devops.stack).toContain("git");
+    expect(catalog.agents.devops.stack).not.toContain("opencode");
     expect(catalog.agents.devops.stack[0]).toBe("base");
     expect(catalog.agents["github-skill-demo"]).toBeTruthy();
     expect(catalog.agents["github-skill-demo"].stack[0]).toBe("base");
@@ -85,15 +92,17 @@ describe("nixEval (flake kitCatalog)", () => {
       "openai-compatible",
     );
     expect(catalog.agents.devops.skills?.some((s) => s.name === "gitlab")).toBe(true);
-    expect(catalog.agents.devops.harnesses).toEqual(["opencode", "claude", "flue"]);
+    expect(catalog.agents.devops.harnesses).toEqual(["claude", "flue"]);
     expect(catalog.agents.deepwriter.stack).toContain("shell");
     expect(catalog.agents.deepwriter.stack).toContain("unslop");
+    expect(catalog.agents.deepwriter.stack).toContain("opencode");
     expect(catalog.agents.support).toBeTruthy();
     expect(catalog.agents.support.stack).toContain("slack-triggers");
     expect(catalog.agents.support.stack).toContain("slack-mention-reactions");
     expect(catalog.agents["slack-agent"]).toBeTruthy();
     expect(catalog.agents["slack-agent"].stack).toContain("slackChat");
     expect(catalog.agents["slack-agent"].stack).toContain("deepseek");
+    expect(catalog.agents["slack-agent"].stack).toContain("opencode");
     expect(catalog.agents["slack-agent"].stack).toContain("secretGuard");
   });
 });
