@@ -13,10 +13,12 @@ import {
   getAcpWork,
   primaryWorkService,
   readServicesJson,
+  registerAcpWork,
   rebindService,
   serviceAddress,
   startSessionServices,
   stopSessionServices,
+  unregisterAcpWork,
   waitTcpReady,
   writeAgentStdin,
 } from "../src/session-services.ts";
@@ -437,6 +439,162 @@ describe("session-services", () => {
           allocatePort: async () => server.port,
         }),
       ).rejects.toThrow("ACP peer closed stdout");
+      expect(getAcpWork(session.id)).toBeUndefined();
+    } finally {
+      server.stop(true);
+      await stopSessionServices(session);
+      spawn.mockRestore();
+      kill.mockRestore();
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("a non-work sibling exit keeps the ACP work client registered", async () => {
+    const root = mkdtempSync(join(tmpdir(), "svc-acp-sibling-"));
+    const session = makeSession(root, "sess-acp-sibling");
+    const previousBwrap = process.env.KIT_BWRAP;
+    const peer = fakeAcpPeer();
+    let resolveSiblingExit!: (code: number) => void;
+    const siblingExited = new Promise<number>((resolve) => {
+      resolveSiblingExit = resolve;
+    });
+    writeFileSync(
+      join(session.fs!.homeDir, "services.json"),
+      JSON.stringify({
+        services: {
+          opencode: {
+            command: ["opencode", "acp"],
+            ready: { tcp: "127.0.0.1:4096", timeoutMs: 2000 },
+            work: { kind: "acp" },
+          },
+          metrics: {
+            command: ["metrics-sidecar"],
+          },
+        },
+      }),
+    );
+    process.env.KIT_BWRAP = "/test/bin/bwrap";
+    let spawnIndex = 0;
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() => {
+        spawnIndex += 1;
+        if (spawnIndex === 1) {
+          return {
+            pid: 33,
+            exited: new Promise<number>(() => {}),
+            unref: () => {},
+            stdin: peer.clientIo.stdin,
+            stdout: peer.clientIo.stdout,
+            stderr: new Response("").body,
+          } as ReturnType<typeof Bun.spawn>;
+        }
+        return {
+          pid: 34,
+          exited: siblingExited,
+          unref: () => {},
+          stdin: { write() {} },
+          stdout: new Response("").body,
+          stderr: new Response("").body,
+        } as ReturnType<typeof Bun.spawn>;
+      }) as typeof Bun.spawn,
+    );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { data() {}, open() {}, close() {}, error() {} },
+    });
+    try {
+      await startSessionServices(session, {
+        allocatePort: async () => server.port,
+      });
+      const client = getAcpWork(session.id);
+      expect(client?.sessionId).toBe("ses_test");
+      resolveSiblingExit(0);
+      await siblingExited;
+      await Bun.sleep(0);
+      expect(getAcpWork(session.id)).toBe(client);
+    } finally {
+      server.stop(true);
+      await stopSessionServices(session);
+      spawn.mockRestore();
+      kill.mockRestore();
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("unregisterAcpWork does not remove a replacement client", () => {
+    const oldClient = {
+      sessionId: "ses_old",
+      prompt: async () => ({
+        code: 0,
+        stopReason: "end_turn" as const,
+        output: "",
+      }),
+      close() {},
+    };
+    const replacement = {
+      ...oldClient,
+      sessionId: "ses_replacement",
+    };
+    registerAcpWork("sess-replaced", oldClient);
+    registerAcpWork("sess-replaced", replacement);
+    try {
+      unregisterAcpWork("sess-replaced", oldClient);
+      expect(getAcpWork("sess-replaced")).toBe(replacement);
+    } finally {
+      unregisterAcpWork("sess-replaced", replacement);
+    }
+  });
+
+  test("an initialize timeout aborts service startup while stdout stays open", async () => {
+    const root = mkdtempSync(join(tmpdir(), "svc-acp-timeout-"));
+    const session = makeSession(root, "sess-acp-timeout");
+    const previousBwrap = process.env.KIT_BWRAP;
+    const peer = fakeAcpPeer({ hangInitialize: true });
+    writeFileSync(
+      join(session.fs!.homeDir, "services.json"),
+      JSON.stringify({
+        services: {
+          opencode: {
+            command: ["opencode", "acp"],
+            ready: { tcp: "127.0.0.1:4096", timeoutMs: 2000 },
+            work: { kind: "acp" },
+          },
+        },
+      }),
+    );
+    process.env.KIT_BWRAP = "/test/bin/bwrap";
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() =>
+        ({
+          pid: 35,
+          exited: new Promise<number>(() => {}),
+          unref: () => {},
+          stdin: peer.clientIo.stdin,
+          stdout: peer.clientIo.stdout,
+          stderr: new Response("boot\n").body,
+        }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
+    );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { data() {}, open() {}, close() {}, error() {} },
+    });
+    try {
+      await expect(
+        startSessionServices(session, {
+          allocatePort: async () => server.port,
+          acpHandshakeTimeoutMs: 20,
+        }),
+      ).rejects.toThrow("ACP request timeout");
+      expect(peer.methods).toEqual(["initialize"]);
+      expect(peer.ended).toBe(true);
       expect(getAcpWork(session.id)).toBeUndefined();
     } finally {
       server.stop(true);

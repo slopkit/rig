@@ -55,7 +55,11 @@ export function registerAcpWork(
   acpWorkBySession.set(sessionId, client);
 }
 
-export function unregisterAcpWork(sessionId: string): void {
+export function unregisterAcpWork(
+  sessionId: string,
+  client?: AcpWorkClient,
+): void {
+  if (client && acpWorkBySession.get(sessionId) !== client) return;
   acpWorkBySession.delete(sessionId);
 }
 
@@ -215,6 +219,7 @@ export async function startSessionServices(
     env?: Record<string, string>;
     allocatePort?: (host: string) => Promise<number>;
     logs?: SessionLogStore;
+    acpHandshakeTimeoutMs?: number;
   } = {},
 ): Promise<void> {
   if (!session.fs) {
@@ -253,6 +258,7 @@ export async function startSessionServices(
 
   try {
     for (const [name, service] of Object.entries(bound.services)) {
+      let acpClient: AcpWorkClient | undefined;
       const guard = await applySecretGuard({
         sessionId: session.id,
         homeDir: session.fs.homeDir,
@@ -313,7 +319,7 @@ export async function startSessionServices(
           );
         }
         pids.delete(child.pid);
-        unregisterAcpWork(session.id);
+        if (acpClient) unregisterAcpWork(session.id, acpClient);
         if (pids.size === 0) stdinBySession.delete(session.id);
       });
       if (service.ready?.tcp) {
@@ -336,11 +342,16 @@ export async function startSessionServices(
         if (!child.stdin || !child.stdout) {
           throw new Error(`ACP service '${name}' requires piped stdin and stdout`);
         }
-        const client = await connectAcpWork({
-          stdin: child.stdin,
-          stdout: child.stdout,
-        });
-        registerAcpWork(session.id, client);
+        acpClient = await connectAcpWork(
+          {
+            stdin: child.stdin,
+            stdout: child.stdout,
+          },
+          opts.acpHandshakeTimeoutMs === undefined
+            ? undefined
+            : { handshakeTimeoutMs: opts.acpHandshakeTimeoutMs },
+        );
+        registerAcpWork(session.id, acpClient);
       }
     }
   } catch (error) {
