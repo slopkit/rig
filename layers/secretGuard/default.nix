@@ -13,6 +13,7 @@ in
     # See docs/superpowers/research/2026-09-12-secret-guard-harness-stacks.md
     privileged = [
       "harness:opencode"
+      "service:opencode"
       "harness:claude"
     ];
     packages = [ preload ];

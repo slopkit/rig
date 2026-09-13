@@ -150,16 +150,26 @@ let
     if !disableNativeTools then { }
     else exclusiveDeny // lib.genAttrs toolNames (_: "allow");
 
-  # One-shot runner for `rig` prompts (triggers, CI work). Gated on a declared
-  # model: an agent with no model layer has nothing to answer a prompt with, and
-  # only a model layer brings the `opencode` CLI, so the runtime keeps reporting
-  # the honest `no harness.json` skip instead of spawning a missing binary.
-  # `bash` is named in argv because materialize writes files without an exec bit;
+  # OpenCode ACP service contract. Gated on a declared model: an agent with no
+  # model layer has nothing to answer a prompt with, and only a model layer
+  # brings the `opencode` CLI, so the runtime keeps reporting the honest
+  # `no harness.json` skip instead of spawning a missing binary. `bash` is
+  # named in argv because materialize writes files without an exec bit;
   # `/bin/bash` and `PATH=/bin:/usr/bin` come from the session root + bwrap.
-  runMode = models.default != null;
-  runnerJson = builtins.toJSON {
-    mode = "run";
-    run = [ "bash" "./harness/opencode/run.sh" ];
+  serviceMode = models.default != null;
+  listen = "127.0.0.1:4096";
+  harnessJson = builtins.toJSON {
+    mode = "service";
+    privileged = lib.elem "harness:opencode" (agent.secretGuard.privileged or [ ]);
+  } + "\n";
+  servicesJson = builtins.toJSON {
+    services.opencode = {
+      command = [ "bash" "./harness/opencode/acp.sh" ];
+      env.OPENCODE_ACP_LISTEN = listen;
+      privileged = lib.elem "service:opencode" (agent.secretGuard.privileged or [ ]);
+      ready = { tcp = listen; timeoutMs = 60000; };
+      work = { kind = "acp"; };
+    };
   } + "\n";
 
   opencodeJson = builtins.toJSON (
@@ -182,9 +192,10 @@ in
   files = {
     "opencode.json" = opencodeJson + "\n";
     "harness/opencode/opencode-kit-hooks.js" = plugin;
-  } // lib.optionalAttrs runMode {
-    "harness.json" = runnerJson;
-    "harness/opencode/run.sh" = builtins.readFile ./opencode-run.sh;
+  } // lib.optionalAttrs serviceMode {
+    "harness.json" = harnessJson;
+    "services.json" = servicesJson;
+    "harness/opencode/acp.sh" = builtins.readFile ./opencode-acp.sh;
   } // lib.optionalAttrs (kitToolsPlugin != null) {
     ".opencode/plugins/kit-tools.ts" = kitToolsPlugin;
   };
