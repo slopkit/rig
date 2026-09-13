@@ -1,24 +1,13 @@
 { lib, pkgs, config, ... }:
 let
+  collect = import ../../modules/agent/collect.nix { inherit lib; };
   stack = config.agent.stack;
   layers = config.agent.layers;
-  models = lib.foldl'
-    (acc: n:
-      let m = layers.${n}.models;
-      in {
-        default = if m.default != null then m.default else acc.default;
-        providers = acc.providers // m.providers;
-      }
-    )
-    { default = null; providers = { }; }
-    stack;
-  tools = lib.foldl' (acc: n: acc // layers.${n}.tools) { } stack;
-  hooks = lib.concatMap
-    (n: map (h: h // { layer = n; }) layers.${n}.hooks)
-    stack;
-  disableNativeTools =
-    config.agent.disableNativeTools
-    || lib.any (n: layers.${n}.disableNativeTools) stack;
+  models = collect.collectModels layers stack;
+  tools = collect.collectTools layers stack;
+  hooks = collect.collectHooks layers stack;
+  disableNativeTools = collect.collectDisableNativeTools
+    layers stack config.agent.disableNativeTools;
   generated = import ./files.nix {
     inherit lib hooks models tools disableNativeTools;
   };

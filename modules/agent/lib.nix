@@ -163,22 +163,8 @@ let
     in
     map (n: byName.${n}) names;
 
-  collectHooks = layersExport: stack:
-    lib.concatMap
-      (n: map (h: h // { layer = n; }) layersExport.${n}.hooks)
-      stack;
-
-  collectModels = layersExport: stack:
-    lib.foldl'
-      (acc: n:
-        let m = layersExport.${n}.models;
-        in {
-          default = if m.default != null then m.default else acc.default;
-          providers = acc.providers // m.providers;
-        }
-      )
-      { default = null; providers = { }; }
-      stack;
+  inherit (import ./collect.nix { inherit lib; })
+    collectHooks collectModels collectTools collectDisableNativeTools;
 
   # Collect trigger providers across the stack. Later stack entries win on
   # `id`. Fail if two enabled providers emit the same route path for one agent.
@@ -243,19 +229,6 @@ let
     in
     builtins.deepSeq [ validated _sessionAgree ] validated;
 
-  # Later stack entries win on the same tool name (same rule as skills).
-  # Names must be OpenAI/DeepSeek function names: letters, digits, `_`, `-`.
-  collectTools = layersExport: stack:
-    let
-      tools = lib.foldl' (acc: n: acc // layersExport.${n}.tools) { } stack;
-      invalid = lib.filter
-        (n: builtins.match "[a-zA-Z0-9_-]+" n == null)
-        (lib.attrNames tools);
-    in
-    if invalid != [ ] then
-      throw "tool name(s) must match [a-zA-Z0-9_-]+ (OpenAI/DeepSeek function names): ${builtins.toJSON invalid}"
-    else tools;
-
   collectServices = layersExport: stack:
     let
       merged = lib.foldl' (acc: n: acc // layersExport.${n}.services) { } stack;
@@ -278,9 +251,6 @@ let
         else s
       )
       merged;
-
-  collectDisableNativeTools = layersExport: stack: agentDisable:
-    agentDisable || lib.any (n: layersExport.${n}.disableNativeTools) stack;
 
   harnessLib = import ../harness { inherit lib; };
 
