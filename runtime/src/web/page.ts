@@ -5,6 +5,10 @@ import {
   LOGS_WS_RECONNECT_MS,
   LOGS_WS_STALE_MS,
 } from "./logs-ws-client.ts";
+import {
+  agentInitials,
+  type StartAgentOption,
+} from "./start-agents.ts";
 
 const RIG_LIME = "#84cc16";
 const RIG_LIME_DEEP = "#4d7c0f";
@@ -227,7 +231,7 @@ a:hover { text-decoration: underline; }
   gap: 0.7rem;
 }
 @media (min-width: 768px) {
-  .start-fields { grid-template-columns: minmax(12rem, 18rem) 1fr auto; align-items: end; }
+  .start-fields { grid-template-columns: minmax(16rem, 22rem) 1fr auto; align-items: stretch; }
 }
 .start-form label,
 .prompt-form label {
@@ -249,6 +253,49 @@ a:hover { text-decoration: underline; }
 }
 .start-form textarea,
 .prompt-form textarea { min-height: 4.5rem; resize: vertical; }
+.agent-field { min-width: 0; }
+.agent-picker {
+  position: relative;
+  min-height: 4.5rem;
+}
+.agent-picker vk-combobox {
+  display: block;
+  min-height: 4.5rem;
+}
+.agent-picker vk-combobox::part(wrapper) {
+  min-height: 4.5rem;
+  align-items: stretch;
+  padding: 0.35rem 0.35rem 0.35rem 0.55rem;
+  border-radius: 0.65rem;
+  background: #0e1016;
+}
+.agent-picker-face {
+  pointer-events: none;
+  position: absolute;
+  inset: 1px 2.5rem 1px 1px;
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.35rem 0.45rem;
+  border-radius: 0.55rem;
+}
+.agent-picker-face.is-empty { display: none; }
+.agent-picker vk-combobox[open] ~ .agent-picker-face { display: none; }
+.agent-picker-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+.agent-picker-name {
+  font-size: 0.95rem;
+  font-weight: 650;
+  color: var(--text);
+  letter-spacing: -0.02em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .start-btn,
 .prompt-btn {
   appearance: none;
@@ -261,6 +308,7 @@ a:hover { text-decoration: underline; }
   background: color-mix(in srgb, var(--rig-primary) 10%, transparent);
   color: var(--rig-primary);
   cursor: pointer;
+  align-self: end;
 }
 .start-btn:disabled,
 .prompt-btn:disabled {
@@ -497,6 +545,7 @@ function crumbLabel(value: string): string {
 export function renderSummaryPage(
   sessions: SessionSummaryView[],
   tokenState: TokenState = "missing",
+  startAgents: StartAgentOption[] = [],
 ): string {
   const body = sessions.length
     ? `<ul class="catalog-list">${sessions.map(sessionRow).join("")}</ul>`
@@ -513,12 +562,12 @@ export function renderSummaryPage(
       <vk-stat title="Agents" value="${String(sessions.length)}" variant="outlined"></vk-stat>
       <vk-stat title="Version" value="${escapeHtml(RUNTIME_VERSION)}" variant="outlined"></vk-stat>
     </div>
-    ${startForm(tokenState)}
+    ${startForm(tokenState, startAgents)}
     ${body}
     <footer class="site-footer">rig-runtime ${escapeHtml(RUNTIME_VERSION)}</footer>
   </div>
   ${settingsPanel(tokenState)}
-  ${pageScripts()}
+  ${pageScripts(startAgentScript())}
 </body>
 </html>
 `;
@@ -568,20 +617,116 @@ function settingsPanel(tokenState: TokenState): string {
   </vk-modal>`;
 }
 
-function startForm(tokenState: TokenState): string {
+function startForm(tokenState: TokenState, agents: StartAgentOption[]): string {
   const disabled = tokenState === "valid" ? "" : " disabled";
+  const options = JSON.stringify(
+    agents.map((agent) => ({
+      value: agent.image,
+      label: agent.name,
+      hint: `@${agent.tag}`,
+      initials: agentInitials(agent.name),
+    })),
+  );
+  const first = agents[0];
   return `<form class="start-form" method="post" action="/sessions">
       <h2>Start a session</h2>
       <div class="start-fields">
-        <label for="start-agent">Agent
-          <input id="start-agent" type="text" name="agent" required autocomplete="off" placeholder="deepwriter"${disabled} />
-        </label>
+        <div class="agent-field">
+          <label for="start-agent-combo">Agent</label>
+          <div class="agent-picker">
+            <input type="hidden" id="start-agent" name="agent" required${disabled} />
+            <vk-combobox
+              id="start-agent-combo"
+              placeholder="Filter or paste an image"
+              options='${escapeHtml(options)}'
+              ${disabled.trim()}
+            ></vk-combobox>
+            <div class="agent-picker-face is-empty" aria-hidden="true">
+              <vk-avatar id="start-agent-avatar" size="lg"${first ? ` src="${escapeHtml(first.avatarSrc)}" initials="${escapeHtml(agentInitials(first.name))}"` : ` initials="?"`}></vk-avatar>
+              <span class="agent-picker-copy">
+                <span class="agent-picker-name" id="start-agent-name"></span>
+                <vk-badge id="start-agent-tag" variant="outline"></vk-badge>
+              </span>
+            </div>
+          </div>
+          <script type="application/json" id="start-agent-options">${JSON.stringify(agents).replace(/</g, "\\u003c")}</script>
+        </div>
         <label for="start-prompt">Prompt
           <textarea id="start-prompt" name="prompt" rows="3" placeholder="Optional first message"${disabled}></textarea>
         </label>
         <button type="submit" class="start-btn"${disabled}>Start</button>
       </div>
     </form>`;
+}
+
+function startAgentScript(): string {
+  return `
+    const agentCombo = document.getElementById("start-agent-combo");
+    const agentField = document.getElementById("start-agent");
+    const agentFace = document.querySelector(".agent-picker-face");
+    const agentAvatar = document.getElementById("start-agent-avatar");
+    const agentName = document.getElementById("start-agent-name");
+    const agentTag = document.getElementById("start-agent-tag");
+    const agentOptions = JSON.parse(document.getElementById("start-agent-options")?.textContent || "[]");
+    function parseAgentRef(image) {
+      try {
+        const path = new URL(image).pathname.split("/").pop() || image;
+        const at = path.lastIndexOf("@");
+        if (at > 0) return { name: path.slice(0, at), tag: path.slice(at + 1) };
+        return { name: path, tag: "" };
+      } catch {
+        const at = image.lastIndexOf("@");
+        if (at > 0) return { name: image.slice(0, at), tag: image.slice(at + 1) };
+        return { name: image, tag: "" };
+      }
+    }
+    function paintAgent(image) {
+      if (!agentField) return;
+      agentField.value = image || "";
+      if (!image) {
+        agentFace?.classList.add("is-empty");
+        return;
+      }
+      const hit = agentOptions.find((a) => a.image === image);
+      const parsed = parseAgentRef(image);
+      const name = hit?.name || parsed.name;
+      const tag = hit?.tag || parsed.tag;
+      const avatar = hit?.avatarSrc || ("/avatars/" + encodeURIComponent(name) + ".svg");
+      agentFace?.classList.remove("is-empty");
+      if (agentAvatar) {
+        agentAvatar.setAttribute("src", avatar);
+        agentAvatar.setAttribute("initials", (name || "?").slice(0, 2).toUpperCase());
+      }
+      if (agentName) agentName.textContent = name;
+      if (agentTag) {
+        agentTag.textContent = tag ? "@" + tag : "";
+        agentTag.hidden = !tag;
+      }
+    }
+    function commitTyped(raw) {
+      const value = (raw || "").trim();
+      if (!value) return;
+      const hit = agentOptions.find((a) => a.image === value || a.name === value || a.name + "@" + a.tag === value);
+      paintAgent(hit ? hit.image : value);
+      if (agentCombo && hit) agentCombo.setAttribute("value", hit.image);
+    }
+    agentCombo?.addEventListener("vk-change", (event) => {
+      paintAgent(event.detail?.value || "");
+    });
+    const picker = document.querySelector(".agent-picker");
+    picker?.addEventListener("paste", (event) => {
+      const text = event.clipboardData?.getData("text")?.trim();
+      if (!text) return;
+      event.preventDefault();
+      commitTyped(text);
+      if (agentCombo) agentCombo.setAttribute("value", text);
+    }, true);
+    document.querySelector(".start-form")?.addEventListener("submit", () => {
+      if (agentField?.value) return;
+      const typed = agentCombo?.shadowRoot?.querySelector("input")?.value?.trim();
+      if (typed && agentCombo?.hasAttribute("open")) commitTyped(typed);
+    });
+  `;
 }
 
 function stopForm(session: SessionSummaryView): string {

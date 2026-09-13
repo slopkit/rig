@@ -15,6 +15,7 @@ import {
   tokenCookieHeader,
 } from "../web/token-cookie.ts";
 import type { TokenState } from "../web/page.ts";
+import { listStartAgents } from "../web/start-agents.ts";
 import {
   transcriptAssetPath,
   transcriptContentType,
@@ -47,6 +48,7 @@ export function webRoutes(deps: RuntimeDeps) {
       return summaryPageHtml(deps.store.list(), {
         procRoot: deps.procRoot ?? "/proc",
         tokenState: tokenStateFromRequest(request, deps.token),
+        startAgents: deps.startAgents ?? listStartAgents(),
       });
     })
     .post("/sessions", async ({ request, set }) => {

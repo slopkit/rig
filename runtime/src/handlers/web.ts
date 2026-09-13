@@ -8,6 +8,7 @@ import { svgAvatar } from "../../../rig/src/lib/avatar.ts";
 import { directorySizeBytes, formatSize } from "../web/fs-size.ts";
 import { sessionRssBytes } from "../web/memory.ts";
 import { renderSummaryPage, renderSessionDetailPage, type TokenState } from "../web/page.ts";
+import type { StartAgentOption } from "../web/start-agents.ts";
 import { formatUptime } from "../web/uptime.ts";
 
 export function liveSessions(sessions: SessionRecord[]): SessionRecord[] {
@@ -21,7 +22,11 @@ export function liveSessions(sessions: SessionRecord[]): SessionRecord[] {
 
 export function summaryPageHtml(
   sessions: SessionRecord[],
-  opts: { procRoot?: string; tokenState?: TokenState } = {},
+  opts: {
+    procRoot?: string;
+    tokenState?: TokenState;
+    startAgents?: StartAgentOption[];
+  } = {},
 ): string {
   const procRoot = opts.procRoot ?? "/proc";
   const tokenState = opts.tokenState ?? "missing";
@@ -49,6 +54,7 @@ export function summaryPageHtml(
       };
     }),
     tokenState,
+    opts.startAgents ?? [],
   );
 }
 

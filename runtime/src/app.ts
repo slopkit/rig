@@ -9,6 +9,7 @@ import {
   type SessionLogStore,
 } from "./session-logs.ts";
 import { createLoginTicketStore, type LoginTicketStore } from "./web/login-tickets.ts";
+import type { StartAgentOption } from "./web/start-agents.ts";
 
 /** Shared deps used by the default app export (avoid orphan singletons). */
 const defaultLogs = getSessionLogStore();
@@ -32,6 +33,7 @@ export function createRuntimeApp(opts?: {
   agentSecrets?: (agent: string, home: string) => Record<string, string>;
   triggerRunHarness?: RunHarnessFn;
   loginTickets?: LoginTicketStore;
+  startAgents?: StartAgentOption[];
 }): Elysia {
   // Prefer the process singletons unless the caller injects replacements (tests).
   const logs = opts?.logs ?? defaultDeps.logs;
@@ -50,6 +52,7 @@ export function createRuntimeApp(opts?: {
     agentSecrets: opts?.agentSecrets,
     triggerRunHarness: opts?.triggerRunHarness,
     loginTickets: opts?.loginTickets ?? defaultDeps.loginTickets,
+    startAgents: opts?.startAgents,
   };
 
   return new Elysia({

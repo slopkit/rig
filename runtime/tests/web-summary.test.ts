@@ -504,6 +504,37 @@ describe("runtime summary page", () => {
     expect(html).toContain("<textarea");
   });
 
+  test("GET / start form lists latest pulled agents with avatars", async () => {
+    const app = createRuntimeApp({
+      token: "secret-token",
+      store: new SessionStore({ nix: createTestNixBackend() }),
+      startAgents: [
+        {
+          name: "slack-agent",
+          tag: "latest",
+          image: "https://repo.slopkit.dev/agents/slack-agent@latest",
+          avatarSrc: "/avatars/slack-agent.svg",
+        },
+        {
+          name: "deepwriter",
+          tag: "8381ec82",
+          image: "https://repo.slopkit.dev/agents/deepwriter@8381ec82",
+          avatarSrc: "/avatars/deepwriter.svg",
+        },
+      ],
+    });
+    const html = await (
+      await app.handle(new Request("http://runtime.test/"))
+    ).text();
+    expect(html).toContain("<vk-combobox");
+    expect(html).toContain("<vk-avatar");
+    expect(html).toContain("slack-agent");
+    expect(html).toContain("@latest");
+    expect(html).toContain("https://repo.slopkit.dev/agents/slack-agent@latest");
+    expect(html).toContain("https://repo.slopkit.dev/agents/deepwriter@8381ec82");
+    expect(html).not.toContain("slack-agent@abc123");
+  });
+
   test("GET / disables start until an API token is saved", async () => {
     const html = await (
       await appWithStore().handle(new Request("http://runtime.test/"))

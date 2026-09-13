@@ -6,6 +6,7 @@ import type { AcpBridge } from "../acp.ts";
 import type { SessionLogStore } from "../session-logs.ts";
 import type { RunHarnessFn } from "../acp.ts";
 import type { LoginTicketStore } from "../web/login-tickets.ts";
+import type { StartAgentOption } from "../web/start-agents.ts";
 
 export type RuntimeDeps = {
   token: string;
@@ -33,4 +34,6 @@ export type RuntimeDeps = {
    * a stub so they do not need a real bwrap/harness.json fixture.
    */
   triggerRunHarness?: RunHarnessFn;
+  /** Latest pulled agents for the start-session picker. Tests inject a fixture. */
+  startAgents?: StartAgentOption[];
 };
