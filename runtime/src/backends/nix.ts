@@ -18,18 +18,12 @@ import {
 } from "../session-services.ts";
 import {
   agencySessionSecrets,
-  enqueueSessionWork,
   roleFromAgentName,
-  runSessionHarness,
   agencyMrEnvFromWork,
 } from "../harness-runner.ts";
 import { runtimeLog } from "../log.ts";
-import {
-  beginSessionTurn,
-  completeSessionTurn,
-  getAcpBridge,
-  type RunHarnessFn,
-} from "../acp.ts";
+import { getAcpBridge, type RunHarnessFn } from "../acp.ts";
+import { enqueueSessionTurn } from "../session-turn.ts";
 import { getSessionLogStore } from "../session-logs.ts";
 
 function noteProcess(sessionId: string, text: string): void {
@@ -152,22 +146,11 @@ export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
         runtimeLog(`session ${label} harness enqueue`);
         noteProcess(session.id, "harness enqueue");
         const bridge = getAcpBridge();
-        const run = runHarness ?? runSessionHarness;
         // Same as trigger prompts: create returns running; the first turn is queued.
-        void enqueueSessionWork(session.id, async () => {
-          beginSessionTurn(bridge, session.id, prompt);
-          const result = await run(session, spec.work, {
-            onUpdate: (update) => {
-              bridge.pushUpdate(session.id, update);
-            },
-          });
-          completeSessionTurn(
-            bridge,
-            session.id,
-            result.output,
-            result.updates,
-            { streamedUpdates: result.streamedUpdates },
-          );
+        void enqueueSessionTurn(session, spec.work, {
+          bridge,
+          runHarness,
+        }).then((result) => {
           if (result.stopReason === "error") {
             runtimeLog(
               `session ${label} harness failed (code ${result.code}): ` +

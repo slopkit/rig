@@ -16,8 +16,7 @@
  *   - Missing → create with optional workdir query, then prompt.
  *
  * The prompt is rendered with Mustache over `{ payload, headers, query, body }`
- * and delivered through the existing harness path (`runSessionHarness`),
- * queued per session id via `enqueueSessionWork` so an in-flight prompt on the
+ * and delivered through `enqueueSessionTurn` so an in-flight prompt on the
  * same session runs after the current one. The 202 is returned once the
  * prompt is accepted (queued); the harness run itself is fire-and-forget so a
  * slow model does not hold the webhook open.
@@ -28,16 +27,8 @@ import { join } from "node:path";
 import type { SessionStore } from "../sessions.ts";
 import type { SessionRecord } from "../backends/types.ts";
 import type { WorkdirSpec } from "../schemas.ts";
-import {
-  beginSessionTurn,
-  completeSessionTurn,
-  type AcpBridge,
-  type RunHarnessFn,
-} from "../acp.ts";
-import {
-  enqueueSessionWork,
-  runSessionHarness,
-} from "../harness-runner.ts";
+import { type AcpBridge, type RunHarnessFn } from "../acp.ts";
+import { enqueueSessionTurn } from "../session-turn.ts";
 import { runtimeLog } from "../log.ts";
 import { getSessionLogStore, type SessionLogStore } from "../session-logs.ts";
 import { allocateFromBase, imageNameBase, isNatoSibling } from "../session-names.ts";
@@ -342,7 +333,7 @@ function rejectTriggerSession(
 }
 
 /**
- * Queue the rendered prompt through `enqueueSessionWork` + `runSessionHarness`.
+ * Queue the rendered prompt through `enqueueSessionTurn`.
  * The run is fire-and-forget, so the webhook answers before the model does.
  */
 function enqueuePrompt(
@@ -357,21 +348,9 @@ function enqueuePrompt(
   runtimeLog(message);
   appendTriggerFrame(deps, session.id, `${message}\n`);
 
-  void enqueueSessionWork(session.id, async () => {
-    const run = runHarness ?? runSessionHarness;
-    beginSessionTurn(acp, session.id, prompt);
-    const result = await run(session, { prompt }, {
-      onUpdate: (update) => {
-        acp.pushUpdate(session.id, update);
-      },
-    });
-    completeSessionTurn(
-      acp,
-      session.id,
-      result.output || `exited ${result.code}`,
-      result.updates,
-      { streamedUpdates: result.streamedUpdates },
-    );
+  void enqueueSessionTurn(session, { prompt }, {
+    bridge: acp,
+    runHarness,
   }).catch((err) => {
     const failed =
       `trigger prompt failed session=${session.name ?? session.id} ` +

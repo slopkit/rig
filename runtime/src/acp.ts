@@ -7,11 +7,8 @@
  */
 import { JSONRPCServer, JSONRPCErrorCode } from "json-rpc-2.0";
 import type { SessionRecord } from "./backends/types.ts";
-import {
-  enqueueSessionWork,
-  runSessionHarness,
-  type HarnessRunResult,
-} from "./harness-runner.ts";
+import { runSessionHarness, type HarnessRunResult } from "./harness-runner.ts";
+import { enqueueSessionTurn } from "./session-turn.ts";
 import { jsonRpcRequestSchema } from "./schemas.ts";
 import {
   formatAcpUpdateForLog,
@@ -244,27 +241,13 @@ function createAcpServer(
 
   server.addMethod("session/prompt", async (params) => {
     const prompt = promptText(params) ?? session.work?.prompt ?? "";
-    beginSessionTurn(bridge, session.id, prompt);
-    const result = await enqueueSessionWork(session.id, () =>
-      runHarness(
-        session,
-        {
-          prompt,
-          event: session.work?.event,
-        },
-        {
-          onUpdate: (update) => {
-            bridge.pushUpdate(session.id, update);
-          },
-        },
-      ),
-    );
-    completeSessionTurn(
-      bridge,
-      session.id,
-      result.output || `flue exited ${result.code}`,
-      result.updates,
-      { streamedUpdates: result.streamedUpdates },
+    const result = await enqueueSessionTurn(
+      session,
+      {
+        prompt,
+        event: session.work?.event,
+      },
+      { bridge, runHarness },
     );
     return {
       stopReason: result.stopReason,
