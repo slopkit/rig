@@ -171,7 +171,8 @@
       default = { };
       description = ''
         Harness tools this layer contributes. Later stack entries win on the
-        same name. The attr key is the tool name (e.g. `slack.send-message`).
+        same name. The attr key is the tool name (e.g. `slack-send-message`).
+        Names must match [a-zA-Z0-9_-]+ (OpenAI/DeepSeek function names).
         Do not put `opencode.json` or MCP servers here — harness modules install
         each source as `.opencode/tools/<name>.ts`.
       '';

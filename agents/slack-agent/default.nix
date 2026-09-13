@@ -1,9 +1,9 @@
-# Slack conversation agent — eyes on mention, reply only via slack.send-message.
+# Slack conversation agent — eyes on mention, reply only via slack-send-message.
 { lib, ... }:
 {
   agent = {
     name = "slack-agent";
-    description = "Slack conversation agent: eyes on mention, replies only via slack.send-message.";
+    description = "Slack conversation agent: eyes on mention, replies only via slack-send-message.";
     stack = [ "secretGuard" "deepseek" "slack-triggers" "slack-mention-reactions" "slackChat" ];
     disableNativeTools = true;
     layers = {

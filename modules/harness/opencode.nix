@@ -83,8 +83,8 @@ let
     export default { hooks };
   '';
 
-  # Register each native tool under its exact Nix attr name so a dotted id
-  # like `slack.send-message` cannot be truncated by a filename loader.
+  # Register each native tool under its exact Nix attr name so a hyphenated id
+  # like `slack-send-message` is the function name, not a truncated filename.
   kitToolsPlugin =
     if tools == { } then null else
     let

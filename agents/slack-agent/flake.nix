@@ -1,5 +1,5 @@
 {
-  description = "rig agent: slack-agent — Slack mentions, eyes, DeepSeek, slack.send-message";
+  description = "rig agent: slack-agent — Slack mentions, eyes, DeepSeek, slack-send-message";
 
   # Monorepo: import engine + layers (avoid path: flake inputs / mutable locks).
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -32,7 +32,7 @@
     {
       kitAgent = {
         name = "slack-agent";
-        description = "Slack conversation agent: eyes on mention, replies only via slack.send-message.";
+        description = "Slack conversation agent: eyes on mention, replies only via slack-send-message.";
         stack = [ "secretGuard" "deepseek" "slack-triggers" "slack-mention-reactions" "slackChat" ];
       };
 

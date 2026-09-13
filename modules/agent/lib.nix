@@ -218,8 +218,17 @@ let
     builtins.deepSeq validated validated;
 
   # Later stack entries win on the same tool name (same rule as skills).
+  # Names must be OpenAI/DeepSeek function names: letters, digits, `_`, `-`.
   collectTools = layersExport: stack:
-    lib.foldl' (acc: n: acc // layersExport.${n}.tools) { } stack;
+    let
+      tools = lib.foldl' (acc: n: acc // layersExport.${n}.tools) { } stack;
+      invalid = lib.filter
+        (n: builtins.match "[a-zA-Z0-9_-]+" n == null)
+        (lib.attrNames tools);
+    in
+    if invalid != [ ] then
+      throw "tool name(s) must match [a-zA-Z0-9_-]+ (OpenAI/DeepSeek function names): ${builtins.toJSON invalid}"
+    else tools;
 
   collectDisableNativeTools = layersExport: stack: agentDisable:
     agentDisable || lib.any (n: layersExport.${n}.disableNativeTools) stack;
@@ -266,11 +275,13 @@ rec {
         );
         triggerProviders = collectTriggerProviders layersExport stack;
         triggers = collectTriggers layersExport stack cfg.triggers triggerProviders;
+        tools = collectTools layersExport stack;
         # Force validation eagerly so unknown provider/kind and duplicate
         # provider routes throw during `evalKit` (catchable by `tryEval`),
         # not later when a consumer reads the lazy fields.
         _forceProviders = builtins.deepSeq triggerProviders true;
         _forceTriggers = builtins.deepSeq triggers true;
+        _forceTools = builtins.deepSeq tools true;
         # `files."triggers/…"` collisions are owned by the triggers entity.
         filesUnderTriggers = lib.concatMap
           (n: lib.filter (f: lib.hasPrefix "triggers/" f.path) layersExport.${n}.files)
@@ -280,7 +291,7 @@ rec {
             throw "files under triggers/ are owned by triggers: ${builtins.toJSON (map (f: f.path) filesUnderTriggers)}"
           else true;
       in
-      assert _forceProviders && _forceTriggers && filesOk;
+      assert _forceProviders && _forceTriggers && _forceTools && filesOk;
       {
         name = cfg.name;
         description = cfg.description;
@@ -291,7 +302,7 @@ rec {
         skills = collectSkills layersExport stack;
         hooks = collectHooks layersExport stack;
         models = collectModels layersExport stack;
-        tools = collectTools layersExport stack;
+        inherit tools;
         disableNativeTools = collectDisableNativeTools layersExport stack cfg.disableNativeTools;
         inherit triggerProviders triggers;
         harnesses = harnessLib.names;

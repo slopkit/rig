@@ -329,6 +329,34 @@
               mode = "agent";
             }
           );
+
+          # A dotted tool name is not an OpenAI/DeepSeek function name.
+          toolsIllegalName = builtins.tryEval (
+            let
+              ev = engine.evalKit {
+                layerModules = [
+                  ({ ... }: {
+                    agent.layers.p = {
+                      enable = true;
+                      tools."bad.tool" = {
+                        description = "illegal dotted name";
+                        source = builtins.toFile "bad.ts" "export default {}\n";
+                      };
+                    };
+                  })
+                ];
+                agentModules = [
+                  ({ ... }: {
+                    agent.name = "bad-tool";
+                    agent.stack = [ "p" ];
+                    agent.layers.p.enable = true;
+                  })
+                ];
+                mode = "agent";
+              };
+            in
+            builtins.deepSeq ev.tools ev
+          );
         in
         {
           eval-empty = pkgs.runCommand "kit-engine-eval-empty" { } ''
@@ -421,6 +449,15 @@
               ''}
               ${lib.optionalString triggersOpenAuth.success ''
                 echo "expected evalKit to fail on a provider without header/hmac" >&2
+                exit 1
+              ''}
+              touch "$out"
+            '';
+          tools-illegal-name = pkgs.runCommand "kit-engine-tools-illegal-name" { }
+            ''
+              set -euo pipefail
+              ${lib.optionalString toolsIllegalName.success ''
+                echo "expected evalKit to fail on a dotted tool name" >&2
                 exit 1
               ''}
               touch "$out"

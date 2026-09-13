@@ -1,6 +1,6 @@
-// OpenCode custom tool: slack.send-message
+// OpenCode custom tool: slack-send-message
 //
-// Filename and plugin key must both be `slack.send-message`. Posts with
+// Filename and plugin key must both be `slack-send-message`. Posts with
 // chat.postMessage. Env: SLACK_BOT_TOKEN (same bot token as eyes).
 
 import { tool } from "@opencode-ai/plugin";
@@ -19,17 +19,17 @@ export default tool({
   async execute(args) {
     const token = process.env.SLACK_BOT_TOKEN ?? "";
     if (!token) {
-      return "slack.send-message failed: SLACK_BOT_TOKEN is not set";
+      return "slack-send-message failed: SLACK_BOT_TOKEN is not set";
     }
 
     const channel = args.channel?.trim() ?? "";
     const text = args.text ?? "";
     const threadTs = args.thread_ts?.trim() ?? "";
     if (!channel) {
-      return "slack.send-message failed: channel is required";
+      return "slack-send-message failed: channel is required";
     }
     if (!text) {
-      return "slack.send-message failed: text is required";
+      return "slack-send-message failed: text is required";
     }
 
     const payload: { channel: string; text: string; thread_ts?: string } = {
@@ -51,12 +51,12 @@ export default tool({
     try {
       body = (await res.json()) as { ok?: boolean; error?: string; ts?: string };
     } catch {
-      return `slack.send-message failed: HTTP ${res.status} (non-JSON response)`;
+      return `slack-send-message failed: HTTP ${res.status} (non-JSON response)`;
     }
 
     if (!res.ok || body.ok !== true) {
       return (
-        `slack.send-message failed: HTTP ${res.status}` +
+        `slack-send-message failed: HTTP ${res.status}` +
         (body.ok === false
           ? ` ok=false${body.error ? ` error=${body.error}` : ""}`
           : "")

@@ -492,16 +492,16 @@
               test -f "$slackAgent/$mentionPrompt"
               [[ "$eyesHandler" == triggers/handlers/eyes.ts ]]
               [[ "$mentionPrompt" == triggers/prompts/mention.md ]]
-              grep -q 'slack.send-message' "$slackAgent/$mentionPrompt"
+              grep -q 'slack-send-message' "$slackAgent/$mentionPrompt"
               grep -q '{{payload.event.channel}}' "$slackAgent/$mentionPrompt"
               grep -q '{{payload.event.ts}}' "$slackAgent/$mentionPrompt"
-              # Reply tool is a harness tool named slack.send-message, not MCP.
-              [ -f "$slackAgent/.opencode/tools/slack.send-message.ts" ]
-              grep -q 'slack.send-message' "$slackAgent/.opencode/tools/slack.send-message.ts"
-              grep -q 'chat.postMessage' "$slackAgent/.opencode/tools/slack.send-message.ts"
-              ! grep -q 'mcp' "$slackAgent/.opencode/tools/slack.send-message.ts"
+              # Reply tool is a harness tool named slack-send-message, not MCP.
+              [ -f "$slackAgent/.opencode/tools/slack-send-message.ts" ]
+              grep -q 'slack-send-message' "$slackAgent/.opencode/tools/slack-send-message.ts"
+              grep -q 'chat.postMessage' "$slackAgent/.opencode/tools/slack-send-message.ts"
+              ! grep -q 'mcp' "$slackAgent/.opencode/tools/slack-send-message.ts"
               [ -f "$slackAgent/.opencode/plugins/kit-tools.ts" ]
-              grep -q '"slack.send-message"' "$slackAgent/.opencode/plugins/kit-tools.ts"
+              grep -q '"slack-send-message"' "$slackAgent/.opencode/plugins/kit-tools.ts"
               jq -e '.mcpServers == {}' "$slackAgent/mcp.json" >/dev/null
               # A mention reaches `opencode run`: the OpenCode harness emits the
               # one-shot runner because the stack carries the deepseek model.
@@ -510,7 +510,7 @@
               test -f "$slackAgent/harness/opencode/run.sh"
               [ ! -e "$slackAgent/services.json" ]
               jq -e '.permission["*"] == "deny"' "$slackAgent/opencode.json" >/dev/null
-              jq -e '.permission["slack.send-message"] == "allow"' "$slackAgent/opencode.json" >/dev/null
+              jq -e '.permission["slack-send-message"] == "allow"' "$slackAgent/opencode.json" >/dev/null
               jq -e '.permission.bash == "deny"' "$slackAgent/opencode.json" >/dev/null
               jq -e '.plugin | index("./.opencode/plugins/kit-tools.ts")' "$slackAgent/opencode.json" >/dev/null
               jq -e '.provider.deepseek' "$slackAgent/opencode.json" >/dev/null
