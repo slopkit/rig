@@ -73,5 +73,7 @@ describe("session detail page", () => {
     expect(html).toContain('action="/sessions/warming-up/prompt"');
     expect(html).toContain('name="prompt"');
     expect(html).toMatch(/\.prompt-bar\s*\{[^}]*flex-shrink:\s*0/);
+    expect(html).toContain('accept: "application/json"');
+    expect(html).toContain("evt.preventDefault()");
   });
 });

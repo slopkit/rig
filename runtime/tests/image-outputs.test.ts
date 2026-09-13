@@ -45,9 +45,6 @@ describe("resolveImageOutputs", () => {
     const realized = join(destStore, "nix", "store", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-root");
     rmSync(destStore, { recursive: true, force: true });
     rmSync(dataDir, { recursive: true, force: true });
-    mkdirSync(join(realized, "home", "agent"), { recursive: true });
-    mkdirSync(join(realized, "bin"), { recursive: true });
-    writeFileSync(join(realized, "home", "agent", "AGENTS.md"), "pulled\n");
 
     const copies: string[] = [];
     const pull = async (): Promise<PullResult> => ({
@@ -63,23 +60,29 @@ describe("resolveImageOutputs", () => {
       reused: [],
     });
 
-    const out = await resolveImageOutputs("repo.example/agents/demo:latest", {
-      storeRoot: destStore,
-      pull,
-      copyFromCache: async (_cache, dest, storePath) => {
-        copies.push(`${dest}:${storePath}`);
-        return realized;
-      },
-    });
-    expect(copies).toEqual([
-      `${destStore}:/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-root`,
-    ]);
-    expect(out.root).toBe(realized);
-    expect(readFileSync(join(out.materialize, "AGENTS.md"), "utf8")).toBe("pulled\n");
-
-    rmSync(destStore, { recursive: true, force: true });
-    rmSync(dataDir, { recursive: true, force: true });
-    if (prevData === undefined) delete process.env.RIG_DATA_DIR;
-    else process.env.RIG_DATA_DIR = prevData;
+    try {
+      const out = await resolveImageOutputs("repo.example/agents/demo:latest", {
+        storeRoot: destStore,
+        pull,
+        copyFromCache: async (_cache, dest, storePath) => {
+          const paths = Array.isArray(storePath) ? storePath : [storePath];
+          copies.push(...paths.map((path) => `${dest}:${path}`));
+          mkdirSync(join(realized, "home", "agent"), { recursive: true });
+          mkdirSync(join(realized, "bin"), { recursive: true });
+          writeFileSync(join(realized, "home", "agent", "AGENTS.md"), "pulled\n");
+          return realized;
+        },
+      });
+      expect(copies).toEqual([
+        `${destStore}:/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-root`,
+      ]);
+      expect(out.root).toBe(realized);
+      expect(readFileSync(join(out.materialize, "AGENTS.md"), "utf8")).toBe("pulled\n");
+    } finally {
+      rmSync(destStore, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+      if (prevData === undefined) delete process.env.RIG_DATA_DIR;
+      else process.env.RIG_DATA_DIR = prevData;
+    }
   });
 });

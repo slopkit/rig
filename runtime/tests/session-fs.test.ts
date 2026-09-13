@@ -230,6 +230,8 @@ describe("session-fs", () => {
         expect(argv).toEqual([
           "git",
           "clone",
+          "--depth",
+          "1",
           "--branch",
           "main",
           "--",
@@ -238,6 +240,41 @@ describe("session-fs", () => {
         ]);
         const blob = JSON.stringify(argv);
         expect(blob).not.toContain("glpat-");
+      } finally {
+        spawn.mockRestore();
+        rmSync(mat, { recursive: true, force: true });
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    test("starts git clone before the home tree is copied", async () => {
+      const mat = mkdtempSync(join(tmpdir(), "mat-"));
+      writeFileSync(join(mat, "stack.json"), '{"name":"t"}');
+      const root = mkdtempSync(join(tmpdir(), "root-"));
+      let homeHadStack = true;
+      const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd, opts) => {
+        const home = join(data, "sessions", "clone-first", "home");
+        homeHadStack = existsSync(join(home, "stack.json"));
+        return {
+          exited: Promise.resolve(0),
+          stderr: new Response("").body,
+        } as unknown as ReturnType<typeof Bun.spawn>;
+      }) as typeof Bun.spawn);
+
+      try {
+        await prepareSessionFs({
+          sessionId: "clone-first",
+          workdir: {
+            kind: "clone",
+            url: "https://example.com/org/repo.git",
+          },
+          rootStorePath: root,
+          materializeStorePath: mat,
+        });
+        expect(homeHadStack).toBe(false);
+        expect(existsSync(join(data, "sessions", "clone-first", "home", "stack.json"))).toBe(
+          true,
+        );
       } finally {
         spawn.mockRestore();
         rmSync(mat, { recursive: true, force: true });

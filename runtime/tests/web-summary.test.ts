@@ -649,4 +649,31 @@ describe("runtime summary page", () => {
     }
     expect(seen).toEqual(["hello from the ui"]);
   });
+
+  test("POST /sessions/:name/prompt with Accept application/json does not redirect", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const app = createRuntimeApp({
+      token: "secret-token",
+      store,
+      triggerRunHarness: async () => ({
+        code: 0,
+        stopReason: "end_turn",
+        output: "ok",
+      }),
+    });
+    const res = await app.handle(
+      new Request("http://runtime.test/sessions/deepwriter-alpha/prompt", {
+        method: "POST",
+        headers: {
+          cookie: "rig-runtime-token=secret-token",
+          "content-type": "application/x-www-form-urlencoded",
+          accept: "application/json",
+        },
+        body: "prompt=keep+the+socket",
+      }),
+    );
+    expect(res.status).toBe(202);
+    expect(await res.json()).toEqual({ ok: true });
+  });
 });

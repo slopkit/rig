@@ -130,17 +130,17 @@ export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
         sandbox,
         ...(outputs.avatarUrl ? { avatarUrl: outputs.avatarUrl } : {}),
       };
-      await startSessionProcesses(session, { env: secrets });
-      // Session services are the harness in service mode — they need the same
-      // secrets a run-mode harness process gets.
-      await startSessionServices(session, {
-        env: {
-          ...secrets,
-          ...agencyMrEnvFromWork(spec.work),
-          CI_PROJECT_DIR: "/home/agent/workdir",
-          CI_API_V4_URL: `https://${secrets.GITLAB_HOST || "gitlab.techtailors.net"}/api/v4`,
-        },
-      });
+      await Promise.all([
+        startSessionProcesses(session, { env: secrets }),
+        startSessionServices(session, {
+          env: {
+            ...secrets,
+            ...agencyMrEnvFromWork(spec.work),
+            CI_PROJECT_DIR: "/home/agent/workdir",
+            CI_API_V4_URL: `https://${secrets.GITLAB_HOST || "gitlab.techtailors.net"}/api/v4`,
+          },
+        }),
+      ]);
       const prompt = spec.work?.prompt;
       if (prompt) {
         runtimeLog(`session ${label} harness enqueue`);
@@ -242,9 +242,13 @@ async function resolveAgentOutputs(
   const name = resolved.name;
   const avatar = (resolved.avatar ?? "").trim();
   reportProgress(`building agents-${name}`);
+  const [materialize, root] = await Promise.all([
+    build(`agents-${name}`),
+    build(`agents-${name}-root`),
+  ]);
   return {
-    materialize: await build(`agents-${name}`),
-    root: await build(`agents-${name}-root`),
+    materialize,
+    root,
     ...( /^https?:\/\//i.test(avatar) ? { avatarUrl: avatar } : {}),
   };
 }

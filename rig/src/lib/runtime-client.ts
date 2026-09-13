@@ -147,7 +147,7 @@ export class RuntimeClient {
         last = line;
       }
       if (session.status !== "creating") return session;
-      await Bun.sleep(1000);
+      await Bun.sleep(200);
     }
     throw new Error(`session ${idOrName} still creating after ${timeoutMs}ms`);
   }

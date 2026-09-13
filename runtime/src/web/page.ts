@@ -938,6 +938,30 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
       };
     }
     ${view.tokenState === "valid" ? "connect();" : ""}
+    const promptForm = document.querySelector(".prompt-form");
+    promptForm?.addEventListener("submit", async (evt) => {
+      evt.preventDefault();
+      const textarea = promptForm.querySelector("textarea");
+      const prompt = (textarea && "value" in textarea ? String(textarea.value) : "").trim();
+      if (!prompt) return;
+      const action = promptForm.getAttribute("action");
+      if (!action) return;
+      const submit = promptForm.querySelector("button[type=submit]");
+      if (submit) submit.disabled = true;
+      try {
+        const res = await fetch(action, {
+          method: "POST",
+          headers: {
+            accept: "application/json",
+            "content-type": "application/x-www-form-urlencoded",
+          },
+          body: new URLSearchParams({ prompt }),
+        });
+        if (res.ok && textarea) textarea.value = "";
+      } finally {
+        if (submit) submit.disabled = false;
+      }
+    });
   `;
   return `${documentHead({
     title: `${view.name} — SlopKit Rig`,

@@ -161,7 +161,7 @@ async function prepareWorkdir(
       if (workdir.ref !== undefined) assertSafeCloneRef(workdir.ref);
 
       mkdirSync(layout.workdirDir, { recursive: true });
-      const args = ["clone"];
+      const args = ["clone", "--depth", "1"];
       if (workdir.ref) args.push("--branch", workdir.ref);
       args.push("--", workdir.url, ".");
       runtimeLog(
@@ -207,14 +207,14 @@ export async function prepareSessionFs(input: {
   mkdirSync(layout.sessionDir, { recursive: true });
   mkdirSync(layout.homeDir, { recursive: true });
 
-  cpSync(input.materializeStorePath, layout.homeDir, { recursive: true });
-  makeWritable(layout.homeDir);
-  writeFileSync(layout.rootPathFile, input.rootStorePath, "utf8");
-
-  const workdirHostPath = await prepareWorkdir(input.workdir, layout, {
+  const workdirHostPathP = prepareWorkdir(input.workdir, layout, {
     token: input.cloneToken,
     host: input.gitlabHost,
   });
+  cpSync(input.materializeStorePath, layout.homeDir, { recursive: true });
+  makeWritable(layout.homeDir);
+  writeFileSync(layout.rootPathFile, input.rootStorePath, "utf8");
+  const workdirHostPath = await workdirHostPathP;
 
   const fs = {
     homeDir: layout.homeDir,

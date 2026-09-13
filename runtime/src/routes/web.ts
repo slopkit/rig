@@ -128,6 +128,11 @@ export function webRoutes(deps: RuntimeDeps) {
             `${err instanceof Error ? err.message : String(err)}`,
         );
       });
+      const accept = request.headers.get("accept") ?? "";
+      if (accept.includes("application/json")) {
+        set.status = 202;
+        return { ok: true };
+      }
       set.status = 303;
       set.headers.location = `/sessions/${encodeURIComponent(live.name ?? live.id)}`;
       return "";

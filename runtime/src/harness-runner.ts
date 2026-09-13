@@ -9,7 +9,7 @@ import {
   primaryWorkService,
   readServicesJson,
 } from "./session-services.ts";
-import { getSessionLogStore, type SessionLogStore } from "./session-logs.ts";
+import { getSessionLogStore, type ProcessChannel, type SessionLogStore } from "./session-logs.ts";
 
 export type HarnessJson =
   | { mode?: "run"; run: string[] }
@@ -218,28 +218,46 @@ export async function defaultSpawnHarness(
   const logs = opts.logs ?? (opts.sessionId ? getSessionLogStore() : null);
   const [code, stdout, stderr] = await Promise.all([
     proc.exited,
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
+    pumpHarnessStream(proc.stdout, opts.sessionId, "stdout", logs),
+    pumpHarnessStream(proc.stderr, opts.sessionId, "stderr", logs),
   ]);
-  if (logs && opts.sessionId) {
-    if (stdout) {
-      logs.append(opts.sessionId, {
-        stream: "process",
-        channel: "stdout",
-        category: "harness",
-        text: stdout,
-      });
-    }
-    if (stderr) {
-      logs.append(opts.sessionId, {
-        stream: "process",
-        channel: "stderr",
-        category: "harness",
-        text: stderr,
-      });
-    }
-  }
   return { code: code ?? 1, output: `${stdout}${stderr}` };
+}
+
+async function pumpHarnessStream(
+  stream: ReadableStream<Uint8Array> | null | undefined,
+  sessionId: string | undefined,
+  channel: ProcessChannel,
+  logs: SessionLogStore | null,
+): Promise<string> {
+  if (!stream) return "";
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let all = "";
+  const emit = (text: string) => {
+    if (!text) return;
+    all += text;
+    if (logs && sessionId) {
+      logs.append(sessionId, {
+        stream: "process",
+        channel,
+        category: "harness",
+        text,
+      });
+    }
+  };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      emit(decoder.decode(value, { stream: true }));
+    }
+    emit(decoder.decode());
+  } catch {
+    /* process exited / stream closed */
+  }
+  return all;
 }
 
 /** Safe harness argv for logs — redact --message body. */

@@ -664,6 +664,18 @@ describe("harness-runner", () => {
     expect(frames.some((f) => f.text === "h-out\n")).toBe(true);
     expect(frames.some((f) => f.text === "h-err\n")).toBe(true);
   });
+
+  test("defaultSpawnHarness appends stdout before the process exits", async () => {
+    const logs = createSessionLogStore();
+    const running = defaultSpawnHarness(
+      ["/bin/sh", "-c", "echo early; sleep 0.25; echo late"],
+      { sessionId: "sess-live", logs },
+    );
+    await waitUntil(() =>
+      logs.backlog("sess-live", "process").some((frame) => frame.text.includes("early")),
+    );
+    await running;
+  });
 });
 
 async function waitUntil(ready: () => boolean, timeoutMs = 1000): Promise<void> {

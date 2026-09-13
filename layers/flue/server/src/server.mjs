@@ -89,13 +89,13 @@ async function handle(request, response) {
   const chunks = [];
   const stream = requestAcceptsNdjson(request);
   try {
+    if (stream) {
+      startNdjson(response, 200);
+    }
     const receipt = await agent.dispatch({
       message: body.message,
       ...(body.data === undefined ? {} : { initialData: body.data }),
     });
-    if (stream) {
-      startNdjson(response, 200);
-    }
     const reply = await agent.read(receipt, {
       onEvent(chunk) {
         chunks.push(chunk);

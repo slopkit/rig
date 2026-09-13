@@ -25,7 +25,7 @@ export async function resolveImageOutputs(
     copyFromCache?: (
       substituter: string,
       destStoreRoot: string,
-      storePath: string,
+      storePath: string | string[],
     ) => Promise<string>;
   } = {},
 ): Promise<{ materialize: string; root: string; avatarUrl?: string }> {
