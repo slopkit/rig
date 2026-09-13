@@ -229,7 +229,7 @@ describe("runtime summary page", () => {
     expect(html).toContain('name="token"');
     expect(html).toContain('action="/sessions/deepwriter-alpha/stop"');
     expect(html).toContain('class="stop-btn" disabled');
-    expect(html).toContain("Enter an API token to stop agents.");
+    expect(html).toContain("Enter an API token to start and stop agents.");
     expect(html).not.toContain("secret-token");
   });
 
@@ -492,5 +492,130 @@ describe("runtime summary page", () => {
       new Request("http://runtime.test/v1/sessions"),
     );
     expect(res.status).toBe(401);
+  });
+
+  test("GET / has a form to start a session with a custom prompt", async () => {
+    const html = await (
+      await appWithStore().handle(new Request("http://runtime.test/"))
+    ).text();
+    expect(html).toContain('action="/sessions"');
+    expect(html).toContain('name="agent"');
+    expect(html).toContain('name="prompt"');
+    expect(html).toContain("<textarea");
+  });
+
+  test("GET / disables start until an API token is saved", async () => {
+    const html = await (
+      await appWithStore().handle(new Request("http://runtime.test/"))
+    ).text();
+    expect(html).toMatch(/class="[^"]*start-btn[^"]*"\s+disabled/);
+  });
+
+  test("POST /sessions without a token is unauthorized", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    const res = await appWithStore(store).handle(
+      new Request("http://runtime.test/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "agent=deepwriter&prompt=hello",
+      }),
+    );
+    expect(res.status).toBe(401);
+    expect(store.list()).toHaveLength(0);
+  });
+
+  test("POST /sessions with a valid cookie creates the session and redirects to it", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    const res = await appWithStore(store).handle(
+      new Request("http://runtime.test/sessions", {
+        method: "POST",
+        headers: {
+          cookie: "rig-runtime-token=secret-token",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "agent=deepwriter&prompt=review+this",
+      }),
+    );
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe("/sessions/deepwriter");
+    const session = store.getByName("deepwriter");
+    expect(session).toBeDefined();
+    expect(session?.agent).toBe("deepwriter");
+    expect(session?.work?.prompt).toBe("review this");
+    const body = await res.text();
+    expect(body).not.toContain("{");
+    expect(body).not.toContain('"id"');
+  });
+
+  test("GET /sessions/:name has a form to send a custom prompt", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const html = await (
+      await appWithStore(store).handle(
+        new Request("http://runtime.test/sessions/deepwriter-alpha"),
+      )
+    ).text();
+    expect(html).toContain('action="/sessions/deepwriter-alpha/prompt"');
+    expect(html).toContain('name="prompt"');
+    expect(html).toContain("<textarea");
+  });
+
+  test("GET /sessions/:name enables Send when the cookie token is valid", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const html = await (
+      await appWithStore(store).handle(
+        new Request("http://runtime.test/sessions/deepwriter-alpha", {
+          headers: { cookie: "rig-runtime-token=secret-token" },
+        }),
+      )
+    ).text();
+    expect(html).toContain('action="/sessions/deepwriter-alpha/prompt"');
+    expect(html).toContain('class="prompt-btn">Send');
+    expect(html).not.toContain('class="prompt-btn" disabled');
+  });
+
+  test("POST /sessions/:name/prompt without a token is unauthorized", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const res = await appWithStore(store).handle(
+      new Request("http://runtime.test/sessions/deepwriter-alpha/prompt", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "prompt=hello",
+      }),
+    );
+    expect(res.status).toBe(401);
+  });
+
+  test("POST /sessions/:name/prompt with a valid cookie queues the prompt", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
+    const seen: string[] = [];
+    const app = createRuntimeApp({
+      token: "secret-token",
+      store,
+      triggerRunHarness: async (_session, work) => {
+        seen.push(work?.prompt ?? "");
+        return { code: 0, stopReason: "end_turn", output: "ok" };
+      },
+    });
+    const res = await app.handle(
+      new Request("http://runtime.test/sessions/deepwriter-alpha/prompt", {
+        method: "POST",
+        headers: {
+          cookie: "rig-runtime-token=secret-token",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "prompt=hello+from+the+ui",
+      }),
+    );
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe("/sessions/deepwriter-alpha");
+    const deadline = Date.now() + 1000;
+    while (seen.length === 0 && Date.now() < deadline) {
+      await Bun.sleep(10);
+    }
+    expect(seen).toEqual(["hello from the ui"]);
   });
 });

@@ -948,7 +948,16 @@ async function handleSessions(args: string[]): Promise<void> {
         console.error(`error: session failed: ${session.error ?? "unknown error"}`);
         process.exit(1);
       }
-      console.log(JSON.stringify(session, null, 2));
+      const { formatSessionStarted } = await import("./lib/session-summary.ts");
+      let login: string | undefined;
+      try {
+        login = await client.createLoginTicket();
+      } catch {
+        login = undefined;
+      }
+      console.log(
+        formatSessionStarted(session, client.baseUrl, login ? { login } : undefined),
+      );
       break;
     }
     default:

@@ -6,7 +6,9 @@ import {
   sessionDetailPageHtml,
   summaryPageHtml,
 } from "../handlers/web.ts";
-import { stopSession } from "../handlers/sessions.ts";
+import { createSession, stopSession } from "../handlers/sessions.ts";
+import { enqueueSessionTurn } from "../session-turn.ts";
+import { runtimeLog } from "../log.ts";
 import {
   readCookie,
   TOKEN_COOKIE,
@@ -21,12 +23,59 @@ import {
 /** Public HTML summary of sessions on this runtime. */
 export function webRoutes(deps: RuntimeDeps) {
   return new Elysia({ name: "web" })
+    .onBeforeHandle(({ request, set }) => {
+      if (request.method !== "GET") return;
+      const url = new URL(request.url);
+      const ticket = url.searchParams.get("login");
+      if (!ticket) return;
+      if (!deps.loginTickets.redeem(ticket)) {
+        set.status = 401;
+        return { error: "invalid login ticket" };
+      }
+      url.searchParams.delete("login");
+      const search = url.searchParams.toString();
+      set.status = 303;
+      set.headers.location = url.pathname + (search ? `?${search}` : "");
+      set.headers["set-cookie"] = tokenCookieHeader(
+        deps.token,
+        url.protocol === "https:",
+      );
+      return "";
+    })
     .get("/", ({ request, set }) => {
       set.headers["content-type"] = "text/html; charset=utf-8";
       return summaryPageHtml(deps.store.list(), {
         procRoot: deps.procRoot ?? "/proc",
         tokenState: tokenStateFromRequest(request, deps.token),
       });
+    })
+    .post("/sessions", async ({ request, set }) => {
+      const token = readCookie(request.headers.get("cookie"), TOKEN_COOKIE);
+      if (!accessTokenOk(token, deps.token)) {
+        set.status = 401;
+        return { error: "unauthorized" };
+      }
+      const form = await formParams(request);
+      const agent = form.get("agent")?.trim() ?? "";
+      const prompt = form.get("prompt")?.trim() ?? "";
+      const name = form.get("name")?.trim() || undefined;
+      const result = await createSession(
+        deps.store,
+        {
+          agent,
+          image: agent,
+          name,
+          work: prompt ? { prompt } : undefined,
+        },
+        set,
+      );
+      if (set.status !== 201 || !result || typeof result !== "object" || !("id" in result)) {
+        return result;
+      }
+      const session = result as { id: string; name?: string };
+      set.status = 303;
+      set.headers.location = `/sessions/${encodeURIComponent(session.name ?? session.id)}`;
+      return "";
     })
     .get("/sessions/:name", ({ params, request, set }) => {
       const session =
@@ -39,6 +88,47 @@ export function webRoutes(deps: RuntimeDeps) {
       return sessionDetailPageHtml(session, {
         tokenState: tokenStateFromRequest(request, deps.token),
       });
+    })
+    .post("/sessions/:name/prompt", async ({ params, request, set }) => {
+      const token = readCookie(request.headers.get("cookie"), TOKEN_COOKIE);
+      if (!accessTokenOk(token, deps.token)) {
+        set.status = 401;
+        return { error: "unauthorized" };
+      }
+      const session =
+        deps.store.getByName(params.name) ?? deps.store.get(params.name);
+      if (!session) {
+        set.status = 404;
+        return { error: "not found" };
+      }
+      const prompt = (await formParams(request)).get("prompt")?.trim() ?? "";
+      if (!prompt) {
+        set.status = 400;
+        return { error: "prompt is required" };
+      }
+      let live = session;
+      if (live.status === "creating") {
+        live = await deps.store.whenSettled(live.id);
+      }
+      if (live.status === "idle" || live.status === "suspended") {
+        live = await deps.store.resume(live.id);
+      }
+      if (live.status !== "running" && live.status !== "idle") {
+        set.status = 409;
+        return { error: `cannot prompt while session is ${live.status}` };
+      }
+      void enqueueSessionTurn(live, { prompt }, {
+        bridge: deps.acp,
+        runHarness: deps.triggerRunHarness,
+      }).catch((err) => {
+        runtimeLog(
+          `web prompt failed session=${live.name ?? live.id} ` +
+            `${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+      set.status = 303;
+      set.headers.location = `/sessions/${encodeURIComponent(live.name ?? live.id)}`;
+      return "";
     })
     .post("/settings/token", async ({ request, set }) => {
       const body = await request.text();
@@ -82,6 +172,10 @@ export function webRoutes(deps: RuntimeDeps) {
       set.headers["content-type"] = avatar.type;
       return avatar.body;
     });
+}
+
+async function formParams(request: Request): Promise<URLSearchParams> {
+  return new URLSearchParams(await request.text());
 }
 
 function serveTranscript(

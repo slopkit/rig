@@ -67,4 +67,11 @@ describe("session detail page", () => {
       'frame.style.display = selectedCategories.has(frame.getAttribute("data-category")) ? "" : "none"',
     );
   });
+
+  test("running session keeps a prompt bar that cannot shrink off the viewport", () => {
+    const html = detailPage("running");
+    expect(html).toContain('action="/sessions/warming-up/prompt"');
+    expect(html).toContain('name="prompt"');
+    expect(html).toMatch(/\.prompt-bar\s*\{[^}]*flex-shrink:\s*0/);
+  });
 });

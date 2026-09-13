@@ -5,12 +5,14 @@ import type { SessionStore } from "../sessions.ts";
 import type { AcpBridge } from "../acp.ts";
 import type { SessionLogStore } from "../session-logs.ts";
 import type { RunHarnessFn } from "../acp.ts";
+import type { LoginTicketStore } from "../web/login-tickets.ts";
 
 export type RuntimeDeps = {
   token: string;
   store: SessionStore;
   acp: AcpBridge;
   logs: SessionLogStore;
+  loginTickets: LoginTicketStore;
   /** `/proc` overlay for session RSS; tests pass a fixture tree. */
   procRoot?: string;
   /**

@@ -8,6 +8,7 @@ import {
   setSessionLogStore,
   type SessionLogStore,
 } from "./session-logs.ts";
+import { createLoginTicketStore, type LoginTicketStore } from "./web/login-tickets.ts";
 
 /** Shared deps used by the default app export (avoid orphan singletons). */
 const defaultLogs = getSessionLogStore();
@@ -18,6 +19,7 @@ const defaultDeps: RuntimeDeps = {
   store: new SessionStore(),
   logs: defaultLogs,
   acp: defaultAcp,
+  loginTickets: createLoginTicketStore(),
 };
 
 export function createRuntimeApp(opts?: {
@@ -29,6 +31,7 @@ export function createRuntimeApp(opts?: {
   agentHomeFor?: (agent: string) => string | null;
   agentSecrets?: (agent: string, home: string) => Record<string, string>;
   triggerRunHarness?: RunHarnessFn;
+  loginTickets?: LoginTicketStore;
 }): Elysia {
   // Prefer the process singletons unless the caller injects replacements (tests).
   const logs = opts?.logs ?? defaultDeps.logs;
@@ -46,6 +49,7 @@ export function createRuntimeApp(opts?: {
     agentHomeFor: opts?.agentHomeFor,
     agentSecrets: opts?.agentSecrets,
     triggerRunHarness: opts?.triggerRunHarness,
+    loginTickets: opts?.loginTickets ?? defaultDeps.loginTickets,
   };
 
   return new Elysia({

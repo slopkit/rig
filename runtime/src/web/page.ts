@@ -206,6 +206,67 @@ a:hover { text-decoration: underline; }
 }
 .logs-btn:hover { text-decoration: none; filter: brightness(1.08); }
 .aside-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; justify-content: flex-end; }
+.start-form {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0 0 1.5rem;
+  padding: 1.1rem 1.2rem;
+  border-radius: 1rem;
+  border: 1px solid var(--surface-border);
+  background: var(--surface);
+}
+.start-form h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+.start-fields {
+  display: grid;
+  gap: 0.7rem;
+}
+@media (min-width: 768px) {
+  .start-fields { grid-template-columns: minmax(12rem, 18rem) 1fr auto; align-items: end; }
+}
+.start-form label,
+.prompt-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+.start-form input,
+.start-form textarea,
+.prompt-form textarea {
+  font: inherit;
+  padding: 0.5rem 0.7rem;
+  border-radius: 0.65rem;
+  border: 1px solid var(--surface-border);
+  background: #0e1016;
+  color: var(--text);
+}
+.start-form textarea,
+.prompt-form textarea { min-height: 4.5rem; resize: vertical; }
+.start-btn,
+.prompt-btn {
+  appearance: none;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--rig-primary) 35%, var(--surface-border));
+  background: color-mix(in srgb, var(--rig-primary) 10%, transparent);
+  color: var(--rig-primary);
+  cursor: pointer;
+}
+.start-btn:disabled,
+.prompt-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
 .token-status { margin: 0 0 0.75rem; font-size: 0.9rem; color: var(--text-muted); }
 .token-form {
   display: flex;
@@ -370,6 +431,30 @@ iframe.log-pane {
   color: var(--text-muted);
   white-space: nowrap;
 }
+.prompt-bar {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  gap: 0.35rem;
+  padding: 0.55rem 1rem 0.7rem;
+  border-top: 1px solid var(--surface-border);
+  background: var(--surface);
+}
+.prompt-form {
+  display: flex;
+  gap: 0.6rem;
+  align-items: flex-end;
+  width: 100%;
+  margin: 0;
+}
+.prompt-form label { flex: 1; min-width: 0; }
+.prompt-form textarea { min-height: 2.6rem; }
+.prompt-hint {
+  margin: 0;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
 `;
 
 function documentHead(opts: { title: string; refresh?: boolean; extraCss?: string }): string {
@@ -428,6 +513,7 @@ export function renderSummaryPage(
       <vk-stat title="Agents" value="${String(sessions.length)}" variant="outlined"></vk-stat>
       <vk-stat title="Version" value="${escapeHtml(RUNTIME_VERSION)}" variant="outlined"></vk-stat>
     </div>
+    ${startForm(tokenState)}
     ${body}
     <footer class="site-footer">rig-runtime ${escapeHtml(RUNTIME_VERSION)}</footer>
   </div>
@@ -468,7 +554,7 @@ function settingsPanel(tokenState: TokenState): string {
       ? "Token saved."
       : tokenState === "invalid"
         ? "Token is invalid."
-        : "Enter an API token to stop agents.";
+        : "Enter an API token to start and stop agents.";
   const open = tokenState === "invalid" ? " open" : "";
   return `<vk-modal id="settings"${open}>
     <span slot="title">Settings</span>
@@ -482,11 +568,43 @@ function settingsPanel(tokenState: TokenState): string {
   </vk-modal>`;
 }
 
+function startForm(tokenState: TokenState): string {
+  const disabled = tokenState === "valid" ? "" : " disabled";
+  return `<form class="start-form" method="post" action="/sessions">
+      <h2>Start a session</h2>
+      <div class="start-fields">
+        <label for="start-agent">Agent
+          <input id="start-agent" type="text" name="agent" required autocomplete="off" placeholder="deepwriter"${disabled} />
+        </label>
+        <label for="start-prompt">Prompt
+          <textarea id="start-prompt" name="prompt" rows="3" placeholder="Optional first message"${disabled}></textarea>
+        </label>
+        <button type="submit" class="start-btn"${disabled}>Start</button>
+      </div>
+    </form>`;
+}
+
 function stopForm(session: SessionSummaryView): string {
   const disabled = session.stopEnabled ? "" : " disabled";
   return `<form class="stop-form" method="post" action="/sessions/${encodeURIComponent(session.name)}/stop">
       <button type="submit" class="stop-btn"${disabled}>Stop</button>
     </form>`;
+}
+
+function promptBar(view: SessionDetailView): string {
+  const disabled = view.canPrompt ? "" : " disabled";
+  const hint = view.canPrompt
+    ? ""
+    : `<p class="prompt-hint">Save an API token in Settings to send a prompt.</p>`;
+  return `<div class="prompt-bar">
+    <form class="prompt-form" method="post" action="/sessions/${encodeURIComponent(view.name)}/prompt">
+      <label for="session-prompt">Prompt
+        <textarea id="session-prompt" name="prompt" rows="2" placeholder="Send a message to this agent"${disabled}></textarea>
+      </label>
+      <button type="submit" class="prompt-btn"${disabled}>Send</button>
+    </form>
+    ${hint}
+  </div>`;
 }
 
 export type SessionDetailView = {
@@ -500,6 +618,7 @@ export type SessionDetailView = {
   uptime: string;
   logsWsPath: string;
   tokenState: TokenState;
+  canPrompt?: boolean;
 };
 
 function transcriptIframeSrc(view: SessionDetailView): string {
@@ -717,6 +836,7 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
     ></iframe>
     <pre id="pane-process" class="log-pane" role="tabpanel" data-stream="process"></pre>
   </div>
+  ${promptBar(view)}
   ${settingsPanel(view.tokenState)}
   ${pageScripts(extra)}
 </body>

@@ -258,6 +258,15 @@ export class RuntimeClient {
     return res.json();
   }
 
+  async createLoginTicket(): Promise<string | undefined> {
+    const res = await this.request("/v1/login-tickets", { method: "POST" });
+    if (!res.ok) return undefined;
+    const body = (await res.json()) as { token?: unknown };
+    return typeof body.token === "string" && body.token.length > 0
+      ? body.token
+      : undefined;
+  }
+
   async suspend(idOrName: string): Promise<RuntimeSession> {
     const session = await this.get(idOrName);
     const res = await this.request(`/v1/sessions/${session.id}/suspend`, { method: "POST" });

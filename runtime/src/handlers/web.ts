@@ -69,6 +69,9 @@ export function sessionDetailPageHtml(
     logsWsPath: `/v1/sessions/${encodeURIComponent(session.id)}/logs/ws`,
     tokenState,
     progress: session.progress,
+    canPrompt:
+      tokenState === "valid" &&
+      (session.status === "running" || session.status === "idle"),
   });
 }
 

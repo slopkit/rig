@@ -203,6 +203,83 @@ describe("session --runtime", () => {
     expect(posted?.agent).toBe(image);
     expect(posted?.image).toBe(image);
     expect(stdout).toContain("img-1");
+    expect(stdout).toContain("/sessions/deepwriter");
+    expect(stdout).not.toContain('"status"');
+  });
+
+  test("session create prints a one-time login link", async () => {
+    rmSync(XDG, { recursive: true, force: true });
+    mkdirSync(XDG, { recursive: true });
+
+    const mock = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/healthz") {
+          return Response.json({
+            ok: true,
+            service: "rig-runtime",
+            version: "0.0.0-mock",
+          });
+        }
+        if (path === "/v1/sessions" && req.method === "POST") {
+          return Response.json(
+            {
+              id: "login-1",
+              name: "deepwriter",
+              agent: "deepwriter",
+              backend: "nix",
+              status: "running",
+            },
+            { status: 201 },
+          );
+        }
+        if (path === "/v1/login-tickets" && req.method === "POST") {
+          const auth = req.headers.get("authorization");
+          if (auth !== "Bearer test-token") {
+            return new Response("unauthorized", { status: 401 });
+          }
+          return Response.json({ token: "ticket-one" }, { status: 201 });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const port = mock.port;
+
+    const env = { ...process.env };
+    delete env.RIG_RUNTIME_URL;
+    delete env.KIT_RUNTIME_URL;
+    delete env.RIG_CONFIG_DIR;
+    delete env.KIT_CONFIG_DIR;
+    env.XDG_CONFIG_HOME = XDG;
+    env.RIG_RUNTIME_TOKEN = "test-token";
+
+    const proc = Bun.spawn(
+      [
+        "bun",
+        "run",
+        CLI,
+        "session",
+        "create",
+        "--agent",
+        "deepwriter",
+        "--runtime",
+        `http://127.0.0.1:${port}`,
+      ],
+      { stdout: "pipe", stderr: "pipe", env },
+    );
+    const [exitCode, stdout] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+    ]);
+    mock.stop(true);
+
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain(
+      `http://127.0.0.1:${port}/sessions/deepwriter?login=ticket-one`,
+    );
+    expect(stdout).not.toContain("test-token");
   });
 
   test("session create resolves a pulled agent name without a local flake", async () => {

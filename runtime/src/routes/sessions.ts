@@ -49,5 +49,9 @@ export function sessionRoutes(deps: RuntimeDeps) {
     )
     .delete("/sessions/:id", async ({ params, set }) =>
       deleteSession(deps.store, params.id, set),
-    );
+    )
+    .post("/login-tickets", ({ set }) => {
+      set.status = 201;
+      return { token: deps.loginTickets.issue() };
+    });
 }
