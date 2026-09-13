@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { S3Client } from "bun";
 import { emptyCatalog } from "../../src/lib/card.ts";
-import { publishLayerImage, samePublishedStore } from "../../src/lib/publish.ts";
+import { publishLayerImage, samePublishedStore, agentPublishPullUnits } from "../../src/lib/publish.ts";
 import { flakeInstallable } from "../../src/lib/nix-system.ts";
 import type { NixLayer } from "../../src/lib/nix-eval.ts";
 
@@ -310,5 +310,25 @@ describe("publishLayerImage session root", () => {
       system: "aarch64-linux",
     });
     expect(built).toEqual([flakeInstallable("/kit", "layers-shell-root", "aarch64-linux")]);
+  });
+});
+
+describe("agentPublishPullUnits", () => {
+  test("walks layers, then root, then home so shared NARs stay incremental", () => {
+    expect(
+      agentPublishPullUnits(
+        [
+          { name: "git", storePath: "/nix/store/git-root" },
+          { name: "shell", storePath: "/nix/store/shell-root" },
+        ],
+        "/nix/store/agent-root",
+        "/nix/store/agent-home",
+      ),
+    ).toEqual([
+      { name: "git", storePath: "/nix/store/git-root" },
+      { name: "shell", storePath: "/nix/store/shell-root" },
+      { name: "root", storePath: "/nix/store/agent-root" },
+      { name: "home", storePath: "/nix/store/agent-home" },
+    ]);
   });
 });

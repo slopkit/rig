@@ -18,6 +18,7 @@ export type CardSystemClosure = {
   storePath?: string;
   materializeStorePath?: string;
   sizeBytes?: number;
+  homeSizeBytes?: number;
   layers?: Record<string, CardSystemLayer>;
 };
 
@@ -30,6 +31,7 @@ export type SystemCard = {
   materializeStorePath?: string;
   sizeBytes?: number;
   sizeMiB?: number;
+  homeSizeBytes?: number;
   layers?: Array<{ name: string; storePath?: string; sizeBytes?: number }>;
   systems?: CardSystems;
 };
@@ -86,6 +88,7 @@ export function tryClosureForSystem(card: SystemCard, want: NixSystem): CardSyst
       storePath: card.storePath,
       materializeStorePath: card.materializeStorePath,
       sizeBytes: card.sizeBytes,
+      homeSizeBytes: card.homeSizeBytes,
       layers: layersFromCard(card),
     };
   }
@@ -125,6 +128,7 @@ export function seedSystems(card: SystemCard | null | undefined): CardSystems | 
       storePath: card.storePath,
       materializeStorePath: card.materializeStorePath,
       sizeBytes: card.sizeBytes,
+      homeSizeBytes: card.homeSizeBytes,
       layers: layersFromCard(card),
     },
   };
@@ -151,6 +155,7 @@ export function stampPublishedCard<T extends SystemCard>(
       materializeStorePath: previous.materializeStorePath,
       sizeBytes: previous.sizeBytes ?? card.sizeBytes,
       sizeMiB: previous.sizeMiB ?? card.sizeMiB,
+      homeSizeBytes: previous.homeSizeBytes ?? card.homeSizeBytes,
       layers: previous.layers ?? card.layers,
       systems,
     };
@@ -164,12 +169,15 @@ export function applyHostClosure<T extends SystemCard>(card: T, want: NixSystem)
     return card;
   }
   const closure = closureForSystem(card, want);
+  const sizeBytes = closure.sizeBytes ?? card.sizeBytes;
   return {
     ...card,
     system: want,
     storePath: closure.storePath,
     materializeStorePath: closure.materializeStorePath ?? card.materializeStorePath,
-    sizeBytes: closure.sizeBytes ?? card.sizeBytes,
+    sizeBytes,
+    sizeMiB: sizeBytes != null ? Math.round((sizeBytes / (1024 * 1024)) * 10) / 10 : card.sizeMiB,
+    homeSizeBytes: closure.homeSizeBytes ?? card.homeSizeBytes,
     layers: (card.layers ?? []).map((layer) => ({
       ...layer,
       ...(closure.layers?.[layer.name] ?? {}),

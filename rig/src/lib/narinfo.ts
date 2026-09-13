@@ -76,6 +76,37 @@ export function assignIncremental(
   });
 }
 
+export type CardPullUnit = { name: string; storePath: string };
+
+export type CardPullSizes = {
+  /** Unique compressed FileSize of every unit (layers, then root, then home). */
+  sizeBytes: number;
+  /** Unique FileSize of home NARs not already in earlier units. */
+  homeSizeBytes: number;
+  sizeByName: Map<string, number>;
+};
+
+/**
+ * Incremental FileSize per unit from a local `file://` cache.
+ * Agent cards walk layers → root → home so `sizeBytes` is unique(root∪home)
+ * when layer store paths sit in the root closure.
+ */
+export function cardPullSizes(
+  cacheDir: string,
+  units: CardPullUnit[],
+  walk: (dir: string, storePath: string) => NarinfoEntry[] = walkLocalClosure,
+): CardPullSizes {
+  const incremental = assignIncremental(
+    units.map((unit) => ({ name: unit.name, entries: walk(cacheDir, unit.storePath) })),
+  );
+  const sizeByName = new Map(incremental.map((unit) => [unit.name, unit.sizeBytes]));
+  return {
+    sizeBytes: incremental.reduce((sum, unit) => sum + unit.sizeBytes, 0),
+    homeSizeBytes: sizeByName.get("home") ?? 0,
+    sizeByName,
+  };
+}
+
 function realizedPath(destStoreRoot: string, entry: NarinfoEntry): string {
   const name = entry.storePath ? basename(entry.storePath) : entry.hash;
   return join(destStoreRoot, "nix", "store", name);

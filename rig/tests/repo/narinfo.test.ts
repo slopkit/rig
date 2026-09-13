@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   assignIncremental,
+  cardPullSizes,
   parseNarinfo,
   remainingPullBytes,
   storePathHash,
@@ -15,6 +16,7 @@ const GLIBC = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const BASH = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const GIT = "cccccccccccccccccccccccccccccccc";
 const SSH = "dddddddddddddddddddddddddddddddd";
+const HOME = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 function narinfo(opts: {
   hash: string;
@@ -108,6 +110,43 @@ describe("assignIncremental", () => {
       { name: "git-ssh", sizeBytes: 50 },
       { name: "root", sizeBytes: 0 },
     ]);
+  });
+});
+
+describe("cardPullSizes", () => {
+  test("agent sizeBytes is unique FileSize of root∪home; home keeps leftover NARs", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rig-card-sizes-"));
+    writeCache(dir, [
+      { hash: GLIBC, name: "glibc-2.40", fileSize: 400 },
+      {
+        hash: GIT,
+        name: "kit-layer-git-root",
+        fileSize: 100,
+        refs: [`${GLIBC}-glibc-2.40`],
+      },
+      {
+        hash: SSH,
+        name: "kit-agent-demo-root",
+        fileSize: 50,
+        refs: [`${GLIBC}-glibc-2.40`, `${GIT}-kit-layer-git-root`],
+      },
+      {
+        hash: HOME,
+        name: "kit-agent-demo",
+        fileSize: 25,
+        refs: [`${GLIBC}-glibc-2.40`, `${GIT}-kit-layer-git-root`, `${SSH}-kit-agent-demo-root`],
+      },
+    ]);
+    const sizes = cardPullSizes(dir, [
+      { name: "git", storePath: `/nix/store/${GIT}-kit-layer-git-root` },
+      { name: "root", storePath: `/nix/store/${SSH}-kit-agent-demo-root` },
+      { name: "home", storePath: `/nix/store/${HOME}-kit-agent-demo` },
+    ]);
+    expect(sizes.sizeByName.get("git")).toBe(500);
+    expect(sizes.sizeByName.get("root")).toBe(50);
+    expect(sizes.homeSizeBytes).toBe(25);
+    expect(sizes.sizeBytes).toBe(575);
+    rmSync(dir, { recursive: true, force: true });
   });
 });
 

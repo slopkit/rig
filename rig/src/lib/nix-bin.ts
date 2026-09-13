@@ -92,6 +92,15 @@ export async function nixCommand(
   ];
 }
 
+export function isNixPortableBinary(
+  path: string,
+  head?: Uint8Array,
+): boolean {
+  if (path.includes("nix-portable")) return true;
+  const bytes = head ?? readFileSync(path).subarray(0, 2);
+  return bytes.length >= 2 && bytes[0] === 0x23 && bytes[1] === 0x21;
+}
+
 /**
  * Prefer $NIX, then PATH, then ~/.local/bin/nix, then a Rig-owned prefix.
  * Install pinned nix-portable when it is missing (Linux only).

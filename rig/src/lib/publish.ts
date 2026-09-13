@@ -28,7 +28,7 @@ import {
   nixCopyToBinaryCache,
   syncBinaryCacheToS3,
 } from "./nix-cache.ts";
-import { assignIncremental, localClosureFileSize, walkLocalClosure } from "./narinfo.ts";
+import { cardPullSizes, localClosureFileSize, type CardPullUnit } from "./narinfo.ts";
 import { nixBuild } from "./nix-nar.ts";
 import {
   flakeInstallable,
@@ -265,6 +265,19 @@ export function normalizePublishTags(tags: string[]): string[] {
     if (tag && !out.includes(tag)) out.push(tag);
   }
   return out.length > 0 ? out : ["latest"];
+}
+
+/** Layer roots first, then agent root, then home — shared NARs stay with the first unit. */
+export function agentPublishPullUnits(
+  layers: { name: string; storePath: string }[],
+  storePath: string,
+  materializePath: string,
+): CardPullUnit[] {
+  return [
+    ...layers,
+    { name: "root", storePath },
+    { name: "home", storePath: materializePath },
+  ];
 }
 
 export type PublishAllDeps = {
@@ -546,19 +559,19 @@ export async function publishImage(
     pushPathsToCache(s3, ref.repo, [materializePath], log),
   ]);
   const cacheDir = defaultNixCacheDir();
-  const incremental = assignIncremental([
-    ...layerResults
-      .filter((published) => published.storePath)
-      .map((published) => ({
-        name: published.ref.name,
-        entries: walkLocalClosure(cacheDir, published.storePath),
-      })),
-    { name: "root", entries: walkLocalClosure(cacheDir, storePath) },
-  ]);
-  const sizeByName = new Map(incremental.map((unit) => [unit.name, unit.sizeBytes]));
-  const sizeBytes = incremental.reduce((sum, unit) => sum + unit.sizeBytes, 0);
-  apply("root", rootPush.uploaded > 0 ? "done" : "skipped", sizeByName.get("root") ?? sizeBytes);
-  apply("home", homePush.uploaded > 0 ? "done" : "skipped");
+  const sizes = cardPullSizes(
+    cacheDir,
+    agentPublishPullUnits(
+      layerResults
+        .filter((published) => published.storePath)
+        .map((published) => ({ name: published.ref.name, storePath: published.storePath })),
+      storePath,
+      materializePath,
+    ),
+  );
+  const { sizeByName, sizeBytes, homeSizeBytes } = sizes;
+  apply("root", rootPush.uploaded > 0 ? "done" : "skipped", sizeByName.get("root") ?? sizeBytes - homeSizeBytes);
+  apply("home", homePush.uploaded > 0 ? "done" : "skipped", homeSizeBytes);
   for (const published of layerResults) {
     const layerSize = sizeByName.get(published.ref.name);
     if (layerSize != null) apply(published.ref.name, published.uploaded > 0 ? "done" : "skipped", layerSize);
@@ -599,6 +612,7 @@ export async function publishImage(
         materializeStorePath: materializePath,
         cacheUrl: substituter,
         sizeBytes,
+        homeSizeBytes,
         layerRefs: layerResults.map((published) =>
           layerRef(
             ref.repo,
@@ -615,6 +629,7 @@ export async function publishImage(
         storePath,
         materializeStorePath: materializePath,
         sizeBytes,
+        homeSizeBytes,
         layers: Object.fromEntries(
           layerResults
             .filter((published) => published.storePath)

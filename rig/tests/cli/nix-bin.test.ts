@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import {
   ensureNixExperimental,
+  isNixPortableBinary,
   NIX_PORTABLE_VERSION,
   portableNixUrl,
   resolveNix,
@@ -89,5 +90,21 @@ describe("resolveNix", () => {
     );
     expect(portableNixUrl("linux", "arm64")).toContain("nix-portable-aarch64");
     expect(portableNixUrl("darwin", "arm64")).toBeNull();
+  });
+});
+
+describe("isNixPortableBinary", () => {
+  test("treats a shebang head as nix-portable", () => {
+    expect(isNixPortableBinary("/home/x/.local/bin/nix", Buffer.from("#!"))).toBe(true);
+  });
+
+  test("treats an ELF head as a real Nix", () => {
+    expect(isNixPortableBinary("/nix/store/aaa-nix/bin/nix", Buffer.from("\x7fELF"))).toBe(
+      false,
+    );
+  });
+
+  test("treats a nix-portable path as portable without reading the file", () => {
+    expect(isNixPortableBinary("/home/x/.local/share/rig/nix-portable")).toBe(true);
   });
 });

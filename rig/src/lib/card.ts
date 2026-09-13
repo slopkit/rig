@@ -97,6 +97,8 @@ export type ArtifactCard = {
   /** Session-root store path. Pull key for `nix copy`. Omitted on package-less layers. */
   storePath?: string;
   materializeStorePath?: string;
+  /** Unique FileSize of home NARs not already in the session root. Agents only. */
+  homeSizeBytes?: number;
   /** Nix system of the top-level storePath. Set on every published card. */
   system?: string;
   /** Per-system closures for the same name@tag. Pull uses the host entry. */
@@ -105,7 +107,7 @@ export type ArtifactCard = {
   narHash?: string;
   /** @deprecated unused — materialize is a store path in the cache */
   materializeNarHash?: string;
-  /** Compressed unique NAR download for a fresh pull of this image. */
+  /** Compressed unique NAR download for a fresh pull (`FileSize`). Agents: unique(root∪home). */
   sizeBytes: number;
   sizeMiB: number;
   pulls: number;

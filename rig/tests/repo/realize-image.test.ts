@@ -1,7 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import { basename } from "node:path";
 import { realizePulledImage } from "../../src/lib/realize-image.ts";
 import type { PullResult } from "../../src/lib/pull-image.ts";
 import type { TransferState } from "../../src/lib/transfer.ts";
+
+function storeBase(storePath: string): string {
+  return basename(storePath);
+}
+
+function asPaths(storePath: string | string[]): string[] {
+  return Array.isArray(storePath) ? storePath : [storePath];
+}
 
 function pulled(): PullResult {
   return {
@@ -53,138 +62,96 @@ function pulled(): PullResult {
 }
 
 describe("realizePulledImage", () => {
-  test("starts layer copies before a slow closure walk finishes", async () => {
+  test("copies agent root and home and does not copy layer roots", async () => {
+    const result = pulled();
+    result.materializeStorePath = "/nix/store/agent-home";
+    const copied: string[] = [];
+    await realizePulledImage(result, "/data/store", {
+      copyFromCache: async (_cache, _dest, storePath) => {
+        copied.push(...asPaths(storePath));
+        return `/data/store/nix/store/${storeBase(asPaths(storePath)[0]!)}`;
+      },
+    });
+    expect(copied).toEqual(["/nix/store/agent-root", "/nix/store/agent-home"]);
+  });
+
+  test("copies missing root and home in one copyFromCache call", async () => {
+    const result = pulled();
+    result.materializeStorePath = "/nix/store/agent-home";
+    const calls: Array<string | string[]> = [];
+    await realizePulledImage(result, "/data/store", {
+      copyFromCache: async (_cache, _dest, storePath) => {
+        calls.push(storePath);
+        const first = Array.isArray(storePath) ? storePath[0]! : storePath;
+        return `/data/store/nix/store/${storeBase(first)}`;
+      },
+    });
+    expect(calls).toEqual([["/nix/store/agent-root", "/nix/store/agent-home"]]);
+  });
+
+  test("does not walk remote narinfo while copying", async () => {
     let walked = false;
-    let copying = false;
     await realizePulledImage(pulled(), "/data/store", {
       walkClosure: async () => {
-        await Bun.sleep(40);
         walked = true;
         return [];
       },
-      copyFromCache: async (_cache, _dest, storePath) => {
-        if (!copying) {
-          expect(walked).toBe(false);
-          copying = true;
-        }
-        return storePath;
-      },
+      copyFromCache: async (_cache, _dest, storePath) => storePath,
     });
-    expect(copying).toBe(true);
+    expect(walked).toBe(false);
   });
 
-  test("copies layer store paths in parallel before the agent root", async () => {
-    const inflight: string[] = [];
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const frames: TransferState[] = [];
+  test("copies layer store paths when the card has no agent root", async () => {
+    const calls: Array<string | string[]> = [];
+    const result = pulled();
+    result.storePath = undefined;
+    result.card.storePath = undefined;
 
-    const running = realizePulledImage(pulled(), "/data/store", {
-      walkClosure: async () => [],
-      onTransfer: (state) => frames.push(state),
+    await realizePulledImage(result, "/data/store", {
       copyFromCache: async (_cache, _dest, storePath) => {
-        inflight.push(storePath);
-        await gate;
-        return `/data/store/nix/store/${storePath.split("/").pop()}`;
+        calls.push(storePath);
+        return `/data/store/nix/store/${storeBase(asPaths(storePath)[0]!)}`;
       },
     });
-
-    for (let i = 0; i < 40 && inflight.length < 2; i++) await Bun.sleep(1);
-    expect(inflight.sort()).toEqual(["/nix/store/git-root", "/nix/store/shell-root"]);
-    expect(inflight).not.toContain("/nix/store/agent-root");
-    const mid = frames.at(-1);
-    expect(mid?.units.filter((u) => u.status === "pushing").map((u) => u.name).sort()).toEqual([
-      "git",
-      "shell",
-    ]);
-    release();
-    const out = await running;
-    expect(out.root).toBe("/data/store/nix/store/agent-root");
-    expect(frames.at(-1)?.units.every((u) => u.status === "done" || u.name === "home")).toBe(true);
+    expect(calls).toEqual([["/nix/store/git-root", "/nix/store/shell-root"]]);
   });
 
-  test("seeds layer and root sizes from the card before copy starts", async () => {
+  test("seeds root size from the card before copy starts", async () => {
     const result = pulled();
     result.card.layers[0]!.sizeBytes = 10 * 1024 * 1024;
     result.card.layers[1]!.sizeBytes = 12 * 1024 * 1024;
     result.card.sizeBytes = 120 * 1024 * 1024;
     const frames: TransferState[] = [];
     await realizePulledImage(result, "/data/store", {
-      walkClosure: async () => [],
       onTransfer: (state) => frames.push(state),
       copyFromCache: async (_cache, _dest, storePath) => storePath,
     });
     expect(frames[0]?.units.map((unit) => ({ name: unit.name, sizeBytes: unit.sizeBytes }))).toEqual([
-      { name: "git", sizeBytes: 10 * 1024 * 1024 },
-      { name: "shell", sizeBytes: 12 * 1024 * 1024 },
       { name: "root", sizeBytes: 120 * 1024 * 1024 },
     ]);
   });
 
-  test("seeds remaining compressed sizes and drops dest-store hits", async () => {
+  test("splits card sizeBytes between root and home", async () => {
     const result = pulled();
-    result.card.layers[0]!.sizeBytes = 999;
-    result.card.layers[1]!.sizeBytes = 999;
-    result.card.sizeBytes = 999;
+    result.materializeStorePath = "/nix/store/agent-home";
+    result.card.sizeBytes = 120 * 1024 * 1024;
+    result.card.homeSizeBytes = 5 * 1024 * 1024;
     const frames: TransferState[] = [];
     await realizePulledImage(result, "/data/store", {
       onTransfer: (state) => frames.push(state),
       copyFromCache: async (_cache, _dest, storePath) => storePath,
-      walkClosure: async (_url, storePath) => {
-        const glibc = {
-          hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          fileSize: 400,
-          references: [],
-          storePath: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-glibc",
-        };
-        if (storePath.includes("git")) {
-          return [
-            glibc,
-            {
-              hash: "gggggggggggggggggggggggggggggggg",
-              fileSize: 100,
-              references: [],
-              storePath: "/nix/store/gggggggggggggggggggggggggggggggg-git-root",
-            },
-          ];
-        }
-        if (storePath.includes("shell")) {
-          return [
-            glibc,
-            {
-              hash: "ssssssssssssssssssssssssssssssss",
-              fileSize: 80,
-              references: [],
-              storePath: "/nix/store/ssssssssssssssssssssssssssssssss-shell-root",
-            },
-          ];
-        }
-        return [
-          glibc,
-          {
-            hash: "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
-            fileSize: 50,
-            references: [],
-            storePath: "/nix/store/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr-agent-root",
-          },
-        ];
-      },
-      destExists: (path) => path.includes("glibc"),
     });
-    const sizeOf = (name: string) =>
-      frames.find((frame) => frame.units.some((unit) => unit.name === name && unit.sizeBytes < 999))
-        ?.units.find((unit) => unit.name === name)?.sizeBytes;
-    expect(sizeOf("git")).toBe(100);
-    expect(sizeOf("shell")).toBe(80);
-    expect(sizeOf("root")).toBe(50);
+    expect(frames[0]?.units.map((unit) => ({ name: unit.name, sizeBytes: unit.sizeBytes }))).toEqual([
+      { name: "root", sizeBytes: 115 * 1024 * 1024 },
+      { name: "home", sizeBytes: 5 * 1024 * 1024 },
+    ]);
   });
 
   test("forwards nix download bytes onto the pulling unit", async () => {
+    const result = pulled();
+    result.card.sizeBytes = 10 * 1024 * 1024;
     const frames: TransferState[] = [];
-    await realizePulledImage(pulled(), "/data/store", {
-      walkClosure: async () => [],
+    await realizePulledImage(result, "/data/store", {
       onTransfer: (state) => frames.push(structuredClone(state)),
       copyFromCache: async (_cache, _dest, storePath, onProgress) => {
         onProgress?.({ doneBytes: 4 * 1024 * 1024, expectedBytes: 10 * 1024 * 1024 });
@@ -192,13 +159,32 @@ describe("realizePulledImage", () => {
       },
     });
     const mid = frames.find((frame) =>
-      frame.units.some((unit) => unit.name === "git" && unit.doneBytes === 4 * 1024 * 1024),
+      frame.units.some((unit) => unit.name === "root" && unit.doneBytes === 4 * 1024 * 1024),
     );
-    expect(mid?.units.find((unit) => unit.name === "git")).toMatchObject({
+    expect(mid?.units.find((unit) => unit.name === "root")).toMatchObject({
       status: "pushing",
       doneBytes: 4 * 1024 * 1024,
       expectedBytes: 10 * 1024 * 1024,
     });
+  });
+
+  test("caps combined copy progress at root plus home", async () => {
+    const result = pulled();
+    result.materializeStorePath = "/nix/store/agent-home";
+    result.card.sizeBytes = 120 * 1024 * 1024;
+    result.card.homeSizeBytes = 5 * 1024 * 1024;
+    const frames: TransferState[] = [];
+    await realizePulledImage(result, "/data/store", {
+      onTransfer: (state) => frames.push(structuredClone(state)),
+      copyFromCache: async (_cache, _dest, storePath, onProgress) => {
+        onProgress?.({ doneBytes: 118 * 1024 * 1024, expectedBytes: 120 * 1024 * 1024 });
+        return storePath;
+      },
+    });
+    const mid = frames.find((frame) =>
+      frame.units.some((unit) => unit.name === "root" && unit.doneBytes === 118 * 1024 * 1024),
+    );
+    expect(mid).toBeDefined();
   });
 
   test("does not copy a layer or root that has no storePath", async () => {
@@ -213,8 +199,8 @@ describe("realizePulledImage", () => {
     const out = await realizePulledImage(result, "/data/store", {
       walkClosure: async () => [],
       copyFromCache: async (_cache, _dest, storePath) => {
-        copied.push(storePath);
-        return `/data/store/nix/store/${storePath.split("/").pop()}`;
+        copied.push(...asPaths(storePath));
+        return `/data/store/nix/store/${storeBase(asPaths(storePath)[0]!)}`;
       },
     });
     expect(copied).toEqual(["/nix/store/shell-root"]);

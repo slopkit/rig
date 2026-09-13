@@ -86,6 +86,7 @@ describe("nix-system", () => {
       storePath: "/nix/store/x86-root",
       materializeStorePath: "/nix/store/x86-home",
       sizeBytes: 10,
+      homeSizeBytes: 1,
       layers: [{ name: "base", storePath: "/nix/store/x86-base", sizeBytes: 1 }],
     };
     const stamped = stampPublishedCard(
@@ -93,6 +94,7 @@ describe("nix-system", () => {
         storePath: "/nix/store/arm-root",
         materializeStorePath: "/nix/store/arm-home",
         sizeBytes: 11,
+        homeSizeBytes: 2,
         layers: [{ name: "base", storePath: "/nix/store/arm-base", sizeBytes: 2 }],
       },
       "aarch64-linux",
@@ -100,6 +102,7 @@ describe("nix-system", () => {
         storePath: "/nix/store/arm-root",
         materializeStorePath: "/nix/store/arm-home",
         sizeBytes: 11,
+        homeSizeBytes: 2,
         layers: { base: { storePath: "/nix/store/arm-base", sizeBytes: 2 } },
       },
       x86,
@@ -109,6 +112,9 @@ describe("nix-system", () => {
     expect(stamped.layers?.[0]?.storePath).toBe("/nix/store/x86-base");
     expect(stamped.systems?.["aarch64-linux"]?.storePath).toBe("/nix/store/arm-root");
     expect(stamped.systems?.["x86_64-linux"]?.storePath).toBe("/nix/store/x86-root");
+    expect(stamped.homeSizeBytes).toBe(1);
+    expect(stamped.systems?.["x86_64-linux"]?.homeSizeBytes).toBe(1);
+    expect(stamped.systems?.["aarch64-linux"]?.homeSizeBytes).toBe(2);
   });
 
   test("pull rewrites top-level paths to the host closure", () => {
@@ -130,6 +136,40 @@ describe("nix-system", () => {
     const pulled = applyHostClosure(card, "aarch64-linux");
     expect(pulled.storePath).toBe("/nix/store/arm-root");
     expect(pulled.layers?.[0]?.storePath).toBe("/nix/store/arm-base");
+  });
+
+  test("pull copies home size and sizeMiB from the host closure", () => {
+    const card = {
+      kind: "agent",
+      sizeBytes: 10 * 1024 * 1024,
+      sizeMiB: 10,
+      homeSizeBytes: 1024 * 1024,
+      storePath: "/nix/store/x86-root",
+      materializeStorePath: "/nix/store/x86-home",
+      layers: [{ name: "base", storePath: "/nix/store/x86-base", sizeBytes: 8 * 1024 * 1024 }],
+      systems: {
+        "x86_64-linux": {
+          storePath: "/nix/store/x86-root",
+          materializeStorePath: "/nix/store/x86-home",
+          sizeBytes: 10 * 1024 * 1024,
+          homeSizeBytes: 1024 * 1024,
+          layers: { base: { storePath: "/nix/store/x86-base", sizeBytes: 8 * 1024 * 1024 } },
+        },
+        "aarch64-linux": {
+          storePath: "/nix/store/arm-root",
+          materializeStorePath: "/nix/store/arm-home",
+          sizeBytes: 22 * 1024 * 1024,
+          homeSizeBytes: 4 * 1024 * 1024,
+          layers: { base: { storePath: "/nix/store/arm-base", sizeBytes: 15 * 1024 * 1024 } },
+        },
+      },
+    };
+    const pulled = applyHostClosure(card, "aarch64-linux");
+    expect(pulled.sizeBytes).toBe(22 * 1024 * 1024);
+    expect(pulled.sizeMiB).toBe(22);
+    expect(pulled.homeSizeBytes).toBe(4 * 1024 * 1024);
+    expect(pulled.materializeStorePath).toBe("/nix/store/arm-home");
+    expect(pulled.layers?.[0]?.sizeBytes).toBe(15 * 1024 * 1024);
   });
 
   test("first publish of an arch does not invent a foreign systems entry", () => {

@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 import type { S3Client } from "bun";
 import { publicObjectUrl, splitS3Repo } from "./image-ref.ts";
-import { resolveNix } from "./nix-bin.ts";
+import { resolveNix, isNixPortableBinary } from "./nix-bin.ts";
 import { createNixCopyProgress, type CopyProgress } from "./nix-copy-progress.ts";
 import { s3Exists, s3Write } from "./s3-repo.ts";
 
@@ -43,8 +43,9 @@ export function nixCopyToCacheArgs(destDir: string, storePaths: string[]): strin
 export function nixCopyFromCacheArgs(
   substituter: string,
   destStoreRoot: string,
-  storePath: string,
+  storePath: string | string[],
 ): string[] {
+  const paths = Array.isArray(storePath) ? storePath : [storePath];
   return [
     "nix",
     "--extra-experimental-features",
@@ -60,7 +61,7 @@ export function nixCopyFromCacheArgs(
     substituter,
     "--to",
     `local?root=${destStoreRoot}`,
-    storePath,
+    ...paths,
   ];
 }
 
@@ -80,14 +81,18 @@ async function runNix(
   argv: string[],
   onProgress?: (progress: CopyProgress) => void,
 ): Promise<void> {
-  return withNixLock(() => runNixUnlocked(argv, onProgress));
+  const nix = await resolveNix();
+  const go = () => runNixUnlocked(argv, onProgress, nix);
+  if (isNixPortableBinary(nix)) return withNixLock(go);
+  return go();
 }
 
 async function runNixUnlocked(
   argv: string[],
   onProgress?: (progress: CopyProgress) => void,
+  nixBin?: string,
 ): Promise<void> {
-  const nix = await resolveNix();
+  const nix = nixBin ?? (await resolveNix());
   const resolved = argv[0] === "nix" ? [nix, ...argv.slice(1)] : argv;
   const proc = Bun.spawn(resolved, { stdout: "pipe", stderr: "pipe" });
   const tracker = createNixCopyProgress();
@@ -219,23 +224,29 @@ export type NixCopyFromCacheDeps = {
 export async function nixCopyFromBinaryCache(
   substituter: string,
   destStoreRoot: string,
-  storePath: string,
+  storePath: string | string[],
   log: CacheLogger = () => {},
   deps: NixCopyFromCacheDeps = {},
 ): Promise<string> {
   mkdirSync(destStoreRoot, { recursive: true });
-  const realized = join(destStoreRoot, "nix", "store", basename(storePath));
+  const paths = Array.isArray(storePath) ? storePath : [storePath];
+  const realizedOf = (path: string) =>
+    join(destStoreRoot, "nix", "store", basename(path));
   const exists = deps.exists ?? ((path: string) => existsSync(path));
-  if (exists(realized)) {
+  const missing = paths.filter((path) => !exists(realizedOf(path)));
+  const first = realizedOf(paths[0]!);
+  if (missing.length === 0) {
     log(
-      `nix copy skipped (${basename(storePath)} already in ${destStoreRoot})`,
+      `nix copy skipped (${paths.map((path) => basename(path)).join(", ")} already in ${destStoreRoot})`,
     );
-    return realized;
+    return first;
   }
-  log(`nix copy ${basename(storePath)} ← ${substituter}`);
+  log(
+    `nix copy ${missing.map((path) => basename(path)).join(", ")} ← ${substituter}`,
+  );
   const run = deps.run ?? runNix;
-  await run(nixCopyFromCacheArgs(substituter, destStoreRoot, storePath), deps.onProgress);
-  return realized;
+  await run(nixCopyFromCacheArgs(substituter, destStoreRoot, missing), deps.onProgress);
+  return first;
 }
 
 function walkFiles(dir: string): string[] {

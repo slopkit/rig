@@ -72,8 +72,10 @@ that `@` key — there is no `/name/tag/` path. `s3://…/agents/name@tag` stays
 S3 identity; its public website URL is the same `@` object. `card.json` has
 `storePath` when the image is a session root (optional `materializeStorePath`);
 it does not list the closure. `sizeBytes` is the compressed unique NAR download
-(`FileSize`); agent layer refs are incremental (shared NARs belong to the first
-stack layer). Pull subtracts paths already in the dest store. Package-less
+(`FileSize`) of a fresh pull: for agents, unique(root∪home). `homeSizeBytes` is
+the unique FileSize of home NARs not already in the session root. Agent layer refs
+are incremental (shared NARs belong to the first stack layer). `systems[system]`
+repeats store paths and those sizes. Pull subtracts paths already in the dest store. Package-less
 layers omit `storePath`.
 `nix copy` walks `narinfo` and stores each path once — two agents that share a
 layer, or two layers that share glibc, reuse the same cache object. The runtime

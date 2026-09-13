@@ -217,6 +217,7 @@ export function buildAgentCard(opts: {
   materializeStorePath?: string;
   cacheUrl: string;
   sizeBytes: number;
+  homeSizeBytes?: number;
   layerRefs: CardLayerRef[];
   versions: CardVersion[];
 }): ArtifactCard {
@@ -281,6 +282,7 @@ export function buildAgentCard(opts: {
     narHash: opts.narHash,
     sizeBytes: opts.sizeBytes,
     sizeMiB: bytesToMiB(opts.sizeBytes),
+    ...(opts.homeSizeBytes != null ? { homeSizeBytes: opts.homeSizeBytes } : {}),
     pulls: fakePulls(opts.agent.name, opts.tag),
     versions: opts.versions,
     publishedAt: new Date().toISOString(),

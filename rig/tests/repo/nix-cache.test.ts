@@ -64,6 +64,32 @@ describe("nix binary cache", () => {
       "/nix/store/ccc-kit-agent-deepwriter-root",
     ]);
   });
+
+  test("realizes several store paths in one nix copy", () => {
+    expect(
+      nixCopyFromCacheArgs("https://repo.slopkit.dev/cache", "/data/store", [
+        "/nix/store/ccc-kit-agent-deepwriter-root",
+        "/nix/store/ddd-kit-agent-deepwriter",
+      ]),
+    ).toEqual([
+      "nix",
+      "--extra-experimental-features",
+      "nix-command flakes",
+      "--log-format",
+      "internal-json",
+      "-v",
+      "copy",
+      "--option",
+      "require-sigs",
+      "false",
+      "--from",
+      "https://repo.slopkit.dev/cache",
+      "--to",
+      "local?root=/data/store",
+      "/nix/store/ccc-kit-agent-deepwriter-root",
+      "/nix/store/ddd-kit-agent-deepwriter",
+    ]);
+  });
 });
 
 describe("defaultNixCacheDir", () => {
@@ -223,6 +249,32 @@ describe("nixCopyFromBinaryCache", () => {
           dest,
           STORE_PATH,
         ),
+      ]);
+    } finally {
+      rmSync(dest, { recursive: true, force: true });
+    }
+  });
+
+  test("copies only missing store paths in one nix invocation", async () => {
+    const dest = mkdtempSync(join(tmpdir(), "rig-nix-from-batch-"));
+    const ran: string[][] = [];
+    const home = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-home";
+    try {
+      const realized = await nixCopyFromBinaryCache(
+        "https://repo.slopkit.dev/cache",
+        dest,
+        [STORE_PATH, home],
+        () => {},
+        {
+          exists: (path) => path.endsWith(`${STORE_HASH}-git`),
+          run: async (argv) => {
+            ran.push(argv);
+          },
+        },
+      );
+      expect(realized).toBe(join(dest, "nix", "store", `${STORE_HASH}-git`));
+      expect(ran).toEqual([
+        nixCopyFromCacheArgs("https://repo.slopkit.dev/cache", dest, [home]),
       ]);
     } finally {
       rmSync(dest, { recursive: true, force: true });

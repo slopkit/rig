@@ -219,4 +219,34 @@ describe("buildAgentCard", () => {
     );
     expect(card.pullCommand).toBe("rig pull https://repo.slopkit.dev/agents/devops@1.2.0");
   });
+
+  test("records unique home FileSize next to the materialize store path", () => {
+    const layer = nixLayer({ name: "gitlab" });
+    const agent: NixAgent = {
+      name: "devops",
+      description: "d",
+      avatar: "",
+      stackDeclared: ["gitlab"],
+      stack: ["gitlab"],
+      harnesses: [],
+      layers: { gitlab: layer },
+    };
+    const card = buildAgentCard({
+      root: "/tmp",
+      repo: "https://repo.slopkit.dev",
+      agent,
+      catalog: { layers: { gitlab: layer }, agents: {} },
+      tag: "latest",
+      storePath: "/nix/store/aaa-kit-agent-devops-root",
+      materializeStorePath: "/nix/store/bbb-kit-agent-devops",
+      cacheUrl: "https://repo.slopkit.dev/cache",
+      sizeBytes: 575,
+      homeSizeBytes: 25,
+      layerRefs: [layerRef("https://repo.slopkit.dev", "gitlab", "latest", "/nix/store/git-root", 500)],
+      versions: [],
+    });
+    expect(card.sizeBytes).toBe(575);
+    expect(card.homeSizeBytes).toBe(25);
+    expect(card.materializeStorePath).toBe("/nix/store/bbb-kit-agent-devops");
+  });
 });
