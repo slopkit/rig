@@ -3,13 +3,11 @@
 { lib }:
 let
   # Write order is load-bearing: materialize applies these in order, so a stack
-  # with both `flue` and a model layer materializes service-mode `harness.json`
-  # (flue wins, written last) and never the OpenCode one-shot runner. Keep
-  # `flue` last; the `flue-model-harness-order` flake check asserts it.
-  names = [ "opencode" "claude" "flue" ];
+  # with `flue` overwrites the collected services.json / harness.json. Keep
+  # `flue` last; the `flue-opencode-overwrite` flake check asserts it.
+  names = [ "claude" "flue" ];
 
   impl = {
-    opencode = import ./opencode.nix { inherit lib; };
     claude = import ./claude.nix { inherit lib; };
     flue = import ./flue.nix { inherit lib; };
   };

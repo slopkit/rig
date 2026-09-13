@@ -54,6 +54,125 @@
               agent.stack = [ ];
             });
           };
+          opencodeLayer = import ../../layers/opencode/default.nix;
+          deepseekLayer = import ../../layers/deepseek/default.nix;
+          secretGuardLayer = import ../../layers/secretGuard/default.nix;
+
+          servicesCollectMat = engine.materializeAgent {
+            layerModules = [
+              ({ ... }: {
+                agent.layers.a = {
+                  enable = true;
+                  services = {
+                    early = {
+                      command = [ "early" ];
+                      work.kind = "acp";
+                    };
+                    keep = {
+                      command = [ "keep-a" ];
+                      work = {
+                        kind = "http";
+                        url = "http://127.0.0.1:1111/work";
+                      };
+                    };
+                    dup.command = [ "earlier" ];
+                  };
+                };
+              })
+              ({ ... }: {
+                agent.layers.b = {
+                  enable = true;
+                  services = {
+                    early.command = [ "early-b" ];
+                    keep = {
+                      command = [ "keep-b" ];
+                      work = {
+                        kind = "http";
+                        url = "http://127.0.0.1:2222/work";
+                      };
+                    };
+                    dup.command = [ "later" ];
+                  };
+                };
+              })
+            ];
+            agentModule = { ... }: {
+              agent.name = "services-collect";
+              agent.stack = [ "a" "b" ];
+              agent.layers.a.enable = true;
+              agent.layers.b.enable = true;
+            };
+          };
+
+          servicesPrivilegedMat = engine.materializeAgent {
+            layerModules = [
+              secretGuardLayer
+              ({ ... }: {
+                agent.layers.service-smoke = {
+                  enable = true;
+                  services.opencode.command = [ "opencode" ];
+                };
+              })
+            ];
+            agentModule = { ... }: {
+              agent.name = "services-privileged";
+              agent.stack = [ "secretGuard" "service-smoke" ];
+              agent.layers.secretGuard.enable = true;
+              agent.layers.service-smoke.enable = true;
+            };
+          };
+
+          opencodeOnly = engine.materializeAgent {
+            layerModules = [ opencodeLayer ];
+            agentModule = { ... }: {
+              agent.name = "oc-only";
+              agent.stack = [ "opencode" ];
+              agent.layers.opencode.enable = true;
+            };
+          };
+
+          opencodeDeepseek = engine.materializeAgent {
+            layerModules = [ opencodeLayer deepseekLayer ];
+            agentModule = { ... }: {
+              agent.name = "oc-deepseek";
+              agent.stack = [ "opencode" "deepseek" ];
+              agent.layers.opencode.enable = true;
+              agent.layers.deepseek.enable = true;
+            };
+          };
+
+          stubFlueLayer = { ... }: {
+            agent.layers.flue = {
+              enable = true;
+              services.flue = {
+                command = [ "flue-agent-server" ];
+                work = {
+                  kind = "http";
+                  url = "http://127.0.0.1:3583/v1/prompt";
+                };
+              };
+            };
+          };
+
+          flueDeepseekNoOpencode = engine.materializeAgent {
+            layerModules = [ stubFlueLayer deepseekLayer ];
+            agentModule = { ... }: {
+              agent.name = "flue-deepseek";
+              agent.stack = [ "flue" "deepseek" ];
+              agent.layers.flue.enable = true;
+              agent.layers.deepseek.enable = true;
+            };
+          };
+
+          flueOpencodeOverwrite = engine.materializeAgent {
+            layerModules = [ stubFlueLayer opencodeLayer ];
+            agentModule = { ... }: {
+              agent.name = "flue-opencode";
+              agent.stack = [ "opencode" "flue" ];
+              agent.layers.opencode.enable = true;
+              agent.layers.flue.enable = true;
+            };
+          };
           triggerLayerModule = { ... }: {
             agent.layers.trigger-smoke = {
               enable = true;
@@ -527,17 +646,108 @@
             }
             ''
               set -euo pipefail
-              jq -e '.harnesses == ["opencode","claude","flue"]' "$emptyMat/agent.json" >/dev/null
-              [ -f "$emptyMat/opencode.json" ]
+              jq -e '.harnesses == ["claude","flue"]' "$emptyMat/agent.json" >/dev/null
+              [ ! -e "$emptyMat/opencode.json" ]
+              [ ! -e "$emptyMat/harness/opencode/acp.sh" ]
+              [ ! -e "$emptyMat/harness/opencode/run.sh" ]
               [ -f "$emptyMat/.claude/settings.json" ]
-              [ -f "$emptyMat/harness/opencode/opencode-kit-hooks.js" ]
-              # No flue layer and no model layer in the stack — both harness
-              # runners stay inert (the runtime keeps reporting `no harness.json`).
               [ ! -e "$emptyMat/harness.json" ]
               [ ! -e "$emptyMat/services.json" ]
-              [ ! -e "$emptyMat/harness/opencode/run.sh" ]
               [ ! -e "$emptyMat/.flue" ]
-              jq -e '.skills | index("~/skills")' "$emptyMat/opencode.json" >/dev/null
+              [ ! -e ${toString ../harness}/opencode.nix ]
+              touch "$out"
+            '';
+
+          services-collect = pkgs.runCommand "kit-engine-services-collect"
+            {
+              mat = servicesCollectMat;
+              privilegedMat = servicesPrivilegedMat;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              jq -e '.services.early.work == null or (.services.early | has("work") | not)' "$mat/services.json" >/dev/null
+              jq -e '.services.keep.work.kind == "http"' "$mat/services.json" >/dev/null
+              jq -e '.services.dup.command == ["later"]' "$mat/services.json" >/dev/null
+              jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
+              jq -e '.services.opencode.privileged == true' "$privilegedMat/services.json" >/dev/null
+              touch "$out"
+            '';
+
+          opencode-layer = pkgs.runCommand "kit-engine-opencode-layer"
+            {
+              inherit opencodeOnly;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              jq -e '.mode == "service" and (keys == ["mode"])' "$opencodeOnly/harness.json" >/dev/null
+              jq -e '.services.opencode.work.kind == "acp"' "$opencodeOnly/services.json" >/dev/null
+              jq -e '.services.opencode.command == ["bash","./harness/opencode/acp.sh"]' "$opencodeOnly/services.json" >/dev/null
+              test -f "$opencodeOnly/harness/opencode/acp.sh"
+              [ ! -e "$opencodeOnly/harness/opencode/run.sh" ]
+              [ -f "$opencodeOnly/opencode.json" ]
+              [ -L "$opencodeOnly/.config/opencode/skills" ] || [ -d "$opencodeOnly/.config/opencode/skills" ]
+              touch "$out"
+            '';
+
+          opencode-deepseek = pkgs.runCommand "kit-engine-opencode-deepseek"
+            {
+              mat = opencodeDeepseek;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              jq -e '.provider.deepseek' "$mat/opencode.json" >/dev/null
+              test -x "$(jq -r .path "$mat/runtime.json")/opencode"
+              ! grep -q 'pkgs.opencode' ${../../layers/deepseek/default.nix}
+              touch "$out"
+            '';
+
+          flue-deepseek-no-opencode = pkgs.runCommand "kit-engine-flue-deepseek-no-opencode"
+            {
+              mat = flueDeepseekNoOpencode;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              jq -e '.services.flue.work.kind == "http"' "$mat/services.json" >/dev/null
+              jq -e '.services | has("opencode") | not' "$mat/services.json" >/dev/null
+              [ ! -e "$mat/harness/opencode/acp.sh" ]
+              touch "$out"
+            '';
+
+          flue-opencode-overwrite = pkgs.runCommand "kit-engine-flue-opencode-overwrite"
+            {
+              mat = flueOpencodeOverwrite;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              set -euo pipefail
+              jq -e '.services.flue.work.kind == "http"' "$mat/services.json" >/dev/null
+              jq -e '.services | has("opencode") | not' "$mat/services.json" >/dev/null
+              touch "$out"
+            '';
+
+          opencode-acp-helper = pkgs.runCommand "kit-engine-opencode-acp-helper"
+            {
+              helper = ../../layers/opencode/acp.sh;
+              nativeBuildInputs = [ pkgs.bash pkgs.coreutils ];
+            }
+            ''
+              set -euo pipefail
+              work="''${TMPDIR:-$(pwd)}/helper"
+              stubdir="$work/stub"
+              mkdir -p "$stubdir"
+              cat > "$stubdir/opencode" <<'STUB'
+              #!${pkgs.bash}/bin/bash
+              printf '%s\n' "$*" >> "$STUB_ARGV_LOG"
+              STUB
+              chmod +x "$stubdir/opencode"
+              export PATH="$stubdir:$PATH"
+              export OPENCODE_ACP_LISTEN=127.0.0.1:4096
+              STUB_ARGV_LOG="$work/argv" bash "$helper"
+              grep -q -- 'acp --cwd /home/agent/workdir --hostname 127.0.0.1 --port 4096' "$work/argv"
               touch "$out"
             '';
         }

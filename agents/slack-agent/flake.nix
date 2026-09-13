@@ -14,6 +14,7 @@
       layerModules = [
         (import ../../layers/base/default.nix)
         (import ../../layers/secretGuard/default.nix)
+        (import ../../layers/opencode/default.nix)
         (import ../../layers/deepseek/default.nix)
         (import ../../layers/slack-triggers/default.nix)
         (import ../../layers/slack-mention-reactions/default.nix)
@@ -33,7 +34,7 @@
       kitAgent = {
         name = "slack-agent";
         description = "Slack conversation agent: eyes on mention, replies only via slack-send-message.";
-        stack = [ "secretGuard" "deepseek" "slack-triggers" "slack-mention-reactions" "slackChat" ];
+        stack = [ "secretGuard" "opencode" "deepseek" "slack-triggers" "slack-mention-reactions" "slackChat" ];
       };
 
       lib = { inherit materialize sessionRoot; };

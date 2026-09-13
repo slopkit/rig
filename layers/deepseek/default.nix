@@ -1,5 +1,5 @@
 # Layer: DeepSeek model provider (API key via secretspec).
-{ lib, pkgs, ... }:
+{ lib, ... }:
 {
   agent.layers.deepseek = {
     enable = lib.mkDefault false;
@@ -18,8 +18,6 @@
       ];
       fs.writeAllow = [ "/workspace" ];
     };
-    # OpenCode CLI on session PATH (rig shell / attach root).
-    packages = [ pkgs.opencode ];
     models = {
       default = "deepseek/deepseek-chat";
       providers.deepseek = {

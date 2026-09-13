@@ -63,6 +63,56 @@
       default = { };
     };
 
+    services = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule ({ ... }: {
+        options = {
+          command = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            description = "argv started inside the session root.";
+          };
+          env = lib.mkOption {
+            type = lib.types.attrsOf lib.types.str;
+            default = { };
+          };
+          ready = lib.mkOption {
+            type = lib.types.nullOr (lib.types.submodule {
+              options = {
+                tcp = lib.mkOption { type = lib.types.str; };
+                timeoutMs = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  default = 60000;
+                };
+              };
+            });
+            default = null;
+          };
+          work = lib.mkOption {
+            type = lib.types.nullOr (lib.types.submodule {
+              options = {
+                kind = lib.mkOption {
+                  type = lib.types.enum [ "acp" "http" ];
+                };
+                url = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = "Required when kind is http.";
+                };
+              };
+            });
+            default = null;
+          };
+        };
+      }));
+      default = { };
+      description = "Session services this layer contributes. Collected like mcp. Later stack entries win on the same attr name.";
+    };
+
+    skillLinks = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Relative destinations under the agent root that should symlink to skills/.";
+    };
+
     secrets = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule {
         options = {

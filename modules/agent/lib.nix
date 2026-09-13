@@ -112,6 +112,14 @@ let
     skills = map exportSkill l.skills;
     models = exportModels l.models;
     mcp = lib.mapAttrs exportMcp l.mcp;
+    services = lib.mapAttrs (_: s: {
+      inherit (s) command env;
+      ready = s.ready;
+      work = if s.work == null then null else {
+        inherit (s.work) kind url;
+      };
+    }) l.services;
+    skillLinks = l.skillLinks;
     secrets = lib.mapAttrs
       (_: s: {
         inherit (s) description required secret;
@@ -248,6 +256,29 @@ let
       throw "tool name(s) must match [a-zA-Z0-9_-]+ (OpenAI/DeepSeek function names): ${builtins.toJSON invalid}"
     else tools;
 
+  collectServices = layersExport: stack:
+    let
+      merged = lib.foldl' (acc: n: acc // layersExport.${n}.services) { } stack;
+      workOrder = lib.concatMap
+        (n:
+          lib.filter
+            (name:
+              let w = layersExport.${n}.services.${name}.work or null;
+              in w != null
+            )
+            (lib.attrNames layersExport.${n}.services)
+        )
+        stack;
+      lastWork = if workOrder == [ ] then null else lib.last workOrder;
+    in
+    lib.mapAttrs
+      (name: s:
+        if lastWork != null && name != lastWork && s.work != null
+        then s // { work = null; }
+        else s
+      )
+      merged;
+
   collectDisableNativeTools = layersExport: stack: agentDisable:
     agentDisable || lib.any (n: layersExport.${n}.disableNativeTools) stack;
 
@@ -294,12 +325,14 @@ rec {
         triggerProviders = collectTriggerProviders layersExport stack;
         triggers = collectTriggers layersExport stack cfg.triggers triggerProviders;
         tools = collectTools layersExport stack;
+        services = collectServices layersExport stack;
         # Force validation eagerly so unknown provider/kind and duplicate
         # provider routes throw during `evalKit` (catchable by `tryEval`),
         # not later when a consumer reads the lazy fields.
         _forceProviders = builtins.deepSeq triggerProviders true;
         _forceTriggers = builtins.deepSeq triggers true;
         _forceTools = builtins.deepSeq tools true;
+        _forceServices = builtins.deepSeq services true;
         # `files."triggers/…"` collisions are owned by the triggers entity.
         filesUnderTriggers = lib.concatMap
           (n: lib.filter (f: lib.hasPrefix "triggers/" f.path) layersExport.${n}.files)
@@ -309,7 +342,7 @@ rec {
             throw "files under triggers/ are owned by triggers: ${builtins.toJSON (map (f: f.path) filesUnderTriggers)}"
           else true;
       in
-      assert _forceProviders && _forceTriggers && _forceTools && filesOk;
+      assert _forceProviders && _forceTriggers && _forceTools && _forceServices && filesOk;
       {
         name = cfg.name;
         description = cfg.description;
@@ -320,7 +353,7 @@ rec {
         skills = collectSkills layersExport stack;
         hooks = collectHooks layersExport stack;
         models = collectModels layersExport stack;
-        inherit tools;
+        inherit tools services;
         disableNativeTools = collectDisableNativeTools layersExport stack cfg.disableNativeTools;
         inherit triggerProviders triggers;
         harnesses = harnessLib.names;

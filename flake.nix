@@ -31,6 +31,7 @@
         "github-skill" = (layerOut ./layers/github-skill).kitLayers."github-skill";
         "git-ssh" = (layerOut ./layers/git-ssh).kitLayers."git-ssh";
         unslop = (layerOut ./layers/unslop).kitLayers.unslop;
+        opencode = (layerOut ./layers/opencode).kitLayers.opencode;
         deepseek = (layerOut ./layers/deepseek).kitLayers.deepseek;
         secretGuard = (layerOut ./layers/secretGuard).kitLayers.secretGuard;
         flue = (layerOut ./layers/flue).kitLayers.flue;
@@ -52,6 +53,7 @@
         "github-skill" = (layerOut ./layers/github-skill).kitLayerMeta."github-skill";
         "git-ssh" = (layerOut ./layers/git-ssh).kitLayerMeta."git-ssh";
         unslop = (layerOut ./layers/unslop).kitLayerMeta.unslop;
+        opencode = (layerOut ./layers/opencode).kitLayerMeta.opencode;
         deepseek = (layerOut ./layers/deepseek).kitLayerMeta.deepseek;
         secretGuard = (layerOut ./layers/secretGuard).kitLayerMeta.secretGuard;
         flue = (layerOut ./layers/flue).kitLayerMeta.flue;
@@ -284,18 +286,15 @@
               [ -f "$devops/secretspec.toml" ]
               grep -q '\[project\]' "$devops/secretspec.toml"
               grep -q '\[profiles.default\]' "$devops/secretspec.toml"
-              jq -e '.harnesses == ["opencode","claude","flue"]' "$devops/agent.json" >/dev/null
+              jq -e '.harnesses == ["claude","flue"]' "$devops/agent.json" >/dev/null
               # devops does not stack flue — no service contract is emitted.
               [ ! -e "$devops/harness.json" ]
               [ ! -e "$devops/services.json" ]
               jq -e '.skills | index("gitlab")' "$devops/stack.json" >/dev/null
-              [ -f "$devops/opencode.json" ]
-              [ -f "$devops/harness/opencode/opencode-kit-hooks.js" ]
-              [ -e "$devops/.config/opencode/skills/gitlab/SKILL.md" ]
-              [ -e "$devops/.agents/skills/gitlab/SKILL.md" ]
+              [ ! -e "$devops/opencode.json" ]
+              [ ! -e "$devops/harness/opencode/acp.sh" ]
               [ -e "$devops/.claude/skills/gitlab/SKILL.md" ]
               [ -f "$devops/.claude/settings.json" ]
-              jq -e '.skills | index("~/skills")' "$devops/opencode.json" >/dev/null
               jq -e '.hooks.PreToolUse' "$devops/.claude/settings.json" >/dev/null
               touch "$out"
             '';
@@ -304,8 +303,8 @@
             { inherit devopsOc; }
             ''
               set -euo pipefail
-              [ -f "$devopsOc/harness/opencode/opencode-kit-hooks.js" ]
-              grep -q "tool.execute.before" "$devopsOc/harness/opencode/opencode-kit-hooks.js"
+              [ ! -e "$devopsOc/opencode.json" ]
+              [ ! -e "$devopsOc/harness/opencode/acp.sh" ]
               touch "$out"
             '';
 
@@ -332,10 +331,10 @@
                 || { echo "missing find-skills skill"; find "$ghSkill/skills" -maxdepth 2; exit 1; }
               [ -f "$ghSkill/skills/find-skills/skill-ref.json" ]
               grep -q 'fetchFromGitHub' "$ghSkill/skills/find-skills/skill-ref.json"
-              [ -f "$ghSkill/opencode.json" ]
+              [ ! -e "$ghSkill/opencode.json" ]
+              [ ! -e "$ghSkill/harness/opencode/acp.sh" ]
               [ -e "$ghSkill/.claude/skills/find-skills/skill-ref.json" ] \
                 || [ -e "$ghSkill/.claude/skills/find-skills/SKILL.md" ]
-              jq -e '.skills | index("~/skills")' "$ghSkill/opencode.json" >/dev/null
               touch "$out"
             '';
 
@@ -416,17 +415,9 @@
               jq -e '.skills | index("~/skills")' "$deepwriterOc/opencode.json" >/dev/null
               jq -e '.stack | index("unslop")' "$deepwriterOc/stack.json" >/dev/null
               jq -e '.stack | index("shell")' "$deepwriterOc/stack.json" >/dev/null
-              # The deepseek model brings the OpenCode ACP service contract.
+              jq -e '.stack | index("opencode")' "$deepwriterOc/stack.json" >/dev/null
+              # The stacked OpenCode layer brings the ACP service contract.
               jq -e '.mode == "service"' "$deepwriterOc/harness.json" >/dev/null
-              jq -e '.privileged == true' "$deepwriterOc/harness.json" >/dev/null
-              jq -e '.services.opencode.command == ["bash","./harness/opencode/acp.sh"]' \
-                "$deepwriterOc/services.json" >/dev/null
-              jq -e '.services.opencode.env.OPENCODE_ACP_LISTEN == "127.0.0.1:4096"' \
-                "$deepwriterOc/services.json" >/dev/null
-              jq -e '.services.opencode.ready == {"tcp":"127.0.0.1:4096","timeoutMs":60000}' \
-                "$deepwriterOc/services.json" >/dev/null
-              jq -e '.services.opencode.work == {"kind":"acp"}' "$deepwriterOc/services.json" >/dev/null
-              jq -e '.services.opencode.privileged == true' "$deepwriterOc/services.json" >/dev/null
               test -f "$deepwriterOc/harness/opencode/acp.sh"
               [ ! -e "$deepwriterOc/harness/opencode/run.sh" ]
               jq -e '.privileged | index("service:opencode")' "$deepwriterOc/secretGuard.json" >/dev/null
@@ -523,18 +514,8 @@
               [ -f "$slackAgent/.opencode/plugins/kit-tools.ts" ]
               grep -q '"slack-send-message"' "$slackAgent/.opencode/plugins/kit-tools.ts"
               jq -e '.mcpServers == {}' "$slackAgent/mcp.json" >/dev/null
-              # A mention reaches the OpenCode ACP service: the harness emits a
-              # warm service contract because the stack carries the deepseek model.
+              # A mention reaches the stacked OpenCode ACP session service.
               jq -e '.mode == "service"' "$slackAgent/harness.json" >/dev/null
-              jq -e '.privileged == true' "$slackAgent/harness.json" >/dev/null
-              jq -e '.services.opencode.command == ["bash","./harness/opencode/acp.sh"]' \
-                "$slackAgent/services.json" >/dev/null
-              jq -e '.services.opencode.env.OPENCODE_ACP_LISTEN == "127.0.0.1:4096"' \
-                "$slackAgent/services.json" >/dev/null
-              jq -e '.services.opencode.ready == {"tcp":"127.0.0.1:4096","timeoutMs":60000}' \
-                "$slackAgent/services.json" >/dev/null
-              jq -e '.services.opencode.work == {"kind":"acp"}' "$slackAgent/services.json" >/dev/null
-              jq -e '.services.opencode.privileged == true' "$slackAgent/services.json" >/dev/null
               test -f "$slackAgent/harness/opencode/acp.sh"
               [ ! -e "$slackAgent/harness/opencode/run.sh" ]
               jq -e '.privileged | index("service:opencode")' "$slackAgent/secretGuard.json" >/dev/null
@@ -548,6 +529,7 @@
               test ! -e "${./layers/slackChat}/opencode.json"
               jq -e '.stack | index("slackChat")' "$slackAgent/stack.json" >/dev/null
               jq -e '.stack | index("secretGuard")' "$slackAgent/stack.json" >/dev/null
+              jq -e '.stack | index("opencode")' "$slackAgent/stack.json" >/dev/null
               jq -e '.stack | index("deepseek")' "$slackAgent/stack.json" >/dev/null
               jq -e '.stack | index("slack-triggers")' "$slackAgent/stack.json" >/dev/null
               jq -e '.stack | index("slack-mention-reactions")' "$slackAgent/stack.json" >/dev/null
@@ -575,24 +557,21 @@
             }
             ''
               set -euo pipefail
-              # Default packages include every supported harness (not an opencode-only attr).
-              # No model layer in these stacks: no runner, no service contract.
+              # OpenCode is a layer, not an always-applied harness module.
               for agent in "$devops" "$ghSkill"; do
-                jq -e '.harnesses == ["opencode","claude","flue"]' "$agent/agent.json" >/dev/null
-                [ -f "$agent/opencode.json" ]
-                [ -f "$agent/harness/opencode/opencode-kit-hooks.js" ]
+                jq -e '.harnesses == ["claude","flue"]' "$agent/agent.json" >/dev/null
+                [ ! -e "$agent/opencode.json" ]
+                [ ! -e "$agent/harness/opencode/acp.sh" ]
                 [ -f "$agent/.claude/settings.json" ]
-                # None of these stack flue or a model: both harnesses stay inert.
+                # Neither agent stacks a session service.
                 [ ! -e "$agent/harness.json" ]
                 [ ! -e "$agent/services.json" ]
                 [ ! -e "$agent/harness/opencode/run.sh" ]
                 [ ! -e "$agent/.flue" ]
-                [ -L "$agent/.config/opencode/skills" ] || [ -d "$agent/.config/opencode/skills" ]
-                [ -L "$agent/.agents/skills" ] || [ -d "$agent/.agents/skills" ]
                 [ -L "$agent/.claude/skills" ] || [ -d "$agent/.claude/skills" ]
               done
-              # A model layer brings the OpenCode ACP service contract.
-              jq -e '.harnesses == ["opencode","claude","flue"]' "$deepwriter/agent.json" >/dev/null
+              # Deepwriter explicitly stacks the OpenCode ACP service layer.
+              jq -e '.harnesses == ["claude","flue"]' "$deepwriter/agent.json" >/dev/null
               jq -e '.mode == "service"' "$deepwriter/harness.json" >/dev/null
               [ -f "$deepwriter/services.json" ]
               [ -f "$deepwriter/harness/opencode/acp.sh" ]
@@ -662,9 +641,8 @@
               touch "$out"
             '';
 
-          # Harness write order is load-bearing: opencode emits the run-mode
-          # runner, flue is applied last and overwrites harness.json, so a stack
-          # with both flue and a model stays service mode.
+          # DeepSeek is only a model provider. Without the OpenCode layer,
+          # Flue is the sole session service.
           flue-model-harness-order = pkgs.runCommand "check-flue-model-harness-order"
             {
               agent = eng.materializeAgent {
@@ -683,36 +661,7 @@
               set -euo pipefail
               jq -e '.mode == "service"' "$agent/harness.json" >/dev/null
               [ -f "$agent/services.json" ]
-              # The opencode module still materializes its helper; only the
-              # harness.json service contract wins.
-              [ -f "$agent/harness/opencode/acp.sh" ]
-              touch "$out"
-            '';
-
-          # The materialized ACP helper against a stub opencode CLI: argv
-          # mapping and OPENCODE_ACP_LISTEN splitting.
-          opencode-acp-helper = pkgs.runCommand "check-opencode-acp-helper"
-            {
-              helper = ./modules/harness/opencode-acp.sh;
-              nativeBuildInputs = [ pkgs.bash pkgs.coreutils ];
-            }
-            ''
-              set -euo pipefail
-              work="''${TMPDIR:-$(pwd)}/helper"
-              stubdir="$work/stub"
-              mkdir -p "$stubdir"
-
-              cat > "$stubdir/opencode" <<'STUB'
-              #!${pkgs.bash}/bin/bash
-              # Stub of the pinned opencode records the argv the helper execs into.
-              printf '%s\n' "$*" >> "$STUB_ARGV_LOG"
-              STUB
-              chmod +x "$stubdir/opencode"
-              export PATH="$stubdir:$PATH"
-
-              export OPENCODE_ACP_LISTEN=127.0.0.1:4096
-              STUB_ARGV_LOG="$work/argv" bash "$helper" >"$work/out" 2>/dev/null
-              grep -q -- 'acp --cwd /home/agent/workdir --hostname 127.0.0.1 --port 4096' "$work/argv"
+              [ ! -e "$agent/harness/opencode/acp.sh" ]
               touch "$out"
             '';
 

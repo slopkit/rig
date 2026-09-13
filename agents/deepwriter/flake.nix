@@ -19,6 +19,7 @@
         (import ../../layers/git/default.nix)
         (import ../../layers/git-ssh/default.nix)
         (import ../../layers/unslop/default.nix)
+        (import ../../layers/opencode/default.nix)
         (import ../../layers/deepseek/default.nix)
       ];
       agentModule = import ./default.nix;
@@ -35,7 +36,7 @@
       kitAgent = {
         name = "deepwriter";
         description = "OpenCode + DeepSeek + pstack unslop + git/SSH secrets.";
-        stack = [ "secretGuard" "shell" "git" "git-ssh" "unslop" "deepseek" ];
+        stack = [ "secretGuard" "shell" "git" "git-ssh" "unslop" "opencode" "deepseek" ];
       };
 
       lib = { inherit materialize sessionRoot; };

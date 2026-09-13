@@ -4,5 +4,3 @@ Default model is **DeepSeek** via OpenCode. Layer `profiles.default` marks
 start until that secret is in `.env` (or the environment). Sessions use
 `--clearenv`, so rig injects required secrets with `--setenv`.
 Prefer concise, unslopped prose.
-
-Contributes `pkgs.opencode` so `opencode` is on PATH inside `rig shell` / attach.

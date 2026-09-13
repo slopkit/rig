@@ -181,6 +181,26 @@ let
       mcpMerged;
   };
 
+  servicesJson = builtins.toJSON {
+    services = lib.mapAttrs
+      (name: s:
+        {
+          inherit (s) command env;
+          privileged = lib.elem "service:${name}" (agent.secretGuard.privileged or [ ]);
+        }
+        // lib.optionalAttrs (s.ready != null) { ready = s.ready; }
+        // lib.optionalAttrs (s.work != null) {
+          work =
+            if s.work.kind == "http" then { kind = "http"; url = s.work.url; }
+            else { kind = "acp"; };
+        }
+      )
+      agent.services;
+  } + "\n";
+
+  hasWork = lib.any (s: s.work != null) (lib.attrValues agent.services);
+  harnessJson = builtins.toJSON { mode = "service"; } + "\n";
+
   sandboxJson = builtins.toJSON sandbox;
   enforceJson = builtins.toJSON {
     mode = "default-deny";
@@ -232,18 +252,6 @@ let
       ''
     )
     agent.triggers;
-
-  # Native harness tools. Attr key is the tool name (filename = name), and
-  # `source` stays a path so this `cp` keeps store-path context.
-  toolCopies = lib.concatMapStrings
-    (name:
-      let t = agent.tools.${name};
-      in ''
-        mkdir -p "$out/.opencode/tools"
-        cp -a "${t.source}" "$out/.opencode/tools/${name}.ts"
-      ''
-    )
-    (lib.attrNames (agent.tools or { }));
 
   escapeToml = s: lib.replaceStrings [ "\\" "\"" ] [ "\\\\" "\\\"" ] s;
 
@@ -370,6 +378,17 @@ let
         h.skillLinks
     )
     appliedHarnesses;
+
+  layerSkillLinks = lib.concatMapStrings
+    (layer:
+      lib.concatMapStrings
+        (dest: ''
+          mkdir -p "$out/$(dirname ${lib.escapeShellArg dest})"
+          ln -sfn ${lib.escapeShellArg (harnessLib.skillLinkTarget dest)} "$out/"${lib.escapeShellArg dest}
+        '')
+        layer.skillLinks
+    )
+    stackLayers;
 in
 pkgs.runCommand "kit-agent-${name}"
 {
@@ -383,11 +402,17 @@ pkgs.runCommand "kit-agent-${name}"
     ${lib.concatStringsSep "\n" skillCopies}
     ${secretCopies}
     ${fileWrites}
+    ${lib.optionalString (agent.services != { }) ''
+      printf '%s\n' ${lib.escapeShellArg servicesJson} > "$out/services.json"
+    ''}
+    ${lib.optionalString hasWork ''
+      printf '%s\n' ${lib.escapeShellArg harnessJson} > "$out/harness.json"
+    ''}
     ${harnessFileWrites}
     ${harnessSkillLinks}
+    ${layerSkillLinks}
     ${triggerPromptCopies}
     ${triggerHandlerCopies}
-    ${toolCopies}
 
     printf '%s\n' ${lib.escapeShellArg mcpJson} > "$out/mcp.json"
     printf '%s\n' ${lib.escapeShellArg sandboxJson} > "$out/sandbox.json"
