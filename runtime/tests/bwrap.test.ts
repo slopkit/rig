@@ -110,6 +110,18 @@ describe("bwrapEnterArgs", () => {
     restore("TERM", previousTerm);
   });
 
+  test("resolves ./ command paths against the session home", () => {
+    const argv = bwrapEnterArgs({
+      ...session,
+      command: ["bash", "./harness/opencode/acp.sh"],
+    });
+    expect(argv.slice(-2)).toEqual([
+      "bash",
+      "/home/agent/harness/opencode/acp.sh",
+    ]);
+    expect(argv).not.toContain("./harness/opencode/acp.sh");
+  });
+
   test("overlays host resolver files and points TLS at the session CA bundle", () => {
     const argv = bwrapEnterArgs(session);
     expect(argv).toEqual(expect.arrayContaining(hostResolverBinds()));

@@ -157,10 +157,13 @@ export function bwrapEnterArgs(opts: {
   const bwrap = resolveBwrap();
   const clearEnv = (opts.clearEnv ?? true) && !bwrapKeepHostEnv();
   const overlay = hostCommandOverlay(opts.command, opts.rootStorePath);
-  const command =
+  const command = (
     overlay.length === 3
       ? [overlay[1], ...opts.command.slice(1)]
-      : opts.command;
+      : opts.command
+  ).map((part) =>
+    part.startsWith("./") ? `${GUEST_HOME}/${part.slice(2)}` : part,
+  );
 
   return [
     bwrap,
