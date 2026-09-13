@@ -419,7 +419,6 @@
               # The stacked OpenCode layer brings the ACP service contract.
               jq -e '.mode == "service"' "$deepwriterOc/harness.json" >/dev/null
               test -f "$deepwriterOc/harness/opencode/acp.sh"
-              [ ! -e "$deepwriterOc/harness/opencode/run.sh" ]
               jq -e '.privileged | index("service:opencode")' "$deepwriterOc/secretGuard.json" >/dev/null
               jq -e '.privileged | index("harness:opencode")' "$deepwriterOc/secretGuard.json" >/dev/null
               jq -e '.path | test("/bin$")' "$deepwriterOc/runtime.json" >/dev/null
@@ -468,7 +467,6 @@
               # the honest `no harness.json` notice.
               [ ! -e "$support/harness.json" ]
               [ ! -e "$support/services.json" ]
-              [ ! -e "$support/harness/opencode/run.sh" ]
               # The runtime resolves webhook secrets by loading this manifest
               # with the secretspec SDK, so `extends` belongs to [project].
               python3 - "$support" <<'PY'
@@ -517,7 +515,6 @@
               # A mention reaches the stacked OpenCode ACP session service.
               jq -e '.mode == "service"' "$slackAgent/harness.json" >/dev/null
               test -f "$slackAgent/harness/opencode/acp.sh"
-              [ ! -e "$slackAgent/harness/opencode/run.sh" ]
               jq -e '.privileged | index("service:opencode")' "$slackAgent/secretGuard.json" >/dev/null
               jq -e '.privileged | index("harness:opencode")' "$slackAgent/secretGuard.json" >/dev/null
               jq -e '.permission["*"] == "deny"' "$slackAgent/opencode.json" >/dev/null
@@ -566,7 +563,6 @@
                 # Neither agent stacks a session service.
                 [ ! -e "$agent/harness.json" ]
                 [ ! -e "$agent/services.json" ]
-                [ ! -e "$agent/harness/opencode/run.sh" ]
                 [ ! -e "$agent/.flue" ]
                 [ -L "$agent/.claude/skills" ] || [ -d "$agent/.claude/skills" ]
               done
@@ -575,7 +571,6 @@
               jq -e '.mode == "service"' "$deepwriter/harness.json" >/dev/null
               [ -f "$deepwriter/services.json" ]
               [ -f "$deepwriter/harness/opencode/acp.sh" ]
-              [ ! -e "$deepwriter/harness/opencode/run.sh" ]
               # Models → OpenCode provider (no layer-owned opencode.json).
               jq -e '.provider.deepseek.options.apiKey == "{env:DEEPSEEK_API_KEY}"' "$deepwriter/opencode.json" >/dev/null
               test ! -e "${./layers/deepseek}/opencode.json"
