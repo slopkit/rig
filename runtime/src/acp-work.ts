@@ -112,6 +112,7 @@ export async function connectAcpWork(
               : { outcome: "cancelled" },
           },
         });
+        permissionIds.delete(message.id);
         return;
       }
       if (message.id != null) {
@@ -156,9 +157,12 @@ export async function connectAcpWork(
   };
   void readLoop();
 
-  const request = (method: string, params: unknown): Promise<RpcMessage> => {
+  const request = (method: string, params: unknown): {
+    id: number;
+    promise: Promise<RpcMessage>;
+  } => {
     const id = nextId++;
-    return new Promise((resolve, reject) => {
+    const promise = new Promise<RpcMessage>((resolve, reject) => {
       if (readerError) {
         reject(readerError);
         return;
@@ -166,15 +170,23 @@ export async function connectAcpWork(
       pending.set(id, { resolve, reject });
       send({ jsonrpc: "2.0", id, method, params });
     });
+    return { id, promise };
   };
 
-  const withTimeout = async <T>(promise: Promise<T>, timeoutMs: number): Promise<T> => {
+  const withTimeout = async <T>(
+    promise: Promise<T>,
+    timeoutMs: number,
+    onTimeout: () => void,
+  ): Promise<T> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
         promise,
         new Promise<T>((_, reject) => {
-          timer = setTimeout(() => reject(new Error("ACP request timeout")), timeoutMs);
+          timer = setTimeout(() => {
+            onTimeout();
+            reject(new Error("ACP request timeout"));
+          }, timeoutMs);
         }),
       ]);
     } finally {
@@ -182,24 +194,44 @@ export async function connectAcpWork(
     }
   };
 
-  const initialize = await withTimeout(
-    request("initialize", {
+  const shutdown = (): void => {
+    if (closed) return;
+    closed = true;
+    for (const request of pending.values()) request.reject(new Error("ACP client closed"));
+    pending.clear();
+    io.stdin.end?.();
+  };
+
+  try {
+    const initializeRequest = request("initialize", {
       protocolVersion: 1,
       clientInfo: { name: "rig-runtime" },
-    }),
-    opts?.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
-  );
-  if (initialize.error || initialize.result?.protocolVersion !== 1) {
-    throw new Error(initialize.error?.message ?? "ACP initialize failed");
+    });
+    const initialize = await withTimeout(
+      initializeRequest.promise,
+      opts?.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
+      () => pending.delete(initializeRequest.id),
+    );
+    if (initialize.error || initialize.result?.protocolVersion !== 1) {
+      throw new Error(initialize.error?.message ?? "ACP initialize failed");
+    }
+    const sessionRequest = request("session/new", {
+      cwd: "/home/agent/workdir",
+      mcpServers: [],
+    });
+    const created = await withTimeout(
+      sessionRequest.promise,
+      opts?.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
+      () => pending.delete(sessionRequest.id),
+    );
+    if (created.error || typeof created.result?.sessionId !== "string") {
+      throw new Error(created.error?.message ?? "ACP session/new failed");
+    }
+    sessionId = created.result.sessionId;
+  } catch (error) {
+    shutdown();
+    throw error;
   }
-  const created = await withTimeout(
-    request("session/new", { cwd: "/home/agent/workdir", mcpServers: [] }),
-    opts?.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS,
-  );
-  if (created.error || typeof created.result?.sessionId !== "string") {
-    throw new Error(created.error?.message ?? "ACP session/new failed");
-  }
-  sessionId = created.result.sessionId;
 
   return {
     get sessionId() {
@@ -273,10 +305,7 @@ export async function connectAcpWork(
       }
     },
     close() {
-      closed = true;
-      for (const request of pending.values()) request.reject(new Error("ACP client closed"));
-      pending.clear();
-      io.stdin.end?.();
+      shutdown();
     },
   };
 }

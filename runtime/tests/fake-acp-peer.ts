@@ -16,6 +16,8 @@ type FakeOptions = {
     respond: (message: JsonRpcMessage) => void,
   ) => void;
   hangPrompt?: boolean;
+  hangInitialize?: boolean;
+  promptResult?: unknown;
 };
 
 export function fakeAcpPeer(options: FakeOptions = {}) {
@@ -27,8 +29,10 @@ export function fakeAcpPeer(options: FakeOptions = {}) {
   const clientWriter = clientToAgent.writable.getWriter();
   const methods: string[] = [];
   const errors: JsonRpcMessage[] = [];
+  const permissionResults: JsonRpcMessage[] = [];
   let permissionOutcome: unknown;
   let promptId: number | string | null | undefined;
+  let ended = false;
 
   const send = (message: JsonRpcMessage) => {
     void peerWriter.write(encoder.encode(`${JSON.stringify(message)}\n`));
@@ -59,24 +63,32 @@ export function fakeAcpPeer(options: FakeOptions = {}) {
           if ("clientCapabilities" in message.params) {
             throw new Error("initialize must omit clientCapabilities");
           }
-          send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1 } });
+          if (!options.hangInitialize) {
+            send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1 } });
+          }
         } else if (message.method === "session/new" && message.id !== undefined) {
           expectParams(message.params, { cwd: "/home/agent/workdir", mcpServers: [] });
           send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "ses_test" } });
         } else if (message.method === "session/prompt" && message.id !== undefined) {
           promptId = message.id;
+          options.onPrompt?.(send, respond);
           if (!options.hangPrompt) {
-            options.onPrompt?.(send, respond);
+            const promptResult = options.promptResult ?? { stopReason: "end_turn" };
             send({
               jsonrpc: "2.0",
               id: message.id,
-              result: { stopReason: "end_turn" },
+              ...(promptResult &&
+              typeof promptResult === "object" &&
+              "error" in promptResult
+                ? { error: (promptResult as { error: unknown }).error }
+                : { result: promptResult }),
             });
           }
         } else if (message.method === "session/cancel") {
           // Notification, intentionally no response.
         } else if (message.result?.outcome) {
           permissionOutcome = message.result;
+          permissionResults.push(message);
         }
       }
     }
@@ -89,6 +101,7 @@ export function fakeAcpPeer(options: FakeOptions = {}) {
           void clientWriter.write(data);
         },
         end() {
+          ended = true;
           void clientWriter.close();
         },
       },
@@ -96,11 +109,15 @@ export function fakeAcpPeer(options: FakeOptions = {}) {
     } satisfies AcpWorkIo,
     methods,
     errors,
+    permissionResults,
     get permissionOutcome() {
       return permissionOutcome;
     },
     get promptId() {
       return promptId;
+    },
+    get ended() {
+      return ended;
     },
   };
 }

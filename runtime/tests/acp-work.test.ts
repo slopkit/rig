@@ -106,6 +106,65 @@ test("unknown agent method is method-not-found", async () => {
   client.close();
 });
 
+test("non-end-turn prompt result returns an error", async () => {
+  const peer = fakeAcpPeer({ promptResult: { stopReason: "cancelled" } });
+  const client = await connectAcpWork(peer.clientIo);
+  const result = await client.prompt("cancel");
+  expect(result).toMatchObject({ code: 1, stopReason: "error", streamedUpdates: true });
+  client.close();
+});
+
+test("prompt JSON-RPC error returns an error", async () => {
+  const peer = fakeAcpPeer({
+    promptResult: {
+      error: { code: -32000, message: "agent failed" },
+    },
+  });
+  const client = await connectAcpWork(peer.clientIo);
+  const result = await client.prompt("fail");
+  expect(result).toMatchObject({
+    code: 1,
+    stopReason: "error",
+    output: "agent failed",
+  });
+  client.close();
+});
+
+test("missing prompt result returns an error", async () => {
+  const peer = fakeAcpPeer({ promptResult: {} });
+  const client = await connectAcpWork(peer.clientIo);
+  const result = await client.prompt("missing");
+  expect(result).toMatchObject({ code: 1, stopReason: "error" });
+  client.close();
+});
+
+test("timeout cancels only unanswered permission requests", async () => {
+  const peer = fakeAcpPeer({
+    hangPrompt: true,
+    onPrompt: (send) => {
+      send({
+        jsonrpc: "2.0",
+        id: 42,
+        method: "session/request_permission",
+        params: {
+          sessionId: "ses_test",
+          options: [{ optionId: "allow-once", kind: "allow_once" }],
+        },
+      });
+    },
+  });
+  const client = await connectAcpWork(peer.clientIo);
+  const result = await client.prompt("slow", { timeoutMs: 30 });
+  expect(result.stopReason).toBe("error");
+  expect(peer.permissionResults).toHaveLength(1);
+  expect(peer.permissionResults[0]).toMatchObject({
+    id: 42,
+    result: { outcome: { outcome: "selected", optionId: "allow-once" } },
+  });
+  expect(peer.methods).toContain("session/cancel");
+  client.close();
+});
+
 test("timeout sends session/cancel and returns error", async () => {
   const peer = fakeAcpPeer({ hangPrompt: true });
   const client = await connectAcpWork(peer.clientIo);
@@ -113,4 +172,12 @@ test("timeout sends session/cancel and returns error", async () => {
   expect(result.stopReason).toBe("error");
   expect(peer.methods).toContain("session/cancel");
   client.close();
+});
+
+test("handshake timeout closes stdin", async () => {
+  const peer = fakeAcpPeer({ hangInitialize: true });
+  await expect(
+    connectAcpWork(peer.clientIo, { handshakeTimeoutMs: 10 }),
+  ).rejects.toThrow("ACP request timeout");
+  expect(peer.ended).toBe(true);
 });
