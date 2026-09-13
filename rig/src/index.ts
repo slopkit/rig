@@ -85,6 +85,7 @@ Usage:
                                Save a runtime and make it current (kept in runtimes.json)
   rig runtime switch [name]    Switch the current runtime; no name opens a TUI picker
   rig runtime list              List saved runtimes (* = current)
+  rig update                   Download and run the latest install.sh
   rig version                  Print release version, build date, and commit
   rig --version | -V           Same as rig version
   rig <cmd> --help              Per-command help
@@ -560,6 +561,13 @@ async function main(): Promise<void> {
       for (const path of removed) {
         console.log(`removed ${path}`);
       }
+      break;
+    }
+    case "update": {
+      cliArgs(args, {});
+      const { runInstallerUpdate } = await import("./lib/update.ts");
+      const code = await runInstallerUpdate();
+      if (code !== 0) process.exit(code);
       break;
     }
     case "version": {

@@ -26,6 +26,7 @@ const UNKNOWN_FLAG_CASES = [
   ["card", "serve", "--dry-run"],
   ["inspect", "base", "--dry-run"],
   ["version", "--dry-run"],
+  ["update", "--dry-run"],
   ["pull", "base@latest", "--dry-run"],
 ];
 

@@ -119,6 +119,12 @@ rig -V
 
 Print release version, build date, and commit.
 `,
+  update: `rig update
+
+Download https://rig.slopkit.dev/install.sh and run it with bash.
+Same path as first install: latest published CLI binary, NixOS FHS
+wrap, nix-portable only if missing.
+`,
 };
 
 export function commandHelp(cmd: string): string | undefined {
