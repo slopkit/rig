@@ -118,9 +118,9 @@ export async function spawnHandler(
     }
     const exitCode = await proc.exited;
     await Promise.all(pumps);
-    if (!timedOut && exitCode !== 0) {
+    if (!timedOut) {
       const msg = `[rig-runtime] trigger handler '${opts.handlerRelPath}' exited with code ${exitCode}`;
-      log(msg);
+      if (exitCode !== 0) log(msg);
       appendTrigger(sink, `${msg}\n`);
     }
     return { exitCode, timedOut };

@@ -209,6 +209,7 @@ let
       inherit (t) name provider kind;
       prompt = if t.prompt == null then null else "triggers/prompts/${t.name}.md";
       handler = if t.handler == null then null else "triggers/handlers/${t.name}.ts";
+      session = t.session;
     }) agent.triggers;
   };
 

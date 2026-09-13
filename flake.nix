@@ -439,6 +439,8 @@
               [[ "$eyesHandler" == triggers/handlers/eyes.ts ]]
               [[ "$mentionPrompt" == triggers/prompts/mention.md ]]
               grep -q '{{payload.event.channel}}' "$support/$mentionPrompt"
+              jq -e '.triggers[] | select(.name=="eyes") | .session == "{{payload.team_id}}-{{payload.event.channel}}"' "$support/triggers.json" >/dev/null
+              jq -e '.triggers[] | select(.name=="mention") | .session == "{{payload.team_id}}-{{payload.event.channel}}"' "$support/triggers.json" >/dev/null
               grep -q '{{payload.event.user}}' "$support/$mentionPrompt"
               grep -q '{{payload.event.text}}' "$support/$mentionPrompt"
               # Slack provider on the stack with the webhooks/slack route.
@@ -494,6 +496,8 @@
               [[ "$mentionPrompt" == triggers/prompts/mention.md ]]
               grep -q 'slack-send-message' "$slackAgent/$mentionPrompt"
               grep -q '{{payload.event.channel}}' "$slackAgent/$mentionPrompt"
+              jq -e '.triggers[] | select(.name=="eyes") | .session == "{{payload.team_id}}-{{payload.event.channel}}"' "$slackAgent/triggers.json" >/dev/null
+              jq -e '.triggers[] | select(.name=="mention") | .session == "{{payload.team_id}}-{{payload.event.channel}}"' "$slackAgent/triggers.json" >/dev/null
               grep -q '{{payload.event.ts}}' "$slackAgent/$mentionPrompt"
               # Reply tool is a harness tool named slack-send-message, not MCP.
               [ -f "$slackAgent/.opencode/tools/slack-send-message.ts" ]

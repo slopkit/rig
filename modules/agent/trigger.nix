@@ -24,6 +24,12 @@
       description = "TypeScript handler script (supervisor spawn, no model).";
     };
 
+    session = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Mustache session name (payload/headers/query/body). Empty/null → agent image name.";
+    };
+
     _validated = lib.mkOption {
       type = lib.types.bool;
       internal = true;

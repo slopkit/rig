@@ -19,7 +19,10 @@ import {
   deliverTriggerPrompts,
   promptSessionTarget,
   resolveTriggerSession,
+  selectMatchingTriggers,
   selectPromptTriggers,
+  sessionTemplateOf,
+  needsTriggerSession,
 } from "../triggers/prompt.ts";
 import { kitDataDir } from "../session-fs.ts";
 import { storeRootDir } from "../image-outputs.ts";
@@ -160,24 +163,29 @@ export function webhookRoutes(deps: RuntimeDeps) {
         logs: deps.logs,
       };
 
-      // Resolve the prompt target before the handler fan-out, so handler IO can
-      // be teed onto the session the webhook targets (including when the prompt
-      // path answers 409). A request with no matching prompt trigger resolves no
-      // session — never create one just to hold handler logs.
-      const promptTargets = selectPromptTriggers({
+      // Resolve the session before the handler fan-out, so handler IO can be
+      // teed onto it (including when the prompt path answers 409). A matching
+      // trigger with `prompt` or `session` upserts; handler-only without
+      // `session` still creates none.
+      const selection = {
         triggers: triggersFile.triggers,
         providerId: provider.id,
         matchedKindNames,
         routeParams: match.params,
-      });
-      const resolvedSession =
-        promptTargets.length > 0
-          ? await resolveTriggerSession({
+      };
+      const matching = selectMatchingTriggers(selection);
+      const promptTargets = selectPromptTriggers(selection);
+      const resolvedSession = needsTriggerSession(matching)
+        ? await resolveTriggerSession({
+            agent,
+            ...promptSessionTarget(
               agent,
-              ...promptSessionTarget(agent, renderCtx),
-              deps: promptDeps,
-            })
-          : undefined;
+              renderCtx,
+              sessionTemplateOf(matching),
+            ),
+            deps: promptDeps,
+          })
+        : undefined;
 
       await runMatchingHandlers({
         home,
@@ -209,11 +217,11 @@ export function webhookRoutes(deps: RuntimeDeps) {
       if (promptResult.status === 409) {
         return json(409, { error: "session is not running" });
       }
+      const sessionName =
+        promptResult.session ?? resolvedSession?.session?.name ?? undefined;
       return json(202, {
         ok: true,
-        ...(promptResult.session !== undefined
-          ? { session: promptResult.session }
-          : {}),
+        ...(sessionName !== undefined ? { session: sessionName } : {}),
       });
     }
 

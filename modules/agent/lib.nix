@@ -101,6 +101,7 @@ let
     inherit (t) provider kind;
     prompt = t.prompt;
     handler = t.handler;
+    session = t.session;
   };
 
   exportLayer = n: l: {
@@ -214,8 +215,25 @@ let
           throw "trigger '${t.name}': exactly one of prompt or handler must be set"
         else t;
       validated = map validate collected;
+      sessionOf = t:
+        if (t.session or null) == null || t.session == "" then null else t.session;
+      _sessionAgree = lib.foldl'
+        (acc: t:
+          let
+            key = "${t.provider}:${t.kind}";
+            s = sessionOf t;
+            prev = acc.${key} or null;
+          in
+          if s == null then acc
+          else if prev == null then acc // { ${key} = s; }
+          else if prev != s then
+            throw "trigger session templates disagree for ${key}: ${prev} vs ${s}"
+          else acc
+        )
+        { }
+        validated;
     in
-    builtins.deepSeq validated validated;
+    builtins.deepSeq [ validated _sessionAgree ] validated;
 
   # Later stack entries win on the same tool name (same rule as skills).
   # Names must be OpenAI/DeepSeek function names: letters, digits, `_`, `-`.

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createHmac } from "node:crypto";
 import { createRuntimeApp } from "../src/app.ts";
 import { SessionStore } from "../src/sessions.ts";
+import { canonicalTriggerSessionName } from "../src/triggers/prompt.ts";
 import { createTestNixBackend } from "./test-backends.ts";
 import type { SessionRecord } from "../src/backends/types.ts";
 import type { HarnessRunResult } from "../src/harness-runner.ts";
@@ -289,6 +290,185 @@ describe("webhook prompt delivery", () => {
     expect(session?.workdir?.kind === "host" && session.workdir.path).toBe(hostDir);
     await waitPrompts(prompts, 1);
     expect(prompts[0]!.prompt).toBe("go yes");
+  });
+
+  test("without ?session a failed default name prompts the live sibling", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-p-"));
+    writeFixtureHome(home, [slackProvider], [
+      {
+        name: "mention",
+        provider: "slack",
+        kind: "app_mention",
+        prompt: "triggers/prompts/mention.md",
+      },
+    ]);
+    writePrompt(home, "triggers/prompts/mention.md", "hi {{payload.event.user}}");
+    const { app, store, prompts } = newApp(home);
+    const dead = await store.create({
+      name: "support",
+      agent: "support",
+      backend: "nix",
+    });
+    await store.stop(dead.id);
+    const live = await store.create({
+      name: "support-charlie",
+      agent: "https://repo.slopkit.dev/agents/support@latest",
+      backend: "nix",
+    });
+    expect(live.status).toBe("running");
+    const body = JSON.stringify({
+      event: { type: "app_mention", user: "U9" },
+      event_id: "evt-live-sib",
+    });
+    const res = await postSlack(app, body);
+    expect(res.status).toBe(202);
+    const json = await res.json();
+    expect(json.session).toBe("support-charlie");
+    await waitPrompts(prompts, 1);
+    expect(prompts[0]!.session).toBe("support-charlie");
+    expect(prompts[0]!.prompt).toBe("hi U9");
+  });
+
+  test("without ?session a dead default name creates a new session when none are live", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-p-"));
+    writeFixtureHome(home, [slackProvider], [
+      {
+        name: "mention",
+        provider: "slack",
+        kind: "app_mention",
+        prompt: "triggers/prompts/mention.md",
+      },
+    ]);
+    writePrompt(home, "triggers/prompts/mention.md", "hi");
+    const { app, store, prompts } = newApp(home);
+    const dead = await store.create({
+      name: "support",
+      agent: "support",
+      backend: "nix",
+    });
+    await store.stop(dead.id);
+    const body = JSON.stringify({
+      event: { type: "app_mention" },
+      event_id: "evt-new-after-dead",
+    });
+    const res = await postSlack(app, body);
+    expect(res.status).toBe(202);
+    const json = await res.json();
+    expect(json.session).toBe("support-alpha");
+    await waitPrompts(prompts, 1);
+    expect(prompts[0]!.session).toBe("support-alpha");
+    expect(store.getByName("support")?.status).toBe("stopped");
+  });
+
+  test("canonicalTriggerSessionName prefixes the agent leaf", () => {
+    expect(
+      canonicalTriggerSessionName(
+        "support",
+        {
+          payload: { team_id: "T1", event: { channel: "C1" } },
+          headers: {},
+          query: new URLSearchParams(),
+          body: "",
+        },
+        "{{payload.team_id}}-{{payload.event.channel}}",
+      ),
+    ).toBe("support-T1-C1");
+  });
+
+  const channelMention = {
+    name: "mention",
+    provider: "slack",
+    kind: "app_mention",
+    prompt: "triggers/prompts/mention.md",
+    session: "{{payload.team_id}}-{{payload.event.channel}}",
+  };
+
+  test("session template creates and reuses a workspace+channel session", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-ch-"));
+    writeFixtureHome(home, [slackProvider], [channelMention]);
+    writePrompt(home, "triggers/prompts/mention.md", "hi {{payload.event.channel}}");
+    const { app, store, prompts } = newApp(home);
+    const body1 = JSON.stringify({
+      team_id: "T1",
+      event: { type: "app_mention", channel: "C1" },
+      event_id: "evt-ch-1",
+    });
+    const first = await postSlack(app, body1);
+    expect(first.status).toBe(202);
+    expect((await first.json()).session).toBe("support-T1-C1");
+    const body2 = JSON.stringify({
+      team_id: "T1",
+      event: { type: "app_mention", channel: "C1" },
+      event_id: "evt-ch-2",
+    });
+    const second = await postSlack(app, body2);
+    expect(second.status).toBe(202);
+    expect((await second.json()).session).toBe("support-T1-C1");
+    const body3 = JSON.stringify({
+      team_id: "T1",
+      event: { type: "app_mention", channel: "C2" },
+      event_id: "evt-ch-3",
+    });
+    const third = await postSlack(app, body3);
+    expect(third.status).toBe(202);
+    expect((await third.json()).session).toBe("support-T1-C2");
+    expect(store.list().map((s) => s.name).sort()).toEqual([
+      "support-T1-C1",
+      "support-T1-C2",
+    ]);
+    await waitPrompts(prompts, 3);
+  });
+
+  test("dead channel session reuses a live NATO sibling", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-ch-sib-"));
+    writeFixtureHome(home, [slackProvider], [channelMention]);
+    writePrompt(home, "triggers/prompts/mention.md", "hi");
+    const { app, store, prompts } = newApp(home);
+    const dead = await store.create({
+      name: "support-T1-C1",
+      agent: "support",
+      backend: "nix",
+    });
+    await store.stop(dead.id);
+    const live = await store.create({
+      name: "support-T1-C1-alpha",
+      agent: "support",
+      backend: "nix",
+    });
+    const body = JSON.stringify({
+      team_id: "T1",
+      event: { type: "app_mention", channel: "C1" },
+      event_id: "evt-ch-sib",
+    });
+    const res = await postSlack(app, body);
+    expect(res.status).toBe(202);
+    expect((await res.json()).session).toBe("support-T1-C1-alpha");
+    await waitPrompts(prompts, 1);
+    expect(prompts[0]!.session).toBe("support-T1-C1-alpha");
+    expect(live.status).toBe("running");
+  });
+
+  test("dead channel session with no sibling allocates alpha", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-ch-new-"));
+    writeFixtureHome(home, [slackProvider], [channelMention]);
+    writePrompt(home, "triggers/prompts/mention.md", "hi");
+    const { app, store, prompts } = newApp(home);
+    const dead = await store.create({
+      name: "support-T1-C1",
+      agent: "support",
+      backend: "nix",
+    });
+    await store.stop(dead.id);
+    const body = JSON.stringify({
+      team_id: "T1",
+      event: { type: "app_mention", channel: "C1" },
+      event_id: "evt-ch-new",
+    });
+    const res = await postSlack(app, body);
+    expect(res.status).toBe(202);
+    expect((await res.json()).session).toBe("support-T1-C1-alpha");
+    await waitPrompts(prompts, 1);
+    expect(prompts[0]!.session).toBe("support-T1-C1-alpha");
   });
 
   test("stopped session yields 409 and no prompt", async () => {

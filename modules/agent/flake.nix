@@ -357,6 +357,53 @@
             in
             builtins.deepSeq ev.tools ev
           );
+
+          # Two app_mention triggers with different session templates must fail eval.
+          triggersSessionConflict = builtins.tryEval (
+            let
+              ev = engine.evalKit {
+                layerModules = [
+                  ({ ... }: {
+                    agent.layers.p = {
+                      enable = true;
+                      triggerProvider = {
+                        id = "slack";
+                        auth = {
+                          env = "SLACK_SIGNING_SECRET";
+                          hmac = { header = "x-slack-signature"; };
+                        };
+                        routes = [{ path = "webhooks/slack"; }];
+                        kinds.app_mention = {
+                          match.payload."event.type" = "app_mention";
+                        };
+                      };
+                      triggers.eyes = {
+                        provider = "slack";
+                        kind = "app_mention";
+                        handler = builtins.toFile "eyes.ts" "export {}\n";
+                        session = "a";
+                      };
+                    };
+                  })
+                ];
+                agentModules = [
+                  ({ ... }: {
+                    agent.name = "conflict";
+                    agent.stack = [ "p" ];
+                    agent.layers.p.enable = true;
+                    agent.triggers.mention = {
+                      provider = "slack";
+                      kind = "app_mention";
+                      prompt = builtins.toFile "mention.md" "hi";
+                      session = "b";
+                    };
+                  })
+                ];
+                mode = "agent";
+              };
+            in
+            builtins.deepSeq ev.triggers ev
+          );
         in
         {
           eval-empty = pkgs.runCommand "kit-engine-eval-empty" { } ''
@@ -412,6 +459,8 @@
               # Handler copied as .ts even if source was .mjs.
               [[ "$eyesHandler" == triggers/handlers/eyes.ts ]]
               [[ "$mentionPrompt" == triggers/prompts/mention.md ]]
+              jq -e '.triggers[] | select(.name=="eyes") | .session == null' "$triggersCatalogMat/triggers.json" >/dev/null
+              jq -e '.triggers[] | select(.name=="mention") | .session == null' "$triggersCatalogMat/triggers.json" >/dev/null
               # evalKit export carries collected providers and triggers.
               jq -e '.triggerProviders.slack.auth.env == "SLACK_SIGNING_SECRET"' "$triggersCatalogEvalJson" >/dev/null
               jq -e '.triggers | length == 2' "$triggersCatalogEvalJson" >/dev/null
@@ -458,6 +507,15 @@
               set -euo pipefail
               ${lib.optionalString toolsIllegalName.success ''
                 echo "expected evalKit to fail on a dotted tool name" >&2
+                exit 1
+              ''}
+              touch "$out"
+            '';
+          triggers-session-conflict = pkgs.runCommand "kit-engine-triggers-session-conflict" { }
+            ''
+              set -euo pipefail
+              ${lib.optionalString triggersSessionConflict.success ''
+                echo "expected evalKit to fail on disagreeing session templates" >&2
                 exit 1
               ''}
               touch "$out"

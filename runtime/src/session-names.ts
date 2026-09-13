@@ -71,14 +71,31 @@ function* sessionNameCandidates(base: string): Generator<string> {
   }
 }
 
-export function allocateSessionName(
-  image: string,
+export function allocateFromBase(
+  base: string,
   taken: ReadonlySet<string> | Iterable<string>,
 ): string {
-  const base = imageNameBase(image);
   const used = taken instanceof Set ? taken : new Set(taken);
   for (const candidate of sessionNameCandidates(base)) {
     if (!used.has(candidate)) return candidate;
   }
   throw new Error(`could not allocate a session name for '${base}'`);
+}
+
+export function allocateSessionName(
+  image: string,
+  taken: ReadonlySet<string> | Iterable<string>,
+): string {
+  return allocateFromBase(imageNameBase(image), taken);
+}
+
+const NATO = new Set<string>(SESSION_NAME_SERIES);
+
+/** `canonical` or `canonical-alpha` / `canonical-alpha-bravo` / … */
+export function isNatoSibling(canonical: string, name: string): boolean {
+  if (name === canonical) return true;
+  const prefix = `${canonical}-`;
+  if (!name.startsWith(prefix)) return false;
+  const parts = name.slice(prefix.length).split("-");
+  return parts.length > 0 && parts.every((part) => NATO.has(part));
 }

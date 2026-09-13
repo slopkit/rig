@@ -143,7 +143,7 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
   `POST /v1/sessions { name?, agent, backend, work?: { prompt | event }, … }`
 
 - Idle policy may **suspend** (`firecracker`) or leave warm (`nix`).
-- CI **attaches** to named/id sessions. Webhook ingress **upserts** named sessions (create if missing, prompt if running/resumed, 409 if stopped/failed); they do not spawn ad-hoc runtimes outside the supervisor.
+- CI **attaches** to named/id sessions. Webhook ingress **upserts** a session from the trigger `session` Mustache (Slack: workspace + channel, prefixed with the agent leaf), else the agent image name; create if missing, prompt if running/resumed, live NATO sibling if that name is dead, 409 only when `?session=` pins a stopped/failed session. They do not spawn ad-hoc runtimes outside the supervisor.
 
 ### Session filesystem (`nix` backend)
 
@@ -330,6 +330,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 | [`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md) | Root devenv = monorepo DX only |
 | [`docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md`](./docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md) | Native skills + harness modules |
 | [`docs/superpowers/specs/2026-09-12-layer-triggers-design.md`](./docs/superpowers/specs/2026-09-12-layer-triggers-design.md) | Layer webhook triggers + trigger providers |
+| [`docs/superpowers/specs/2026-09-13-trigger-session-identity-design.md`](./docs/superpowers/specs/2026-09-13-trigger-session-identity-design.md) | Trigger `session` Mustache; Slack workspace+channel upsert |
 | `docs/superpowers/roadmap.md` | Deferred / unlocked features |
 | `docs/superpowers/research/` | Protocol, suspend, MicroVM notes |
 
@@ -344,7 +345,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - On publish, reuse `$XDG_CACHE_HOME/rig/nix-cache` and skip `nix copy` when the closure is already there; skip cache upload and card rewrite when remote `card.json` `storePath` matches `@latest` (package-less: skip when the remote card already exists); extra SHA tags only on change (`--tag-on-change` default); do not rewrite third-party entries off the repo home page.
 - Keep the harness runner harness-agnostic (no Flue-specific knowledge); `@flue` and Flue Node layout belong in the flue layer. Prefer Flue as a warm session service, agent Node packages under `/lib` with Flue-only resolve, workspace deps under workdir/`node_modules`, and no HOME→`/lib` mapping. Prefer layers to declare language/runtime deps via generic language modules so agent and workspace installs do not conflict. Layer `tools` are harness tools (not MCP); OpenCode installs `.opencode/tools/<name>.ts` (attr key is the tool name, e.g. `slack-send-message`); `disableNativeTools` denies built-in harness tools and keeps collected layer tools.
 - Prefer a dedicated `secretGuard` layer over general secrets options: the engine submodule stays `description`/`required`/`default`; the layer extends `secrets.*.secret`. Keep the privileged-process list on that layer (`harness:`/`service:`/`mcp:`); other layers and agents may change it.
-- Agents and layers can both declare triggers (many per agent or layer). Vendor layers (e.g. `slack-triggers`, GitLab, GitHub) own auth and the trigger kinds they expose; webhook endpoint shape is up to the vendor layer. Document triggers on the rig website, not in this monorepo.
+- Agents and layers can both declare triggers (many per agent or layer). Vendor layers (e.g. `slack-triggers`, GitLab, GitHub) own auth and the trigger kinds they expose; webhook endpoint shape is up to the vendor layer. Optional Mustache `session` names the upserted session (Slack: `{{payload.team_id}}-{{payload.event.channel}}`). Document triggers on the rig website, not in this monorepo.
 - Names are camelCase: Nix option keys, layer names and ids (and their `layers/<name>` directory), generated artifacts, and JS/TS identifiers. Repo file names and skill ids stay kebab-case (the Agent Skills `name:` must be lowercase and match `skills/<name>/`); layer ids that already shipped (`git-ssh`, `github-skill`, `agent-browser`) keep theirs. User-facing names are `rig` (`rig build`, not `compose` or `kit`); keep the Nix contract names (`kitLayers`, `kitAgent`, `lib.evalKit`).
 - When asked to implement something, ask which of: Keep in Cursor (this session implements, Agency skill still tracks kit work), Dispatch to Rig (open kit::spec or kit::task and hand off to remote Agency agents on production Rig), or Execute without the Agency skill (no .slopkit/ files, no kit MRs). Do not default.
 

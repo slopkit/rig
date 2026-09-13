@@ -186,19 +186,17 @@ GitLab/GitHub/Slack keep their native JSON body. Session/workdir ride on the que
 9. Every remaining matching trigger runs (fan-out). One mention can run `eyes` and enqueue the agent prompt.
 10. Return 202 `{ ok: true, session?: name }` unless step 7 already returned.
 
-### Session upsert (prompt triggers)
+### Session upsert
 
-1. Name = `?session` or the usual auto name from the agent image.
-2. If a session with that name exists: resume when suspended; 409 if stopped/failed; if a prompt is in flight, queue this prompt.
-3. If missing: create with optional workdir query, then prompt.
-4. Render the prompt file with Mustache (`payload`, `headers`, `query`, `body`). Missing paths are empty. Sections (`#` / `^`) are supported (Mustache). HTML escaping is off: `respond` bodies are JSON and mention text keeps `<`, `>` and `&`.
-5. Deliver through the existing harness path (`runSessionHarness` / ACP `session/prompt`).
+Session name, live-vs-dead lookup, and create-when-needed: [trigger session identity](./2026-09-13-trigger-session-identity-design.md). Slack uses workspace + channel, not the agent image name.
+
+Prompt files still render with Mustache (`payload`, `headers`, `query`, `body`) after the session is resolved. Missing paths are empty. Sections (`#` / `^`) are supported. HTML escaping is off. Delivery is `runSessionHarness` / ACP `session/prompt`, queued when a prompt is already in flight.
 
 ### Handlers
 
 The supervisor spawns `bun <handlerPath>` as a short-lived process. Stdin is JSON `{ headers, query, payload, body }`. Env is `PATH`, `HOME`, `TERM` plus the secretspec values for that agent — a handler does not inherit the supervisor environment. cwd is the materialized agent root. Timeout 10s. Non-zero exit is logged and does not fail sibling triggers or change the 202.
 
-Handlers do not require a session. `slack-mention-reactions` can add an eyes emoji before any session exists.
+A handler without `session` does not create a session (eyes can still react before any session exists). A handler that declares `session` upserts like a prompt trigger so Process logs have a target.
 
 ## Secrets
 

@@ -7,11 +7,12 @@
  * and the request render context.
  *
  * Session upsert:
- *   - Name = `?session` query, else the agent image name (what `session create`
- *     picks when no name is given).
- *   - Exists running / idle / creating → prompt.
- *   - Exists suspended → resume then prompt.
- *   - Exists stopped / failed → 409 (no prompt).
+ *   - Name = `?session` query, else Mustache `session` on the matching
+ *     trigger (prefixed with the agent leaf), else the agent image name.
+ *   - Live exact name or live NATO sibling → prompt.
+ *   - Suspended / idle → resume then prompt.
+ *   - `?session=` stopped / failed → 409 (no prompt).
+ *   - Unpinned dead name → live NATO sibling, or allocate from that base.
  *   - Missing → create with optional workdir query, then prompt.
  *
  * The prompt is rendered with Mustache over `{ payload, headers, query, body }`
@@ -39,7 +40,7 @@ import {
 } from "../harness-runner.ts";
 import { runtimeLog } from "../log.ts";
 import { getSessionLogStore, type SessionLogStore } from "../session-logs.ts";
-import { imageNameBase } from "../session-names.ts";
+import { allocateFromBase, imageNameBase, isNatoSibling } from "../session-names.ts";
 import { renderTemplate, type RenderContext } from "./mustache.ts";
 import type { TriggersFile } from "./catalog.ts";
 
@@ -61,12 +62,14 @@ export type PromptDeps = {
 
 /**
  * Session a webhook's prompts target, plus the workdir its create would use.
- * `session name = ?session`, else the agent image name (what `session create`
- * picks when no name is given).
+ * `session name = ?session`, else the rendered trigger `session` template
+ * (agent-prefixed), else the agent image name.
  */
 export type PromptSessionTarget = {
   sessionName: string;
   workdir?: WorkdirSpec;
+  /** True when the webhook named the session with `?session=`. */
+  pinned: boolean;
 };
 
 export type ResolvedTriggerSession = {
@@ -116,7 +119,11 @@ export async function deliverTriggerPrompts(args: {
     args.resolved ??
     (await resolveTriggerSession({
       agent: args.agent,
-      ...promptSessionTarget(args.agent, args.renderCtx),
+      ...promptSessionTarget(
+        args.agent,
+        args.renderCtx,
+        sessionTemplateOf(targets),
+      ),
       deps: args.deps,
     }));
   if (resolved.status === 409 || !resolved.session) return { status: 409 };
@@ -135,19 +142,58 @@ export async function deliverTriggerPrompts(args: {
 
 /**
  * Session name + workdir a webhook's prompt triggers target. Without
- * `?session` the name is the default `session create` would pick from the
- * image, so the documented webhook URL (no query at all) keeps talking to one
- * session instead of allocating support, support-alpha, support-bravo, … per
- * event.
+ * `?session` the name is the rendered `session` template (prefixed with the
+ * agent leaf), else the agent image name.
  */
 export function promptSessionTarget(
   agent: string,
   renderCtx: RenderContext,
+  template?: string | null,
 ): PromptSessionTarget {
+  const requested = renderCtx.query.get("session");
   return {
-    sessionName: renderCtx.query.get("session") ?? defaultSessionName(agent),
+    sessionName: requested
+      ? requested
+      : canonicalTriggerSessionName(agent, renderCtx, template),
     workdir: workdirFromQuery(renderCtx.query),
+    pinned: Boolean(requested),
   };
+}
+
+const SESSION_NAME_ILLEGAL = /[^A-Za-z0-9._-]/g;
+
+/** Unpinned session name: template → sanitize → prefix agent leaf. */
+export function canonicalTriggerSessionName(
+  agent: string,
+  renderCtx: RenderContext,
+  template?: string | null,
+): string {
+  const fallback = defaultSessionName(agent);
+  if (!template) return fallback;
+  const rendered = renderTemplate(template, renderCtx).replace(
+    SESSION_NAME_ILLEGAL,
+    "",
+  );
+  if (!rendered) return fallback;
+  if (rendered === fallback || rendered.startsWith(`${fallback}-`)) {
+    return rendered;
+  }
+  return `${fallback}-${rendered}`;
+}
+
+export function sessionTemplateOf(
+  triggers: TriggersFile["triggers"],
+): string | undefined {
+  for (const t of triggers) {
+    if (t.session) return t.session;
+  }
+  return undefined;
+}
+
+export function needsTriggerSession(
+  triggers: TriggersFile["triggers"],
+): boolean {
+  return triggers.some((t) => Boolean(t.prompt) || Boolean(t.session));
 }
 
 /**
@@ -163,75 +209,124 @@ function defaultSessionName(agent: string): string {
   }
 }
 
-export function selectPromptTriggers(
+export function selectMatchingTriggers(
   args: PromptTriggerSelection,
 ): TriggersFile["triggers"] {
   const triggerParam = args.routeParams?.trigger;
   return args.triggers.filter((t) => {
     if (t.provider !== args.providerId) return false;
     if (!args.matchedKindNames.includes(t.kind)) return false;
-    if (!t.prompt) return false;
     if (triggerParam !== undefined && t.name !== triggerParam) return false;
     return true;
   });
 }
 
+export function selectPromptTriggers(
+  args: PromptTriggerSelection,
+): TriggersFile["triggers"] {
+  return selectMatchingTriggers(args).filter((t) => Boolean(t.prompt));
+}
+
 /**
- * Upsert (create / resume / wait for settle) the session a webhook's prompts
- * target, once per request. Rejection is a 409 and never throws; the reject
- * notice lands on the session as a `trigger` frame when a record exists.
+ * Upsert (create / resume / wait for settle) the session a webhook targets,
+ * once per request. Rejection is a 409 and never throws; the reject notice
+ * lands on the session as a `trigger` frame when a record exists.
+ *
+ * `?session=` pins that name: stopped/failed stays 409. Unpinned dead names
+ * take a live NATO sibling of the canonical name, or allocate one.
  */
 export async function resolveTriggerSession(args: {
   agent: string;
   sessionName: string;
   workdir?: WorkdirSpec;
+  pinned?: boolean;
   deps: PromptDeps;
 }): Promise<ResolvedTriggerSession> {
   const { store } = args.deps;
-  const existing = store.getByName(args.sessionName);
+  const canonical = args.sessionName;
 
-  let session: SessionRecord;
-  if (existing) {
-    if (existing.status === "stopped" || existing.status === "failed") {
-      return rejectTriggerSession(
-        args.deps,
-        existing,
-        `is ${existing.status}`,
-      );
-    }
-    if (existing.status === "creating") {
-      session = await store.whenSettled(existing.id);
-    } else {
-      session = existing;
-    }
-    if (session.status === "suspended" || session.status === "idle") {
-      session = await store.resume(session.id);
-    }
-    if (session.status === "stopped" || session.status === "failed") {
-      return rejectTriggerSession(
-        args.deps,
-        session,
-        `settled to ${session.status}`,
-      );
-    }
-  } else {
-    const record = store.beginCreate({
-      name: args.sessionName,
-      image: args.agent,
-      agent: args.agent,
-      backend: "nix",
-      workdir: args.workdir,
-    });
-    session = await store.runCreate(record.id);
-    if (session.status === "failed") {
-      return rejectTriggerSession(
-        args.deps,
-        session,
-        `failed to create: ${session.error ?? ""}`,
-      );
-    }
+  if (args.pinned) {
+    const existing = store.getByName(canonical);
+    if (existing) return settleTriggerSession(existing, args.deps);
+    return createTriggerSession(args, canonical);
   }
 
+  const exact = store.getByName(canonical);
+  if (exact && !isDead(exact)) {
+    return settleTriggerSession(exact, args.deps);
+  }
+  const sibling = pickNatoLive(store, canonical);
+  if (sibling) return settleTriggerSession(sibling, args.deps);
+  const taken = store.list().map((s) => s.name).filter((n): n is string => Boolean(n));
+  return createTriggerSession(args, allocateFromBase(canonical, taken));
+}
+
+const LIVE_STATUSES = new Set(["running", "idle", "creating", "suspended"]);
+
+function isDead(session: SessionRecord): boolean {
+  return session.status === "stopped" || session.status === "failed";
+}
+
+function pickNatoLive(
+  store: SessionStore,
+  canonical: string,
+): SessionRecord | undefined {
+  const live = store
+    .list()
+    .filter(
+      (session) =>
+        LIVE_STATUSES.has(session.status) &&
+        Boolean(session.name) &&
+        isNatoSibling(canonical, session.name!),
+    );
+  live.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return live[0];
+}
+
+async function settleTriggerSession(
+  existing: SessionRecord,
+  deps: PromptDeps,
+): Promise<ResolvedTriggerSession> {
+  const { store } = deps;
+  if (existing.status === "stopped" || existing.status === "failed") {
+    return rejectTriggerSession(deps, existing, `is ${existing.status}`);
+  }
+  let session = existing;
+  if (session.status === "creating") {
+    session = await store.whenSettled(existing.id);
+  }
+  if (session.status === "suspended" || session.status === "idle") {
+    session = await store.resume(session.id);
+  }
+  if (session.status === "stopped" || session.status === "failed") {
+    return rejectTriggerSession(deps, session, `settled to ${session.status}`);
+  }
+  return { status: 202, session };
+}
+
+async function createTriggerSession(
+  args: {
+    agent: string;
+    workdir?: WorkdirSpec;
+    deps: PromptDeps;
+  },
+  name: string | undefined,
+): Promise<ResolvedTriggerSession> {
+  const record = args.deps.store.beginCreate({
+    ...(name ? { name } : {}),
+    image: args.agent,
+    agent: args.agent,
+    backend: "nix",
+    workdir: args.workdir,
+  });
+  const session = await args.deps.store.runCreate(record.id);
+  if (session.status === "failed") {
+    return rejectTriggerSession(
+      args.deps,
+      session,
+      `failed to create: ${session.error ?? ""}`,
+    );
+  }
   return { status: 202, session };
 }
 
@@ -277,6 +372,12 @@ function enqueuePrompt(
       result.updates,
       { streamedUpdates: result.streamedUpdates },
     );
+  }).catch((err) => {
+    const failed =
+      `trigger prompt failed session=${session.name ?? session.id} ` +
+      `${err instanceof Error ? err.message : String(err)}`;
+    runtimeLog(failed);
+    appendTriggerFrame(deps, session.id, `${failed}\n`);
   });
 }
 

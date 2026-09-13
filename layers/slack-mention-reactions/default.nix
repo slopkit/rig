@@ -24,6 +24,7 @@
       provider = "slack";
       kind = "app_mention";
       handler = ./eyes.ts;
+      session = "{{payload.team_id}}-{{payload.event.channel}}";
     };
   };
 }

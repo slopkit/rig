@@ -190,6 +190,43 @@ describe("webhook trigger frames", () => {
     expect(
       frames.some((f) => f.text.includes("trigger prompt enqueue")),
     ).toBe(true);
+    expect(
+      frames.some((f) =>
+        f.text.includes("trigger handler 'triggers/handlers/eyes.ts' exited with code 0"),
+      ),
+    ).toBe(true);
+  });
+
+  test("a failed default name tees handler IO onto the live sibling", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-sib-"));
+    writeFixtureHome(home, [chattyHandler, mentionPrompt]);
+    writeFile(home, "triggers/handlers/eyes.ts", handlerSource());
+    writeFile(home, "triggers/prompts/mention.md", "hi");
+    const { app, store, logs } = newApp(home);
+    const dead = await store.create({
+      name: "support",
+      agent: "support",
+      backend: "nix",
+    });
+    await store.stop(dead.id);
+    logs.clear(dead.id);
+    const live = await store.create({
+      name: "support-charlie",
+      agent: "https://repo.slopkit.dev/agents/support@latest",
+      backend: "nix",
+    });
+
+    const res = await postSlack(app, mentionBody("evt-logs-sib"));
+    expect(res.status).toBe(202);
+    const json = await res.json();
+    expect(json.session).toBe("support-charlie");
+
+    const liveFrames = triggerFrames(logs, live.id);
+    expect(liveFrames.some((f) => f.text === "handler-out\n")).toBe(true);
+    expect(
+      liveFrames.some((f) => f.text.includes("trigger prompt enqueue")),
+    ).toBe(true);
+    expect(triggerFrames(logs, dead.id)).toEqual([]);
   });
 
   test("the session exists before the handler spawns", async () => {
@@ -251,6 +288,30 @@ describe("webhook trigger frames", () => {
     expect(frames.some((f) => f.text.includes("trigger prompt rejected"))).toBe(
       true,
     );
+  });
+
+  test("handler-only with session creates the channel session and tees IO", async () => {
+    const home = mkdtempSync(join(tmpdir(), "rig-wh-eyes-sess-"));
+    writeFixtureHome(home, [
+      {
+        ...chattyHandler,
+        session: "{{payload.team_id}}-{{payload.event.channel}}",
+      },
+    ]);
+    writeFile(home, "triggers/handlers/eyes.ts", handlerSource());
+    const { app, store, logs } = newApp(home);
+    const body = JSON.stringify({
+      team_id: "T1",
+      event: { type: "app_mention", channel: "C9", text: "ping" },
+      event_id: "evt-eyes-sess",
+    });
+    const res = await postSlack(app, body);
+    expect(res.status).toBe(202);
+    expect((await res.json()).session).toBe("support-T1-C9");
+    const session = store.getByName("support-T1-C9");
+    expect(session).toBeDefined();
+    const frames = triggerFrames(logs, session!.id);
+    expect(frames.some((f) => f.text === "handler-out\n")).toBe(true);
   });
 
   test("handler-only webhooks create no session and write no frames", async () => {

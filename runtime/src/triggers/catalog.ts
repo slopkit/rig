@@ -64,6 +64,7 @@ export type TriggersFile = {
     kind: string;
     prompt?: string;
     handler?: string;
+    session?: string | null;
   }>;
 };
 

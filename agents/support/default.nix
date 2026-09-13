@@ -14,6 +14,7 @@
       provider = "slack";
       kind = "app_mention";
       prompt = ./prompts/mention.md;
+      session = "{{payload.team_id}}-{{payload.event.channel}}";
     };
   };
 }

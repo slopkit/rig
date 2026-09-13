@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  allocateFromBase,
   allocateSessionName,
   imageNameBase,
+  isNatoSibling,
   SESSION_NAME_SERIES,
 } from "../src/session-names.ts";
 
@@ -60,5 +62,25 @@ describe("allocateSessionName", () => {
     expect(allocateSessionName("unslop", ["unslop", "unslop-bravo"])).toBe(
       "unslop-alpha",
     );
+  });
+});
+
+describe("allocateFromBase", () => {
+  test("walks NATO from an already-prefixed canonical name", () => {
+    expect(allocateFromBase("support-T1-C1", ["support-T1-C1"])).toBe(
+      "support-T1-C1-alpha",
+    );
+  });
+});
+
+describe("isNatoSibling", () => {
+  test("matches the canonical name and NATO suffixes only", () => {
+    expect(isNatoSibling("support-T1-C1", "support-T1-C1")).toBe(true);
+    expect(isNatoSibling("support-T1-C1", "support-T1-C1-alpha")).toBe(true);
+    expect(isNatoSibling("support-T1-C1", "support-T1-C1-alpha-bravo")).toBe(
+      true,
+    );
+    expect(isNatoSibling("support-T1-C1", "support-T1-C2")).toBe(false);
+    expect(isNatoSibling("support-T1-C1", "support-charlie")).toBe(false);
   });
 });
