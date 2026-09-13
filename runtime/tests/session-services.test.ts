@@ -10,15 +10,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   allocateEphemeralPort,
+  getAcpWork,
+  primaryWorkService,
   readServicesJson,
   rebindService,
   serviceAddress,
   startSessionServices,
   stopSessionServices,
   waitTcpReady,
+  writeAgentStdin,
 } from "../src/session-services.ts";
 import { createSessionLogStore } from "../src/session-logs.ts";
 import type { SessionRecord } from "../src/backends/types.ts";
+import { fakeAcpPeer } from "./fake-acp-peer.ts";
 
 function makeSession(root: string, id = "sess-1"): SessionRecord {
   const homeDir = join(root, "home");
@@ -171,6 +175,34 @@ describe("session-services", () => {
     expect(rebound.work?.url).toBe("http://127.0.0.1:41234/v1/prompt");
   });
 
+  test("rebindService rewrites OPENCODE_ACP_LISTEN and ready.tcp", () => {
+    const rebound = rebindService(
+      {
+        command: ["bash", "./harness/opencode/acp.sh"],
+        env: { OPENCODE_ACP_LISTEN: "127.0.0.1:4096" },
+        ready: { tcp: "127.0.0.1:4096", timeoutMs: 60000 },
+        work: { kind: "acp" },
+      },
+      54321,
+    );
+    expect(rebound.env?.OPENCODE_ACP_LISTEN).toBe("127.0.0.1:54321");
+    expect(rebound.ready?.tcp).toBe("127.0.0.1:54321");
+    expect(rebound.work).toEqual({ kind: "acp" });
+  });
+
+  test("primaryWorkService returns acp when no http work exists", () => {
+    expect(
+      primaryWorkService({
+        services: {
+          opencode: {
+            command: ["opencode", "acp"],
+            work: { kind: "acp" },
+          },
+        },
+      })?.work,
+    ).toEqual({ kind: "acp" });
+  });
+
   test("allocateEphemeralPort returns a bindable loopback port", async () => {
     const port = await allocateEphemeralPort();
     expect(port).toBeGreaterThan(0);
@@ -293,6 +325,130 @@ describe("session-services", () => {
     }
   });
 
+  test("ACP services handshake over stdio without logging protocol frames", async () => {
+    const root = mkdtempSync(join(tmpdir(), "svc-acp-"));
+    const session = makeSession(root, "sess-acp-service");
+    const previousBwrap = process.env.KIT_BWRAP;
+    const peer = fakeAcpPeer();
+    writeFileSync(
+      join(session.fs!.homeDir, "services.json"),
+      JSON.stringify({
+        services: {
+          opencode: {
+            command: ["bash", "./harness/opencode/acp.sh"],
+            env: { OPENCODE_ACP_LISTEN: "127.0.0.1:4096" },
+            ready: { tcp: "127.0.0.1:4096", timeoutMs: 2000 },
+            work: { kind: "acp" },
+          },
+        },
+      }),
+    );
+    process.env.KIT_BWRAP = "/test/bin/bwrap";
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() =>
+        ({
+          pid: 31,
+          exited: new Promise<number>(() => {}),
+          unref: () => {},
+          stdin: peer.clientIo.stdin,
+          stdout: peer.clientIo.stdout,
+          stderr: new Response("boot\n").body,
+        }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
+    );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+    const logs = createSessionLogStore();
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { data() {}, open() {}, close() {}, error() {} },
+    });
+    try {
+      await startSessionServices(session, {
+        allocatePort: async () => server.port,
+        logs,
+      });
+      await waitUntil(() =>
+        logs.backlog(session.id, "process").some((frame) => frame.text === "boot\n")
+      );
+      expect(getAcpWork(session.id)?.sessionId).toBe("ses_test");
+      expect(peer.methods).toEqual(["initialize", "session/new"]);
+      const processText = logs
+        .backlog(session.id, "process")
+        .map((frame) => frame.text)
+        .join("");
+      expect(processText).toContain("boot\n");
+      expect(processText).not.toContain("initialize");
+      expect(processText).not.toContain("jsonrpc");
+      expect(writeAgentStdin(session.id, new TextEncoder().encode("attach"))).toBe(
+        false,
+      );
+    } finally {
+      server.stop(true);
+      await stopSessionServices(session);
+      spawn.mockRestore();
+      kill.mockRestore();
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("ACP handshake failure aborts service startup", async () => {
+    const root = mkdtempSync(join(tmpdir(), "svc-acp-fail-"));
+    const session = makeSession(root, "sess-acp-fail");
+    const previousBwrap = process.env.KIT_BWRAP;
+    writeFileSync(
+      join(session.fs!.homeDir, "services.json"),
+      JSON.stringify({
+        services: {
+          opencode: {
+            command: ["opencode", "acp"],
+            ready: { tcp: "127.0.0.1:4096", timeoutMs: 2000 },
+            work: { kind: "acp" },
+          },
+        },
+      }),
+    );
+    process.env.KIT_BWRAP = "/test/bin/bwrap";
+    const spawn = spyOn(Bun, "spawn").mockImplementation(
+      (() =>
+        ({
+          pid: 32,
+          exited: new Promise<number>(() => {}),
+          unref: () => {},
+          stdin: { write() {}, end() {} },
+          stdout: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.close();
+            },
+          }),
+          stderr: new Response("boot\n").body,
+        }) as ReturnType<typeof Bun.spawn>) as typeof Bun.spawn,
+    );
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: { data() {}, open() {}, close() {}, error() {} },
+    });
+    try {
+      await expect(
+        startSessionServices(session, {
+          allocatePort: async () => server.port,
+        }),
+      ).rejects.toThrow("ACP peer closed stdout");
+      expect(getAcpWork(session.id)).toBeUndefined();
+    } finally {
+      server.stop(true);
+      await stopSessionServices(session);
+      spawn.mockRestore();
+      kill.mockRestore();
+      if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
+      else process.env.KIT_BWRAP = previousBwrap;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("two sessions of the same agent get different ports", async () => {
     const roots = [
       mkdtempSync(join(tmpdir(), "svc-port-a-")),
@@ -349,3 +505,13 @@ describe("session-services", () => {
     }
   });
 });
+
+async function waitUntil(ready: () => boolean, timeoutMs = 1000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!ready()) {
+    if (Date.now() >= deadline) {
+      throw new Error("timed out waiting for service output");
+    }
+    await Bun.sleep(10);
+  }
+}

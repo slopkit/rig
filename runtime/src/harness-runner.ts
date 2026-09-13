@@ -5,6 +5,7 @@ import { applySecretGuard } from "./secret-guard.ts";
 import type { SessionRecord } from "./backends/types.ts";
 import { runtimeLog } from "./log.ts";
 import {
+  getAcpWork,
   primaryWorkService,
   readServicesJson,
 } from "./session-services.ts";
@@ -444,10 +445,24 @@ export async function runSessionHarness(
     const file = readServicesJson(session.fs.homeDir);
     if (!file) throw new Error("harness mode service but services.json missing");
     const svc = primaryWorkService(file);
-    if (!svc?.work || svc.work.kind !== "http") {
-      throw new Error("no http work service in services.json");
-    }
     const message = work?.prompt ?? "";
+    if (svc?.work?.kind === "acp") {
+      const client = getAcpWork(session.id);
+      if (!client) {
+        return {
+          code: 1,
+          stopReason: "error",
+          output: `no ACP work client for session ${session.id}`,
+        };
+      }
+      return await client.prompt(message, {
+        onUpdate: deps.onUpdate,
+        timeoutMs: serviceWorkTimeoutMs(),
+      });
+    }
+    if (svc?.work?.kind !== "http") {
+      throw new Error("no http or acp work service in services.json");
+    }
     runtimeLog(
       `session ${label} service work start url=${svc.work.url} ` +
         `messageBytes=${Buffer.byteLength(message, "utf8")}`,

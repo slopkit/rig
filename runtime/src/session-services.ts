@@ -1,6 +1,10 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
+import {
+  connectAcpWork,
+  type AcpWorkClient,
+} from "./acp-work.ts";
 import type { SessionRecord } from "./backends/types.ts";
 import { bwrapEnterArgs, formatBwrapSpawnHint } from "./bwrap.ts";
 import { applySecretGuard } from "./secret-guard.ts";
@@ -16,11 +20,17 @@ export type ServiceWorkHttp = {
   url: string;
 };
 
+export type ServiceWorkAcp = {
+  kind: "acp";
+};
+
+export type ServiceWork = ServiceWorkHttp | ServiceWorkAcp;
+
 export type SessionService = {
   command: string[];
   env?: Record<string, string>;
   ready?: { tcp: string; timeoutMs?: number };
-  work?: ServiceWorkHttp;
+  work?: ServiceWork;
 };
 
 export type ServicesFile = {
@@ -32,6 +42,22 @@ const stdinBySession = new Map<
   string,
   { write: (data: Uint8Array) => void }
 >();
+const acpWorkBySession = new Map<string, AcpWorkClient>();
+
+export function getAcpWork(sessionId: string): AcpWorkClient | undefined {
+  return acpWorkBySession.get(sessionId);
+}
+
+export function registerAcpWork(
+  sessionId: string,
+  client: AcpWorkClient,
+): void {
+  acpWorkBySession.set(sessionId, client);
+}
+
+export function unregisterAcpWork(sessionId: string): void {
+  acpWorkBySession.delete(sessionId);
+}
 
 export function sessionHasAgentProcess(sessionId: string): boolean {
   const pids = pidsBySession.get(sessionId);
@@ -66,7 +92,12 @@ export function primaryWorkService(
   services: ServicesFile,
 ): SessionService | null {
   for (const service of Object.values(services.services)) {
-    if (service.work?.kind === "http") return service;
+    if (
+      service.work?.kind === "http" ||
+      service.work?.kind === "acp"
+    ) {
+      return service;
+    }
   }
   return null;
 }
@@ -260,7 +291,7 @@ export async function startSessionServices(
       pids.add(child.pid);
       child.unref();
       const input = child.stdin;
-      if (input && (service.work || !stdinBySession.has(session.id))) {
+      if (input && !service.work && !stdinBySession.has(session.id)) {
         stdinBySession.set(session.id, {
           write(data) {
             input.write(data);
@@ -269,7 +300,9 @@ export async function startSessionServices(
         });
       }
       let stderrText = "";
-      void pumpProcessStream(child.stdout, session.id, "stdout", logs);
+      if (service.work?.kind !== "acp") {
+        void pumpProcessStream(child.stdout, session.id, "stdout", logs);
+      }
       void pumpProcessStream(child.stderr, session.id, "stderr", logs, (text) => {
         stderrText += text;
       });
@@ -280,6 +313,7 @@ export async function startSessionServices(
           );
         }
         pids.delete(child.pid);
+        unregisterAcpWork(session.id);
         if (pids.size === 0) stdinBySession.delete(session.id);
       });
       if (service.ready?.tcp) {
@@ -298,8 +332,20 @@ export async function startSessionServices(
           );
         }
       }
+      if (service.work?.kind === "acp") {
+        if (!child.stdin || !child.stdout) {
+          throw new Error(`ACP service '${name}' requires piped stdin and stdout`);
+        }
+        const client = await connectAcpWork({
+          stdin: child.stdin,
+          stdout: child.stdout,
+        });
+        registerAcpWork(session.id, client);
+      }
     }
   } catch (error) {
+    getAcpWork(session.id)?.close();
+    unregisterAcpWork(session.id);
     terminatePids(pids);
     pidsBySession.delete(session.id);
     stdinBySession.delete(session.id);
@@ -343,6 +389,8 @@ async function pumpProcessStream(
 export async function stopSessionServices(
   session: SessionRecord,
 ): Promise<void> {
+  getAcpWork(session.id)?.close();
+  unregisterAcpWork(session.id);
   const pids = pidsBySession.get(session.id);
   if (!pids) return;
   pidsBySession.delete(session.id);

@@ -24,6 +24,10 @@ import {
   summarizeHarnessCommand,
 } from "../src/harness-runner.ts";
 import { createSessionLogStore } from "../src/session-logs.ts";
+import {
+  registerAcpWork,
+  unregisterAcpWork,
+} from "../src/session-services.ts";
 
 describe("harness-runner", () => {
   test("agencyMrEnvFromWork maps relay event fields to CI_* vars", () => {
@@ -384,6 +388,73 @@ describe("harness-runner", () => {
       expect(seen[0]?.init?.signal).toBeInstanceOf(AbortSignal);
     } finally {
       globalThis.fetch = prevFetch;
+    }
+  });
+
+  test("runSessionHarness delivers ACP work through the session client", async () => {
+    const home = mkdtempSync(join(tmpdir(), "home-"));
+    const work = mkdtempSync(join(tmpdir(), "work-"));
+    const root = mkdtempSync(join(tmpdir(), "root-"));
+    writeFileSync(
+      join(home, "harness.json"),
+      JSON.stringify({ mode: "service" }),
+    );
+    writeFileSync(
+      join(home, "services.json"),
+      JSON.stringify({
+        services: {
+          opencode: {
+            command: ["bash", "./harness/opencode/acp.sh"],
+            work: { kind: "acp" },
+          },
+        },
+      }),
+    );
+    const session: SessionRecord = {
+      id: "sess-acp",
+      agent: "deepwriter",
+      backend: "nix",
+      status: "running",
+      createdAt: new Date().toISOString(),
+      fs: { homeDir: home, workdirHostPath: work, rootStorePath: root },
+    };
+    registerAcpWork(session.id, {
+      sessionId: "ses_test",
+      prompt: async (message, opts) => {
+        expect(message).toBe("ping");
+        opts?.onUpdate?.({
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "hmm" },
+        });
+        return {
+          code: 0,
+          stopReason: "end_turn",
+          output: "",
+          streamedUpdates: true,
+          updates: [
+            {
+              sessionUpdate: "agent_thought_chunk",
+              content: { type: "text", text: "hmm" },
+            },
+          ],
+        };
+      },
+      close: () => {},
+    });
+    const seen: unknown[] = [];
+    try {
+      const result = await runSessionHarness(
+        session,
+        { prompt: "ping" },
+        { onUpdate: (update) => seen.push(update) },
+      );
+      expect(result.streamedUpdates).toBe(true);
+      expect(result.stopReason).toBe("end_turn");
+      expect(seen[0]).toMatchObject({
+        sessionUpdate: "agent_thought_chunk",
+      });
+    } finally {
+      unregisterAcpWork(session.id);
     }
   });
 
