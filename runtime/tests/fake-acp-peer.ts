@@ -1,0 +1,114 @@
+import type { AcpWorkIo } from "../src/acp-work.ts";
+import { expect } from "bun:test";
+
+type JsonRpcMessage = {
+  jsonrpc: "2.0";
+  id?: number | string | null;
+  method?: string;
+  params?: any;
+  result?: any;
+  error?: any;
+};
+
+type FakeOptions = {
+  onPrompt?: (
+    send: (message: JsonRpcMessage) => void,
+    respond: (message: JsonRpcMessage) => void,
+  ) => void;
+  hangPrompt?: boolean;
+};
+
+export function fakeAcpPeer(options: FakeOptions = {}) {
+  const clientToAgent = new TransformStream<Uint8Array, Uint8Array>();
+  const agentToClient = new TransformStream<Uint8Array, Uint8Array>();
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const peerWriter = agentToClient.writable.getWriter();
+  const clientWriter = clientToAgent.writable.getWriter();
+  const methods: string[] = [];
+  const errors: JsonRpcMessage[] = [];
+  let permissionOutcome: unknown;
+  let promptId: number | string | null | undefined;
+
+  const send = (message: JsonRpcMessage) => {
+    void peerWriter.write(encoder.encode(`${JSON.stringify(message)}\n`));
+  };
+  const respond = (message: JsonRpcMessage) => send(message);
+
+  void (async () => {
+    const reader = clientToAgent.readable.getReader();
+    let buffer = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf("\n");
+        if (!line) continue;
+        const message = JSON.parse(line) as JsonRpcMessage;
+        if (message.method) methods.push(message.method);
+        if (message.error) errors.push(message);
+        if (message.method === "initialize" && message.id !== undefined) {
+          expectParams(message.params, {
+            protocolVersion: 1,
+            clientInfo: { name: "rig-runtime" },
+          });
+          if ("clientCapabilities" in message.params) {
+            throw new Error("initialize must omit clientCapabilities");
+          }
+          send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1 } });
+        } else if (message.method === "session/new" && message.id !== undefined) {
+          expectParams(message.params, { cwd: "/home/agent/workdir", mcpServers: [] });
+          send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "ses_test" } });
+        } else if (message.method === "session/prompt" && message.id !== undefined) {
+          promptId = message.id;
+          if (!options.hangPrompt) {
+            options.onPrompt?.(send, respond);
+            send({
+              jsonrpc: "2.0",
+              id: message.id,
+              result: { stopReason: "end_turn" },
+            });
+          }
+        } else if (message.method === "session/cancel") {
+          // Notification, intentionally no response.
+        } else if (message.result?.outcome) {
+          permissionOutcome = message.result;
+        }
+      }
+    }
+  })();
+
+  return {
+    clientIo: {
+      stdin: {
+        write(data: Uint8Array) {
+          void clientWriter.write(data);
+        },
+        end() {
+          void clientWriter.close();
+        },
+      },
+      stdout: agentToClient.readable,
+    } satisfies AcpWorkIo,
+    methods,
+    errors,
+    get permissionOutcome() {
+      return permissionOutcome;
+    },
+    get promptId() {
+      return promptId;
+    },
+  };
+}
+
+function expectParams(actual: any, expected: any): void {
+  for (const [key, value] of Object.entries(expected)) {
+    if (JSON.stringify(actual?.[key]) !== JSON.stringify(value)) {
+      throw new Error(`unexpected ${key}: ${JSON.stringify(actual)}`);
+    }
+  }
+}
