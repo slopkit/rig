@@ -105,7 +105,7 @@ Agents that should run OpenCode stack it. **slack-agent** and **deepwriter** add
 }
 ```
 
-`privileged` is true when `service:opencode` is on the secretGuard list. The secretGuard default list **gains** `service:opencode`. Keep `harness:opencode` on that list.
+`privileged` is true when `service:opencode` is on the secretGuard list (the default list includes it); the example is `false` because this template does not stack secretGuard. Keep `harness:opencode` on that list.
 
 `acp.sh` splits `OPENCODE_ACP_LISTEN` and execs:
 

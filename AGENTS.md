@@ -262,10 +262,10 @@ Each harness is a Nix module in [`modules/harness/`](./modules/harness/) that re
 
 | Harness/module | Skill install | Generated from |
 |---|---|---|
-| **claude** | `.claude/skills` | hooks → `.claude/settings.json` |
+| **claude, flue** | `.claude/skills` / service files | Claude hooks → `.claude/settings.json`; Flue → session service |
 | **`layers/opencode`** | `.config/opencode/skills`, `.agents/skills` | models → `opencode.json`; hooks → OpenCode plugin; collected tools → `.opencode/tools/`; service → `services.opencode` |
 
-Materialize applies the Claude harness module and the stacked OpenCode layer when present. `packages.opencode` is an alias of `default`. `rig build --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
+Materialize applies the Claude and Flue harness modules, plus the stacked OpenCode layer when present. OpenCode is not a harness module. `packages.opencode` is an alias of `default`. `rig build --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
 
 Cursor, Windsurf, Pi, Codex — add a module when needed (`docs/superpowers/roadmap.md`).
 
