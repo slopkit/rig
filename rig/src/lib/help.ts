@@ -136,6 +136,14 @@ Needs git. Does not need a kit workspace.
   rig workspace init
   rig workspace init notes
 `,
+  new: `rig new workspace [directory]
+rig new layer <name>
+rig new agent <name>
+
+Create an empty workspace or scaffold a layer/agent module.
+Creating a layer or agent outside a workspace initializes the
+current empty directory first.
+`,
 };
 
 export function commandHelp(cmd: string): string | undefined {

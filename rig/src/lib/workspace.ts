@@ -1,10 +1,17 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 
 export const DEFAULT_WORKSPACE_URL =
   "https://gitlab.techtailors.net/slopkit/rig-workspace.git";
 
 export const DEFAULT_WORKSPACE_DIR = "rig-workspace";
+export const EMPTY_WORKSPACE_TEMPLATE = `{
+  description = "rig workspace";
+  inputs.rig.url = "git+https://gitlab.techtailors.net/slopkit/rig?ref=main";
+  inputs.nixpkgs.follows = "rig/nixpkgs";
+  outputs = args: args.rig.lib.workspace args;
+}
+`;
 
 export type GitResult = {
   exitCode: number;
@@ -70,4 +77,15 @@ export async function initWorkspace(
 
 export function workspaceDestLabel(dest?: string): string {
   return dest ?? DEFAULT_WORKSPACE_DIR;
+}
+
+export function createEmptyWorkspace(dir: string): void {
+  if (existsSync(dir)) {
+    const st = statSync(dir);
+    if (!st.isDirectory() || readdirSync(dir).length > 0) {
+      throw new Error(`workspace '${dir}' exists and is not empty`);
+    }
+  }
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "flake.nix"), EMPTY_WORKSPACE_TEMPLATE);
 }

@@ -2,7 +2,7 @@
 /**
  * rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + runtime)
  */
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { isKitRoot, requireKitRoot, resolveRoot } from "./lib/root.ts";
 import { commandHelp, isHelpFlag, isVersionFlag } from "./lib/help.ts";
 import { listAgents, listLayers } from "./lib/catalog.ts";
@@ -86,6 +86,9 @@ Usage:
   rig runtime switch [name]    Switch the current runtime; no name opens a TUI picker
   rig runtime list              List saved runtimes (* = current)
   rig workspace init [dir]    Clone the starter kit workspace (needs git)
+  rig new workspace [dir]     Create an empty rig workspace
+  rig new layer <name>        Create a layer in the current workspace
+  rig new agent <name>        Create an agent in the current workspace
   rig update                   Download and run the latest install.sh
   rig version                  Print release version, build date, and commit
   rig --version | -V           Same as rig version
@@ -167,6 +170,37 @@ async function main(): Promise<void> {
   };
 
   switch (cmd) {
+    case "new": {
+      const { positionals } = cliArgs(args, {});
+      const [kind, nameOrDir] = positionals;
+      if (kind !== "workspace" && kind !== "layer" && kind !== "agent") {
+        console.error("error: usage: rig new workspace [dir] | rig new layer|agent <name>");
+        process.exit(1);
+      }
+      const { createArtifact, writeWorkspace } = await import("./lib/new.ts");
+      try {
+        if (kind === "workspace") {
+          if (nameOrDir?.startsWith("-")) {
+            throw new Error("destination must not start with '-'");
+          }
+          const dir = nameOrDir
+            ? resolve(startCwd, nameOrDir)
+            : join(startCwd, "rig-workspace");
+          writeWorkspace(dir);
+          console.log(`created workspace → ${nameOrDir ?? "rig-workspace"}`);
+        } else {
+          if (!nameOrDir) {
+            console.error(`error: rig new ${kind} requires a name`);
+            process.exit(1);
+          }
+          const result = createArtifact(startCwd, kind, nameOrDir);
+          console.log(`created ${kind} ${nameOrDir} → ${result.path}`);
+        }
+      } catch (e) {
+        die(e);
+      }
+      break;
+    }
     case "list-layers":
     case "layers": {
       cliArgs(args, {});

@@ -1,11 +1,21 @@
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { envFirst } from "./env.ts";
 
-/** True when `dir` is the slopkit-rig checkout (layers + agents, or git + AGENTS.md). */
+/** True when `dir` is an empty or populated workspace flake. */
+export function isWorkspaceRoot(dir: string): boolean {
+  const flake = join(dir, "flake.nix");
+  return (
+    existsSync(flake) &&
+    /rig\s*\.\s*lib\s*\.\s*workspace/.test(readFileSync(flake, "utf8"))
+  );
+}
+
+/** True when `dir` is the slopkit-rig checkout or a workspace. */
 export function isKitRoot(dir: string): boolean {
   return (
+    isWorkspaceRoot(dir) ||
     (existsSync(join(dir, "layers")) && existsSync(join(dir, "agents"))) ||
     (existsSync(join(dir, ".git")) && existsSync(join(dir, "AGENTS.md")))
   );
@@ -15,7 +25,7 @@ export function isKitRoot(dir: string): boolean {
 export function requireKitRoot(root: string, command: string): void {
   if (isKitRoot(root)) return;
   throw new Error(
-    `${command} needs a kit workspace (agents/ + layers/, or RIG_ROOT). Pulled images: rig agent list / rig layer list`,
+    `${command} needs a kit workspace (flake.nix calls rig.lib.workspace, or agents/ + layers/, or RIG_ROOT). Pulled images: rig agent list / rig layer list`,
   );
 }
 
@@ -28,6 +38,7 @@ export function resolveRootFrom(startDir: string): string {
   const fromEnv = envFirst("RIG_ROOT", "KIT_ROOT", "AGENTFILE_ROOT");
   if (fromEnv) return fromEnv;
 
+  const cwd = process.cwd();
   let dir = startDir;
   for (let i = 0; i < 8; i++) {
     if (isKitRoot(dir)) return dir;
@@ -35,12 +46,12 @@ export function resolveRootFrom(startDir: string): string {
     if (parent === dir) break;
     dir = parent;
   }
-  const cwd = process.cwd();
   if (isKitRoot(cwd)) return cwd;
   return cwd;
 }
 
-/** Resolve monorepo root (directory containing layers/ + agents/). */
+/** Resolve monorepo or workspace root. */
 export function resolveRoot(): string {
+  if (isKitRoot(process.cwd())) return process.cwd();
   return resolveRootFrom(dirname(fileURLToPath(import.meta.url)));
 }

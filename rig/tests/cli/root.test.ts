@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isKitRoot, requireKitRoot, resolveRootFrom } from "../../src/lib/root.ts";
+import { isKitRoot, isWorkspaceRoot, requireKitRoot, resolveRootFrom } from "../../src/lib/root.ts";
 
 const DIR = join(tmpdir(), `rig-root-${process.pid}`);
 
@@ -21,6 +21,16 @@ describe("isKitRoot", () => {
     mkdirSync(DIR, { recursive: true });
     expect(isKitRoot(DIR)).toBe(false);
     expect(isKitRoot("/")).toBe(false);
+  });
+
+  test("recognizes an empty workspace by its flake contract", () => {
+    mkdirSync(DIR, { recursive: true });
+    writeFileSync(
+      join(DIR, "flake.nix"),
+      "outputs = args: args.rig.lib.workspace args;\n",
+    );
+    expect(isWorkspaceRoot(DIR)).toBe(true);
+    expect(isKitRoot(DIR)).toBe(true);
   });
 });
 
