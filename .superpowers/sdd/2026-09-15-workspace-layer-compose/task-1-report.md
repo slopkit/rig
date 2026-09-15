@@ -64,3 +64,11 @@
   workspace package derivations evaluated successfully.
 - `nix build -L .#packages.x86_64-linux.agents-devops` — passed.
 - `ReadLints` — no diagnostics on edited engine files.
+
+## Scoped re-review fixes
+
+- Renamed the stale `Stack collect` comment in `modules/agent/collect.nix`.
+- Corrected `composeed` to `composed` in `modules/agent/layer.nix`.
+- Validation: terminology assertions passed and
+  `nix flake check --no-build ./modules/agent` passed. The check omitted
+  incompatible `aarch64-linux` on this host.

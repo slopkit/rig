@@ -131,7 +131,7 @@
           secret = lib.mkOption {
             type = lib.types.bool;
             default = false;
-            description = "When the secretGuard layer is composeed, fake this value in unprivileged processes. Layers should only set true when secretGuard is in layerModules.";
+            description = "When the secretGuard layer is composed, fake this value in unprivileged processes. Layers should only set true when secretGuard is in layerModules.";
           };
         };
       });

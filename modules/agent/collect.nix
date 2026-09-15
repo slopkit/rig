@@ -1,4 +1,4 @@
-# Stack collect for composed agent data. Used by evalKit and by harness
+# Composition collection for composed agent data. Used by eval and by harness
 # layers that generate vendor files during module eval (same merge rules).
 { lib }:
 {
