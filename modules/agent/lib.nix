@@ -111,7 +111,8 @@ let
 
   exportLayer = n: l: {
     name = n;
-    inherit (l) description compose image;
+    inherit (l) description image;
+    compose = map layerName l.compose;
     packages = map toString l.packages;
     scripts = lib.mapAttrs (_: s: { inherit (s) exec; }) l.scripts;
     skills = map exportSkill l.skills;

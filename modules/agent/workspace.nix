@@ -5,10 +5,12 @@ let
   readModules = dir:
     if builtins.pathExists dir then
       lib.mapAttrs
-        (name: kind:
-          if kind != "directory" then throw "workspace entry '${name}' is not a directory"
-          else import (dir + "/${name}/default.nix"))
-        (builtins.readDir dir)
+        (name: _:
+          import (dir + "/${name}/default.nix"))
+        (lib.filterAttrs
+          (name: kind:
+            kind == "directory" && builtins.pathExists (dir + "/${name}/default.nix"))
+          (builtins.readDir dir))
     else
       { };
   localLayers = readModules (root + "/layers");
