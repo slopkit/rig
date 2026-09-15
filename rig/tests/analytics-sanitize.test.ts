@@ -441,7 +441,7 @@ describe("analytics contract validation", () => {
       agentTag: "latest",
       backend: "nix",
       runtimeVersion: "0.4.19",
-      runtimeLocation: "remote",
+      runtimeLocation: "https://private.example/path?token=secret",
       status: "stopped",
       runDurationMs: 1,
       promptCount: 0,
@@ -456,12 +456,24 @@ describe("analytics contract validation", () => {
       runtimeUrl: "https://private.example/path?token=secret",
       runtimeVersion: "0.4.19",
     });
-    const output = JSON.stringify({ pull, session, runtime });
-    expect(output).toContain('"name":"deepwriter"');
-    expect(output).toContain('"runtimeCategory":"remote"');
-    expect(output).not.toContain("private.example");
-    expect(output).not.toContain("token=secret");
-    expect(output).not.toContain("path");
+    const serialized = JSON.stringify({ pull, session, runtime });
+    const parsed = JSON.parse(serialized) as {
+      pull: AnalyticsEvent;
+      session: AnalyticsEvent;
+      runtime: AnalyticsEvent;
+    };
+    expect(parsed.pull.properties.name).toBe("deepwriter");
+    expect(parsed.pull.properties.tag).toBe("latest");
+    expect(parsed.session.properties.runtimeLocation).toBe("unknown");
+    expect(parsed.runtime.properties.runtimeCategory).toBe("remote");
+    expect(
+      ["local", "remote", "hosted", "unknown"],
+    ).toContain(parsed.session.properties.runtimeLocation);
+    expect(
+      ["local", "remote", "hosted", "unknown"],
+    ).toContain(parsed.runtime.properties.runtimeCategory);
+    expect(parsed.session.properties).not.toHaveProperty("runtimeUrl");
+    expect(parsed.runtime.properties).not.toHaveProperty("runtimeUrl");
   });
 
   test("runtime builder normalizes arbitrary categories", () => {

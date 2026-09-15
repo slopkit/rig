@@ -83,6 +83,12 @@ export function sanitizeRuntimeUrl(url: string | undefined): "local" | "remote" 
   }
 }
 
+export type SanitizedRuntimeLocation = "local" | "remote" | "hosted" | "unknown";
+
+export function sanitizeRuntimeLocation(value: string | undefined): SanitizedRuntimeLocation {
+  return value === "local" || value === "remote" || value === "hosted" ? value : "unknown";
+}
+
 export function errorCategory(error: unknown): AnalyticsErrorCategory {
   if (error == null) return "unknown";
   if (typeof error === "object" && error !== null) {

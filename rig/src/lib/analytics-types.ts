@@ -1,5 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { sanitizeAgentRef, sanitizeRuntimeUrl } from "./analytics-sanitize.ts";
+import {
+  sanitizeAgentRef,
+  sanitizeRuntimeLocation,
+  sanitizeRuntimeUrl,
+} from "./analytics-sanitize.ts";
 
 export const ANALYTICS_CATALOG_VERSION = "1.0.0";
 
@@ -116,7 +120,7 @@ export type AnalyticsErrorCategory =
 
 export type AgentKind = "agent" | "layer";
 
-export type RuntimeLocation = "local" | "remote";
+export type RuntimeLocation = "local" | "remote" | "hosted" | "unknown";
 
 export type CliCommandCompletedInput = Omit<AnalyticsCommandResult, "command"> & {
   anonymousId: string;
@@ -166,7 +170,7 @@ export type SessionCompletedInput = {
   agentTag: string;
   backend: string;
   runtimeVersion: string;
-  runtimeLocation: RuntimeLocation;
+  runtimeLocation: string;
   status: string;
   runDurationMs: number;
   promptCount: number;
@@ -360,7 +364,7 @@ export function buildSessionCompleted(
     agentTag: ref.tag,
     backend: input.backend,
     runtimeVersion: input.runtimeVersion,
-    runtimeLocation: input.runtimeLocation,
+    runtimeLocation: sanitizeRuntimeLocation(input.runtimeLocation),
     status: input.status,
     runDurationMs,
     promptCount,
@@ -385,11 +389,7 @@ export function buildRuntimeConnected(
 ): AnalyticsEvent {
   const runtimeCategory =
     sanitizeRuntimeUrl(input.runtimeUrl) ??
-    (input.runtimeCategory === "local" ||
-    input.runtimeCategory === "remote" ||
-    input.runtimeCategory === "hosted"
-      ? input.runtimeCategory
-      : "unknown");
+    sanitizeRuntimeLocation(input.runtimeCategory);
   const properties: AnalyticsProperties = {
     runtimeCategory,
     runtimeVersion: input.runtimeVersion,
