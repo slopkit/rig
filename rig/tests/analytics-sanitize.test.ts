@@ -15,6 +15,13 @@ import {
   serializeAnalyticsEvent,
   validateAnonymousId,
 } from "../src/lib/analytics-types.ts";
+import {
+  buildCommandCompleted,
+  errorCategory,
+  sanitizeAgentRef,
+  sanitizeCommand,
+  sanitizeRuntimeUrl,
+} from "../src/lib/analytics-sanitize.ts";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -325,5 +332,75 @@ describe("analytics contract validation", () => {
       idleDurationMs: 0,
     });
     expect(session.properties[ANALYTICS_METRICS.sessionFailureCount]).toBe(1);
+  });
+});
+
+describe("analytics sanitization", () => {
+  test("keeps only an allowlisted command path", () => {
+    expect(sanitizeCommand(["session", "create", "--prompt", "secret"])).toBe(
+      "session create",
+    );
+    expect(sanitizeCommand(["pull", "https://private.example/a@latest"])).toBe("pull");
+    expect(sanitizeCommand(["unknown", "--token", "secret"])).toBe("");
+  });
+
+  test("parses safe image names and tags without retaining registries", () => {
+    expect(sanitizeAgentRef("https://repo.example/agents/deepwriter@latest")).toEqual({
+      name: "deepwriter",
+      tag: "latest",
+    });
+    expect(sanitizeAgentRef("repo.slopkit.dev/deepwriter:stable")).toEqual({
+      name: "deepwriter",
+      tag: "stable",
+    });
+    expect(sanitizeAgentRef("deepwriter@latest")).toEqual({
+      name: "deepwriter",
+      tag: "latest",
+    });
+    expect(sanitizeAgentRef("/tmp/workdir")).toBeNull();
+  });
+
+  test("classifies runtime URLs without returning URL content", () => {
+    expect(sanitizeRuntimeUrl("https://runtime.example/session?token=secret")).toBe(
+      "remote",
+    );
+    expect(sanitizeRuntimeUrl("https://127.0.0.1:7443")).toBe("local");
+    expect(sanitizeRuntimeUrl("not a URL")).toBeNull();
+  });
+
+  test("maps errors to fixed categories", () => {
+    expect(errorCategory(new DOMException("cancelled", "AbortError"))).toBe("timeout");
+    expect(errorCategory({ status: 403, message: "token=secret" })).toBe(
+      "permission_denied",
+    );
+    expect(errorCategory(new Error("private path /home/user"))).toBe("internal");
+    expect(errorCategory({ message: "arbitrary error" })).toBe("unknown");
+  });
+
+  test("command event does not contain raw argv or sensitive content", () => {
+    const event = buildCommandCompleted({
+      anonymousId: ANONYMOUS_ID,
+      args: [
+        "session",
+        "create",
+        "--prompt",
+        "prompt content",
+        "--runtime",
+        "https://runtime.example?token=secret",
+        "--workdir-clone",
+        "https://git.example/private.git",
+      ],
+      exitCode: 1,
+      durationMs: 10,
+      cliVersion: "0.4.19",
+      os: "linux",
+      arch: "x64",
+    });
+    const output = JSON.stringify(event);
+    expect(output).toContain('"command":"session create"');
+    expect(output).not.toContain("prompt content");
+    expect(output).not.toContain("runtime.example");
+    expect(output).not.toContain("private.git");
+    expect(output).not.toContain("secret");
   });
 });

@@ -122,6 +122,11 @@ export type CliCommandCompletedInput = Omit<AnalyticsCommandResult, "command"> &
   command: string;
 };
 
+export type CommandLifecycleInput = Omit<AnalyticsCommandResult, "command"> & {
+  anonymousId: string;
+  args: string[];
+};
+
 export type AgentPullCompletedInput = {
   anonymousId: string;
   name: string;
@@ -233,7 +238,7 @@ function sessionFailureCount(result: AnalyticsResult | string): number {
   return 0;
 }
 
-function createAnalyticsEvent(
+export function createAnalyticsEventForBuilder(
   anonymousId: string,
   name: AnalyticsEventName,
   properties: AnalyticsProperties,
@@ -252,7 +257,7 @@ export function buildCliCommandCompleted(
   input: CliCommandCompletedInput,
 ): AnalyticsEvent {
   const durationMs = nonNegativeInt(input.durationMs, "durationMs");
-  return createAnalyticsEvent(input.anonymousId, "cli.command.completed", {
+  return createAnalyticsEventForBuilder(input.anonymousId, "cli.command.completed", {
     command: normalizeCommandPath(input.command),
     exitCode: input.exitCode,
     durationMs,
@@ -284,12 +289,12 @@ export function buildAgentPullCompleted(
     properties.bytes = bytes;
     properties[ANALYTICS_METRICS.pullBytes] = bytes;
   }
-  return createAnalyticsEvent(input.anonymousId, "agent.pull.completed", properties);
+  return createAnalyticsEventForBuilder(input.anonymousId, "agent.pull.completed", properties);
 }
 
 export function buildSessionCreated(input: SessionCreatedInput): AnalyticsEvent {
   const launchDurationMs = nonNegativeInt(input.launchDurationMs, "launchDurationMs");
-  return createAnalyticsEvent(input.anonymousId, "session.created", {
+  return createAnalyticsEventForBuilder(input.anonymousId, "session.created", {
     agentName: input.agentName,
     agentTag: input.agentTag,
     backend: input.backend,
@@ -305,7 +310,7 @@ export function buildSessionCreated(input: SessionCreatedInput): AnalyticsEvent 
 
 export function buildSessionStarted(input: SessionStartedInput): AnalyticsEvent {
   const startDurationMs = nonNegativeInt(input.startDurationMs, "startDurationMs");
-  return createAnalyticsEvent(input.anonymousId, "session.started", {
+  return createAnalyticsEventForBuilder(input.anonymousId, "session.started", {
     agentName: input.agentName,
     agentTag: input.agentTag,
     backend: input.backend,
@@ -332,7 +337,7 @@ export function buildSessionCompleted(
     "responseDurationMs",
   );
   const idleDurationMs = nonNegativeInt(input.idleDurationMs, "idleDurationMs");
-  return createAnalyticsEvent(input.anonymousId, "session.completed", {
+  return createAnalyticsEventForBuilder(input.anonymousId, "session.completed", {
     agentName: input.agentName,
     agentTag: input.agentTag,
     backend: input.backend,
@@ -367,7 +372,7 @@ export function buildRuntimeConnected(
   if (input.backend != null) {
     properties.backend = input.backend;
   }
-  return createAnalyticsEvent(input.anonymousId, "runtime.connected", properties);
+  return createAnalyticsEventForBuilder(input.anonymousId, "runtime.connected", properties);
 }
 
 export function serializeAnalyticsEvent(event: AnalyticsEvent): string {
