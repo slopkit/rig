@@ -114,6 +114,11 @@ export type ArtifactCard = {
   versions: CardVersion[];
   publishedAt: string;
   pullCommand: string;
+  /** Published, self-contained layer composition flake. */
+  flake?: {
+    url: string;
+    narHash: string;
+  };
 };
 
 export type RepoCatalogEntry = {

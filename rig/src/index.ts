@@ -42,6 +42,7 @@ Usage:
   rig stack <agent>            Print layer stack for an agent
   rig pull <image|ref>         Pull NAR + card (https://…/agents/name@tag or s3://…/name@tag) or layer flake-ref;
                                bare name@tag tries https://repo.slopkit.dev, then ~/.config/rig/config.toml repositories
+  rig add <layer|image>        Pull a published layer and add its flake input to the workspace
   rig publish <image> [--system SYSTEM]
                                Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
   rig publish --all <repo> [--tag TAG]… [--system SYSTEM]
@@ -170,6 +171,24 @@ async function main(): Promise<void> {
   };
 
   switch (cmd) {
+    case "add": {
+      const { positionals } = cliArgs(args, {});
+      const ref = positionals[0];
+      if (!ref) {
+        console.error("error: rig add requires a published layer ref");
+        process.exit(1);
+      }
+      const configPath = findKitConfig(startCwd) ?? join(startCwd, "rig.toml");
+      const cfg = loadKitConfig(configPath);
+      try {
+        const { addLayer } = await import("./lib/add-layer.ts");
+        const added = await addLayer(startCwd, ref, cfg);
+        console.log(`added layer ${added.name} → ${added.url}`);
+      } catch (e) {
+        die(e);
+      }
+      break;
+    }
     case "new": {
       const { positionals } = cliArgs(args, {});
       const [kind, nameOrDir] = positionals;

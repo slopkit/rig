@@ -12,6 +12,8 @@ import {
 } from "./image-ref.ts";
 import { fetchPublicText } from "./s3-repo.ts";
 import type { KitConfig } from "./registry.ts";
+import { resolveNix } from "./nix-bin.ts";
+import { $ } from "bun";
 
 export type PullResult = {
   image: string;
@@ -21,6 +23,8 @@ export type PullResult = {
   materializeStorePath?: string;
   fetched: string[];
   reused: string[];
+  /** Nix store path of the prefetched composition archive, when present. */
+  flakePath?: string;
 };
 
 /** True when `rig pull` should treat `ref` as a published image, not a flake-ref. */
@@ -74,12 +78,40 @@ async function fetchCard(ref: ImageRef): Promise<ArtifactCard | null> {
   return JSON.parse(text) as ArtifactCard;
 }
 
+export async function prefetchLayerFlake(
+  flake: NonNullable<ArtifactCard["flake"]>,
+): Promise<string> {
+  const nix = await resolveNix();
+  const result = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes flake prefetch --json ${flake.url}`
+    .quiet().nothrow();
+  if (result.exitCode !== 0) {
+    throw new Error(
+      `could not prefetch layer flake ${flake.url}: ${result.stderr.toString().trim() || result.stdout.toString().trim()}`,
+    );
+  }
+  const output = JSON.parse(result.stdout.toString()) as { storePath?: string; hash?: string; narHash?: string };
+  const storePath = output.storePath;
+  if (!storePath) throw new Error(`could not prefetch layer flake ${flake.url}: no store path`);
+  const actual = output.hash ?? output.narHash;
+  if (actual && actual !== flake.narHash) {
+    throw new Error(
+      `layer flake ${flake.url} does not match the card lock (${actual} != ${flake.narHash})`,
+    );
+  }
+  return storePath;
+}
+
 export type PullLogger = (message: string) => void;
 
 export async function pullImage(
   raw: string,
   cfg: KitConfig,
-  opts: { kind?: ImageKind; onProgress?: PullLogger; system?: NixSystem } = {},
+  opts: {
+    kind?: ImageKind;
+    onProgress?: PullLogger;
+    system?: NixSystem;
+    prefetchFlake?: (flake: NonNullable<ArtifactCard["flake"]>) => Promise<string>;
+  } = {},
 ): Promise<PullResult> {
   const log = opts.onProgress ?? (() => {});
   const candidates = resolveImageName(raw, cfg, opts.kind);
@@ -111,6 +143,10 @@ export async function pullImage(
   const substituter = selected.cacheUrl || cacheUrl(ref.repo);
   if (selected.storePath) log(`cache ${substituter} storePath=${selected.storePath} system=${host}`);
   else log(`card-only ${formatImageRef(ref)} (no session root)`);
+  const flakePath =
+    selected.kind === "layer" && selected.flake
+      ? await (opts.prefetchFlake ?? prefetchLayerFlake)(selected.flake)
+      : undefined;
   return {
     image: formatImageRef(ref),
     card: selected,
@@ -119,5 +155,6 @@ export async function pullImage(
     materializeStorePath: selected.materializeStorePath,
     fetched: [],
     reused: [],
+    ...(flakePath ? { flakePath } : {}),
   };
 }

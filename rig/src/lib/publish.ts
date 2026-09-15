@@ -1,4 +1,7 @@
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { S3Client } from "bun";
 import { parseCli } from "./cli-args.ts";
 import { avatarFile } from "./avatar.ts";
@@ -76,6 +79,69 @@ export { formatPushBytes };
 
 export type PublishLogger = (message: string) => void;
 
+export type LayerFlakeArchive = {
+  bytes: Uint8Array;
+  narHash: string;
+  fileName: string;
+};
+
+/**
+ * Make the source tree consumable as a standalone flake.  In particular, do
+ * not silently publish a layer which only works because it imports the
+ * monorepo's modules.
+ */
+export function validateLayerFlake(sourceDir: string, name: string): void {
+  const root = resolve(sourceDir);
+  const flake = Bun.file(join(root, "flake.nix"));
+  if (!existsSync(join(root, "flake.nix"))) {
+    throw new Error(`layer '${name}' cannot be published: missing flake.nix`);
+  }
+  const text = readFileSync(join(root, "flake.nix"), "utf8");
+  if (!/\blayer\s*=/.test(text)) {
+    throw new Error(`layer '${name}' cannot be published: flake has no layer output`);
+  }
+  const seen = new Set<string>();
+  const queue = [join(root, "flake.nix")];
+  while (queue.length) {
+    const file = resolve(queue.shift()!);
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const body = readFileSync(file, "utf8");
+    for (const match of body.matchAll(/\b(?:import|path)\s+(?:"([^"]+)"|'([^']+)'|(\.\.?\/[^\s;,)]+))/g)) {
+      const target = resolve(join(file, ".."), match[1] ?? match[2] ?? match[3]!);
+      const rel = relative(root, target);
+      if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+        throw new Error(
+          `layer '${name}' imports a path outside the layer (${target}); the flake archive must be self-contained`,
+        );
+      }
+      if (existsSync(target) && statSync(target).isFile()) queue.push(target);
+    }
+  }
+  void flake;
+}
+
+/** Create a deterministic gzip archive and its content lock. */
+export function archiveLayerFlake(sourceDir: string, name: string): LayerFlakeArchive {
+  validateLayerFlake(sourceDir, name);
+  const staging = mkdtempSync(join(tmpdir(), "rig-layer-"));
+  const archive = join(staging, "flake.tar.gz");
+  try {
+    const result = Bun.spawnSync([
+      "tar", "-czf", archive, "--sort=name", "--mtime=@0",
+      "--owner=0", "--group=0", "--numeric-owner", "-C", resolve(sourceDir), ".",
+    ], { stdout: "pipe", stderr: "pipe" });
+    if (result.exitCode !== 0) {
+      throw new Error(`could not archive layer '${name}': ${result.stderr.toString().trim()}`);
+    }
+    const bytes = new Uint8Array(readFileSync(archive));
+    const narHash = `sha256-${createHash("sha256").update(bytes).digest("base64")}`;
+    return { bytes, narHash, fileName: "flake.tar.gz" };
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
+
 export function defaultPublishLog(message: string): void {
   console.error(`rig: ${message}`);
 }
@@ -127,6 +193,17 @@ export function retargetCard(card: ArtifactCard, ref: ImageRef): ArtifactCard {
     image,
     avatarUrl,
     pullCommand: `rig pull ${image}`,
+    ...(card.flake && card.repo === ref.repo
+      ? {
+          flake: {
+            ...card.flake,
+            url: publicObjectUrl(
+              ref.repo,
+              `${objectPrefix(ref)}/${card.flake.url.split("/").pop()}`,
+            ),
+          },
+        }
+      : {}),
     runCommands: card.runCommands.map((cmd) =>
       cmd.label === "Pull" ? { ...cmd, command: `rig pull ${image}` } : cmd,
     ),
@@ -338,6 +415,7 @@ export async function publishLayerImage(opts: {
   evalLayer?: (root: string, name: string) => Promise<NixLayer>;
   cachePullSize?: (storePath: string) => Promise<number>;
   pushStorePaths?: (storePaths: string[]) => Promise<{ uploaded: number }>;
+  archiveLayer?: (sourceDir: string, name: string) => LayerFlakeArchive;
   readRemoteCard?: (ref: ImageRef) => Promise<ArtifactCard | null>;
   system?: NixSystem;
 }): Promise<{
@@ -351,10 +429,14 @@ export async function publishLayerImage(opts: {
   const build = opts.nixBuild ?? nixBuild;
   const loadLayer = opts.evalLayer ?? evalLayer;
   const loadRemote = opts.readRemoteCard ?? ((r: ImageRef) => readRemoteCard(opts.client, r));
+  const makeArchive = opts.archiveLayer ?? archiveLayerFlake;
   const tagsToWrite = normalizePublishTags(opts.tags ?? [opts.tag]);
   const system = opts.system ?? hostNixSystem();
   log(`layer ${opts.name}: evaluating`);
   const layer = await loadLayer(opts.root, opts.name);
+  const archive = existsSync(layer.dir)
+    ? makeArchive(layer.dir, opts.name)
+    : undefined;
   const substituter = cacheUrl(opts.repo);
   const ref: ImageRef = { repo: opts.repo, kind: "layer", name: opts.name, tag: opts.tag };
   const latestRef: ImageRef = { ...ref, tag: "latest" };
@@ -370,7 +452,10 @@ export async function publishLayerImage(opts: {
 
   // Tag-on-change default: skip when @latest already points at this storePath.
   const remoteLatest = await loadRemote(latestRef);
-  if (samePublishedStore(remoteLatest, storePath, system)) {
+  if (
+    samePublishedStore(remoteLatest, storePath, system) &&
+    (!archive || Boolean(remoteLatest?.flake))
+  ) {
     log(`layer ${opts.name}: unchanged (${storePath || "no storePath"})`);
     opts.onStatus?.("skipped", sizeBytes || remoteLatest?.sizeBytes || 0);
     return {
@@ -420,12 +505,29 @@ export async function publishLayerImage(opts: {
         cacheUrl: substituter,
         sizeBytes,
         versions: nextVersions,
+        ...(archive ? {
+          flake: {
+            url: publicObjectUrl(opts.repo, `${objectPrefix(tagRef)}/${archive.fileName}`),
+            narHash: archive.narHash,
+          },
+        } : {}),
       }),
       system,
       { storePath: storePath || undefined, sizeBytes },
       remoteLatest,
     );
     log(`layer ${opts.name}: writing card @${tag}`);
+    if (archive) {
+      await s3Write(opts.client, `${objectPrefix(tagRef)}/${archive.fileName}`, archive.bytes, "application/gzip");
+      if (mirrorLatest && tag === tagsToWrite[tagsToWrite.length - 1] && tag !== "latest") {
+        await s3Write(
+          opts.client,
+          `${objectPrefix({ ...tagRef, tag: "latest" })}/${archive.fileName}`,
+          archive.bytes,
+          "application/gzip",
+        );
+      }
+    }
     await writeCardObjects(opts.client, opts.root, tagRef, card, {
       mirrorLatest: mirrorLatest && tag === tagsToWrite[tagsToWrite.length - 1],
     });

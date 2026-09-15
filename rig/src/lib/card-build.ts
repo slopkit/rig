@@ -157,6 +157,7 @@ export function buildLayerCard(opts: {
   cacheUrl: string;
   sizeBytes: number;
   versions: CardVersion[];
+  flake?: { url: string; narHash: string };
 }): ArtifactCard {
   const ref: ImageRef = { repo: opts.repo, kind: "layer", name: opts.layer.name, tag: opts.tag };
   const image = formatImageRef(ref);
@@ -203,6 +204,7 @@ export function buildLayerCard(opts: {
     versions: opts.versions,
     publishedAt: new Date().toISOString(),
     pullCommand: `rig pull ${image}`,
+    ...(opts.flake ? { flake: opts.flake } : {}),
   };
 }
 
