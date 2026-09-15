@@ -110,9 +110,9 @@ agent.triggers.mention = {
 
 Rules:
 
-- Each trigger has `provider` + `kind` naming a provider kind on the stack. Unknown provider or kind fails the build.
+- Each trigger has `provider` + `kind` naming a provider kind in the composition. Unknown provider or kind fails the build.
 - Exactly one of `prompt` (path) or `handler` (path).
-- Collection: stack layers in order, then `agent.triggers`. Later entries win on the same trigger name (same rule as skills).
+- Collection: layers in compose order, then agent triggers. Later entries win on the same trigger name (same rule as skills).
 - Prompt/handler files are owned by this field. A `files."triggers/…"` collision fails the build.
 
 ### First-party providers
@@ -123,7 +123,7 @@ Rules:
 | `gitlab-triggers` | `gitlab` | token header `x-gitlab-token` | `merge_request`, `push`, `issue`, `note`, `pipeline` (match `x-gitlab-event`) | `webhooks/gitlab/:trigger` |
 | `github-triggers` | `github` | HMAC `x-hub-signature-256`, prefix `sha256=`, message `{{body}}` | `pull_request`, `push`, `issues`, `issue_comment` | `webhooks/github/:trigger` |
 
-`gitlab-triggers` / `github-triggers` are separate from the existing `gitlab` / `github` skill+MCP layers. Agents that want both stack both.
+`gitlab-triggers` / `github-triggers` are separate from the existing `gitlab` / `github` skill+MCP layers. Agents that want both compose both.
 
 GitLab kinds match `X-Gitlab-Event` (for example `Merge Request Hook`). Dedup header `x-gitlab-event-uuid`. GitHub kinds match `X-GitHub-Event`. Dedup header `x-github-delivery`.
 
@@ -138,7 +138,7 @@ triggers/prompts/<name>.md      # Mustache source, not rendered
 triggers/handlers/<name>.ts     # copied handler
 ```
 
-`evalKit` exports providers and collected triggers so inspect/tests do not open the derivation.
+`lib.eval` exports providers and collected triggers so inspect/tests do not open the derivation.
 
 `trigger-providers.json` has no secret values. `secret.env` is the key name only.
 
@@ -217,17 +217,14 @@ Add the webhook signing secret to the provider layer’s secretspec. Bot tokens 
 ### Support agent
 
 ```nix
+{ layers, ... }:
 {
-  agent = {
-    name = "support";
-    stack = [ "slack-triggers" "slack-mention-reactions" ];
-    layers.slack-triggers.enable = true;
-    layers.slack-mention-reactions.enable = true;
-    triggers.mention = {
-      provider = "slack";
-      kind = "app_mention";
-      prompt = ./prompts/mention.md;
-    };
+  name = "support";
+  compose = [ layers.slack-triggers layers.slack-mention-reactions ];
+  triggers.mention = {
+    provider = "slack";
+    kind = "app_mention";
+    prompt = ./prompts/mention.md;
   };
 }
 ```

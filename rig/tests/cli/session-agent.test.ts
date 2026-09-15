@@ -20,7 +20,7 @@ function card(name: string, tag: string): ArtifactCard {
     repo: "https://repo.slopkit.dev",
     image: `https://repo.slopkit.dev/agents/${name}@${tag}`,
     avatarUrl: "avatar.png",
-    stack: ["base"],
+    compose: ["base"],
     depends: [],
     layers: [],
     secrets: [],
@@ -135,7 +135,7 @@ describe("resolveSessionAgent", () => {
       dataDir: DIR,
       flakeExists: () => true,
       evalCatalog: async () => ({
-        agents: { deepwriter: { name: "deepwriter", stack: ["base"] } },
+        agents: { deepwriter: { name: "deepwriter", compose: ["base"] } },
       }),
     });
     expect(resolved).toEqual({
@@ -152,7 +152,7 @@ describe("resolveSessionAgent", () => {
       dataDir: DIR,
       flakeExists: () => true,
       evalCatalog: async () => ({
-        agents: { deepwriter: { name: "deepwriter", stack: ["base"] } },
+        agents: { deepwriter: { name: "deepwriter", compose: ["base"] } },
       }),
     });
     expect(resolved.source).toBe("pulled");

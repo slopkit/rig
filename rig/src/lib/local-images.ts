@@ -163,8 +163,8 @@ export function listLocalAgents(db: Database): LocalAgent[] {
   return rows.map((row) => {
     let compose: string[] = [];
     try {
-      const card = JSON.parse(row.card_json) as { stack?: string[]; compose?: string[] };
-      compose = card.compose ?? card.stack ?? [];
+      const card = JSON.parse(row.card_json) as { compose?: string[] };
+      compose = card.compose ?? [];
     } catch {
       /* card_json is ours */
     }

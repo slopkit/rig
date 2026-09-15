@@ -603,7 +603,7 @@ export function renderArtifactCard(card: ArtifactCard): string {
       </section>
       <section class="section" id="${card.kind === "agent" ? "layers" : "contents"}">
         <p class="section-label">${card.kind === "agent" ? "Layers" : "This layer"}</p>
-        <div class="layer-list">${card.kind === "agent" ? layerPanels || "<p class='hero-lede'>No layers in this stack.</p>" : contentsPanel}</div>
+        <div class="layer-list">${card.kind === "agent" ? layerPanels || "<p class='hero-lede'>No composed layers.</p>" : contentsPanel}</div>
       </section>
       ${
         card.kind === "layer" && card.layers.length
@@ -632,7 +632,7 @@ function catalogRow(entry: RepoCatalogEntry): string {
   const kindDir = entry.kind === "agent" ? "agents" : "layers";
   const href = `${kindDir}/${esc(entry.name)}@${esc(entry.latest)}`;
   const published = entry.versions[0]?.publishedAt ? formatDay(entry.versions[0].publishedAt) : "";
-  const related = entry.kind === "agent" ? (entry.stack ?? []) : (entry.depends ?? []);
+  const related = entry.kind === "agent" ? (entry.compose ?? []) : (entry.depends ?? []);
   const packages = (entry.packages ?? []).slice(0, 6);
   const overflow = (entry.packages?.length ?? 0) - packages.length;
   const chipItems = [

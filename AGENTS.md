@@ -44,7 +44,7 @@ rig build/pull/push  ──►  named registries  ◄──  hub (browse/publish
 - **Named registries** may expose nix binary-cache and/or OCI transports under one name.
 - **ACP** is the streaming API for editors/CI (full agentic context). **AG-UI** is deferred (roadmap).
 - **`rig attach`** targets a **runtime** session’s harness UI (incl. remote). OpenCode ACP sessions have no harness TTY; `rig attach` shows Process output (stderr / trigger), the same as Flue.
-- Active harnesses: **Claude Code**. Claude is a module under `modules/harness/` that generates its own config from native skills, hooks, and models. OpenCode is the stacked `layers/opencode` layer, not a harness module. Agents that run OpenCode stack `opencode` (including `slack-agent` and `deepwriter`). Add a harness by adding a module — do not special-case tools in `materialize.nix`.
+- Active harnesses: **Claude Code**. Claude is a module under `modules/harness/` that generates its own config from native skills, hooks, and models. OpenCode is the composed `layers/opencode` layer, not a harness module. Agents that run OpenCode compose `opencode` (including `slack-agent` and `deepwriter`). Add a harness by adding a module — do not special-case tools in `materialize.nix`.
 
 ## Nix builds — do not reimplement in TypeScript
 
@@ -52,9 +52,10 @@ We use **Nix for evaluation and materialization on purpose**. Nix is good at
 reproducible composition, dependency closure, and store-backed builds. That is
 not an implementation detail of `rig` — it is an architectural constraint.
 
-**Flake architecture (ADR):** layers and agents are **standalone flakes** with a fixed
-`kitLayers` / `kitAgent` output contract; the engine flake owns `lib.evalKit` /
-`lib.materializeAgent`. Local examples and remote repos are the same kind of input.
+**Flake architecture (ADR):** layer flakes expose one self-contained `layer`
+module; agent flakes expose `agent` plus their packages. The engine owns
+`lib.eval` / `lib.materializeAgent`, and `rig.lib.workspace` binds local modules
+and flake inputs into one catalog. Local examples and remote repos use the same contract.
 See [`docs/adr/2026-08-30-flake-architecture-adr.md`](./docs/adr/2026-08-30-flake-architecture-adr.md).
 Compose via `nix build <agent-flake>#default -o .agent` — not impure `--argstr root`.
 
@@ -74,7 +75,7 @@ S3 identity; its public website URL is the same `@` object. `card.json` has
 it does not list the closure. `sizeBytes` is the compressed unique NAR download
 (`FileSize`) of a fresh pull: for agents, unique(root∪home). `homeSizeBytes` is
 the unique FileSize of home NARs not already in the session root. Agent layer refs
-are incremental (shared NARs belong to the first stack layer). `systems[system]`
+are incremental (shared NARs belong to the first composed layer). `systems[system]`
 repeats store paths and those sizes. Pull subtracts paths already in the dest store. Package-less
 layers omit `storePath`.
 `nix copy` walks `narinfo` and stores each path once — two agents that share a
@@ -87,13 +88,13 @@ the **secretspec SDK** (`scopes.s3`). Pull is anonymous. Bare `name@tag` walks
 
 | Concern | Owner | Not allowed |
 |---|---|---|
-| Read layer/agent declarations (`depends`, skills, MCP, sandbox, files, hooks, secretspec, stack) | **`nix eval`** via engine flake `lib.evalKit` (wrapper: `rig/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix`; scanning a workspace tree as the API |
-| Compose + materialize `.agent/` (merged files, sandbox policy, native skills, `mcp.json`, collected `services.json`, secretspec extends, stack metadata, **all** harness configs) | **Nix derivation** via engine flake `lib.materializeAgent` / agent flake `packages.default` | Reimplementing merge/build in TypeScript; **copying store outputs with Bun/Node**; Bun-fetched skills; hand-written `opencode.json` in layers |
+| Read layer/agent declarations (`compose`, skills, MCP, sandbox, files, hooks, secretspec) | **`nix eval`** via `rig.lib.workspace` and engine `lib.eval` (wrapper: `rig/src/lib/nix-eval.ts`) | Regex / hand parsers over `default.nix`; scanning a workspace tree as the API |
+| Compose + materialize `.agent/` (merged files, sandbox policy, native skills, `mcp.json`, collected `services.json`, secretspec extends, compose metadata, **all** harness configs) | **Nix derivation** via engine flake `lib.materializeAgent` / agent flake `packages.default` | Reimplementing merge/build in TypeScript; **copying store outputs with Bun/Node**; Bun-fetched skills; hand-written `opencode.json` in model/tool layers |
 | Registry pull/push (**flake refs + locks**), runtime HTTP/ACP/attach CLI | **`rig` (Bun)** | Embedding a second composition engine; injecting absolute cache dirs into materialize; treating registry pull as a source-tree copy for builds |
 
 Rules for agents and humans:
 
-1. **One eval path** — every feature that needs Nix module data goes through the engine flake `lib.evalKit` (wrapper: `rig/src/lib/nix-eval.ts` → `nix eval .#kitCatalog`). Do not add a second parser.
+1. **One eval path** — every feature that needs Nix module data goes through `rig.lib.workspace` / engine `lib.eval` (wrapper: `rig/src/lib/nix-eval.ts` → targeted `.#rig.catalog` outputs). Do not add a second parser.
 2. **Build in Nix** — if the output is a composed agent artifact (or anything that should be bit-reproducible from layers), extend the engine flake / agent flake. `rig build` runs `nix build <agent-flake>#default -o <dir>`; it must **not** `cp` from the nix store into a hand-made tree.
 3. **Thin CLI** — TypeScript may orchestrate (args, registries as flake refs, `nix build`/`nix eval`, talking to **runtime**). It must not become the place where layer merge semantics live or where build products are reconstituted.
 4. **Why** — one composition semantics (module system + flakes), cacheable builds, local and remote layers/agents interchangeable, no drift between devenv and materialize, no fragile text munging of Nix.
@@ -227,14 +228,14 @@ Details in `docs/superpowers/roadmap.md`.
 
 ## Layers (capability model)
 
-Layers are the unit of composition. Agents are ordered stacks. Later layers override earlier ones unless a path is **mergeable**. Every agent stack starts with **base** (`repo.slopkit.dev/base:latest`); agents do not list it.
+Layers are the unit of composition. Agents use ordered compose lists. Later layers override earlier ones unless a path is **mergeable**. Every agent composition starts with **base** (`repo.slopkit.dev/base:latest`); agents do not list it.
 
 ### Skills (native entity)
 
 Skills are first-class composed data, not a harness-specific file drop.
 
 - Layers **declare** them (`agent.layers.<name>.skills` — local `path` or GitHub `repo`+`rev`+SRI `hash`).
-- `evalKit` **collects** them onto the agent (`agent.skills`; later stack entries win on the same name).
+- `lib.eval` **collects** them onto the agent (`agent.skills`; later compose entries win on the same name).
 - Materialize always installs the canonical tree at `skills/<name>/`.
 - The `layers/opencode` layer installs that tree into `.config/opencode/skills`, `.agents/skills`, and `opencode.json` `"skills": ["~/skills"]`; Claude Code’s harness module installs it into `.claude/skills`. Defining a skill is enough — do not add per-harness copies or `files."opencode.json"`.
 
@@ -252,7 +253,7 @@ skills = [{
 
 If the repo contents at that rev change, the hash no longer matches and the Nix build fails. Kit does **not** run `npx skills add` or pass skill paths into Nix.
 
-Local and GitHub skills compose the same way in the stack.
+Local and GitHub skills compose the same way in the ordered layer list.
 
 ### Models (portable)
 
@@ -280,7 +281,7 @@ Each layer may declare **sandbox** policy. **Default for an agent runtime: nothi
 | **Egress network** | Deny all | Allow by **domain**, **IP**, or **subnet** (CIDR) |
 | **Filesystem writes** | Deny all (except runtime-managed ephemeral paths the runtime defines) | Allow writes only under listed **paths** (globs or prefixes) |
 
-Merge across the stack: **union of allow rules** from enabled layers — **later layers may widen** (add allows). An agent may set additional allows. Explicit **deny** lists (if present) apply after allows; later stack entries win on conflicting deny/allow for the same selector. Build fails on malformed selectors.
+Merge across the composition: **union of allow rules** from composed layers — **later layers may widen** (add allows). An agent may set additional allows. Explicit **deny** lists (if present) apply after allows; later compose entries win on conflicting deny/allow for the same selector. Build fails on malformed selectors.
 
 Enforcement is backend-specific (Firecracker net + guest LSM/landlock / runtime proxy; `nix` backend uses the best available host controls and must document gaps). No grant ⇒ no access.
 
@@ -303,7 +304,7 @@ sandbox = {
 ### Files
 
 - **Default:** same destination path from two layers → **build error**, unless byte-identical (then OK, once).
-- **Mergeable paths** (configurable; defaults include `AGENTS.md`): concatenate in **stack order** (base → later), with clear separators / provenance headers.
+- **Mergeable paths** (configurable; defaults include `AGENTS.md`): concatenate in **compose order** (base → later), with clear separators / provenance headers.
 - Non-mergeable conflicts with differing content always fail the build.
 
 ### Hooks module (cross-harness)
@@ -349,7 +350,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - Keep the harness runner harness-agnostic (no Flue-specific knowledge); `@flue` and Flue Node layout belong in the flue layer. Prefer Flue as a warm session service, agent Node packages under `/lib` with Flue-only resolve, workspace deps under workdir/`node_modules`, and no HOME→`/lib` mapping. Prefer layers to declare language/runtime deps via generic language modules so agent and workspace installs do not conflict. Layer `tools` are harness tools (not MCP); OpenCode installs `.opencode/tools/<name>.ts` (attr key is the tool name, e.g. `slack-send-message`); `disableNativeTools` denies built-in harness tools and keeps collected layer tools.
 - Prefer a dedicated `secretGuard` layer over general secrets options: the engine submodule stays `description`/`required`/`default`; the layer extends `secrets.*.secret`. Keep the privileged-process list on that layer (`harness:`/`service:`/`mcp:`); other layers and agents may change it.
 - Agents and layers can both declare triggers (many per agent or layer). Vendor layers (e.g. `slack-triggers`, GitLab, GitHub) own auth and the trigger kinds they expose; webhook endpoint shape is up to the vendor layer. Optional Mustache `session` names the upserted session (Slack: `{{payload.team_id}}-{{payload.event.channel}}`). Document triggers on the rig website, not in this monorepo.
-- Names are camelCase: Nix option keys, layer names and ids (and their `layers/<name>` directory), generated artifacts, and JS/TS identifiers. Repo file names and skill ids stay kebab-case (the Agent Skills `name:` must be lowercase and match `skills/<name>/`); layer ids that already shipped (`git-ssh`, `github-skill`, `agent-browser`) keep theirs. User-facing names are `rig` (`rig build`, not `compose` or `kit`); keep the Nix contract names (`kitLayers`, `kitAgent`, `lib.evalKit`).
+- Names are camelCase: Nix option keys, layer names and ids (and their `layers/<name>` directory), generated artifacts, and JS/TS identifiers. Repo file names and skill ids stay kebab-case (the Agent Skills `name:` must be lowercase and match `skills/<name>/`); layer ids that already shipped (`git-ssh`, `github-skill`, `agent-browser`) keep theirs. User-facing names are `rig`; Nix uses `layer`, `agent`, `rig.layers`, `rig.catalog`, `rig.lib.workspace`, and `rig.lib.eval`.
 - When asked to implement something, ask which of: Keep in Cursor (this session implements, Agency skill still tracks kit work), Dispatch to Rig (open kit::spec or kit::task and hand off to remote Agency agents on production Rig), or Execute without the Agency skill (no .slopkit/ files, no kit MRs). Do not default.
 
 ## Learned Workspace Facts
@@ -359,7 +360,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 - GitLab project is `gitlab.techtailors.net/slopkit/rig`; keep it as the only git remote and do not re-add Cursor `origin`. This repo replaces the previous relay. Agency child webhook is `https://relay.slopkit.dev/hooks/gitlab`. Overlays live under `.slopkit/` (`config.ts`, specs, plans). `kit:ensure-agent-members` is the manual default-branch job from the Agency template. Register the project webhook (push, issue, MR, note) with that URL; do not only document it. The product website lives in GitLab `slopkit/rig-website` (static slopkit UI, family header/footer, `https://rig.slopkit.dev`); do not add `website/` or a resources page in this monorepo. Public `install.sh` is served from that site and must pick the host artifact (`rig-linux-x64|arm64`, `rig-darwin-arm64|x64`); CI publishes those plus `install.sh` to the generic `rig` package. The live stub and fetched installer both use `#!/usr/bin/env bash`. `rig update` downloads that installer and execs bash on it. When nix is missing, `install.sh` installs nix-portable to `~/.local/bin/nix` (do not upload nix-portable from CI).
 - Runtime deploy must stay `privileged = true` so bwrap user namespaces work on the relay; do not bind-mount the runtime container's host bash store path over the dest-store session root — the published root already provides `/bin/bash`. Session create skips `nix copy` when the agent store path already exists on the runtime PVC; first create after a republish (new hash) still pulls. Agency preview PVC is 5Gi (not prod's 20Gi). Prod and preview `deploy.nix` pass `SLACK_SIGNING_SECRET` and `SLACK_BOT_TOKEN` from GitLab CI variables the same way as `DEEPSEEK_API_KEY`.
 - Package-less layers (e.g. unslop) are not bwrap roots and must not include shell; they still merge into agent roots that are.
-- Pulled agents and local runtime do not require a kit workspace (`flake.nix`); that is only for authoring custom images. `rig workspace init` clones `https://gitlab.techtailors.net/slopkit/rig-workspace.git` into `rig-workspace` (or a given directory). `--url` overrides. Needs git, not a kit workspace. Default session name from an agent image ref is the artifact name (`deepwriter`), not the tag (`latest`). A runtime tree with `flake.nix` but no `.git` (the container image) treats a bare agent name as `name@latest` and pulls it — do not nix-eval `/app`. A git checkout still builds from the catalog. Agent webhook routes 404 until that image is on the runtime.
+- Pulled agents and local runtime do not require a workspace flake; that is only for authoring custom images. `rig new workspace` creates the empty `rig.lib.workspace` flake, and `rig new layer|agent` can initialize one in place. Default session name from an agent image ref is the artifact name (`deepwriter`), not the tag (`latest`). A runtime tree with `flake.nix` but no `.git` (the container image) treats a bare agent name as `name@latest` and pulls it — do not nix-eval `/app`. A git checkout still builds from the catalog. Agent webhook routes 404 until that image is on the runtime.
 - Runtime image builds must `COPY patches/` before `bun install --frozen-lockfile` because `bun.lock` references patched deps (e.g. `secretspec@0.20.0.patch`).
 - `repo.slopkit.dev` is the default named registry (Garage website bucket); `loadCatalog` must prefer anonymous HTTPS `catalog.json` before S3 so publish does not wipe foreign home-page entries.
 - Opt-in `secretGuard` layer wraps session processes with `LD_PRELOAD`; the runtime holds the real↔fake map and guest env is fakes unless the process id is privileged. Default privileged: `service:opencode`, `harness:opencode`, `harness:claude` — Bun `--compile` binaries with a static BoringSSL, so the wrap cannot rewrite their own TLS. Flue and Node MCP servers run on a dynamic libssl, so exec/stdio/`SSL_write` covers them and they stay unprivileged. No MITM proxy. `rig shell --raw-secrets` is real env, no preload.

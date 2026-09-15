@@ -24,7 +24,7 @@ export function formatSecretSpecError(err: unknown): string {
         : String(err);
   const first = msg.split("\n")[0] ?? msg;
   if (kind === "no_manifest" || /No secretspec.toml/.test(msg)) {
-    return "no secretspec.toml here — publish/push needs a kit workspace with S3 credentials (scopes.s3)";
+    return "no secretspec.toml here — publish/push needs a rig workspace with S3 credentials (scopes.s3)";
   }
   if (kind === "no_provider_configured" || kind === "keyring") {
     return `secretspec: ${first}. Run 'secretspec config global init' or put AWS_* in .env`;

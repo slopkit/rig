@@ -36,7 +36,7 @@ describe("nix session filesystem", () => {
     const root = join(tempRoot, "root");
     mkdirSync(materialize, { recursive: true });
     mkdirSync(root, { recursive: true });
-    writeFileSync(join(materialize, "stack.json"), '{"name":"test-agent"}');
+    writeFileSync(join(materialize, "compose.json"), '{"name":"test-agent"}');
 
     const backend = createNixBackend({
       workspaceRoot: tempRoot,
@@ -57,7 +57,7 @@ describe("nix session filesystem", () => {
       name: session.id,
     });
     expect(session.fs?.rootStorePath).toBe(root);
-    expect(existsSync(join(session.fs!.homeDir, "stack.json"))).toBe(true);
+    expect(existsSync(join(session.fs!.homeDir, "compose.json"))).toBe(true);
   });
 
   test("create preserves an explicit workdir", async () => {

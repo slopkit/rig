@@ -136,10 +136,9 @@ describe("pullLayer", () => {
     writeFileSync(
       join(FIXTURE, "layers", "demo", "flake.nix"),
       `{
-  description = "kit layer: demo";
+  description = "rig layer: demo";
   outputs = { self, ... }: {
-    kitLayers.demo = { ... }: { agent.layers.demo = { enable = true; description = "demo"; }; };
-    kitLayerMeta.demo = { name = "demo"; description = "demo"; depends = []; };
+    layer = { ... }: { description = "demo"; };
   };
 }
 `,

@@ -84,17 +84,22 @@ describe("findPushSource", () => {
     }
   });
 
-  test("reads kitAgent from a standalone flake dir", () => {
-    const dir = join(tmpdir(), `kit-push-agent-${process.pid}`);
+  test("reads an agent output from a standalone flake dir", () => {
+    const parent = join(tmpdir(), `rig-push-agent-${process.pid}`);
+    const dir = join(parent, "deepthinker");
     mkdirSync(dir, { recursive: true });
     writeFileSync(
       join(dir, "flake.nix"),
       `{
   outputs = { self }: {
-    kitAgent = { name = "deepthinker"; description = "x"; stack = []; };
+    agent = import ./default.nix;
   };
 }
 `,
+    );
+    writeFileSync(
+      join(dir, "default.nix"),
+      `{ layers ? {}, ... }: { name = "deepthinker"; description = "x"; compose = []; }\n`,
     );
     try {
       const src = findPushSource({
@@ -106,7 +111,7 @@ describe("findPushSource", () => {
       expect(src.name).toBe("deepthinker");
       expect(src.dir).toBe(dir);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(parent, { recursive: true, force: true });
     }
   });
 });
@@ -154,37 +159,19 @@ describe("resolvePushImage", () => {
     ).toThrow(/deepwriter/);
   });
 
-  test("resolves agency-${role} from an imported role-outputs flake", () => {
+  test("resolves a friendly top-level agent module from its workspace directory", () => {
     const dir = join(tmpdir(), `kit-push-agency-${process.pid}`);
-    mkdirSync(join(dir, "agents", "scaffolder"), { recursive: true });
+    mkdirSync(join(dir, "agents", "agency-scaffolder"), { recursive: true });
     mkdirSync(join(dir, "layers"), { recursive: true });
     writeFileSync(
-      join(dir, "agents", "role-outputs.nix"),
-      `{ role, description, nixpkgs, kit }: {
-  kitAgent = {
-    name = "agency-\${role}";
-    inherit description;
-  };
-}
-`,
-    );
-    writeFileSync(
-      join(dir, "agents", "scaffolder", "flake.nix"),
-      `{
-  outputs = { nixpkgs, kit, ... }:
-    import ../role-outputs.nix {
-      inherit nixpkgs kit;
-      role = "scaffolder";
-      description = "size specs";
-    };
-}
-`,
+      join(dir, "agents", "agency-scaffolder", "default.nix"),
+      `{ layers, ... }: { name = "agency-scaffolder"; description = "size specs"; compose = []; }\n`,
     );
     try {
       expect(
         resolvePushImage({
           dest: "repo.slopkit.dev/agency-scaffolder:8020f327",
-          path: "./agents/scaffolder",
+          path: "./agents/agency-scaffolder",
           cwd: dir,
           kitRoot: dir,
         }),

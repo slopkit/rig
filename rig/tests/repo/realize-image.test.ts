@@ -23,7 +23,7 @@ function pulled(): PullResult {
       repo: "https://cache.test",
       image: "https://cache.test/agents/demo@latest",
       avatarUrl: "",
-      stack: ["git", "shell"],
+      compose: ["git", "shell"],
       depends: [],
       layers: [
         {

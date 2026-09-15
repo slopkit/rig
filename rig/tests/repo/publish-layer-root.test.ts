@@ -22,7 +22,7 @@ function nixLayer(partial: Partial<NixLayer> & Pick<NixLayer, "name">): NixLayer
     sandbox: { networkAllow: [], networkDeny: [], fsWriteAllow: [], fsWriteDeny: [] },
     files: [],
     hooks: [],
-    dir: `kitLayers.${partial.name}`,
+    dir: `/workspace/layers/${partial.name}`,
     ...partial,
   };
 }
@@ -102,17 +102,17 @@ describe("publishLayerImage session root", () => {
 
   test("publishes a real layer archive and Nix source lock in its card", async () => {
     const writes: string[] = [];
-    const source = `${import.meta.dir}/../../../layers/unslop`;
+    const workspaceRoot = `${import.meta.dir}/../../..`;
     const published = await publishLayerImage({
-      root: "/kit",
+      root: workspaceRoot,
       client: fakeS3(writes),
       repo: "https://repo.slopkit.dev",
       name: "unslop",
       tag: "latest",
       catalog: emptyCatalog("https://repo.slopkit.dev"),
       log: () => {},
-      evalLayer: async () => nixLayer({ name: "unslop", dir: source }),
     });
+    expect(published.card.description).toContain("pstack unslop");
     expect(published.card.flake?.url).toBe(
       "https://repo.slopkit.dev/layers/unslop@latest/flake.tar.gz",
     );

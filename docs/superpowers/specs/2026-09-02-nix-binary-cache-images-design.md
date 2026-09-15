@@ -18,7 +18,7 @@ is `nix copy`.
 1. **Session root is a normal store path** — `buildEnv` of the given
    `packages`. Agent roots add bash/coreutils/bwrap/util-linux. Layer roots
    are that layer’s `packages` only. A package-less layer is not a bwrap
-   root; it still merges into agent roots via the stack. Do not copy the
+   root; it still merges into agent roots via the composition. Do not copy the
    closure into `$out`. `/bin/bash` is a store symlink when bash is in
    `packages`.
 2. **Publish** runs `nix copy --to file://…` for each layer that has

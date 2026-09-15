@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { evalAgent, evalLayer, evalCatalog, clearNixEvalCache } from "../../src/lib/nix-eval.ts";
+import { evalAgent, evalLayer, evalCatalog, evalLocalPath, clearNixEvalCache } from "../../src/lib/nix-eval.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
 
@@ -17,7 +17,14 @@ describe("nixEval (flake rig.catalog)", () => {
     expect(layer.secrets.GITLAB_TOKEN.required).toBe(true);
     expect(layer.secrets.GITLAB_TOKEN.secret).toBe(true);
     expect(layer.secrets.GITLAB_HOST.secret).toBe(false);
-  }, 30_000);
+  }, 5_000);
+
+  test("evalLayer supports hyphenated targeted output names", async () => {
+    clearNixEvalCache();
+    const layer = await evalLayer(ROOT, "git-ssh");
+    expect(layer.name).toBe("git-ssh");
+    expect(layer.depends).toEqual(["git"]);
+  }, 5_000);
 
   test("evalAgent requires the exact agent name", async () => {
     clearNixEvalCache();
@@ -28,14 +35,26 @@ describe("nixEval (flake rig.catalog)", () => {
     await expect(evalAgent(ROOT, "unslop")).rejects.toThrow(
       /agent 'unslop' not found.*rig new agent unslop/,
     );
-  }, 30_000);
+  }, 5_000);
 
   test("evalAgent devops expands compose dependencies", async () => {
     clearNixEvalCache();
     const agent = await evalAgent(ROOT, "devops");
     expect(agent.compose).toEqual(["base", "secretGuard", "git", "gitlab", "github"]);
     expect(agent.composeDeclared).toEqual(["secretGuard", "gitlab", "github"]);
-  }, 30_000);
+  }, 5_000);
+
+  test("evalLocalPath evaluates the referenced module instead of matching catalog names", async () => {
+    clearNixEvalCache();
+    const layer = await evalLocalPath(
+      ROOT,
+      join(ROOT, "layers", "git-ssh", "default.nix"),
+      "layer",
+      "local-git-ssh",
+    );
+    expect(layer.name).toBe("local-git-ssh");
+    expect(layer.description).toContain("SSH");
+  }, 5_000);
 
   test("evalCatalog lists layers and agents", async () => {
     clearNixEvalCache();

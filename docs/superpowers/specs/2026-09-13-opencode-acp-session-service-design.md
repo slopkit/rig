@@ -25,7 +25,7 @@ OpenCode is also not a layer today. The CLI is a package on `deepseek`. `modules
 3. **`deepseek`** is models, secrets, and sandbox only. It does not ship the OpenCode CLI.
 4. The engine collects layer **`services`** the same way it collects `mcp`. Materialize writes `services.json`. If any collected service has `work`, it writes `harness.json` `{ "mode": "service" }`. The runner does not name OpenCode. `work.kind: "acp"` means JSON-RPC on that process’s stdio. `--hostname` / `--port` are only a TCP ready probe for OpenCode’s internal HTTP backend.
 5. One OpenCode ACP session per rig session. Triggers and editor `session/prompt` both go through `enqueueSessionTurn` → `runSessionHarness`.
-6. Two collected services with `work`: later stack entry wins (same outcome as Flue overwriting OpenCode today). Flue may keep writing `services.json` from `modules/harness/flue.nix` until it moves onto this collect; that overwrite still wins when Flue is stacked.
+6. Two collected services with `work`: the later compose entry wins.
 
 ## Non-goals
 
@@ -42,7 +42,7 @@ OpenCode is also not a layer today. The CLI is a package on `deepseek`. `modules
 | Piece | Owner |
 |---|---|
 | `pkgs.opencode`, `acp.sh`, `opencode.json`, hooks plugin, skill links, kit-tools | **`layers/opencode`** |
-| Layer option `services`, collect, `services.json` / `harness.json` | Engine (`evalKit` / materialize) |
+| Layer option `services`, collect, `services.json` / `harness.json` | Engine (`lib.eval` / materialize) |
 | `work.kind: "acp"`, stdio JSON-RPC client, ready TCP, update relay | Runtime (generic) |
 | Session tab / `/v1/sessions/:id/acp` | Runtime ACP bridge (unchanged contract) |
 | `service:opencode` on the privileged list | secretGuard layer default |
@@ -65,7 +65,7 @@ OpenCode is also not a layer today. The CLI is a package on `deepseek`. `modules
 
 `privileged` on the materialized service is `true` when `service:<attr>` is on the secretGuard privileged list (`service:opencode` for attr `opencode`). Layers do not copy that boolean by hand.
 
-`evalKit` collects services in stack order. Same attr name: later wins. If more than one service has `work`, only the last remains `work`; earlier `work` is dropped.
+`lib.eval` collects services in compose order. Same attr name: later wins. If more than one service has `work`, only the last remains `work`; earlier `work` is dropped.
 
 Materialize writes `services.json` from the collect. If any service has `work`, also `harness.json`:
 
@@ -75,13 +75,13 @@ Materialize writes `services.json` from the collect. If any service has `work`, 
 
 ### `layers/opencode`
 
-Enable like any layer (`enable` / stack). `depends = [ ]`. Packages: `[ pkgs.opencode ]`.
+Compose it like any layer. Packages: `[ pkgs.opencode ]`.
 
 The layer module generates vendor files from the composed agent (models, skills, hooks, tools, `disableNativeTools`). Paths stay the ones OpenCode already uses (`opencode.json`, `harness/opencode/opencode-kit-hooks.js`, `.opencode/plugins/kit-tools.ts`, `.opencode/tools/`, `.config/opencode/skills`, `.agents/skills`). It declares `services.opencode` as in **Service contract** below.
 
 It does not emit `run.sh`.
 
-Agents that should run OpenCode stack it. **slack-agent** and **deepwriter** add `opencode` (keep `deepseek`). Devops, support, and the skill demos do not.
+Agents that should run OpenCode compose it. **slack-agent** and **deepwriter** add `opencode` (keep `deepseek`). Devops, support, and the skill demos do not.
 
 ### Harness registry
 
@@ -105,7 +105,7 @@ Agents that should run OpenCode stack it. **slack-agent** and **deepwriter** add
 }
 ```
 
-`privileged` is true when `service:opencode` is on the secretGuard list (the default list includes it); the example is `false` because this template does not stack secretGuard. Keep `harness:opencode` on that list.
+`privileged` is true when `service:opencode` is on the secretGuard list (the default list includes it); the example is `false` because this template does not compose secretGuard. Keep `harness:opencode` on that list.
 
 `acp.sh` splits `OPENCODE_ACP_LISTEN` and execs:
 
@@ -192,7 +192,7 @@ Engine (`modules/agent/flake.nix`), not the umbrella catalog:
 - `empty-harnesses`: no `opencode.json`, no `acp.sh` (OpenCode is not stacked).
 - `acp.sh` with `OPENCODE_ACP_LISTEN=127.0.0.1:4096` execs `opencode acp --cwd /home/agent/workdir --hostname 127.0.0.1 --port 4096`.
 
-Umbrella slack-agent / deepwriter checks: stack includes `opencode`; drop `run.sh` / `mode == "run"` asserts. Do not add `OPENCODE_ACP_LISTEN` to the root flake.
+Umbrella slack-agent / deepwriter checks: compose includes `opencode`; drop `run.sh` / `mode == "run"` asserts. Do not add `OPENCODE_ACP_LISTEN` to the root flake.
 
 Runtime:
 

@@ -39,7 +39,7 @@ describe("session-fs", () => {
 
   test("prepareSessionFs seeds home from materialize and binds host workdir", async () => {
     const mat = mkdtempSync(join(tmpdir(), "mat-"));
-    writeFileSync(join(mat, "stack.json"), '{"name":"t"}');
+    writeFileSync(join(mat, "compose.json"), '{"name":"t"}');
     mkdirSync(join(mat, "skills"), { recursive: true });
     const hostWd = mkdtempSync(join(tmpdir(), "wd-"));
     writeFileSync(join(hostWd, "README"), "hi");
@@ -50,7 +50,7 @@ describe("session-fs", () => {
       rootStorePath: root,
       materializeStorePath: mat,
     });
-    expect(existsSync(join(prepared.homeDir, "stack.json"))).toBe(true);
+    expect(existsSync(join(prepared.homeDir, "compose.json"))).toBe(true);
     expect(existsSync(join(prepared.homeDir, "workdir"))).toBe(false);
     expect(prepared.workdirHostPath).toBe(hostWd);
     expect(readFileSync(sessionFsLayout("s1").rootPathFile, "utf8").trim()).toBe(root);
@@ -249,12 +249,12 @@ describe("session-fs", () => {
 
     test("starts git clone before the home tree is copied", async () => {
       const mat = mkdtempSync(join(tmpdir(), "mat-"));
-      writeFileSync(join(mat, "stack.json"), '{"name":"t"}');
+      writeFileSync(join(mat, "compose.json"), '{"name":"t"}');
       const root = mkdtempSync(join(tmpdir(), "root-"));
-      let homeHadStack = true;
+      let homeHadCompose = true;
       const spawn = spyOn(Bun, "spawn").mockImplementation(((cmd, opts) => {
         const home = join(data, "sessions", "clone-first", "home");
-        homeHadStack = existsSync(join(home, "stack.json"));
+        homeHadCompose = existsSync(join(home, "compose.json"));
         return {
           exited: Promise.resolve(0),
           stderr: new Response("").body,
@@ -271,8 +271,8 @@ describe("session-fs", () => {
           rootStorePath: root,
           materializeStorePath: mat,
         });
-        expect(homeHadStack).toBe(false);
-        expect(existsSync(join(data, "sessions", "clone-first", "home", "stack.json"))).toBe(
+        expect(homeHadCompose).toBe(false);
+        expect(existsSync(join(data, "sessions", "clone-first", "home", "compose.json"))).toBe(
           true,
         );
       } finally {

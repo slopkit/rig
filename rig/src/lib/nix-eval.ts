@@ -5,10 +5,8 @@
  * or nested agent/layer flakes — never by regex-parsing default.nix.
  * See docs/adr/2026-08-30-flake-architecture-adr.md
  */
-import { $ } from "bun";
 import { join } from "node:path";
 import { resolveNix } from "./nix-bin.ts";
-import { findCatalogAgent } from "./resolve-agent.ts";
 import { mapNixFailure } from "./errors.ts";
 
 export type NixSkill = {
@@ -159,26 +157,44 @@ const cache = new Map<string, unknown>();
 async function nixEvalJson<T>(
   root: string,
   installable: string,
-  context: { command?: string; target?: string } = {},
+  context: {
+    command?: string;
+    target?: string;
+    apply?: string;
+    impure?: boolean;
+  } = {},
 ): Promise<T> {
-  const key = `${root}::${installable}`;
+  const key = `${root}::${installable}::${context.apply ?? ""}`;
   if (cache.has(key)) return cache.get(key) as T;
 
   const nix = await resolveNix();
-  const result = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes eval --json --no-update-lock-file --no-write-lock-file ${installable}`
-    .cwd(root)
-    .quiet()
-    .nothrow();
-  if (result.exitCode !== 0) {
-    const stderr = result.stderr.toString().trim();
-    const stdout = result.stdout.toString().trim();
-    const detail = [stderr, stdout].filter(Boolean).join("\n") || `exit ${result.exitCode}`;
+  const argv = [
+    nix,
+    "--extra-experimental-features",
+    "nix-command",
+    "--extra-experimental-features",
+    "flakes",
+    "eval",
+    "--json",
+    "--no-update-lock-file",
+    "--no-write-lock-file",
+  ];
+  if (context.impure) argv.push("--impure");
+  if (context.apply) argv.push("--apply", context.apply);
+  argv.push(installable);
+  const proc = Bun.spawn(argv, { cwd: root, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  if (exitCode !== 0) {
+    const detail = [stderr.trim(), stdout.trim()].filter(Boolean).join("\n") || `exit ${exitCode}`;
     throw new Error(mapNixFailure(detail, {
       command: context.command ?? "nix eval",
       target: context.target ?? installable,
     }));
   }
-  const stdout = result.stdout.toString();
   let parsed: T;
   try {
     parsed = JSON.parse(stdout) as T;
@@ -225,27 +241,73 @@ export async function evalCatalog(root: string): Promise<NixCatalog> {
 }
 
 export async function evalLayer(root: string, name: string): Promise<NixLayer> {
-  const catalog = await evalCatalog(root);
-  const layer = catalog.layers[name];
-  if (!layer) {
+  let layer: Omit<NixLayer, "depends"> & { depends?: string[]; compose?: string[] };
+  try {
+    layer = await nixEvalJson(root, `.#rig.catalog.layers.${JSON.stringify(name)}`, {
+      command: "rig inspect",
+      target: `layer '${name}'`,
+    });
+  } catch {
     throw new Error(
       `layer '${name}' is not in this workspace\nor create it locally: rig new layer ${name}`,
     );
   }
-  return layer;
+  return { ...layer, depends: layer.depends ?? layer.compose ?? [] };
 }
 
 export async function evalAgent(root: string, name: string): Promise<NixAgent> {
-  const catalog = await evalCatalog(root);
-  let summary;
+  let agent: Omit<NixAgent, "compose" | "composeDeclared"> & {
+    compose?: string[];
+    composeDeclared?: string[];
+  };
   try {
-    summary = findCatalogAgent(catalog.agents, name);
+    agent = await nixEvalJson(root, `.#rig.catalog.agents.${JSON.stringify(name)}`, {
+      command: "rig inspect",
+      target: `agent '${name}'`,
+    });
   } catch {
     throw new Error(`agent '${name}' not found (agents/${name}). Create it: rig new agent ${name}`);
   }
   return {
-    ...summary,
-    layers: catalog.layers,
+    ...agent,
+    composeDeclared: agent.composeDeclared ?? [],
+    compose: agent.compose ?? [],
+  };
+}
+
+export async function evalLocalPath(
+  root: string,
+  modulePath: string,
+  kind: "layer",
+  name: string,
+): Promise<NixLayer>;
+export async function evalLocalPath(
+  root: string,
+  modulePath: string,
+  kind: "agent",
+  name: string,
+): Promise<NixAgent>;
+export async function evalLocalPath(
+  root: string,
+  modulePath: string,
+  kind: "layer" | "agent",
+  name: string,
+): Promise<NixLayer | NixAgent> {
+  const raw = await nixEvalJson<NixLayer | NixAgent>(root, ".#rig.inspect", {
+    command: "rig inspect",
+    target: modulePath,
+    impure: true,
+    apply: `inspect: inspect { path = builtins.toPath ${JSON.stringify(modulePath)}; kind = ${JSON.stringify(kind)}; name = ${JSON.stringify(name)}; }`,
+  });
+  if (kind === "layer") {
+    const layer = raw as NixLayer;
+    return { ...layer, depends: layer.depends ?? layer.compose ?? [] };
+  }
+  const agent = raw as NixAgent;
+  return {
+    ...agent,
+    composeDeclared: agent.composeDeclared ?? [],
+    compose: agent.compose ?? [],
   };
 }
 

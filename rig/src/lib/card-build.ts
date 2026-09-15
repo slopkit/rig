@@ -177,7 +177,7 @@ export function buildLayerCard(opts: {
     repo: opts.repo,
     image,
     avatarUrl: publicObjectUrl(opts.repo, `${prefix}/${avatar.file}`),
-    stack: [],
+    compose: [],
     depends: opts.layer.depends,
     layers: opts.layer.depends.map((name) => layerRef(opts.repo, name, opts.tag, "")),
     secrets,
@@ -255,7 +255,7 @@ export function buildAgentCard(opts: {
     image,
     avatarUrl: specAvatar ??
       publicObjectUrl(opts.repo, `${prefix}/${avatar.file}`),
-    stack: opts.agent.compose,
+    compose: opts.agent.compose,
     depends: [],
     layers,
     secrets,

@@ -2,12 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { findCatalogAgent, resolveAgentName } from "../../src/lib/resolve-agent.ts";
 
 const agents = [
-  { name: "devops", stack: ["base", "git", "gitlab", "github"] },
-  { name: "gitlab-only", stack: ["base", "git", "gitlab"] },
-  { name: "github-skill-demo", stack: ["base", "github-skill"] },
+  { name: "devops", compose: ["base", "git", "gitlab", "github"] },
+  { name: "gitlab-only", compose: ["base", "git", "gitlab"] },
+  { name: "github-skill-demo", compose: ["base", "github-skill"] },
   {
     name: "deepwriter",
-    stack: ["base", "shell", "git", "git-ssh", "unslop", "deepseek"],
+    compose: ["base", "shell", "git", "git-ssh", "unslop", "deepseek"],
   },
 ];
 
@@ -43,12 +43,12 @@ describe("resolveAgentName", () => {
 
 describe("findCatalogAgent", () => {
   const catalog = {
-    scaffolder: { name: "agency-scaffolder", stack: ["flue"] },
-    planner: { name: "agency-planner", stack: ["flue"] },
-    deepwriter: { name: "deepwriter", stack: ["unslop"] },
+    scaffolder: { name: "agency-scaffolder", compose: ["flue"] },
+    planner: { name: "agency-planner", compose: ["flue"] },
+    deepwriter: { name: "deepwriter", compose: ["unslop"] },
   };
 
-  test("looks up by kitAgent.name when the catalog key differs", () => {
+  test("looks up by exported agent name when the catalog key differs", () => {
     expect(findCatalogAgent(catalog, "agency-scaffolder").name).toBe(
       "agency-scaffolder",
     );

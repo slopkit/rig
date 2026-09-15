@@ -35,7 +35,7 @@ function card(opts: {
     repo: "https://cache.test",
     image: `https://cache.test/agents/${opts.name}@${tag}`,
     avatarUrl: "avatar.png",
-    stack: opts.layers.map((l) => l.name),
+    compose: opts.layers.map((l) => l.name),
     depends: [],
     layers: opts.layers.map((l) => ({
       name: l.name,
@@ -74,7 +74,7 @@ function layerCard(opts: {
     repo: "https://cache.test",
     image: `https://cache.test/layers/${opts.name}@${tag}`,
     avatarUrl: "avatar.png",
-    stack: [],
+    compose: [],
     depends: [],
     layers: [],
     secrets: [],

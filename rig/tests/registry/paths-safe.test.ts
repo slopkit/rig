@@ -64,7 +64,7 @@ describe("path safety", () => {
     const { writeFileSync } = await import("node:fs");
     writeFileSync(
       join(layer, "flake.nix"),
-      `{ description = "t"; outputs = { self }: { kitLayers.t = { ... }: {}; }; }\n`,
+      `{ description = "t"; outputs = { self }: { layer = { ... }: {}; }; }\n`,
     );
 
     const originalFetch = globalThis.fetch;

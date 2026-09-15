@@ -449,13 +449,13 @@ export async function runSessionHarness(
   if (!session.fs) throw new Error(`session ${session.id} has no filesystem`);
   const label = session.name ?? session.id;
   if (!existsSync(join(session.fs.homeDir, "harness.json"))) {
-    // A stack with no harness layer has nothing to run — that is not a reason
+    // A composition with no harness layer has nothing to run — that is not a reason
     // to fail session create.
     runtimeLog(`session ${label} harness skipped — no harness.json`);
     return {
       code: 1,
       stopReason: "error",
-      output: `no harness.json in ${session.fs.homeDir} — agent stack declares no harness runner`,
+      output: `no harness.json in ${session.fs.homeDir} — agent composition declares no harness runner`,
     };
   }
   const harness = readHarnessJson(session.fs.homeDir);

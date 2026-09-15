@@ -27,7 +27,7 @@ function nixLayer(partial: Partial<NixLayer> & Pick<NixLayer, "name">): NixLayer
     sandbox: { networkAllow: [], networkDeny: [], fsWriteAllow: [], fsWriteDeny: [] },
     files: [],
     hooks: [],
-    dir: `kitLayers.${partial.name}`,
+    dir: `/workspace/layers/${partial.name}`,
     ...partial,
   };
 }
@@ -212,6 +212,7 @@ describe("buildAgentCard", () => {
     expect(card.avatarUrl).toBe("https://agency.slopkit.dev/avatars/richard.png");
     expect(card.layers[0]?.packages).toEqual(["glab-1.53.0"]);
     expect(card.layers[0]?.hooks?.[0]?.id).toBe("tool.before");
+    expect(card.compose).toEqual(["gitlab"]);
     expect(card.mcp).toEqual(["gitlab"]);
     expect(card.harnesses).toEqual(["opencode", "claude"]);
     expect(card.runCommands?.map((c) => c.command)).toEqual(

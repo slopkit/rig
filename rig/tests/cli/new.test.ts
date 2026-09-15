@@ -128,4 +128,40 @@ describe("rig new layer and agent", () => {
     expect(unsafe.stderr.toString()).toContain("unsafe name");
     expect(existsSync(join(cwd, "escape"))).toBe(false);
   });
+
+  test("fresh generated workspace evaluates and builds its friendly agent shape", () => {
+    const cwd = scratch();
+    expect(runRig(cwd, "new", "workspace", ".").exitCode).toBe(0);
+    expect(runRig(cwd, "new", "layer", "notes").exitCode).toBe(0);
+    expect(runRig(cwd, "new", "agent", "writer").exitCode).toBe(0);
+    const flakePath = join(cwd, "flake.nix");
+    writeFileSync(
+      flakePath,
+      readFileSync(flakePath, "utf8").replace(
+        "git+https://gitlab.techtailors.net/slopkit/rig?ref=main",
+        `path:${join(import.meta.dir, "../../..")}`,
+      ),
+    );
+
+    const evaluated = Bun.spawnSync([
+      "nix",
+      "--extra-experimental-features",
+      "nix-command flakes",
+      "eval",
+      "--json",
+      ".#rig.catalog.agents.writer",
+    ], { cwd, stdout: "pipe", stderr: "pipe" });
+    expect(evaluated.exitCode, evaluated.stderr.toString()).toBe(0);
+    expect(JSON.parse(evaluated.stdout.toString()).compose).toEqual(["base", "notes"]);
+
+    const built = Bun.spawnSync([
+      "nix",
+      "--extra-experimental-features",
+      "nix-command flakes",
+      "build",
+      ".#agents-writer",
+      "--no-link",
+    ], { cwd, stdout: "pipe", stderr: "pipe" });
+    expect(built.exitCode, built.stderr.toString()).toBe(0);
+  }, 30_000);
 });

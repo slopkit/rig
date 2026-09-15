@@ -23,7 +23,7 @@ const catalog: RepoCatalog = {
           pulls: 420,
         },
       ],
-      stack: ["shell", "unslop", "deepseek"],
+      compose: ["shell", "unslop", "deepseek"],
       skills: ["unslop"],
       packages: ["opencode-1.18.25"],
     },
@@ -61,7 +61,7 @@ function agentCard(): ArtifactCard {
     repo: "https://repo.slopkit.dev",
     image: "https://repo.slopkit.dev/agents/deepwriter@latest",
     avatarUrl: "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.svg",
-    stack: ["unslop", "deepseek"],
+    compose: ["unslop", "deepseek"],
     depends: [],
     layers: [
       {
@@ -224,7 +224,7 @@ describe("card HTML links", () => {
       description: "GitHub forge integration.",
       image: "https://repo.slopkit.dev/layers/github@latest",
       avatarUrl: "https://repo.slopkit.dev/layers/github@latest/avatar.svg",
-      stack: [],
+      compose: [],
       depends: ["git"],
       layers: [
         {

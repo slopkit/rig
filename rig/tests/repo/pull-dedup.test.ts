@@ -15,7 +15,7 @@ function card(name: string, layers: { name: string; storePath: string }[]): Arti
     repo: "https://cache.test",
     image: `https://cache.test/agents/${name}@1.0.0`,
     avatarUrl: "avatar.png",
-    stack: layers.map((l) => l.name),
+    compose: layers.map((l) => l.name),
     depends: [],
     layers: layers.map((l) => ({
       name: l.name,
@@ -77,7 +77,7 @@ describe("pull binary cache card", () => {
           repo: "https://cache.test",
           image: "https://cache.test/layers/unslop@latest",
           avatarUrl: "avatar.png",
-          stack: [],
+          compose: [],
           depends: [],
           layers: [],
           secrets: [],

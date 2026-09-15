@@ -76,7 +76,7 @@ export type ArtifactCard = {
   repo: string;
   image: string;
   avatarUrl: string;
-  stack: string[];
+  compose: string[];
   depends: string[];
   layers: CardLayerRef[];
   secrets: CardSecret[];
@@ -131,7 +131,7 @@ export type RepoCatalogEntry = {
   sizeBytes: number;
   pulls: number;
   versions: CardVersion[];
-  stack?: string[];
+  compose?: string[];
   depends?: string[];
   skills?: string[];
   packages?: string[];
@@ -188,7 +188,7 @@ export function catalogEntryFromCard(card: ArtifactCard): RepoCatalogEntry {
     sizeBytes: card.sizeBytes,
     pulls: card.pulls,
     versions: card.versions,
-    stack: card.stack,
+    compose: card.compose,
     depends: card.depends,
     skills: card.skills,
     packages: card.packages,

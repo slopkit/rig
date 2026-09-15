@@ -260,7 +260,7 @@ async function main(): Promise<void> {
         console.error("error: inspect requires a layer or agent name");
         process.exit(1);
       }
-      await inspectTarget(workspaceRoot, name);
+      await inspectTarget(workspaceRoot, name, startCwd);
       break;
     }
     case "shell": {
@@ -625,10 +625,6 @@ async function main(): Promise<void> {
       }
       break;
     }
-    case "workspace": {
-      await handleWorkspace(startCwd, args);
-      break;
-    }
     case "update": {
       cliArgs(args, {});
       const { runInstallerUpdate } = await import("./lib/update.ts");
@@ -658,29 +654,6 @@ try {
   await main();
 } catch (e) {
   die(e);
-}
-
-async function handleWorkspace(cwd: string, args: string[]): Promise<void> {
-  const { values, positionals } = cliArgs(args, {
-    url: { type: "string" },
-  });
-  const [sub, dest] = positionals;
-  if (sub !== "init") {
-    console.error("error: unknown workspace command");
-    console.error("usage: rig new workspace [directory]");
-    process.exit(1);
-  }
-  const { initWorkspace, workspaceDestLabel } = await import("./lib/workspace.ts");
-  try {
-    const result = await initWorkspace({
-      cwd,
-      dest,
-      url: values.url,
-    });
-    console.log(`cloned ${result.url} → ${workspaceDestLabel(dest)}`);
-  } catch (e) {
-    die(e);
-  }
 }
 
 async function handleRuntime(root: string, args: string[]): Promise<void> {

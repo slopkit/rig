@@ -14,8 +14,8 @@ in `materialize.nix` and more vendor files in layers.
 ## Decision
 
 1. **Skills are a native composed entity.** Layers still *declare* them
-   (`agent.layers.<name>.skills`). `evalKit` collects them onto the agent
-   (`agent.skills`, later stack entry wins on the same skill name). Canonical
+   (`skills`). `lib.eval` collects them onto the agent
+   (`agent.skills`, later compose entry wins on the same skill name). Canonical
    files always land at `$out/skills/<name>/`.
 
 2. **Models are portable.** Layers declare `models.default` and

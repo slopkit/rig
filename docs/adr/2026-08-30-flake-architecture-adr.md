@@ -27,9 +27,9 @@ Compose materializes via root packages (`nix build .#agents-<name>[-opencode]`),
 
 ## Decision
 
-**All Nix composition is flake-native.** Layers and agents are **standalone flakes** with a fixed output contract. The composition engine is a **kit flake** (library + materialize). The monorepo root is an **umbrella** that re-exports bundled flakes for convenience. Remote consumers pull layer/agent flakes by URL the same way they pull local `path:` flakes.
+**All Nix composition is flake-native.** Layers and agents are **standalone flakes** with fixed output contracts. The Rig engine provides evaluation, materialization, and the workspace helper. The monorepo root is an **umbrella** that re-exports bundled modules for convenience. Remote consumers pull layer flakes by URL the same way they use local `path:` flakes.
 
-### 1. Kit flake (composition engine)
+### 1. Rig flake (composition engine)
 
 **Location:** this repository’s Nix modules (root flake outputs and/or `modules/agent` as the engine source).
 
@@ -39,9 +39,10 @@ Compose materializes via root packages (`nix build .#agents-<name>[-opencode]`),
 
 | Output | Role |
 |---|---|
-| `lib.evalKit` | Evaluate agent/layer modules → metadata (catalog / layer / agent JSON-shaped attrs) |
+| `lib.eval` | Evaluate explicit agent/layer modules → JSON-shaped metadata |
 | `lib.materializeAgent` | Build the `.agent/` derivation (skills, mcp, sandbox, secretspec, hooks, …) |
-| `kitModules.options` | Shared `agent.*` option schema (`options.nix` / `layer.nix`) |
+| `lib.workspace` | Bind local workspace modules and layer flake inputs; expose `rig.catalog` and packages |
+| `modules.options` | Shared `agent.*` option schema (`options.nix` / `layer.nix`) |
 
 The engine **does not** scan a workspace `layers/` or `agents/` directory. Callers pass **explicit flake inputs / modules**.
 
@@ -52,16 +53,9 @@ Each layer is its own flake (e.g. `layers/gitlab/flake.nix`, or `github:org/kit-
 **Normative outputs:**
 
 ```nix
-outputs = { self, nixpkgs, ... }: {
-  # Required: one or more agent modules that define agent.layers.<name>
-  kitLayers.<name> = import ./default.nix; # Nix module
-
-  # Optional metadata for catalogs / hub (no build side effects)
-  kitLayerMeta.<name> = {
-    name = "<name>";
-    description = "...";
-    depends = [ "git" ]; # soft deps; agent flake still wires inputs
-  };
+outputs = { self, ... }: {
+  # Required: one self-contained Nix module.
+  layer = import ./default.nix;
 };
 ```
 
@@ -69,37 +63,34 @@ outputs = { self, nixpkgs, ... }: {
 
 - A layer may declare **multiple skills** (`skills = [ … ]`); local `path` and GitHub `repo`+`rev`+**SRI `hash`** are both first-class and resolved **inside Nix** (`pkgs.fetchFromGitHub`), never by the CLI.
 - Layer flakes must not assume monorepo paths outside `self`.
-- Compatibility test: any flake that exposes `kitLayers.<name>` is a valid kit layer.
+- Any extra workspace flake input must expose `layer`; other inputs are rejected.
 
 ### 3. Agent flake (local or remote — identical contract)
 
 Each agent is its own flake (e.g. `agents/devops/flake.nix`).
 
-**Normative inputs:** `nixpkgs`, `kit` (engine), plus **one flake input per layer** in the stack (path, git, or github — locked in `flake.lock`).
+**Normative inputs:** `nixpkgs`, `rig` (engine), plus one locked flake input per remote layer.
 
 **Normative outputs:**
 
 ```nix
-outputs = { self, nixpkgs, kit, layer-base, layer-gitlab, ... }:
+outputs = { self, nixpkgs, rig, gitlab, github, ... }:
 let
   system = "x86_64-linux"; # or flake-utils / eachDefaultSystem
   pkgs = nixpkgs.legacyPackages.${system};
-in {
-  kitAgent = {
-    name = "devops";
-    description = "...";
-    stack = [ "base" "gitlab" "github" ]; # names; depends expanded by kit lib
+  layers = {
+    base = rig.layers.base;
+    gitlab = gitlab.layer;
+    github = github.layer;
   };
+  agent = import ./default.nix;
+in {
+  inherit agent;
 
-  packages.${system}.default = kit.lib.materializeAgent {
+  packages.${system}.default = rig.lib.materializeAgent {
     inherit pkgs;
-    layers = [
-      layer-base.kitLayers.base
-      layer-gitlab.kitLayers.gitlab
-      # …
-    ];
-    agentModule = import ./default.nix;
-    harness = ""; # or "opencode"
+    layerModules = layers;
+    agentModule = agent;
   };
 };
 ```
@@ -108,20 +99,20 @@ in {
 
 - Composition is entirely expressed as **flake inputs + lock file**. No Bun `layersJson` map of absolute cache dirs into materialize.
 - Remote agents are pullable via `nix build github:org/my-agent#default` (or registry metadata that points at that flake ref).
-- Compatibility test: any flake that exposes `kitAgent` + `packages.<system>.default` (materialized agent) is a valid kit agent.
+- An agent flake exposes `agent` plus `packages.<system>.default` and `root`.
 
 ### 4. Monorepo root flake (umbrella)
 
 The repository root flake:
 
-- Exposes the **kit** engine outputs.
-- Re-exports bundled `layers.*` / `agents.*` (or documents path URLs to nested flakes).
+- Exposes the Rig engine outputs and `rig.lib.workspace`.
+- Re-exports bundled `layers.*`, `rig.catalog`, and agent packages.
 - Provides `checks` (nix-only composition tests with **no** dependency on `rig/` or `runtime/` Bun trees).
 - May provide convenience aliases (`packages.agents.devops`) that build nested agent flakes.
 
 Bundled layers/agents under `layers/*` and `agents/*` **each have their own `flake.nix`**, so they remain publishable/forkable without the umbrella.
 
-### 5. Kit CLI (Bun) role
+### 5. Rig CLI (Bun) role
 
 Allowed:
 
@@ -142,7 +133,7 @@ Preferred compose shape:
 nix build .#agents-devops -o .agent
 nix build ./agents/devops#default -o .agent
 # or remote:
-nix build github:example/kit-agent-devops#default -o .agent
+nix build github:example/rig-agent-devops#default -o .agent
 ```
 
 ### 6. What is not a flake input to materialize
@@ -167,7 +158,7 @@ nix build github:example/kit-agent-devops#default -o .agent
 
 - Local examples and remote layers/agents share one contract.
 - Builds are pure by default; pins (`rev` + `sha256` / flake lock) detect upstream changes.
-- Kit stays a thin orchestrator; Nix owns eval + materialize.
+- Rig stays a thin orchestrator; Nix owns eval + materialize.
 - Nix-only checks can build agent flakes without Bun.
 
 **Negative / costs**
@@ -178,8 +169,8 @@ nix build github:example/kit-agent-devops#default -o .agent
 
 **Migration notes (implementation follow-up)** — done:
 
-1. Kit + nested layer/agent flakes with the contracts above.
-2. `lib.evalKit` / `materializeAgent` take explicit modules (no `root` scan); legacy `kit-eval.nix` removed.
+1. Rig + nested layer/agent flakes use the contracts above.
+2. `lib.eval` / `materializeAgent` take explicit modules; `lib.workspace` is the only workspace scanner.
 3. `rig build` / `nix-eval.ts` / `materialize.ts` use flake outputs; no `--impure --argstr root`.
 4. GitHub skills only via `repo`+`rev`+SRI `hash` in layer modules.
 5. Registry stores `flake-ref.json` (url + lock); pull does not inject directory trees into materialize.

@@ -101,7 +101,7 @@ describe("publishAll", () => {
       ["latest", "abc1234"],
       {
         listLayers: async () => [{ name: "base", description: "", path: "" }],
-        listAgents: async () => [{ name: "deepwriter", stack: [], path: "" }],
+        listAgents: async () => [{ name: "deepwriter", compose: [], path: "" }],
         publishImage: async (_root, image, tags) => {
           published.push({ image, tags });
           return {
@@ -137,7 +137,7 @@ describe("retargetCard", () => {
     description: "",
     repo: "https://repo.slopkit.dev",
     image: "https://repo.slopkit.dev/agents/agency-scaffolder@abc",
-    stack: [],
+    compose: [],
     depends: [],
     layers: [],
     secrets: [],

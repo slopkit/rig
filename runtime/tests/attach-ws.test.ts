@@ -22,7 +22,7 @@ describe("shell websocket", () => {
     mkdirSync(homeDir, { recursive: true });
     mkdirSync(workdirHostPath, { recursive: true });
     mkdirSync(binDir, { recursive: true });
-    writeFileSync(join(homeDir, "stack.json"), '{"name":"attach-test"}');
+    writeFileSync(join(homeDir, "compose.json"), '{"name":"attach-test"}');
     const fakeBwrap = join(binDir, "bwrap");
     writeFileSync(
       fakeBwrap,
@@ -40,7 +40,7 @@ case "$*" in
   *"--bind $KIT_TEST_WORKDIR /home/agent/workdir"*) ;;
   *) exit 1 ;;
 esac
-test -f "$KIT_TEST_HOME/stack.json"
+test -f "$KIT_TEST_HOME/compose.json"
 IFS= read -r _
 printf '/home/agent\\n/home/agent/workdir\\n'
 `,
@@ -150,7 +150,7 @@ printf '/home/agent\\n/home/agent/workdir\\n'
         const all = chunks.join("");
         if (!sent && all.includes("[rig-runtime] pty ready")) {
           sent = true;
-          ws.send("echo $HOME; pwd; test -f $HOME/stack.json; exit\n");
+          ws.send("echo $HOME; pwd; test -f $HOME/compose.json; exit\n");
         }
         if (all.includes("[rig-runtime] shell exited")) {
           clearTimeout(t);

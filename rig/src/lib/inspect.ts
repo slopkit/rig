@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { existsSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { ArtifactCard } from "./card.ts";
-import { evalCatalog, evalAgent, type NixAgent, type NixCatalog, type NixLayer } from "./nix-eval.ts";
+import { evalAgent, evalLayer, evalLocalPath, type NixAgent, type NixCatalog, type NixLayer } from "./nix-eval.ts";
 import { isImageRepoRef } from "./image-ref.ts";
 import { isKitRoot } from "./root.ts";
 import { kitDataDir } from "../../../runtime/src/session-fs.ts";
@@ -19,8 +19,9 @@ export type InspectTarget = {
 };
 
 export function isExplicitInspectPath(raw: string): boolean {
+  if (/^https?:\/\//.test(raw) || isImageRepoRef(raw)) return false;
   return isAbsolute(raw) || raw === "." || raw === ".." || raw.startsWith("./") ||
-    raw.startsWith("../") || raw.startsWith(`${process.cwd()}/`);
+    raw.startsWith("../") || raw.includes("/");
 }
 
 function isPulledInspectRef(raw: string): boolean {
@@ -34,20 +35,22 @@ export function resolveInspectTarget(
 ): InspectTarget {
   const input = raw.trim();
   if (isExplicitInspectPath(input)) {
-    const path = resolve(opts.cwd, input);
-    if (!existsSync(path)) throw new Error(`inspect path not found: ${input}`);
-    const parts = path.split("/");
-    const parent = parts.at(-2);
-    const name = parts.at(-1)!;
-    const kind = parent === "agents" ? "agent" : parent === "layers" ? "layer" : undefined;
-    const local =
-      (kind === "agent" ? opts.catalog.agents[name] : kind === "layer" ? opts.catalog.layers[name] : undefined) ??
-      opts.catalog.layers[name] ??
-      opts.catalog.agents[name];
-    if (!local) throw new Error(`unknown local layer or agent path '${input}'`);
+    const resolved = resolve(opts.cwd, input);
+    if (!existsSync(resolved)) throw new Error(`no layer or agent at ${input}`);
+    const path = statSync(resolved).isDirectory() ? join(resolved, "default.nix") : resolved;
+    if (basename(path) !== "default.nix" || !existsSync(path)) {
+      throw new Error(`no layer or agent at ${input}`);
+    }
+    const artifactDir = dirname(path);
+    const parent = basename(dirname(artifactDir));
+    const name = basename(artifactDir);
+    const kind =
+      parent === "agents" ? "agent" :
+      parent === "layers" ? "layer" :
+      opts.catalog.agents[name] ? "agent" : "layer";
     return {
       source: "local",
-      kind: kind ?? (opts.catalog.layers[name] ? "layer" : "agent"),
+      kind,
       name,
       path,
     };
@@ -68,7 +71,11 @@ export function resolveInspectTarget(
   throw new Error(`unknown layer or agent '${raw}'`);
 }
 
-export async function inspectTarget(root: string, name: string): Promise<void> {
+export async function inspectTarget(
+  root: string,
+  name: string,
+  cwd = process.cwd(),
+): Promise<void> {
   const db = openRigDb(kitDataDir());
   try {
     const pulled = listLocalInspectImages(db);
@@ -76,26 +83,56 @@ export async function inspectTarget(root: string, name: string): Promise<void> {
     // the pulled index before evaluating RIG_ROOT, which may be unavailable.
     if (isPulledInspectRef(name)) {
       const target = resolveInspectTarget(name, {
-        cwd: process.cwd(),
+        cwd,
         catalog: { layers: {}, agents: {} },
         pulled,
       });
       console.log(formatPulledInspect(JSON.parse(target.pulled!.card) as ArtifactCard));
       return;
     }
+    if (isExplicitInspectPath(name)) {
+      const target = resolveInspectTarget(name, {
+        cwd,
+        catalog: { layers: {}, agents: {} },
+        pulled,
+      });
+      if (target.kind === "layer") {
+        printLayer(await evalLocalPath(root, target.path!, "layer", target.name));
+      } else {
+        printAgent(await evalLocalPath(root, target.path!, "agent", target.name));
+      }
+      return;
+    }
     const workspace = isKitRoot(root);
-    let catalog: NixCatalog = { layers: {}, agents: {} };
-    if (workspace) catalog = await evalCatalog(root);
-    const target = resolveInspectTarget(name, { cwd: process.cwd(), catalog, pulled });
-    if (target.source === "pulled") {
-      console.log(formatPulledInspect(JSON.parse(target.pulled!.card) as ArtifactCard));
-      return;
+    if (workspace) {
+      const layerPath = join(root, "layers", name, "default.nix");
+      if (existsSync(layerPath)) {
+        printLayer(await evalLayer(root, name));
+        return;
+      }
+      const agentPath = join(root, "agents", name, "default.nix");
+      if (existsSync(agentPath)) {
+        printAgent(await evalAgent(root, name));
+        return;
+      }
+      try {
+        printLayer(await evalLayer(root, name));
+        return;
+      } catch {
+        try {
+          printAgent(await evalAgent(root, name));
+          return;
+        } catch {
+          // Fall through to the pulled inventory.
+        }
     }
-    if (target.kind === "layer") {
-      printLayer(catalog.layers[target.name]!);
-      return;
     }
-    printAgent(await evalAgent(root, target.name));
+    const target = resolveInspectTarget(name, {
+      cwd,
+      catalog: { layers: {}, agents: {} },
+      pulled,
+    });
+    console.log(formatPulledInspect(JSON.parse(target.pulled!.card) as ArtifactCard));
   } finally {
     db.close();
   }
@@ -110,7 +147,7 @@ export function formatPulledInspect(card: ArtifactCard): string {
   ];
   if (card.storePath) lines.push(`store path: ${card.storePath}`);
   if (card.materializeStorePath) lines.push(`materialize store path: ${card.materializeStorePath}`);
-  lines.push(`compose: ${card.stack.join(" → ") || "(none)"}`);
+  lines.push(`compose: ${card.compose.join(" → ") || "(none)"}`);
   lines.push(`depends: ${card.depends.join(", ") || "(none)"}`);
   lines.push(`skills: ${(card.skillDetails?.map((s) => s.name) ?? card.skills).join(", ") || "(none)"}`);
   lines.push(`mcp: ${(card.mcpServers?.map((s) => s.name) ?? card.mcp).join(", ") || "(none)"}`);

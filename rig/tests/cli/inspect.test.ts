@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { commandHelp } from "../../src/lib/help.ts";
 import {
@@ -61,7 +61,7 @@ function card(overrides: Partial<ArtifactCard> = {}): ArtifactCard {
     repo: "https://repo.test",
     image: "https://repo.test/agents/pulled@latest",
     avatarUrl: "",
-    stack: ["base", "pulled"],
+    compose: ["base", "pulled"],
     depends: ["base"],
     layers: [],
     secrets: [{ name: "TOKEN", required: true }],
@@ -85,6 +85,8 @@ describe("inspect lookup", () => {
   test("recognizes explicit relative and absolute paths, not image refs", () => {
     expect(isExplicitInspectPath("./layers/lol")).toBe(true);
     expect(isExplicitInspectPath("./lol")).toBe(true);
+    expect(isExplicitInspectPath("layers/lol")).toBe(true);
+    expect(isExplicitInspectPath("agents/notes")).toBe(true);
     expect(isExplicitInspectPath("/tmp/lol")).toBe(true);
     expect(isExplicitInspectPath("lol@latest")).toBe(false);
     expect(isExplicitInspectPath("https://repo.test/agents/lol@latest")).toBe(false);
@@ -92,12 +94,43 @@ describe("inspect lookup", () => {
 
   test("uses explicit paths before local catalog names", () => {
     mkdirSync(join(DIR, "layers", "lol"), { recursive: true });
+    writeFileSync(join(DIR, "layers", "lol", "default.nix"), "{ ... }: { description = \"lol\"; }\n");
     const result = resolveInspectTarget("./layers/lol", {
       cwd: DIR,
-      catalog,
+      catalog: { layers: {}, agents: {} },
       pulled: [],
     });
     expect(result).toMatchObject({ source: "local", kind: "layer", name: "lol" });
+  });
+
+  test("resolves unprefixed workspace paths, direct default.nix, and absolute directories", () => {
+    mkdirSync(join(DIR, "layers", "lol"), { recursive: true });
+    mkdirSync(join(DIR, "agents", "notes"), { recursive: true });
+    writeFileSync(join(DIR, "layers", "lol", "default.nix"), "{ ... }: { description = \"lol\"; }\n");
+    writeFileSync(join(DIR, "agents", "notes", "default.nix"), "{ layers, ... }: { name = \"notes\"; compose = [ ]; }\n");
+    const empty = { layers: {}, agents: {} };
+    expect(resolveInspectTarget("layers/lol", { cwd: DIR, catalog: empty, pulled: [] }))
+      .toMatchObject({ kind: "layer", name: "lol", path: join(DIR, "layers", "lol", "default.nix") });
+    expect(resolveInspectTarget("agents/notes", { cwd: DIR, catalog: empty, pulled: [] }))
+      .toMatchObject({ kind: "agent", name: "notes", path: join(DIR, "agents", "notes", "default.nix") });
+    expect(resolveInspectTarget(join(DIR, "layers", "lol"), { cwd: DIR, catalog: empty, pulled: [] }))
+      .toMatchObject({ kind: "layer", name: "lol", path: join(DIR, "layers", "lol", "default.nix") });
+    expect(resolveInspectTarget(join(DIR, "layers", "lol", "default.nix"), { cwd: DIR, catalog: empty, pulled: [] }))
+      .toMatchObject({ kind: "layer", name: "lol", path: join(DIR, "layers", "lol", "default.nix") });
+  });
+
+  test("resolves ./lol from the caller's layers directory without a catalog entry", () => {
+    mkdirSync(join(DIR, "layers", "lol"), { recursive: true });
+    writeFileSync(join(DIR, "layers", "lol", "default.nix"), "{ ... }: { description = \"lol\"; }\n");
+    expect(resolveInspectTarget("./lol", {
+      cwd: join(DIR, "layers"),
+      catalog: { layers: {}, agents: {} },
+      pulled: [],
+    })).toMatchObject({
+      kind: "layer",
+      name: "lol",
+      path: join(DIR, "layers", "lol", "default.nix"),
+    });
   });
 
   test("resolves local names before pulled references", () => {
@@ -126,7 +159,7 @@ describe("inspect lookup", () => {
   test("reports missing explicit paths instead of falling back to names", () => {
     expect(() =>
       resolveInspectTarget("./lol", { cwd: DIR, catalog, pulled: [] }),
-    ).toThrow(/path.*not found/i);
+    ).toThrow("no layer or agent at ./lol");
   });
 });
 

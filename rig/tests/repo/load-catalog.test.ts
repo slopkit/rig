@@ -53,7 +53,7 @@ function nixLayer(partial: Partial<NixLayer> & Pick<NixLayer, "name">): NixLayer
     sandbox: { networkAllow: [], networkDeny: [], fsWriteAllow: [], fsWriteDeny: [] },
     files: [],
     hooks: [],
-    dir: `kitLayers.${partial.name}`,
+    dir: `/workspace/layers/${partial.name}`,
     ...partial,
   };
 }

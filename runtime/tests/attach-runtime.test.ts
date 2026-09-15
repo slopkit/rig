@@ -415,7 +415,7 @@ describe("resolveAttachRuntime", () => {
     mkdirSync(homeDir);
     mkdirSync(workdirHostPath);
     mkdirSync(binDir);
-    writeFileSync(join(homeDir, "stack.json"), "{}");
+    writeFileSync(join(homeDir, "compose.json"), "{}");
     symlinkSync("/bin/bash", debugShell);
     const fakeBwrap = join(binDir, "bwrap");
     writeFileSync(
@@ -431,7 +431,7 @@ case "$*" in
   *"--bind $KIT_TEST_WORKDIR /home/agent/workdir"*) ;;
   *) exit 1 ;;
 esac
-test -f "$KIT_TEST_HOME/stack.json"
+test -f "$KIT_TEST_HOME/compose.json"
 IFS= read -r _
 printf '/home/agent\\n/home/agent/workdir\\n'
 `,
@@ -479,7 +479,7 @@ printf '/home/agent\\n/home/agent/workdir\\n'
       await openShellPty(ws, session, root);
       writeShellPty(
         ws,
-        "echo $HOME; pwd; test -f $HOME/stack.json; exit\n",
+        "echo $HOME; pwd; test -f $HOME/compose.json; exit\n",
       );
       await Promise.race([
         closed,

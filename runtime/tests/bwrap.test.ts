@@ -307,7 +307,7 @@ describe("bwrapEnterArgs", () => {
 
     const home = mkdtempSync(join(tmpdir(), "kit-bwrap-home-"));
     const workdir = mkdtempSync(join(tmpdir(), "kit-bwrap-wd-"));
-    writeFileSync(join(home, "stack.json"), "{}\n");
+    writeFileSync(join(home, "compose.json"), "{}\n");
 
     const argv = bwrapEnterArgs({
       rootStorePath: root,
@@ -318,7 +318,7 @@ describe("bwrapEnterArgs", () => {
         "/bin/bash",
         "-c",
         'echo "$HOME"; pwd; command -v script; echo "$KIT_SESSION_ID"; ' +
-          'echo "${KIT_BWRAP_SECRET_PROBE:-unset}"; test -f "$HOME/stack.json"; ' +
+          'echo "${KIT_BWRAP_SECRET_PROBE:-unset}"; test -f "$HOME/compose.json"; ' +
           'mkdir -p /tmp/opencode && test -w /tmp/opencode',
       ],
     });

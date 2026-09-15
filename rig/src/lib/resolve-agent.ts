@@ -22,9 +22,8 @@ export function resolveAgentName(raw: string, agents: AgentRef[]): ResolvedAgent
 }
 
 /**
- * Catalog attr keys are directory names (`scaffolder`); `kitAgent.name` may
- * differ (`agency-scaffolder`). `rig push host/agency-scaffolder:tag` must
- * find the record by `.name`, not only by the attr key.
+ * Catalog attr keys are workspace directory names. Resolve by the exported
+ * agent name as well so callers are not coupled to the attr key.
  */
 export function findCatalogAgent<T extends { name: string }>(
   agents: Record<string, T>,
