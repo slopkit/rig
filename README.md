@@ -79,7 +79,9 @@ by name.
 Verified workflows are recorded in
 [`docs/recordings/workspace-compose.cast`](./docs/recordings/workspace-compose.cast)
 and
-[`docs/recordings/workspace-add.cast`](./docs/recordings/workspace-add.cast).
+[`docs/recordings/workspace-add.cast`](./docs/recordings/workspace-add.cast),
+plus the runtime session in
+[`docs/recordings/workspace-session.cast`](./docs/recordings/workspace-session.cast).
 
 ## S3 image repositories
 

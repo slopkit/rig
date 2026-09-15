@@ -1,0 +1,8 @@
+{"version":3,"term":{"cols":100,"rows":28},"timestamp":1789514901,"idle_time_limit":1.0,"command":"bash -lc 'set -o pipefail; export RIG_ROOT=/tmp/rig-compose-e2e.pVEnG6/ws; RIG=\"bun /home/wito/Projects/slopkit-rig/.worktrees/workspace-layer-compose/rig/src/index.ts\"; echo \"$ $RIG session create --agent writer --backend nix --workdir-persistent writer-recording\"; $RIG session create --agent writer --backend nix --workdir-persistent writer-recording 2>&1 | sed -E \"s/login=[^[:space:]]+/login=<one-time-ticket>/\"'","title":"Rig run a composed catalog agent","env":{"SHELL":"/run/current-system/sw/bin/nu"}}
+[0.004, "o", "$ bun /home/wito/Projects/slopkit-rig/.worktrees/workspace-layer-compose/rig/src/index.ts session create --agent writer --backend nix --workdir-persistent writer-recording\r\n"]
+[0.719, "o", "rig: session writer-delta creating — starting\r\n"]
+[0.001, "o", "rig: session writer-delta building agents-writer\r\n"]
+[0.201, "o", "rig: session writer-delta running\r\n"]
+[0.001, "o", "writer-delta  running\r\n"]
+[0.000, "o", "https://127.0.0.1:7443/sessions/writer-delta?login=<one-time-ticket>\r\nagent    writer\r\nbackend nix\r\nid       3ebd7c06-9d60-46f1-8513-7bb98b77aa25\r\n"]
+[0.006, "x", "0"]
