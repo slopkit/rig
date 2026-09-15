@@ -31,6 +31,7 @@ export const ANALYTICS_COMMAND_PATHS = [
   "attach",
   "build",
   "card serve",
+  "config analytics",
   "help",
   "inspect",
   "layer list",

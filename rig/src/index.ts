@@ -85,6 +85,8 @@ Usage:
                                Save a runtime and make it current (kept in runtimes.json)
   rig runtime switch [name]    Switch the current runtime; no name opens a TUI picker
   rig runtime list              List saved runtimes (* = current)
+  rig config analytics [on|off]
+                               Show or change anonymous telemetry
   rig update                   Download and run the latest install.sh
   rig version                  Print release version, build date, and commit
   rig --version | -V           Same as rig version
@@ -166,6 +168,11 @@ async function main(): Promise<void> {
   };
 
   switch (cmd) {
+    case "config": {
+      const { runConfigCommand } = await import("./lib/analytics-config.ts");
+      await runConfigCommand(args);
+      break;
+    }
     case "list-layers":
     case "layers": {
       cliArgs(args, {});
