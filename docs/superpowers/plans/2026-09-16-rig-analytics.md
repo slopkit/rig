@@ -9,10 +9,12 @@ collector, a local `analytics.duckdb` record, remote delivery to
 **Architecture:** A global rig lifecycle wrapper creates sanitized completion
 events and launches `rig-analytics-collector` as a separate process over
 stdin. The collector owns a local DuckDB queue, writes before attempting a
-bounded remote relay, and exits. The product-analytics repository gains a
-one-shot collector entry point while its existing long-running collector and
-generic ingest API stay intact. A new `rig-analytics` panel repository defines
-the versioned SlopKit catalog and MDX dashboard pages.
+bounded remote relay, and exits. The product-analytics repository builds and
+publishes the portable collector artifact while its existing long-running
+collector and generic ingest API stay intact. Rig release CI downloads the
+matching collector artifact and bundles it beside each rig binary. A new
+`rig-analytics` panel repository defines the versioned SlopKit catalog and MDX
+dashboard pages.
 
 **Tech Stack:** Bun, TypeScript, DuckDB, `@duckdb/node-api`, JSON Lines/stdin
 process IPC, product-analytics collector ingest API, Vite, MDX, React, ECharts,
@@ -56,12 +58,12 @@ and Nix/deploy.nix for the hosted panel.
 - Create `rig/tests/analytics-sanitize.test.ts`.
 - Create `rig/tests/analytics-client.test.ts`.
 - Create `rig/tests/analytics-lifecycle.test.ts`.
-- Modify `rig/src/lib/compile-rig.ts`: compile and package the sibling
-  collector target.
-- Modify `scripts/compile-rig.ts`: expose collector output alongside rig
-  outputs.
-- Modify compile/release tests: assert all supported host targets contain
-  both executables and that the collector uses no Nix interpreter.
+- Modify `rig/src/lib/compile-rig.ts`: preserve the rig target matrix and add
+  collector artifact naming/validation helpers.
+- Modify `scripts/compile-rig.ts`: acquire the matching collector artifact
+  alongside the compiled rig output.
+- Modify compile/release tests: assert all supported host targets resolve the
+  matching collector artifact and that its Linux ELF uses no Nix interpreter.
 - Modify `install.sh`: download and install the matching collector artifact
   beside `rig`.
 - Modify `.gitlab-ci.yml`: upload collector artifacts for every supported host
@@ -78,7 +80,11 @@ and Nix/deploy.nix for the hosted panel.
 - Create `collector/src/one-shot-main.ts`: executable entry point that exits
   after one event and bounded retry work.
 - Modify `collector/package.json`: add a one-shot build/run entry point.
-- Create collector tests for persistence, relay, retries, and validation.
+- Modify product-analytics release packaging: compile and publish portable
+  `rig-analytics-collector-{linux-x64,linux-arm64,darwin-arm64,darwin-x64}`
+  artifacts.
+- Create collector tests for persistence, relay, retries, validation, and
+  portable artifact naming.
 
 ### New `rig-analytics` panel repository
 
@@ -331,10 +337,17 @@ bun test collector/tests/one-shot.test.ts
 
 Expected: PASS.
 
-- [ ] **Step 8: Commit in the product-analytics repository**
+- [ ] **Step 8: Build and publish collector artifacts**
+
+Add the product-analytics release job that compiles the one-shot entrypoint
+for the four supported host targets and publishes the four exact artifact
+names consumed by rig release CI. The job must publish the collector without
+the panel and must apply the same portable loader checks required for rig.
+
+- [ ] **Step 9: Commit in the product-analytics repository**
 
 ```bash
-git add collector/src collector/tests/one-shot.test.ts collector/package.json
+git add collector/src collector/tests/one-shot.test.ts collector/package.json .gitlab-ci.yml
 git commit -m "feat: add one-shot analytics collector"
 ```
 
@@ -499,9 +512,9 @@ git commit -m "feat: record rig command telemetry"
 
 - [ ] **Step 1: Add compile tests**
 
-Assert that each supported target produces `rig-<target>` and
-`rig-analytics-collector-<target>`, with the expected Bun target and no
-`/nix/store` interpreter in either Linux ELF.
+Assert that each supported target produces `rig-<target>` and resolves
+`rig-analytics-collector-<target>`, with the expected Bun target for rig and
+no `/nix/store` interpreter in either Linux ELF artifact.
 
 - [ ] **Step 2: Run the focused test**
 
@@ -513,23 +526,25 @@ bun test rig/tests/cli/compile-portable.test.ts
 
 Expected: FAIL because only rig is compiled.
 
-- [ ] **Step 3: Add collector compile entry**
+- [ ] **Step 3: Add collector artifact acquisition**
 
-Extend the compile target map and entrypoint selection to compile
-`collector/src/one-shot-main.ts` into the sibling collector binary. Use the
-same official Bun targets, release defines, FHS interpreter rewriting, and
-portable-platform matrix as rig.
+Add a release helper that downloads the matching
+`rig-analytics-collector-<target>` artifact published by product-analytics.
+Validate its executable magic and Linux FHS interpreter before packaging it.
+Do not import product-analytics source or compile the collector in the rig
+checkout.
 
 - [ ] **Step 4: Package both binaries**
 
 Update `install.sh` to select and download both host artifacts into the same
-binary directory, and update the `publish-cli` job in `.gitlab-ci.yml` to
-upload `rig-analytics-collector-linux-x64`, `rig-analytics-collector-linux-arm64`,
+binary directory. Update the `publish-cli` job in `.gitlab-ci.yml` to fetch
+the four product-analytics collector artifacts, then upload them as
+`rig-analytics-collector-linux-x64`, `rig-analytics-collector-linux-arm64`,
 `rig-analytics-collector-darwin-arm64`, and
-`rig-analytics-collector-darwin-x64` for every release tag. Do not include
+`rig-analytics-collector-darwin-x64` for every rig release tag. Do not include
 panel files or product-analytics source in the rig distribution.
 
-- [ ] **Step 5: Run compile tests**
+- [ ] **Step 5: Run compile and artifact tests**
 
 Run:
 
@@ -537,7 +552,7 @@ Run:
 bun test rig/tests/cli/compile-portable.test.ts
 ```
 
-Expected: PASS.
+Expected: PASS with fixture collector artifacts.
 
 - [ ] **Step 6: Commit**
 
