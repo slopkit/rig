@@ -10,9 +10,10 @@
         inherit nixpkgs;
       };
     in {
-      inherit (engine) lib layers modules;
+      inherit (engine) lib modules;
+      layers = workspace.layers;
       rig = workspace.rig;
       packages = workspace.packages;
-      checks = workspace.packages;
+      checks = engine.checks;
     };
 }

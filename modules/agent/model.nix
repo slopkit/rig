@@ -43,7 +43,7 @@
         };
       }));
       default = { };
-      description = "Named providers contributed by this layer (later stack entries override the same id).";
+      description = "Named providers contributed by this layer (later compose entries override the same id).";
     };
   };
 }

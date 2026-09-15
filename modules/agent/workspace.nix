@@ -26,12 +26,18 @@ let
       then throw "flake input '${name}' has no 'layer' output"
       else [ ])
     inputNames);
+  validateModules = modules:
+    lib.mapAttrs
+      (name: module:
+        if builtins.isFunction module || builtins.isAttrs module then module
+        else throw "layer '${name}' must be a Nix module (got ${builtins.typeOf module})")
+      modules;
   duplicateNames = lib.filter (name: localLayers ? ${name} && inputLayers ? ${name})
     (lib.attrNames inputLayers);
   layerModules =
     if duplicateNames != [ ] then
       throw "layer '${lib.head duplicateNames}' is defined twice (layers/${lib.head duplicateNames} and flake input ${lib.head duplicateNames})"
-    else localLayers // inputLayers;
+    else validateModules (localLayers // inputLayers);
   engineFor = system:
     let
       systemPkgs = nixpkgs.legacyPackages.${system};
@@ -70,7 +76,7 @@ in
 {
   layers = layerModules;
   rig.catalog = {
-    inherit catalog;
+    layers = catalog;
     agents = catalogAgents;
   };
   packages = lib.genAttrs systems mkAgentPackages;

@@ -102,7 +102,7 @@
         };
       }));
       default = { };
-      description = "Session services this layer contributes. Collected like mcp. Later stack entries win on the same attr name.";
+      description = "Session services this layer contributes. Collected like mcp. Later compose entries win on the same attr name.";
     };
 
     skillLinks = lib.mkOption {
@@ -131,7 +131,7 @@
           secret = lib.mkOption {
             type = lib.types.bool;
             default = false;
-            description = "When the secretGuard layer is stacked, fake this value in unprivileged processes. Layers should only set true when secretGuard is in layerModules.";
+            description = "When the secretGuard layer is composeed, fake this value in unprivileged processes. Layers should only set true when secretGuard is in layerModules.";
           };
         };
       });
@@ -218,7 +218,7 @@
       }));
       default = { };
       description = ''
-        Harness tools this layer contributes. Later stack entries win on the
+        Harness tools this layer contributes. Later compose entries win on the
         same name. The attr key is the tool name (e.g. `slack-send-message`).
         Names must match [a-zA-Z0-9_-]+ (OpenAI/DeepSeek function names).
         Do not put `opencode.json` or MCP servers here. The opencode layer
@@ -229,7 +229,7 @@
     disableNativeTools = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "If true, deny built-in harness tools and allow only collected layer tools. Later stack entries (or the agent) may set this.";
+      description = "If true, deny built-in harness tools and allow only collected layer tools. Later compose entries (or the agent) may set this.";
     };
 
     triggerProvider = lib.mkOption {
@@ -241,7 +241,7 @@
     triggers = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule (import ./trigger.nix));
       default = { };
-      description = "Triggers this layer contributes. Later stack entries win on the same name.";
+      description = "Triggers this layer contributes. Later compose entries win on the same name.";
     };
 
     packages = lib.mkOption {

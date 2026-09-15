@@ -2,12 +2,12 @@
 # layers that generate vendor files during module eval (same merge rules).
 { lib }:
 {
-  collectHooks = layers: stack:
+  collectHooks = layers: compose:
     lib.concatMap
       (n: map (h: h // { layer = n; }) layers.${n}.hooks)
-      stack;
+      compose;
 
-  collectModels = layers: stack:
+  collectModels = layers: compose:
     lib.foldl'
       (acc: n:
         let m = layers.${n}.models;
@@ -17,13 +17,13 @@
         }
       )
       { default = null; providers = { }; }
-      stack;
+      compose;
 
-  # Later stack entries win on the same tool name (same rule as skills).
+  # Later compose entries win on the same tool name (same rule as skills).
   # Names must be OpenAI/DeepSeek function names: letters, digits, `_`, `-`.
-  collectTools = layers: stack:
+  collectTools = layers: compose:
     let
-      tools = lib.foldl' (acc: n: acc // layers.${n}.tools) { } stack;
+      tools = lib.foldl' (acc: n: acc // layers.${n}.tools) { } compose;
       invalid = lib.filter
         (n: builtins.match "[a-zA-Z0-9_-]+" n == null)
         (lib.attrNames tools);
@@ -32,6 +32,6 @@
       throw "tool name(s) must match [a-zA-Z0-9_-]+ (OpenAI/DeepSeek function names): ${builtins.toJSON invalid}"
     else tools;
 
-  collectDisableNativeTools = layers: stack: agentDisable:
-    agentDisable || lib.any (n: layers.${n}.disableNativeTools) stack;
+  collectDisableNativeTools = layers: compose: agentDisable:
+    agentDisable || lib.any (n: layers.${n}.disableNativeTools) compose;
 }

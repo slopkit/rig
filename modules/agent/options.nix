@@ -38,7 +38,7 @@ in
     triggers = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule (import ./trigger.nix));
       default = { };
-      description = "Agent-level triggers. Applied after the layer stack (later name wins).";
+      description = "Agent-level triggers. Applied after the layer compose (later name wins).";
     };
 
     disableNativeTools = lib.mkOption {

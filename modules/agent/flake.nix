@@ -34,6 +34,14 @@
             rig = { };
             inherit nixpkgs;
           };
+          remoteWorkspace = (import ./workspace.nix {
+            inherit lib pkgs;
+          }) {
+            self = ./tests/workspace;
+            rig = { };
+            inherit nixpkgs;
+            remote = { layer = fixture.notes; };
+          };
           empty = engine.eval { layerModules = { base = fixture.base; }; mode = "layers"; };
           local = engine.eval {
             layerModules = { base = fixture.base; notes = fixture.notes; };
@@ -50,6 +58,25 @@
             agentModules = [ fixture.cycleAgent ];
             mode = "agent";
           }).compose);
+          missing = builtins.tryEval ((engine.eval {
+            layerModules = { base = fixture.base; };
+            agentModules = [ fixture.missingAgent ];
+            mode = "agent";
+          }).compose);
+          invalid = builtins.tryEval (builtins.deepSeq
+            ((import ./workspace.nix { inherit lib pkgs; }) {
+              self = ./tests/workspace;
+              rig = { };
+              inherit nixpkgs;
+              invalid = { layer = 1; };
+            }).layers true);
+          duplicate = builtins.tryEval (builtins.deepSeq
+            ((import ./workspace.nix { inherit lib pkgs; }) {
+              self = ./tests/workspace;
+              rig = { };
+              inherit nixpkgs;
+              notes = { layer = fixture.notes; };
+            }).layers true);
         in {
           workspace-empty = pkgs.runCommand "rig-workspace-empty" { } ''
             test "${empty.base.name}" = base
@@ -65,12 +92,21 @@
           '';
           workspace-helper = pkgs.runCommand "rig-workspace-helper" { } ''
             test "${workspace.rig.catalog.agents.notes.name}" = notes
-            test "${workspace.rig.catalog.catalog.notes.name}" = notes
+            test "${workspace.rig.catalog.layers.notes.name}" = notes
+            test "${remoteWorkspace.layers.remote.description}" = notes
             touch "$out"
           '';
           workspace-errors = pkgs.runCommand "rig-workspace-errors"
-            { cycleOk = builtins.toJSON cycle.success; } ''
+            {
+              cycleOk = builtins.toJSON cycle.success;
+              missingOk = builtins.toJSON missing.success;
+              invalidOk = builtins.toJSON invalid.success;
+              duplicateOk = builtins.toJSON duplicate.success;
+            } ''
             test "$cycleOk" = false
+            test "$missingOk" = false
+            test "$invalidOk" = false
+            test "$duplicateOk" = false
             touch "$out"
           '';
         });

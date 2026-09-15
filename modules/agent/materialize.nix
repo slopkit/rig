@@ -10,7 +10,7 @@
 }:
 let
   name = agent.name;
-  stackLayers = map (n: agent.layers.${n} // { name = n; }) agent.compose;
+  composeLayers = map (n: agent.layers.${n} // { name = n; }) agent.compose;
   harnessLib = import ../harness { inherit lib; };
   appliedHarnesses = harnessLib.apply {
     inherit agent;
@@ -100,10 +100,10 @@ let
       fsWriteDeny = lib.unique merged.fsDeny;
     };
 
-  sandbox = mergeSandbox stackLayers;
+  sandbox = mergeSandbox composeLayers;
 
-  # Union of layer packages (stack order, unique) → env for attach PATH.
-  allPackages = lib.unique (lib.concatMap (l: l.packages) stackLayers);
+  # Union of layer packages (compose order, unique) → env for attach PATH.
+  allPackages = lib.unique (lib.concatMap (l: l.packages) composeLayers);
   packagesEnv =
     if allPackages == [ ] then null
     else
@@ -120,7 +120,7 @@ let
     }
   );
 
-  # Collect file contributions in stack order.
+  # Collect file contributions in compose order.
   contributions = lib.concatMap
     (layer:
       map
@@ -131,7 +131,7 @@ let
         })
         layer.files
     )
-    stackLayers;
+    composeLayers;
 
   mergeablePaths = lib.unique (
     [ "AGENTS.md" ]
@@ -168,7 +168,7 @@ let
   mcpMerged = lib.foldl'
     (acc: layer: acc // layer.mcp)
     { }
-    stackLayers;
+    composeLayers;
 
   mcpJson = builtins.toJSON {
     mcpServers = lib.mapAttrs
@@ -283,7 +283,7 @@ let
       let toml = layerSecretspecToml layer;
       in if toml == null then [ ] else [{ layer = layer.name; toml = toml; }]
     )
-    stackLayers;
+    composeLayers;
 
   # `extends` belongs to `[project]`, and secretspec rejects a manifest with no
   # `profiles` table at all — an empty `[profiles.development]` is enough, the
@@ -388,7 +388,7 @@ let
         '')
         layer.skillLinks
     )
-    stackLayers;
+    composeLayers;
 in
 pkgs.runCommand "kit-agent-${name}"
 {

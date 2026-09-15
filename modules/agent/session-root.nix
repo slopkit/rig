@@ -8,7 +8,7 @@
 # into $out (that produced a fat NAR and duplicated shared deps).
 #
 # Layer roots are that layer's `packages` only. Agent roots pass the merged
-# stack packages plus session plumbing (bash, coreutils, bwrap, util-linux).
+# compose packages plus session plumbing (bash, coreutils, bwrap, util-linux).
 # A package-less layer is not a bwrap root.
 #
 { pkgs

@@ -4,7 +4,7 @@
   options = {
     provider = lib.mkOption {
       type = lib.types.str;
-      description = "Provider id naming a triggerProvider on the stack.";
+      description = "Provider id naming a triggerProvider on the compose.";
     };
 
     kind = lib.mkOption {

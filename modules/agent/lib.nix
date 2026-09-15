@@ -157,12 +157,12 @@ let
     dir = "layers.${n}";
   };
 
-  # Later stack entries win on the same skill name; first-seen order is kept.
-  collectSkills = layersExport: stack:
+  # Later compose entries win on the same skill name; first-seen order is kept.
+  collectSkills = layersExport: compose:
     let
       ordered = lib.concatMap
         (n: map (s: s // { layer = n; }) layersExport.${n}.skills)
-        stack;
+        compose;
       names = lib.unique (map (s: s.name) ordered);
       byName = lib.foldl' (acc: s: acc // { ${s.name} = s; }) { } ordered;
     in
@@ -171,16 +171,16 @@ let
   inherit (import ./collect.nix { inherit lib; })
     collectHooks collectModels collectTools collectDisableNativeTools;
 
-  # Collect trigger providers across the stack. Later stack entries win on
+  # Collect trigger providers across the compose. Later compose entries win on
   # `id`. Fail if two enabled providers emit the same route path for one agent.
-  collectTriggerProviders = layersExport: stack:
+  collectTriggerProviders = layersExport: compose:
     let
       ordered = lib.concatMap
         (n:
           let p = layersExport.${n}.triggerProvider;
           in if p == null then [ ] else [ p ]
         )
-        stack;
+        compose;
       byId = lib.foldl' (acc: p: acc // { ${p.id} = p; }) { } ordered;
       all = lib.attrValues byId;
       allPaths = lib.concatMap (p: map (r: r.path) p.routes) all;
@@ -190,16 +190,16 @@ let
       throw "triggerProvider: duplicate route paths across providers on the same agent: ${builtins.toJSON allPaths}"
     else byId;
 
-  # Collect triggers across the stack then `agent.triggers`. Later entries
+  # Collect triggers across the compose then `agent.triggers`. Later entries
   # win on the same name (same rule as skills). Fail if a trigger's provider
   # or kind is missing from the collected providers. Validation is forced
   # eagerly so unknown provider/kind throws during `evalKit` (not later when
   # a consumer reads the list).
-  collectTriggers = layersExport: stack: agentTriggers: providers:
+  collectTriggers = layersExport: compose: agentTriggers: providers:
     let
       fromLayers = lib.concatMap
         (n: lib.mapAttrsToList (name: t: t // { inherit name; }) layersExport.${n}.triggers)
-        stack;
+        compose;
       fromAgent = lib.mapAttrsToList (name: t: t // { inherit name; }) agentTriggers;
       all = fromLayers ++ fromAgent;
       names = lib.unique (map (t: t.name) all);
@@ -234,9 +234,9 @@ let
     in
     builtins.deepSeq [ validated _sessionAgree ] validated;
 
-  collectServices = layersExport: stack:
+  collectServices = layersExport: compose:
     let
-      merged = lib.foldl' (acc: n: acc // layersExport.${n}.services) { } stack;
+      merged = lib.foldl' (acc: n: acc // layersExport.${n}.services) { } compose;
       workOrder = lib.concatMap
         (n:
           lib.filter
@@ -246,7 +246,7 @@ let
             )
             (lib.attrNames layersExport.${n}.services)
         )
-        stack;
+        compose;
       lastWork = if workOrder == [ ] then null else lib.last workOrder;
     in
     lib.mapAttrs
@@ -390,9 +390,9 @@ rec {
         mode = "agent";
       };
       evaled = evalModules' { inherit layerModules; agentModules = [ agentModule ]; };
-      stackLayers = map (n: evaled.layers.${n}) agent.compose;
+      composeLayers = map (n: evaled.layers.${n}) agent.compose;
       packages = lib.unique (
-        lib.concatMap (l: l.packages) stackLayers
+        lib.concatMap (l: l.packages) composeLayers
         ++ [
           pkgs.bashInteractive
           pkgs.coreutils
