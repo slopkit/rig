@@ -25,7 +25,9 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(agent.name).toBe("deepwriter");
     expect(agent.compose).toContain("unslop");
     expect(agent.compose[0]).toBe("base");
-    await expect(evalAgent(ROOT, "unslop")).rejects.toThrow(/unknown agent 'unslop'/);
+    await expect(evalAgent(ROOT, "unslop")).rejects.toThrow(
+      /agent 'unslop' not found.*rig new agent unslop/,
+    );
   });
 
   test("evalAgent devops expands compose dependencies", async () => {

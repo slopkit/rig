@@ -28,14 +28,14 @@ Publish a local agent or layer to an image repo.
   rig push repo.slopkit.dev/deepwriter:latest
   rig push repo.slopkit.dev/base:latest ./layers/base
 
-Needs a kit workspace (or a path to the agent/layer directory) and
+Needs a rig workspace (or a path to the agent/layer directory) and
 secretspec S3 credentials (scopes.s3).
 `,
   publish: `rig publish <image> [--system SYSTEM]
 rig publish --all <repo> [--tag TAG]… [--system SYSTEM]
 
 Build NARs and upload to S3 (Bun.S3Client + secretspec s3 scope).
-Needs a kit workspace. --system aarch64-linux (or aarch64-darwin)
+Needs a rig workspace. --system aarch64-linux (or aarch64-darwin)
 cross-builds via pkgsCross; it does not run a foreign ELF.
 `,
   build: `rig build <agent> [--harness opencode|claude] [--system SYSTEM]
@@ -43,16 +43,18 @@ cross-builds via pkgsCross; it does not run a foreign ELF.
 nix build .#agents-<agent> -o .agent
 Cross: nix build .#cross.<system>.agents-<agent> -o .agent
 
-Needs a kit workspace (agents/ + layers/, or RIG_ROOT).
+Needs a rig workspace (agents/ + layers/, or RIG_ROOT).
+Create one with \`rig new workspace\`; add published layers with \`rig add\`.
+Use \`rig inspect\` to see the resolved compose list.
 `,
   "list-layers": `rig list-layers
 
-List layers from the local flake catalog (kit workspace).
+List layers from the local flake catalog (rig workspace).
 Pulled images: rig layer list
 `,
   "list-agents": `rig list-agents
 
-List agents from the local flake catalog (kit workspace).
+List agents from the local flake catalog (rig workspace).
 Pulled images: rig agent list
 `,
   inspect: `rig inspect <name|path>
@@ -66,7 +68,7 @@ does not need a workspace.
 rig session list|get|suspend|resume <name|id>
 
 Create uses a pulled agent (rig agent list), an image URL, or a local
-catalog name. Local runtime starts automatically; no kit workspace needed
+catalog name. Local runtime starts automatically; no rig workspace needed
 for pulled images. --runtime URL targets a remote runtime.
 
   rig session create --agent agency-tester --workdir-host "$PWD"
@@ -78,7 +80,7 @@ rig runtime switch [name]
 rig runtime list
 
 Start the local runtime (TLS + token=dev), or save/switch remote
-runtimes. Does not need a kit workspace. Compiled rig re-execs itself
+runtimes. Does not need a rig workspace. Compiled rig re-execs itself
 as the server.
 `,
   agent: `rig agent list
@@ -93,7 +95,7 @@ List or delete pulled layers.
 `,
   secrets: `rig secrets <agent>
 
-secretspec check for an agent manifest in the kit workspace.
+secretspec check for an agent manifest in the rig workspace.
 `,
   attach: `rig attach <name|id> [--runtime URL]
 
@@ -108,7 +110,7 @@ Attach to the session shell. The runtime runs bwrap.
   card: `rig card serve [--port N]
 
 Preview repo / agent / layer business cards locally.
-Needs a kit workspace.
+Needs a rig workspace.
 `,
   version: `rig version
 rig --version
@@ -122,16 +124,16 @@ Download https://rig.slopkit.dev/install.sh and run it with bash.
 Same path as first install: latest published CLI binary, NixOS FHS
 wrap, nix-portable only if missing.
 `,
-  workspace: `rig workspace init [directory] [--url URL]
+  workspace: `rig new workspace [directory]
 
-Clone the starter kit workspace. Default directory is rig-workspace
+Clone the starter rig workspace. Default directory is rig-workspace
 in the current directory. Default URL is
 https://gitlab.techtailors.net/slopkit/rig-workspace.git
 
-Needs git. Does not need a kit workspace.
+Needs git. Does not need a rig workspace.
 
-  rig workspace init
-  rig workspace init notes
+  rig new workspace
+  rig new workspace notes
 `,
   new: `rig new workspace [directory]
 rig new layer <name>

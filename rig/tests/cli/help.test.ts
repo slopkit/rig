@@ -23,6 +23,15 @@ describe("help flags", () => {
     expect(commandHelp("runtime")).toContain("workspace");
   });
 
+  test("uses current workspace commands and vocabulary", () => {
+    const help = commandHelp("build");
+    expect(help).toContain("rig new workspace");
+    expect(help).toContain("rig add");
+    expect(help).toContain("rig inspect");
+    expect(help).not.toContain("kit workspace");
+    expect(help).not.toContain("rig stack");
+  });
+
   test("rig update --help describes pulling the installer", () => {
     const result = Bun.spawnSync(["bun", "run", CLI, "update", "--help"], {
       stdout: "pipe",
@@ -35,7 +44,7 @@ describe("help flags", () => {
   });
 
   test("rig workspace --help describes cloning the starter workspace", () => {
-    expect(commandHelp("workspace")).toContain("rig workspace init");
+    expect(commandHelp("workspace")).toContain("rig new workspace");
     expect(commandHelp("workspace")).toContain(
       "https://gitlab.techtailors.net/slopkit/rig-workspace.git",
     );
@@ -44,6 +53,6 @@ describe("help flags", () => {
       stderr: "pipe",
     });
     expect(result.exitCode).toBe(0);
-    expect(result.stdout.toString()).toContain("rig workspace init");
+    expect(result.stdout.toString()).toContain("rig new workspace");
   });
 });

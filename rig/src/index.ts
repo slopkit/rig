@@ -22,6 +22,7 @@ import {
 } from "./lib/runtime-client.ts";
 import { envFirst } from "./lib/env.ts";
 import { parseCli } from "./lib/cli-args.ts";
+import { formatRigError, type ErrorContext } from "./lib/errors.ts";
 
 const USAGE = `rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + runtime)
 
@@ -45,7 +46,7 @@ Usage:
   rig publish <image> [--system SYSTEM]
                                Build NARs, push to S3 (Bun.S3Client + secretspec s3 scope)
   rig publish --all <repo> [--tag TAG]… [--system SYSTEM]
-                               Publish every kitCatalog layer, then every agent, once.
+                               Publish every catalog layer, then every agent, once.
                                Extra --tag values are written only when that image's
                                storePath changes vs @latest (SHA pins = last change).
                                --system selects a pkgsCross output (aarch64-linux,
@@ -85,7 +86,6 @@ Usage:
                                Save a runtime and make it current (kept in runtimes.json)
   rig runtime switch [name]    Switch the current runtime; no name opens a TUI picker
   rig runtime list              List saved runtimes (* = current)
-  rig workspace init [dir]    Clone the starter kit workspace (needs git)
   rig new workspace [dir]     Create an empty rig workspace
   rig new layer <name>        Create a layer in the current workspace
   rig new agent <name>        Create an agent in the current workspace
@@ -125,8 +125,8 @@ function applyRuntimeFlag(url: string | undefined): void {
   process.env.KIT_RUNTIME_URL = url;
 }
 
-function die(e: unknown): never {
-  console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+function die(e: unknown, context: ErrorContext = {}): never {
+  console.error(`error: ${formatRigError(e, context)}`);
   process.exit(1);
 }
 
@@ -166,7 +166,7 @@ async function main(): Promise<void> {
     try {
       requireKitRoot(workspaceRoot, command);
     } catch (e) {
-      die(e);
+      die(e, { command: "rig add", target: ref ? `layer '${ref}'` : undefined });
     }
   };
 
@@ -185,7 +185,7 @@ async function main(): Promise<void> {
         const added = await addLayer(startCwd, ref, cfg);
         console.log(`added layer ${added.name} → ${added.url}`);
       } catch (e) {
-        die(e);
+        die(e, { command: `rig new ${kind}`, target: nameOrDir });
       }
       break;
     }
@@ -510,14 +510,24 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       const { evalAgent } = await import("./lib/nix-eval.ts");
-      const evaluated = await evalAgent(root, agent);
+      let evaluated;
+      try {
+        evaluated = await evalAgent(root, agent);
+      } catch (e) {
+        die(e, { command: "rig build", target: `agent '${agent}'`, agent });
+      }
       const agentName = evaluated.name;
       console.log(`build ${agentName}: ${evaluated.compose.join(" → ")} (flake .#agents-${agentName})`);
       const { materializeAgent } = await import("./lib/materialize.ts");
-      const mat = await materializeAgent(root, agentName, join(root, ".agent"), {
-        attr: "default",
-        system,
-      });
+      let mat;
+      try {
+        mat = await materializeAgent(root, agentName, join(root, ".agent"), {
+          attr: "default",
+          system,
+        });
+      } catch (e) {
+        die(e, { command: "rig build", target: `agent '${agentName}'`, agent: agentName });
+      }
       if (mat.errors.length) {
         console.error("materialize errors:");
         for (const e of mat.errors) console.error(`  ${e}`);
@@ -657,7 +667,7 @@ async function handleWorkspace(cwd: string, args: string[]): Promise<void> {
   const [sub, dest] = positionals;
   if (sub !== "init") {
     console.error("error: unknown workspace command");
-    console.error("usage: rig workspace init [directory] [--url URL]");
+    console.error("usage: rig new workspace [directory]");
     process.exit(1);
   }
   const { initWorkspace, workspaceDestLabel } = await import("./lib/workspace.ts");

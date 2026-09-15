@@ -54,7 +54,7 @@ describe("requireKitRoot", () => {
   test("throws when the directory is not a workspace", () => {
     mkdirSync(DIR, { recursive: true });
     expect(() => requireKitRoot(DIR, "rig build")).toThrow(
-      /needs a kit workspace/,
+      /needs a rig workspace.*rig new workspace/,
     );
   });
 });

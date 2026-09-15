@@ -9,6 +9,7 @@ import { $ } from "bun";
 import { join } from "node:path";
 import { resolveNix } from "./nix-bin.ts";
 import { findCatalogAgent } from "./resolve-agent.ts";
+import { mapNixFailure } from "./errors.ts";
 
 export type NixSkill = {
   name: string;
@@ -155,7 +156,11 @@ export type NixCatalog = {
 
 const cache = new Map<string, unknown>();
 
-async function nixEvalJson<T>(root: string, installable: string): Promise<T> {
+async function nixEvalJson<T>(
+  root: string,
+  installable: string,
+  context: { command?: string; target?: string } = {},
+): Promise<T> {
   const key = `${root}::${installable}`;
   if (cache.has(key)) return cache.get(key) as T;
 
@@ -168,7 +173,10 @@ async function nixEvalJson<T>(root: string, installable: string): Promise<T> {
     const stderr = result.stderr.toString().trim();
     const stdout = result.stdout.toString().trim();
     const detail = [stderr, stdout].filter(Boolean).join("\n") || `exit ${result.exitCode}`;
-    throw new Error(`nix eval ${installable} failed: ${detail}`);
+    throw new Error(mapNixFailure(detail, {
+      command: context.command ?? "nix eval",
+      target: context.target ?? installable,
+    }));
   }
   const stdout = result.stdout.toString();
   let parsed: T;
@@ -195,7 +203,7 @@ export async function evalCatalog(root: string): Promise<NixCatalog> {
       compose?: string[];
       composeDeclared?: string[];
     }>;
-  }>(root, ".#rig.catalog");
+  }>(root, ".#rig.catalog", { command: "rig inspect", target: "workspace catalog" });
   return {
     layers: Object.fromEntries(
       Object.entries(raw.layers).map(([name, layer]) => [
@@ -219,13 +227,22 @@ export async function evalCatalog(root: string): Promise<NixCatalog> {
 export async function evalLayer(root: string, name: string): Promise<NixLayer> {
   const catalog = await evalCatalog(root);
   const layer = catalog.layers[name];
-  if (!layer) throw new Error(`unknown layer '${name}'`);
+  if (!layer) {
+    throw new Error(
+      `layer '${name}' is not in this workspace\nor create it locally: rig new layer ${name}`,
+    );
+  }
   return layer;
 }
 
 export async function evalAgent(root: string, name: string): Promise<NixAgent> {
   const catalog = await evalCatalog(root);
-  const summary = findCatalogAgent(catalog.agents, name);
+  let summary;
+  try {
+    summary = findCatalogAgent(catalog.agents, name);
+  } catch {
+    throw new Error(`agent '${name}' not found (agents/${name}). Create it: rig new agent ${name}`);
+  }
   return {
     ...summary,
     layers: catalog.layers,

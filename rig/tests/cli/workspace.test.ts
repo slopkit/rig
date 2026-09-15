@@ -139,11 +139,11 @@ describe("initWorkspace", () => {
 
 describe("rig workspace init", () => {
   test("help describes cloning the starter workspace", () => {
-    expect(commandHelp("workspace")).toContain("rig workspace init");
+    expect(commandHelp("workspace")).toContain("rig new workspace");
     expect(commandHelp("workspace")).toContain(DEFAULT_WORKSPACE_URL);
     const result = runRig(scratch(), "workspace", "--help");
     expect(result.exitCode).toBe(0);
-    expect(result.stdout.toString()).toContain("rig workspace init");
+    expect(result.stdout.toString()).toContain("rig new workspace");
   });
 
   test("clones --url into the given directory", () => {

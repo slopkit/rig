@@ -54,7 +54,7 @@ export function isKitRoot(dir: string): boolean {
 export function requireKitRoot(root: string, command: string): void {
   if (isKitRoot(root)) return;
   throw new Error(
-    `${command} needs a kit workspace (flake.nix calls rig.lib.workspace, or agents/ + layers/, or RIG_ROOT). Pulled images: rig agent list / rig layer list`,
+    `${command} needs a rig workspace (flake.nix calls rig.lib.workspace, or agents/ + layers/, or RIG_ROOT). Create one with \`rig new workspace\`. Pulled images: rig agent list / rig layer list`,
   );
 }
 

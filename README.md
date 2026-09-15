@@ -26,7 +26,7 @@ bun run rig -- help
 bun run rig -- list-layers
 bun run rig -- list-agents
 bun run rig -- inspect gitlab
-bun run rig -- stack devops          # expands depends → base git gitlab github
+bun run rig -- inspect devops        # shows the resolved compose layers
 bun run rig -- build devops        # nix build .#agents-devops -o .agent
 bun run rig -- build devops --harness opencode
 # or directly:
@@ -37,7 +37,7 @@ bun test
 bun run test:nix     # nix flake check (no Bun in composition)
 bun run e2e
 
-# Writer agent: pstack unslop + OpenCode + DeepSeek + git/SSH secrets
+# Writer agent: unslop + OpenCode + DeepSeek + git/SSH secrets
 # Required layer secrets (secretspec profiles.default) must be in .env.
 # rig injects them into the session; --clearenv drops a host-only export.
 bun run rig -- build deepwriter --harness opencode
@@ -133,12 +133,11 @@ Session processes run with `--clearenv`, so the host environment (tokens, agent 
 stays out of the sandbox. Set `RIG_BWRAP_KEEP_ENV=1` to keep it while debugging.
 
 Optional overrides: `RIG_RUNTIME_URL`, `RIG_RUNTIME_TOKEN`, `RIG_RUNTIME_INSECURE_TLS=0`,
-`RIG_CONFIG_DIR` / `XDG_CONFIG_HOME` / `RIG_USER_CONFIG`, `RIG_BWRAP`, `RIG_BWRAP_KEEP_ENV`
-(legacy `KIT_*` names still work).
+`RIG_CONFIG_DIR` / `XDG_CONFIG_HOME` / `RIG_USER_CONFIG`, `RIG_BWRAP`, `RIG_BWRAP_KEEP_ENV`.
 Logs: `$XDG_CONFIG_HOME/rig/runtime.log`. User config: `$XDG_CONFIG_HOME/rig/config.toml`.
 
 ## Architecture
 
-- **Nix** evaluates layers/agents and **materializes** `.agent/` (engine flake `lib.evalKit` / `lib.materializeAgent`). See [`AGENTS.md`](./AGENTS.md) and the [flake ADR](./docs/adr/2026-08-30-flake-architecture-adr.md) — do not reimplement composition in TypeScript.
+- **Nix** evaluates layers/agents and **materializes** `.agent/` (engine flake `rig.lib.eval` / `rig.lib.materializeAgent`). See [`AGENTS.md`](./AGENTS.md) and the [flake ADR](./docs/adr/2026-08-30-flake-architecture-adr.md) — do not reimplement composition in TypeScript.
 - **Root devenv** is monorepo DX only (no agent profiles) — [ADR](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md).
 - **Registry** stores flake refs + locks (`flake-ref.json`); pull does not copy trees into materialize.
