@@ -333,6 +333,146 @@ describe("analytics contract validation", () => {
     });
     expect(session.properties[ANALYTICS_METRICS.sessionFailureCount]).toBe(1);
   });
+
+  test("operation builders reject unsafe agent refs", () => {
+    expect(() =>
+      buildAgentPullCompleted({
+        anonymousId: ANONYMOUS_ID,
+        name: "https://private.example/agents/secret",
+        kind: "agent",
+        tag: "latest",
+        result: "success",
+        errorCategory: "none",
+        durationMs: 1,
+      }),
+    ).toThrow(AnalyticsContractError);
+    expect(() =>
+      buildSessionCreated({
+        anonymousId: ANONYMOUS_ID,
+        agentName: "/home/user/private",
+        agentTag: "latest",
+        backend: "nix",
+        runtimeVersion: "0.4.19",
+        result: "success",
+        errorCategory: "none",
+        launchDurationMs: 1,
+      }),
+    ).toThrow(AnalyticsContractError);
+    expect(() =>
+      buildSessionStarted({
+        anonymousId: ANONYMOUS_ID,
+        agentName: "deepwriter",
+        agentTag: "private/path",
+        backend: "nix",
+        runtimeVersion: "0.4.19",
+        result: "success",
+        startDurationMs: 1,
+      }),
+    ).toThrow(AnalyticsContractError);
+  });
+
+  test("operation builders reject invalid timing and count values", () => {
+    expect(() =>
+      buildAgentPullCompleted({
+        anonymousId: ANONYMOUS_ID,
+        name: "deepwriter",
+        kind: "agent",
+        tag: "latest",
+        result: "success",
+        errorCategory: "none",
+        durationMs: Number.POSITIVE_INFINITY,
+      }),
+    ).toThrow(AnalyticsContractError);
+    expect(() =>
+      buildSessionCreated({
+        anonymousId: ANONYMOUS_ID,
+        agentName: "deepwriter",
+        agentTag: "latest",
+        backend: "nix",
+        runtimeVersion: "0.4.19",
+        result: "success",
+        errorCategory: "none",
+        launchDurationMs: -1,
+      }),
+    ).toThrow(AnalyticsContractError);
+    expect(() =>
+      buildSessionStarted({
+        anonymousId: ANONYMOUS_ID,
+        agentName: "deepwriter",
+        agentTag: "latest",
+        backend: "nix",
+        runtimeVersion: "0.4.19",
+        result: "success",
+        startDurationMs: 1.5,
+      }),
+    ).toThrow(AnalyticsContractError);
+    expect(() =>
+      buildSessionCompleted({
+        anonymousId: ANONYMOUS_ID,
+        agentName: "deepwriter",
+        agentTag: "latest",
+        backend: "nix",
+        runtimeVersion: "0.4.19",
+        runtimeLocation: "local",
+        status: "stopped",
+        runDurationMs: 1,
+        promptCount: -1,
+        responseCount: 0,
+        promptToFirstResponseDurationMs: 0,
+        responseDurationMs: 0,
+        idleDurationMs: 0,
+      }),
+    ).toThrow(AnalyticsContractError);
+  });
+
+  test("operation events contain only sanitized ref and runtime fields", () => {
+    const pull = buildAgentPullCompleted({
+      anonymousId: ANONYMOUS_ID,
+      name: "deepwriter",
+      kind: "agent",
+      tag: "latest",
+      result: "success",
+      errorCategory: "none",
+      durationMs: 1,
+    });
+    const session = buildSessionCompleted({
+      anonymousId: ANONYMOUS_ID,
+      agentName: "deepwriter",
+      agentTag: "latest",
+      backend: "nix",
+      runtimeVersion: "0.4.19",
+      runtimeLocation: "remote",
+      status: "stopped",
+      runDurationMs: 1,
+      promptCount: 0,
+      responseCount: 0,
+      promptToFirstResponseDurationMs: 0,
+      responseDurationMs: 0,
+      idleDurationMs: 0,
+    });
+    const runtime = buildRuntimeConnected({
+      anonymousId: ANONYMOUS_ID,
+      runtimeCategory: "https://private.example/path?token=secret",
+      runtimeUrl: "https://private.example/path?token=secret",
+      runtimeVersion: "0.4.19",
+    });
+    const output = JSON.stringify({ pull, session, runtime });
+    expect(output).toContain('"name":"deepwriter"');
+    expect(output).toContain('"runtimeCategory":"remote"');
+    expect(output).not.toContain("private.example");
+    expect(output).not.toContain("token=secret");
+    expect(output).not.toContain("path");
+  });
+
+  test("runtime builder normalizes arbitrary categories", () => {
+    const event = buildRuntimeConnected({
+      anonymousId: ANONYMOUS_ID,
+      runtimeCategory: "operator secret",
+      runtimeVersion: "0.4.19",
+    });
+    expect(event.properties.runtimeCategory).toBe("unknown");
+    expect(JSON.stringify(event)).not.toContain("operator secret");
+  });
 });
 
 describe("analytics sanitization", () => {

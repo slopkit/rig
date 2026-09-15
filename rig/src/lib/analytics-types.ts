@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { sanitizeAgentRef, sanitizeRuntimeUrl } from "./analytics-sanitize.ts";
 
 export const ANALYTICS_CATALOG_VERSION = "1.0.0";
 
@@ -178,6 +179,7 @@ export type SessionCompletedInput = {
 export type RuntimeConnectedInput = {
   anonymousId: string;
   runtimeCategory: string;
+  runtimeUrl?: string;
   runtimeVersion: string;
   backend?: string;
 };
@@ -272,11 +274,15 @@ export function buildCliCommandCompleted(
 export function buildAgentPullCompleted(
   input: AgentPullCompletedInput,
 ): AnalyticsEvent {
+  const ref = sanitizeAgentRef(`${input.name}@${input.tag}`);
+  if (!ref || ref.name !== input.name || ref.tag !== input.tag) {
+    throw new AnalyticsContractError("agent reference is not safe");
+  }
   const durationMs = nonNegativeInt(input.durationMs, "durationMs");
   const properties: AnalyticsProperties = {
-    name: input.name,
+    name: ref.name,
     kind: input.kind,
-    tag: input.tag,
+    tag: ref.tag,
     result: input.result,
     errorCategory: input.errorCategory,
     durationMs,
@@ -293,10 +299,14 @@ export function buildAgentPullCompleted(
 }
 
 export function buildSessionCreated(input: SessionCreatedInput): AnalyticsEvent {
+  const ref = sanitizeAgentRef(`${input.agentName}@${input.agentTag}`);
+  if (!ref || ref.name !== input.agentName || ref.tag !== input.agentTag) {
+    throw new AnalyticsContractError("agent reference is not safe");
+  }
   const launchDurationMs = nonNegativeInt(input.launchDurationMs, "launchDurationMs");
   return createAnalyticsEventForBuilder(input.anonymousId, "session.created", {
-    agentName: input.agentName,
-    agentTag: input.agentTag,
+    agentName: ref.name,
+    agentTag: ref.tag,
     backend: input.backend,
     runtimeVersion: input.runtimeVersion,
     result: input.result,
@@ -309,10 +319,14 @@ export function buildSessionCreated(input: SessionCreatedInput): AnalyticsEvent 
 }
 
 export function buildSessionStarted(input: SessionStartedInput): AnalyticsEvent {
+  const ref = sanitizeAgentRef(`${input.agentName}@${input.agentTag}`);
+  if (!ref || ref.name !== input.agentName || ref.tag !== input.agentTag) {
+    throw new AnalyticsContractError("agent reference is not safe");
+  }
   const startDurationMs = nonNegativeInt(input.startDurationMs, "startDurationMs");
   return createAnalyticsEventForBuilder(input.anonymousId, "session.started", {
-    agentName: input.agentName,
-    agentTag: input.agentTag,
+    agentName: ref.name,
+    agentTag: ref.tag,
     backend: input.backend,
     runtimeVersion: input.runtimeVersion,
     result: input.result,
@@ -325,6 +339,10 @@ export function buildSessionStarted(input: SessionStartedInput): AnalyticsEvent 
 export function buildSessionCompleted(
   input: SessionCompletedInput,
 ): AnalyticsEvent {
+  const ref = sanitizeAgentRef(`${input.agentName}@${input.agentTag}`);
+  if (!ref || ref.name !== input.agentName || ref.tag !== input.agentTag) {
+    throw new AnalyticsContractError("agent reference is not safe");
+  }
   const runDurationMs = nonNegativeInt(input.runDurationMs, "runDurationMs");
   const promptCount = nonNegativeInt(input.promptCount, "promptCount");
   const responseCount = nonNegativeInt(input.responseCount, "responseCount");
@@ -338,8 +356,8 @@ export function buildSessionCompleted(
   );
   const idleDurationMs = nonNegativeInt(input.idleDurationMs, "idleDurationMs");
   return createAnalyticsEventForBuilder(input.anonymousId, "session.completed", {
-    agentName: input.agentName,
-    agentTag: input.agentTag,
+    agentName: ref.name,
+    agentTag: ref.tag,
     backend: input.backend,
     runtimeVersion: input.runtimeVersion,
     runtimeLocation: input.runtimeLocation,
@@ -365,8 +383,15 @@ export function buildSessionCompleted(
 export function buildRuntimeConnected(
   input: RuntimeConnectedInput,
 ): AnalyticsEvent {
+  const runtimeCategory =
+    sanitizeRuntimeUrl(input.runtimeUrl) ??
+    (input.runtimeCategory === "local" ||
+    input.runtimeCategory === "remote" ||
+    input.runtimeCategory === "hosted"
+      ? input.runtimeCategory
+      : "unknown");
   const properties: AnalyticsProperties = {
-    runtimeCategory: input.runtimeCategory,
+    runtimeCategory,
     runtimeVersion: input.runtimeVersion,
   };
   if (input.backend != null) {
