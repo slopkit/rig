@@ -44,7 +44,8 @@ describe("help flags", () => {
   });
 
   test("rig workspace --help describes cloning the starter workspace", () => {
-    expect(commandHelp("workspace")).toContain("rig new workspace");
+    expect(commandHelp("workspace")).toContain("rig workspace init");
+    expect(commandHelp("new")).toContain("Create an empty workspace");
     expect(commandHelp("workspace")).toContain(
       "https://gitlab.techtailors.net/slopkit/rig-workspace.git",
     );

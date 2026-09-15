@@ -166,7 +166,7 @@ async function main(): Promise<void> {
     try {
       requireKitRoot(workspaceRoot, command);
     } catch (e) {
-      die(e, { command: "rig add", target: ref ? `layer '${ref}'` : undefined });
+      die(e, { command });
     }
   };
 
@@ -185,7 +185,7 @@ async function main(): Promise<void> {
         const added = await addLayer(startCwd, ref, cfg);
         console.log(`added layer ${added.name} → ${added.url}`);
       } catch (e) {
-        die(e, { command: `rig new ${kind}`, target: nameOrDir });
+        die(e, { command: "rig add", target: `layer '${ref}'`, layer: ref });
       }
       break;
     }

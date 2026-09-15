@@ -43,7 +43,11 @@ function knownNixMessage(stderr: string, context: ErrorContext): string | undefi
   ) {
     return `unsupported system for ${context.target ?? "this build"}; use the host system or build with an explicit supported \`--system\``;
   }
-  if (name) {
+  const namesLayer =
+    Boolean(name) &&
+    (context.layer === name ||
+      new RegExp(`(?:layers?|layer)\\s*[.:'"]\\s*${name}\\b`, "i").test(stderr));
+  if (name && namesLayer) {
     return missingLayer(context.layer ?? name, context);
   }
 
@@ -90,7 +94,12 @@ export function mapNixFailure(stderr: string, context: ErrorContext = {}): strin
 
 export function formatRigError(error: unknown, context: ErrorContext = {}): string {
   const message = detail(error).trim();
-  if (/undefined variable|attribute .*missing|narhash|nar hash|no flake\.nix|unfree|unsupported system/i.test(message)) {
+  if (/^while (?:rig|nix)\b/i.test(message)) return message;
+  if (
+    /undefined variable|attribute .*missing|cycle|duplicate|defined twice|no ['"]?layer['"] output|missing flake input|narhash|nar hash|card lock|no flake\.nix|unfree|unsupported system/i.test(
+      message,
+    )
+  ) {
     return mapNixFailure(message, context);
   }
   if (/requires a workspace flake\.nix/i.test(message)) {
@@ -105,6 +114,6 @@ export function formatRigError(error: unknown, context: ErrorContext = {}): stri
   if (/unfree package|is unfree|allowUnfree/i.test(message)) {
     return knownNixMessage(message, context) ?? message;
   }
-  return message;
+  return context.command ? mapNixFailure(message, context) : message;
 }
 

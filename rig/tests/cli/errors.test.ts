@@ -55,10 +55,37 @@ describe("actionable CLI errors", () => {
     ).toContain("host system");
   });
 
+  test("does not mislabel unrelated Nix authoring errors as missing layers", () => {
+    const message = mapNixFailure("error: undefined variable 'pkgs'", {
+      command: "rig build",
+      target: "agent 'notes'",
+    });
+    expect(message).toContain("undefined variable 'pkgs'");
+    expect(message).not.toContain("rig add pkgs@latest");
+  });
+
+  test("routes known dependency failures through the public formatter", () => {
+    expect(
+      formatRigError(new Error("layer cycle: gitlab → git")),
+    ).toContain("layer cycle: gitlab → git");
+    expect(
+      formatRigError(new Error("flake input 'git' has no 'layer' output")),
+    ).toContain("has no 'layer' output");
+    expect(
+      formatRigError(new Error("layer 'git' is defined twice (layers/git and input git)")),
+    ).toContain("defined twice");
+    expect(
+      formatRigError(new Error("archive does not match the card lock")),
+    ).toContain("archive does not match the card lock");
+  });
+
   test("preserves unknown compiler and linker output", () => {
     const raw = "ld: cannot find -lssl\nclang: error: linker command failed";
     const message = mapNixFailure(raw, layerContext);
     expect(message).toContain("while rig build agent 'notes' (layer 'git'):");
     expect(message).toContain(raw);
+    expect(formatRigError(new Error(raw), layerContext)).toContain(
+      "while rig build agent 'notes' (layer 'git'):",
+    );
   });
 });

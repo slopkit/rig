@@ -28,3 +28,28 @@
   evaluating the flake. Earlier in the full run those same evaluations passed
   after roughly 10–11 seconds.
 - `git diff --check`: passed.
+
+## Review follow-up
+
+- Fixed out-of-scope context variables in `needKit()` and the `rig add`
+  failure path. Missing-workspace and add failures now use the correct
+  command/ref context.
+- Restricted undefined-variable and missing-attribute layer translation to
+  evidence of a layer reference or an explicit layer context. `pkgs` and
+  unrelated authoring diagnostics remain intact.
+- Routed cycles, missing layer outputs/inputs, duplicate definitions, and
+  card-lock mismatches through `formatRigError`, while preserving unknown
+  compiler/linker text with command and target context.
+- Corrected workspace help: legacy cloning is shown as `rig workspace init`;
+  `rig new workspace` is documented as creating an empty workspace.
+
+### Review-fix verification
+
+- Focused review tests: `12 pass`.
+- Manual `rig list-layers` from an empty directory: actionable
+  `rig new workspace` guidance, no crash.
+- Manual `rig add <ref>` from an empty directory: actionable workspace
+  guidance, no out-of-scope-variable crash.
+- Manual help: `rig workspace --help` documents legacy cloning and
+  `rig new --help` documents empty workspace creation.
+- `git diff --check`: passed.

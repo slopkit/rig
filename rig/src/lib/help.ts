@@ -124,16 +124,17 @@ Download https://rig.slopkit.dev/install.sh and run it with bash.
 Same path as first install: latest published CLI binary, NixOS FHS
 wrap, nix-portable only if missing.
 `,
-  workspace: `rig new workspace [directory]
+  workspace: `rig workspace init [directory] [--url URL]
 
-Clone the starter rig workspace. Default directory is rig-workspace
-in the current directory. Default URL is
+Clone the starter rig workspace. This legacy command is separate from
+\`rig new workspace\`, which creates an empty workspace. Default directory
+is rig-workspace in the current directory. Default URL is
 https://gitlab.techtailors.net/slopkit/rig-workspace.git
 
 Needs git. Does not need a rig workspace.
 
-  rig new workspace
-  rig new workspace notes
+  rig workspace init
+  rig workspace init notes
 `,
   new: `rig new workspace [directory]
 rig new layer <name>
