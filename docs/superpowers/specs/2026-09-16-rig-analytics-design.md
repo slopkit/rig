@@ -23,8 +23,12 @@ The local analytics database remains available when reporting is disabled.
 ## Goals
 
 - Measure which agents are used and which operating systems run rig.
+- Measure pull counts, command counts, session counts, prompt counts, and
+  response counts.
 - Measure the runtime version used by sessions.
-- Measure pull duration, launch duration, and session run duration.
+- Measure pull duration, launch duration, session run duration, prompt-to-first
+  response duration, response duration, and idle time.
+- Distinguish local and remote runtime use without storing full runtime URLs.
 - Record every reported event in a local, directly queryable DuckDB database.
 - Send the same event to the remote analytics collector.
 - Keep the data contract versioned and documented in a SlopKit-specific catalog.
@@ -169,11 +173,13 @@ The first-run notice explains that telemetry reports:
 - command and operation result
 - fixed error category on failure
 - pull byte count when available
-- command, pull, launch, and run durations
+- command, pull, launch, run, prompt, response, and idle durations
+- prompt and response counts, without prompt or response content
+- local or remote runtime classification
 
 The collector must not report:
 
-- prompts or model responses
+- prompt or model response content
 - source code or file contents
 - workdir paths or home paths
 - raw command arguments
@@ -206,7 +212,9 @@ Command-specific events are:
 - `session.started`: normalized agent name and tag, backend, runtime version,
   result, and time from create request to running.
 - `session.completed`: normalized agent name and tag, backend, runtime
-  version, final status, and run duration.
+  version, local/remote classification, final status, run duration, prompt
+  count, response count, prompt-to-first-response duration, response duration,
+  and idle duration.
 - `runtime.connected`: runtime URL category, runtime version, and backend when
   known. Credentials and full URLs are excluded.
 
@@ -218,6 +226,16 @@ Numeric metric names are:
 - `rig.session.launch_duration_ms`
 - `rig.session.run_duration_ms`
 - `rig.runtime.request_duration_ms`
+- `rig.session.prompt_count`
+- `rig.session.response_count`
+- `rig.session.prompt_to_first_response_duration_ms`
+- `rig.session.response_duration_ms`
+- `rig.session.idle_duration_ms`
+- `rig.session.count`
+- `rig.pull.count`
+- `rig.cli.command_count`
+- `rig.session.failure_count`
+- `rig.pull.failure_count`
 
 The collector remains product-agnostic. The SlopKit catalog and panel are
 responsible for defining and querying these names.
