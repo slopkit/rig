@@ -1,0 +1,11 @@
+{"version":3,"term":{"cols":100,"rows":28},"timestamp":1789514432,"idle_time_limit":1.0,"command":"bash -lc 'set -e; RIG=\"bun /home/wito/Projects/slopkit-rig/.worktrees/workspace-layer-compose/rig/src/index.ts\"; echo \"$ $RIG inspect ./layers/notes\"; $RIG inspect ./layers/notes; echo \"$ $RIG inspect ./agents/writer/default.nix\"; $RIG inspect ./agents/writer/default.nix; echo \"$ $RIG build writer\"; $RIG build writer'","title":"Rig workspace compose","env":{"SHELL":"/run/current-system/sw/bin/nu"}}
+[0.004, "o", "$ bun /home/wito/Projects/slopkit-rig/.worktrees/workspace-layer-compose/rig/src/index.ts inspect ./layers/notes\r\n"]
+[2.749, "o", "=== layer: notes ===\r\nsource: local workspace\r\npath: /tmp/rig-compose-e2e.pVEnG6/ws/layers/notes\r\ndescription: \r\ndepends: (none)\r\nskills: (none)\r\nmcp: (none)\r\nsandbox: allowNet=0 denyNet=0 writeAllow=0\r\nfiles: (none)\r\nhooks: (none)\r\n"]
+[0.004, "o", "$ bun /home/wito/Projects/slopkit-rig/.worktrees/workspace-layer-compose/rig/src/index.ts inspect ./agents/writer/default.nix\r\n"]
+[3.136, "o", "=== agent: writer ===\r\nsource: local workspace\r\ndescription: \r\ncompose (declared): notes\r\ncompose (resolved): base → notes\r\n"]
+[0.000, "o", "skills: agentfile-base\r\nharnesses: claude, flue\r\nlayers:\r\n"]
+[0.000, "o", "  base: skills=1 mcp=0 hooks=0\r\n  notes: skills=0 mcp=0 hooks=0\r\n"]
+[0.003, "o", "$ bun /home/wito/Projects/slopkit-rig/.worktrees/workspace-layer-compose/rig/src/index.ts build writer\r\n"]
+[3.185, "o", "build writer: base → notes (flake .#agents-writer)\r\n"]
+[3.148, "o", "  materialized → /tmp/rig-compose-e2e.pVEnG6/ws/.agent → /nix/store/k19mx9ar2gqpsphd9ry3vzpyp0zi1ws7-kit-agent-writer (files=9 skills=1 mcp=0) via nix build\r\n"]
+[0.004, "x", "0"]

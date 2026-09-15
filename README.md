@@ -46,6 +46,39 @@ bash scripts/run-deepwriter.sh
 
 `test:nix` runs `nix flake check` — agent packages and checks must not need the Bun tree.
 
+## Author a workspace
+
+Create an empty workspace, then add artifacts to it:
+
+```bash
+rig new workspace my-workspace
+cd my-workspace
+rig new layer notes
+rig new agent writer
+rig inspect ./layers/notes
+rig inspect ./agents/writer/default.nix
+rig build writer
+```
+
+An agent composes explicit layer modules:
+
+```nix
+{ layers, ... }:
+{
+  name = "writer";
+  compose = [ layers.notes ];
+}
+```
+
+`rig add <layer>@<tag>` adds a published layer flake to the workspace and
+realizes its cached image data. The layer card must include a self-contained
+flake archive. It does not edit agent files or add composed dependencies.
+One workspace can contain many layers and agents. Build or push one artifact
+by name.
+
+The verified local workflow is recorded in
+[`docs/recordings/workspace-compose.cast`](./docs/recordings/workspace-compose.cast).
+
 ## S3 image repositories
 
 Image names include the repository URL. Publish uses [Bun.S3Client](https://bun.com/docs/runtime/s3) and **secretspec** (`scopes.s3` — never `process.env` for keys). Pull is anonymous HTTPS.

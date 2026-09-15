@@ -27,7 +27,6 @@ const UNKNOWN_FLAG_CASES = [
   ["inspect", "base", "--dry-run"],
   ["version", "--dry-run"],
   ["update", "--dry-run"],
-  ["workspace", "init", "--dry-run"],
   ["pull", "base@latest", "--dry-run"],
 ];
 
