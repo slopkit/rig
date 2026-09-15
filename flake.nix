@@ -11,8 +11,9 @@
       };
     in {
       inherit (engine) lib modules;
-      layers = workspace.layers;
-      rig = workspace.rig;
+      rig = workspace.rig // {
+        layers = workspace.layers;
+      };
       packages = workspace.packages;
       checks = engine.checks;
     };

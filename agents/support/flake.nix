@@ -11,11 +11,11 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      layerModules = [
-        (import ../../layers/base/default.nix)
-        (import ../../layers/slack-triggers/default.nix)
-        (import ../../layers/slack-mention-reactions/default.nix)
-      ];
+      layerModules = {
+        base = import ../../layers/base/default.nix;
+        "slack-triggers" = import ../../layers/slack-triggers/default.nix;
+        "slack-mention-reactions" = import ../../layers/slack-mention-reactions/default.nix;
+      };
       agentModule = import ./default.nix;
       materialize = { pkgs }:
         (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).materializeAgent {
@@ -27,11 +27,7 @@
         };
     in
     {
-      kitAgent = {
-        name = "support";
-        description = "Support agent: reacts to Slack mentions with eyes and replies briefly.";
-        stack = [ "slack-triggers" "slack-mention-reactions" ];
-      };
+      agent = agentModule;
 
       lib = { inherit materialize sessionRoot; };
 

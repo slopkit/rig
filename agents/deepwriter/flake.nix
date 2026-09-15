@@ -12,16 +12,16 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      layerModules = [
-        (import ../../layers/base/default.nix)
-        (import ../../layers/secretGuard/default.nix)
-        (import ../../layers/shell/default.nix)
-        (import ../../layers/git/default.nix)
-        (import ../../layers/git-ssh/default.nix)
-        (import ../../layers/unslop/default.nix)
-        (import ../../layers/opencode/default.nix)
-        (import ../../layers/deepseek/default.nix)
-      ];
+      layerModules = {
+        base = import ../../layers/base/default.nix;
+        secretGuard = import ../../layers/secretGuard/default.nix;
+        shell = import ../../layers/shell/default.nix;
+        git = import ../../layers/git/default.nix;
+        "git-ssh" = import ../../layers/git-ssh/default.nix;
+        unslop = import ../../layers/unslop/default.nix;
+        opencode = import ../../layers/opencode/default.nix;
+        deepseek = import ../../layers/deepseek/default.nix;
+      };
       agentModule = import ./default.nix;
       materialize = { pkgs }:
         (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).materializeAgent {
@@ -33,11 +33,7 @@
         };
     in
     {
-      kitAgent = {
-        name = "deepwriter";
-        description = "OpenCode + DeepSeek + pstack unslop + git/SSH secrets.";
-        stack = [ "secretGuard" "shell" "git" "git-ssh" "unslop" "opencode" "deepseek" ];
-      };
+      agent = agentModule;
 
       lib = { inherit materialize sessionRoot; };
 

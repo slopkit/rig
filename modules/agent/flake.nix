@@ -93,6 +93,7 @@
           workspace-helper = pkgs.runCommand "rig-workspace-helper" { } ''
             test "${workspace.rig.catalog.agents.notes.name}" = notes
             test "${workspace.rig.catalog.layers.notes.name}" = notes
+            test "${workspace.rig.layers.notes.description}" = notes
             test "${remoteWorkspace.layers.remote.description}" = notes
             touch "$out"
           '';

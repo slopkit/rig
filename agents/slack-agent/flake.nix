@@ -11,15 +11,15 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      layerModules = [
-        (import ../../layers/base/default.nix)
-        (import ../../layers/secretGuard/default.nix)
-        (import ../../layers/opencode/default.nix)
-        (import ../../layers/deepseek/default.nix)
-        (import ../../layers/slack-triggers/default.nix)
-        (import ../../layers/slack-mention-reactions/default.nix)
-        (import ../../layers/slackChat/default.nix)
-      ];
+      layerModules = {
+        base = import ../../layers/base/default.nix;
+        secretGuard = import ../../layers/secretGuard/default.nix;
+        opencode = import ../../layers/opencode/default.nix;
+        deepseek = import ../../layers/deepseek/default.nix;
+        "slack-triggers" = import ../../layers/slack-triggers/default.nix;
+        "slack-mention-reactions" = import ../../layers/slack-mention-reactions/default.nix;
+        slackChat = import ../../layers/slackChat/default.nix;
+      };
       agentModule = import ./default.nix;
       materialize = { pkgs }:
         (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).materializeAgent {
@@ -31,11 +31,7 @@
         };
     in
     {
-      kitAgent = {
-        name = "slack-agent";
-        description = "Slack conversation agent: eyes on mention, replies only via slack-send-message.";
-        stack = [ "secretGuard" "opencode" "deepseek" "slack-triggers" "slack-mention-reactions" "slackChat" ];
-      };
+      agent = agentModule;
 
       lib = { inherit materialize sessionRoot; };
 

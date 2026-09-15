@@ -79,5 +79,6 @@ in
     layers = catalog;
     agents = catalogAgents;
   };
+  rig.layers = catalog;
   packages = lib.genAttrs systems mkAgentPackages;
 }

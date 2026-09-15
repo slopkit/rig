@@ -11,13 +11,13 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      layerModules = [
-        (import ../../layers/base/default.nix)
-        (import ../../layers/secretGuard/default.nix)
-        (import ../../layers/git/default.nix)
-        (import ../../layers/gitlab/default.nix)
-        (import ../../layers/github/default.nix)
-      ];
+      layerModules = {
+        base = import ../../layers/base/default.nix;
+        secretGuard = import ../../layers/secretGuard/default.nix;
+        git = import ../../layers/git/default.nix;
+        gitlab = import ../../layers/gitlab/default.nix;
+        github = import ../../layers/github/default.nix;
+      };
       agentModule = import ./default.nix;
       materialize = { pkgs }:
         (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).materializeAgent {
@@ -29,11 +29,7 @@
         };
     in
     {
-      kitAgent = {
-        name = "devops";
-        description = "Cross-forge devops agent: GitLab and GitHub skills, MCP, and secrets.";
-        stack = [ "secretGuard" "gitlab" "github" ];
-      };
+      agent = agentModule;
 
       lib = { inherit materialize sessionRoot; };
 

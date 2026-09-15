@@ -11,11 +11,11 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      layerModules = [
-        (import ../../layers/base/default.nix)
-        (import ../../layers/secretGuard/default.nix)
-        (import ../../layers/github-skill/default.nix)
-      ];
+      layerModules = {
+        base = import ../../layers/base/default.nix;
+        secretGuard = import ../../layers/secretGuard/default.nix;
+        "github-skill" = import ../../layers/github-skill/default.nix;
+      };
       agentModule = import ./default.nix;
       materialize = { pkgs }:
         (import ../../modules/agent/lib.nix { inherit pkgs; lib = pkgs.lib; }).materializeAgent {
@@ -27,11 +27,7 @@
         };
     in
     {
-      kitAgent = {
-        name = "github-skill-demo";
-        description = "Demonstrates Nix-fetched GitHub skills with rev + sha256 pin.";
-        stack = [ "secretGuard" "github-skill" ];
-      };
+      agent = agentModule;
 
       lib = { inherit materialize sessionRoot; };
 
