@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { S3Client } from "bun";
@@ -128,9 +128,11 @@ export async function archiveLayerFlake(sourceDir: string, name: string): Promis
   const staging = mkdtempSync(join(tmpdir(), "rig-layer-"));
   const archive = join(staging, "flake.tar.gz");
   try {
+    mkdirSync(join(staging, "layer"));
+    cpSync(resolve(sourceDir), join(staging, "layer"), { recursive: true });
     const result = Bun.spawnSync([
       "tar", "-czf", archive, "--sort=name", "--mtime=@0",
-      "--owner=0", "--group=0", "--numeric-owner", "-C", resolve(sourceDir), ".",
+      "--owner=0", "--group=0", "--numeric-owner", "-C", staging, "layer",
     ], { stdout: "pipe", stderr: "pipe" });
     if (result.exitCode !== 0) {
       throw new Error(`could not archive layer '${name}': ${result.stderr.toString().trim()}`);

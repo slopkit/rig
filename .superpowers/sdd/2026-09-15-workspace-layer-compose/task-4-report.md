@@ -28,10 +28,6 @@
 
 ## Concerns
 
-- The card lock currently uses a deterministic archive SHA-256 as its SRI
-  value. If the public contract requires Nix's unpacked-NAR hash specifically,
-  the archive publisher and prefetch verifier should be switched to obtain
-  that value from Nix.
 - The existing filesystem registry path remains a flake-ref cache path; the
   dual payload implementation applies to published image cards.
 
@@ -53,3 +49,19 @@
 - Combined Task 4 focus run: 43 tests passed, 2 legacy `loadKitConfig`
   assertions failed because the ambient global config supplies the default
   repository; these are the same pre-existing environment-sensitive failures.
+
+## Scoped review fixes
+
+- Layer archives now contain one enclosing `layer/` directory. Real Nix
+  prefetch accepts the generated archive, returns the same NAR hash as the
+  card, and exposes a usable store path.
+- Card archive validation now rejects empty-host URLs such as
+  `https:///layers/name@tag/flake.tar.gz`.
+- Added a real Nix prefetch test for the generated archive and coverage for
+  the empty-host rejection.
+- Scoped verification: 20 tests passed, 0 failed; CLI bundling passed.
+
+## Remaining concerns
+
+- The combined legacy registry test run still has the two ambient
+  `loadKitConfig` failures documented above.

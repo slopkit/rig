@@ -111,6 +111,7 @@ export function validateCardFlakeUrl(raw: string): void {
   }
   if (
     url.protocol !== "https:" ||
+    !url.hostname ||
     !/^\/(?:[^/]+\/)?layers\/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\/flake\.tar\.gz$/.test(
       url.pathname,
     ) ||

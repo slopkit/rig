@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { S3Client } from "bun";
+import { rmSync, writeFileSync } from "node:fs";
 import { emptyCatalog } from "../../src/lib/card.ts";
-import { publishLayerImage, samePublishedStore, agentPublishPullUnits } from "../../src/lib/publish.ts";
+import { archiveLayerFlake, publishLayerImage, samePublishedStore, agentPublishPullUnits } from "../../src/lib/publish.ts";
 import { flakeInstallable } from "../../src/lib/nix-system.ts";
 import type { NixLayer } from "../../src/lib/nix-eval.ts";
 
@@ -117,6 +118,25 @@ describe("publishLayerImage session root", () => {
     );
     expect(published.card.flake?.narHash).toMatch(/^sha256-/);
     expect(writes).toContain("layers/unslop@latest/flake.tar.gz");
+  });
+
+  test("Nix can prefetch the generated single-root archive", async () => {
+    const source = `${import.meta.dir}/../../../layers/unslop`;
+    const archive = await archiveLayerFlake(source, "unslop");
+    const path = `/tmp/rig-layer-prefetch-${process.pid}.tar.gz`;
+    writeFileSync(path, archive.bytes);
+    try {
+      const result = Bun.spawnSync([
+        "nix", "--extra-experimental-features", "nix-command flakes",
+        "flake", "prefetch", "--json", `file://${path}`,
+      ], { stdout: "pipe", stderr: "pipe" });
+      expect(result.exitCode).toBe(0);
+      const metadata = JSON.parse(result.stdout.toString()) as { hash?: string; storePath?: string };
+      expect(metadata.hash).toBe(archive.narHash);
+      expect(metadata.storePath).toMatch(/^\/nix\/store\//);
+    } finally {
+      rmSync(path, { force: true });
+    }
   });
 
   test("still builds a root when the layer has packages", async () => {

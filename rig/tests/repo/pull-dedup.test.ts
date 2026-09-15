@@ -137,6 +137,9 @@ describe("pull binary cache card", () => {
 
   test("rejects non-published archive locations", () => {
     expect(() => validateCardFlakeUrl("path:/tmp/layer")).toThrow(/invalid layer flake archive URL/);
+    expect(() => validateCardFlakeUrl("https:///layers/git@latest/flake.tar.gz")).toThrow(
+      /invalid layer flake archive URL/,
+    );
     expect(() => validateCardFlakeUrl("https://cache.test/layers/git@latest/flake.nix")).toThrow(
       /invalid layer flake archive URL/,
     );
