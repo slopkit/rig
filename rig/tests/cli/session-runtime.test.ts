@@ -393,7 +393,7 @@ describe("session --runtime", () => {
     rmSync(emptyRoot, { recursive: true, force: true });
 
     expect(stderr).not.toContain("flake.nix");
-    expect(stderr).not.toContain("kitCatalog");
+    expect(stderr).not.toContain("rig.catalog");
     expect(exitCode).toBe(0);
     expect(posted?.agent).toBe(image);
     expect(posted?.image).toBe("agency-developer");

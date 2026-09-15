@@ -46,9 +46,9 @@ let
     in
     import ./lib.nix { pkgs = systemPkgs; lib = systemPkgs.lib; };
   systems = [ "x86_64-linux" "aarch64-linux" ];
-  mkAgentPackages = system:
+  mkAgentPackagesForPkgs = packagePkgs:
     let
-      engine = engineFor system;
+      engine = import ./lib.nix { pkgs = packagePkgs; lib = packagePkgs.lib; };
       mk = name: module: {
         "agents-${name}" = engine.materializeAgent {
           inherit layerModules;
@@ -62,6 +62,20 @@ let
     in
     lib.foldl' (acc: name: acc // mk name localAgents.${name}) { }
       (lib.attrNames localAgents);
+  mkAgentPackages = system:
+    mkAgentPackagesForPkgs nixpkgs.legacyPackages.${system};
+  crossTargets = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+  crossPackages = buildSystem: target:
+    let
+      names = {
+        aarch64-linux = "aarch64-multiplatform";
+        x86_64-linux = "gnu64";
+        aarch64-darwin = "aarch64-darwin";
+        x86_64-darwin = "x86_64-darwin";
+      };
+      packagePkgs = nixpkgs.legacyPackages.${buildSystem}.pkgsCross.${names.${target}};
+    in
+    mkAgentPackagesForPkgs packagePkgs;
   catalog = (engineFor "x86_64-linux").eval {
     inherit layerModules;
     mode = "layers";
@@ -83,4 +97,5 @@ in
   };
   rig.layers = catalog;
   packages = lib.genAttrs systems mkAgentPackages;
+  inherit crossTargets crossPackages;
 }

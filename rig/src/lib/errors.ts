@@ -116,4 +116,3 @@ export function formatRigError(error: unknown, context: ErrorContext = {}): stri
   }
   return context.command ? mapNixFailure(message, context) : message;
 }
-

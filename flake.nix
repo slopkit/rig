@@ -9,6 +9,15 @@
         rig = engine;
         inherit nixpkgs;
       };
+      # Preserve the cross package contract: workspace.crossPackages uses
+      # nixpkgs.pkgsCross for cross-compile outputs, and the CLI resolves
+      # these as .#cross.<system>.*.
+      crossTargets = {
+        aarch64-linux = "aarch64-multiplatform";
+        x86_64-linux = "gnu64";
+        aarch64-darwin = "aarch64-darwin";
+        x86_64-darwin = "x86_64-darwin";
+      };
       bundledChecks = system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
@@ -33,6 +42,12 @@
       modules = engine.modules;
       rig = workspace.rig;
       packages = workspace.packages;
+      cross = builtins.listToAttrs (map
+        (target: {
+          name = target;
+          value = workspace.crossPackages "x86_64-linux" target;
+        })
+        (builtins.filter (target: target != "x86_64-linux") (builtins.attrNames crossTargets)));
       checks = builtins.mapAttrs
         (system: checks: checks // bundledChecks system)
         engine.checks;

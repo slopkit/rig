@@ -2,7 +2,7 @@
  * Non-Nix text helpers only.
  *
  * Layer/agent Nix declarations are evaluated exclusively via
- * `rig/src/lib/nix-eval.ts` → flake `.#kitCatalog` / `lib.evalKit`.
+ * `rig/src/lib/nix-eval.ts` → flake `.#rig.catalog` / `rig.lib.eval`.
  * Do not add regex parsers for default.nix here.
  */
 import matter from "gray-matter";

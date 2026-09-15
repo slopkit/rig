@@ -80,12 +80,12 @@ export async function materializeAgent(
     );
   }
 
-  if (!(await Bun.file(join(outDir, "stack.json")).exists())) {
+  if (!(await Bun.file(join(outDir, "compose.json")).exists())) {
     throw new Error(`nix build ${installable} -o ${outDir} produced no output`);
   }
 
   const storePath = realpathSync(outDir);
-  const stack = JSON.parse(await Bun.file(join(outDir, "stack.json")).text()) as {
+  const compose = JSON.parse(await Bun.file(join(outDir, "compose.json")).text()) as {
     skills?: string[];
     mcpServers?: string[];
   };
@@ -104,8 +104,8 @@ export async function materializeAgent(
     outDir,
     files,
     sandbox,
-    skills: stack.skills ?? [],
-    mcpServers: stack.mcpServers ?? [],
+    skills: compose.skills ?? [],
+    mcpServers: compose.mcpServers ?? [],
     errors: [],
     storePath,
   };

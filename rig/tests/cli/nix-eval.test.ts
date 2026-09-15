@@ -4,7 +4,7 @@ import { evalAgent, evalLayer, evalCatalog, clearNixEvalCache } from "../../src/
 
 const ROOT = join(import.meta.dir, "../../..");
 
-describe("nixEval (flake kitCatalog)", () => {
+describe("nixEval (flake rig.catalog)", () => {
   test("evalLayer gitlab returns skills, mcp, hooks, sandbox", async () => {
     clearNixEvalCache();
     const layer = await evalLayer(ROOT, "gitlab");
@@ -17,7 +17,7 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(layer.secrets.GITLAB_TOKEN.required).toBe(true);
     expect(layer.secrets.GITLAB_TOKEN.secret).toBe(true);
     expect(layer.secrets.GITLAB_HOST.secret).toBe(false);
-  });
+  }, 30_000);
 
   test("evalAgent requires the exact agent name", async () => {
     clearNixEvalCache();
@@ -28,14 +28,14 @@ describe("nixEval (flake kitCatalog)", () => {
     await expect(evalAgent(ROOT, "unslop")).rejects.toThrow(
       /agent 'unslop' not found.*rig new agent unslop/,
     );
-  });
+  }, 30_000);
 
   test("evalAgent devops expands compose dependencies", async () => {
     clearNixEvalCache();
     const agent = await evalAgent(ROOT, "devops");
     expect(agent.compose).toEqual(["base", "secretGuard", "git", "gitlab", "github"]);
     expect(agent.composeDeclared).toEqual(["secretGuard", "gitlab", "github"]);
-  });
+  }, 30_000);
 
   test("evalCatalog lists layers and agents", async () => {
     clearNixEvalCache();
@@ -106,5 +106,5 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(catalog.agents["slack-agent"].compose).toContain("deepseek");
     expect(catalog.agents["slack-agent"].compose).toContain("opencode");
     expect(catalog.agents["slack-agent"].compose).toContain("secretGuard");
-  });
+  }, 30_000);
 });

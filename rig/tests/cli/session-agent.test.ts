@@ -93,7 +93,7 @@ describe("resolveSessionAgent", () => {
     });
   });
 
-  test("does not nix-eval kitCatalog when the flake is missing", async () => {
+  test("does not nix-eval rig.catalog when the flake is missing", async () => {
     seedPulled("agency-developer", "8381ec82");
     let catalogCalls = 0;
     await resolveSessionAgent("agency-developer", {
@@ -102,7 +102,7 @@ describe("resolveSessionAgent", () => {
       flakeExists: () => false,
       evalCatalog: async () => {
         catalogCalls++;
-        throw new Error("nix eval .#kitCatalog failed: path '/' does not contain a 'flake.nix'");
+        throw new Error("nix eval .#rig.catalog failed: path '/' does not contain a 'flake.nix'");
       },
     });
     expect(catalogCalls).toBe(0);
@@ -116,7 +116,7 @@ describe("resolveSessionAgent", () => {
         dataDir: DIR,
         flakeExists: () => false,
         evalCatalog: async () => {
-          throw new Error("nix eval .#kitCatalog failed: path '/' does not contain a 'flake.nix'");
+          throw new Error("nix eval .#rig.catalog failed: path '/' does not contain a 'flake.nix'");
         },
       });
       throw new Error("expected failure");
@@ -124,7 +124,7 @@ describe("resolveSessionAgent", () => {
       const msg = e instanceof Error ? e.message : String(e);
       expect(msg).toContain("pulled agent not found");
       expect(msg).not.toContain("flake.nix");
-      expect(msg).not.toContain("kitCatalog");
+      expect(msg).not.toContain("rig.catalog");
     }
   });
 
