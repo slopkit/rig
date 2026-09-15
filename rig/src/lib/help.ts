@@ -125,6 +125,17 @@ Download https://rig.slopkit.dev/install.sh and run it with bash.
 Same path as first install: latest published CLI binary, NixOS FHS
 wrap, nix-portable only if missing.
 `,
+  workspace: `rig workspace init [directory] [--url URL]
+
+Clone the starter kit workspace. Default directory is rig-workspace
+in the current directory. Default URL is
+https://gitlab.techtailors.net/slopkit/rig-workspace.git
+
+Needs git. Does not need a kit workspace.
+
+  rig workspace init
+  rig workspace init notes
+`,
 };
 
 export function commandHelp(cmd: string): string | undefined {

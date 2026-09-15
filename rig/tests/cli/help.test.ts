@@ -33,4 +33,17 @@ describe("help flags", () => {
     expect(out).toContain("rig update");
     expect(out).toContain("https://rig.slopkit.dev/install.sh");
   });
+
+  test("rig workspace --help describes cloning the starter workspace", () => {
+    expect(commandHelp("workspace")).toContain("rig workspace init");
+    expect(commandHelp("workspace")).toContain(
+      "https://gitlab.techtailors.net/slopkit/rig-workspace.git",
+    );
+    const result = Bun.spawnSync(["bun", "run", CLI, "workspace", "--help"], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toContain("rig workspace init");
+  });
 });

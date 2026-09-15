@@ -85,6 +85,7 @@ Usage:
                                Save a runtime and make it current (kept in runtimes.json)
   rig runtime switch [name]    Switch the current runtime; no name opens a TUI picker
   rig runtime list              List saved runtimes (* = current)
+  rig workspace init [dir]    Clone the starter kit workspace (needs git)
   rig update                   Download and run the latest install.sh
   rig version                  Print release version, build date, and commit
   rig --version | -V           Same as rig version
@@ -563,6 +564,10 @@ async function main(): Promise<void> {
       }
       break;
     }
+    case "workspace": {
+      await handleWorkspace(startCwd, args);
+      break;
+    }
     case "update": {
       cliArgs(args, {});
       const { runInstallerUpdate } = await import("./lib/update.ts");
@@ -592,6 +597,29 @@ try {
   await main();
 } catch (e) {
   die(e);
+}
+
+async function handleWorkspace(cwd: string, args: string[]): Promise<void> {
+  const { values, positionals } = cliArgs(args, {
+    url: { type: "string" },
+  });
+  const [sub, dest] = positionals;
+  if (sub !== "init") {
+    console.error("error: unknown workspace command");
+    console.error("usage: rig workspace init [directory] [--url URL]");
+    process.exit(1);
+  }
+  const { initWorkspace, workspaceDestLabel } = await import("./lib/workspace.ts");
+  try {
+    const result = await initWorkspace({
+      cwd,
+      dest,
+      url: values.url,
+    });
+    console.log(`cloned ${result.url} → ${workspaceDestLabel(dest)}`);
+  } catch (e) {
+    die(e);
+  }
 }
 
 async function handleRuntime(root: string, args: string[]): Promise<void> {
