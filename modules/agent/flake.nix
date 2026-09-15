@@ -230,6 +230,13 @@
               inherit nixpkgs;
               notes = { layer = fixture.notes; };
             }).layers true);
+          reservedBase = builtins.tryEval (builtins.deepSeq
+            ((import ./workspace.nix { inherit lib pkgs; }) {
+              self = ./tests/workspace;
+              rig = testRig;
+              inherit nixpkgs;
+              base = { layer = fixture.notes; };
+            }).layers true);
           ignoredInput = builtins.tryEval (builtins.deepSeq
             ((import ./workspace.nix { inherit lib pkgs; }) {
               self = ./tests/workspace;
@@ -333,6 +340,12 @@
             ''
               test "$differingOk" = false
               test "$(cat "$identical/same.txt")" = same
+              touch "$out"
+            '';
+          workspace-rejects-base-input = pkgs.runCommand "rig-workspace-rejects-base-input"
+            { reservedBaseOk = builtins.toJSON reservedBase.success; }
+            ''
+              test "$reservedBaseOk" = false
               touch "$out"
             '';
           workspace-errors = pkgs.runCommand "rig-workspace-errors"

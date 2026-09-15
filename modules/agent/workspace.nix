@@ -28,7 +28,9 @@ let
     (name:
       let input = args.${name};
       in
-      if input ? layer
+      if name == "base"
+      then throw "flake input 'base' is reserved for rig.layers.base"
+      else if input ? layer
       then [ (lib.nameValuePair name input.layer) ]
       else throw "flake input '${name}' has no 'layer' output")
     inputNames);

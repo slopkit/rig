@@ -93,3 +93,28 @@ increase was added.
   public Rig contracts and all their checks pass.
 - The environment-only full-suite fixture failures remain for their owning
   setup work; they do not mask the branch-focused regressions above.
+
+## Final-review follow-up, 2026-09-16
+
+- `rig.lib.workspace` now rejects an external flake input named `base` with
+  `flake input 'base' is reserved for rig.layers.base`. This prevents an input
+  from replacing the mandatory Rig base module.
+- Added the focused `workspace-rejects-base-input` Nix check. It failed before
+  the validation change and passed after it.
+- Updated the pulled-agent card fixture in
+  `rig/tests/cli/session-runtime.test.ts` from the removed `stack` field to the
+  public `compose` field. No compatibility alias was added.
+
+Verification:
+
+- `nix build -L .#checks.x86_64-linux.workspace-rejects-base-input`: pass.
+- Focused pulled-agent session test: 1 pass, 0 fail.
+- `bun test rig/tests/cli/session-runtime.test.ts`: 6 pass, 0 fail.
+- `bun run test:nix`: pass, including 16 flake checks and the sample devops
+  agent build.
+- `git diff --check`: pass.
+
+Concerns:
+
+- No scoped concerns. The existing flake-check warnings for custom outputs and
+  the omitted incompatible `aarch64-linux` checks remain unchanged.

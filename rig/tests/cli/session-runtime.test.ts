@@ -299,7 +299,7 @@ describe("session --runtime", () => {
       repo: "https://repo.slopkit.dev",
       image,
       avatarUrl: "avatar.png",
-      stack: ["base", "flue"],
+      compose: ["base", "flue"],
       depends: [],
       layers: [],
       secrets: [],
