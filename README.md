@@ -76,8 +76,10 @@ flake archive. It does not edit agent files or add composed dependencies.
 One workspace can contain many layers and agents. Build or push one artifact
 by name.
 
-The verified local workflow is recorded in
-[`docs/recordings/workspace-compose.cast`](./docs/recordings/workspace-compose.cast).
+Verified workflows are recorded in
+[`docs/recordings/workspace-compose.cast`](./docs/recordings/workspace-compose.cast)
+and
+[`docs/recordings/workspace-add.cast`](./docs/recordings/workspace-add.cast).
 
 ## S3 image repositories
 
