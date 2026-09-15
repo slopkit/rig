@@ -81,6 +81,7 @@ async function fetchCard(ref: ImageRef): Promise<ArtifactCard | null> {
 export async function prefetchLayerFlake(
   flake: NonNullable<ArtifactCard["flake"]>,
 ): Promise<string> {
+  validateCardFlakeUrl(flake.url);
   const nix = await resolveNix();
   const result = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes flake prefetch --json ${flake.url}`
     .quiet().nothrow();
@@ -93,12 +94,31 @@ export async function prefetchLayerFlake(
   const storePath = output.storePath;
   if (!storePath) throw new Error(`could not prefetch layer flake ${flake.url}: no store path`);
   const actual = output.hash ?? output.narHash;
-  if (actual && actual !== flake.narHash) {
+  if (!actual || actual !== flake.narHash) {
     throw new Error(
       `layer flake ${flake.url} does not match the card lock (${actual} != ${flake.narHash})`,
     );
   }
   return storePath;
+}
+
+export function validateCardFlakeUrl(raw: string): void {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`invalid layer flake archive URL '${raw}'`);
+  }
+  if (
+    url.protocol !== "https:" ||
+    !/^\/(?:[^/]+\/)?layers\/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+\/flake\.tar\.gz$/.test(
+      url.pathname,
+    ) ||
+    url.search ||
+    url.hash
+  ) {
+    throw new Error(`invalid layer flake archive URL '${raw}'`);
+  }
 }
 
 export type PullLogger = (message: string) => void;

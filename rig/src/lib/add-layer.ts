@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { $ } from "bun";
 import { pullImage, type PullResult } from "./pull-image.ts";
@@ -9,6 +9,26 @@ export type AddLayerDeps = {
   pull?: (ref: string, cfg: KitConfig) => Promise<PullResult>;
   nix?: () => Promise<string>;
 };
+
+const INPUT_NAME = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+
+export function declareFlakeInput(flakePath: string, name: string, url: string): void {
+  if (!INPUT_NAME.test(name)) {
+    throw new Error(`unsafe layer input name '${name}'`);
+  }
+  const text = readFileSync(flakePath, "utf8");
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (
+    new RegExp(`\\binputs\\s*\\.\\s*${escaped}\\s*(?:\\.|=)`).test(text) ||
+    new RegExp(`\\binputs\\s*["']${escaped}["']\\s*(?:\\.|=)`).test(text)
+  ) {
+    throw new Error(`layer input '${name}' is already declared`);
+  }
+  const declaration = `\n  inputs.${name}.url = ${JSON.stringify(url)};\n`;
+  const brace = text.indexOf("{");
+  if (brace < 0) throw new Error(`workspace flake '${flakePath}' is invalid`);
+  writeFileSync(flakePath, `${text.slice(0, brace + 1)}${declaration}${text.slice(brace + 1)}`);
+}
 
 /**
  * Pull the published layer payload, then add exactly one input to the
@@ -31,8 +51,9 @@ export async function addLayer(
       `layer '${result.card.name}' has no flake archive; rig pull still works for run`,
     );
   }
+  declareFlakeInput(join(workspace, "flake.nix"), result.card.name, flake.url);
   const nix = await (deps.nix ?? resolveNix)();
-  const locked = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes flake lock --override-input ${result.card.name} ${flake.url}`
+  const locked = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes flake lock`
     .cwd(workspace).quiet().nothrow();
   if (locked.exitCode !== 0) {
     throw new Error(

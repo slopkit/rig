@@ -99,6 +99,26 @@ describe("publishLayerImage session root", () => {
     expect(published.card.sizeMiB).toBe(0);
   });
 
+  test("publishes a real layer archive and Nix source lock in its card", async () => {
+    const writes: string[] = [];
+    const source = `${import.meta.dir}/../../../layers/unslop`;
+    const published = await publishLayerImage({
+      root: "/kit",
+      client: fakeS3(writes),
+      repo: "https://repo.slopkit.dev",
+      name: "unslop",
+      tag: "latest",
+      catalog: emptyCatalog("https://repo.slopkit.dev"),
+      log: () => {},
+      evalLayer: async () => nixLayer({ name: "unslop", dir: source }),
+    });
+    expect(published.card.flake?.url).toBe(
+      "https://repo.slopkit.dev/layers/unslop@latest/flake.tar.gz",
+    );
+    expect(published.card.flake?.narHash).toMatch(/^sha256-/);
+    expect(writes).toContain("layers/unslop@latest/flake.tar.gz");
+  });
+
   test("still builds a root when the layer has packages", async () => {
     const built: string[] = [];
     const published = await publishLayerImage({

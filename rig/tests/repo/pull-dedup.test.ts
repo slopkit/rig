@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { pullImage } from "../../src/lib/pull-image.ts";
+import { pullImage, validateCardFlakeUrl } from "../../src/lib/pull-image.ts";
 import type { ArtifactCard } from "../../src/lib/card.ts";
 import type { KitConfig } from "../../src/lib/registry.ts";
 
@@ -102,6 +102,44 @@ describe("pull binary cache card", () => {
     const result = await pullImage("unslop@latest", cfg, { kind: "layer", system: "x86_64-linux" });
     expect(result.card.name).toBe("unslop");
     expect(result.storePath).toBeUndefined();
+  });
+
+  test("prefetches a published layer archive and keeps its Nix lock", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/layers/git@latest") && url.endsWith("card.json")) {
+        return new Response(JSON.stringify({
+          ...card("git", []),
+          kind: "layer",
+          storePath: undefined,
+          flake: {
+            url: "https://cache.test/layers/git@latest/flake.tar.gz",
+            narHash: "sha256-locked",
+          },
+        }));
+      }
+      return new Response("missing", { status: 404 });
+    }) as typeof fetch;
+    let requested: string | undefined;
+    const result = await pullImage("git@latest", {
+      registries: {},
+      repositories: ["https://cache.test"],
+    }, {
+      kind: "layer",
+      prefetchFlake: async (flake) => {
+        requested = flake.url;
+        return "/nix/store/locked-source";
+      },
+    });
+    expect(requested).toBe("https://cache.test/layers/git@latest/flake.tar.gz");
+    expect(result.flakePath).toBe("/nix/store/locked-source");
+  });
+
+  test("rejects non-published archive locations", () => {
+    expect(() => validateCardFlakeUrl("path:/tmp/layer")).toThrow(/invalid layer flake archive URL/);
+    expect(() => validateCardFlakeUrl("https://cache.test/layers/git@latest/flake.nix")).toThrow(
+      /invalid layer flake archive URL/,
+    );
   });
 
   test("still rejects an agent card with no storePath", async () => {

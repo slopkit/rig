@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -42,6 +41,8 @@ import {
   type NixSystem,
 } from "./nix-system.ts";
 import { evalAgent, evalCatalog, evalLayer, type NixLayer } from "./nix-eval.ts";
+import { resolveNix } from "./nix-bin.ts";
+import { $ } from "bun";
 import {
   createTransfer,
   formatPushBytes,
@@ -90,15 +91,10 @@ export type LayerFlakeArchive = {
  * not silently publish a layer which only works because it imports the
  * monorepo's modules.
  */
-export function validateLayerFlake(sourceDir: string, name: string): void {
+export async function validateLayerFlake(sourceDir: string, name: string): Promise<void> {
   const root = resolve(sourceDir);
-  const flake = Bun.file(join(root, "flake.nix"));
   if (!existsSync(join(root, "flake.nix"))) {
     throw new Error(`layer '${name}' cannot be published: missing flake.nix`);
-  }
-  const text = readFileSync(join(root, "flake.nix"), "utf8");
-  if (!/\blayer\s*=/.test(text)) {
-    throw new Error(`layer '${name}' cannot be published: flake has no layer output`);
   }
   const seen = new Set<string>();
   const queue = [join(root, "flake.nix")];
@@ -118,12 +114,17 @@ export function validateLayerFlake(sourceDir: string, name: string): void {
       if (existsSync(target) && statSync(target).isFile()) queue.push(target);
     }
   }
-  void flake;
+  const nix = await resolveNix();
+  const result = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes eval --impure --raw --expr ${`builtins.typeOf ((builtins.getFlake "path:${root}").layer)`}`
+    .quiet().nothrow();
+  if (result.exitCode !== 0 || result.stdout.toString().trim() !== "lambda") {
+    throw new Error(`layer '${name}' cannot be published: flake has no evaluable layer output`);
+  }
 }
 
 /** Create a deterministic gzip archive and its content lock. */
-export function archiveLayerFlake(sourceDir: string, name: string): LayerFlakeArchive {
-  validateLayerFlake(sourceDir, name);
+export async function archiveLayerFlake(sourceDir: string, name: string): Promise<LayerFlakeArchive> {
+  await validateLayerFlake(sourceDir, name);
   const staging = mkdtempSync(join(tmpdir(), "rig-layer-"));
   const archive = join(staging, "flake.tar.gz");
   try {
@@ -135,7 +136,18 @@ export function archiveLayerFlake(sourceDir: string, name: string): LayerFlakeAr
       throw new Error(`could not archive layer '${name}': ${result.stderr.toString().trim()}`);
     }
     const bytes = new Uint8Array(readFileSync(archive));
-    const narHash = `sha256-${createHash("sha256").update(bytes).digest("base64")}`;
+    const nix = await resolveNix();
+    const locked = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes flake archive --json ${`path:${resolve(sourceDir)}`}`
+      .quiet().nothrow();
+    if (locked.exitCode !== 0) {
+      throw new Error(`could not lock layer '${name}': ${locked.stderr.toString().trim()}`);
+    }
+    const metadata = JSON.parse(locked.stdout.toString()) as { path?: string };
+    if (!metadata.path) throw new Error(`could not lock layer '${name}': Nix returned no store path`);
+    const info = await $`${nix} path-info --json ${metadata.path}`.quiet().nothrow();
+    if (info.exitCode !== 0) throw new Error(`could not lock layer '${name}': Nix returned no path metadata`);
+    const narHash = (JSON.parse(info.stdout.toString()) as Array<{ narHash?: string }>)[0]?.narHash;
+    if (!narHash) throw new Error(`could not lock layer '${name}': Nix returned no narHash`);
     return { bytes, narHash, fileName: "flake.tar.gz" };
   } finally {
     rmSync(staging, { recursive: true, force: true });
@@ -415,7 +427,10 @@ export async function publishLayerImage(opts: {
   evalLayer?: (root: string, name: string) => Promise<NixLayer>;
   cachePullSize?: (storePath: string) => Promise<number>;
   pushStorePaths?: (storePaths: string[]) => Promise<{ uploaded: number }>;
-  archiveLayer?: (sourceDir: string, name: string) => LayerFlakeArchive;
+  archiveLayer?: (
+    sourceDir: string,
+    name: string,
+  ) => Promise<LayerFlakeArchive> | LayerFlakeArchive;
   readRemoteCard?: (ref: ImageRef) => Promise<ArtifactCard | null>;
   system?: NixSystem;
 }): Promise<{
@@ -435,7 +450,7 @@ export async function publishLayerImage(opts: {
   log(`layer ${opts.name}: evaluating`);
   const layer = await loadLayer(opts.root, opts.name);
   const archive = existsSync(layer.dir)
-    ? makeArchive(layer.dir, opts.name)
+    ? await makeArchive(layer.dir, opts.name)
     : undefined;
   const substituter = cacheUrl(opts.repo);
   const ref: ImageRef = { repo: opts.repo, kind: "layer", name: opts.name, tag: opts.tag };

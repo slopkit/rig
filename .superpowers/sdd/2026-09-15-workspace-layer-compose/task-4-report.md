@@ -34,3 +34,22 @@
   that value from Nix.
 - The existing filesystem registry path remains a flake-ref cache path; the
   dual payload implementation applies to published image cards.
+
+## Review fixes
+
+- Replaced the TypeScript archive digest with the exact `narHash` returned by
+  Nix: `nix flake archive --json` followed by `nix path-info --json`.
+  Standalone layer validation now evaluates the flake's `layer` output with
+  Nix instead of searching for `layer =` text.
+- `rig add` now validates the input name, rejects duplicate declarations,
+  writes one safe `inputs.<name>.url` declaration, then runs `nix flake lock`.
+  It preserves existing inputs and does not touch agent files.
+- Card archive URLs are checked before Nix receives them. Only HTTPS
+  `.../layers/<name>@<tag>/flake.tar.gz` URLs, with an optional repository
+  prefix, are accepted.
+- Added real archive publication, Nix-lock, pull prefetch, invalid-URL,
+  run-only, and `rig add` declaration tests. Focused review-fix tests pass:
+  19 tests, 0 failures.
+- Combined Task 4 focus run: 43 tests passed, 2 legacy `loadKitConfig`
+  assertions failed because the ambient global config supplies the default
+  repository; these are the same pre-existing environment-sensitive failures.
