@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 export const DEFAULT_WORKSPACE_URL =
   "https://gitlab.techtailors.net/slopkit/rig-workspace.git";
@@ -58,6 +58,14 @@ export async function initWorkspace(
   }
 
   const dest = isAbsolute(destName) ? destName : resolve(cwd, destName);
+  const outside = relative(resolve(cwd), dest);
+  if (
+    outside === ".." ||
+    outside.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) ||
+    isAbsolute(outside)
+  ) {
+    throw new Error(`destination must stay within '${cwd}'`);
+  }
   if (existsSync(dest)) {
     const st = statSync(dest);
     if (!st.isDirectory() || readdirSync(dest).length > 0) {

@@ -4,7 +4,7 @@ import {
   readdirSync,
   writeFileSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { isWorkspaceRoot } from "./root.ts";
 import { createEmptyWorkspace } from "./workspace.ts";
 
@@ -28,6 +28,16 @@ function ensureEmptyOrMissing(dir: string, label: string): void {
   throw new Error(`${label} '${dir}' exists and is not empty`);
 }
 
+function findWorkspaceRoot(start: string): string | undefined {
+  let dir = resolve(start);
+  while (true) {
+    if (isWorkspaceRoot(dir)) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
 export function writeWorkspace(dir: string): void {
   createEmptyWorkspace(dir);
 }
@@ -46,9 +56,10 @@ export function createArtifact(
   name: string,
 ): { workspace: string; path: string; initialized: boolean } {
   assertSafeName(name);
-  let workspace = resolve(cwd);
+  const discovered = findWorkspaceRoot(cwd);
+  const workspace = discovered ?? resolve(cwd);
   let initialized = false;
-  if (!isWorkspaceRoot(workspace)) {
+  if (!discovered) {
     ensureEmptyOrMissing(workspace, "workspace");
     writeWorkspace(workspace);
     initialized = true;

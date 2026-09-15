@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isKitRoot, isWorkspaceRoot, requireKitRoot, resolveRootFrom } from "../../src/lib/root.ts";
@@ -11,6 +11,12 @@ afterEach(() => {
 });
 
 describe("isKitRoot", () => {
+  test("the repository root exposes the workspace helper", () => {
+    expect(readFileSync(join(import.meta.dir, "../../../flake.nix"), "utf8")).toContain(
+      "lib = engine.lib;",
+    );
+  });
+
   test("is true for a tree with layers/ and agents/", () => {
     mkdirSync(join(DIR, "layers"), { recursive: true });
     mkdirSync(join(DIR, "agents"), { recursive: true });
@@ -31,6 +37,16 @@ describe("isKitRoot", () => {
     );
     expect(isWorkspaceRoot(DIR)).toBe(true);
     expect(isKitRoot(DIR)).toBe(true);
+  });
+
+  test("ignores comments and strings containing the workspace contract", () => {
+    mkdirSync(DIR, { recursive: true });
+    writeFileSync(
+      join(DIR, "flake.nix"),
+      '# outputs = args: args.rig.lib.workspace args;\n' +
+        '{ description = "rig.lib.workspace"; }\n',
+    );
+    expect(isWorkspaceRoot(DIR)).toBe(false);
   });
 });
 

@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 const CLI = join(import.meta.dir, "../../src/index.ts");
 const DIR = join(tmpdir(), `rig-new-${process.pid}`);
@@ -58,6 +58,18 @@ describe("rig new workspace", () => {
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("exists and is not empty");
   });
+
+  test("rejects extra positionals and destinations outside the start directory", () => {
+    const cwd = scratch();
+    const extra = runRig(cwd, "new", "workspace", "notes", "extra");
+    expect(extra.exitCode).toBe(1);
+    expect(extra.stderr.toString()).toContain("too many positional arguments");
+
+    const outside = runRig(cwd, "new", "workspace", "../outside");
+    expect(outside.exitCode).toBe(1);
+    expect(outside.stderr.toString()).toContain("destination must stay within");
+    expect(existsSync(resolve(cwd, "../outside"))).toBe(false);
+  });
 });
 
 describe("rig new layer and agent", () => {
@@ -88,6 +100,19 @@ describe("rig new layer and agent", () => {
     expect(result.exitCode).toBe(0);
     expect(existsSync(join(cwd, "flake.nix"))).toBe(true);
     expect(existsSync(join(cwd, "layers", "notes", "default.nix"))).toBe(true);
+  });
+
+  test("resolves the ancestor workspace from a subdirectory", () => {
+    const cwd = scratch();
+    expect(runRig(cwd, "new", "workspace", ".").exitCode).toBe(0);
+    const nested = join(cwd, "docs", "examples");
+    mkdirSync(nested, { recursive: true });
+
+    const result = runRig(nested, "new", "layer", "notes");
+
+    expect(result.exitCode).toBe(0);
+    expect(existsSync(join(cwd, "layers", "notes", "default.nix"))).toBe(true);
+    expect(existsSync(join(nested, "flake.nix"))).toBe(false);
   });
 
   test("refuses duplicate artifacts and unsafe names", () => {

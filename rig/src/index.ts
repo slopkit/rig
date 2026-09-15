@@ -2,7 +2,7 @@
 /**
  * rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + runtime)
  */
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { isKitRoot, requireKitRoot, resolveRoot } from "./lib/root.ts";
 import { commandHelp, isHelpFlag, isVersionFlag } from "./lib/help.ts";
 import { listAgents, listLayers } from "./lib/catalog.ts";
@@ -173,6 +173,9 @@ async function main(): Promise<void> {
     case "new": {
       const { positionals } = cliArgs(args, {});
       const [kind, nameOrDir] = positionals;
+      if (positionals.length > 2) {
+        die("too many positional arguments for rig new");
+      }
       if (kind !== "workspace" && kind !== "layer" && kind !== "agent") {
         console.error("error: usage: rig new workspace [dir] | rig new layer|agent <name>");
         process.exit(1);
@@ -186,6 +189,14 @@ async function main(): Promise<void> {
           const dir = nameOrDir
             ? resolve(startCwd, nameOrDir)
             : join(startCwd, "rig-workspace");
+          const rel = relative(startCwd, dir);
+          if (
+            rel === ".." ||
+            rel.startsWith(`..${process.platform === "win32" ? "\\" : "/"}`) ||
+            isAbsolute(rel)
+          ) {
+            throw new Error(`destination must stay within '${startCwd}'`);
+          }
           writeWorkspace(dir);
           console.log(`created workspace → ${nameOrDir ?? "rig-workspace"}`);
         } else {

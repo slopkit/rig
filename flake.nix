@@ -29,7 +29,8 @@
           '';
         };
     in {
-      inherit (engine) lib modules;
+      lib = engine.lib;
+      modules = engine.modules;
       rig = workspace.rig;
       packages = workspace.packages;
       checks = builtins.mapAttrs

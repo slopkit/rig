@@ -6,10 +6,39 @@ import { envFirst } from "./env.ts";
 /** True when `dir` is an empty or populated workspace flake. */
 export function isWorkspaceRoot(dir: string): boolean {
   const flake = join(dir, "flake.nix");
-  return (
-    existsSync(flake) &&
-    /rig\s*\.\s*lib\s*\.\s*workspace/.test(readFileSync(flake, "utf8"))
-  );
+  if (!existsSync(flake)) return false;
+  const source = readFileSync(flake, "utf8");
+  let code = "";
+  let quote: '"' | "''" | undefined;
+  for (let i = 0; i < source.length; i++) {
+    if (quote === "''") {
+      if (source.startsWith("''", i)) {
+        quote = undefined;
+        i++;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (source[i] === "\\") i++;
+      else if (source[i] === '"') quote = undefined;
+      continue;
+    }
+    if (source[i] === "#") {
+      while (i < source.length && source[i] !== "\n") i++;
+      continue;
+    }
+    if (source.startsWith("''", i)) {
+      quote = "''";
+      i++;
+      continue;
+    }
+    if (source[i] === '"') {
+      quote = '"';
+      continue;
+    }
+    code += source[i];
+  }
+  return /rig\s*\.\s*lib\s*\.\s*workspace/.test(code);
 }
 
 /** True when `dir` is the slopkit-rig checkout or a workspace. */
