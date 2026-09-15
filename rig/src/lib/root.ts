@@ -50,7 +50,7 @@ export function isKitRoot(dir: string): boolean {
   );
 }
 
-/** Commands that eval the local flake (build, inspect, catalog lists). */
+/** Commands that require the local flake (build and catalog lists). */
 export function requireKitRoot(root: string, command: string): void {
   if (isKitRoot(root)) return;
   throw new Error(

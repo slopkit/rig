@@ -3,10 +3,10 @@
  * rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + runtime)
  */
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { isKitRoot, requireKitRoot, resolveRoot } from "./lib/root.ts";
+import { isKitRoot, requireKitRoot, resolveRoot, resolveRootFrom } from "./lib/root.ts";
 import { commandHelp, isHelpFlag, isVersionFlag } from "./lib/help.ts";
 import { listAgents, listLayers } from "./lib/catalog.ts";
-import { inspectTarget, stackOf } from "./lib/inspect.ts";
+import { inspectTarget } from "./lib/inspect.ts";
 import {
   defaultCacheDir,
   findKitConfig,
@@ -38,8 +38,7 @@ Usage:
                                Delete a pulled layer if no agent uses it.
                                Refuses if a session uses it, or if the
                                runtime is down, unless --force.
-  rig inspect <name>           Show layer or agent metadata
-  rig stack <agent>            Print layer stack for an agent
+  rig inspect <name|path>      Show local or pulled layer/agent metadata
   rig pull <image|ref>         Pull NAR + card (https://…/agents/name@tag or s3://…/name@tag) or layer flake-ref;
                                bare name@tag tries https://repo.slopkit.dev, then ~/.config/rig/config.toml repositories
   rig add <layer|image>        Pull a published layer and add its flake input to the workspace
@@ -144,6 +143,7 @@ async function dieSecretSpec(e: unknown): Promise<never> {
 
 async function main(): Promise<void> {
   const startCwd = process.cwd();
+  const workspaceRoot = resolveRootFrom(startCwd);
   const root = resolveRoot();
   if (isKitRoot(root)) process.chdir(root);
 
@@ -164,7 +164,7 @@ async function main(): Promise<void> {
 
   const needKit = (command: string) => {
     try {
-      requireKitRoot(root, command);
+      requireKitRoot(workspaceRoot, command);
     } catch (e) {
       die(e);
     }
@@ -260,20 +260,7 @@ async function main(): Promise<void> {
         console.error("error: inspect requires a layer or agent name");
         process.exit(1);
       }
-      needKit("rig inspect");
-      await inspectTarget(root, name);
-      break;
-    }
-    case "stack": {
-      const { positionals } = cliArgs(args, {});
-      const name = positionals[0];
-      if (!name) {
-        console.error("error: stack requires an agent name");
-        process.exit(1);
-      }
-      needKit("rig stack");
-      const stack = await stackOf(root, name);
-      console.log(stack.join(" "));
+      await inspectTarget(workspaceRoot, name);
       break;
     }
     case "shell": {

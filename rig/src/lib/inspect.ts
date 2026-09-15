@@ -1,82 +1,139 @@
-import { evalCatalog, evalAgent, type NixLayer } from "./nix-eval.ts";
+import { existsSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
+import type { ArtifactCard } from "./card.ts";
+import { evalCatalog, evalAgent, type NixAgent, type NixCatalog, type NixLayer } from "./nix-eval.ts";
+import { isImageRepoRef } from "./image-ref.ts";
+import { isKitRoot } from "./root.ts";
+import { kitDataDir } from "../../../runtime/src/session-fs.ts";
+import { listLocalInspectImages, openRigDb, type LocalInspectImage } from "./local-images.ts";
+
+export type InspectCatalog = NixCatalog;
+export type InspectPulled = Pick<LocalInspectImage, "kind" | "name" | "tag" | "image">;
+export type InspectTarget = {
+  source: "local" | "pulled";
+  kind: "layer" | "agent";
+  name: string;
+  tag?: string;
+  path?: string;
+  pulled?: LocalInspectImage;
+};
+
+export function isExplicitInspectPath(raw: string): boolean {
+  return isAbsolute(raw) || raw === "." || raw === ".." || raw.startsWith("./") ||
+    raw.startsWith("../") || raw.startsWith(`${process.cwd()}/`);
+}
+
+export function resolveInspectTarget(
+  raw: string,
+  opts: { cwd: string; catalog: InspectCatalog; pulled: InspectPulled[] },
+): InspectTarget {
+  const input = raw.trim();
+  if (isExplicitInspectPath(input)) {
+    const path = resolve(opts.cwd, input);
+    if (!existsSync(path)) throw new Error(`inspect path not found: ${input}`);
+    const parts = path.split("/");
+    const parent = parts.at(-2);
+    const name = parts.at(-1)!;
+    const kind = parent === "agents" ? "agent" : parent === "layers" ? "layer" : undefined;
+    const local =
+      (kind === "agent" ? opts.catalog.agents[name] : kind === "layer" ? opts.catalog.layers[name] : undefined) ??
+      opts.catalog.layers[name] ??
+      opts.catalog.agents[name];
+    if (!local) throw new Error(`unknown local layer or agent path '${input}'`);
+    return {
+      source: "local",
+      kind: kind ?? (opts.catalog.layers[name] ? "layer" : "agent"),
+      name,
+      path,
+    };
+  }
+
+  const localLayer = opts.catalog.layers[input];
+  if (localLayer) return { source: "local", kind: "layer", name: input, path: localLayer.dir };
+  const localAgent = opts.catalog.agents[input];
+  if (localAgent) return { source: "local", kind: "agent", name: input };
+
+  const pulled = opts.pulled.find((item) =>
+    item.image === input ||
+    `${item.name}@${item.tag}` === input ||
+    (item.name === input && item.tag === "latest") ||
+    (isImageRepoRef(input) && item.image === input),
+  );
+  if (pulled) return { source: "pulled", kind: pulled.kind, name: pulled.name, tag: pulled.tag, pulled: pulled as LocalInspectImage };
+  throw new Error(`unknown layer or agent '${raw}'`);
+}
 
 export async function inspectTarget(root: string, name: string): Promise<void> {
-  const catalog = await evalCatalog(root);
+  const workspace = isKitRoot(root);
+  let catalog: NixCatalog = { layers: {}, agents: {} };
+  if (workspace) catalog = await evalCatalog(root);
 
-  if (catalog.layers[name]) {
-    const layer = catalog.layers[name];
-    printLayer(layer);
-    if (Object.keys(layer.secrets).length > 0) {
-      console.log("--- secrets ---");
-      for (const [name, s] of Object.entries(layer.secrets)) {
-        const req = s.required ? " required" : "";
-        const guarded = s.secret ? " secret" : "";
-        console.log(`${name}${req}${guarded}: ${s.description}`);
-      }
+  const db = openRigDb(kitDataDir());
+  try {
+    const pulled = listLocalInspectImages(db);
+    const target = resolveInspectTarget(name, { cwd: process.cwd(), catalog, pulled });
+    if (target.source === "pulled") {
+      console.log(formatPulledInspect(JSON.parse(target.pulled!.card) as ArtifactCard));
+      return;
     }
-    return;
+    if (target.kind === "layer") {
+      printLayer(catalog.layers[target.name]!);
+      return;
+    }
+    printAgent(await evalAgent(root, target.name));
+  } finally {
+    db.close();
   }
+}
 
-  if (catalog.agents[name]) {
-    const agent = await evalAgent(root, name);
-    console.log(`=== agent: ${name} ===`);
-    console.log(`path: agents/${name}`);
-    console.log(`description: ${agent.description}`);
-    console.log(`stack (declared): ${agent.stackDeclared.join(" → ") || "(none)"}`);
-    console.log(`stack (resolved): ${agent.stack.join(" → ")}`);
-    if (agent.skills?.length) {
-      console.log(`skills: ${agent.skills.map((s) => s.name).join(", ")}`);
-    }
-    if (agent.harnesses?.length) {
-      console.log(`harnesses: ${agent.harnesses.join(", ")}`);
-    }
-    console.log("layers:");
-    for (const n of agent.stack) {
-      const l = agent.layers[n];
-      if (!l) continue;
-      console.log(
-        `  ${n}: skills=${l.skills.length} mcp=${Object.keys(l.mcp).length} hooks=${l.hooks.length}`,
-      );
-    }
-    return;
+export function formatPulledInspect(card: ArtifactCard): string {
+  const lines = [
+    `=== ${card.kind}: ${card.name} ===`,
+    "source: pulled image",
+    `image: ${card.image}`,
+    `description: ${card.description}`,
+  ];
+  if (card.storePath) lines.push(`store path: ${card.storePath}`);
+  if (card.materializeStorePath) lines.push(`materialize store path: ${card.materializeStorePath}`);
+  lines.push(`stack: ${card.stack.join(" → ") || "(none)"}`);
+  lines.push(`depends: ${card.depends.join(", ") || "(none)"}`);
+  lines.push(`skills: ${(card.skillDetails?.map((s) => s.name) ?? card.skills).join(", ") || "(none)"}`);
+  lines.push(`mcp: ${(card.mcpServers?.map((s) => s.name) ?? card.mcp).join(", ") || "(none)"}`);
+  lines.push(`secrets: ${card.secrets.map((s) => s.name).join(", ") || "(none)"}`);
+  lines.push(`sandbox: network=${card.sandboxRules?.networkAllow.join(", ") || card.sandbox.networkAllow} writes=${card.sandboxRules?.writeAllow.join(", ") || card.sandbox.writeAllow}`);
+  return lines.join("\n");
+}
+
+function printAgent(agent: NixAgent): void {
+  console.log(`=== agent: ${agent.name} ===`);
+  console.log("source: local workspace");
+  console.log(`description: ${agent.description}`);
+  console.log(`stack (declared): ${agent.stackDeclared.join(" → ") || "(none)"}`);
+  console.log(`stack (resolved): ${agent.stack.join(" → ")}`);
+  if (agent.skills?.length) console.log(`skills: ${agent.skills.map((s) => s.name).join(", ")}`);
+  if (agent.harnesses?.length) console.log(`harnesses: ${agent.harnesses.join(", ")}`);
+  console.log("layers:");
+  for (const n of agent.stack) {
+    const l = agent.layers[n];
+    if (l) console.log(`  ${n}: skills=${l.skills.length} mcp=${Object.keys(l.mcp).length} hooks=${l.hooks.length}`);
   }
-
-  console.error(`error: unknown layer or agent '${name}'`);
-  process.exit(1);
 }
 
 function printLayer(layer: NixLayer): void {
   console.log(`=== layer: ${layer.name} ===`);
+  console.log("source: local workspace");
   console.log(`path: ${layer.dir}`);
   console.log(`description: ${layer.description}`);
   if (layer.image) console.log(`image: ${layer.image}`);
-  if (layer.models?.default || (layer.models?.providers && Object.keys(layer.models.providers).length)) {
-    const ids = Object.keys(layer.models.providers);
-    console.log(
-      `models: default=${layer.models.default ?? "(none)"} providers=${ids.join(", ") || "(none)"}`,
-    );
-  }
+  if (layer.compose?.length) console.log(`compose: ${layer.compose.join(" → ")}`);
   console.log(`depends: ${layer.depends.join(", ") || "(none)"}`);
   console.log(`skills: ${layer.skills.map((s) => s.name).join(", ") || "(none)"}`);
   console.log(`mcp: ${Object.keys(layer.mcp).join(", ") || "(none)"}`);
-  console.log(
-    `sandbox: allowNet=${layer.sandbox.networkAllow.length} denyNet=${layer.sandbox.networkDeny.length} writeAllow=${layer.sandbox.fsWriteAllow.length}`,
-  );
+  console.log(`sandbox: allowNet=${layer.sandbox.networkAllow.length} denyNet=${layer.sandbox.networkDeny.length} writeAllow=${layer.sandbox.fsWriteAllow.length}`);
   console.log(`files: ${layer.files.map((f) => f.path).join(", ") || "(none)"}`);
   console.log(`hooks: ${layer.hooks.map((h) => h.id).join(", ") || "(none)"}`);
   const secretNames = Object.keys(layer.secrets);
-  if (secretNames.length > 0) console.log(`secrets: ${secretNames.join(", ")}`);
-}
-
-/** Resolved stack for an agent (depends expanded) via Nix eval. */
-export async function stackOf(root: string, name: string): Promise<string[]> {
-  try {
-    const agent = await evalAgent(root, name);
-    return agent.stack;
-  } catch (e) {
-    console.error(`error: no agent '${name}': ${String(e)}`);
-    process.exit(1);
-  }
+  if (secretNames.length) console.log(`secrets: ${secretNames.join(", ")}`);
 }
 
 /** Layer depends map from Nix catalog (for tests / compose helpers). */

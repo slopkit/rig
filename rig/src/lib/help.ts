@@ -55,15 +55,12 @@ Pulled images: rig layer list
 List agents from the local flake catalog (kit workspace).
 Pulled images: rig agent list
 `,
-  inspect: `rig inspect <name>
+  inspect: `rig inspect <name|path>
 
-Show layer or agent metadata from the local flake catalog.
-Needs a kit workspace.
-`,
-  stack: `rig stack <agent>
-
-Print the layer stack for a local catalog agent.
-Needs a kit workspace.
+Show layer or agent metadata from a local workspace, a pulled image
+card, or an explicit layer/agent path. Lookup checks paths first,
+then local catalog names, then pulled image refs. Pulled inspection
+does not need a workspace.
 `,
   session: `rig session create --agent <name|image> [options]
 rig session list|get|suspend|resume <name|id>

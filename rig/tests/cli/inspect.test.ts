@@ -1,0 +1,148 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { commandHelp } from "../../src/lib/help.ts";
+import {
+  formatPulledInspect,
+  isExplicitInspectPath,
+  resolveInspectTarget,
+  type InspectCatalog,
+} from "../../src/lib/inspect.ts";
+import type { ArtifactCard } from "../../src/lib/card.ts";
+
+const DIR = join("/tmp", `rig-inspect-${process.pid}`);
+
+const catalog: InspectCatalog = {
+  layers: {
+    lol: {
+      name: "lol",
+      description: "Local layer",
+      dir: join(DIR, "layers", "lol"),
+      depends: [],
+      skills: [],
+      models: { default: null, providers: {} },
+      mcp: {},
+      secrets: {},
+      sandbox: {
+        networkAllow: [],
+        networkDeny: [],
+        fsWriteAllow: [],
+        fsWriteDeny: [],
+      },
+      files: [],
+      hooks: [],
+      image: null,
+      enable: true,
+      packages: [],
+      scripts: {},
+      privileged: [],
+      triggerProvider: null,
+      triggers: {},
+    },
+  },
+  agents: {
+    lol: {
+      name: "lol",
+      description: "Local agent",
+      stackDeclared: ["lol"],
+      stack: ["lol"],
+    },
+  },
+};
+
+function card(overrides: Partial<ArtifactCard> = {}): ArtifactCard {
+  return {
+    kind: "agent",
+    name: "pulled",
+    tag: "latest",
+    description: "Pulled card",
+    repo: "https://repo.test",
+    image: "https://repo.test/agents/pulled@latest",
+    avatarUrl: "",
+    stack: ["base", "pulled"],
+    depends: ["base"],
+    layers: [],
+    secrets: [{ name: "TOKEN", required: true }],
+    skills: ["skill"],
+    mcp: ["server"],
+    sandbox: { networkAllow: 1, writeAllow: 2 },
+    sizeBytes: 1,
+    sizeMiB: 0,
+    pulls: 1,
+    versions: [],
+    publishedAt: "",
+    pullCommand: "rig pull",
+    storePath: "/nix/store/pulled-root",
+    ...overrides,
+  };
+}
+
+afterEach(() => rmSync(DIR, { recursive: true, force: true }));
+
+describe("inspect lookup", () => {
+  test("recognizes explicit relative and absolute paths, not image refs", () => {
+    expect(isExplicitInspectPath("./layers/lol")).toBe(true);
+    expect(isExplicitInspectPath("./lol")).toBe(true);
+    expect(isExplicitInspectPath("/tmp/lol")).toBe(true);
+    expect(isExplicitInspectPath("lol@latest")).toBe(false);
+    expect(isExplicitInspectPath("https://repo.test/agents/lol@latest")).toBe(false);
+  });
+
+  test("uses explicit paths before local catalog names", () => {
+    mkdirSync(join(DIR, "layers", "lol"), { recursive: true });
+    const result = resolveInspectTarget("./layers/lol", {
+      cwd: DIR,
+      catalog,
+      pulled: [],
+    });
+    expect(result).toMatchObject({ source: "local", kind: "layer", name: "lol" });
+  });
+
+  test("resolves local names before pulled references", () => {
+    const result = resolveInspectTarget("lol", {
+      cwd: DIR,
+      catalog,
+      pulled: [{ kind: "agent", name: "lol", tag: "latest", image: "lol@latest" }],
+    });
+    expect(result).toMatchObject({ source: "local", kind: "layer", name: "lol" });
+  });
+
+  test("resolves pulled names, tagged refs, and URLs without a workspace", () => {
+    const pulled = [
+      { kind: "agent" as const, name: "pulled", tag: "latest", image: card().image },
+      { kind: "layer" as const, name: "lol", tag: "dev", image: "https://repo.test/layers/lol@dev" },
+    ];
+    expect(resolveInspectTarget("pulled", { cwd: DIR, catalog: { layers: {}, agents: {} }, pulled }))
+      .toMatchObject({ source: "pulled", kind: "agent", name: "pulled", tag: "latest" });
+    expect(resolveInspectTarget("lol@dev", { cwd: DIR, catalog: { layers: {}, agents: {} }, pulled }))
+      .toMatchObject({ source: "pulled", kind: "layer", name: "lol", tag: "dev" });
+    expect(
+      resolveInspectTarget(card().image, { cwd: DIR, catalog: { layers: {}, agents: {} }, pulled }),
+    ).toMatchObject({ source: "pulled", kind: "agent", name: "pulled", tag: "latest" });
+  });
+
+  test("reports missing explicit paths instead of falling back to names", () => {
+    expect(() =>
+      resolveInspectTarget("./lol", { cwd: DIR, catalog, pulled: [] }),
+    ).toThrow(/path.*not found/i);
+  });
+});
+
+test("pulled cards use the common inspect headings", () => {
+  const output = formatPulledInspect(card());
+  expect(output).toContain("=== agent: pulled ===");
+  expect(output).toContain("source: pulled image");
+  expect(output).toContain("image: https://repo.test/agents/pulled@latest");
+  expect(output).toContain("store path: /nix/store/pulled-root");
+  expect(output).toContain("stack: base → pulled");
+  expect(output).toContain("skills: skill");
+  expect(output).toContain("mcp: server");
+  expect(output).toContain("secrets: TOKEN");
+  expect(output).toContain("sandbox:");
+});
+
+test("stack command is removed and inspect no longer requires a workspace", () => {
+  expect(commandHelp("stack")).toBeUndefined();
+  expect(commandHelp("inspect")).toContain("pulled");
+  expect(commandHelp("inspect")).not.toContain("Needs a kit workspace");
+});

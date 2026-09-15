@@ -61,6 +61,10 @@ export type LocalImage = {
   storePath: string | null;
 };
 
+export type LocalInspectImage = LocalImage & {
+  card: string;
+};
+
 type ImageRow = {
   id: number;
   kind: string;
@@ -73,6 +77,21 @@ type ImageRow = {
   size_bytes: number;
   pulled_at: string;
 };
+
+export function listLocalInspectImages(db: Database): LocalInspectImage[] {
+  const rows = db
+    .query("SELECT id, kind, name, tag, image, store_path, card_json FROM images ORDER BY name, tag")
+    .all() as (ImageRow & { card_json: string })[];
+  return rows.map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    name: row.name,
+    tag: row.tag,
+    image: row.image,
+    storePath: row.store_path,
+    card: row.card_json,
+  }));
+}
 
 type UnitRow = { name: string; store_path: string };
 

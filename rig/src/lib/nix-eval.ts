@@ -1,7 +1,7 @@
 /**
  * Single entrypoint for evaluating engine flake outputs.
  *
- * Catalog / layer / agent metadata come from the umbrella flake (`.#kitCatalog`)
+ * Catalog / layer / agent metadata come from the umbrella flake (`.#rig.catalog`)
  * or nested agent/layer flakes — never by regex-parsing default.nix.
  * See docs/adr/2026-08-30-flake-architecture-adr.md
  */
@@ -98,6 +98,7 @@ export type NixLayer = {
   name: string;
   description: string;
   image: string | null;
+  compose?: string[];
   depends: string[];
   enable: boolean;
   packages: string[];
@@ -122,6 +123,8 @@ export type NixAgent = {
   avatar?: string;
   stackDeclared: string[];
   stack: string[];
+  compose?: string[];
+  composeDeclared?: string[];
   skills?: NixSkill[];
   harnesses?: string[];
   secretGuard?: {
@@ -146,6 +149,8 @@ export type NixCatalog = {
       avatar?: string;
       stackDeclared: string[];
       stack: string[];
+      compose?: string[];
+      composeDeclared?: string[];
       skills?: NixSkill[];
       harnesses?: string[];
     }
@@ -185,7 +190,34 @@ export function clearNixEvalCache(): void {
 }
 
 export async function evalCatalog(root: string): Promise<NixCatalog> {
-  return nixEvalJson<NixCatalog>(root, ".#kitCatalog");
+  const raw = await nixEvalJson<{
+    layers: Record<string, Omit<NixLayer, "depends"> & {
+      depends?: string[];
+      compose?: string[];
+    }>;
+    agents: Record<string, NixCatalog["agents"][string] & {
+      compose?: string[];
+      composeDeclared?: string[];
+    }>;
+  }>(root, ".#rig.catalog");
+  return {
+    layers: Object.fromEntries(
+      Object.entries(raw.layers).map(([name, layer]) => [
+        name,
+        { ...layer, depends: layer.depends ?? layer.compose ?? [] },
+      ]),
+    ),
+    agents: Object.fromEntries(
+      Object.entries(raw.agents).map(([name, agent]) => [
+        name,
+        {
+          ...agent,
+          stackDeclared: agent.stackDeclared ?? agent.composeDeclared ?? [],
+          stack: agent.stack ?? agent.compose ?? [],
+        },
+      ]),
+    ),
+  };
 }
 
 export async function evalLayer(root: string, name: string): Promise<NixLayer> {
