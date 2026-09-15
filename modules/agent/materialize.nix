@@ -10,7 +10,7 @@
 }:
 let
   name = agent.name;
-  stackLayers = map (n: agent.layers.${n} // { name = n; }) agent.stack;
+  stackLayers = map (n: agent.layers.${n} // { name = n; }) agent.compose;
   harnessLib = import ../harness { inherit lib; };
   appliedHarnesses = harnessLib.apply {
     inherit agent;
@@ -207,10 +207,10 @@ let
     backend = "nix";
     note = "Best-effort host controls; Firecracker enforces via guest net/LSM when VMM is wired.";
     policy = sandbox;
-  };  stackJson = builtins.toJSON {
+  };  composeJson = builtins.toJSON {
     inherit (agent) name description avatar;
-    stack = agent.stack;
-    stackDeclared = agent.stackDeclared;
+    compose = agent.compose;
+    composeDeclared = agent.composeDeclared;
     skills = map (s: s.name) agent.skills;
     skillEntities = map (s: { inherit (s) name layer repo skill; }) agent.skills;
     harnesses = agent.harnesses;
@@ -417,7 +417,7 @@ pkgs.runCommand "kit-agent-${name}"
     printf '%s\n' ${lib.escapeShellArg mcpJson} > "$out/mcp.json"
     printf '%s\n' ${lib.escapeShellArg sandboxJson} > "$out/sandbox.json"
     printf '%s\n' ${lib.escapeShellArg enforceJson} > "$out/sandbox.enforce.json"
-    printf '%s\n' ${lib.escapeShellArg stackJson} > "$out/stack.json"
+    printf '%s\n' ${lib.escapeShellArg composeJson} > "$out/compose.json"
     printf '%s\n' ${lib.escapeShellArg triggerProvidersJson} > "$out/trigger-providers.json"
     printf '%s\n' ${lib.escapeShellArg triggersJson} > "$out/triggers.json"
     ${lib.optionalString (secretspecToml != null) ''
@@ -429,7 +429,7 @@ pkgs.runCommand "kit-agent-${name}"
 
     printf '%s\n' ${lib.escapeShellArg (builtins.toJSON {
       agent = agent.name;
-      stack = agent.stack;
+      compose = agent.compose;
       harnesses = agent.harnesses;
     })} > "$out/agent.json"
 

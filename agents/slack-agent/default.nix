@@ -1,19 +1,11 @@
 # Slack conversation agent — eyes on mention, reply only via slack-send-message.
-{ lib, ... }:
+{ lib, layers, ... }:
 {
   agent = {
     name = "slack-agent";
     description = "Slack conversation agent: eyes on mention, replies only via slack-send-message.";
-    stack = [ "secretGuard" "opencode" "deepseek" "slack-triggers" "slack-mention-reactions" "slackChat" ];
+    compose = [ layers.secretGuard layers.opencode layers.deepseek layers."slack-triggers" layers."slack-mention-reactions" layers.slackChat ];
     disableNativeTools = true;
-    layers = {
-      secretGuard.enable = true;
-      opencode.enable = true;
-      deepseek.enable = true;
-      slack-triggers.enable = true;
-      slack-mention-reactions.enable = true;
-      slackChat.enable = true;
-    };
 
     triggers.mention = {
       provider = "slack";

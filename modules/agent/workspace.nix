@@ -1,0 +1,77 @@
+{ lib, pkgs, ... }:
+{ self, rig, nixpkgs, ... }@args:
+let
+  root = if builtins.isAttrs self && self ? outPath then self.outPath else self;
+  readModules = dir:
+    if builtins.pathExists dir then
+      lib.mapAttrs
+        (name: kind:
+          if kind != "directory" then throw "workspace entry '${name}' is not a directory"
+          else import (dir + "/${name}/default.nix"))
+        (builtins.readDir dir)
+    else
+      { };
+  localLayers = readModules (root + "/layers");
+  localAgents = readModules (root + "/agents");
+  inputNames = builtins.filter
+    (name: name != "self" && name != "rig" && name != "nixpkgs")
+    (builtins.attrNames args);
+  inputLayers = lib.listToAttrs (builtins.concatMap
+    (name:
+      let input = args.${name};
+      in
+      if input ? layer
+      then [ (lib.nameValuePair name input.layer) ]
+      else if input ? layers
+      then throw "flake input '${name}' has no 'layer' output"
+      else [ ])
+    inputNames);
+  duplicateNames = lib.filter (name: localLayers ? ${name} && inputLayers ? ${name})
+    (lib.attrNames inputLayers);
+  layerModules =
+    if duplicateNames != [ ] then
+      throw "layer '${lib.head duplicateNames}' is defined twice (layers/${lib.head duplicateNames} and flake input ${lib.head duplicateNames})"
+    else localLayers // inputLayers;
+  engineFor = system:
+    let
+      systemPkgs = nixpkgs.legacyPackages.${system};
+    in
+    import ./lib.nix { pkgs = systemPkgs; lib = systemPkgs.lib; };
+  systems = [ "x86_64-linux" "aarch64-linux" ];
+  mkAgentPackages = system:
+    let
+      engine = engineFor system;
+      mk = name: module: {
+        "agents-${name}" = engine.materializeAgent {
+          inherit layerModules;
+          agentModule = module;
+        };
+        "agents-${name}-root" = engine.sessionRootAgent {
+          inherit layerModules;
+          agentModule = module;
+        };
+      };
+    in
+    lib.foldl' (acc: name: acc // mk name localAgents.${name}) { }
+      (lib.attrNames localAgents);
+  catalog = (engineFor "x86_64-linux").eval {
+    inherit layerModules;
+    mode = "layers";
+  };
+  catalogAgents = lib.mapAttrs
+    (name: module:
+      (engineFor "x86_64-linux").eval {
+        inherit layerModules;
+        agentModules = [ module ];
+        mode = "agent";
+      })
+    localAgents;
+in
+{
+  layers = layerModules;
+  rig.catalog = {
+    inherit catalog;
+    agents = catalogAgents;
+  };
+  packages = lib.genAttrs systems mkAgentPackages;
+}

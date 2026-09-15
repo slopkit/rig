@@ -11,16 +11,10 @@
 let
   cfg = config.agent;
 
-  enabledLayers =
-    lib.filterAttrs (_: layer: layer.enable) cfg.layers;
+  orderedComposeNames =
+    map (layer: layer.name) cfg.compose;
 
-  orderedLayerNames =
-    if cfg.stack != [ ] then
-      builtins.filter (n: enabledLayers ? ${n}) cfg.stack
-    else
-      lib.attrNames enabledLayers;
-
-  orderedLayers = map (n: enabledLayers.${n} // { name = n; }) orderedLayerNames;
+  orderedLayers = cfg.compose;
 
   allSkills = lib.concatMap (layer: map (s: s // { layer = layer.name; }) layer.skills) orderedLayers;
 
@@ -77,7 +71,7 @@ let
     name = cfg.name;
     description = cfg.description;
     avatar = cfg.avatar;
-    stack = orderedLayerNames;
+    stack = orderedComposeNames;
     skills = skillsManifest;
     mcp = mcpManifest;
     secretspecExtends = map toString secretspecExtends;
@@ -136,7 +130,7 @@ let
           }
         }) | from_entries)
       }' > "$OUT/mcp.json"
-      echo "stack=${lib.concatStringsSep "," orderedLayerNames}" > "$OUT/stack.txt"
+      echo "stack=${lib.concatStringsSep "," orderedComposeNames}" > "$OUT/stack.txt"
       echo "Agent '${cfg.name}' built → $OUT (legacy shell fallback)"
     '';
   };
@@ -159,7 +153,7 @@ in
   config = {
     env = {
       AGENTFILE_AGENT = cfg.name;
-      AGENTFILE_STACK = lib.concatStringsSep "," orderedLayerNames;
+      AGENTFILE_STACK = lib.concatStringsSep "," orderedComposeNames;
       AGENT_DIR = cfg.dir;
       AGENT_SKILLS_PATH = "${cfg.dir}/skills";
       AGENT_MCP_CONFIG = "${cfg.dir}/mcp.json";
@@ -192,10 +186,10 @@ in
     processes = mcpProcesses;
 
     # Only show the agent banner when a composition with layers is active.
-    enterShell = lib.mkIf (orderedLayerNames != [ ]) ''
+    enterShell = lib.mkIf (orderedComposeNames != [ ]) ''
       echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
       echo " agent: ${cfg.name}"
-      echo " stack: ${lib.concatStringsSep " → " orderedLayerNames}"
+      echo " stack: ${lib.concatStringsSep " → " orderedComposeNames}"
       echo " skills: ${toString (builtins.length allSkills)}  mcp: ${toString (builtins.length (lib.attrNames allMcp))}"
       echo " tip: rig build ${cfg.name} | rig shell <session>"
       echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

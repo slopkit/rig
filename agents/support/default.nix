@@ -1,14 +1,10 @@
 # Support agent — Slack mention triggers eyes + a brief harness prompt.
-{ lib, ... }:
+{ lib, layers, ... }:
 {
   agent = {
     name = "support";
     description = "Support agent: reacts to Slack mentions with eyes and replies briefly.";
-    stack = [ "slack-triggers" "slack-mention-reactions" ];
-    layers = {
-      slack-triggers.enable = true;
-      slack-mention-reactions.enable = true;
-    };
+    compose = [ layers."slack-triggers" layers."slack-mention-reactions" ];
 
     triggers.mention = {
       provider = "slack";

@@ -1,8 +1,6 @@
 # Layer: DeepSeek model provider (API key via secretspec).
 { lib, ... }:
 {
-  agent.layers.deepseek = {
-    enable = lib.mkDefault false;
     description = "DeepSeek API; DEEPSEEK_API_KEY from secretspec. Harnesses map models.* to vendor config.";
     secrets = {
       DEEPSEEK_API_KEY = {
@@ -35,5 +33,4 @@
       source = ./AGENTS.md;
       mergeable = true;
     };
-  };
 }

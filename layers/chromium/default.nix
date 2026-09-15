@@ -38,14 +38,10 @@ let
   '';
 in
 {
-  agent.layers.chromium = {
-    enable = lib.mkDefault false;
     description = "Chromium with slim GStreamer deps; en-US locales only, no Vulkan validation layer.";
     image = "repo.slopkit.dev/chromium:latest";
-    depends = [ ];
 
     packages = [
       chromium
     ];
-  };
 }

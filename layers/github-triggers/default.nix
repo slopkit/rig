@@ -1,10 +1,7 @@
 # GitHub trigger provider — webhook ingress (HMAC x-hub-signature-256).
 { lib, ... }:
 {
-  agent.layers.github-triggers = {
-    enable = lib.mkDefault false;
     description = "GitHub webhook trigger provider: HMAC x-hub-signature-256 (sha256=) auth, X-GitHub-Event kinds, /webhooks/github/:trigger route.";
-    depends = [ ];
 
     secrets.GITHUB_WEBHOOK_SECRET = {
       description = "GitHub webhook secret used to verify x-hub-signature-256 HMAC signatures";
@@ -49,5 +46,4 @@
         };
       };
     };
-  };
 }

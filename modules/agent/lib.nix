@@ -5,18 +5,23 @@ let
   optionsModule = import ./options.nix { inherit lib; };
   skillSrc = import ./skill-src.nix { inherit pkgs lib; };
 
-  resolveDepends = layers: stack:
+  layerName = module:
+    if builtins.isAttrs module && module ? name
+    then module.name
+    else throw "compose entry is not a named workspace layer module";
+
+  resolveCompose = layers: declared:
     let
       visit = name: trail: visiting: done: out:
         if builtins.elem name done then { inherit visiting done out; }
         else if builtins.elem name visiting then
-          throw "cycle in layer depends: ${lib.concatStringsSep " → " (trail ++ [ name ])}"
+          throw "layer cycle: ${lib.concatStringsSep " → " (trail ++ [ name ])}"
         else if !(layers ? ${name}) then
-          throw "unknown layer '${name}' (not in provided layer modules)"
+          throw "layer '${name}' is not in this workspace"
         else
           let
             visiting' = visiting ++ [ name ];
-            deps = layers.${name}.depends;
+            deps = map layerName layers.${name}.compose;
             folded = lib.foldl'
               (st: dep: visit dep (trail ++ [ name ]) st.visiting st.done st.out)
               { visiting = visiting'; done = done; out = out; }
@@ -30,9 +35,9 @@ let
       result = lib.foldl'
         (st: n: visit n [ ] st.visiting st.done st.out)
         { visiting = [ ]; done = [ ]; out = [ ]; }
-        stack;
+        (map layerName declared);
     in
-    result.out;
+    [ "base" ] ++ lib.filter (n: n != "base") result.out;
 
   exportSkill = s: {
     inherit (s) name repo skill rev hash;
@@ -106,7 +111,7 @@ let
 
   exportLayer = n: l: {
     name = n;
-    inherit (l) description depends enable image;
+    inherit (l) description compose image;
     packages = map toString l.packages;
     scripts = lib.mapAttrs (_: s: { inherit (s) exec; }) l.scripts;
     skills = map exportSkill l.skills;
@@ -149,7 +154,7 @@ let
       if l.triggerProvider == null then null
       else exportTriggerProvider l.triggerProvider;
     triggers = lib.mapAttrs exportTrigger l.triggers;
-    dir = "kitLayers.${n}";
+    dir = "layers.${n}";
   };
 
   # Later stack entries win on the same skill name; first-seen order is kept.
@@ -254,48 +259,60 @@ let
 
   harnessLib = import ../harness { inherit lib; };
 
-  evalModules' = { layerModules, agentModules ? [ ] }:
-    lib.evalModules {
-      modules = [ optionsModule ] ++ layerModules ++ agentModules;
-      specialArgs = { inherit pkgs; };
+  evalModules' = { layerModules ? { }, agentModules ? [ ] }:
+    let
+      layerOptions = name:
+        (import ./layer.nix { inherit lib; }) {
+          inherit name;
+          config = { };
+        };
+      layerConfigs = lib.mapAttrs
+        (name: module:
+          let
+            evaluated = lib.evalModules {
+              modules = [ (layerOptions name) module ];
+              specialArgs = { inherit pkgs; layers = layerConfigs; };
+            };
+          in
+          evaluated.config // { inherit name; })
+        layerModules;
+    in
+    {
+      evaled = lib.evalModules {
+        modules = [ optionsModule ] ++ agentModules;
+        specialArgs = { inherit pkgs; layers = layerConfigs; };
+      };
+      layers = layerConfigs;
     };
 in
 rec {
   inherit optionsModule skillSrc;
 
-  /**
-    Evaluate layer and agent modules.
-
-    layerModules — list of Nix modules (typically flake `kitLayers.*` values)
-    agentModules — optional list (typically one agent flake module)
-    mode — "layers" | "layer" | "agent"
-    name — required for mode "layer"
-  */
-  evalKit =
-    { layerModules
+  eval =
+    { layerModules ? { }
     , agentModules ? [ ]
     , mode ? "agent"
     , name ? ""
     }:
     let
-      evaled = evalModules' { inherit layerModules agentModules; };
+      evaluated = evalModules' { inherit layerModules agentModules; };
+      evaled = evaluated.evaled;
       cfg = evaled.config.agent;
-      layersExport = lib.mapAttrs exportLayer cfg.layers;
+      layersExport = lib.mapAttrs exportLayer evaluated.layers;
     in
-    if mode == "layers" then layersExport
+    if mode == "layers" then builtins.deepSeq layersExport layersExport
     else if mode == "layer" then
-      if name == "" then throw "evalKit: mode=layer requires name"
-      else if !(layersExport ? ${name}) then throw "evalKit: unknown layer '${name}'"
+      if name == "" then throw "eval: mode=layer requires name"
+      else if !(layersExport ? ${name}) then throw "eval: unknown layer '${name}'"
       else layersExport.${name}
     else if mode == "agent" then
       let
-        stack = resolveDepends layersExport (
-          if layersExport ? base then lib.unique ([ "base" ] ++ cfg.stack) else cfg.stack
-        );
-        triggerProviders = collectTriggerProviders layersExport stack;
-        triggers = collectTriggers layersExport stack cfg.triggers triggerProviders;
-        tools = collectTools layersExport stack;
-        services = collectServices layersExport stack;
+        composeDeclared = map layerName cfg.compose;
+        compose = resolveCompose evaluated.layers cfg.compose;
+        triggerProviders = collectTriggerProviders layersExport compose;
+        triggers = collectTriggers layersExport compose cfg.triggers triggerProviders;
+        tools = collectTools layersExport compose;
+        services = collectServices layersExport compose;
         # Force validation eagerly so unknown provider/kind and duplicate
         # provider routes throw during `evalKit` (catchable by `tryEval`),
         # not later when a consumer reads the lazy fields.
@@ -306,7 +323,7 @@ rec {
         # `files."triggers/…"` collisions are owned by the triggers entity.
         filesUnderTriggers = lib.concatMap
           (n: lib.filter (f: lib.hasPrefix "triggers/" f.path) layersExport.${n}.files)
-          stack;
+          compose;
         filesOk =
           if filesUnderTriggers != [ ] then
             throw "files under triggers/ are owned by triggers: ${builtins.toJSON (map (f: f.path) filesUnderTriggers)}"
@@ -317,14 +334,13 @@ rec {
         name = cfg.name;
         description = cfg.description;
         avatar = cfg.avatar;
-        stackDeclared = cfg.stack;
-        inherit stack;
+        inherit composeDeclared compose;
         layers = layersExport;
-        skills = collectSkills layersExport stack;
-        hooks = collectHooks layersExport stack;
-        models = collectModels layersExport stack;
+        skills = collectSkills layersExport compose;
+        hooks = collectHooks layersExport compose;
+        models = collectModels layersExport compose;
         inherit tools services;
-        disableNativeTools = collectDisableNativeTools layersExport stack cfg.disableNativeTools;
+        disableNativeTools = collectDisableNativeTools layersExport compose cfg.disableNativeTools;
         inherit triggerProviders triggers;
         harnesses = harnessLib.names;
         secretGuard =
@@ -336,16 +352,16 @@ rec {
                   lib.filterAttrs (_: s: s.secret) layersExport.${n}.secrets
                 )
               )
-              stack;
-            priv = (cfg.layers.secretGuard or { privileged = [ ]; }).privileged or [ ];
+              compose;
+            priv = (evaluated.layers.secretGuard or { privileged = [ ]; }).privileged or [ ];
           in
           {
-            enabled = lib.elem "secretGuard" stack;
+            enabled = lib.elem "secretGuard" compose;
             protect = sortUnique protect;
             privileged = sortUnique priv;
           };
       }
-    else throw "evalKit: unknown mode '${mode}' (layers|layer|agent)";
+    else throw "eval: unknown mode '${mode}' (layers|layer|agent)";
 
   /** Build materialized `.agent/` derivation from explicit modules. */
   materializeAgent =
@@ -355,7 +371,7 @@ rec {
     }:
     import ./materialize.nix {
       inherit pkgs lib skillSrc;
-      agent = evalKit {
+      agent = eval {
         inherit layerModules;
         agentModules = [ agentModule ];
         mode = "agent";
@@ -368,13 +384,13 @@ rec {
     , agentModule
     }:
     let
-      agent = evalKit {
+      agent = eval {
         inherit layerModules;
         agentModules = [ agentModule ];
         mode = "agent";
       };
       evaled = evalModules' { inherit layerModules; agentModules = [ agentModule ]; };
-      stackLayers = map (n: evaled.config.agent.layers.${n}) agent.stack;
+      stackLayers = map (n: evaled.layers.${n}) agent.compose;
       packages = lib.unique (
         lib.concatMap (l: l.packages) stackLayers
         ++ [
@@ -397,7 +413,7 @@ rec {
     }:
     let
       evaled = evalModules' { inherit layerModules; };
-      layer = evaled.config.agent.layers.${name};
+      layer = evaled.layers.${name};
     in
     import ./session-root.nix {
       inherit pkgs;

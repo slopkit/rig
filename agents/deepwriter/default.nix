@@ -1,18 +1,9 @@
 # Agent: DeepSeek OpenCode writer with pstack unslop + git over SSH.
-{ lib, ... }:
+{ lib, layers, ... }:
 {
   agent = {
     name = "deepwriter";
     description = "OpenCode + DeepSeek + pstack unslop + git/SSH secrets.";
-    stack = [ "secretGuard" "shell" "git" "git-ssh" "unslop" "opencode" "deepseek" ];
-    layers = {
-      secretGuard.enable = true;
-      shell.enable = true;
-      git.enable = true;
-      "git-ssh".enable = true;
-      unslop.enable = true;
-      opencode.enable = true;
-      deepseek.enable = true;
-    };
+    compose = [ layers.secretGuard layers.shell layers.git layers."git-ssh" layers.unslop layers.opencode layers.deepseek ];
   };
 }

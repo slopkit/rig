@@ -23,19 +23,10 @@ in
       description = "Public HTTPS URL for this agent's avatar. Empty falls back to assets/avatars/avatar-<name>.png or a generated SVG.";
     };
 
-    layers = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule layerType);
-      default = { };
-      description = "Available layers (enable via stack / profiles).";
-    };
-
-    stack = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+    compose = lib.mkOption {
+      type = lib.types.listOf lib.types.anything;
       default = [ ];
-      description = ''
-        Ordered layer names composing this agent (like Docker layers).
-        Earlier layers are the base; later layers override on conflict.
-      '';
+      description = "Ordered layer modules composing this agent.";
     };
 
     dir = lib.mkOption {

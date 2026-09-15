@@ -1,10 +1,8 @@
 # Git layer — shared VCS tooling for forge layers.
-{ lib, pkgs, ... }:
+{ lib, layers, pkgs, ... }:
 {
-  agent.layers.git = {
-    enable = lib.mkDefault false;
     description = "Git CLI and base VCS conventions.";
-    depends = [ "base" ];
+  compose = [ layers.base ];
 
     skills = [
       {
@@ -19,5 +17,4 @@
     };
 
     packages = [ pkgs.gitMinimal ];
-  };
 }

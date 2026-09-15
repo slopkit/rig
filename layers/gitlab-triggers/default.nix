@@ -1,10 +1,7 @@
 # GitLab trigger provider — webhook ingress (shared token header).
 { lib, ... }:
 {
-  agent.layers.gitlab-triggers = {
-    enable = lib.mkDefault false;
     description = "GitLab webhook trigger provider: x-gitlab-token auth, X-Gitlab-Event kinds, /webhooks/gitlab/:trigger route.";
-    depends = [ ];
 
     secrets.GITLAB_WEBHOOK_TOKEN = {
       description = "GitLab webhook secret token (configured per webhook in GitLab)";
@@ -48,5 +45,4 @@
         };
       };
     };
-  };
 }

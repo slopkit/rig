@@ -50,10 +50,7 @@ let
   };
 in
 {
-  agent.layers.flue = {
-    enable = lib.mkDefault false;
     description = "Node 26 + Flue runtime and the warm `flue-agent-server` session service.";
-    depends = [ ];
 
     skills = [
       {
@@ -72,5 +69,4 @@ in
       source = ./AGENTS.md;
       mergeable = true;
     };
-  };
 }

@@ -3,8 +3,6 @@
 { name, config, ... }:
 {
   options = {
-    enable = lib.mkEnableOption "agent layer '${name}'";
-
     description = lib.mkOption {
       type = lib.types.str;
       default = "";
@@ -17,10 +15,10 @@
       description = "Canonical published image (host/name:tag), if any.";
     };
 
-    depends = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+    compose = lib.mkOption {
+      type = lib.types.listOf lib.types.anything;
       default = [ ];
-      description = "Layer names that must be enabled/ordered before this layer.";
+      description = "Layer modules composed before this layer.";
     };
 
     skills = lib.mkOption {

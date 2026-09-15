@@ -1,10 +1,8 @@
 # GitLab layer — skill, MCP, secrets, sandbox, depends on git.
-{ lib, pkgs, ... }:
+{ lib, layers, pkgs, ... }:
 {
-  agent.layers.gitlab = {
-    enable = lib.mkDefault false;
     description = "GitLab forge integration: workflow skill, MCP server, and GITLAB_* secrets.";
-    depends = [ "git" ];
+  compose = [ layers.git ];
 
     skills = [
       {
@@ -69,5 +67,4 @@
         glab version 2>/dev/null || true
       fi
     '';
-  };
 }

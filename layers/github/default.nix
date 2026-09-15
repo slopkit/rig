@@ -1,10 +1,8 @@
 # GitHub layer — skill, MCP, secrets, sandbox, depends on git.
-{ lib, pkgs, ... }:
+{ lib, layers, pkgs, ... }:
 {
-  agent.layers.github = {
-    enable = lib.mkDefault false;
     description = "GitHub forge integration: workflow skill, MCP server, and GITHUB_* secrets.";
-    depends = [ "git" ];
+  compose = [ layers.git ];
 
     skills = [
       {
@@ -55,5 +53,4 @@
         gh --version 2>/dev/null | head -1 || true
       fi
     '';
-  };
 }

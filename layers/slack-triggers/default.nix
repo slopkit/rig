@@ -1,10 +1,7 @@
 # Slack trigger provider — webhook ingress (HMAC v0 signing).
 { lib, ... }:
 {
-  agent.layers.slack-triggers = {
-    enable = lib.mkDefault false;
     description = "Slack webhook trigger provider: HMAC v0 auth, event kinds, /webhooks/slack route.";
-    depends = [ ];
 
     secrets.SLACK_SIGNING_SECRET = {
       description = "Slack app signing secret used to verify webhook HMAC signatures";
@@ -51,5 +48,4 @@
         };
       };
     };
-  };
 }

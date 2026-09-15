@@ -1,10 +1,9 @@
-{ lib, pkgs, ... }:
+{ lib, layers, pkgs, ... }:
 let
   preload = pkgs.callPackage ./preload { };
 in
 {
-  config.agent.layers.secretGuard = {
-    enable = lib.mkDefault false;
+
     description = "Fake SecretSpec values in the agent; swap reals at exec and OpenSSL write.";
     # OpenCode and Claude Code ship as Bun `--compile` binaries linked against a
     # static BoringSSL, so the LD_PRELOAD wrap cannot rewrite their own TLS.
@@ -29,5 +28,4 @@ in
         path = ./SKILL.md;
       }
     ];
-  };
 }
