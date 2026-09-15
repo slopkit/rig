@@ -165,6 +165,12 @@ in
   } // lib.optionalAttrs (kitToolsPlugin != null) {
     ".opencode/plugins/kit-tools.ts" = kitToolsPlugin;
   };
+  sourceFiles = lib.mapAttrs'
+    (name: tool: {
+      name = ".opencode/tools/${name}.ts";
+      value = tool.source;
+    })
+    tools;
   skillLinks = [
     ".config/opencode/skills"
     ".agents/skills"

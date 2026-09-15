@@ -1,5 +1,5 @@
 { layers, ... }:
 {
-  agent.name = "notes";
-  agent.compose = [ layers.notes ];
+  name = "notes";
+  compose = [ layers.notes ];
 }

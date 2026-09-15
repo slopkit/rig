@@ -2,6 +2,7 @@
 { self, rig, nixpkgs, ... }@args:
 let
   root = if builtins.isAttrs self && self ? outPath then self.outPath else self;
+  moduleDir = dir: name: dir + "/${name}";
   readModules = dir:
     if builtins.pathExists dir then
       lib.mapAttrs
@@ -14,7 +15,12 @@ let
     else
       { };
   localLayers = readModules (root + "/layers");
-  localAgents = readModules (root + "/agents");
+  localLayerModules = builtins.removeAttrs localLayers [ "base" ];
+  localAgentDeclarations = readModules (root + "/agents");
+  adaptAgent = module: moduleArgs:
+    let declared = if builtins.isFunction module then module moduleArgs else module;
+    in if declared ? agent then declared else { agent = declared; };
+  localAgents = lib.mapAttrs (_: adaptAgent) localAgentDeclarations;
   inputNames = builtins.filter
     (name: name != "self" && name != "rig" && name != "nixpkgs")
     (builtins.attrNames args);
@@ -24,9 +30,7 @@ let
       in
       if input ? layer
       then [ (lib.nameValuePair name input.layer) ]
-      else if input ? layers
-      then throw "flake input '${name}' has no 'layer' output"
-      else [ ])
+      else throw "flake input '${name}' has no 'layer' output")
     inputNames);
   validateModules = modules:
     lib.mapAttrs
@@ -34,12 +38,32 @@ let
         if builtins.isFunction module || builtins.isAttrs module then module
         else throw "layer '${name}' must be a Nix module (got ${builtins.typeOf module})")
       modules;
-  duplicateNames = lib.filter (name: localLayers ? ${name} && inputLayers ? ${name})
+  duplicateNames = lib.filter (name: localLayerModules ? ${name} && inputLayers ? ${name})
     (lib.attrNames inputLayers);
+  baseModule =
+    if rig ? layers && rig.layers ? base then rig.layers.base
+    else if localLayers ? base then localLayers.base
+    else throw "rig.lib.workspace requires the bundled rig.layers.base module";
   layerModules =
     if duplicateNames != [ ] then
       throw "layer '${lib.head duplicateNames}' is defined twice (layers/${lib.head duplicateNames} and flake input ${lib.head duplicateNames})"
-    else validateModules (localLayers // inputLayers);
+    else validateModules ({ base = baseModule; } // localLayerModules // inputLayers);
+  inputLayerDirs = lib.listToAttrs (map
+    (name:
+      let input = args.${name};
+      in lib.nameValuePair name (
+        if input ? outPath then toString input.outPath else ""
+      ))
+    inputNames);
+  layerDirs =
+    {
+      base =
+        if builtins.pathExists (root + "/layers/base")
+        then toString (root + "/layers/base")
+        else "";
+    }
+    // lib.mapAttrs (name: _: toString (moduleDir (root + "/layers") name)) localLayerModules
+    // inputLayerDirs;
   engineFor = system:
     let
       systemPkgs = nixpkgs.legacyPackages.${system};
@@ -51,11 +75,11 @@ let
       engine = import ./lib.nix { pkgs = packagePkgs; lib = packagePkgs.lib; };
       mk = name: module: {
         "agents-${name}" = engine.materializeAgent {
-          inherit layerModules;
+          inherit layerModules layerDirs;
           agentModule = module;
         };
         "agents-${name}-root" = engine.sessionRootAgent {
-          inherit layerModules;
+          inherit layerModules layerDirs;
           agentModule = module;
         };
       };
@@ -76,26 +100,48 @@ let
       packagePkgs = nixpkgs.legacyPackages.${buildSystem}.pkgsCross.${names.${target}};
     in
     mkAgentPackagesForPkgs packagePkgs;
-  catalog = (engineFor "x86_64-linux").eval {
-    inherit layerModules;
-    mode = "layers";
-  };
+  catalogLayers = lib.mapAttrs
+    (name: _:
+      (engineFor "x86_64-linux").eval {
+        inherit layerModules layerDirs name;
+        mode = "layer";
+      })
+    layerModules;
   catalogAgents = lib.mapAttrs
     (name: module:
       (engineFor "x86_64-linux").eval {
-        inherit layerModules;
+        inherit layerModules layerDirs;
         agentModules = [ module ];
         mode = "agent";
       })
     localAgents;
+  inspect = { path, kind ? "layer", name ? "local" }:
+    let
+      module = import path;
+      engine = engineFor "x86_64-linux";
+    in
+    if kind == "agent" then
+      engine.eval {
+        inherit layerModules layerDirs;
+        agentModules = [ (adaptAgent module) ];
+        mode = "agent";
+      }
+    else
+      engine.eval {
+        layerModules = layerModules // { ${name} = module; };
+        layerDirs = layerDirs // { ${name} = toString (builtins.dirOf path); };
+        mode = "layer";
+        inherit name;
+      };
 in
 {
   layers = layerModules;
   rig.catalog = {
-    layers = catalog;
+    layers = catalogLayers;
     agents = catalogAgents;
   };
-  rig.layers = catalog;
+  rig.layers = catalogLayers;
+  rig.inspect = inspect;
   packages = lib.genAttrs systems mkAgentPackages;
   inherit crossTargets crossPackages;
 }

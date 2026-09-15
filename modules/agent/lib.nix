@@ -66,7 +66,7 @@ let
   # `match` is flattened to the keys the matcher consumes: header names stay
   # as-is, JSON paths are prefixed with `payload.`. A provider with neither
   # `auth.header` nor `auth.hmac` would be an open endpoint — throw here
-  # because this export is forced by `evalKit` (the submodule `_validated`
+  # because this export is forced by `lib.eval` (the submodule `_validated`
   # assertion only fires when someone reads that option).
   exportTriggerProvider = p:
     if p.auth.header == null && p.auth.hmac == null then
@@ -109,7 +109,7 @@ let
     session = t.session;
   };
 
-  exportLayer = n: l: {
+  exportLayer = layerDirs: n: l: {
     name = n;
     inherit (l) description image;
     compose = map layerName l.compose;
@@ -155,7 +155,7 @@ let
       if l.triggerProvider == null then null
       else exportTriggerProvider l.triggerProvider;
     triggers = lib.mapAttrs exportTrigger l.triggers;
-    dir = "layers.${n}";
+    dir = layerDirs.${n} or "";
   };
 
   # Later compose entries win on the same skill name; first-seen order is kept.
@@ -194,7 +194,7 @@ let
   # Collect triggers across the compose then `agent.triggers`. Later entries
   # win on the same name (same rule as skills). Fail if a trigger's provider
   # or kind is missing from the collected providers. Validation is forced
-  # eagerly so unknown provider/kind throws during `evalKit` (not later when
+  # eagerly so unknown provider/kind throws during `lib.eval` (not later when
   # a consumer reads the list).
   collectTriggers = layersExport: compose: agentTriggers: providers:
     let
@@ -291,6 +291,7 @@ rec {
 
   eval =
     { layerModules ? { }
+    , layerDirs ? { }
     , agentModules ? [ ]
     , mode ? "agent"
     , name ? ""
@@ -299,7 +300,7 @@ rec {
       evaluated = evalModules' { inherit layerModules agentModules; };
       evaled = evaluated.evaled;
       cfg = evaled.config.agent;
-      layersExport = lib.mapAttrs exportLayer evaluated.layers;
+      layersExport = lib.mapAttrs (exportLayer layerDirs) evaluated.layers;
     in
     if mode == "layers" then builtins.deepSeq layersExport layersExport
     else if mode == "layer" then
@@ -314,8 +315,42 @@ rec {
         triggers = collectTriggers layersExport compose cfg.triggers triggerProviders;
         tools = collectTools layersExport compose;
         services = collectServices layersExport compose;
+        skills = collectSkills layersExport compose;
+        hooks = collectHooks layersExport compose;
+        models = collectModels layersExport compose;
+        disableNativeTools =
+          collectDisableNativeTools layersExport compose cfg.disableNativeTools;
+        generatedLayers = lib.genAttrs compose
+          (n:
+            let
+              base = layersExport.${n};
+              generator = evaluated.layers.${n}.materializeGenerator;
+              generated =
+                if generator == null then { files = { }; sourceFiles = { }; skillLinks = [ ]; }
+                else generator {
+                  inherit lib hooks models tools disableNativeTools;
+                };
+              textFiles = lib.mapAttrsToList
+                (path: content: {
+                  inherit path;
+                  source = toString (pkgs.writeText (builtins.baseNameOf path) content);
+                  mergeable = false;
+                })
+                (generated.files or { });
+              sourceFiles = lib.mapAttrsToList
+                (path: source: {
+                  inherit path;
+                  source = toString source;
+                  mergeable = false;
+                })
+                (generated.sourceFiles or { });
+            in
+            base // {
+              files = base.files ++ textFiles ++ sourceFiles;
+              skillLinks = base.skillLinks ++ (generated.skillLinks or [ ]);
+            });
         # Force validation eagerly so unknown provider/kind and duplicate
-        # provider routes throw during `evalKit` (catchable by `tryEval`),
+        # provider routes throw during `lib.eval` (catchable by `tryEval`),
         # not later when a consumer reads the lazy fields.
         _forceProviders = builtins.deepSeq triggerProviders true;
         _forceTriggers = builtins.deepSeq triggers true;
@@ -323,7 +358,7 @@ rec {
         _forceServices = builtins.deepSeq services true;
         # `files."triggers/…"` collisions are owned by the triggers entity.
         filesUnderTriggers = lib.concatMap
-          (n: lib.filter (f: lib.hasPrefix "triggers/" f.path) layersExport.${n}.files)
+          (n: lib.filter (f: lib.hasPrefix "triggers/" f.path) generatedLayers.${n}.files)
           compose;
         filesOk =
           if filesUnderTriggers != [ ] then
@@ -336,12 +371,10 @@ rec {
         description = cfg.description;
         avatar = cfg.avatar;
         inherit composeDeclared compose;
-        layers = layersExport;
-        skills = collectSkills layersExport compose;
-        hooks = collectHooks layersExport compose;
-        models = collectModels layersExport compose;
+        layers = generatedLayers;
+        inherit skills hooks models;
         inherit tools services;
-        disableNativeTools = collectDisableNativeTools layersExport compose cfg.disableNativeTools;
+        inherit disableNativeTools;
         inherit triggerProviders triggers;
         harnesses = harnessLib.names;
         secretGuard =
@@ -367,13 +400,14 @@ rec {
   /** Build materialized `.agent/` derivation from explicit modules. */
   materializeAgent =
     { layerModules
+    , layerDirs ? { }
     , agentModule
     , harness ? "" # ignored: every supported harness is always applied
     }:
     import ./materialize.nix {
       inherit pkgs lib skillSrc;
       agent = eval {
-        inherit layerModules;
+        inherit layerModules layerDirs;
         agentModules = [ agentModule ];
         mode = "agent";
       };
@@ -382,11 +416,12 @@ rec {
   /** Build session root store path (layer packages merged for bwrap bind). */
   sessionRootAgent =
     { layerModules
+    , layerDirs ? { }
     , agentModule
     }:
     let
       agent = eval {
-        inherit layerModules;
+        inherit layerModules layerDirs;
         agentModules = [ agentModule ];
         mode = "agent";
       };

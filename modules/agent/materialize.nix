@@ -6,7 +6,7 @@
 { pkgs
 , lib
 , skillSrc
-, agent # from evalKit mode=agent
+, agent # from lib.eval mode=agent
 }:
 let
   name = agent.name;

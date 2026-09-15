@@ -27,18 +27,19 @@
           lib = pkgs.lib;
           engine = mkLib pkgs;
           fixture = import ./tests/workspace { inherit lib; };
+          testRig.layers.base = fixture.base;
           workspace = (import ./workspace.nix {
             inherit lib pkgs;
           }) {
             self = ./tests/workspace;
-            rig = { };
+            rig = testRig;
             inherit nixpkgs;
           };
           remoteWorkspace = (import ./workspace.nix {
             inherit lib pkgs;
           }) {
             self = ./tests/workspace;
-            rig = { };
+            rig = testRig;
             inherit nixpkgs;
             remote = { layer = fixture.notes; };
           };
@@ -53,6 +54,158 @@
             agentModules = [ fixture.nestedAgent ];
             mode = "agent";
           };
+          opencodeLayer = import ../../layers/opencode/default.nix;
+          deepseekLayer = import ../../layers/deepseek/default.nix;
+          behaviorLayer = {
+            hooks = [{ id = "tool.before"; command = "echo before"; }];
+            tools.echo = {
+              description = "Echo input";
+              source = builtins.toFile "echo.ts" "export default {};\n";
+            };
+            disableNativeTools = true;
+          };
+          opencodeMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              behavior = behaviorLayer;
+              opencode = opencodeLayer;
+              deepseek = deepseekLayer;
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "opencode-smoke";
+              agent.compose = [ layers.behavior layers.opencode layers.deepseek ];
+            };
+          };
+          servicesMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              early.services = {
+                first = {
+                  command = [ "first" ];
+                  work.kind = "acp";
+                };
+                duplicate.command = [ "early" ];
+              };
+              later.services = {
+                duplicate.command = [ "later" ];
+                work = {
+                  command = [ "work" ];
+                  work = { kind = "http"; url = "http://127.0.0.1:3000"; };
+                };
+              };
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "services-smoke";
+              agent.compose = [ layers.early layers.later ];
+            };
+          };
+          triggerLayer = {
+            secrets.SIGNING_SECRET = {
+              description = "Webhook signing secret";
+              required = true;
+              secret = true;
+            };
+            triggerProvider = {
+              id = "smoke";
+              auth = {
+                env = "SIGNING_SECRET";
+                hmac.header = "x-smoke-signature";
+              };
+              routes = [{ path = "webhooks/smoke"; }];
+              kinds.mention.match.payload.type = "mention";
+            };
+            triggers.eyes = {
+              provider = "smoke";
+              kind = "mention";
+              handler = builtins.toFile "eyes.ts" "export {};\n";
+            };
+          };
+          triggerAgent = { layers, ... }: {
+            agent.name = "trigger-smoke";
+            agent.compose = [ layers.trigger ];
+            agent.triggers.mention = {
+              provider = "smoke";
+              kind = "mention";
+              prompt = builtins.toFile "mention.md" "hello {{payload.text}}\n";
+            };
+          };
+          triggerMat = engine.materializeAgent {
+            layerModules = { base = fixture.base; trigger = triggerLayer; };
+            agentModule = triggerAgent;
+          };
+          triggerEval = engine.eval {
+            layerModules = { base = fixture.base; trigger = triggerLayer; };
+            agentModules = [ triggerAgent ];
+            mode = "agent";
+          };
+          unknownTrigger = builtins.tryEval (builtins.deepSeq
+            (engine.eval {
+              layerModules = {
+                base = fixture.base;
+                trigger = triggerLayer;
+              };
+              agentModules = [
+                ({ layers, ... }: {
+                  agent.name = "bad-trigger";
+                  agent.compose = [ layers.trigger ];
+                  agent.triggers.bad = {
+                    provider = "smoke";
+                    kind = "missing";
+                    prompt = builtins.toFile "bad.md" "bad\n";
+                  };
+                })
+              ];
+              mode = "agent";
+            }).triggers true);
+          secretGuardMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              secretGuard = import ../../layers/secretGuard/default.nix;
+              protected = {
+                secrets.API_TOKEN = {
+                  description = "API token";
+                  required = true;
+                  secret = true;
+                };
+                services.opencode.command = [ "opencode" ];
+              };
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "secret-guard-smoke";
+              agent.compose = [ layers.secretGuard layers.protected ];
+            };
+          };
+          rootAgent = engine.sessionRootAgent {
+            layerModules = { base = fixture.base; };
+            agentModule = { ... }: {
+              agent.name = "root-smoke";
+              agent.compose = [ ];
+            };
+          };
+          differingFiles = builtins.tryEval (
+            (engine.materializeAgent {
+              layerModules = {
+                base = fixture.base;
+                a.files."collision.txt".source = builtins.toFile "a.txt" "a\n";
+                b.files."collision.txt".source = builtins.toFile "b.txt" "b\n";
+              };
+              agentModule = { layers, ... }: {
+                agent.name = "file-conflict";
+                agent.compose = [ layers.a layers.b ];
+              };
+            }).drvPath
+          );
+          identicalFilesMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              a.files."same.txt".source = builtins.toFile "same-a.txt" "same\n";
+              b.files."same.txt".source = builtins.toFile "same-b.txt" "same\n";
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "identical-files";
+              agent.compose = [ layers.a layers.b ];
+            };
+          };
           cycle = builtins.tryEval ((engine.eval {
             layerModules = { base = fixture.base; a = fixture.a; b = fixture.b; };
             agentModules = [ fixture.cycleAgent ];
@@ -66,16 +219,23 @@
           invalid = builtins.tryEval (builtins.deepSeq
             ((import ./workspace.nix { inherit lib pkgs; }) {
               self = ./tests/workspace;
-              rig = { };
+              rig = testRig;
               inherit nixpkgs;
               invalid = { layer = 1; };
             }).layers true);
           duplicate = builtins.tryEval (builtins.deepSeq
             ((import ./workspace.nix { inherit lib pkgs; }) {
               self = ./tests/workspace;
-              rig = { };
+              rig = testRig;
               inherit nixpkgs;
               notes = { layer = fixture.notes; };
+            }).layers true);
+          ignoredInput = builtins.tryEval (builtins.deepSeq
+            ((import ./workspace.nix { inherit lib pkgs; }) {
+              self = ./tests/workspace;
+              rig = testRig;
+              inherit nixpkgs;
+              accidental = { packages.${system}.default = pkgs.hello; };
             }).layers true);
         in {
           workspace-empty = pkgs.runCommand "rig-workspace-empty" { } ''
@@ -92,22 +252,102 @@
           '';
           workspace-helper = pkgs.runCommand "rig-workspace-helper" { } ''
             test "${workspace.rig.catalog.agents.notes.name}" = notes
+            test "${builtins.concatStringsSep "," workspace.rig.catalog.agents.notes.compose}" = "base,notes"
             test "${workspace.rig.catalog.layers.notes.name}" = notes
             test "${workspace.rig.layers.notes.description}" = notes
             test "${remoteWorkspace.layers.remote.description}" = notes
             touch "$out"
           '';
+          workspace-generated-agent-build = pkgs.runCommand "rig-workspace-generated-agent-build"
+            { agent = workspace.packages.${system}.agents-notes; }
+            ''
+              test -f "$agent/compose.json"
+              ${pkgs.jq}/bin/jq -e '.compose == ["base","notes"]' "$agent/compose.json" >/dev/null
+              touch "$out"
+            '';
+          opencode-generation = pkgs.runCommand "rig-opencode-generation"
+            { mat = opencodeMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              test -f "$mat/opencode.json"
+              test -f "$mat/harness/opencode/opencode-kit-hooks.js"
+              test -f "$mat/.opencode/tools/echo.ts"
+              test -f "$mat/.opencode/plugins/kit-tools.ts"
+              jq -e '.provider.deepseek' "$mat/opencode.json" >/dev/null
+              jq -e '.permission["*"] == "deny" and .permission.echo == "allow"' "$mat/opencode.json" >/dev/null
+              grep -q 'tool.execute.before' "$mat/harness/opencode/opencode-kit-hooks.js"
+              test -e "$mat/.config/opencode/skills"
+              test -e "$mat/.agents/skills"
+              touch "$out"
+            '';
+          services-behavior = pkgs.runCommand "rig-services-behavior"
+            { mat = servicesMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              jq -e '.services.first.work == null or (.services.first | has("work") | not)' "$mat/services.json" >/dev/null
+              jq -e '.services.duplicate.command == ["later"]' "$mat/services.json" >/dev/null
+              jq -e '.services.work.work == {"kind":"http","url":"http://127.0.0.1:3000"}' "$mat/services.json" >/dev/null
+              jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
+              touch "$out"
+            '';
+          triggers-behavior = pkgs.runCommand "rig-triggers-behavior"
+            {
+              mat = triggerMat;
+              evalJson = pkgs.writeText "trigger-eval.json" (builtins.toJSON triggerEval);
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              jq -e '.providers.smoke.auth.env == "SIGNING_SECRET"' "$mat/trigger-providers.json" >/dev/null
+              jq -e '(.providers.smoke.auth | has("value")) | not' "$mat/trigger-providers.json" >/dev/null
+              jq -e '.triggers | length == 2' "$mat/triggers.json" >/dev/null
+              test -f "$mat/$(jq -r '.triggers[] | select(.name=="eyes") | .handler' "$mat/triggers.json")"
+              prompt=$(jq -r '.triggers[] | select(.name=="mention") | .prompt' "$mat/triggers.json")
+              test -f "$mat/$prompt"
+              grep -q '{{payload.text}}' "$mat/$prompt"
+              jq -e '.triggerProviders.smoke.kinds.mention' "$evalJson" >/dev/null
+              touch "$out"
+            '';
+          triggers-errors = pkgs.runCommand "rig-triggers-errors"
+            { unknownOk = builtins.toJSON unknownTrigger.success; }
+            ''
+              test "$unknownOk" = false
+              touch "$out"
+            '';
+          secret-guard-behavior = pkgs.runCommand "rig-secret-guard-behavior"
+            { mat = secretGuardMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              jq -e '.enabled == true' "$mat/secretGuard.json" >/dev/null
+              jq -e '.protect | index("API_TOKEN")' "$mat/secretGuard.json" >/dev/null
+              jq -e '.privileged | index("service:opencode")' "$mat/secretGuard.json" >/dev/null
+              jq -e '.services.opencode.privileged == true' "$mat/services.json" >/dev/null
+              touch "$out"
+            '';
+          roots-behavior = pkgs.runCommand "rig-roots-behavior" { root = rootAgent; } ''
+            test -x "$root/bin/bash"
+            test -x "$root/bin/env"
+            touch "$out"
+          '';
+          file-conflicts = pkgs.runCommand "rig-file-conflicts"
+            {
+              differingOk = builtins.toJSON differingFiles.success;
+              identical = identicalFilesMat;
+            }
+            ''
+              test "$differingOk" = false
+              test "$(cat "$identical/same.txt")" = same
+              touch "$out"
+            '';
           workspace-errors = pkgs.runCommand "rig-workspace-errors"
             {
               cycleOk = builtins.toJSON cycle.success;
               missingOk = builtins.toJSON missing.success;
               invalidOk = builtins.toJSON invalid.success;
               duplicateOk = builtins.toJSON duplicate.success;
+              ignoredInputOk = builtins.toJSON ignoredInput.success;
             } ''
             test "$cycleOk" = false
             test "$missingOk" = false
             test "$invalidOk" = false
             test "$duplicateOk" = false
+            test "$ignoredInputOk" = false
             touch "$out"
           '';
         });

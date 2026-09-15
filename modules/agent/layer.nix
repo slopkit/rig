@@ -232,6 +232,13 @@
       description = "If true, deny built-in harness tools and allow only collected layer tools. Later compose entries (or the agent) may set this.";
     };
 
+    materializeGenerator = lib.mkOption {
+      type = lib.types.nullOr lib.types.raw;
+      default = null;
+      internal = true;
+      description = "Self-contained Nix generator for vendor files derived from composed capabilities.";
+    };
+
     triggerProvider = lib.mkOption {
       type = lib.types.nullOr (lib.types.submodule (import ./trigger-provider.nix));
       default = null;
@@ -297,7 +304,7 @@
   #   }
   #
   # Put binaries on `agent.layers.<name>.packages` for session-root / materialize.
-  # `evalKit` imports `default.nix` only (no devenv option schema). Static
+  # `lib.eval` imports `default.nix` only (no devenv option schema). Static
   # import if you wire a custom devenv; never `imports = lib.mkIf …` or
   # `imports = config.…`. First-class `packages` / `scripts` are unioned in
   # modules/agent/default.nix.

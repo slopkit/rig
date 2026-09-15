@@ -1,4 +1,4 @@
-# Shared by devenv integration (`default.nix`) and engine `lib.evalKit`.
+# Shared by devenv integration (`default.nix`) and engine `lib.eval`.
 { lib }:
 let
   layerType = import ./layer.nix { inherit lib; };

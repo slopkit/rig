@@ -4,9 +4,12 @@
   outputs = { self, nixpkgs }:
     let
       engine = (import ./modules/agent/flake.nix).outputs { self = ./modules/agent; inherit nixpkgs; };
+      bundledRig = engine // {
+        layers.base = import ./layers/base/default.nix;
+      };
       workspace = engine.lib.workspace {
         self = ./.;
-        rig = engine;
+        rig = bundledRig;
         inherit nixpkgs;
       };
       # Preserve the cross package contract: workspace.crossPackages uses
@@ -40,6 +43,7 @@
     in {
       lib = engine.lib;
       modules = engine.modules;
+      layers = workspace.layers;
       rig = workspace.rig;
       packages = workspace.packages;
       cross = builtins.listToAttrs (map

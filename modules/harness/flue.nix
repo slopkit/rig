@@ -3,11 +3,9 @@
 { agent, skills, hooks, models }:
 let
   # Materialize applies every harness module to every agent, so this one must
-  # stay inert unless the agent actually stacks the flue layer. Otherwise every
+  # stay inert unless the agent actually composes the flue layer. Otherwise every
   # agent would ship a services.json the runtime then tries to start.
-  enabled =
-    (agent.layers.flue.enable or false)
-    || lib.elem "flue" (agent.stack or [ ]);
+  enabled = lib.elem "flue" agent.compose;
 
   roleNames = [ "scaffolder" "planner" "developer" "reviewer" "tester" ];
   raw = agent.name;
