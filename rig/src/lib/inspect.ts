@@ -23,6 +23,11 @@ export function isExplicitInspectPath(raw: string): boolean {
     raw.startsWith("../") || raw.startsWith(`${process.cwd()}/`);
 }
 
+function isPulledInspectRef(raw: string): boolean {
+  const input = raw.trim();
+  return isImageRepoRef(input) || /^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$/.test(input);
+}
+
 export function resolveInspectTarget(
   raw: string,
   opts: { cwd: string; catalog: InspectCatalog; pulled: InspectPulled[] },
@@ -64,13 +69,23 @@ export function resolveInspectTarget(
 }
 
 export async function inspectTarget(root: string, name: string): Promise<void> {
-  const workspace = isKitRoot(root);
-  let catalog: NixCatalog = { layers: {}, agents: {} };
-  if (workspace) catalog = await evalCatalog(root);
-
   const db = openRigDb(kitDataDir());
   try {
     const pulled = listLocalInspectImages(db);
+    // Image refs are never local paths or catalog names. Resolve them from
+    // the pulled index before evaluating RIG_ROOT, which may be unavailable.
+    if (isPulledInspectRef(name)) {
+      const target = resolveInspectTarget(name, {
+        cwd: process.cwd(),
+        catalog: { layers: {}, agents: {} },
+        pulled,
+      });
+      console.log(formatPulledInspect(JSON.parse(target.pulled!.card) as ArtifactCard));
+      return;
+    }
+    const workspace = isKitRoot(root);
+    let catalog: NixCatalog = { layers: {}, agents: {} };
+    if (workspace) catalog = await evalCatalog(root);
     const target = resolveInspectTarget(name, { cwd: process.cwd(), catalog, pulled });
     if (target.source === "pulled") {
       console.log(formatPulledInspect(JSON.parse(target.pulled!.card) as ArtifactCard));
@@ -95,7 +110,7 @@ export function formatPulledInspect(card: ArtifactCard): string {
   ];
   if (card.storePath) lines.push(`store path: ${card.storePath}`);
   if (card.materializeStorePath) lines.push(`materialize store path: ${card.materializeStorePath}`);
-  lines.push(`stack: ${card.stack.join(" → ") || "(none)"}`);
+  lines.push(`compose: ${card.stack.join(" → ") || "(none)"}`);
   lines.push(`depends: ${card.depends.join(", ") || "(none)"}`);
   lines.push(`skills: ${(card.skillDetails?.map((s) => s.name) ?? card.skills).join(", ") || "(none)"}`);
   lines.push(`mcp: ${(card.mcpServers?.map((s) => s.name) ?? card.mcp).join(", ") || "(none)"}`);
@@ -108,12 +123,12 @@ function printAgent(agent: NixAgent): void {
   console.log(`=== agent: ${agent.name} ===`);
   console.log("source: local workspace");
   console.log(`description: ${agent.description}`);
-  console.log(`stack (declared): ${agent.stackDeclared.join(" → ") || "(none)"}`);
-  console.log(`stack (resolved): ${agent.stack.join(" → ")}`);
+  console.log(`compose (declared): ${agent.composeDeclared.join(" → ") || "(none)"}`);
+  console.log(`compose (resolved): ${agent.compose.join(" → ")}`);
   if (agent.skills?.length) console.log(`skills: ${agent.skills.map((s) => s.name).join(", ")}`);
   if (agent.harnesses?.length) console.log(`harnesses: ${agent.harnesses.join(", ")}`);
   console.log("layers:");
-  for (const n of agent.stack) {
+  for (const n of agent.compose) {
     const l = agent.layers[n];
     if (l) console.log(`  ${n}: skills=${l.skills.length} mcp=${Object.keys(l.mcp).length} hooks=${l.hooks.length}`);
   }

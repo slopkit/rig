@@ -4,11 +4,13 @@ import { join } from "node:path";
 import { commandHelp } from "../../src/lib/help.ts";
 import {
   formatPulledInspect,
+  inspectTarget,
   isExplicitInspectPath,
   resolveInspectTarget,
   type InspectCatalog,
 } from "../../src/lib/inspect.ts";
 import type { ArtifactCard } from "../../src/lib/card.ts";
+import { openRigDb, recordPulledImage } from "../../src/lib/local-images.ts";
 
 const DIR = join("/tmp", `rig-inspect-${process.pid}`);
 
@@ -44,8 +46,8 @@ const catalog: InspectCatalog = {
     lol: {
       name: "lol",
       description: "Local agent",
-      stackDeclared: ["lol"],
-      stack: ["lol"],
+      composeDeclared: ["lol"],
+      compose: ["lol"],
     },
   },
 };
@@ -134,7 +136,7 @@ test("pulled cards use the common inspect headings", () => {
   expect(output).toContain("source: pulled image");
   expect(output).toContain("image: https://repo.test/agents/pulled@latest");
   expect(output).toContain("store path: /nix/store/pulled-root");
-  expect(output).toContain("stack: base → pulled");
+  expect(output).toContain("compose: base → pulled");
   expect(output).toContain("skills: skill");
   expect(output).toContain("mcp: server");
   expect(output).toContain("secrets: TOKEN");
@@ -145,4 +147,32 @@ test("stack command is removed and inspect no longer requires a workspace", () =
   expect(commandHelp("stack")).toBeUndefined();
   expect(commandHelp("inspect")).toContain("pulled");
   expect(commandHelp("inspect")).not.toContain("Needs a kit workspace");
+});
+
+test("pulled image refs bypass RIG_ROOT evaluation", async () => {
+  const dataDir = join(DIR, "data");
+  mkdirSync(dataDir, { recursive: true });
+  const db = openRigDb(dataDir);
+  const pulledCard = card();
+  recordPulledImage(db, {
+    image: pulledCard.image,
+    card: pulledCard,
+    storePath: pulledCard.storePath,
+    cacheUrl: "https://repo.test/cache",
+    fetched: [],
+    reused: [],
+  });
+  db.close();
+  const previousData = process.env.RIG_DATA_DIR;
+  const previousRoot = process.env.RIG_ROOT;
+  process.env.RIG_DATA_DIR = dataDir;
+  process.env.RIG_ROOT = join(DIR, "missing-workspace");
+  try {
+    await expect(inspectTarget(process.env.RIG_ROOT, "pulled@latest")).resolves.toBeUndefined();
+  } finally {
+    if (previousData === undefined) delete process.env.RIG_DATA_DIR;
+    else process.env.RIG_DATA_DIR = previousData;
+    if (previousRoot === undefined) delete process.env.RIG_ROOT;
+    else process.env.RIG_ROOT = previousRoot;
+  }
 });

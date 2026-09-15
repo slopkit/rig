@@ -21,7 +21,7 @@ export type ResolveSessionAgentOpts = {
   root: string;
   dataDir: string;
   evalCatalog?: (root: string) => Promise<{
-    agents: Record<string, { name: string; stack?: string[] }>;
+    agents: Record<string, { name: string; compose?: string[] }>;
   }>;
   flakeExists?: (root: string) => boolean;
 };
@@ -63,7 +63,7 @@ export async function resolveSessionAgent(
         trimmed,
         Object.values(catalog.agents).map((a) => ({
           name: a.name,
-          stack: a.stack ?? [],
+          compose: a.compose ?? [],
         })),
       );
       return { source: "catalog", agent: resolved.name, image: trimmed };

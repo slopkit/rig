@@ -47,7 +47,7 @@ export type LocalAgent = {
   repo: string;
   image: string;
   storePath: string | null;
-  stack: string[];
+  compose: string[];
   sizeBytes: number;
   pulledAt: string;
 };
@@ -161,10 +161,10 @@ export function listLocalAgents(db: Database): LocalAgent[] {
     .query("SELECT * FROM images WHERE kind = 'agent' ORDER BY name, tag")
     .all() as ImageRow[];
   return rows.map((row) => {
-    let stack: string[] = [];
+    let compose: string[] = [];
     try {
-      const card = JSON.parse(row.card_json) as { stack?: string[] };
-      stack = card.stack ?? [];
+      const card = JSON.parse(row.card_json) as { stack?: string[]; compose?: string[] };
+      compose = card.compose ?? card.stack ?? [];
     } catch {
       /* card_json is ours */
     }
@@ -175,7 +175,7 @@ export function listLocalAgents(db: Database): LocalAgent[] {
       repo: row.repo,
       image: row.image,
       storePath: row.store_path,
-      stack,
+      compose,
       sizeBytes: row.size_bytes,
       pulledAt: row.pulled_at,
     };

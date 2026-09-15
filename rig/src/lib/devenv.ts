@@ -41,7 +41,7 @@ export async function runSecretsCheck(root: string, agent: string): Promise<void
 
   const names: { name: string; required: boolean; description: string }[] = [];
   const seen = new Set<string>();
-  for (const layerName of evaluated.stack) {
+  for (const layerName of evaluated.compose) {
     const layer = evaluated.layers[layerName];
     if (!layer) continue;
     for (const [name, s] of Object.entries(layer.secrets)) {

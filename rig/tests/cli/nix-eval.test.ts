@@ -23,16 +23,16 @@ describe("nixEval (flake kitCatalog)", () => {
     clearNixEvalCache();
     const agent = await evalAgent(ROOT, "deepwriter");
     expect(agent.name).toBe("deepwriter");
-    expect(agent.stack).toContain("unslop");
-    expect(agent.stack[0]).toBe("base");
+    expect(agent.compose).toContain("unslop");
+    expect(agent.compose[0]).toBe("base");
     await expect(evalAgent(ROOT, "unslop")).rejects.toThrow(/unknown agent 'unslop'/);
   });
 
-  test("evalAgent devops expands depends into stack", async () => {
+  test("evalAgent devops expands compose dependencies", async () => {
     clearNixEvalCache();
     const agent = await evalAgent(ROOT, "devops");
-    expect(agent.stack).toEqual(["base", "secretGuard", "git", "gitlab", "github"]);
-    expect(agent.stackDeclared).toEqual(["secretGuard", "gitlab", "github"]);
+    expect(agent.compose).toEqual(["base", "secretGuard", "git", "gitlab", "github"]);
+    expect(agent.composeDeclared).toEqual(["secretGuard", "gitlab", "github"]);
   });
 
   test("evalCatalog lists layers and agents", async () => {
@@ -80,12 +80,12 @@ describe("nixEval (flake kitCatalog)", () => {
     expect(catalog.layers.opencode.packages.some((p) => p.includes("opencode"))).toBe(
       true,
     );
-    expect(catalog.agents.devops.stack).toContain("git");
-    expect(catalog.agents.devops.stack).not.toContain("opencode");
-    expect(catalog.agents.devops.stack[0]).toBe("base");
+    expect(catalog.agents.devops.compose).toContain("git");
+    expect(catalog.agents.devops.compose).not.toContain("opencode");
+    expect(catalog.agents.devops.compose[0]).toBe("base");
     expect(catalog.agents["github-skill-demo"]).toBeTruthy();
-    expect(catalog.agents["github-skill-demo"].stack[0]).toBe("base");
-    expect(catalog.agents["github-skill-demo"].stack).toContain("github-skill");
+    expect(catalog.agents["github-skill-demo"].compose[0]).toBe("base");
+    expect(catalog.agents["github-skill-demo"].compose).toContain("github-skill");
     expect(catalog.layers.base.image).toBe("repo.slopkit.dev/base:latest");
     expect(catalog.layers.deepseek.models.default).toBe("deepseek/deepseek-chat");
     expect(catalog.layers.deepseek.models.providers.deepseek.kind).toBe(
@@ -93,16 +93,16 @@ describe("nixEval (flake kitCatalog)", () => {
     );
     expect(catalog.agents.devops.skills?.some((s) => s.name === "gitlab")).toBe(true);
     expect(catalog.agents.devops.harnesses).toEqual(["claude", "flue"]);
-    expect(catalog.agents.deepwriter.stack).toContain("shell");
-    expect(catalog.agents.deepwriter.stack).toContain("unslop");
-    expect(catalog.agents.deepwriter.stack).toContain("opencode");
+    expect(catalog.agents.deepwriter.compose).toContain("shell");
+    expect(catalog.agents.deepwriter.compose).toContain("unslop");
+    expect(catalog.agents.deepwriter.compose).toContain("opencode");
     expect(catalog.agents.support).toBeTruthy();
-    expect(catalog.agents.support.stack).toContain("slack-triggers");
-    expect(catalog.agents.support.stack).toContain("slack-mention-reactions");
+    expect(catalog.agents.support.compose).toContain("slack-triggers");
+    expect(catalog.agents.support.compose).toContain("slack-mention-reactions");
     expect(catalog.agents["slack-agent"]).toBeTruthy();
-    expect(catalog.agents["slack-agent"].stack).toContain("slackChat");
-    expect(catalog.agents["slack-agent"].stack).toContain("deepseek");
-    expect(catalog.agents["slack-agent"].stack).toContain("opencode");
-    expect(catalog.agents["slack-agent"].stack).toContain("secretGuard");
+    expect(catalog.agents["slack-agent"].compose).toContain("slackChat");
+    expect(catalog.agents["slack-agent"].compose).toContain("deepseek");
+    expect(catalog.agents["slack-agent"].compose).toContain("opencode");
+    expect(catalog.agents["slack-agent"].compose).toContain("secretGuard");
   });
 });

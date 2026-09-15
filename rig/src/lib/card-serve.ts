@@ -40,7 +40,7 @@ export async function generateLocalCards(
 
   for (const name of Object.keys(nixCatalog.agents).sort()) {
     const agent = await evalAgent(root, name);
-    const layerRefs = agent.stack.map((layerName) =>
+    const layerRefs = agent.compose.map((layerName) =>
       layerRef(repo, layerName, tag, `/nix/store/preview-kit-layer-${layerName}-root`),
     );
     const card = buildAgentCard({

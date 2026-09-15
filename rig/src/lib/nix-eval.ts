@@ -121,10 +121,8 @@ export type NixAgent = {
   description: string;
   /** Public HTTPS avatar URL from `agent.avatar`. Empty when unset. */
   avatar?: string;
-  stackDeclared: string[];
-  stack: string[];
-  compose?: string[];
-  composeDeclared?: string[];
+  composeDeclared: string[];
+  compose: string[];
   skills?: NixSkill[];
   harnesses?: string[];
   secretGuard?: {
@@ -135,7 +133,7 @@ export type NixAgent = {
   layers: Record<string, NixLayer>;
   /** Collected trigger providers keyed by id (agent mode only). */
   triggerProviders?: Record<string, NixTriggerProvider>;
-  /** Collected triggers in stack-then-agent order (agent mode only). */
+  /** Collected triggers in compose-then-agent order (agent mode only). */
   triggers?: NixTrigger[];
 };
 
@@ -147,10 +145,8 @@ export type NixCatalog = {
       name: string;
       description: string;
       avatar?: string;
-      stackDeclared: string[];
-      stack: string[];
-      compose?: string[];
-      composeDeclared?: string[];
+      composeDeclared: string[];
+      compose: string[];
       skills?: NixSkill[];
       harnesses?: string[];
     }
@@ -195,7 +191,7 @@ export async function evalCatalog(root: string): Promise<NixCatalog> {
       depends?: string[];
       compose?: string[];
     }>;
-    agents: Record<string, NixCatalog["agents"][string] & {
+    agents: Record<string, Omit<NixCatalog["agents"][string], "compose" | "composeDeclared"> & {
       compose?: string[];
       composeDeclared?: string[];
     }>;
@@ -212,8 +208,8 @@ export async function evalCatalog(root: string): Promise<NixCatalog> {
         name,
         {
           ...agent,
-          stackDeclared: agent.stackDeclared ?? agent.composeDeclared ?? [],
-          stack: agent.stack ?? agent.compose ?? [],
+          composeDeclared: agent.composeDeclared ?? [],
+          compose: agent.compose ?? [],
         },
       ]),
     ),

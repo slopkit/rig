@@ -188,8 +188,8 @@ describe("buildAgentCard", () => {
       name: "devops",
       description: "Cross-forge devops agent.",
       avatar: "https://agency.slopkit.dev/avatars/richard.png",
-      stackDeclared: ["gitlab"],
-      stack: ["gitlab"],
+      composeDeclared: ["gitlab"],
+      compose: ["gitlab"],
       harnesses: ["opencode", "claude"],
       layers: { gitlab: layer },
     };
@@ -226,8 +226,8 @@ describe("buildAgentCard", () => {
       name: "devops",
       description: "d",
       avatar: "",
-      stackDeclared: ["gitlab"],
-      stack: ["gitlab"],
+      composeDeclared: ["gitlab"],
+      compose: ["gitlab"],
       harnesses: [],
       layers: { gitlab: layer },
     };

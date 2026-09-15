@@ -249,7 +249,7 @@ async function main(): Promise<void> {
       const agents = await listAgents(root);
       console.log("Agents:");
       for (const agent of agents) {
-        console.log(`  ${pad(agent.name)} stack: ${agent.stack.join(" ")}`);
+        console.log(`  ${pad(agent.name)} compose: ${agent.compose.join(" ")}`);
       }
       break;
     }
@@ -512,7 +512,7 @@ async function main(): Promise<void> {
       const { evalAgent } = await import("./lib/nix-eval.ts");
       const evaluated = await evalAgent(root, agent);
       const agentName = evaluated.name;
-      console.log(`build ${agentName}: ${evaluated.stack.join(" → ")} (flake .#agents-${agentName})`);
+      console.log(`build ${agentName}: ${evaluated.compose.join(" → ")} (flake .#agents-${agentName})`);
       const { materializeAgent } = await import("./lib/materialize.ts");
       const mat = await materializeAgent(root, agentName, join(root, ".agent"), {
         attr: "default",
@@ -799,8 +799,8 @@ async function handlePulled(kind: "agent" | "layer", args: string[]): Promise<vo
           }
           console.log("Pulled agents:");
           for (const agent of agents) {
-            const stack = agent.stack.length ? agent.stack.join(" ") : "(none)";
-            console.log(`  ${pad(agent.name)} ${agent.tag}  stack: ${stack}`);
+            const compose = agent.compose.length ? agent.compose.join(" ") : "(none)";
+            console.log(`  ${pad(agent.name)} ${agent.tag}  compose: ${compose}`);
           }
           break;
         }

@@ -609,7 +609,7 @@ export async function publishImage(
   log(`evaluating agent ${ref.name}`);
   const nixCatalog = await evalCatalog(root);
   const agent = await evalAgent(root, ref.name);
-  const layerNames = [...new Set(agent.stack)];
+  const layerNames = [...new Set(agent.compose)];
   const unitNames = [...layerNames, "root", "home"];
   let state = createTransfer("push", formatImageRef(ref), unitNames);
   const apply = (

@@ -41,3 +41,20 @@ rejected before evaluation.
 - Pulled layer details are available when the layer has its own SQLite card
   row. Layers only embedded in an agent card remain represented through the
   agent card's layer metadata, as before.
+
+## Review follow-up
+
+- Pulled `name@tag` and URL refs are now resolved from SQLite before any
+  catalog evaluation, so an invalid or unavailable `RIG_ROOT` cannot block
+  pulled inspection.
+- Public Nix evaluation fields and inspect headings now use `compose` and
+  `composeDeclared`; old stack names are not used by the Nix evaluation API.
+- Focused verification passed:
+
+```text
+42 pass, 0 fail
+```
+
+This included inspect, help, root, Nix evaluation, session-agent, and card
+build tests. The new regression test sets an invalid `RIG_ROOT` and confirms a
+pulled `name@tag` still inspects successfully.

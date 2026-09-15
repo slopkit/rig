@@ -255,7 +255,7 @@ export function buildAgentCard(opts: {
     image,
     avatarUrl: specAvatar ??
       publicObjectUrl(opts.repo, `${prefix}/${avatar.file}`),
-    stack: opts.agent.stack,
+    stack: opts.agent.compose,
     depends: [],
     layers,
     secrets,

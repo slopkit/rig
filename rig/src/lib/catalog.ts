@@ -9,7 +9,7 @@ export type LayerInfo = {
 
 export type AgentInfo = {
   name: string;
-  stack: string[];
+  compose: string[];
   path: string;
 };
 
@@ -29,7 +29,7 @@ export async function listAgents(root: string): Promise<AgentInfo[]> {
   return Object.entries(catalog.agents)
     .map(([name, agent]) => ({
       name,
-      stack: agent.stack,
+      compose: agent.compose,
       path: join(root, "agents", name),
     }))
     .sort((a, b) => a.name.localeCompare(b.name));

@@ -1,6 +1,6 @@
 export type AgentRef = {
   name: string;
-  stack: string[];
+  compose: string[];
 };
 
 export type ResolvedAgent = {
