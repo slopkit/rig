@@ -1,14 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import {
   ANALYTICS_CATALOG_VERSION,
+  ANALYTICS_METRICS,
   type AnalyticsEvent,
+  AnalyticsContractError,
   buildAgentPullCompleted,
   buildCliCommandCompleted,
   buildRuntimeConnected,
   buildSessionCompleted,
   buildSessionCreated,
   buildSessionStarted,
+  normalizeCommandPath,
+  nonNegativeInt,
   serializeAnalyticsEvent,
+  validateAnonymousId,
 } from "../src/lib/analytics-types.ts";
 
 const UUID_RE =
@@ -28,6 +33,7 @@ function expectEventShell(event: AnalyticsEvent): void {
   ]);
   expect(event.catalogVersion).toBe(ANALYTICS_CATALOG_VERSION);
   expect(event.eventId).toMatch(UUID_RE);
+  expect(event.anonymousId).toBe(ANONYMOUS_ID);
   expect(event.timestamp).toMatch(ISO_RE);
 }
 
@@ -52,6 +58,8 @@ describe("analytics event contract", () => {
       cliVersion: "0.4.19",
       os: "linux",
       arch: "x64",
+      [ANALYTICS_METRICS.cliCommandCount]: 1,
+      [ANALYTICS_METRICS.cliDurationMs]: 1200,
     });
 
     const json = serializeAnalyticsEvent(event);
@@ -83,6 +91,10 @@ describe("analytics event contract", () => {
       bytes: 42_000,
       errorCategory: "none",
       durationMs: 3500,
+      [ANALYTICS_METRICS.pullCount]: 1,
+      [ANALYTICS_METRICS.pullDurationMs]: 3500,
+      [ANALYTICS_METRICS.pullBytes]: 42_000,
+      [ANALYTICS_METRICS.pullFailureCount]: 0,
     });
   });
 
@@ -101,6 +113,8 @@ describe("analytics event contract", () => {
     expectEventShell(event);
     expect(event.name).toBe("session.created");
     expect(event.properties.launchDurationMs).toBe(8000);
+    expect(event.properties[ANALYTICS_METRICS.sessionCount]).toBe(1);
+    expect(event.properties[ANALYTICS_METRICS.sessionFailureCount]).toBe(0);
   });
 
   test("session.started records create-to-running duration", () => {
@@ -117,6 +131,7 @@ describe("analytics event contract", () => {
     expectEventShell(event);
     expect(event.name).toBe("session.started");
     expect(event.properties.startDurationMs).toBe(2500);
+    expect(event.properties[ANALYTICS_METRICS.sessionCount]).toBe(1);
   });
 
   test("session.completed records aggregate prompt/response metrics and runtime location", () => {
@@ -151,6 +166,14 @@ describe("analytics event contract", () => {
       promptToFirstResponseDurationMs: 900,
       responseDurationMs: 45_000,
       idleDurationMs: 12_000,
+      [ANALYTICS_METRICS.sessionCount]: 1,
+      [ANALYTICS_METRICS.sessionRunDurationMs]: 120_000,
+      [ANALYTICS_METRICS.sessionPromptCount]: 3,
+      [ANALYTICS_METRICS.sessionResponseCount]: 3,
+      [ANALYTICS_METRICS.sessionPromptToFirstResponseDurationMs]: 900,
+      [ANALYTICS_METRICS.sessionResponseDurationMs]: 45_000,
+      [ANALYTICS_METRICS.sessionIdleDurationMs]: 12_000,
+      [ANALYTICS_METRICS.sessionFailureCount]: 0,
     });
   });
 
@@ -169,5 +192,138 @@ describe("analytics event contract", () => {
       runtimeVersion: "0.4.19",
       backend: "nix",
     });
+  });
+});
+
+describe("analytics contract validation", () => {
+  test("validateAnonymousId rejects non-UUID values", () => {
+    expect(() => validateAnonymousId("not-a-uuid")).toThrow(AnalyticsContractError);
+    expect(() => validateAnonymousId("")).toThrow(AnalyticsContractError);
+    expect(validateAnonymousId(ANONYMOUS_ID)).toBe(ANONYMOUS_ID);
+  });
+
+  test("builders reject invalid anonymousId", () => {
+    expect(() =>
+      buildCliCommandCompleted({
+        anonymousId: "bad-id",
+        command: "pull",
+        exitCode: 0,
+        durationMs: 1,
+        cliVersion: "0.4.19",
+        os: "linux",
+        arch: "x64",
+      }),
+    ).toThrow(AnalyticsContractError);
+  });
+
+  test("nonNegativeInt rejects invalid numeric inputs", () => {
+    expect(nonNegativeInt(0, "durationMs")).toBe(0);
+    expect(nonNegativeInt(42, "durationMs")).toBe(42);
+    expect(() => nonNegativeInt(-1, "durationMs")).toThrow(AnalyticsContractError);
+    expect(() => nonNegativeInt(Number.NaN, "durationMs")).toThrow(
+      AnalyticsContractError,
+    );
+    expect(() => nonNegativeInt(Number.POSITIVE_INFINITY, "durationMs")).toThrow(
+      AnalyticsContractError,
+    );
+    expect(() => nonNegativeInt(1.5, "durationMs")).toThrow(AnalyticsContractError);
+  });
+
+  test("builders reject invalid duration and count inputs", () => {
+    expect(() =>
+      buildSessionCompleted({
+        anonymousId: ANONYMOUS_ID,
+        agentName: "deepwriter",
+        agentTag: "latest",
+        backend: "nix",
+        runtimeVersion: "0.4.19",
+        runtimeLocation: "local",
+        status: "stopped",
+        runDurationMs: -1,
+        promptCount: 0,
+        responseCount: 0,
+        promptToFirstResponseDurationMs: 0,
+        responseDurationMs: 0,
+        idleDurationMs: 0,
+      }),
+    ).toThrow(AnalyticsContractError);
+
+    expect(() =>
+      buildAgentPullCompleted({
+        anonymousId: ANONYMOUS_ID,
+        name: "deepwriter",
+        kind: "agent",
+        tag: "latest",
+        result: "success",
+        bytes: Number.NaN,
+        errorCategory: "none",
+        durationMs: 100,
+      }),
+    ).toThrow(AnalyticsContractError);
+  });
+
+  test("normalizeCommandPath rejects raw arguments and prohibited content", () => {
+    expect(normalizeCommandPath("session create")).toBe("session create");
+    expect(normalizeCommandPath("  pull  ")).toBe("pull");
+
+    expect(() => normalizeCommandPath("session create --prompt secret")).toThrow(
+      AnalyticsContractError,
+    );
+    expect(() =>
+      normalizeCommandPath("session create deepwriter --runtime https://example.com"),
+    ).toThrow(AnalyticsContractError);
+    expect(() => normalizeCommandPath("pull repo.slopkit.dev/agent@latest")).toThrow(
+      AnalyticsContractError,
+    );
+    expect(() => normalizeCommandPath("session create /tmp/workdir")).toThrow(
+      AnalyticsContractError,
+    );
+    expect(() => normalizeCommandPath("unknown command")).toThrow(
+      AnalyticsContractError,
+    );
+  });
+
+  test("buildCliCommandCompleted rejects prohibited command content", () => {
+    expect(() =>
+      buildCliCommandCompleted({
+        anonymousId: ANONYMOUS_ID,
+        command: "pull deepwriter@latest",
+        exitCode: 0,
+        durationMs: 100,
+        cliVersion: "0.4.19",
+        os: "linux",
+        arch: "x64",
+      }),
+    ).toThrow(AnalyticsContractError);
+  });
+
+  test("failure count metrics reflect failed operations", () => {
+    const pull = buildAgentPullCompleted({
+      anonymousId: ANONYMOUS_ID,
+      name: "deepwriter",
+      kind: "agent",
+      tag: "latest",
+      result: "failure",
+      errorCategory: "network",
+      durationMs: 100,
+    });
+    expect(pull.properties[ANALYTICS_METRICS.pullFailureCount]).toBe(1);
+
+    const session = buildSessionCompleted({
+      anonymousId: ANONYMOUS_ID,
+      agentName: "deepwriter",
+      agentTag: "latest",
+      backend: "nix",
+      runtimeVersion: "0.4.19",
+      runtimeLocation: "local",
+      status: "failed",
+      runDurationMs: 100,
+      promptCount: 0,
+      responseCount: 0,
+      promptToFirstResponseDurationMs: 0,
+      responseDurationMs: 0,
+      idleDurationMs: 0,
+    });
+    expect(session.properties[ANALYTICS_METRICS.sessionFailureCount]).toBe(1);
   });
 });
