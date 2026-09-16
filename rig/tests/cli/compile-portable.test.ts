@@ -3,12 +3,15 @@ import { chmodSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  analyticsCollectorArtifactName,
+  analyticsCollectorRuntimeName,
   compileRigTarget,
   DEFAULT_RIG_COMPILE_IDS,
   LINUX_FHS_X64_INTERPRETER,
   linuxProgramInterpreter,
   rewriteLinuxInterpreterToFhs,
   rigCompileBunArgv,
+  validateAnalyticsCollectorArtifact,
 } from "../../src/lib/compile-rig.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
@@ -22,6 +25,29 @@ describe("compiled rig portability", () => {
       "darwin-arm64",
       "darwin-x64",
     ]);
+  });
+
+  test("resolves a collector binary and runtime sidecar for every target", () => {
+    for (const target of DEFAULT_RIG_COMPILE_IDS) {
+      expect(analyticsCollectorArtifactName(target)).toBe(
+        `rig-analytics-collector-${target}`,
+      );
+      expect(analyticsCollectorRuntimeName(target)).toBe(
+        `rig-analytics-collector-${target}.runtime`,
+      );
+    }
+  });
+
+  test("rejects a Linux collector with a store interpreter", () => {
+    const fixture = join(tmpdir(), `rig-analytics-collector-${process.pid}-${Date.now()}`);
+    copyFileSync(process.execPath, fixture);
+    expect(() =>
+      validateAnalyticsCollectorArtifact(
+        fixture,
+        "linux-x64",
+        () => "/nix/store/glibc/lib/ld-linux-x86-64.so.2",
+      ),
+    ).toThrow(/Nix\/Guix interpreter/);
   });
 
   test("compile embeds bytecode for faster CLI startup", () => {

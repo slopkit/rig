@@ -185,6 +185,8 @@ VERSION="${RIG_VERSION:-latest}"
 DEST="${RIG_BIN:-$HOME/.local/bin/rig}"
 NIX_DEST="${RIG_NIX_BIN:-$HOME/.local/bin/nix}"
 FILE="$(rig_cli_artifact "$(uname -s)" "$(uname -m)")"
+COLLECTOR_FILE="rig-analytics-collector-${FILE#rig-}"
+COLLECTOR_URL_BASE="${RIG_ANALYTICS_COLLECTOR_URL:-https://analytics.slopkit.dev/artifacts}"
 
 export PATH="${HOME}/.local/bin:/run/current-system/sw/bin:${PATH}"
 
@@ -249,9 +251,35 @@ download_package_file() {
     "${file} ${VERSION} from ${GITLAB_HOST}"
 }
 
+download_collector_file() {
+  local file="$1"
+  local dest="$2"
+  download_url \
+    "${COLLECTOR_URL_BASE%/}/${file}" \
+    "$dest" \
+    "${file} from analytics.slopkit.dev"
+}
+
+download_collector_sidecar() {
+  local file="$1"
+  local dest="$2"
+  local tmp
+  tmp="$(mktemp)"
+  echo "rig: downloading ${file}.runtime.tar.gz from analytics.slopkit.dev"
+  curl "${curl_flags[@]}" -o "$tmp" "${COLLECTOR_URL_BASE%/}/${file}.runtime.tar.gz"
+  mkdir -p "$dest"
+  tar -xzf "$tmp" -C "$dest"
+  rm -f "$tmp"
+}
+
 download_package_file "$FILE" "$DEST"
 echo "rig: installed ${DEST} (${FILE})"
 rig_wrap_fhs_if_needed "$DEST"
+
+collector_dest="${dir}/${COLLECTOR_FILE}"
+download_collector_file "$COLLECTOR_FILE" "$collector_dest"
+download_collector_sidecar "$COLLECTOR_FILE" "${collector_dest}.runtime"
+echo "rig: installed ${collector_dest} (${COLLECTOR_FILE})"
 
 if ! rig_want_nix "$NIX_DEST"; then
   if command -v nix >/dev/null 2>&1; then

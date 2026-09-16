@@ -52,6 +52,14 @@ export const DEFAULT_RIG_COMPILE_IDS: RigCompileId[] = [
   "darwin-x64",
 ];
 
+export function analyticsCollectorArtifactName(id: RigCompileId): string {
+  return `rig-analytics-collector-${id}`;
+}
+
+export function analyticsCollectorRuntimeName(id: RigCompileId): string {
+  return `${analyticsCollectorArtifactName(id)}.runtime`;
+}
+
 const PT_INTERP = 3;
 
 export function linuxProgramInterpreter(path: string): string | null {
@@ -121,6 +129,82 @@ export function rewriteLinuxInterpreterToFhs(path: string): string | null {
   chmodSync(path, 0o755);
   writeFileSync(path, buf);
   return next;
+}
+
+export function validateAnalyticsCollectorArtifact(
+  path: string,
+  id: RigCompileId,
+  interpreter = linuxProgramInterpreter,
+): void {
+  const magic = readFileSync(path).subarray(0, 4);
+  if (id.startsWith("linux-")) {
+    if (magic[0] !== 0x7f || magic[1] !== 0x45 || magic[2] !== 0x4c || magic[3] !== 0x46) {
+      throw new Error(`${path}: analytics collector is not an ELF executable`);
+    }
+    const actual = interpreter(path);
+    const expected = RIG_COMPILE_TARGETS[id].fhsInterpreter;
+    if (actual?.includes("/nix/store") || actual?.includes("/gnu/store")) {
+      throw new Error(`${path}: Nix/Guix interpreter ${actual}`);
+    }
+    if (actual !== expected) {
+      throw new Error(`${path}: analytics collector interpreter is ${actual}, expected ${expected}`);
+    }
+  } else if (
+    !(
+      (magic[0] === 0xcf && magic[1] === 0xfa && magic[2] === 0xed && magic[3] === 0xfe) ||
+      (magic[0] === 0xfe && magic[1] === 0xed && magic[2] === 0xfa && magic[3] === 0xcf) ||
+      (magic[0] === 0xca && magic[1] === 0xfe && magic[2] === 0xba && magic[3] === 0xbe)
+    )
+  ) {
+    throw new Error(`${path}: analytics collector is not a Mach-O executable`);
+  }
+}
+
+export function analyticsCollectorDownloadUrl(
+  id: RigCompileId,
+  baseUrl = process.env.RIG_ANALYTICS_COLLECTOR_URL ??
+    "https://analytics.slopkit.dev/artifacts",
+): string {
+  return `${baseUrl.replace(/\/$/, "")}/${analyticsCollectorArtifactName(id)}`;
+}
+
+export function analyticsCollectorRuntimeDownloadUrl(
+  id: RigCompileId,
+  baseUrl = process.env.RIG_ANALYTICS_COLLECTOR_URL ??
+    "https://analytics.slopkit.dev/artifacts",
+): string {
+  return `${baseUrl.replace(/\/$/, "")}/${analyticsCollectorRuntimeName(id)}.tar.gz`;
+}
+
+export async function downloadAnalyticsCollectorArtifacts(
+  outDir: string,
+  ids: RigCompileId[] = DEFAULT_RIG_COMPILE_IDS,
+  fetcher: typeof fetch = fetch,
+): Promise<string[]> {
+  mkdirSync(outDir, { recursive: true });
+  const downloaded: string[] = [];
+  for (const id of ids) {
+    const name = analyticsCollectorArtifactName(id);
+    const destination = join(outDir, name);
+    const binary = await fetcher(analyticsCollectorDownloadUrl(id));
+    if (!binary.ok) throw new Error(`download ${name} failed: ${binary.status} ${binary.statusText}`);
+    await Bun.write(destination, binary);
+    validateAnalyticsCollectorArtifact(destination, id);
+    chmodSync(destination, 0o755);
+
+    const archive = join(outDir, `${analyticsCollectorRuntimeName(id)}.tar.gz`);
+    const runtime = join(outDir, analyticsCollectorRuntimeName(id));
+    const sidecar = await fetcher(analyticsCollectorRuntimeDownloadUrl(id));
+    if (!sidecar.ok) throw new Error(`download ${archive} failed: ${sidecar.status} ${sidecar.statusText}`);
+    await Bun.write(archive, sidecar);
+    mkdirSync(runtime, { recursive: true });
+    const extracted = Bun.spawnSync(["tar", "-xzf", archive, "-C", runtime]);
+    if (extracted.exitCode !== 0) {
+      throw new Error(`unpack ${archive} failed:\n${extracted.stderr}`);
+    }
+    downloaded.push(destination);
+  }
+  return downloaded;
 }
 
 export function rigCompileBunArgv(opts: {

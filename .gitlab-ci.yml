@@ -152,14 +152,20 @@ publish-cli:
       fi
     - |
       set -euo pipefail
-      ls -lh dist/rig-linux-x64 dist/rig-linux-arm64 dist/rig-darwin-arm64 dist/rig-darwin-x64
+      ls -lh dist/rig-* dist/*.runtime.tar.gz
       # GitLab occasionally returns 500 mid-upload for the ~135MiB compiled binary.
       # nix-portable is fetched from GitHub by install.sh; do not upload it here.
       tags=("${CI_COMMIT_SHORT_SHA}" latest)
       if [ -n "${RIG_RELEASE_VERSION:-}" ]; then
         tags+=("${RIG_RELEASE_VERSION}")
       fi
-      for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64; do
+      for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64 \
+        rig-analytics-collector-linux-x64 rig-analytics-collector-linux-arm64 \
+        rig-analytics-collector-darwin-arm64 rig-analytics-collector-darwin-x64 \
+        rig-analytics-collector-linux-x64.runtime.tar.gz \
+        rig-analytics-collector-linux-arm64.runtime.tar.gz \
+        rig-analytics-collector-darwin-arm64.runtime.tar.gz \
+        rig-analytics-collector-darwin-x64.runtime.tar.gz; do
         for tag in "${tags[@]}"; do
           url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
           echo "uploading ${bin} → ${tag}"
@@ -316,7 +322,13 @@ stop_review:
       bun run compile:rig
       export RIG_PKG_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${RIG_RELEASE_VERSION}"
       tags=("${CI_COMMIT_SHORT_SHA}" latest "${RIG_RELEASE_VERSION}")
-      for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64; do
+      for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64 \
+        rig-analytics-collector-linux-x64 rig-analytics-collector-linux-arm64 \
+        rig-analytics-collector-darwin-arm64 rig-analytics-collector-darwin-x64 \
+        rig-analytics-collector-linux-x64.runtime.tar.gz \
+        rig-analytics-collector-linux-arm64.runtime.tar.gz \
+        rig-analytics-collector-darwin-arm64.runtime.tar.gz \
+        rig-analytics-collector-darwin-x64.runtime.tar.gz; do
         for tag in "${tags[@]}"; do
           url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
           echo "uploading ${bin} → ${tag}"
@@ -343,7 +355,16 @@ stop_review:
       bun -e '
         const v = process.env.RIG_RELEASE_VERSION;
         const pkg = process.env.RIG_PKG_URL;
-        const files = ["install.sh", "rig-linux-x64", "rig-linux-arm64", "rig-darwin-arm64", "rig-darwin-x64"];
+        const files = [
+          "install.sh",
+          "rig-linux-x64", "rig-linux-arm64", "rig-darwin-arm64", "rig-darwin-x64",
+          "rig-analytics-collector-linux-x64", "rig-analytics-collector-linux-arm64",
+          "rig-analytics-collector-darwin-arm64", "rig-analytics-collector-darwin-x64",
+          "rig-analytics-collector-linux-x64.runtime.tar.gz",
+          "rig-analytics-collector-linux-arm64.runtime.tar.gz",
+          "rig-analytics-collector-darwin-arm64.runtime.tar.gz",
+          "rig-analytics-collector-darwin-x64.runtime.tar.gz",
+        ];
         const body = {
           name: v,
           tag_name: `v${v}`,
