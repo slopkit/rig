@@ -186,7 +186,7 @@ DEST="${RIG_BIN:-$HOME/.local/bin/rig}"
 NIX_DEST="${RIG_NIX_BIN:-$HOME/.local/bin/nix}"
 FILE="$(rig_cli_artifact "$(uname -s)" "$(uname -m)")"
 COLLECTOR_FILE="rig-analytics-collector-${FILE#rig-}"
-COLLECTOR_URL_BASE="${RIG_ANALYTICS_COLLECTOR_URL:-https://analytics.slopkit.dev/artifacts}"
+COLLECTOR_URL_BASE="${RIG_ANALYTICS_COLLECTOR_URL:-}"
 
 export PATH="${HOME}/.local/bin:/run/current-system/sw/bin:${PATH}"
 
@@ -251,13 +251,25 @@ download_package_file() {
     "${file} ${VERSION} from ${GITLAB_HOST}"
 }
 
+download_package_archive() {
+  local file="$1"
+  local dest="$2"
+  local tmp
+  tmp="$(mktemp)"
+  echo "rig: downloading ${file} ${VERSION} from ${GITLAB_HOST}"
+  curl "${curl_flags[@]}" -o "$tmp" \
+    "https://${GITLAB_HOST}/api/v4/projects/${PROJECT}/packages/generic/rig/${VERSION}/${file}"
+  mv "$tmp" "$dest"
+}
+
 download_collector_file() {
   local file="$1"
   local dest="$2"
-  download_url \
-    "${COLLECTOR_URL_BASE%/}/${file}" \
-    "$dest" \
-    "${file} from analytics.slopkit.dev"
+  if [ -n "$COLLECTOR_URL_BASE" ]; then
+    download_url "${COLLECTOR_URL_BASE%/}/${file}" "$dest" "${file} from collector override"
+  else
+    download_package_file "$file" "$dest"
+  fi
 }
 
 download_collector_sidecar() {
@@ -265,8 +277,12 @@ download_collector_sidecar() {
   local dest="$2"
   local tmp
   tmp="$(mktemp)"
-  echo "rig: downloading ${file}.runtime.tar.gz from analytics.slopkit.dev"
-  curl "${curl_flags[@]}" -o "$tmp" "${COLLECTOR_URL_BASE%/}/${file}.runtime.tar.gz"
+  if [ -n "$COLLECTOR_URL_BASE" ]; then
+    echo "rig: downloading ${file}.runtime.tar.gz from collector override"
+    curl "${curl_flags[@]}" -o "$tmp" "${COLLECTOR_URL_BASE%/}/${file}.runtime.tar.gz"
+  else
+    download_package_archive "${file}.runtime.tar.gz" "$tmp"
+  fi
   mkdir -p "$dest"
   tar -xzf "$tmp" -C "$dest"
   rm -f "$tmp"

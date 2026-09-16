@@ -1,16 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, copyFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   analyticsCollectorArtifactName,
+  analyticsCollectorDownloadUrl,
   analyticsCollectorRuntimeName,
+  analyticsCollectorRuntimeDownloadUrl,
   compileRigTarget,
   DEFAULT_RIG_COMPILE_IDS,
+  LINUX_FHS_ARM64_INTERPRETER,
   LINUX_FHS_X64_INTERPRETER,
   linuxProgramInterpreter,
   rewriteLinuxInterpreterToFhs,
   rigCompileBunArgv,
+  downloadAnalyticsCollectorArtifacts,
   validateAnalyticsCollectorArtifact,
 } from "../../src/lib/compile-rig.ts";
 
@@ -27,7 +31,7 @@ describe("compiled rig portability", () => {
     ]);
   });
 
-  test("resolves a collector binary and runtime sidecar for every target", () => {
+  test("resolves each collector artifact and matching download URLs", () => {
     for (const target of DEFAULT_RIG_COMPILE_IDS) {
       expect(analyticsCollectorArtifactName(target)).toBe(
         `rig-analytics-collector-${target}`,
@@ -35,19 +39,83 @@ describe("compiled rig portability", () => {
       expect(analyticsCollectorRuntimeName(target)).toBe(
         `rig-analytics-collector-${target}.runtime`,
       );
+      expect(analyticsCollectorDownloadUrl(target, "https://fixtures.example/")).toBe(
+        `https://fixtures.example/rig-analytics-collector-${target}`,
+      );
+      expect(analyticsCollectorRuntimeDownloadUrl(target, "https://fixtures.example/")).toBe(
+        `https://fixtures.example/rig-analytics-collector-${target}.runtime.tar.gz`,
+      );
     }
   });
 
-  test("rejects a Linux collector with a store interpreter", () => {
-    const fixture = join(tmpdir(), `rig-analytics-collector-${process.pid}-${Date.now()}`);
-    copyFileSync(process.execPath, fixture);
-    expect(() =>
-      validateAnalyticsCollectorArtifact(
-        fixture,
-        "linux-x64",
-        () => "/nix/store/glibc/lib/ld-linux-x86-64.so.2",
-      ),
-    ).toThrow(/Nix\/Guix interpreter/);
+  test("validates collector magic and FHS interpreter for every target", () => {
+    for (const target of ["linux-x64", "linux-arm64"] as const) {
+      const fixture = join(tmpdir(), `${analyticsCollectorArtifactName(target)}-${Date.now()}`);
+      copyFileSync(process.execPath, fixture);
+      validateAnalyticsCollectorArtifact(fixture, target, () =>
+        target === "linux-x64" ? LINUX_FHS_X64_INTERPRETER : LINUX_FHS_ARM64_INTERPRETER,
+      );
+      expect(() =>
+        validateAnalyticsCollectorArtifact(
+          fixture,
+          target,
+          () => "/nix/store/glibc/lib/ld-linux-x86-64.so.2",
+        ),
+      ).toThrow(/Nix\/Guix interpreter/);
+    }
+
+    for (const target of ["darwin-arm64", "darwin-x64"] as const) {
+      const fixture = join(tmpdir(), `${analyticsCollectorArtifactName(target)}-${Date.now()}`);
+      writeFileSync(fixture, Buffer.from([0xcf, 0xfa, 0xed, 0xfe]));
+      expect(() => validateAnalyticsCollectorArtifact(fixture, target)).not.toThrow();
+    }
+  });
+
+  test("downloads and extracts a collector runtime beside its executable", async () => {
+    const outDir = mkdtempSync(join(tmpdir(), "rig-collector-"));
+    const archiveDir = mkdtempSync(join(tmpdir(), "rig-runtime-"));
+    writeFileSync(join(archiveDir, "native.node"), "fixture");
+    const archive = join(outDir, "runtime.tar.gz");
+    const tar = Bun.spawnSync(["tar", "-czf", archive, "-C", archiveDir, "native.node"]);
+    expect(tar.exitCode).toBe(0);
+
+    const fixture = Buffer.from([0xcf, 0xfa, 0xed, 0xfe]);
+    const fetcher = async (url: string) =>
+      url.endsWith(".tar.gz")
+        ? new Response(readFileSync(archive))
+        : new Response(fixture);
+    await downloadAnalyticsCollectorArtifacts(outDir, ["darwin-x64"], fetcher);
+
+    expect(existsSync(join(outDir, "rig-analytics-collector-darwin-x64"))).toBe(true);
+    expect(
+      existsSync(join(outDir, "rig-analytics-collector-darwin-x64.runtime", "native.node")),
+    ).toBe(true);
+  });
+
+  test("selects the collector matching each installer host", () => {
+    const installer = join(ROOT, "install.sh");
+    const command = [
+      "set -e",
+      `source ${JSON.stringify(installer)}`,
+      'test "$(rig_cli_artifact Linux x86_64)" = rig-linux-x64',
+      'test "$(rig_cli_artifact Linux aarch64)" = rig-linux-arm64',
+      'test "$(rig_cli_artifact Darwin arm64)" = rig-darwin-arm64',
+      'test "$(rig_cli_artifact Darwin x86_64)" = rig-darwin-x64',
+    ].join("; ");
+    const result = Bun.spawnSync(["bash", "-c", command], { env: { ...process.env, RIG_INSTALL_SOURCED: "1" } });
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("uses the rig versioned package for collector installation", () => {
+    const installer = readFileSync(join(ROOT, "install.sh"), "utf8");
+    expect(installer).toContain('download_package_file "$file" "$dest"');
+    expect(installer).toContain(
+      'download_collector_file "$COLLECTOR_FILE" "$collector_dest"',
+    );
+    expect(installer).toContain(
+      'packages/generic/rig/${VERSION}/${file}',
+    );
+    expect(installer).toContain("RIG_ANALYTICS_COLLECTOR_URL");
   });
 
   test("compile embeds bytecode for faster CLI startup", () => {
