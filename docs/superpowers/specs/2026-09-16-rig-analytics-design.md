@@ -79,10 +79,13 @@ configuration value itself is still stored immediately.
 The rig distribution contains two executables:
 
 - `rig`
-- `rig-analytics-collector`
+- `rig-analytics-collector`, the product-analytics collector built in its
+  normal server mode and invoked with `--once` by rig.
 
-The collector is a separate process and is launched once per event. It is not
-embedded in the CLI process and does not remain running after the event.
+The collector is a separate process and is launched once per event with
+`--once`. It is not embedded in the CLI process and does not remain running
+after the event. The deployed product-analytics collector uses the same
+executable without `--once` and remains a long-running HTTP/Quack service.
 
 The CLI locates the bundled collector beside its own executable. Development
 and packaging can override this with `analytics.collector_command` in the user
@@ -110,15 +113,20 @@ retries a bounded batch. A collector invocation may send the current event and
 some pending events, but it must not drain an unbounded queue during a user
 command.
 
-The collector uses a short remote request timeout. It exits after its local
-write and bounded dispatch attempt. The CLI treats a non-zero collector exit as
-an analytics failure only, never as a command failure.
+The collector uses a short remote request timeout. In `--once` mode it exits
+after its local write and bounded dispatch attempt. The CLI treats a non-zero
+collector exit as an analytics failure only, never as a command failure.
 
 ### Remote collector and panel
 
 The collector sends events to the generic product-analytics ingest API at
 `analytics.slopkit.dev`. It uses the product-analytics collector's normal
 event contract and does not add SlopKit-specific behavior to that service.
+The collector does not know SlopKit event names, agent fields, prompt metrics,
+runtime fields, or the SlopKit catalog version. It validates only the generic
+event envelope, supported scalar/structured values, payload size, and delivery
+state. Rig performs SlopKit-specific sanitization before invoking it, and the
+SlopKit panel owns catalog interpretation.
 
 The SlopKit analytics panel is a separate repository, named
 `rig-analytics`, based on the product-analytics panel pattern. It defines the

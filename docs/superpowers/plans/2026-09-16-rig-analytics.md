@@ -9,10 +9,11 @@ collector, a local `analytics.duckdb` record, remote delivery to
 **Architecture:** A global rig lifecycle wrapper creates sanitized completion
 events and launches `rig-analytics-collector` as a separate process over
 stdin. The collector owns a local DuckDB queue, writes before attempting a
-bounded remote relay, and exits. The product-analytics repository builds and
-publishes the portable collector artifact while its existing long-running
-collector and generic ingest API stay intact. Rig release CI downloads the
-matching collector artifact and bundles it beside each rig binary. A new
+bounded remote relay, and exits from its `--once` mode. The product-analytics
+repository builds and publishes the portable collector artifact; its normal
+entrypoint remains the long-running collector and generic ingest API. Rig
+release CI downloads the matching collector artifact and bundles it beside
+each rig binary. A new
 `rig-analytics` panel repository defines the versioned SlopKit catalog and MDX
 dashboard pages.
 
@@ -71,15 +72,17 @@ and Nix/deploy.nix for the hosted panel.
 
 ### Product analytics repository
 
-- Create `collector/src/one-shot.ts`: stdin event protocol, local DuckDB
-  persistence, bounded retry, and remote relay.
+- Create `collector/src/one-shot.ts`: `--once` stdin event protocol, local
+  DuckDB persistence, bounded retry, and remote relay.
 - Create `collector/src/analytics-db.ts`: analytics DuckDB schema and queries.
 - Create `collector/src/analytics-schema.ts`: schema version and migrations.
-- Create `collector/src/analytics-validate.ts`: SlopKit event validation and
-  forbidden-field checks.
-- Create `collector/src/one-shot-main.ts`: executable entry point that exits
-  after one event and bounded retry work.
-- Modify `collector/package.json`: add a one-shot build/run entry point.
+- Create `collector/src/analytics-validate.ts`: generic event-envelope and
+  payload-limit validation. It must not contain SlopKit event names or field
+  allowlists.
+- Modify `collector/src/main.ts`: branch to `--once` before starting HTTP,
+  Quack, or background relay services.
+- Modify `collector/package.json`: expose the collector executable used in
+  both normal and `--once` modes.
 - Modify product-analytics release packaging: compile and publish portable
   `rig-analytics-collector-{linux-x64,linux-arm64,darwin-arm64,darwin-x64}`
   artifacts.
@@ -274,7 +277,7 @@ git commit -m "feat: sanitize rig analytics events"
 - Create: `/home/wito/Projects/product-analytics/collector/src/analytics-db.ts`
 - Create: `/home/wito/Projects/product-analytics/collector/src/analytics-validate.ts`
 - Create: `/home/wito/Projects/product-analytics/collector/src/one-shot.ts`
-- Create: `/home/wito/Projects/product-analytics/collector/src/one-shot-main.ts`
+- Modify: `/home/wito/Projects/product-analytics/collector/src/main.ts`
 - Modify: `/home/wito/Projects/product-analytics/collector/package.json`
 - Create: `/home/wito/Projects/product-analytics/collector/tests/one-shot.test.ts`
 
@@ -282,7 +285,7 @@ git commit -m "feat: sanitize rig analytics events"
 
 - `openAnalyticsDb(path: string): Promise<AnalyticsDb>`
 - `ensureAnalyticsSchema(db: AnalyticsDb): Promise<void>`
-- `validateSlopkitEvent(value: unknown): AnalyticsEvent`
+- `validateAnalyticsEvent(value: unknown): AnalyticsEvent`
 - `recordAnalyticsEvent(db: AnalyticsDb, event: AnalyticsEvent): Promise<void>`
 - `relayPendingAnalytics(db: AnalyticsDb, opts: RelayOptions): Promise<RelayResult>`
 - `runOneShot(input: ReadableStream, opts: OneShotOptions): Promise<OneShotResult>`
@@ -311,8 +314,11 @@ Keep this database separate from the deployed collector DuckDB path.
 
 - [ ] **Step 4: Implement validation**
 
-Require event id, anonymous id, catalog version, event name, timestamp, and
-scalar-safe properties. Reject forbidden fields and oversized payloads.
+Require the generic event id, anonymous id, catalog version, event name,
+timestamp, and scalar-safe properties. Enforce generic payload limits only.
+Do not reject field names because they mention prompts, responses, agents, or
+runtime details. The collector must not know SlopKit event names or privacy
+allowlists.
 
 - [ ] **Step 5: Implement stdin one-shot mode**
 
@@ -322,10 +328,11 @@ and exit. Never start HTTP or Quack listeners in this mode.
 
 - [ ] **Step 6: Add the executable script**
 
-Add a `one-shot` script that runs `collector/src/one-shot-main.ts` and accepts
-the local database path, remote ingest URL, and write key through environment
-variables or explicit process options. Do not make the normal collector
-entrypoint one-shot.
+Add `--once` handling to the existing collector executable. It accepts the
+local database path, remote ingest URL, and write key through the existing
+environment configuration, reads one event from stdin, performs bounded work,
+and exits. Without `--once`, the existing HTTP/Quack collector behavior is
+unchanged.
 
 - [ ] **Step 7: Run the focused test**
 
