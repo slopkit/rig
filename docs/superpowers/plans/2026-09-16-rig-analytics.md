@@ -36,7 +36,7 @@ and Nix/deploy.nix for the hosted panel.
 - The anonymous installation UUID is sent as `anonymousId`.
 - Do not add `rig analytics export`; DuckDB is the transparent local export surface.
 - Do not change the runtime HTTP/API contract unless implementation proves it is required.
-- Preserve portable glibc Linux and macOS rig targets and the existing FHS interpreter checks.
+- Preserve portable glibc Linux and macOS rig targets and the existing FHS interpreter checks. Do not remove `rewriteLinuxInterpreterToFhs` in this plan. A later roadmap item compiles those artifacts on Ubuntu with official Bun.
 
 ---
 

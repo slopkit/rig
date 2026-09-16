@@ -97,6 +97,16 @@ There is **no** stock kubelet “Firecracker module.” Integration options (pic
 - [ ] **AG-UI** façade for non-editor UIs (hub dashboard, Slack/Teams) — ACP remains the coding-agent streaming API.
 - [ ] A2A agent cards for cross-org agent delegation (not editor attach).
 
+## Portable binaries (deferred)
+
+`rig` and `rig-analytics-collector` are compiled on NixOS, then `rewriteLinuxInterpreterToFhs` patches leftover `/nix/store` `PT_INTERP` to `/lib64/ld-linux-x86-64.so.2` (or the aarch64 FHS loader). `install.sh` wraps that ELF on NixOS.
+
+Keep the rewrite until portable builds run on a non-Nix host (Ubuntu CI or container) with official Bun. Then drop the patcher for both binaries.
+
+- [ ] Compile published Linux/macOS artifacts with official Bun on Ubuntu (or equivalent), not NixOS.
+- [ ] Remove `rewriteLinuxInterpreterToFhs` from `rig` and the analytics collector once CI proves the ELF already requests the FHS loader.
+- [ ] Keep the NixOS `install.sh` wrap; that host still has no `/lib64/ld-linux`.
+
 ## Authoring UX
 
 - [ ] Thin TOML/YAML layer frontend that compiles to Nix modules.
