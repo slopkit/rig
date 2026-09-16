@@ -1,5 +1,5 @@
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import type { AnalyticsEvent } from "../src/lib/analytics-types.ts";
@@ -69,6 +69,25 @@ describe("recordAndDispatch", () => {
     );
   });
 
+  test("sets the default analytics database path", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rig-analytics-"));
+    temporaryDirectories.push(directory);
+    const envPath = join(directory, "db-path");
+    const collector = await fakeCollector(
+      `printf '%s' "$COLLECTOR_ANALYTICS_DB_PATH" > "$COLLECTOR_TEST_ENV"`,
+    );
+
+    await recordAndDispatch(event, {
+      collectorCommand: collector,
+      env: { COLLECTOR_TEST_ENV: envPath },
+    });
+
+    const dataHome = process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share");
+    expect(await readFile(envPath, "utf8")).toBe(
+      join(dataHome, "rig", "analytics.duckdb"),
+    );
+  });
+
   test("does not throw when the collector is missing or fails", async () => {
     await expect(
       recordAndDispatch(event, { collectorCommand: "/missing/collector" }),
@@ -81,7 +100,7 @@ describe("recordAndDispatch", () => {
   });
 
   test("kills a collector that exceeds the timeout", async () => {
-    const collector = await fakeCollector("sleep 10");
+    const collector = await fakeCollector("trap 'sleep 0.2; exit 0' TERM; sleep 10");
     const started = Date.now();
 
     await recordAndDispatch(event, {
@@ -89,6 +108,7 @@ describe("recordAndDispatch", () => {
       timeoutMs: 50,
     });
 
+    expect(Date.now() - started).toBeGreaterThanOrEqual(150);
     expect(Date.now() - started).toBeLessThan(2_000);
   });
 });

@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { dirname, join } from "node:path";
+import { homedir } from "node:os";
 import type { AnalyticsEvent } from "./analytics-types.ts";
 import { loadAnalyticsConfig } from "./analytics-config.ts";
 
@@ -18,6 +19,11 @@ export function collectorPath(
   return join(dirname(argv0), "rig-analytics-collector");
 }
 
+function defaultAnalyticsDbPath(): string {
+  const dataHome = process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share");
+  return join(dataHome, "rig", "analytics.duckdb");
+}
+
 export async function recordAndDispatch(
   event: AnalyticsEvent,
   opts: AnalyticsClientOptions = {},
@@ -28,7 +34,12 @@ export async function recordAndDispatch(
     const child = spawn(command, [], {
       detached: true,
       stdio: ["pipe", "ignore", "ignore"],
-      env: { ...process.env, ...opts.env },
+      env: {
+        ...process.env,
+        COLLECTOR_ANALYTICS_DB_PATH:
+          process.env.COLLECTOR_ANALYTICS_DB_PATH ?? defaultAnalyticsDbPath(),
+        ...opts.env,
+      },
     });
 
     await new Promise<void>((resolve) => {
@@ -45,7 +56,6 @@ export async function recordAndDispatch(
         } catch {
           child.kill("SIGTERM");
         }
-        finish();
       }, opts.timeoutMs ?? 1_000);
 
       child.once("error", finish);
