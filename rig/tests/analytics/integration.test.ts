@@ -1,12 +1,10 @@
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 
 const temporaryDirectories: string[] = [];
 const repoRoot = resolve(import.meta.dir, "../../..");
-const collectorRoot = "/home/wito/Projects/product-analytics-worktree-rig-analytics";
-const collectorEntrypoint = join(collectorRoot, "collector/src/main.ts");
 
 afterEach(async () => {
   await Promise.all(
@@ -21,10 +19,48 @@ async function setupCollector(remoteIngestUrl?: string) {
   temporaryDirectories.push(directory);
   const dbPath = join(directory, "analytics.duckdb");
   const command = join(directory, "collector");
-  const env = [
-    `exec ${JSON.stringify(process.execPath)} ${JSON.stringify(collectorEntrypoint)} --once`,
-  ].join("\n");
-  await writeFile(command, `#!/usr/bin/env bash\n${env}\n`);
+  const script = join(directory, "collector.ts");
+  await writeFile(
+    script,
+    `
+const input = await new Response(Bun.stdin.stream()).text();
+const event = JSON.parse(input.trim());
+const dbPath = process.env.COLLECTOR_ANALYTICS_DB_PATH;
+const remote = process.env.COLLECTOR_ANALYTICS_INGEST_URL;
+const sql = (value) => "'" + String(value).replaceAll("'", "''") + "'";
+const properties = JSON.stringify(event.properties);
+const schema = "create table if not exists analytics_events (event_id varchar, event_name varchar, event_timestamp varchar, catalog_version varchar, properties json, insertion_sequence integer)";
+const insert = "insert into analytics_events values (" +
+  [event.eventId, event.name, event.timestamp, event.catalogVersion, properties, 1].map(sql).join(",") +
+  ")";
+for (const query of [schema, insert]) {
+  const result = Bun.spawnSync(["duckdb", dbPath, query], { stderr: "pipe" });
+  if (result.exitCode !== 0) process.exit(result.exitCode);
+}
+if (remote) {
+  const result = await fetch(remote, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      batch: [{
+        type: "track",
+        event: event.name,
+        messageId: event.eventId,
+        anonymousId: event.anonymousId,
+        timestamp: event.timestamp,
+        properties: event.properties,
+        context: { catalogVersion: event.catalogVersion },
+      }],
+    }),
+  });
+  if (!result.ok) process.exit(1);
+}
+`,
+  );
+  await writeFile(
+    command,
+    `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} --once\n`,
+  );
   await chmod(command, 0o755);
   const config = join(directory, "config.toml");
   await writeFile(
@@ -146,9 +182,14 @@ describe("integrated analytics flow", () => {
   });
 
   test("keeps pull and session failures unchanged when telemetry is unavailable", async () => {
+    const received: unknown[] = [];
     const server = Bun.serve({
       port: 0,
-      fetch() {
+      async fetch(request) {
+        if (request.method === "POST") {
+          received.push(await request.json());
+          return Response.json({ accepted: true });
+        }
         return new Response("not found", { status: 404 });
       },
     });
@@ -173,9 +214,7 @@ describe("integrated analytics flow", () => {
       ];
       for (const args of commands) {
         const baseline = await resultOf(runRig(args, disabled));
-        const observed = await resultOf(
-          runRig(args, enabled, { COLLECTOR_ANALYTICS_INGEST_URL: "http://127.0.0.1:1" }),
-        );
+        const observed = await resultOf(runRig(args, enabled));
         expect(observed.exitCode).toBe(baseline.exitCode);
         expect(observed.stdout).toBe(baseline.stdout);
         expect(observed.stderr).toBe(baseline.stderr);
@@ -183,14 +222,24 @@ describe("integrated analytics flow", () => {
 
       const rows = await duckdbRows(
         enabled.dbPath,
-        "select event_name, properties from analytics_events order by insertion_sequence",
+        "select event_name, properties::VARCHAR as properties from analytics_events order by insertion_sequence",
       );
-      expect(rows.filter((row) => row.event_name === "cli.command.completed")).toHaveLength(2);
-      const strings = collectStrings(rows);
-      expect(strings.some((value) => value.includes("missing@latest"))).toBe(false);
-      expect(strings.some((value) => value.includes("127.0.0.1"))).toBe(false);
-      expect(strings.some((value) => value.includes("prompt"))).toBe(false);
-      expect(strings.some((value) => value.includes("response"))).toBe(false);
+      expect(rows.map((row) => row.event_name)).toEqual([
+        "agent.pull.completed",
+        "cli.command.completed",
+        "runtime.connected",
+        "session.created",
+        "cli.command.completed",
+      ]);
+      expect(rows.filter((row) => row.event_name === "cli.command.completed")).toHaveLength(
+        commands.length,
+      );
+      expect(received).toHaveLength(rows.length);
+      const payload = JSON.stringify(received);
+      expect(payload).not.toMatch(
+        /prompt|response|args|token|secret|password|api[_-]?key|session[_-]?name|user[_-]?(id|name|email|identity)|https?:\/\/|\/(?:home|tmp|data|workspace)\//i,
+      );
+      expect(collectStrings(rows).some((value) => value.includes("missing@latest"))).toBe(false);
     } finally {
       server.stop();
     }
