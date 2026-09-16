@@ -2,6 +2,7 @@ import { parseLayerRef } from "./registry.ts";
 import { isLocalRuntimeUrl } from "./runtime-client.ts";
 import {
   ANALYTICS_COMMAND_PATHS,
+  ANALYTICS_METRICS,
   type AnalyticsErrorCategory,
   type AnalyticsEvent,
   type AnalyticsProperties,
@@ -123,6 +124,8 @@ export function buildCommandCompleted(input: CommandLifecycleInput): AnalyticsEv
     cliVersion: input.cliVersion,
     os: input.os,
     arch: input.arch,
+    [ANALYTICS_METRICS.cliCommandCount]: 1,
+    [ANALYTICS_METRICS.cliDurationMs]: durationMs,
   };
   return createAnalyticsEventForBuilder(input.anonymousId, "cli.command.completed", {
     ...properties,

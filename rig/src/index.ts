@@ -22,6 +22,16 @@ import {
 } from "./lib/runtime-client.ts";
 import { envFirst } from "./lib/env.ts";
 import { parseCli } from "./lib/cli-args.ts";
+import {
+  loadAnalyticsInstallId,
+  recordPullEvent,
+  recordSessionCreatedEvent,
+  recordSessionStartedEvent,
+  recordRuntimeEvent,
+  withAnalyticsLifecycle,
+} from "./lib/analytics-lifecycle.ts";
+import { errorCategory } from "./lib/analytics-sanitize.ts";
+import { sanitizeAgentRef } from "./lib/analytics-sanitize.ts";
 
 const USAGE = `rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + runtime)
 
@@ -101,6 +111,8 @@ Runtime defaults (local): RIG_RUNTIME_URL=https://127.0.0.1:7443,
   rig runtime start writes $XDG_CONFIG_HOME/rig/runtime.json for local clients.
   session create starts a local runtime in the background if the runtime is local.
 `;
+
+const analyticsAnonymousId = loadAnalyticsInstallId();
 
 function pad(name: string, width = 16): string {
   return name.length >= width ? name : name + " ".repeat(width - name.length);
@@ -351,6 +363,7 @@ async function main(): Promise<void> {
       const cfg = loadKitConfig(configPath);
       const { isImagePullRef, pullImage } = await import("./lib/pull-image.ts");
       if (isImagePullRef(ref, cfg)) {
+        const pullStartedAt = Date.now();
         try {
           const { realizePulledImage } = await import("./lib/realize-image.ts");
           const { createLiveTransfer } = await import("./lib/transfer-live.ts");
@@ -376,12 +389,37 @@ async function main(): Promise<void> {
             db.close();
           }
           tui.finish();
+          const safeRef = sanitizeAgentRef(result.image);
+          if (safeRef) {
+            await recordPullEvent({
+              anonymousId: analyticsAnonymousId,
+              name: safeRef.name,
+              kind: result.card.kind,
+              tag: safeRef.tag,
+              result: "success",
+              bytes: result.card.sizeBytes,
+              errorCategory: "none",
+              durationMs: Math.max(1, Date.now() - pullStartedAt),
+            });
+          }
           console.log(
             result.storePath
               ? `pulled ${result.image} storePath=${result.storePath} cache=${result.cacheUrl}`
               : `pulled ${result.image} (no session root) cache=${result.cacheUrl}`,
           );
         } catch (e) {
+          const safeRef = sanitizeAgentRef(ref);
+          if (safeRef) {
+            await recordPullEvent({
+              anonymousId: analyticsAnonymousId,
+              name: safeRef.name,
+              kind: "agent",
+              tag: safeRef.tag,
+              result: "failure",
+              errorCategory: errorCategory(e),
+              durationMs: Math.max(1, Date.now() - pullStartedAt),
+            });
+          }
           die(e);
         }
         break;
@@ -596,7 +634,14 @@ async function main(): Promise<void> {
 }
 
 try {
-  await main();
+  await withAnalyticsLifecycle(
+    {
+      anonymousId: analyticsAnonymousId,
+      args: Bun.argv.slice(2),
+      cliVersion: process.env.RIG_VERSION ?? "dev",
+    },
+    main,
+  );
 } catch (e) {
   die(e);
 }
@@ -927,6 +972,7 @@ async function handleSessions(args: string[]): Promise<void> {
       } else if (persistent) {
         workdir = { kind: "persistent", name: persistent };
       }
+      const sessionStartedAt = Date.now();
       const created = await withRuntime(() =>
         client.createSession({
           agent: agentName,
@@ -937,6 +983,26 @@ async function handleSessions(args: string[]): Promise<void> {
           workdir,
         }),
       );
+      const safeRef = sanitizeAgentRef(values.agent);
+      if (safeRef) {
+        await recordRuntimeEvent({
+          anonymousId: analyticsAnonymousId,
+          runtimeCategory: client.baseUrl,
+          runtimeUrl: client.baseUrl,
+          runtimeVersion: "unknown",
+          backend: values.backend ?? "nix",
+        });
+        await recordSessionCreatedEvent({
+          anonymousId: analyticsAnonymousId,
+          agentName: safeRef.name,
+          agentTag: safeRef.tag,
+          backend: created.backend,
+          runtimeVersion: "unknown",
+          result: created.status === "failed" ? "failure" : "success",
+          errorCategory: created.status === "failed" ? "unknown" : "none",
+          launchDurationMs: Math.max(1, Date.now() - sessionStartedAt),
+        });
+      }
       const { createLiveTransfer } = await import("./lib/transfer-live.ts");
       const tui = createLiveTransfer();
       if (created.transfer) tui.update(created.transfer);
@@ -962,6 +1028,17 @@ async function handleSessions(args: string[]): Promise<void> {
       if (session.status === "failed") {
         console.error(`error: session failed: ${session.error ?? "unknown error"}`);
         process.exit(1);
+      }
+      if (safeRef) {
+        await recordSessionStartedEvent({
+          anonymousId: analyticsAnonymousId,
+          agentName: safeRef.name,
+          agentTag: safeRef.tag,
+          backend: session.backend,
+          runtimeVersion: "unknown",
+          result: "success",
+          startDurationMs: Math.max(1, Date.now() - sessionStartedAt),
+        });
       }
       const { formatSessionStarted } = await import("./lib/session-summary.ts");
       let login: string | undefined;
