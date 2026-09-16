@@ -107,4 +107,10 @@ describe("isNixPortableBinary", () => {
   test("treats a nix-portable path as portable without reading the file", () => {
     expect(isNixPortableBinary("/home/x/.local/share/rig/nix-portable")).toBe(true);
   });
+
+  test("reads the binary when no head is passed", () => {
+    const nix = Bun.which("nix");
+    expect(nix).toBeTruthy();
+    expect(isNixPortableBinary(nix!)).toBe(false);
+  });
 });
