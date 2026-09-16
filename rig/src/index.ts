@@ -97,7 +97,15 @@ Usage:
   rig runtime switch [name]    Switch the current runtime; no name opens a TUI picker
   rig runtime list              List saved runtimes (* = current)
   rig config analytics [on|off]
-                               Show or change anonymous telemetry
+                               Show or change anonymous telemetry (on by default);
+                               records sanitized command, pull, runtime, and
+                               session aggregates only — never prompts,
+                               responses, raw argv, URLs, tokens, paths, or
+                               environment variables. Local data is stored at
+                               $XDG_DATA_HOME/rig/analytics.duckdb
+                               (default ~/.local/share/rig/analytics.duckdb);
+                               inspect it with DuckDB. Dashboard:
+                               https://analytics.slopkit.dev
   rig update                   Download and run the latest install.sh
   rig version                  Print release version, build date, and commit
   rig --version | -V           Same as rig version
