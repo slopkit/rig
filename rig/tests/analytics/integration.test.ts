@@ -1,10 +1,19 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { existsSync } from "node:fs";
 import { afterEach, describe, expect, test } from "bun:test";
 
 const temporaryDirectories: string[] = [];
 const repoRoot = resolve(import.meta.dir, "../../..");
+const realCollector = (() => {
+  const configured = process.env.RIG_ANALYTICS_COLLECTOR;
+  if (configured && existsSync(configured)) return configured;
+  const onPath = Bun.which("rig-analytics-collector");
+  if (onPath) return onPath;
+  const besideRig = join(dirname(process.execPath), "rig-analytics-collector");
+  return existsSync(besideRig) ? besideRig : undefined;
+})();
 
 afterEach(async () => {
   await Promise.all(
@@ -31,7 +40,10 @@ const sql = (value) => "'" + String(value).replaceAll("'", "''") + "'";
 const properties = JSON.stringify(event.properties);
 const schema = "create table if not exists analytics_events (event_id varchar, event_name varchar, event_timestamp varchar, catalog_version varchar, properties json, insertion_sequence integer)";
 const insert = "insert into analytics_events values (" +
-  [event.eventId, event.name, event.timestamp, event.catalogVersion, properties, 1].map(sql).join(",") +
+  [event.eventId, event.name, event.timestamp, event.catalogVersion, properties]
+    .map(sql)
+    .concat("(select coalesce(max(insertion_sequence), 0) + 1 from analytics_events)")
+    .join(",") +
   ")";
 for (const query of [schema, insert]) {
   const result = Bun.spawnSync(["duckdb", dbPath, query], { stderr: "pipe" });
@@ -129,6 +141,42 @@ function collectStrings(value: unknown): string[] {
 }
 
 describe("integrated analytics flow", () => {
+  test.skipIf(!realCollector)(
+    "runs the bundled collector --once when available",
+    async () => {
+      const directory = await mkdtemp(join(tmpdir(), "rig-analytics-real-"));
+      temporaryDirectories.push(directory);
+      const dbPath = join(directory, "analytics.duckdb");
+      const event = {
+        eventId: "33333333-3333-4333-8333-333333333333",
+        anonymousId: "44444444-4444-4444-8444-444444444444",
+        name: "runtime.connected",
+        catalogVersion: "1.0.0",
+        timestamp: "2026-09-16T03:00:00.000Z",
+        properties: { runtimeCategory: "local", durationMs: 12 },
+      };
+      const child = Bun.spawn([realCollector!, "--once"], {
+        cwd: directory,
+        stdin: new Blob([`${JSON.stringify(event)}\n`]),
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          COLLECTOR_ANALYTICS_DB_PATH: dbPath,
+        },
+      });
+      expect(await child.exited).toBe(0);
+      const rows = await duckdbRows(
+        dbPath,
+        "select event_id, event_name, properties::VARCHAR as properties from analytics_events",
+      );
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.event_id).toBe(event.eventId);
+      expect(rows[0]?.event_name).toBe(event.name);
+      expect(JSON.parse(String(rows[0]?.properties))).toEqual(event.properties);
+    },
+  );
+
   test("stores one-shot events locally and forwards the same sanitized event", async () => {
     const received: unknown[] = [];
     const server = Bun.serve({
