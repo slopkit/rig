@@ -85,9 +85,19 @@ let
           agentModule = module;
         };
       };
+      layerRoots = lib.listToAttrs (map
+        (name: {
+          name = "layers-${name}-root";
+          value = engine.sessionRootLayer {
+            inherit layerModules;
+            inherit name;
+          };
+        })
+        (lib.attrNames layerModules));
     in
     lib.foldl' (acc: name: acc // mk name localAgents.${name}) { }
-      (lib.attrNames localAgents);
+      (lib.attrNames localAgents)
+    // layerRoots;
   mkAgentPackages = system:
     mkAgentPackagesForPkgs nixpkgs.legacyPackages.${system};
   crossTargets = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];

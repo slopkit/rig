@@ -143,6 +143,21 @@ describe("publishLayerImage session root", () => {
     expect(writes).toContain("layers/unslop@latest/flake.tar.gz");
   });
 
+  test("workspace flake exposes the layer root publish builds", () => {
+    const workspaceRoot = `${import.meta.dir}/../../..`;
+    const result = Bun.spawnSync([
+      "nix",
+      "--extra-experimental-features",
+      "nix-command flakes",
+      "eval",
+      "--raw",
+      `${workspaceRoot}#layers-shell-root.name`,
+    ], { stdout: "pipe", stderr: "pipe" });
+    expect(result.stderr.toString()).not.toContain("does not provide attribute");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString().trim()).toBe("kit-layer-shell-root");
+  });
+
   test("Nix can prefetch the generated single-root archive", async () => {
     const source = `${import.meta.dir}/../../../layers/unslop`;
     const archive = await archiveLayerFlake(source, "unslop");

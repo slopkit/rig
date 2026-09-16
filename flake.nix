@@ -33,6 +33,12 @@
             test "${toString (builtins.length workspace.rig.layers.git.packages)}" -gt 0
             touch "$out"
           '';
+          bundled-layer-root = pkgs.runCommand "rig-bundled-layer-root" {
+            root = workspace.packages.${system}.layers-shell-root;
+          } ''
+            test -x "$root/bin/bash"
+            touch "$out"
+          '';
           bundled-agent-compose = pkgs.runCommand "rig-bundled-agent-compose" { } ''
             test "${builtins.concatStringsSep "," catalog.agents.devops.compose}" = "base,secretGuard,git,gitlab,github"
             test "${builtins.concatStringsSep "," catalog.agents.deepwriter.compose}" = "base,secretGuard,shell,git,git-ssh,unslop,opencode,deepseek"

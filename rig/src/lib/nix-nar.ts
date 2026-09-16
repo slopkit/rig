@@ -47,7 +47,8 @@ export async function nixBuild(installable: string): Promise<string> {
     new Response(proc.stderr).text(),
   ]);
   if (code !== 0) {
-    throw new Error(`nix build ${installable} failed: ${stderr.trim()}`);
+    const detail = [stderr, stdout].map((s) => s.trim()).filter(Boolean).join("\n");
+    throw new Error(`nix build ${installable} failed: ${detail || `exit ${code}`}`);
   }
   const out = stdout.trim().split(/\s+/)[0];
   if (!out) throw new Error(`nix build ${installable} produced no output`);
