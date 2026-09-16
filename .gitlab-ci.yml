@@ -31,8 +31,9 @@ variables:
       fi
       unzip_bin="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; unzip')"
       patchelf_bin="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; patchelf')"
+      tar_bin="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; gnutar')"
       gcc_lib="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; stdenv.cc.cc.lib')/lib"
-      export PATH="$unzip_bin/bin:$patchelf_bin/bin:$PATH"
+      export PATH="$unzip_bin/bin:$patchelf_bin/bin:$tar_bin/bin:$PATH"
       export BUN_INSTALL="${BUN_INSTALL:-$HOME/.bun}"
       export PATH="$BUN_INSTALL/bin:$PATH"
       if bun --version 2>/dev/null | grep -qx '1.4.0'; then
