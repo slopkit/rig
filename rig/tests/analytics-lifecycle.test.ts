@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -119,5 +119,40 @@ describe("withAnalyticsLifecycle", () => {
 
     expect(events).toEqual(["cli.command.completed"]);
     expect(enabled).toBe(false);
+  });
+
+  test("records a completion when dispatch exits through process.exit", async () => {
+    const setup = await setupCollector();
+    const configHome = join(setup.directory, "config");
+    const dataHome = join(setup.directory, "data");
+    await mkdir(join(configHome, "rig"), { recursive: true });
+    await writeFile(
+      join(configHome, "rig", "config.toml"),
+      `[analytics]
+enabled = true
+collector_command = ${JSON.stringify(setup.collector)}
+`,
+    );
+
+    const proc = Bun.spawn(
+      ["bun", "run", join(import.meta.dir, "../src/index.ts"), "inspect"],
+      {
+        env: {
+          ...process.env,
+          XDG_CONFIG_HOME: configHome,
+          XDG_DATA_HOME: dataHome,
+          RIG_ANALYTICS_TEST_INPUT: setup.input,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const exitCode = await proc.exited;
+
+    expect(exitCode).toBe(1);
+    const event = JSON.parse(await readFile(setup.input, "utf8"));
+    expect(event.name).toBe("cli.command.completed");
+    expect(event.properties.command).toBe("inspect");
+    expect(event.properties.exitCode).toBe(1);
   });
 });

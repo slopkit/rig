@@ -186,6 +186,7 @@ export type RuntimeConnectedInput = {
   runtimeUrl?: string;
   runtimeVersion: string;
   backend?: string;
+  durationMs?: number;
 };
 
 const ANALYTICS_UUID_RE =
@@ -396,6 +397,11 @@ export function buildRuntimeConnected(
   };
   if (input.backend != null) {
     properties.backend = input.backend;
+  }
+  if (input.durationMs != null) {
+    const durationMs = nonNegativeInt(input.durationMs, "durationMs");
+    properties.durationMs = durationMs;
+    properties[ANALYTICS_METRICS.runtimeRequestDurationMs] = durationMs;
   }
   return createAnalyticsEventForBuilder(input.anonymousId, "runtime.connected", properties);
 }
