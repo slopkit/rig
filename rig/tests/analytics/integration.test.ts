@@ -1,7 +1,7 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { existsSync } from "node:fs";
 import { afterEach, describe, expect, test } from "bun:test";
 
 const temporaryDirectories: string[] = [];
@@ -11,8 +11,33 @@ const realCollector = (() => {
   if (configured && existsSync(configured)) return configured;
   const onPath = Bun.which("rig-analytics-collector");
   if (onPath) return onPath;
-  const besideRig = join(dirname(process.execPath), "rig-analytics-collector");
-  return existsSync(besideRig) ? besideRig : undefined;
+  const isExecutable = (path: string) => {
+    try {
+      return (statSync(path).mode & 0o111) !== 0;
+    } catch {
+      return false;
+    }
+  };
+  const dist = join(repoRoot, "dist");
+  if (!existsSync(dist)) return undefined;
+  const collectorFiles = readdirSync(dist)
+    .filter(
+      (name) =>
+        name.startsWith("rig-analytics-collector") &&
+        !name.endsWith(".runtime") &&
+        !name.endsWith(".tar.gz"),
+    )
+    .map((name) => join(dist, name))
+    .filter(isExecutable);
+  const compiledRigDirs = readdirSync(dist)
+    .filter((name) => name.startsWith("rig-") && !name.startsWith("rig-analytics-collector"))
+    .map((name) => join(dist, name))
+    .filter(isExecutable)
+    .map(dirname);
+  const besideCompiledRig = compiledRigDirs.flatMap((directory) =>
+    collectorFiles.filter((path) => dirname(path) === directory),
+  );
+  return besideCompiledRig[0] ?? collectorFiles[0];
 })();
 
 afterEach(async () => {
