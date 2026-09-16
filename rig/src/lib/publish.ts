@@ -86,6 +86,23 @@ export type LayerFlakeArchive = {
   fileName: string;
 };
 
+/** SRI lock from flake prefetch (`hash`) or path-info (array or CppNix 2.19+ map). */
+export function lockHashFromNixJson(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  if (Array.isArray(value)) return lockHashFromNixJson(value[0]);
+  const rec = value as Record<string, unknown>;
+  for (const key of ["hash", "narHash"] as const) {
+    const found = rec[key];
+    if (typeof found === "string" && found.startsWith("sha256-")) return found;
+  }
+  for (const nested of Object.values(rec)) {
+    if (!nested || typeof nested !== "object") continue;
+    const found = lockHashFromNixJson(nested);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 /**
  * Make the source tree consumable as a standalone flake.  In particular, do
  * not silently publish a layer which only works because it imports the
@@ -139,16 +156,19 @@ export async function archiveLayerFlake(sourceDir: string, name: string): Promis
     }
     const bytes = new Uint8Array(readFileSync(archive));
     const nix = await resolveNix();
-    const locked = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes flake archive --json ${`path:${resolve(sourceDir)}`}`
+    const source = resolve(sourceDir);
+    const locked = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes flake prefetch --json ${`path:${source}`}`
       .quiet().nothrow();
     if (locked.exitCode !== 0) {
       throw new Error(`could not lock layer '${name}': ${locked.stderr.toString().trim()}`);
     }
-    const metadata = JSON.parse(locked.stdout.toString()) as { path?: string };
-    if (!metadata.path) throw new Error(`could not lock layer '${name}': Nix returned no store path`);
-    const info = await $`${nix} path-info --json ${metadata.path}`.quiet().nothrow();
-    if (info.exitCode !== 0) throw new Error(`could not lock layer '${name}': Nix returned no path metadata`);
-    const narHash = (JSON.parse(info.stdout.toString()) as Array<{ narHash?: string }>)[0]?.narHash;
+    let narHash = lockHashFromNixJson(JSON.parse(locked.stdout.toString() || "null"));
+    if (!narHash) {
+      const hashed = await $`${nix} --extra-experimental-features nix-command hash path ${source}`
+        .quiet().nothrow();
+      const printed = hashed.stdout.toString().trim();
+      if (hashed.exitCode === 0 && printed.startsWith("sha256-")) narHash = printed;
+    }
     if (!narHash) throw new Error(`could not lock layer '${name}': Nix returned no narHash`);
     return { bytes, narHash, fileName: "flake.tar.gz" };
   } finally {

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { S3Client } from "bun";
 import { rmSync, writeFileSync } from "node:fs";
 import { emptyCatalog } from "../../src/lib/card.ts";
-import { archiveLayerFlake, publishLayerImage, samePublishedStore, agentPublishPullUnits } from "../../src/lib/publish.ts";
+import { archiveLayerFlake, lockHashFromNixJson, publishLayerImage, samePublishedStore, agentPublishPullUnits } from "../../src/lib/publish.ts";
 import { flakeInstallable } from "../../src/lib/nix-system.ts";
 import type { NixLayer } from "../../src/lib/nix-eval.ts";
 
@@ -38,6 +38,29 @@ function fakeS3(writes?: string[]): S3Client {
     }),
   } as unknown as S3Client;
 }
+
+describe("lockHashFromNixJson", () => {
+  const sri = "sha256-uov72Np3c8QKYOy51N9SsgdVUt6namRtYx32Pf2RWAs=";
+
+  test("reads flake prefetch hash", () => {
+    expect(lockHashFromNixJson({ hash: sri, storePath: "/nix/store/x-source" })).toBe(sri);
+  });
+
+  test("reads Lix / Nix 2.18 path-info array", () => {
+    expect(lockHashFromNixJson([{ path: "/nix/store/x-source", narHash: sri }])).toBe(sri);
+  });
+
+  test("reads CppNix 2.19+ path-info map", () => {
+    expect(lockHashFromNixJson({
+      "/nix/store/x-source": { narHash: sri, narSize: 3240 },
+    })).toBe(sri);
+  });
+
+  test("returns undefined when the lock hash is missing", () => {
+    expect(lockHashFromNixJson({ path: "/nix/store/x-source", inputs: {} })).toBeUndefined();
+    expect(lockHashFromNixJson([{}])).toBeUndefined();
+  });
+});
 
 describe("samePublishedStore", () => {
   test("matches equal storePath and empty package-less cards", () => {
