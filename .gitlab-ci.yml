@@ -236,6 +236,8 @@ publish-images:
     - nix
     - discworld
   stage: package
+  # Chromium layer root is a ~1h Nix build; the rest of --all follows.
+  timeout: 4h
   script:
     - |
       set -euo pipefail

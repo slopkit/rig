@@ -1,4 +1,15 @@
-import { cpSync, existsSync, mkdtempSync, readFileSync, mkdirSync, rmSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { S3Client } from "bun";
@@ -139,6 +150,33 @@ export async function validateLayerFlake(sourceDir: string, name: string): Promi
   }
 }
 
+/** Nix-style 0555 trees and leftover tmp must not fail a finished archive. */
+export function removePublishStaging(path: string): void {
+  try {
+    if (!existsSync(path)) return;
+    chmodTreeWritable(path);
+    rmSync(path, { recursive: true, force: true });
+  } catch {
+    /* leftover staging must not fail publish */
+  }
+}
+
+function chmodTreeWritable(path: string): void {
+  try {
+    chmodSync(path, 0o755);
+  } catch {
+    return;
+  }
+  try {
+    if (!lstatSync(path).isDirectory()) return;
+  } catch {
+    return;
+  }
+  for (const name of readdirSync(path)) {
+    chmodTreeWritable(join(path, name));
+  }
+}
+
 /** Create a deterministic gzip archive and its content lock. */
 export async function archiveLayerFlake(sourceDir: string, name: string): Promise<LayerFlakeArchive> {
   await validateLayerFlake(sourceDir, name);
@@ -172,7 +210,7 @@ export async function archiveLayerFlake(sourceDir: string, name: string): Promis
     if (!narHash) throw new Error(`could not lock layer '${name}': Nix returned no narHash`);
     return { bytes, narHash, fileName: "flake.tar.gz" };
   } finally {
-    rmSync(staging, { recursive: true, force: true });
+    removePublishStaging(staging);
   }
 }
 

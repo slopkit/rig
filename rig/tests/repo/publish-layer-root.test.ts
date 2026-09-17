@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import type { S3Client } from "bun";
-import { rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { emptyCatalog } from "../../src/lib/card.ts";
-import { archiveLayerFlake, lockHashFromNixJson, publishLayerImage, samePublishedStore, agentPublishPullUnits } from "../../src/lib/publish.ts";
+import { archiveLayerFlake, lockHashFromNixJson, publishLayerImage, removePublishStaging, samePublishedStore, agentPublishPullUnits } from "../../src/lib/publish.ts";
 import { flakeInstallable } from "../../src/lib/nix-system.ts";
 import type { NixLayer } from "../../src/lib/nix-eval.ts";
 
@@ -175,6 +177,14 @@ describe("publishLayerImage session root", () => {
     } finally {
       rmSync(path, { force: true });
     }
+  });
+
+  test("removePublishStaging deletes a read-only tree", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rig-ro-stage-"));
+    writeFileSync(join(dir, "x"), "x");
+    chmodSync(dir, 0o555);
+    removePublishStaging(dir);
+    expect(existsSync(dir)).toBe(false);
   });
 
   test("still builds a root when the layer has packages", async () => {
