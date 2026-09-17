@@ -4,6 +4,9 @@ import { homedir } from "node:os";
 import type { AnalyticsEvent } from "./analytics-types.ts";
 import { loadAnalyticsConfig } from "./analytics-config.ts";
 
+export const DEFAULT_ANALYTICS_INGEST_URL =
+  "https://analytics.slopkit.dev/v1/batch";
+
 export type AnalyticsClientOptions = {
   collectorCommand?: string;
   argv0?: string;
@@ -29,17 +32,28 @@ export async function recordAndDispatch(
   opts: AnalyticsClientOptions = {},
 ): Promise<void> {
   try {
-    const configured = opts.collectorCommand ?? loadAnalyticsConfig().collectorCommand;
+    const config = loadAnalyticsConfig();
+    const configured = opts.collectorCommand ?? config.collectorCommand;
     const command = collectorPath(opts.argv0, configured);
-    const child = spawn(command, [], {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      COLLECTOR_ANALYTICS_DB_PATH:
+        process.env.COLLECTOR_ANALYTICS_DB_PATH ?? defaultAnalyticsDbPath(),
+      COLLECTOR_ANALYTICS_INGEST_URL:
+        process.env.COLLECTOR_ANALYTICS_INGEST_URL ??
+        config.ingestUrl ??
+        DEFAULT_ANALYTICS_INGEST_URL,
+      ...(process.env.COLLECTOR_ANALYTICS_WRITE_KEY
+        ? { COLLECTOR_ANALYTICS_WRITE_KEY: process.env.COLLECTOR_ANALYTICS_WRITE_KEY }
+        : config.writeKey
+          ? { COLLECTOR_ANALYTICS_WRITE_KEY: config.writeKey }
+          : {}),
+      ...opts.env,
+    };
+    const child = spawn(command, ["--once"], {
       detached: true,
       stdio: ["pipe", "ignore", "ignore"],
-      env: {
-        ...process.env,
-        COLLECTOR_ANALYTICS_DB_PATH:
-          process.env.COLLECTOR_ANALYTICS_DB_PATH ?? defaultAnalyticsDbPath(),
-        ...opts.env,
-      },
+      env,
     });
 
     await new Promise<void>((resolve) => {

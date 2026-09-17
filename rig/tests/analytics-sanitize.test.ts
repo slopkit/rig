@@ -480,10 +480,48 @@ describe("analytics contract validation", () => {
     const event = buildRuntimeConnected({
       anonymousId: ANONYMOUS_ID,
       runtimeCategory: "operator secret",
-      runtimeVersion: "0.4.19",
+      runtimeVersion: "operator secret",
+      backend: "operator secret",
     });
     expect(event.properties.runtimeCategory).toBe("unknown");
+    expect(event.properties.runtimeVersion).toBe("unknown");
+    expect(event.properties.backend).toBe("unknown");
     expect(JSON.stringify(event)).not.toContain("operator secret");
+  });
+
+  test("session builders normalize arbitrary backend, status, and version strings", () => {
+    const created = buildSessionCreated({
+      anonymousId: ANONYMOUS_ID,
+      agentName: "deepwriter",
+      agentTag: "latest",
+      backend: "private-backend",
+      runtimeVersion: "private runtime build",
+      result: "failure",
+      errorCategory: "unknown",
+      launchDurationMs: 1,
+    });
+    const completed = buildSessionCompleted({
+      anonymousId: ANONYMOUS_ID,
+      agentName: "deepwriter",
+      agentTag: "latest",
+      backend: "private-backend",
+      runtimeVersion: "private runtime build",
+      runtimeLocation: "local",
+      status: "private-status",
+      runDurationMs: 1,
+      promptCount: 0,
+      responseCount: 0,
+      promptToFirstResponseDurationMs: 0,
+      responseDurationMs: 0,
+      idleDurationMs: 0,
+    });
+
+    expect(created.properties.backend).toBe("unknown");
+    expect(created.properties.runtimeVersion).toBe("unknown");
+    expect(completed.properties.backend).toBe("unknown");
+    expect(completed.properties.runtimeVersion).toBe("unknown");
+    expect(completed.properties.status).toBe("unknown");
+    expect(JSON.stringify({ created, completed })).not.toContain("private");
   });
 });
 

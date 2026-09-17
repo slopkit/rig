@@ -25,9 +25,21 @@ describe("analytics config", () => {
   test("parses the collector command override", () => {
     expect(
       parseAnalyticsConfig(
-        '[analytics]\nenabled = false\ncollector_command = "fake-collector"\n',
+        [
+          "[analytics]",
+          "enabled = false",
+          'collector_command = "fake-collector"',
+          'ingest_url = "https://analytics.example.test/v1/batch"',
+          'write_key = "configured-key"',
+          "",
+        ].join("\n"),
       ),
-    ).toEqual({ enabled: false, collectorCommand: "fake-collector" });
+    ).toEqual({
+      enabled: false,
+      collectorCommand: "fake-collector",
+      ingestUrl: "https://analytics.example.test/v1/batch",
+      writeKey: "configured-key",
+    });
   });
 
   test("on and off round-trip while preserving registry config", () => {
@@ -59,6 +71,30 @@ describe("analytics config", () => {
 
     setAnalyticsEnabled(path, true);
     expect(loadAnalyticsConfig(path).enabled).toBe(true);
+  });
+
+  test("replaces only analytics when a later TOML section follows it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rig-analytics-"));
+    const path = join(dir, "config.toml");
+    writeFileSync(
+      path,
+      [
+        "[analytics]",
+        "enabled = true",
+        'collector_command = "fake-collector"',
+        "",
+        "[repositories]",
+        'primary = "https://repo.example"',
+        "",
+      ].join("\n"),
+    );
+
+    setAnalyticsEnabled(path, false);
+
+    const updated = readFileSync(path, "utf8");
+    expect(updated).toContain("[repositories]");
+    expect(updated).toContain('primary = "https://repo.example"');
+    expect(parseAnalyticsConfig(updated).enabled).toBe(false);
   });
 
   test("config command reads and changes the user-global setting", async () => {

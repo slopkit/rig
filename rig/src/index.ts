@@ -26,7 +26,6 @@ import {
   loadAnalyticsInstallId,
   recordPullEvent,
   recordSessionCreatedEvent,
-  recordSessionCompletedEvent,
   recordSessionStartedEvent,
   recordRuntimeEvent,
   withAnalyticsLifecycle,
@@ -978,22 +977,6 @@ async function handleSessions(args: string[]): Promise<void> {
             errorCategory: errorCategory(e),
             launchDurationMs: Math.max(1, Date.now() - sessionAnalyticsStartedAt),
           });
-        } else {
-          await recordSessionCompletedEvent({
-            anonymousId: analyticsAnonymousId,
-            agentName: sessionAnalyticsRef.name,
-            agentTag: sessionAnalyticsRef.tag,
-            backend: values.backend ?? "nix",
-            runtimeVersion: "unknown",
-            runtimeLocation: client.baseUrl,
-            status: "failed",
-            runDurationMs: Math.max(1, Date.now() - sessionAnalyticsStartedAt),
-            promptCount: 0,
-            responseCount: 0,
-            promptToFirstResponseDurationMs: 0,
-            responseDurationMs: 0,
-            idleDurationMs: 0,
-          });
         }
       }
       const msg = e instanceof Error ? e.message : String(e);
@@ -1132,23 +1115,6 @@ async function handleSessions(args: string[]): Promise<void> {
           )
         : created;
       tui.finish(session.transfer);
-      if (safeRef) {
-        await recordSessionCompletedEvent({
-          anonymousId: analyticsAnonymousId,
-          agentName: safeRef.name,
-          agentTag: safeRef.tag,
-          backend: session.backend,
-          runtimeVersion: "unknown",
-          runtimeLocation: client.baseUrl,
-          status: session.status,
-          runDurationMs: Math.max(1, Date.now() - sessionAnalyticsStartedAt),
-          promptCount: 0,
-          responseCount: 0,
-          promptToFirstResponseDurationMs: 0,
-          responseDurationMs: 0,
-          idleDurationMs: 0,
-        });
-      }
       if (session.status === "failed") {
         console.error(`error: session failed: ${session.error ?? "unknown error"}`);
         process.exit(1);

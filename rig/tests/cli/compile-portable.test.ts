@@ -48,6 +48,23 @@ describe("compiled rig portability", () => {
     }
   });
 
+  test("defaults collector downloads to the versioned rig package", () => {
+    const original = process.env.RIG_ANALYTICS_COLLECTOR_URL;
+    delete process.env.RIG_ANALYTICS_COLLECTOR_URL;
+    try {
+      const version = readFileSync(join(ROOT, "VERSION"), "utf8").trim();
+      expect(analyticsCollectorDownloadUrl("linux-x64")).toBe(
+        `https://gitlab.techtailors.net/api/v4/projects/slopkit%2Frig/packages/generic/rig/${version}/rig-analytics-collector-linux-x64`,
+      );
+      expect(analyticsCollectorRuntimeDownloadUrl("linux-x64")).toBe(
+        `https://gitlab.techtailors.net/api/v4/projects/slopkit%2Frig/packages/generic/rig/${version}/rig-analytics-collector-linux-x64.runtime.tar.gz`,
+      );
+    } finally {
+      if (original === undefined) delete process.env.RIG_ANALYTICS_COLLECTOR_URL;
+      else process.env.RIG_ANALYTICS_COLLECTOR_URL = original;
+    }
+  });
+
   test("validates collector magic and FHS interpreter for every target", () => {
     for (const target of ["linux-x64", "linux-arm64"] as const) {
       const fixture = join(tmpdir(), `${analyticsCollectorArtifactName(target)}-${Date.now()}`);

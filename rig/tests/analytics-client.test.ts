@@ -6,8 +6,11 @@ import type { AnalyticsEvent } from "../src/lib/analytics-types.ts";
 import { collectorPath, recordAndDispatch } from "../src/lib/analytics-client.ts";
 
 const temporaryDirectories: string[] = [];
+const originalUserConfig = process.env.RIG_USER_CONFIG;
 
 afterEach(async () => {
+  if (originalUserConfig === undefined) delete process.env.RIG_USER_CONFIG;
+  else process.env.RIG_USER_CONFIG = originalUserConfig;
   await Promise.all(
     temporaryDirectories.splice(0).map((directory) =>
       rm(directory, { recursive: true, force: true }),
@@ -48,13 +51,15 @@ describe("recordAndDispatch", () => {
     const directory = await mkdtemp(join(tmpdir(), "rig-analytics-"));
     temporaryDirectories.push(directory);
     const inputPath = join(directory, "input");
+    const argvPath = join(directory, "argv");
     const collector = await fakeCollector(
-      `cat > "$COLLECTOR_TEST_INPUT"\nprintf '%s' "$COLLECTOR_ANALYTICS_INGEST_URL" > "$COLLECTOR_TEST_ENV"`,
+      `printf '%s' "$*" > "$COLLECTOR_TEST_ARGV"\ncat > "$COLLECTOR_TEST_INPUT"\nprintf '%s' "$COLLECTOR_ANALYTICS_INGEST_URL" > "$COLLECTOR_TEST_ENV"`,
     );
 
     await recordAndDispatch(event, {
       collectorCommand: collector,
       env: {
+        COLLECTOR_TEST_ARGV: argvPath,
         COLLECTOR_TEST_INPUT: inputPath,
         COLLECTOR_TEST_ENV: join(directory, "env"),
         COLLECTOR_ANALYTICS_INGEST_URL: "https://analytics.example.test/ingest",
@@ -64,8 +69,56 @@ describe("recordAndDispatch", () => {
     });
 
     expect(JSON.parse(await readFile(inputPath, "utf8"))).toEqual(event);
+    expect(await readFile(argvPath, "utf8")).toBe("--once");
     expect(await readFile(join(directory, "env"), "utf8")).toBe(
       "https://analytics.example.test/ingest",
+    );
+  });
+
+  test("uses the default ingest endpoint without inventing a write key", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rig-analytics-"));
+    temporaryDirectories.push(directory);
+    const envPath = join(directory, "env");
+    const collector = await fakeCollector(
+      `printf '%s|%s' "$COLLECTOR_ANALYTICS_INGEST_URL" "\${COLLECTOR_ANALYTICS_WRITE_KEY-unset}" > "$COLLECTOR_TEST_ENV"`,
+    );
+
+    await recordAndDispatch(event, {
+      collectorCommand: collector,
+      env: { COLLECTOR_TEST_ENV: envPath },
+    });
+
+    expect(await readFile(envPath, "utf8")).toBe(
+      "https://analytics.slopkit.dev/v1/batch|unset",
+    );
+  });
+
+  test("passes optional ingest endpoint and write key from config", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rig-analytics-"));
+    temporaryDirectories.push(directory);
+    const envPath = join(directory, "env");
+    const collector = await fakeCollector(
+      `printf '%s|%s' "$COLLECTOR_ANALYTICS_INGEST_URL" "$COLLECTOR_ANALYTICS_WRITE_KEY" > "$COLLECTOR_TEST_ENV"`,
+    );
+    const configPath = join(directory, "config.toml");
+    await writeFile(
+      configPath,
+      [
+        "[analytics]",
+        `collector_command = ${JSON.stringify(collector)}`,
+        'ingest_url = "https://analytics.example.test/v1/batch"',
+        'write_key = "configured-key"',
+        "",
+      ].join("\n"),
+    );
+    process.env.RIG_USER_CONFIG = configPath;
+
+    await recordAndDispatch(event, {
+      env: { COLLECTOR_TEST_ENV: envPath },
+    });
+
+    expect(await readFile(envPath, "utf8")).toBe(
+      "https://analytics.example.test/v1/batch|configured-key",
     );
   });
 

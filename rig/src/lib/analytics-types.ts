@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import {
   sanitizeAgentRef,
+  sanitizeBackend,
   sanitizeRuntimeLocation,
   sanitizeRuntimeUrl,
+  sanitizeSessionStatus,
+  sanitizeVersion,
 } from "./analytics-sanitize.ts";
 
 export const ANALYTICS_CATALOG_VERSION = "1.0.0";
@@ -268,7 +271,7 @@ export function buildCliCommandCompleted(
     command: normalizeCommandPath(input.command),
     exitCode: input.exitCode,
     durationMs,
-    cliVersion: input.cliVersion,
+    cliVersion: sanitizeVersion(input.cliVersion),
     os: input.os,
     arch: input.arch,
     [ANALYTICS_METRICS.cliCommandCount]: 1,
@@ -312,8 +315,8 @@ export function buildSessionCreated(input: SessionCreatedInput): AnalyticsEvent 
   return createAnalyticsEventForBuilder(input.anonymousId, "session.created", {
     agentName: ref.name,
     agentTag: ref.tag,
-    backend: input.backend,
-    runtimeVersion: input.runtimeVersion,
+    backend: sanitizeBackend(input.backend),
+    runtimeVersion: sanitizeVersion(input.runtimeVersion),
     result: input.result,
     errorCategory: input.errorCategory,
     launchDurationMs,
@@ -332,8 +335,8 @@ export function buildSessionStarted(input: SessionStartedInput): AnalyticsEvent 
   return createAnalyticsEventForBuilder(input.anonymousId, "session.started", {
     agentName: ref.name,
     agentTag: ref.tag,
-    backend: input.backend,
-    runtimeVersion: input.runtimeVersion,
+    backend: sanitizeBackend(input.backend),
+    runtimeVersion: sanitizeVersion(input.runtimeVersion),
     result: input.result,
     startDurationMs,
     [ANALYTICS_METRICS.sessionCount]: 1,
@@ -363,10 +366,10 @@ export function buildSessionCompleted(
   return createAnalyticsEventForBuilder(input.anonymousId, "session.completed", {
     agentName: ref.name,
     agentTag: ref.tag,
-    backend: input.backend,
-    runtimeVersion: input.runtimeVersion,
+    backend: sanitizeBackend(input.backend),
+    runtimeVersion: sanitizeVersion(input.runtimeVersion),
     runtimeLocation: sanitizeRuntimeLocation(input.runtimeLocation),
-    status: input.status,
+    status: sanitizeSessionStatus(input.status),
     runDurationMs,
     promptCount,
     responseCount,
@@ -393,10 +396,10 @@ export function buildRuntimeConnected(
     sanitizeRuntimeLocation(input.runtimeCategory);
   const properties: AnalyticsProperties = {
     runtimeCategory,
-    runtimeVersion: input.runtimeVersion,
+    runtimeVersion: sanitizeVersion(input.runtimeVersion),
   };
   if (input.backend != null) {
-    properties.backend = input.backend;
+    properties.backend = sanitizeBackend(input.backend);
   }
   if (input.durationMs != null) {
     const durationMs = nonNegativeInt(input.durationMs, "durationMs");

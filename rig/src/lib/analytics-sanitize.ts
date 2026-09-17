@@ -90,6 +90,41 @@ export function sanitizeRuntimeLocation(value: string | undefined): SanitizedRun
   return value === "local" || value === "remote" || value === "hosted" ? value : "unknown";
 }
 
+export type SanitizedBackend = "nix" | "firecracker" | "unknown";
+
+export function sanitizeBackend(value: string | undefined): SanitizedBackend {
+  return value === "nix" || value === "firecracker" ? value : "unknown";
+}
+
+export type SanitizedSessionStatus =
+  | "creating"
+  | "running"
+  | "idle"
+  | "suspended"
+  | "stopped"
+  | "failed"
+  | "unknown";
+
+export function sanitizeSessionStatus(
+  value: string | undefined,
+): SanitizedSessionStatus {
+  return value === "creating" ||
+    value === "running" ||
+    value === "idle" ||
+    value === "suspended" ||
+    value === "stopped" ||
+    value === "failed"
+    ? value
+    : "unknown";
+}
+
+const SAFE_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+export function sanitizeVersion(value: string | undefined): string {
+  if (value === "dev" || value === "unknown") return value;
+  return value && value.length <= 64 && SAFE_VERSION.test(value) ? value : "unknown";
+}
+
 export function errorCategory(error: unknown): AnalyticsErrorCategory {
   if (error == null) return "unknown";
   if (typeof error === "object" && error !== null) {
@@ -121,7 +156,7 @@ export function buildCommandCompleted(input: CommandLifecycleInput): AnalyticsEv
     command: sanitizeCommand(input.args),
     exitCode: input.exitCode,
     durationMs,
-    cliVersion: input.cliVersion,
+    cliVersion: sanitizeVersion(input.cliVersion),
     os: input.os,
     arch: input.arch,
     [ANALYTICS_METRICS.cliCommandCount]: 1,

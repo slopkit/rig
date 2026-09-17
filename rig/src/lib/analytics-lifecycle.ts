@@ -46,6 +46,16 @@ export function loadAnalyticsInstallId(path = analyticsInstallIdPath()): string 
   try {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, `${value}\n`, { mode: 0o600 });
+    console.error("rig: anonymous telemetry is enabled by default.");
+    console.error(
+      "Collected: anonymous installation ID; sanitized command path; agent name, tag, and kind; runtime and CLI versions; OS and architecture; backend; timestamps; fixed results and error categories; byte counts; aggregate timings and counts; local or remote runtime.",
+    );
+    console.error(
+      "Never collected: prompts or responses; source code or file contents; paths; raw arguments; environment variables; tokens or secrets; session names; registry credentials; user identity.",
+    );
+    console.error(
+      "Disable with `rig config analytics off`. Inspect local records in $XDG_DATA_HOME/rig/analytics.duckdb.",
+    );
   } catch {
     // A read-only data directory must not prevent rig from running.
   }

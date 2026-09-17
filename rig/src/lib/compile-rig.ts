@@ -160,10 +160,20 @@ export function validateAnalyticsCollectorArtifact(
   }
 }
 
+function analyticsCollectorPackageBaseUrl(): string {
+  const host = process.env.RIG_GITLAB_HOST ?? "gitlab.techtailors.net";
+  const project = process.env.RIG_GITLAB_PROJECT ?? "slopkit%2Frig";
+  const version =
+    process.env.RIG_RELEASE_VERSION ??
+    process.env.RIG_VERSION ??
+    resolveBuildInfo(join(import.meta.dir, "../../..")).version;
+  return `https://${host}/api/v4/projects/${project}/packages/generic/rig/${version}`;
+}
+
 export function analyticsCollectorDownloadUrl(
   id: RigCompileId,
   baseUrl = process.env.RIG_ANALYTICS_COLLECTOR_URL ??
-    "https://analytics.slopkit.dev/artifacts",
+    analyticsCollectorPackageBaseUrl(),
 ): string {
   return `${baseUrl.replace(/\/$/, "")}/${analyticsCollectorArtifactName(id)}`;
 }
@@ -171,7 +181,7 @@ export function analyticsCollectorDownloadUrl(
 export function analyticsCollectorRuntimeDownloadUrl(
   id: RigCompileId,
   baseUrl = process.env.RIG_ANALYTICS_COLLECTOR_URL ??
-    "https://analytics.slopkit.dev/artifacts",
+    analyticsCollectorPackageBaseUrl(),
 ): string {
   return `${baseUrl.replace(/\/$/, "")}/${analyticsCollectorRuntimeName(id)}.tar.gz`;
 }

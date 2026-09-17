@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  loadAnalyticsInstallId,
   withAnalyticsLifecycle,
   type AnalyticsLifecycleContext,
 } from "../src/lib/analytics-lifecycle.ts";
@@ -154,5 +155,28 @@ collector_command = ${JSON.stringify(setup.collector)}
     expect(event.name).toBe("cli.command.completed");
     expect(event.properties.command).toBe("inspect");
     expect(event.properties.exitCode).toBe(1);
+  });
+});
+
+describe("analytics first-run notice", () => {
+  test("prints collected and excluded fields only when creating the install id", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rig-analytics-notice-"));
+    temporaryDirectories.push(directory);
+    const path = join(directory, "analytics-install-id");
+    const output: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => output.push(args.join(" "));
+    try {
+      const first = loadAnalyticsInstallId(path);
+      expect(loadAnalyticsInstallId(path)).toBe(first);
+    } finally {
+      console.error = originalError;
+    }
+
+    expect(output.join("\n")).toContain("Collected:");
+    expect(output.join("\n")).toContain("anonymous installation ID");
+    expect(output.join("\n")).toContain("Never collected:");
+    expect(output.join("\n")).toContain("prompts or responses");
+    expect(output.filter((line) => line.includes("anonymous telemetry"))).toHaveLength(1);
   });
 });
