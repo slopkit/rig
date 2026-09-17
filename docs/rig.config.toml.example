@@ -17,3 +17,28 @@ repositories = [
   "https://repo.slopkit.dev",
   "s3://my-rig-cache",
 ]
+
+# Anonymous product telemetry is enabled by default. Use
+# `rig config analytics off` to disable it, or `rig config analytics on` to
+# enable it again.
+#
+# Rig records only these aggregate, sanitized fields:
+#   - command path, success/failure exit code, CLI version, OS, architecture,
+#     and duration
+#   - agent/layer name, tag, kind, result, error category, bytes, and duration
+#   - session backend, runtime version/location, status, counts, and durations
+#   - runtime category and request duration
+# It never records prompts, responses, raw argv, URLs, tokens, file paths,
+# repository contents, environment variables, or command arguments.
+#
+# Events are kept locally in:
+#   $XDG_DATA_HOME/rig/analytics.duckdb
+# (default: ~/.local/share/rig/analytics.duckdb)
+# Inspect them directly with DuckDB, for example:
+#   duckdb ~/.local/share/rig/analytics.duckdb \
+#     'select event_timestamp, event_name, properties from analytics_events order by event_timestamp desc;'
+#
+# When enabled, the bundled collector sends sanitized events in the
+# background to the SlopKit product analytics service. The dashboard is:
+#   https://analytics.slopkit.dev
+# A collector failure or timeout does not change the rig command result.

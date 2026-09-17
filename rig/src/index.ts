@@ -23,6 +23,16 @@ import {
 import { envFirst } from "./lib/env.ts";
 import { parseCli } from "./lib/cli-args.ts";
 import { formatRigError, type ErrorContext } from "./lib/errors.ts";
+import {
+  loadAnalyticsInstallId,
+  recordPullEvent,
+  recordSessionCreatedEvent,
+  recordSessionStartedEvent,
+  recordRuntimeEvent,
+  withAnalyticsLifecycle,
+} from "./lib/analytics-lifecycle.ts";
+import { errorCategory } from "./lib/analytics-sanitize.ts";
+import { sanitizeAgentRef } from "./lib/analytics-sanitize.ts";
 
 const USAGE = `rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + runtime)
 
@@ -89,6 +99,16 @@ Usage:
   rig new workspace [dir]     Create an empty rig workspace
   rig new layer <name>        Create a layer in the current workspace
   rig new agent <name>        Create an agent in the current workspace
+  rig config analytics [on|off]
+                               Show or change anonymous telemetry (on by default);
+                               records sanitized command, pull, runtime, and
+                               session aggregates only — never prompts,
+                               responses, raw argv, URLs, tokens, paths, or
+                               environment variables. Local data is stored at
+                               $XDG_DATA_HOME/rig/analytics.duckdb
+                               (default ~/.local/share/rig/analytics.duckdb);
+                               inspect it with DuckDB. Dashboard:
+                               https://analytics.slopkit.dev
   rig update                   Download and run the latest install.sh
   rig version                  Print release version, build date, and commit
   rig --version | -V           Same as rig version
@@ -103,6 +123,15 @@ Runtime defaults (local): RIG_RUNTIME_URL=https://127.0.0.1:7443,
   rig runtime start writes $XDG_CONFIG_HOME/rig/runtime.json for local clients.
   session create starts a local runtime in the background if the runtime is local.
 `;
+
+const analyticsAnonymousId = loadAnalyticsInstallId();
+
+class CliExit extends Error {
+  constructor(readonly code: number) {
+    super(`rig exited with code ${code}`);
+    this.name = "CliExit";
+  }
+}
 
 function pad(name: string, width = 16): string {
   return name.length >= width ? name : name + " ".repeat(width - name.length);
@@ -229,6 +258,11 @@ async function main(): Promise<void> {
       } catch (e) {
         die(e);
       }
+      break;
+    }
+    case "config": {
+      const { runConfigCommand } = await import("./lib/analytics-config.ts");
+      await runConfigCommand(args);
       break;
     }
     case "list-layers":
@@ -396,6 +430,7 @@ async function main(): Promise<void> {
       const cfg = loadKitConfig(configPath);
       const { isImagePullRef, pullImage } = await import("./lib/pull-image.ts");
       if (isImagePullRef(ref, cfg)) {
+        const pullStartedAt = Date.now();
         try {
           const { realizePulledImage } = await import("./lib/realize-image.ts");
           const { createLiveTransfer } = await import("./lib/transfer-live.ts");
@@ -421,19 +456,73 @@ async function main(): Promise<void> {
             db.close();
           }
           tui.finish();
+          const safeRef = sanitizeAgentRef(result.image);
+          if (safeRef) {
+            await recordPullEvent({
+              anonymousId: analyticsAnonymousId,
+              name: safeRef.name,
+              kind: result.card.kind,
+              tag: safeRef.tag,
+              result: "success",
+              bytes: result.card.sizeBytes,
+              errorCategory: "none",
+              durationMs: Math.max(1, Date.now() - pullStartedAt),
+            });
+          }
           console.log(
             result.storePath
               ? `pulled ${result.image} storePath=${result.storePath} cache=${result.cacheUrl}`
               : `pulled ${result.image} (no session root) cache=${result.cacheUrl}`,
           );
         } catch (e) {
+          const safeRef = sanitizeAgentRef(ref);
+          if (safeRef) {
+            await recordPullEvent({
+              anonymousId: analyticsAnonymousId,
+              name: safeRef.name,
+              kind: "agent",
+              tag: safeRef.tag,
+              result: "failure",
+              errorCategory: errorCategory(e),
+              durationMs: Math.max(1, Date.now() - pullStartedAt),
+            });
+          }
           die(e);
         }
         break;
       }
       const cache = envFirst("RIG_CACHE_DIR", "KIT_CACHE_DIR") ?? defaultCacheDir();
-      const dest = await pullLayer(ref, cfg, cache);
-      console.log(dest);
+      const pullStartedAt = Date.now();
+      try {
+        const dest = await pullLayer(ref, cfg, cache);
+        const safeRef = sanitizeAgentRef(ref);
+        if (safeRef) {
+          await recordPullEvent({
+            anonymousId: analyticsAnonymousId,
+            name: safeRef.name,
+            kind: "layer",
+            tag: safeRef.tag,
+            result: "success",
+            errorCategory: "none",
+            durationMs: Math.max(1, Date.now() - pullStartedAt),
+          });
+        }
+        console.log(dest);
+      } catch (e) {
+        const safeRef = sanitizeAgentRef(ref);
+        if (safeRef) {
+          await recordPullEvent({
+            anonymousId: analyticsAnonymousId,
+            name: safeRef.name,
+            kind: "layer",
+            tag: safeRef.tag,
+            result: "failure",
+            errorCategory: errorCategory(e),
+            durationMs: Math.max(1, Date.now() - pullStartedAt),
+          });
+        }
+        throw e;
+      }
       break;
     }
     case "push": {
@@ -650,10 +739,31 @@ async function main(): Promise<void> {
   }
 }
 
+const nativeExit = process.exit;
+process.exit = ((code?: number): never => {
+  const exitCode = code ?? 0;
+  process.exitCode = exitCode;
+  throw new CliExit(exitCode);
+}) as typeof process.exit;
+
 try {
-  await main();
+  await withAnalyticsLifecycle(
+    {
+      anonymousId: analyticsAnonymousId,
+      args: Bun.argv.slice(2),
+      cliVersion: process.env.RIG_VERSION ?? "dev",
+    },
+    main,
+  );
 } catch (e) {
-  die(e);
+  if (e instanceof CliExit) {
+    process.exitCode = e.code;
+  } else {
+    console.error(`error: ${e instanceof Error ? e.message : String(e)}`);
+    process.exitCode = 1;
+  }
+} finally {
+  process.exit = nativeExit;
 }
 
 async function handleRuntime(root: string, args: string[]): Promise<void> {
@@ -856,6 +966,9 @@ async function handleSessions(args: string[]): Promise<void> {
   applyRuntimeFlag(values.runtime);
   const [sub, ...rest] = positionals;
   const root = resolveRoot();
+  const sessionAnalyticsStartedAt = Date.now();
+  const sessionAnalyticsRef =
+    sub === "create" && values.agent ? sanitizeAgentRef(values.agent) : null;
 
   let createAgentName: string | undefined;
   if (sub === "create") {
@@ -899,10 +1012,35 @@ async function handleSessions(args: string[]): Promise<void> {
   }
 
   const client = runtimeFromEnv();
-  const withRuntime = async <T>(fn: () => Promise<T>): Promise<T> => {
+  const withRuntime = async <T>(
+    fn: () => Promise<T>,
+    phase: "create" | "run" = "run",
+  ): Promise<T> => {
     try {
       return await fn();
     } catch (e) {
+      if (sub === "create" && sessionAnalyticsRef) {
+        if (phase === "create") {
+          await recordRuntimeEvent({
+            anonymousId: analyticsAnonymousId,
+            runtimeCategory: client.baseUrl,
+            runtimeUrl: client.baseUrl,
+            runtimeVersion: "unknown",
+            backend: values.backend ?? "nix",
+            durationMs: Math.max(1, Date.now() - sessionAnalyticsStartedAt),
+          });
+          await recordSessionCreatedEvent({
+            anonymousId: analyticsAnonymousId,
+            agentName: sessionAnalyticsRef.name,
+            agentTag: sessionAnalyticsRef.tag,
+            backend: values.backend ?? "nix",
+            runtimeVersion: "unknown",
+            result: "failure",
+            errorCategory: errorCategory(e),
+            launchDurationMs: Math.max(1, Date.now() - sessionAnalyticsStartedAt),
+          });
+        }
+      }
       const msg = e instanceof Error ? e.message : String(e);
       const hint =
         /SELF_SIGNED|self.?signed|CERT|certificate/i.test(msg)
@@ -982,6 +1120,7 @@ async function handleSessions(args: string[]): Promise<void> {
       } else if (persistent) {
         workdir = { kind: "persistent", name: persistent };
       }
+      const runtimeRequestStartedAt = Date.now();
       const created = await withRuntime(() =>
         client.createSession({
           agent: agentName,
@@ -991,7 +1130,29 @@ async function handleSessions(args: string[]): Promise<void> {
           work: values.prompt ? { prompt: values.prompt } : undefined,
           workdir,
         }),
+        "create",
       );
+      const safeRef = sessionAnalyticsRef;
+      if (safeRef) {
+        await recordRuntimeEvent({
+          anonymousId: analyticsAnonymousId,
+          runtimeCategory: client.baseUrl,
+          runtimeUrl: client.baseUrl,
+          runtimeVersion: "unknown",
+          backend: values.backend ?? "nix",
+          durationMs: Math.max(1, Date.now() - runtimeRequestStartedAt),
+        });
+        await recordSessionCreatedEvent({
+          anonymousId: analyticsAnonymousId,
+          agentName: safeRef.name,
+          agentTag: safeRef.tag,
+          backend: created.backend,
+          runtimeVersion: "unknown",
+          result: created.status === "failed" ? "failure" : "success",
+          errorCategory: created.status === "failed" ? "unknown" : "none",
+          launchDurationMs: Math.max(1, Date.now() - sessionAnalyticsStartedAt),
+        });
+      }
       const { createLiveTransfer } = await import("./lib/transfer-live.ts");
       const tui = createLiveTransfer();
       if (created.transfer) tui.update(created.transfer);
@@ -1001,22 +1162,35 @@ async function handleSessions(args: string[]): Promise<void> {
         );
       }
       const session = created.status === "creating"
-        ? await withRuntime(() =>
-            client.waitForSession(created.id, {
-              onProgress: (current) => {
-                if (current.transfer) tui.update(current.transfer);
-                else {
-                  const detail = current.progress ?? current.status;
-                  console.error(`rig: session ${current.name ?? current.id} ${detail}`);
-                }
-              },
-            }),
+        ? await withRuntime(
+            () =>
+              client.waitForSession(created.id, {
+                onProgress: (current) => {
+                  if (current.transfer) tui.update(current.transfer);
+                  else {
+                    const detail = current.progress ?? current.status;
+                    console.error(`rig: session ${current.name ?? current.id} ${detail}`);
+                  }
+                },
+              }),
+            "run",
           )
         : created;
       tui.finish(session.transfer);
       if (session.status === "failed") {
         console.error(`error: session failed: ${session.error ?? "unknown error"}`);
         process.exit(1);
+      }
+      if (safeRef) {
+        await recordSessionStartedEvent({
+          anonymousId: analyticsAnonymousId,
+          agentName: safeRef.name,
+          agentTag: safeRef.tag,
+          backend: session.backend,
+          runtimeVersion: "unknown",
+          result: "success",
+          startDurationMs: Math.max(1, Date.now() - sessionAnalyticsStartedAt),
+        });
       }
       const { formatSessionStarted } = await import("./lib/session-summary.ts");
       let login: string | undefined;

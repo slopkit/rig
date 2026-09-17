@@ -108,6 +108,11 @@ export function userConfigPath(): string {
   return join(defaultConfigDir(), "config.toml");
 }
 
+/** Read the user-global config without applying project-local rig.toml rules. */
+export function readUserConfig(path = userConfigPath()): string {
+  return existsSync(path) ? readFileSync(path, "utf8") : "";
+}
+
 /** Ordered `repositories` from the user-global config. Missing file → public default. */
 export const DEFAULT_IMAGE_REPOSITORY = "https://repo.slopkit.dev";
 

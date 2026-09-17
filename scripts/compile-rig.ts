@@ -9,6 +9,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import {
   compileRig,
+  downloadAnalyticsCollectorArtifacts,
   DEFAULT_RIG_COMPILE_IDS,
   type RigCompileId,
 } from "../rig/src/lib/compile-rig.ts";
@@ -43,4 +44,5 @@ const paths = compileRig({
   targets: requested.length > 0 ? requested : undefined,
   cwd: ROOT,
 });
-for (const path of paths) console.log(path);
+const collectorPaths = await downloadAnalyticsCollectorArtifacts(outDir, requested.length > 0 ? requested : undefined);
+for (const path of [...paths, ...collectorPaths]) console.log(path);
