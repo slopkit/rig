@@ -3,14 +3,21 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import type { AnalyticsEvent } from "../src/lib/analytics-types.ts";
-import { collectorPath, recordAndDispatch } from "../src/lib/analytics-client.ts";
+import {
+  collectorPath,
+  DEFAULT_ANALYTICS_WRITE_KEY,
+  recordAndDispatch,
+} from "../src/lib/analytics-client.ts";
 
 const temporaryDirectories: string[] = [];
 const originalUserConfig = process.env.RIG_USER_CONFIG;
+const originalWriteKey = process.env.COLLECTOR_ANALYTICS_WRITE_KEY;
 
 afterEach(async () => {
   if (originalUserConfig === undefined) delete process.env.RIG_USER_CONFIG;
   else process.env.RIG_USER_CONFIG = originalUserConfig;
+  if (originalWriteKey === undefined) delete process.env.COLLECTOR_ANALYTICS_WRITE_KEY;
+  else process.env.COLLECTOR_ANALYTICS_WRITE_KEY = originalWriteKey;
   await Promise.all(
     temporaryDirectories.splice(0).map((directory) =>
       rm(directory, { recursive: true, force: true }),
@@ -75,13 +82,15 @@ describe("recordAndDispatch", () => {
     );
   });
 
-  test("uses the default ingest endpoint without inventing a write key", async () => {
+  test("uses the default ingest endpoint and slopkit write key", async () => {
     const directory = await mkdtemp(join(tmpdir(), "rig-analytics-"));
     temporaryDirectories.push(directory);
     const envPath = join(directory, "env");
     const collector = await fakeCollector(
-      `printf '%s|%s' "$COLLECTOR_ANALYTICS_INGEST_URL" "\${COLLECTOR_ANALYTICS_WRITE_KEY-unset}" > "$COLLECTOR_TEST_ENV"`,
+      `printf '%s|%s' "$COLLECTOR_ANALYTICS_INGEST_URL" "$COLLECTOR_ANALYTICS_WRITE_KEY" > "$COLLECTOR_TEST_ENV"`,
     );
+
+    delete process.env.COLLECTOR_ANALYTICS_WRITE_KEY;
 
     await recordAndDispatch(event, {
       collectorCommand: collector,
@@ -89,7 +98,7 @@ describe("recordAndDispatch", () => {
     });
 
     expect(await readFile(envPath, "utf8")).toBe(
-      "https://analytics.slopkit.dev/v1/batch|unset",
+      `https://analytics.slopkit.dev/v1/batch|${DEFAULT_ANALYTICS_WRITE_KEY}`,
     );
   });
 

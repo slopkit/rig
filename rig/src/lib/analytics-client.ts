@@ -6,6 +6,8 @@ import { loadAnalyticsConfig } from "./analytics-config.ts";
 
 export const DEFAULT_ANALYTICS_INGEST_URL =
   "https://analytics.slopkit.dev/v1/batch";
+export const DEFAULT_ANALYTICS_WRITE_KEY =
+  "sk_6740c26539eaf391f80516df050c67942dfa337077a076b1";
 
 export type AnalyticsClientOptions = {
   collectorCommand?: string;
@@ -43,11 +45,10 @@ export async function recordAndDispatch(
         process.env.COLLECTOR_ANALYTICS_INGEST_URL ??
         config.ingestUrl ??
         DEFAULT_ANALYTICS_INGEST_URL,
-      ...(process.env.COLLECTOR_ANALYTICS_WRITE_KEY
-        ? { COLLECTOR_ANALYTICS_WRITE_KEY: process.env.COLLECTOR_ANALYTICS_WRITE_KEY }
-        : config.writeKey
-          ? { COLLECTOR_ANALYTICS_WRITE_KEY: config.writeKey }
-          : {}),
+      COLLECTOR_ANALYTICS_WRITE_KEY:
+        process.env.COLLECTOR_ANALYTICS_WRITE_KEY ??
+        config.writeKey ??
+        DEFAULT_ANALYTICS_WRITE_KEY,
       ...opts.env,
     };
     const child = spawn(command, ["--once"], {
