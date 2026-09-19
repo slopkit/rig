@@ -19,11 +19,10 @@ RUN set -eu \
 
 WORKDIR /app
 
-COPY package.json bun.lock ./
+COPY package.json bun.lock .npmrc ./
 COPY rig/package.json rig/
 COPY runtime/package.json runtime/
 COPY runtime/web-transcript/package.json runtime/web-transcript/
-COPY vendor/slopkit-analytics vendor/slopkit-analytics
 COPY patches ./patches
 RUN bun install --frozen-lockfile
 

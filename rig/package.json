@@ -12,7 +12,7 @@
     "compile": "bun run ../scripts/compile-rig.ts"
   },
   "dependencies": {
-    "@slopkit/analytics": "file:../vendor/slopkit-analytics",
+    "@slopkit/analytics": "0.1.0",
     "gray-matter": "^4.0.3",
     "secretspec": "^0.20.0",
     "secretspec-darwin-arm64": "0.20.0",
