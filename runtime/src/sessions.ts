@@ -10,12 +10,13 @@ import { allocateSessionName } from "./session-names.ts";
 import { runtimeLog } from "./log.ts";
 import { withSessionProgress } from "./progress.ts";
 import { getSessionLogStore } from "./session-logs.ts";
-import { sessionFsLayout } from "./session-fs.ts";
+import { kitDataDir, sessionFsLayout } from "./session-fs.ts";
 import { getAcpBridge } from "./acp.ts";
 import { enqueueSessionTurn } from "./session-turn.ts";
 import {
   deleteSessionRow,
   loadSessionRows,
+  openSessionDb,
   type TurnState,
   upsertSessionRow,
 } from "./session-db.ts";
@@ -445,6 +446,11 @@ export class SessionStore {
     if (byName) return byName;
     throw new Error(`session not found: ${idOrName}`);
   }
+}
+
+export function createPersistedSessionStore(dataDir = kitDataDir()): SessionStore {
+  openSessionDb(dataDir);
+  return new SessionStore(undefined, { persist: true, dataDir });
 }
 
 let activeSessionStore: SessionStore | undefined;

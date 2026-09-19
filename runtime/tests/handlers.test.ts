@@ -60,20 +60,20 @@ describe("handlers/sessions", () => {
       { status: 200 },
     )) as { id: string };
     await store.whenSettled(created.id);
-    const info = getAttachInfo(store, "attach-me", "https://runtime.test", {
+    const info = (await getAttachInfo(store, "attach-me", "https://runtime.test", {
       status: 200,
-    }) as { live: boolean; sessionId: string; status: string };
+    })) as { live: boolean; sessionId: string; status: string };
     expect(info.live).toBe(true);
     expect(info.sessionId).toBe(created.id);
     expect(
-      (getAttachInfo(store, "attach-me", "https://runtime.test", {
+      ((await getAttachInfo(store, "attach-me", "https://runtime.test", {
         status: 200,
-      }) as { websocketPath: string }).websocketPath,
+      })) as { websocketPath: string }).websocketPath,
     ).toBe(`/v1/sessions/${created.id}/attach/ws`);
     expect(
-      (getShellInfo(store, "attach-me", "https://runtime.test", {
+      ((await getShellInfo(store, "attach-me", "https://runtime.test", {
         status: 200,
-      }) as { websocketPath: string }).websocketPath,
+      })) as { websocketPath: string }).websocketPath,
     ).toBe(`/v1/sessions/${created.id}/shell/ws`);
   });
 
@@ -90,7 +90,7 @@ describe("handlers/sessions", () => {
     const req = new Request(
       `https://runtime.test/v1/sessions/${created.id}/attach/ws?access_token=tok`,
     );
-    const denied = authorizeAttachUpgrade(req, created.id, "tok", store, set);
+    const denied = await authorizeAttachUpgrade(req, created.id, "tok", store, set);
     expect(set.status).toBe(409);
     expect(denied).toEqual({ error: "cannot attach while session is suspended" });
   });
@@ -107,7 +107,7 @@ describe("handlers/sessions", () => {
     const req = new Request(
       "https://runtime.test/v1/sessions/by-name/attach/ws?access_token=tok",
     );
-    const ok = authorizeAttachUpgrade(req, "by-name", "tok", store, set);
+    const ok = await authorizeAttachUpgrade(req, "by-name", "tok", store, set);
     expect(ok).toBeUndefined();
     expect(set.status).toBe(200);
   });

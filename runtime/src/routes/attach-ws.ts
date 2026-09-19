@@ -11,7 +11,7 @@ import {
 /** Attach PTY WebSocket route. */
 export function attachWsRoutes(deps: RuntimeDeps) {
   return new Elysia({ name: "attach-ws" }).ws("/v1/sessions/:id/attach/ws", {
-    beforeHandle({ request, params, set }) {
+    async beforeHandle({ request, params, set }) {
       return authorizeAttachUpgrade(request, params.id, deps.token, deps.store, set);
     },
     open(ws) {

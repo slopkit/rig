@@ -146,6 +146,7 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
   `POST /v1/sessions { name?, agent, backend, work?: { prompt | event }, … }`
 
 - Idle policy may **suspend** (`firecracker`) or leave warm (`nix`).
+- The runtime persists sessions in `$RIG_DATA_DIR/rigdb.sqlite` and resumes running/idle/creating ones on listen.
 - CI **attaches** to named/id sessions. Webhook ingress **upserts** a session from the trigger `session` Mustache (Slack: workspace + channel, prefixed with the agent leaf), else the agent image name; create if missing, prompt if running/resumed, live NATO sibling if that name is dead, 409 only when `?session=` pins a stopped/failed session. They do not spawn ad-hoc runtimes outside the runtime.
 
 ### Session filesystem (`nix` backend)

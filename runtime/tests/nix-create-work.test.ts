@@ -65,7 +65,7 @@ describe("nix create with initial work", () => {
       const live = store.get(created.id)!;
       expect(live.status).toBe("running");
       const set = { status: 200 };
-      const info = getAttachInfo(store, live.id, "https://runtime.test", set) as {
+      const info = (await getAttachInfo(store, live.id, "https://runtime.test", set)) as {
         live: boolean;
         status: string;
       };

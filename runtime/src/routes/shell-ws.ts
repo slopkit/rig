@@ -16,7 +16,7 @@ export function shellWsRoutes(deps: RuntimeDeps) {
       token: t.Optional(t.String()),
       raw_secrets: t.Optional(t.String()),
     }),
-    beforeHandle({ request, params, set }) {
+    async beforeHandle({ request, params, set }) {
       return authorizeShellUpgrade(request, params.id, deps.token, deps.store, set);
     },
     open(ws) {

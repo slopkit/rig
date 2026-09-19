@@ -16,7 +16,7 @@ export type AttachWs = {
   };
 };
 
-export function authorizeAttachUpgrade(
+export async function authorizeAttachUpgrade(
   request: Request,
   sessionId: string,
   token: string,
@@ -33,14 +33,16 @@ export function authorizeAttachUpgrade(
     set.status = 404;
     return { error: "not found" };
   }
+  await store.whenReady(session.id);
+  const live = store.get(session.id) ?? session;
   if (
-    session.status === "stopped" ||
-    session.status === "suspended" ||
-    session.status === "failed" ||
-    session.status === "creating"
+    live.status === "stopped" ||
+    live.status === "suspended" ||
+    live.status === "failed" ||
+    live.status === "creating"
   ) {
     set.status = 409;
-    return { error: `cannot attach while session is ${session.status}` };
+    return { error: `cannot attach while session is ${live.status}` };
   }
   return undefined;
 }
@@ -52,13 +54,16 @@ export function onAttachOpen(ws: AttachWs, store: SessionStore): void {
     ws.close(1008, "session gone");
     return;
   }
-  void openAttachPty(ws, session).catch(() => {
-    try {
-      ws.close(1011, "attach failed");
-    } catch {
-      /* */
-    }
-  });
+  void store
+    .whenReady(session.id)
+    .then(() => openAttachPty(ws, store.get(session.id) ?? session))
+    .catch(() => {
+      try {
+        ws.close(1011, "attach failed");
+      } catch {
+        /* */
+      }
+    });
 }
 
 export function onAttachMessage(ws: AttachWs, message: unknown): void {

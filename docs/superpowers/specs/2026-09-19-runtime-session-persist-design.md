@@ -1,6 +1,6 @@
 # Design: persist sessions across runtime redeploy
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-09-19
 **Related:** [session root](./2026-08-31-kit-shell-session-root-design.md), [trigger session identity](./2026-09-13-trigger-session-identity-design.md), root [`AGENTS.md`](../../../AGENTS.md)
 

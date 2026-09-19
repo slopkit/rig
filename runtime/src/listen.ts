@@ -9,7 +9,11 @@
  *   RIG_TLS_CERT / KIT_TLS_CERT, RIG_TLS_KEY / KIT_TLS_KEY — PEM paths
  *   RIG_RUNTIME_PLAIN / KIT_RUNTIME_PLAIN  — "1" to listen HTTP (TLS terminator)
  */
+import { join } from "node:path";
 import { createRuntimeApp } from "./app.ts";
+import { openSessionDb } from "./session-db.ts";
+import { kitDataDir } from "./session-fs.ts";
+import { createPersistedSessionStore } from "./sessions.ts";
 
 function envFirst(...keys: string[]): string | undefined {
   for (const key of keys) {
@@ -42,7 +46,16 @@ export async function listenRuntime(): Promise<void> {
     process.exit(1);
   }
 
-  const app = createRuntimeApp({ token });
+  const dataDir = kitDataDir();
+  try {
+    openSessionDb(dataDir);
+  } catch (e) {
+    console.error(`rig runtime: cannot open ${join(dataDir, "rigdb.sqlite")}: ${e}`);
+    process.exit(1);
+  }
+  const store = createPersistedSessionStore(dataDir);
+  const app = createRuntimeApp({ token, store });
+  void store.recover();
   if (plain) {
     app.listen({ port });
     console.log(`rig runtime listening on http://0.0.0.0:${app.server?.port ?? port}`);
