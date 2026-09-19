@@ -10,19 +10,19 @@
     },
     "client": {
       "name": "@slopkit/runtime-client",
-      "version": "0.4.37",
+      "version": "0.4.38",
       "devDependencies": {
         "typescript": "^5.8.0",
       },
     },
     "rig": {
       "name": "@slopkit/rig",
-      "version": "0.4.37",
+      "version": "0.4.38",
       "bin": {
         "rig": "./src/index.ts",
       },
       "dependencies": {
-        "@slopkit/analytics": "file:../../product-analytics/packages/analytics",
+        "@slopkit/analytics": "file:../vendor/slopkit-analytics",
         "gray-matter": "^4.0.3",
         "secretspec": "^0.20.0",
         "secretspec-darwin-arm64": "0.20.0",
@@ -34,7 +34,7 @@
     },
     "runtime": {
       "name": "@slopkit/runtime",
-      "version": "0.4.37",
+      "version": "0.4.38",
       "dependencies": {
         "elysia": "^1.4.30",
         "json-rpc-2.0": "^1.8.0",
@@ -889,7 +889,7 @@
 
     "zwitch": ["zwitch@2.0.4", "", {}, "sha512-bXE4cR/kVZhKZX/RjPEflHaKVhUVl85noU3v6b8apfQEc1x4A+zBxjZ4lN8LqGd6WZ3dl98pY4o717VFmoPp+A=="],
 
-    "@slopkit/rig/@slopkit/analytics": ["@slopkit/analytics@file:../product-analytics/packages/analytics", { "devDependencies": { "typescript": "^5.9.2" } }],
+    "@slopkit/rig/@slopkit/analytics": ["@slopkit/analytics@file:vendor/slopkit-analytics", {}],
 
     "@tailwindcss/oxide-wasm32-wasi/@emnapi/core": ["@emnapi/core@1.11.3", "", { "dependencies": { "@emnapi/wasi-threads": "1.2.3", "tslib": "^2.4.0" }, "bundled": true }, "sha512-zLpS5asjEb7lq8jYLq37N6XKaE41DIexlY1rF/z4/tIl3wo13Sqm28fRyfIsKZD+NZ8mM5RoKkpW/rBcuoSZSg=="],
 

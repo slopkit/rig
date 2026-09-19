@@ -23,6 +23,7 @@ COPY package.json bun.lock ./
 COPY rig/package.json rig/
 COPY runtime/package.json runtime/
 COPY runtime/web-transcript/package.json runtime/web-transcript/
+COPY vendor/slopkit-analytics vendor/slopkit-analytics
 COPY patches ./patches
 RUN bun install --frozen-lockfile
 
