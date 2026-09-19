@@ -1,4 +1,4 @@
-# @opencode-ai/plugin for OpenCode layer tools. Materialize links this
+# @opencode-ai/plugin for OpenCode layer tools. Materialize copies this
 # into `.config/opencode/node_modules` so a fresh session home does not
 # npm-install on first boot.
 { lib, pkgs }:

@@ -402,6 +402,27 @@ let
       )
     )
     composeLayers;
+
+  # Dest → store path. The tree stays a symlink here so the NAR stays
+  # small; session create reflink-copies it into a writable $HOME.
+  copiedTrees = lib.foldl'
+    (acc: layer: acc // (layer.copies or { }))
+    { }
+    composeLayers;
+  copiesJson = builtins.toJSON (lib.mapAttrs (_: t: toString t) copiedTrees);
+
+  layerStoreCopies =
+    lib.optionalString (copiedTrees != { }) ''
+      printf '%s\n' ${lib.escapeShellArg copiesJson} > "$out/copies.json"
+    ''
+    + lib.concatStrings (
+      lib.mapAttrsToList
+        (dest: target: ''
+          mkdir -p "$out/$(dirname ${lib.escapeShellArg dest})"
+          ln -sfn ${lib.escapeShellArg (toString target)} "$out/"${lib.escapeShellArg dest}
+        '')
+        copiedTrees
+    );
 in
 pkgs.runCommand "kit-agent-${name}"
 {
@@ -425,6 +446,7 @@ pkgs.runCommand "kit-agent-${name}"
     ${harnessSkillLinks}
     ${layerSkillLinks}
     ${layerStoreLinks}
+    ${layerStoreCopies}
     ${triggerPromptCopies}
     ${triggerHandlerCopies}
 

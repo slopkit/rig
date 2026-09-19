@@ -2,10 +2,12 @@ import { describe, expect, test, beforeEach, afterEach, spyOn } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -54,6 +56,48 @@ describe("session-fs", () => {
     expect(existsSync(join(prepared.homeDir, "workdir"))).toBe(false);
     expect(prepared.workdirHostPath).toBe(hostWd);
     expect(readFileSync(sessionFsLayout("s1").rootPathFile, "utf8").trim()).toBe(root);
+  });
+
+  test("prepareSessionFs reflink-copies copies.json dests into a writable home tree", async () => {
+    const store = mkdtempSync(join(tmpdir(), "dest-store-"));
+    const pkgHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const rootHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const pkg = join(store, "nix", "store", `${pkgHash}-pkg`, "lib", "node_modules");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, "marker.txt"), "from-store\n");
+    chmodSync(join(pkg, "marker.txt"), 0o444);
+    const root = join(store, "nix", "store", `${rootHash}-root`);
+    mkdirSync(root, { recursive: true });
+
+    const mat = mkdtempSync(join(tmpdir(), "mat-"));
+    mkdirSync(join(mat, ".config", "opencode"), { recursive: true });
+    writeFileSync(
+      join(mat, "copies.json"),
+      JSON.stringify({
+        ".config/opencode/node_modules": `/nix/store/${pkgHash}-pkg/lib/node_modules`,
+      }),
+    );
+    symlinkSync(
+      `/nix/store/${pkgHash}-pkg/lib/node_modules`,
+      join(mat, ".config", "opencode", "node_modules"),
+    );
+    const hostWd = mkdtempSync(join(tmpdir(), "wd-"));
+    try {
+      const prepared = await prepareSessionFs({
+        sessionId: "cow",
+        workdir: { kind: "host", path: hostWd },
+        rootStorePath: root,
+        materializeStorePath: mat,
+      });
+      const dest = join(prepared.homeDir, ".config", "opencode", "node_modules");
+      expect(lstatSync(dest).isSymbolicLink()).toBe(false);
+      expect(readFileSync(join(dest, "marker.txt"), "utf8")).toBe("from-store\n");
+      writeFileSync(join(dest, "scratch.txt"), "ok\n");
+    } finally {
+      rmSync(store, { recursive: true, force: true });
+      rmSync(mat, { recursive: true, force: true });
+      rmSync(hostWd, { recursive: true, force: true });
+    }
   });
 
   test("prepareSessionFs leaves the home writable after a read-only store copy", async () => {

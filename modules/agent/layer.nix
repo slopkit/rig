@@ -236,7 +236,12 @@
       type = lib.types.nullOr lib.types.raw;
       default = null;
       internal = true;
-      description = "Self-contained Nix generator for vendor files derived from composed capabilities.";
+      description = ''
+        Self-contained Nix generator for vendor files derived from composed
+        capabilities. May return `files`, `sourceFiles`, `skillLinks`, `links`
+        (store symlinks) and `copies` (store trees recorded in `copies.json`
+        and reflink-copied into `$HOME` on session create).
+      '';
     };
 
     triggerProvider = lib.mkOption {

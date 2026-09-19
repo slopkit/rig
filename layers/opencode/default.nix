@@ -16,7 +16,10 @@ in
       files = generated.files // {
         ".config/opencode/package.json" = pluginPackageJson;
       };
-      links.".config/opencode/node_modules" = "${plugin}/lib/node_modules";
+      sourceFiles = generated.sourceFiles // {
+        ".config/opencode/package-lock.json" = ./plugin/package-lock.json;
+      };
+      copies.".config/opencode/node_modules" = "${plugin}/lib/node_modules";
     };
   services.opencode = {
     command = [ "bash" "./harness/opencode/acp.sh" ];

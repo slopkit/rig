@@ -64,6 +64,21 @@
             };
             disableNativeTools = true;
           };
+          copyLayer = {
+            materializeGenerator = _: {
+              copies."vendor/copied" = pkgs.writeTextDir "marker.txt" "copied\n";
+            };
+          };
+          copyMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              copy = copyLayer;
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "copy-smoke";
+              agent.compose = [ layers.copy ];
+            };
+          };
           opencodeMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -272,6 +287,16 @@
               ${pkgs.jq}/bin/jq -e '.compose == ["base","notes"]' "$agent/compose.json" >/dev/null
               touch "$out"
             '';
+          layer-store-copies = pkgs.runCommand "rig-layer-store-copies"
+            { mat = copyMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              test -f "$mat/copies.json"
+              jq -e '.["vendor/copied"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
+              test -L "$mat/vendor/copied"
+              test -f "$mat/vendor/copied/marker.txt"
+              grep -qx copied "$mat/vendor/copied/marker.txt"
+              touch "$out"
+            '';
           opencode-generation = pkgs.runCommand "rig-opencode-generation"
             { mat = opencodeMat; nativeBuildInputs = [ pkgs.jq ]; }
             ''
@@ -285,7 +310,10 @@
               test -e "$mat/.config/opencode/skills"
               test -e "$mat/.agents/skills"
               test -f "$mat/.config/opencode/package.json"
+              test -f "$mat/.config/opencode/package-lock.json"
               jq -e '.dependencies["@opencode-ai/plugin"]' "$mat/.config/opencode/package.json" >/dev/null
+              jq -e '.[".config/opencode/node_modules"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
+              test -L "$mat/.config/opencode/node_modules"
               test -f "$mat/.config/opencode/node_modules/@opencode-ai/plugin/package.json"
               touch "$out"
             '';

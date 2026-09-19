@@ -4,14 +4,17 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readFileSync,
   readdirSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { workdirSpecSchema, type WorkdirSpec } from "./schemas.ts";
 import { runtimeLog } from "./log.ts";
+import { nixStoreSource } from "./bwrap.ts";
 
 export type { WorkdirSpec };
 
@@ -54,6 +57,62 @@ export function sessionFsLayout(sessionId: string): SessionFsLayout {
  * Nix store trees are copied in read-only (0444/0555); the session home is the
  * agent's writable `$HOME`, so restore owner write on every copied entry.
  */
+/** Map a `/nix/store/…` path onto the dest store that holds this session root. */
+export function resolveCopiedStorePath(
+  rootStorePath: string,
+  storePath: string,
+): string {
+  if (!storePath.startsWith("/nix/store/")) return storePath;
+  return join(nixStoreSource(rootStorePath), storePath.slice("/nix/store/".length));
+}
+
+function assertSafeCopyDest(dest: string): void {
+  if (!dest || dest.startsWith("/") || dest.split("/").includes("..")) {
+    throw new Error(`copies.json: invalid dest ${dest}`);
+  }
+}
+
+/** Replace `copies.json` dests with a writable reflink (or full copy) from the dest store. */
+export async function applyHomeCopies(
+  homeDir: string,
+  rootStorePath: string,
+): Promise<void> {
+  const manifest = join(homeDir, "copies.json");
+  if (!existsSync(manifest)) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(manifest, "utf8"));
+  } catch {
+    throw new Error("copies.json: invalid JSON");
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("copies.json: expected an object");
+  }
+  const entries = parsed as Record<string, unknown>;
+  for (const [dest, storePath] of Object.entries(entries)) {
+    if (typeof storePath !== "string" || storePath.length === 0) {
+      throw new Error(`copies.json: invalid source for ${dest}`);
+    }
+    assertSafeCopyDest(dest);
+    const src = resolveCopiedStorePath(rootStorePath, storePath);
+    if (!existsSync(src)) {
+      throw new Error(`copies.json: missing ${src}`);
+    }
+    const destPath = join(homeDir, dest);
+    mkdirSync(dirname(destPath), { recursive: true });
+    rmSync(destPath, { recursive: true, force: true });
+    const proc = Bun.spawn(["cp", "--reflink=auto", "-a", "--", src, destPath], {
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const code = await proc.exited;
+    if (code !== 0) {
+      const stderr = await new Response(proc.stderr).text();
+      throw new Error(`cp copies ${dest}: ${stderr.trim()}`);
+    }
+  }
+}
+
 function makeWritable(path: string): void {
   const stats = lstatSync(path);
   if (stats.isSymbolicLink()) return;
@@ -212,6 +271,7 @@ export async function prepareSessionFs(input: {
     host: input.gitlabHost,
   });
   cpSync(input.materializeStorePath, layout.homeDir, { recursive: true });
+  await applyHomeCopies(layout.homeDir, input.rootStorePath);
   makeWritable(layout.homeDir);
   writeFileSync(layout.rootPathFile, input.rootStorePath, "utf8");
   const workdirHostPath = await workdirHostPathP;
