@@ -326,7 +326,7 @@ rec {
               base = layersExport.${n};
               generator = evaluated.layers.${n}.materializeGenerator;
               generated =
-                if generator == null then { files = { }; sourceFiles = { }; skillLinks = [ ]; }
+                if generator == null then { files = { }; sourceFiles = { }; skillLinks = [ ]; links = { }; }
                 else generator {
                   inherit lib hooks models tools disableNativeTools;
                 };
@@ -348,6 +348,7 @@ rec {
             base // {
               files = base.files ++ textFiles ++ sourceFiles;
               skillLinks = base.skillLinks ++ (generated.skillLinks or [ ]);
+              links = generated.links or { };
             });
         # Force validation eagerly so unknown provider/kind and duplicate
         # provider routes throw during `lib.eval` (catchable by `tryEval`),

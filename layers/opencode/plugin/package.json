@@ -1,0 +1,7 @@
+{
+  "name": "opencode-plugin-deps",
+  "private": true,
+  "dependencies": {
+    "@opencode-ai/plugin": "1.18.25"
+  }
+}

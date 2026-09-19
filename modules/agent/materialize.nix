@@ -389,6 +389,19 @@ let
         layer.skillLinks
     )
     composeLayers;
+
+  layerStoreLinks = lib.concatMapStrings
+    (layer:
+      lib.concatStrings (
+        lib.mapAttrsToList
+          (dest: target: ''
+            mkdir -p "$out/$(dirname ${lib.escapeShellArg dest})"
+            ln -sfn ${lib.escapeShellArg target} "$out/"${lib.escapeShellArg dest}
+          '')
+          (layer.links or { })
+      )
+    )
+    composeLayers;
 in
 pkgs.runCommand "kit-agent-${name}"
 {
@@ -411,6 +424,7 @@ pkgs.runCommand "kit-agent-${name}"
     ${harnessFileWrites}
     ${harnessSkillLinks}
     ${layerSkillLinks}
+    ${layerStoreLinks}
     ${triggerPromptCopies}
     ${triggerHandlerCopies}
 

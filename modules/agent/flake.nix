@@ -284,6 +284,9 @@
               grep -q 'tool.execute.before' "$mat/harness/opencode/opencode-kit-hooks.js"
               test -e "$mat/.config/opencode/skills"
               test -e "$mat/.agents/skills"
+              test -f "$mat/.config/opencode/package.json"
+              jq -e '.dependencies["@opencode-ai/plugin"]' "$mat/.config/opencode/package.json" >/dev/null
+              test -f "$mat/.config/opencode/node_modules/@opencode-ai/plugin/package.json"
               touch "$out"
             '';
           services-behavior = pkgs.runCommand "rig-services-behavior"

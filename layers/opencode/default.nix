@@ -1,8 +1,23 @@
-{ pkgs, ... }:
+{ lib, pkgs, ... }:
+let
+  plugin = import ./plugin.nix { inherit lib pkgs; };
+  generate = import ./files.nix;
+  pluginVersion = (builtins.fromJSON (builtins.readFile ./plugin/package.json)).dependencies."@opencode-ai/plugin";
+  pluginPackageJson = builtins.toJSON {
+    dependencies."@opencode-ai/plugin" = pluginVersion;
+  } + "\n";
+in
 {
   description = "OpenCode harness: CLI, ACP session service, and generated vendor configuration.";
-  packages = [ pkgs.opencode ];
-  materializeGenerator = import ./files.nix;
+  packages = [ pkgs.opencode plugin ];
+  materializeGenerator = args:
+    let generated = generate args;
+    in generated // {
+      files = generated.files // {
+        ".config/opencode/package.json" = pluginPackageJson;
+      };
+      links.".config/opencode/node_modules" = "${plugin}/lib/node_modules";
+    };
   services.opencode = {
     command = [ "bash" "./harness/opencode/acp.sh" ];
     env.OPENCODE_ACP_LISTEN = "127.0.0.1:4096";
