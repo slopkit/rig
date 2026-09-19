@@ -1,11 +1,19 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createAcpBridge } from "../src/acp.ts";
 import { SessionStore, setActiveSessionStore } from "../src/sessions.ts";
 import { upsertSessionRow } from "../src/session-db.ts";
 import { createNixBackend } from "../src/backends/nix.ts";
 import type { SessionRecord } from "../src/backends/types.ts";
+import { enqueueSessionTurn } from "../src/session-turn.ts";
 
 describe("SessionStore recover", () => {
   let dataDir: string;
@@ -121,6 +129,78 @@ describe("SessionStore recover", () => {
     expect(store.getTurnState("a")).toBe("idle");
   });
 
+  test("persists and replays the latest in_flight prompt", async () => {
+    const home = join(dataDir, "sessions/latest/home");
+    const root = join(dataDir, "root");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(root, { recursive: true });
+    row({
+      id: "latest",
+      name: "latest",
+      agent: "test-agent",
+      backend: "nix",
+      status: "running",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      work: { prompt: "create-time prompt" },
+      fs: {
+        homeDir: home,
+        workdirHostPath: join(dataDir, "w/latest"),
+        rootStorePath: root,
+      },
+    });
+
+    const firstStore = new SessionStore(
+      { nix: createNixBackend({ workspaceRoot: dataDir }) },
+      { persist: true, dataDir },
+    );
+    setActiveSessionStore(firstStore);
+    let turnStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      turnStarted = resolve;
+    });
+    let releaseTurn!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const interruptedTurn = enqueueSessionTurn(
+      firstStore.get("latest")!,
+      { prompt: "post-create prompt" },
+      {
+        bridge: createAcpBridge(),
+        runHarness: async () => {
+          turnStarted();
+          await held;
+          return { code: 0, stopReason: "end_turn", output: "ok" };
+        },
+      },
+    );
+    await started;
+
+    const replayed: string[] = [];
+    const reloaded = new SessionStore(
+      {
+        nix: createNixBackend({
+          workspaceRoot: dataDir,
+          runHarness: async (_session, work) => {
+            replayed.push(work?.prompt ?? "");
+            return { code: 0, stopReason: "end_turn", output: "ok" };
+          },
+        }),
+      },
+      { persist: true, dataDir },
+    );
+    expect(reloaded.getTurnState("latest")).toBe("in_flight");
+    expect(reloaded.get("latest")?.work?.prompt).toBe("post-create prompt");
+
+    releaseTurn();
+    await interruptedTurn;
+    setActiveSessionStore(reloaded);
+    await reloaded.recover();
+    const deadline = Date.now() + 2000;
+    while (replayed.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+    expect(replayed).toEqual(["post-create prompt"]);
+  });
+
   test("missing home on a running row becomes failed", async () => {
     row({
       id: "gone",
@@ -175,6 +255,41 @@ describe("SessionStore recover", () => {
     await store.recover();
     expect(store.getByName("creating")?.status).toBe("running");
     expect(store.getByName("creating")?.fs?.homeDir).toBeTruthy();
+  });
+
+  test("creating with stale fs and missing home retries full create", async () => {
+    const materialize = join(dataDir, "mat");
+    const root = join(dataDir, "root");
+    mkdirSync(materialize, { recursive: true });
+    mkdirSync(root, { recursive: true });
+    const missingHome = join(dataDir, "sessions/c-missing/home");
+    row({
+      id: "c-missing",
+      name: "creating-missing-home",
+      agent: "test-agent",
+      backend: "nix",
+      status: "creating",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      fs: {
+        homeDir: missingHome,
+        workdirHostPath: join(dataDir, "w"),
+        rootStorePath: root,
+      },
+    });
+    const store = new SessionStore(
+      {
+        nix: createNixBackend({
+          workspaceRoot: dataDir,
+          resolveOutputs: async () => ({ materialize, root }),
+        }),
+      },
+      { persist: true, dataDir },
+    );
+
+    await store.recover();
+
+    expect(store.get("c-missing")?.status).toBe("running");
+    expect(existsSync(store.get("c-missing")?.fs?.homeDir ?? "")).toBe(true);
   });
 
   test("creating with fs does not rematerialize", async () => {

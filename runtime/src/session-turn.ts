@@ -51,8 +51,10 @@ export async function enqueueSessionTurn(
     await getActiveSessionStore()?.whenReady(session.id);
     beginSessionTurn(deps.bridge, session.id, work?.prompt ?? "");
     const run = deps.runHarness ?? runSessionHarness;
-    getActiveSessionStore()?.setTurnState(session.id, "in_flight");
+    const store = getActiveSessionStore();
     try {
+      store?.setWork(session.id, work);
+      store?.setTurnState(session.id, "in_flight");
       const result = await run(session, work, {
         onUpdate: (update) => {
           firstResponseAt ??= Date.now();
@@ -76,7 +78,7 @@ export async function enqueueSessionTurn(
       });
       return filled;
     } finally {
-      getActiveSessionStore()?.setTurnState(session.id, "idle");
+      store?.setTurnState(session.id, "idle");
     }
   });
 }

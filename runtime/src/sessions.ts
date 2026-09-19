@@ -104,6 +104,13 @@ export class SessionStore {
     this.write(id);
   }
 
+  setWork(id: string, work: SessionSpec["work"]): void {
+    const current = this.byId.get(id);
+    if (!current) return;
+    this.byId.set(id, { ...current, work });
+    this.write(id);
+  }
+
   getTurnState(id: string): TurnState {
     return this.turnState.get(id) ?? "idle";
   }
@@ -310,18 +317,24 @@ export class SessionStore {
   private async recoverOne(session: SessionRecord): Promise<void> {
     if (session.backend !== "nix") return;
 
-    if (session.status === "creating" && !session.fs) {
+    if (
+      session.status === "creating" &&
+      (!session.fs || !existsSync(session.fs.homeDir))
+    ) {
+      const retry = { ...session, fs: undefined };
+      this.byId.set(session.id, retry);
+      this.write(session.id);
       rmSync(sessionFsLayout(session.id).sessionDir, {
         recursive: true,
         force: true,
       });
       const spec: SessionSpec = {
-        id: session.id,
-        name: session.name,
-        agent: session.agent,
-        backend: session.backend,
-        work: session.work,
-        workdir: session.workdir,
+        id: retry.id,
+        name: retry.name,
+        agent: retry.agent,
+        backend: retry.backend,
+        work: retry.work,
+        workdir: retry.workdir,
       };
       this.pending.set(session.id, spec);
       await this.runCreate(session.id);
