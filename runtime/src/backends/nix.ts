@@ -67,6 +67,14 @@ type NixBackendOpts = {
   runHarness?: RunHarnessFn;
 };
 
+const runHarnessByBackend = new WeakMap<Backend, RunHarnessFn>();
+
+export function nixBackendRunHarness(
+  backend: Backend,
+): RunHarnessFn | undefined {
+  return runHarnessByBackend.get(backend);
+}
+
 export async function startNixRuntime(
   session: SessionRecord,
   _opts?: { runHarness?: RunHarnessFn },
@@ -97,7 +105,7 @@ export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
   const runHarness =
     typeof opts === "string" ? undefined : opts.runHarness;
 
-  return {
+  const backend: Backend = {
     id: "nix",
     async create(spec: SessionSpec, hooks?: CreateHooks): Promise<SessionRecord> {
       const label = spec.name ?? spec.id;
@@ -217,6 +225,8 @@ export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
       return { ...session, status: "stopped" };
     },
   };
+  if (runHarness) runHarnessByBackend.set(backend, runHarness);
+  return backend;
 }
 
 async function resolveAgentOutputs(
