@@ -292,9 +292,14 @@ download_package_file "$FILE" "$DEST"
 echo "rig: installed ${DEST} (${FILE})"
 rig_wrap_fhs_if_needed "$DEST"
 
-collector_dest="${dir}/${COLLECTOR_FILE}"
+collector_dest="${dir}/rig-analytics-collector"
 download_collector_file "$COLLECTOR_FILE" "$collector_dest"
 download_collector_sidecar "$COLLECTOR_FILE" "${collector_dest}.runtime"
+rig_wrap_fhs_if_needed "$collector_dest"
+if [ -e "${collector_dest}.fhs" ] && [ -d "${collector_dest}.runtime" ]; then
+  rm -rf "${collector_dest}.fhs.runtime"
+  mv "${collector_dest}.runtime" "${collector_dest}.fhs.runtime"
+fi
 echo "rig: installed ${collector_dest} (${COLLECTOR_FILE})"
 
 if ! rig_want_nix "$NIX_DEST"; then

@@ -137,6 +137,16 @@ describe("install.sh skips nix when already present", () => {
   });
 });
 
+describe("install.sh analytics collector sidecar", () => {
+  test("installs the sidecar as rig-analytics-collector next to rig", async () => {
+    const src = await Bun.file(INSTALL).text();
+    expect(src).toContain('collector_dest="${dir}/rig-analytics-collector"');
+    expect(src).not.toContain('collector_dest="${dir}/${COLLECTOR_FILE}"');
+    expect(src).toContain('rig_wrap_fhs_if_needed "$collector_dest"');
+    expect(src).toContain(".fhs.runtime");
+  });
+});
+
 describe("install.sh NixOS FHS wrap", () => {
   test("looks up the glibc loader name for this arch", () => {
     const { file, status } = sourced('rig_glibc_ldso || true; echo ---; type rig_wrap_fhs_if_needed', []);

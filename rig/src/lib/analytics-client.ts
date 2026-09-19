@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import type { AnalyticsEvent } from "./analytics-types.ts";
@@ -21,7 +22,21 @@ export function collectorPath(
   configured?: string,
 ): string {
   if (configured) return configured;
-  return join(dirname(argv0), "rig-analytics-collector");
+  const beside = join(dirname(argv0), "rig-analytics-collector");
+  if (existsSync(beside)) return beside;
+  const onPath = collectorOnPath();
+  if (onPath) return onPath;
+  return beside;
+}
+
+function collectorOnPath(pathEnv = process.env.PATH): string | undefined {
+  if (!pathEnv) return undefined;
+  for (const directory of pathEnv.split(":")) {
+    if (!directory) continue;
+    const candidate = join(directory, "rig-analytics-collector");
+    if (existsSync(candidate)) return candidate;
+  }
+  return undefined;
 }
 
 function defaultAnalyticsDbPath(): string {

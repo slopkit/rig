@@ -51,6 +51,21 @@ describe("collectorPath", () => {
   test("looks beside the running rig executable", () => {
     expect(collectorPath("/opt/rig/bin/rig")).toBe("/opt/rig/bin/rig-analytics-collector");
   });
+
+  test("uses a collector on PATH when none sits beside argv0", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "rig-analytics-"));
+    temporaryDirectories.push(directory);
+    const onPath = join(directory, "rig-analytics-collector");
+    await writeFile(onPath, "#!/usr/bin/env bash\n");
+    await chmod(onPath, 0o755);
+    const previous = process.env.PATH;
+    process.env.PATH = `${directory}:${previous ?? ""}`;
+    try {
+      expect(collectorPath("/opt/missing/rig")).toBe(onPath);
+    } finally {
+      process.env.PATH = previous;
+    }
+  });
 });
 
 describe("recordAndDispatch", () => {
