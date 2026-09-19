@@ -3,7 +3,7 @@
   "version": "0.4.38",
   "description": "Portable HTTPS client for the SlopKit Rig runtime",
   "type": "module",
-  "license": "MIT",
+  "license": "EUPL-1.2",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

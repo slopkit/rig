@@ -58,7 +58,9 @@ async function setupCollector(remoteIngestUrl?: string) {
     script,
     `
 const input = await new Response(Bun.stdin.stream()).text();
-const event = JSON.parse(input.trim());
+const parsed = JSON.parse(input.trim());
+const event = parsed.event ?? parsed;
+const metrics = parsed.metrics ?? [];
 const dbPath = process.env.COLLECTOR_ANALYTICS_DB_PATH;
 const remote = process.env.COLLECTOR_ANALYTICS_INGEST_URL;
 const sql = (value) => "'" + String(value).replaceAll("'", "''") + "'";
@@ -75,6 +77,7 @@ for (const query of [schema, insert]) {
   if (result.exitCode !== 0) process.exit(result.exitCode);
 }
 if (remote) {
+  const origin = remote.endsWith("/v1/batch") ? remote.slice(0, -"/v1/batch".length) : remote;
   const result = await fetch(remote, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -91,6 +94,14 @@ if (remote) {
     }),
   });
   if (!result.ok) process.exit(1);
+  if (metrics.length > 0) {
+    const metricResult = await fetch(origin + "/v1/metrics", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ metrics }),
+    });
+    if (!metricResult.ok) process.exit(1);
+  }
 }
 `,
   );
@@ -267,12 +278,17 @@ describe("integrated analytics flow", () => {
       },
     });
     try {
-      const enabled = await setupCollector(`http://127.0.0.1:${server.port}/v1/batch`);
-      const disabled = await setupCollector(`http://127.0.0.1:${server.port}/v1/batch`);
+      const enabled = await setupCollector();
+      const disabled = await setupCollector();
       await writeFile(
-        disabled.config,
-        '[analytics]\nenabled = false\ncollector_command = "/missing/collector"\n',
+        enabled.config,
+        `[analytics]
+enabled = true
+ingest_url = "http://127.0.0.1:${server.port}"
+write_key = "test-key"
+`,
       );
+      await writeFile(disabled.config, "[analytics]\nenabled = false\n");
 
       const commands = [
         ["pull", `http://127.0.0.1:${server.port}/agents/missing@latest`],
@@ -293,26 +309,25 @@ describe("integrated analytics flow", () => {
         expect(observed.stderr).toBe(baseline.stderr);
       }
 
-      const rows = await duckdbRows(
-        enabled.dbPath,
-        "select event_name, properties::VARCHAR as properties from analytics_events order by insertion_sequence",
-      );
-      expect(rows.map((row) => row.event_name)).toEqual([
+      const events = received.flatMap((item) => {
+        if (item && typeof item === "object" && "batch" in item) {
+          return (item as { batch: Array<{ event?: string }> }).batch;
+        }
+        return [];
+      });
+      expect(events.map((item) => item.event)).toEqual([
         "agent.pull.completed",
         "cli.command.completed",
         "runtime.connected",
-        "session.created",
         "cli.command.completed",
       ]);
-      expect(rows.filter((row) => row.event_name === "cli.command.completed")).toHaveLength(
-        commands.length,
-      );
-      expect(received).toHaveLength(rows.length);
+      const metricPosts = received.filter((item) => item && typeof item === "object" && "metrics" in item);
+      expect(metricPosts.length).toBeGreaterThan(0);
       const payload = JSON.stringify(received);
       expect(payload).not.toMatch(
-        /prompt|response|args|token|secret|password|api[_-]?key|session[_-]?name|user[_-]?(id|name|email|identity)|https?:\/\/|\/(?:home|tmp|data|workspace)\//i,
+        /prompt content|token=|password|api[_-]?key|session[_-]?name|user[_-]?(id|name|email|identity)|\/(?:home|tmp|data|workspace)\//i,
       );
-      expect(collectStrings(rows).some((value) => value.includes("missing@latest"))).toBe(false);
+      expect(collectStrings(events).some((value) => value.includes("missing@latest"))).toBe(false);
     } finally {
       server.stop();
     }

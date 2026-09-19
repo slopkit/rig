@@ -5,6 +5,13 @@ import { allocateSessionName } from "./session-names.ts";
 import { runtimeLog } from "./log.ts";
 import { withSessionProgress } from "./progress.ts";
 import { getSessionLogStore } from "./session-logs.ts";
+import {
+  beginSessionAnalytics,
+  completeSessionAnalytics,
+  resumeSessionAnalytics,
+  settleSessionAnalytics,
+  suspendSessionAnalytics,
+} from "./analytics.ts";
 
 function newId(): string {
   return crypto.randomUUID();
@@ -73,6 +80,7 @@ export class SessionStore {
     };
     this.pending.set(id, spec);
     this.byId.set(id, record);
+    beginSessionAnalytics(record);
     runtimeLog(`session ${name} creating agent=${input.agent} backend=${backendId}`);
     noteProcess(id, `creating agent=${input.agent} backend=${backendId}`);
     return record;
@@ -100,7 +108,9 @@ export class SessionStore {
       this.byId.set(id, { ...record, progress: undefined, transfer: undefined });
       runtimeLog(`session ${record.name ?? id} ${record.status}`);
       noteProcess(id, `status=${record.status}`);
-      return this.byId.get(id)!;
+      const settled = this.byId.get(id)!;
+      settleSessionAnalytics(settled);
+      return settled;
     } catch (e) {
       this.pending.delete(id);
       const error = e instanceof Error ? e.message : String(e);
@@ -113,7 +123,9 @@ export class SessionStore {
       });
       runtimeLog(`session ${current.name ?? id} failed: ${error}`);
       noteProcess(id, `failed: ${error}`);
-      return this.byId.get(id)!;
+      const failed = this.byId.get(id)!;
+      settleSessionAnalytics(failed);
+      return failed;
     }
   }
 
@@ -159,6 +171,7 @@ export class SessionStore {
     if (!backend.suspend) throw new Error(`backend '${session.backend}' cannot suspend`);
     const next = await backend.suspend(session);
     this.byId.set(session.id, next);
+    suspendSessionAnalytics(next);
     return next;
   }
 
@@ -168,6 +181,7 @@ export class SessionStore {
     if (!backend.resume) throw new Error(`backend '${session.backend}' cannot resume`);
     const next = await backend.resume(session);
     this.byId.set(session.id, next);
+    resumeSessionAnalytics(next);
     return next;
   }
 
@@ -178,6 +192,7 @@ export class SessionStore {
       ? await backend.stop(session)
       : { ...session, status: "stopped" as const };
     this.byId.set(session.id, next);
+    completeSessionAnalytics(next);
     return next;
   }
 

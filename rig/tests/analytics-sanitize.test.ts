@@ -4,12 +4,19 @@ import {
   ANALYTICS_METRICS,
   type AnalyticsEvent,
   AnalyticsContractError,
+  buildAgentBuildCompleted,
+  buildAgentPublishCompleted,
   buildAgentPullCompleted,
   buildCliCommandCompleted,
   buildRuntimeConnected,
   buildSessionCompleted,
   buildSessionCreated,
+  buildSessionResumed,
   buildSessionStarted,
+  buildSessionSuspended,
+  buildSessionTurnCompleted,
+  buildTriggerHandled,
+  metricsFromEvent,
   normalizeCommandPath,
   nonNegativeInt,
   serializeAnalyticsEvent,
@@ -199,6 +206,164 @@ describe("analytics event contract", () => {
       runtimeVersion: "0.4.19",
       backend: "nix",
     });
+  });
+
+  test("session.turn.completed records per-turn counts and timings", () => {
+    const event = buildSessionTurnCompleted({
+      anonymousId: ANONYMOUS_ID,
+      agentName: "deepwriter",
+      agentTag: "latest",
+      backend: "nix",
+      result: "success",
+      promptCount: 1,
+      responseCount: 1,
+      promptToFirstResponseDurationMs: 400,
+      responseDurationMs: 1200,
+    });
+
+    expectEventShell(event);
+    expect(event.name).toBe("session.turn.completed");
+    expect(event.properties).toEqual({
+      agentName: "deepwriter",
+      agentTag: "latest",
+      backend: "nix",
+      result: "success",
+      promptCount: 1,
+      responseCount: 1,
+      promptToFirstResponseDurationMs: 400,
+      responseDurationMs: 1200,
+      [ANALYTICS_METRICS.sessionTurnCount]: 1,
+      [ANALYTICS_METRICS.sessionPromptCount]: 1,
+      [ANALYTICS_METRICS.sessionResponseCount]: 1,
+      [ANALYTICS_METRICS.sessionPromptToFirstResponseDurationMs]: 400,
+      [ANALYTICS_METRICS.sessionResponseDurationMs]: 1200,
+    });
+  });
+
+  test("session.suspended and session.resumed record backend without session names", () => {
+    const suspended = buildSessionSuspended({
+      anonymousId: ANONYMOUS_ID,
+      agentName: "deepwriter",
+      agentTag: "latest",
+      backend: "firecracker",
+      runtimeVersion: "0.4.19",
+    });
+    const resumed = buildSessionResumed({
+      anonymousId: ANONYMOUS_ID,
+      agentName: "deepwriter",
+      agentTag: "latest",
+      backend: "firecracker",
+      runtimeVersion: "0.4.19",
+    });
+    expectEventShell(suspended);
+    expectEventShell(resumed);
+    expect(suspended.name).toBe("session.suspended");
+    expect(resumed.name).toBe("session.resumed");
+    expect(suspended.properties).toEqual({
+      agentName: "deepwriter",
+      agentTag: "latest",
+      backend: "firecracker",
+      runtimeVersion: "0.4.19",
+      [ANALYTICS_METRICS.sessionSuspendCount]: 1,
+    });
+    expect(resumed.properties).toEqual({
+      agentName: "deepwriter",
+      agentTag: "latest",
+      backend: "firecracker",
+      runtimeVersion: "0.4.19",
+      [ANALYTICS_METRICS.sessionResumeCount]: 1,
+    });
+  });
+
+  test("trigger.handled records vendor kind without payload", () => {
+    const event = buildTriggerHandled({
+      anonymousId: ANONYMOUS_ID,
+      provider: "slack",
+      kind: "app_mention",
+      result: "success",
+      errorCategory: "none",
+    });
+    expectEventShell(event);
+    expect(event.name).toBe("trigger.handled");
+    expect(event.properties).toEqual({
+      provider: "slack",
+      kind: "app_mention",
+      result: "success",
+      errorCategory: "none",
+      [ANALYTICS_METRICS.triggerCount]: 1,
+      [ANALYTICS_METRICS.triggerFailureCount]: 0,
+    });
+  });
+
+  test("agent.publish.completed and agent.build.completed record duration", () => {
+    const published = buildAgentPublishCompleted({
+      anonymousId: ANONYMOUS_ID,
+      name: "deepwriter",
+      kind: "agent",
+      tag: "latest",
+      result: "success",
+      errorCategory: "none",
+      durationMs: 9000,
+    });
+    const built = buildAgentBuildCompleted({
+      anonymousId: ANONYMOUS_ID,
+      name: "deepwriter",
+      tag: "latest",
+      result: "success",
+      errorCategory: "none",
+      durationMs: 4000,
+    });
+    expectEventShell(published);
+    expectEventShell(built);
+    expect(published.name).toBe("agent.publish.completed");
+    expect(built.name).toBe("agent.build.completed");
+    expect(published.properties[ANALYTICS_METRICS.publishCount]).toBe(1);
+    expect(published.properties[ANALYTICS_METRICS.publishDurationMs]).toBe(9000);
+    expect(built.properties[ANALYTICS_METRICS.buildCount]).toBe(1);
+    expect(built.properties[ANALYTICS_METRICS.buildDurationMs]).toBe(4000);
+  });
+
+  test("metricsFromEvent lifts rig.* numbers into thin metric points", () => {
+    const event = buildAgentPullCompleted({
+      anonymousId: ANONYMOUS_ID,
+      name: "deepwriter",
+      kind: "agent",
+      tag: "latest",
+      result: "success",
+      bytes: 42_000,
+      errorCategory: "none",
+      durationMs: 3500,
+    });
+    const points = metricsFromEvent(event);
+    expect(points).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          name: ANALYTICS_METRICS.pullCount,
+          value: 1,
+          unit: "count",
+          attributes: expect.objectContaining({
+            name: "deepwriter",
+            kind: "agent",
+            tag: "latest",
+            result: "success",
+          }),
+        }),
+        expect.objectContaining({
+          name: ANALYTICS_METRICS.pullDurationMs,
+          value: 3500,
+          unit: "ms",
+        }),
+        expect.objectContaining({
+          name: ANALYTICS_METRICS.pullBytes,
+          value: 42_000,
+          unit: "bytes",
+        }),
+      ]),
+    );
+    for (const point of points) {
+      expect(point.attributes).not.toHaveProperty(ANALYTICS_METRICS.pullCount);
+      expect(point.attributes).not.toHaveProperty(ANALYTICS_METRICS.pullBytes);
+    }
   });
 });
 

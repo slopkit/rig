@@ -11,6 +11,7 @@ import {
   runSessionHarness,
   type HarnessRunResult,
 } from "./harness-runner.ts";
+import { recordTurnAnalytics } from "./analytics.ts";
 
 export type SessionWork = { prompt?: string; event?: unknown };
 
@@ -44,16 +45,30 @@ export async function enqueueSessionTurn(
   },
 ): Promise<HarnessRunResult> {
   return enqueueSessionWork(session.id, async () => {
+    const startedAt = Date.now();
+    let firstResponseAt: number | undefined;
     beginSessionTurn(deps.bridge, session.id, work?.prompt ?? "");
     const run = deps.runHarness ?? runSessionHarness;
     const result = await run(session, work, {
       onUpdate: (update) => {
+        firstResponseAt ??= Date.now();
         deps.bridge.pushUpdate(session.id, update);
       },
     });
     const filled = fillEmptyErrorOutput(result);
     completeSessionTurn(deps.bridge, session.id, filled.output, filled.updates, {
       streamedUpdates: filled.streamedUpdates,
+    });
+    const endedAt = Date.now();
+    recordTurnAnalytics(session, {
+      promptCount: work?.prompt ? 1 : 0,
+      responseCount: filled.output || filled.updates?.length ? 1 : 0,
+      promptToFirstResponseDurationMs: Math.max(
+        1,
+        (firstResponseAt ?? endedAt) - startedAt,
+      ),
+      responseDurationMs: Math.max(1, endedAt - startedAt),
+      result: filled.stopReason === "error" ? "failure" : "success",
     });
     return filled;
   });

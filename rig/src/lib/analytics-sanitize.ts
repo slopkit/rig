@@ -125,6 +125,12 @@ export function sanitizeVersion(value: string | undefined): string {
   return value && value.length <= 64 && SAFE_VERSION.test(value) ? value : "unknown";
 }
 
+/** Provider or kind id: safe token only, never a URL or free-form payload. */
+export function sanitizeTriggerToken(value: string | undefined): string {
+  if (!value || value.length > 64 || !SAFE_SEGMENT.test(value)) return "unknown";
+  return value;
+}
+
 export function errorCategory(error: unknown): AnalyticsErrorCategory {
   if (error == null) return "unknown";
   if (typeof error === "object" && error !== null) {

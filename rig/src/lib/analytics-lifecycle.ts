@@ -6,17 +6,29 @@ import { recordAndDispatch, type AnalyticsClientOptions } from "./analytics-clie
 import { loadAnalyticsConfig } from "./analytics-config.ts";
 import { buildCommandCompleted } from "./analytics-sanitize.ts";
 import {
+  buildAgentBuildCompleted,
+  buildAgentPublishCompleted,
   buildAgentPullCompleted,
   buildRuntimeConnected,
   buildSessionCompleted,
   buildSessionCreated,
+  buildSessionResumed,
   buildSessionStarted,
+  buildSessionSuspended,
+  buildSessionTurnCompleted,
+  buildTriggerHandled,
   type AnalyticsEvent,
+  type AgentBuildCompletedInput,
+  type AgentPublishCompletedInput,
   type AgentPullCompletedInput,
   type RuntimeConnectedInput,
   type SessionCompletedInput,
   type SessionCreatedInput,
+  type SessionResumedInput,
   type SessionStartedInput,
+  type SessionSuspendedInput,
+  type SessionTurnCompletedInput,
+  type TriggerHandledInput,
 } from "./analytics-types.ts";
 
 export type AnalyticsLifecycleContext = {
@@ -27,6 +39,9 @@ export type AnalyticsLifecycleContext = {
   collectorCommand?: string;
   env?: Record<string, string>;
   timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  host?: string;
+  writeKey?: string;
   record?: (event: AnalyticsEvent) => Promise<void>;
 };
 
@@ -54,7 +69,7 @@ export function loadAnalyticsInstallId(path = analyticsInstallIdPath()): string 
       "Never collected: prompts or responses; source code or file contents; paths; raw arguments; environment variables; tokens or secrets; session names; registry credentials; user identity.",
     );
     console.error(
-      "Disable with `rig config analytics off`. Inspect local records in $XDG_DATA_HOME/rig/analytics.duckdb.",
+      "Disable with `rig config analytics off`. Aggregates are at https://analytics.slopkit.dev.",
     );
   } catch {
     // A read-only data directory must not prevent rig from running.
@@ -73,9 +88,10 @@ export async function recordOperationEvent(event: AnalyticsEvent): Promise<void>
 
 function clientOptions(ctx: AnalyticsLifecycleContext): AnalyticsClientOptions {
   return {
-    ...(ctx.collectorCommand ? { collectorCommand: ctx.collectorCommand } : {}),
+    ...(ctx.host ? { host: ctx.host } : {}),
+    ...(ctx.writeKey ? { writeKey: ctx.writeKey } : {}),
+    ...(ctx.fetchImpl ? { fetchImpl: ctx.fetchImpl } : {}),
     ...(ctx.env ? { env: ctx.env } : {}),
-    ...(ctx.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
   };
 }
 
@@ -174,6 +190,66 @@ export async function recordSessionCompletedEvent(
 ): Promise<void> {
   try {
     await recordOperationEvent(buildSessionCompleted(input));
+  } catch {
+    // Invalid or unavailable operation metadata must not affect rig.
+  }
+}
+
+export async function recordSessionTurnEvent(
+  input: SessionTurnCompletedInput,
+): Promise<void> {
+  try {
+    await recordOperationEvent(buildSessionTurnCompleted(input));
+  } catch {
+    // Invalid or unavailable operation metadata must not affect rig.
+  }
+}
+
+export async function recordSessionSuspendedEvent(
+  input: SessionSuspendedInput,
+): Promise<void> {
+  try {
+    await recordOperationEvent(buildSessionSuspended(input));
+  } catch {
+    // Invalid or unavailable operation metadata must not affect rig.
+  }
+}
+
+export async function recordSessionResumedEvent(
+  input: SessionResumedInput,
+): Promise<void> {
+  try {
+    await recordOperationEvent(buildSessionResumed(input));
+  } catch {
+    // Invalid or unavailable operation metadata must not affect rig.
+  }
+}
+
+export async function recordTriggerHandledEvent(
+  input: TriggerHandledInput,
+): Promise<void> {
+  try {
+    await recordOperationEvent(buildTriggerHandled(input));
+  } catch {
+    // Invalid or unavailable operation metadata must not affect rig.
+  }
+}
+
+export async function recordPublishEvent(
+  input: AgentPublishCompletedInput,
+): Promise<void> {
+  try {
+    await recordOperationEvent(buildAgentPublishCompleted(input));
+  } catch {
+    // Invalid or unavailable operation metadata must not affect rig.
+  }
+}
+
+export async function recordBuildEvent(
+  input: AgentBuildCompletedInput,
+): Promise<void> {
+  try {
+    await recordOperationEvent(buildAgentBuildCompleted(input));
   } catch {
     // Invalid or unavailable operation metadata must not affect rig.
   }

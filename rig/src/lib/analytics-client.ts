@@ -1,47 +1,47 @@
-import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { homedir } from "node:os";
+import { createAnalytics } from "@slopkit/analytics";
 import type { AnalyticsEvent } from "./analytics-types.ts";
+import { metricsFromEvent } from "./analytics-types.ts";
 import { loadAnalyticsConfig } from "./analytics-config.ts";
 
-export const DEFAULT_ANALYTICS_INGEST_URL =
-  "https://analytics.slopkit.dev/v1/batch";
+export const DEFAULT_ANALYTICS_HOST = "https://analytics.slopkit.dev";
+export const DEFAULT_ANALYTICS_INGEST_URL = `${DEFAULT_ANALYTICS_HOST}/v1/batch`;
 export const DEFAULT_ANALYTICS_WRITE_KEY =
   "sk_6740c26539eaf391f80516df050c67942dfa337077a076b1";
 
 export type AnalyticsClientOptions = {
+  host?: string;
+  writeKey?: string;
+  fetchImpl?: typeof fetch;
   collectorCommand?: string;
   argv0?: string;
   timeoutMs?: number;
   env?: Record<string, string>;
 };
 
-export function collectorPath(
-  argv0 = process.execPath,
-  configured?: string,
-): string {
-  if (configured) return configured;
-  const beside = join(dirname(argv0), "rig-analytics-collector");
-  if (existsSync(beside)) return beside;
-  const onPath = collectorOnPath();
-  if (onPath) return onPath;
-  return beside;
+export function analyticsHost(url: string): string {
+  return url.replace(/\/v1\/batch\/?$/, "").replace(/\/+$/, "");
 }
 
-function collectorOnPath(pathEnv = process.env.PATH): string | undefined {
-  if (!pathEnv) return undefined;
-  for (const directory of pathEnv.split(":")) {
-    if (!directory) continue;
-    const candidate = join(directory, "rig-analytics-collector");
-    if (existsSync(candidate)) return candidate;
-  }
-  return undefined;
+function resolveHost(opts: AnalyticsClientOptions): string {
+  const config = loadAnalyticsConfig();
+  return analyticsHost(
+    opts.host ??
+      opts.env?.COLLECTOR_ANALYTICS_INGEST_URL ??
+      process.env.COLLECTOR_ANALYTICS_INGEST_URL ??
+      config.ingestUrl ??
+      DEFAULT_ANALYTICS_HOST,
+  );
 }
 
-function defaultAnalyticsDbPath(): string {
-  const dataHome = process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share");
-  return join(dataHome, "rig", "analytics.duckdb");
+function resolveWriteKey(opts: AnalyticsClientOptions): string {
+  const config = loadAnalyticsConfig();
+  return (
+    opts.writeKey ??
+    opts.env?.COLLECTOR_ANALYTICS_WRITE_KEY ??
+    process.env.COLLECTOR_ANALYTICS_WRITE_KEY ??
+    config.writeKey ??
+    DEFAULT_ANALYTICS_WRITE_KEY
+  );
 }
 
 export async function recordAndDispatch(
@@ -49,50 +49,33 @@ export async function recordAndDispatch(
   opts: AnalyticsClientOptions = {},
 ): Promise<void> {
   try {
-    const config = loadAnalyticsConfig();
-    const configured = opts.collectorCommand ?? config.collectorCommand;
-    const command = collectorPath(opts.argv0, configured);
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      COLLECTOR_ANALYTICS_DB_PATH:
-        process.env.COLLECTOR_ANALYTICS_DB_PATH ?? defaultAnalyticsDbPath(),
-      COLLECTOR_ANALYTICS_INGEST_URL:
-        process.env.COLLECTOR_ANALYTICS_INGEST_URL ??
-        config.ingestUrl ??
-        DEFAULT_ANALYTICS_INGEST_URL,
-      COLLECTOR_ANALYTICS_WRITE_KEY:
-        process.env.COLLECTOR_ANALYTICS_WRITE_KEY ??
-        config.writeKey ??
-        DEFAULT_ANALYTICS_WRITE_KEY,
-      ...opts.env,
-    };
-    const child = spawn(command, ["--once"], {
-      detached: true,
-      stdio: ["pipe", "ignore", "ignore"],
-      env,
+    const analytics = createAnalytics({
+      host: resolveHost(opts),
+      writeKey: resolveWriteKey(opts),
+      flushIntervalMs: 0,
+      ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
     });
-
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timeout);
-        resolve();
-      };
-      const timeout = setTimeout(() => {
-        try {
-          if (child.pid) process.kill(-child.pid, "SIGTERM");
-        } catch {
-          child.kill("SIGTERM");
-        }
-      }, opts.timeoutMs ?? 1_000);
-
-      child.once("error", finish);
-      child.once("close", finish);
-      child.stdin?.once("error", finish);
-      child.stdin?.end(`${JSON.stringify(event)}\n`);
+    analytics.events.track({
+      type: "track",
+      event: event.name,
+      anonymousId: event.anonymousId,
+      messageId: event.eventId,
+      timestamp: event.timestamp,
+      properties: event.properties,
+      context: { catalogVersion: event.catalogVersion },
     });
+    analytics.metrics.recordMany(
+      metricsFromEvent(event).map((point) => ({
+        name: point.name,
+        value: point.value,
+        unit: point.unit,
+        attributes: point.attributes,
+        time: point.time,
+        messageId: point.messageId,
+      })),
+    );
+    await analytics.flush();
+    analytics.close();
   } catch {
     // Analytics must never affect the command path.
   }

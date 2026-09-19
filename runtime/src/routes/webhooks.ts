@@ -24,6 +24,7 @@ import {
   sessionTemplateOf,
   needsTriggerSession,
 } from "../triggers/prompt.ts";
+import { recordTriggerAnalytics } from "../analytics.ts";
 import { kitDataDir } from "../session-fs.ts";
 import { storeRootDir } from "../image-outputs.ts";
 import {
@@ -215,8 +216,19 @@ export function webhookRoutes(deps: RuntimeDeps) {
         resolved: resolvedSession,
       });
       if (promptResult.status === 409) {
+        recordTriggerAnalytics({
+          provider: provider.id,
+          kind: first.name,
+          result: "failure",
+          error: { status: 409, name: "Conflict" },
+        });
         return json(409, { error: "session is not running" });
       }
+      recordTriggerAnalytics({
+        provider: provider.id,
+        kind: first.name,
+        result: "success",
+      });
       const sessionName =
         promptResult.session ?? resolvedSession?.session?.name ?? undefined;
       return json(202, {
@@ -225,6 +237,11 @@ export function webhookRoutes(deps: RuntimeDeps) {
       });
     }
 
+    recordTriggerAnalytics({
+      provider: provider.id,
+      kind: first.name,
+      result: "success",
+    });
     return json(202, { ok: true });
   });
 }

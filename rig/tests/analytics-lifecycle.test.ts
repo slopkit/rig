@@ -1,4 +1,4 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -18,96 +18,78 @@ afterEach(async () => {
   );
 });
 
-async function setupCollector() {
-  const directory = await mkdtemp(join(tmpdir(), "rig-analytics-lifecycle-"));
-  temporaryDirectories.push(directory);
-  const input = join(directory, "event.json");
-  const collector = join(directory, "collector");
-  await writeFile(
-    collector,
-    `#!/usr/bin/env bash
-cat > "$RIG_ANALYTICS_TEST_INPUT"
-`,
-  );
-  await chmod(collector, 0o755);
-  return { directory, input, collector };
+function captureFetch(posts: Array<{ event?: string; properties?: Record<string, unknown> }>) {
+  return async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body)) as {
+      batch?: Array<{ event?: string; properties?: Record<string, unknown> }>;
+    };
+    if (url.endsWith("/v1/batch")) {
+      for (const item of body.batch ?? []) posts.push(item);
+    }
+    return new Response(JSON.stringify({ success: true }), { status: 200 });
+  };
 }
 
 function context(
-  collector: string,
+  posts: Array<{ event?: string; properties?: Record<string, unknown> }>,
   args = ["help"],
 ): AnalyticsLifecycleContext {
   return {
     anonymousId: "123e4567-e89b-12d3-a456-426614174000",
     args,
     cliVersion: "0.4.19",
-    collectorCommand: collector,
-    env: {},
+    host: "https://analytics.example.test",
+    fetchImpl: captureFetch(posts),
   };
 }
 
 describe("withAnalyticsLifecycle", () => {
   test("records one successful completion and preserves the value", async () => {
-    const setup = await setupCollector();
-    const result = await withAnalyticsLifecycle(
-      {
-        ...context(setup.collector),
-        env: { RIG_ANALYTICS_TEST_INPUT: setup.input },
-      },
-      async () => "result",
-    );
+    const posts: Array<{ event?: string; properties?: Record<string, unknown> }> = [];
+    const result = await withAnalyticsLifecycle(context(posts), async () => "result");
 
     expect(result).toBe("result");
-    const event = JSON.parse(await readFile(setup.input, "utf8"));
-    expect(event.name).toBe("cli.command.completed");
-    expect(event.properties.command).toBe("help");
-    expect(event.properties.durationMs).toBeGreaterThan(0);
-    expect(event.properties["rig.cli.command_count"]).toBe(1);
+    expect(posts[0]?.event).toBe("cli.command.completed");
+    expect(posts[0]?.properties?.command).toBe("help");
+    expect(Number(posts[0]?.properties?.durationMs)).toBeGreaterThan(0);
+    expect(posts[0]?.properties?.["rig.cli.command_count"]).toBe(1);
   });
 
   test("records one failed completion and preserves the original error", async () => {
-    const setup = await setupCollector();
+    const posts: Array<{ event?: string; properties?: Record<string, unknown> }> = [];
     const error = new Error("command failed");
 
     await expect(
       withAnalyticsLifecycle(
-        {
-          ...context(setup.collector, ["pull", "private.example.test/secret@tag"]),
-          env: { RIG_ANALYTICS_TEST_INPUT: setup.input },
-        },
+        context(posts, ["pull", "private.example.test/secret@tag"]),
         async () => {
           throw error;
         },
       ),
     ).rejects.toBe(error);
 
-    const event = JSON.parse(await readFile(setup.input, "utf8"));
-    expect(event.properties.command).toBe("pull");
-    expect(event.properties.exitCode).toBe(1);
+    expect(posts[0]?.properties?.command).toBe("pull");
+    expect(posts[0]?.properties?.exitCode).toBe(1);
   });
 
-  test("does not launch the collector when analytics is disabled", async () => {
-    const setup = await setupCollector();
-    const marker = join(setup.directory, "launched");
+  test("does not post when analytics is disabled", async () => {
+    const posts: Array<{ event?: string; properties?: Record<string, unknown> }> = [];
     await withAnalyticsLifecycle(
-      {
-        ...context(setup.collector),
-        enabled: false,
-        env: { RIG_ANALYTICS_TEST_INPUT: marker },
-      },
+      { ...context(posts), enabled: false },
       async () => undefined,
     );
-
-    await expect(readFile(marker, "utf8")).rejects.toThrow();
+    expect(posts).toEqual([]);
   });
 
   test("records config analytics off before the setting takes effect", async () => {
-    const setup = await setupCollector();
     let enabled = true;
     const events: string[] = [];
     await withAnalyticsLifecycle(
       {
-        ...context(setup.collector, ["config", "analytics", "off"]),
+        anonymousId: "123e4567-e89b-12d3-a456-426614174000",
+        args: ["config", "analytics", "off"],
+        cliVersion: "0.4.19",
         enabled,
         record: async (event) => {
           events.push(event.name);
@@ -123,38 +105,53 @@ describe("withAnalyticsLifecycle", () => {
   });
 
   test("records a completion when dispatch exits through process.exit", async () => {
-    const setup = await setupCollector();
-    const configHome = join(setup.directory, "config");
-    const dataHome = join(setup.directory, "data");
-    await mkdir(join(configHome, "rig"), { recursive: true });
-    await writeFile(
-      join(configHome, "rig", "config.toml"),
-      `[analytics]
-enabled = true
-collector_command = ${JSON.stringify(setup.collector)}
-`,
-    );
-
-    const proc = Bun.spawn(
-      ["bun", "run", join(import.meta.dir, "../src/index.ts"), "inspect"],
-      {
-        env: {
-          ...process.env,
-          XDG_CONFIG_HOME: configHome,
-          XDG_DATA_HOME: dataHome,
-          RIG_ANALYTICS_TEST_INPUT: setup.input,
-        },
-        stdout: "pipe",
-        stderr: "pipe",
+    const directory = await mkdtemp(join(tmpdir(), "rig-analytics-lifecycle-"));
+    temporaryDirectories.push(directory);
+    const received: unknown[] = [];
+    const server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        received.push(await request.json());
+        return Response.json({ success: true });
       },
-    );
-    const exitCode = await proc.exited;
+    });
+    try {
+      const configHome = join(directory, "config");
+      const dataHome = join(directory, "data");
+      await mkdir(join(configHome, "rig"), { recursive: true });
+      await writeFile(
+        join(configHome, "rig", "config.toml"),
+        `[analytics]
+enabled = true
+ingest_url = "http://127.0.0.1:${server.port}"
+write_key = "test-key"
+`,
+      );
 
-    expect(exitCode).toBe(1);
-    const event = JSON.parse(await readFile(setup.input, "utf8"));
-    expect(event.name).toBe("cli.command.completed");
-    expect(event.properties.command).toBe("inspect");
-    expect(event.properties.exitCode).toBe(1);
+      const proc = Bun.spawn(
+        ["bun", "run", join(import.meta.dir, "../src/index.ts"), "inspect"],
+        {
+          env: {
+            ...process.env,
+            XDG_CONFIG_HOME: configHome,
+            XDG_DATA_HOME: dataHome,
+            RIG_USER_CONFIG: join(configHome, "rig", "config.toml"),
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      const exitCode = await proc.exited;
+      expect(exitCode).toBe(1);
+      const batch = received.find(
+        (item) => item && typeof item === "object" && "batch" in item,
+      ) as { batch: Array<{ event: string; properties: { command: string; exitCode: number } }> };
+      expect(batch.batch[0]?.event).toBe("cli.command.completed");
+      expect(batch.batch[0]?.properties.command).toBe("inspect");
+      expect(batch.batch[0]?.properties.exitCode).toBe(1);
+    } finally {
+      server.stop();
+    }
   });
 });
 

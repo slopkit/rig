@@ -31,14 +31,7 @@ repositories = [
 # It never records prompts, responses, raw argv, URLs, tokens, file paths,
 # repository contents, environment variables, or command arguments.
 #
-# Events are kept locally in:
-#   $XDG_DATA_HOME/rig/analytics.duckdb
-# (default: ~/.local/share/rig/analytics.duckdb)
-# Inspect them directly with DuckDB, for example:
-#   duckdb ~/.local/share/rig/analytics.duckdb \
-#     'select event_timestamp, event_name, properties from analytics_events order by event_timestamp desc;'
-#
-# When enabled, the bundled collector sends sanitized events in the
-# background to the SlopKit product analytics service. The dashboard is:
+# When enabled, the @slopkit/analytics SDK posts sanitized events to
+# /v1/batch and rig.* metric points to /v1/metrics. The dashboard is:
 #   https://analytics.slopkit.dev
-# A collector failure or timeout does not change the rig command result.
+# A collector failure does not change the rig command result.

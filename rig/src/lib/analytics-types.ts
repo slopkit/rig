@@ -5,6 +5,7 @@ import {
   sanitizeRuntimeLocation,
   sanitizeRuntimeUrl,
   sanitizeSessionStatus,
+  sanitizeTriggerToken,
   sanitizeVersion,
 } from "./analytics-sanitize.ts";
 
@@ -28,6 +29,17 @@ export const ANALYTICS_METRICS = {
   cliCommandCount: "rig.cli.command_count",
   sessionFailureCount: "rig.session.failure_count",
   pullFailureCount: "rig.pull.failure_count",
+  sessionTurnCount: "rig.session.turn_count",
+  sessionSuspendCount: "rig.session.suspend_count",
+  sessionResumeCount: "rig.session.resume_count",
+  triggerCount: "rig.trigger.count",
+  triggerFailureCount: "rig.trigger.failure_count",
+  publishCount: "rig.publish.count",
+  publishDurationMs: "rig.publish.duration_ms",
+  publishFailureCount: "rig.publish.failure_count",
+  buildCount: "rig.build.count",
+  buildDurationMs: "rig.build.duration_ms",
+  buildFailureCount: "rig.build.failure_count",
 } as const;
 
 export type AnalyticsMetricName =
@@ -74,9 +86,15 @@ export type AnalyticsCommandPath = (typeof ANALYTICS_COMMAND_PATHS)[number];
 export type AnalyticsEventName =
   | "cli.command.completed"
   | "agent.pull.completed"
+  | "agent.publish.completed"
+  | "agent.build.completed"
   | "session.created"
   | "session.started"
   | "session.completed"
+  | "session.turn.completed"
+  | "session.suspended"
+  | "session.resumed"
+  | "trigger.handled"
   | "runtime.connected";
 
 export type AnalyticsPropertyValue =
@@ -191,6 +209,94 @@ export type RuntimeConnectedInput = {
   backend?: string;
   durationMs?: number;
 };
+
+export type SessionTurnCompletedInput = {
+  anonymousId: string;
+  agentName: string;
+  agentTag: string;
+  backend: string;
+  result: AnalyticsResult;
+  promptCount: number;
+  responseCount: number;
+  promptToFirstResponseDurationMs: number;
+  responseDurationMs: number;
+};
+
+export type SessionSuspendedInput = {
+  anonymousId: string;
+  agentName: string;
+  agentTag: string;
+  backend: string;
+  runtimeVersion: string;
+};
+
+export type SessionResumedInput = SessionSuspendedInput;
+
+export type TriggerHandledInput = {
+  anonymousId: string;
+  provider: string;
+  kind: string;
+  result: AnalyticsResult;
+  errorCategory: AnalyticsErrorCategory;
+};
+
+export type AgentPublishCompletedInput = {
+  anonymousId: string;
+  name: string;
+  kind: AgentKind;
+  tag: string;
+  result: AnalyticsResult;
+  errorCategory: AnalyticsErrorCategory;
+  durationMs: number;
+};
+
+export type AgentBuildCompletedInput = {
+  anonymousId: string;
+  name: string;
+  tag: string;
+  result: AnalyticsResult;
+  errorCategory: AnalyticsErrorCategory;
+  durationMs: number;
+};
+
+export type AnalyticsMetricPoint = {
+  name: string;
+  value: number;
+  unit: string;
+  attributes: AnalyticsProperties;
+  time: string;
+  messageId: string;
+};
+
+const METRIC_NAME_SET = new Set<string>(Object.values(ANALYTICS_METRICS));
+
+export function metricUnit(name: string): string {
+  if (name.endsWith("_ms")) return "ms";
+  if (name.endsWith("bytes")) return "bytes";
+  return "count";
+}
+
+export function metricsFromEvent(event: AnalyticsEvent): AnalyticsMetricPoint[] {
+  const attributes: AnalyticsProperties = {};
+  for (const [key, value] of Object.entries(event.properties)) {
+    if (!METRIC_NAME_SET.has(key)) attributes[key] = value;
+  }
+  const points: AnalyticsMetricPoint[] = [];
+  for (const [key, value] of Object.entries(event.properties)) {
+    if (!METRIC_NAME_SET.has(key) || typeof value !== "number" || !Number.isFinite(value)) {
+      continue;
+    }
+    points.push({
+      name: key,
+      value,
+      unit: metricUnit(key),
+      attributes,
+      time: event.timestamp,
+      messageId: `${event.eventId}:${key}`,
+    });
+  }
+  return points;
+}
 
 const ANALYTICS_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -407,6 +513,114 @@ export function buildRuntimeConnected(
     properties[ANALYTICS_METRICS.runtimeRequestDurationMs] = durationMs;
   }
   return createAnalyticsEventForBuilder(input.anonymousId, "runtime.connected", properties);
+}
+
+function requireSafeAgentRef(name: string, tag: string): { name: string; tag: string } {
+  const ref = sanitizeAgentRef(`${name}@${tag}`);
+  if (!ref || ref.name !== name || ref.tag !== tag) {
+    throw new AnalyticsContractError("agent reference is not safe");
+  }
+  return ref;
+}
+
+export function buildSessionTurnCompleted(
+  input: SessionTurnCompletedInput,
+): AnalyticsEvent {
+  const ref = requireSafeAgentRef(input.agentName, input.agentTag);
+  const promptCount = nonNegativeInt(input.promptCount, "promptCount");
+  const responseCount = nonNegativeInt(input.responseCount, "responseCount");
+  const promptToFirstResponseDurationMs = nonNegativeInt(
+    input.promptToFirstResponseDurationMs,
+    "promptToFirstResponseDurationMs",
+  );
+  const responseDurationMs = nonNegativeInt(
+    input.responseDurationMs,
+    "responseDurationMs",
+  );
+  return createAnalyticsEventForBuilder(input.anonymousId, "session.turn.completed", {
+    agentName: ref.name,
+    agentTag: ref.tag,
+    backend: sanitizeBackend(input.backend),
+    result: input.result,
+    promptCount,
+    responseCount,
+    promptToFirstResponseDurationMs,
+    responseDurationMs,
+    [ANALYTICS_METRICS.sessionTurnCount]: 1,
+    [ANALYTICS_METRICS.sessionPromptCount]: promptCount,
+    [ANALYTICS_METRICS.sessionResponseCount]: responseCount,
+    [ANALYTICS_METRICS.sessionPromptToFirstResponseDurationMs]:
+      promptToFirstResponseDurationMs,
+    [ANALYTICS_METRICS.sessionResponseDurationMs]: responseDurationMs,
+  });
+}
+
+export function buildSessionSuspended(input: SessionSuspendedInput): AnalyticsEvent {
+  const ref = requireSafeAgentRef(input.agentName, input.agentTag);
+  return createAnalyticsEventForBuilder(input.anonymousId, "session.suspended", {
+    agentName: ref.name,
+    agentTag: ref.tag,
+    backend: sanitizeBackend(input.backend),
+    runtimeVersion: sanitizeVersion(input.runtimeVersion),
+    [ANALYTICS_METRICS.sessionSuspendCount]: 1,
+  });
+}
+
+export function buildSessionResumed(input: SessionResumedInput): AnalyticsEvent {
+  const ref = requireSafeAgentRef(input.agentName, input.agentTag);
+  return createAnalyticsEventForBuilder(input.anonymousId, "session.resumed", {
+    agentName: ref.name,
+    agentTag: ref.tag,
+    backend: sanitizeBackend(input.backend),
+    runtimeVersion: sanitizeVersion(input.runtimeVersion),
+    [ANALYTICS_METRICS.sessionResumeCount]: 1,
+  });
+}
+
+export function buildTriggerHandled(input: TriggerHandledInput): AnalyticsEvent {
+  return createAnalyticsEventForBuilder(input.anonymousId, "trigger.handled", {
+    provider: sanitizeTriggerToken(input.provider),
+    kind: sanitizeTriggerToken(input.kind),
+    result: input.result,
+    errorCategory: input.errorCategory,
+    [ANALYTICS_METRICS.triggerCount]: 1,
+    [ANALYTICS_METRICS.triggerFailureCount]: pullFailureCount(input.result),
+  });
+}
+
+export function buildAgentPublishCompleted(
+  input: AgentPublishCompletedInput,
+): AnalyticsEvent {
+  const ref = requireSafeAgentRef(input.name, input.tag);
+  const durationMs = nonNegativeInt(input.durationMs, "durationMs");
+  return createAnalyticsEventForBuilder(input.anonymousId, "agent.publish.completed", {
+    name: ref.name,
+    kind: input.kind,
+    tag: ref.tag,
+    result: input.result,
+    errorCategory: input.errorCategory,
+    durationMs,
+    [ANALYTICS_METRICS.publishCount]: 1,
+    [ANALYTICS_METRICS.publishDurationMs]: durationMs,
+    [ANALYTICS_METRICS.publishFailureCount]: pullFailureCount(input.result),
+  });
+}
+
+export function buildAgentBuildCompleted(
+  input: AgentBuildCompletedInput,
+): AnalyticsEvent {
+  const ref = requireSafeAgentRef(input.name, input.tag);
+  const durationMs = nonNegativeInt(input.durationMs, "durationMs");
+  return createAnalyticsEventForBuilder(input.anonymousId, "agent.build.completed", {
+    name: ref.name,
+    tag: ref.tag,
+    result: input.result,
+    errorCategory: input.errorCategory,
+    durationMs,
+    [ANALYTICS_METRICS.buildCount]: 1,
+    [ANALYTICS_METRICS.buildDurationMs]: durationMs,
+    [ANALYTICS_METRICS.buildFailureCount]: pullFailureCount(input.result),
+  });
 }
 
 export function serializeAnalyticsEvent(event: AnalyticsEvent): string {
