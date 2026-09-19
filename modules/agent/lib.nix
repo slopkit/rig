@@ -235,9 +235,39 @@ let
     in
     builtins.deepSeq [ validated _sessionAgree ] validated;
 
-  collectServices = layersExport: compose:
+  mergeService = prev: next:
     let
-      merged = lib.foldl' (acc: n: acc // layersExport.${n}.services) { } compose;
+      pick = field:
+        if next.${field} or null != null then next.${field}
+        else prev.${field} or null;
+    in
+    {
+      command = pick "command";
+      env = (prev.env or { }) // (next.env or { });
+      ready = pick "ready";
+      work = pick "work";
+    };
+
+  foldServices = acc: incoming:
+    lib.foldl'
+      (acc2: name:
+        acc2 // {
+          ${name} =
+            if acc2 ? ${name}
+            then mergeService acc2.${name} incoming.${name}
+            else incoming.${name};
+        }
+      )
+      acc
+      (lib.attrNames incoming);
+
+  collectServices = layersExport: compose: agentOverlay:
+    let
+      merged = lib.foldl'
+        (acc: n: foldServices acc (layersExport.${n}.services or { }))
+        { }
+        compose;
+      withAgent = foldServices merged agentOverlay;
       workOrder = lib.concatMap
         (n:
           lib.filter
@@ -248,15 +278,28 @@ let
             (lib.attrNames layersExport.${n}.services)
         )
         compose;
-      lastWork = if workOrder == [ ] then null else lib.last workOrder;
+      overlayWork = lib.filter
+        (name: (agentOverlay.${name}.work or null) != null)
+        (lib.attrNames agentOverlay);
+      lastWork =
+        if overlayWork != [ ] then lib.last overlayWork
+        else if workOrder == [ ] then null
+        else lib.last workOrder;
+      stripped = lib.mapAttrs
+        (name: s:
+          if lastWork != null && name != lastWork && s.work != null
+          then s // { work = null; }
+          else s
+        )
+        withAgent;
     in
     lib.mapAttrs
       (name: s:
-        if lastWork != null && name != lastWork && s.work != null
-        then s // { work = null; }
+        if s.command == null then
+          throw "service '${name}' has no command"
         else s
       )
-      merged;
+      stripped;
 
   harnessLib = import ../harness { inherit lib; };
 
@@ -314,7 +357,7 @@ rec {
         triggerProviders = collectTriggerProviders layersExport compose;
         triggers = collectTriggers layersExport compose cfg.triggers triggerProviders;
         tools = collectTools layersExport compose;
-        services = collectServices layersExport compose;
+        services = collectServices layersExport compose cfg.services;
         skills = collectSkills layersExport compose;
         hooks = collectHooks layersExport compose;
         models = collectModels layersExport compose;

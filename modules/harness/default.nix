@@ -2,9 +2,8 @@
 # (skills, hooks, models). Materialize applies every supported harness.
 { lib }:
 let
-  # Write order is load-bearing: materialize applies these in order, so a composition
-  # with `flue` overwrites the collected services.json / harness.json. Keep
-  # `flue` last; the `flue-opencode-overwrite` flake check asserts it.
+  # Write order is load-bearing: materialize applies these in order. Keep
+  # `flue` last so a flue composition overwrites harness.json to service mode.
   names = [ "claude" "flue" ];
 
   impl = {

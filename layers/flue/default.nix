@@ -61,6 +61,23 @@ in
 
     packages = [ nodejs flueNpm ];
 
+    # Template listen address. The runtime allocates a free loopback port per
+    # session and rewrites services.json before it starts the service.
+    # Composing layers/agents overlay FLUE_AGENT_MODULE and optional
+    # FLUE_DB_MODULE onto env.
+    services.flue = {
+      command = [ "flue-agent-server" ];
+      env = {
+        FLUE_LISTEN = "127.0.0.1:3583";
+        CI_PROJECT_DIR = "/home/agent/workdir";
+      };
+      ready = { tcp = "127.0.0.1:3583"; timeoutMs = 60000; };
+      work = {
+        kind = "http";
+        url = "http://127.0.0.1:3583/v1/prompt";
+      };
+    };
+
     sandbox = {
       fs.writeAllow = [ "/workspace" "/home/agent" ];
     };

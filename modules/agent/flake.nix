@@ -124,10 +124,16 @@
                   command = [ "first" ];
                   work.kind = "acp";
                 };
-                duplicate.command = [ "early" ];
+                duplicate = {
+                  command = [ "early" ];
+                  env.KEEP = "yes";
+                };
               };
               later.services = {
-                duplicate.command = [ "later" ];
+                duplicate = {
+                  command = [ "later" ];
+                  env.FLUE_AGENT_MODULE = "/lib/demo.ts";
+                };
                 work = {
                   command = [ "work" ];
                   work = { kind = "http"; url = "http://127.0.0.1:3000"; };
@@ -137,6 +143,27 @@
             agentModule = { layers, ... }: {
               agent.name = "services-smoke";
               agent.compose = [ layers.early layers.later ];
+              agent.services.duplicate.env.FLUE_LISTEN = "127.0.0.1:9";
+            };
+          };
+          flueEnvMat = engine.materializeAgent {
+            skipInit = true;
+            layerModules = {
+              base = fixture.base;
+              flue.services.flue = {
+                command = [ "flue-agent-server" ];
+                env = {
+                  FLUE_LISTEN = "127.0.0.1:3583";
+                  CI_PROJECT_DIR = "/home/agent/workdir";
+                };
+                ready = { tcp = "127.0.0.1:3583"; timeoutMs = 60000; };
+                work = { kind = "http"; url = "http://127.0.0.1:3583/v1/prompt"; };
+              };
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "flue-env-smoke";
+              agent.compose = [ layers.flue ];
+              agent.services.flue.env.FLUE_AGENT_MODULE = "/lib/agents/demo.ts";
             };
           };
           triggerLayer = {
@@ -360,7 +387,21 @@
             ''
               jq -e '.services.first.work == null or (.services.first | has("work") | not)' "$mat/services.json" >/dev/null
               jq -e '.services.duplicate.command == ["later"]' "$mat/services.json" >/dev/null
+              jq -e '.services.duplicate.env.KEEP == "yes"' "$mat/services.json" >/dev/null
+              jq -e '.services.duplicate.env.FLUE_AGENT_MODULE == "/lib/demo.ts"' "$mat/services.json" >/dev/null
+              jq -e '.services.duplicate.env.FLUE_LISTEN == "127.0.0.1:9"' "$mat/services.json" >/dev/null
               jq -e '.services.work.work == {"kind":"http","url":"http://127.0.0.1:3000"}' "$mat/services.json" >/dev/null
+              jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
+              touch "$out"
+            '';
+          flue-service-env = pkgs.runCommand "rig-flue-service-env"
+            { mat = flueEnvMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              jq -e '.services.flue.command == ["flue-agent-server"]' "$mat/services.json" >/dev/null
+              jq -e '.services.flue.env.FLUE_LISTEN == "127.0.0.1:3583"' "$mat/services.json" >/dev/null
+              jq -e '.services.flue.env.CI_PROJECT_DIR == "/home/agent/workdir"' "$mat/services.json" >/dev/null
+              jq -e '.services.flue.env.FLUE_AGENT_MODULE == "/lib/agents/demo.ts"' "$mat/services.json" >/dev/null
+              jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt"}' "$mat/services.json" >/dev/null
               jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
               touch "$out"
             '';

@@ -46,5 +46,11 @@ in
       default = false;
       description = "If true, deny built-in harness tools and allow only collected layer tools. Combined with any layer `disableNativeTools` (OR).";
     };
+
+    services = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule (import ./service.nix { inherit lib; }));
+      default = { };
+      description = "Agent-level service overlay. Merged onto collected layer services after compose (env union, later non-null command/ready/work win).";
+    };
   };
 }

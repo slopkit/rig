@@ -19,6 +19,6 @@ and do not run `flue run` — the session service owns the runtime and its
 conversation state.
 
 The service loads one agent module from `FLUE_AGENT_MODULE`, an absolute path
-such as `/lib/node_modules/@slopkit/agency/src/agents/developer.ts`. Agent
-packages live under `/lib`; the workspace's own `node_modules` stays in the
-workdir and is never on the agent's module path.
+the composing layer or agent sets on `services.flue.env`. Agent packages live
+under `/lib`; the workspace's own `node_modules` stays in the workdir and is
+never on the agent's module path.
