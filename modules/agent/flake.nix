@@ -79,7 +79,32 @@
               agent.compose = [ layers.copy ];
             };
           };
+          initLayer = {
+            packages = [ pkgs.netcat ];
+            materializeGenerator = _: {
+              initCapture = [ "init.marker" ];
+            };
+            services.marker = {
+              command = [
+                "sh"
+                "-c"
+                "printf 'ok\\n' > \"$HOME/init.marker\"; exec nc -l 127.0.0.1 18421"
+              ];
+              ready = { tcp = "127.0.0.1:18421"; timeoutMs = 10000; };
+            };
+          };
+          initMat = engine.materializeAgent {
+            layerModules = {
+              base = fixture.base;
+              init = initLayer;
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "init-smoke";
+              agent.compose = [ layers.init ];
+            };
+          };
           opencodeMat = engine.materializeAgent {
+            skipInit = true;
             layerModules = {
               base = fixture.base;
               behavior = behaviorLayer;
@@ -297,6 +322,14 @@
               grep -qx copied "$mat/vendor/copied/marker.txt"
               touch "$out"
             '';
+          home-init = pkgs.runCommand "rig-home-init"
+            { mat = initMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              test -f "$mat/init.marker"
+              grep -qx ok "$mat/init.marker"
+              jq -e '.["init.marker"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
+              touch "$out"
+            '';
           opencode-generation = pkgs.runCommand "rig-opencode-generation"
             { mat = opencodeMat; nativeBuildInputs = [ pkgs.jq ]; }
             ''
@@ -311,10 +344,15 @@
               test -e "$mat/.agents/skills"
               test -f "$mat/.config/opencode/package.json"
               test -f "$mat/.config/opencode/package-lock.json"
+              test -f "$mat/.opencode/package.json"
+              test -f "$mat/.opencode/package-lock.json"
               jq -e '.dependencies["@opencode-ai/plugin"]' "$mat/.config/opencode/package.json" >/dev/null
               jq -e '.[".config/opencode/node_modules"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
+              jq -e '.[".opencode/node_modules"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
               test -L "$mat/.config/opencode/node_modules"
+              test -L "$mat/.opencode/node_modules"
               test -f "$mat/.config/opencode/node_modules/@opencode-ai/plugin/package.json"
+              test -f "$mat/.opencode/node_modules/@opencode-ai/plugin/package.json"
               touch "$out"
             '';
           services-behavior = pkgs.runCommand "rig-services-behavior"

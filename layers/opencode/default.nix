@@ -4,6 +4,8 @@ let
   generate = import ./files.nix;
   pluginVersion = (builtins.fromJSON (builtins.readFile ./plugin/package.json)).dependencies."@opencode-ai/plugin";
   pluginPackageJson = builtins.toJSON {
+    name = "opencode-plugin-deps";
+    private = true;
     dependencies."@opencode-ai/plugin" = pluginVersion;
   } + "\n";
 in
@@ -15,11 +17,21 @@ in
     in generated // {
       files = generated.files // {
         ".config/opencode/package.json" = pluginPackageJson;
+        ".opencode/package.json" = pluginPackageJson;
       };
       sourceFiles = generated.sourceFiles // {
         ".config/opencode/package-lock.json" = ./plugin/package-lock.json;
+        ".opencode/package-lock.json" = ./plugin/package-lock.json;
       };
-      copies.".config/opencode/node_modules" = "${plugin}/lib/node_modules";
+      copies = {
+        ".config/opencode/node_modules" = "${plugin}/lib/node_modules";
+        ".opencode/node_modules" = "${plugin}/lib/node_modules";
+      };
+      initCapture = [
+        ".config/opencode"
+        ".opencode"
+        ".cache/opencode"
+      ];
     };
   services.opencode = {
     command = [ "bash" "./harness/opencode/acp.sh" ];

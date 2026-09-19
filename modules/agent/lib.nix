@@ -326,7 +326,7 @@ rec {
               base = layersExport.${n};
               generator = evaluated.layers.${n}.materializeGenerator;
               generated =
-                if generator == null then { files = { }; sourceFiles = { }; skillLinks = [ ]; links = { }; copies = { }; }
+                if generator == null then { files = { }; sourceFiles = { }; skillLinks = [ ]; links = { }; copies = { }; initCapture = [ ]; }
                 else generator {
                   inherit lib hooks models tools disableNativeTools;
                 };
@@ -350,6 +350,7 @@ rec {
               skillLinks = base.skillLinks ++ (generated.skillLinks or [ ]);
               links = generated.links or { };
               copies = generated.copies or { };
+              initCapture = generated.initCapture or [ ];
             });
         # Force validation eagerly so unknown provider/kind and duplicate
         # provider routes throw during `lib.eval` (catchable by `tryEval`),
@@ -405,9 +406,10 @@ rec {
     , layerDirs ? { }
     , agentModule
     , harness ? "" # ignored: every supported harness is always applied
+    , skipInit ? false
     }:
     import ./materialize.nix {
-      inherit pkgs lib skillSrc;
+      inherit pkgs lib skillSrc skipInit;
       agent = eval {
         inherit layerModules layerDirs;
         agentModules = [ agentModule ];

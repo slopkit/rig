@@ -239,8 +239,10 @@
       description = ''
         Self-contained Nix generator for vendor files derived from composed
         capabilities. May return `files`, `sourceFiles`, `skillLinks`, `links`
-        (store symlinks) and `copies` (store trees recorded in `copies.json`
-        and reflink-copied into `$HOME` on session create).
+        (store symlinks), `copies` (store trees recorded in `copies.json`
+        and reflink-copied into `$HOME` on session create), and `initCapture`
+        (home-relative paths snapshotted after session services become ready
+        during materialize).
       '';
     };
 

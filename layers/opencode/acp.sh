@@ -5,4 +5,6 @@ set -euo pipefail
 listen="${OPENCODE_ACP_LISTEN:-127.0.0.1:4096}"
 host="${listen%:*}"
 port="${listen##*:}"
-exec opencode acp --cwd /home/agent/workdir --hostname "$host" --port "$port"
+cwd="${OPENCODE_ACP_CWD:-$HOME/workdir}"
+mkdir -p "$cwd"
+exec opencode acp --cwd "$cwd" --hostname "$host" --port "$port"

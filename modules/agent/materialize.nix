@@ -7,6 +7,7 @@
 , lib
 , skillSrc
 , agent # from lib.eval mode=agent
+, skipInit ? false
 }:
 let
   name = agent.name;
@@ -409,6 +410,11 @@ let
     (acc: layer: acc // (layer.copies or { }))
     { }
     composeLayers;
+  initCapture = lib.unique (lib.concatMap (layer: layer.initCapture or [ ]) composeLayers);
+  initServices = lib.filterAttrs
+    (_: s: s.ready != null && s.ready.tcp != null)
+    agent.services;
+  needInit = !skipInit && initServices != { };
   copiesJson = builtins.toJSON (lib.mapAttrs (_: t: toString t) copiedTrees);
 
   layerStoreCopies =
@@ -423,8 +429,8 @@ let
         '')
         copiedTrees
     );
-in
-pkgs.runCommand "kit-agent-${name}"
+
+  writeAgent = pkgs.runCommand "kit-agent-${name}${lib.optionalString needInit "-pre"}"
 {
   preferLocalBuild = true;
   allowSubstitutes = false;
@@ -473,4 +479,160 @@ pkgs.runCommand "kit-agent-${name}"
     ${lib.optionalString (packagesEnv != null) ''
       ln -s ${packagesEnv} "$out/packages"
     ''}
-  ''
+  '';
+
+  applyDeclaredCopies = lib.concatStrings (
+    lib.mapAttrsToList
+      (dest: target: ''
+        destPath="$staging/"${lib.escapeShellArg dest}
+        rm -rf "$destPath"
+        mkdir -p "$(dirname "$destPath")"
+        cp -a ${lib.escapeShellArg (toString target)} "$destPath"
+        chmod -R u+w "$destPath"
+      '')
+      copiedTrees
+  );
+
+  splitHostPort = tcp:
+    let
+      parts = lib.splitString ":" tcp;
+    in
+    {
+      host = lib.concatStringsSep ":" (lib.init parts);
+      port = lib.last parts;
+    };
+
+  runInitServices = lib.concatMapStrings
+    (svcName:
+      let
+        s = initServices.${svcName};
+        hp = splitHostPort s.ready.tcp;
+        timeoutSec = (s.ready.timeoutMs or 60000) / 1000;
+        envExports = lib.concatStringsSep "\n" (
+          lib.mapAttrsToList
+            (k: v: "export ${k}=${lib.escapeShellArg v}")
+            (s.env or { })
+        );
+        argv = lib.concatMapStringsSep " " lib.escapeShellArg s.command;
+      in
+      ''
+        echo "init service ${svcName} listen=${s.ready.tcp}"
+        ${envExports}
+        (
+          cd "$HOME"
+          ${argv}
+        ) &
+        init_pid=$!
+        ready=0
+        for i in $(seq 1 ${toString (timeoutSec * 10)}); do
+          if ${pkgs.netcat}/bin/nc -z ${lib.escapeShellArg hp.host} ${lib.escapeShellArg hp.port} 2>/dev/null; then
+            ready=1
+            break
+          fi
+          if ! kill -0 "$init_pid" 2>/dev/null; then
+            echo "init service ${svcName} exited before listen"
+            wait "$init_pid" || true
+            exit 1
+          fi
+          sleep 0.1
+        done
+        if [ "$ready" != 1 ]; then
+          echo "init service ${svcName} ready timeout waiting for ${s.ready.tcp}"
+          kill "$init_pid" 2>/dev/null || true
+          wait "$init_pid" 2>/dev/null || true
+          exit 1
+        fi
+        kill "$init_pid" 2>/dev/null || true
+        wait "$init_pid" 2>/dev/null || true
+      ''
+    )
+    (lib.attrNames initServices);
+
+  copyInitCapture = lib.concatMapStrings
+    (dest: ''
+      if [ ! -e "$staging/"${lib.escapeShellArg dest} ]; then
+        echo "init did not write ${dest}"
+        exit 1
+      fi
+      mkdir -p "$out/$(dirname ${lib.escapeShellArg dest})"
+      cp -a "$staging/"${lib.escapeShellArg dest} "$out/"${lib.escapeShellArg dest}
+    '')
+    initCapture;
+
+  initHome =
+    if !needInit then null else
+    pkgs.runCommand "kit-agent-${name}-init-home"
+      {
+        preferLocalBuild = true;
+        allowSubstitutes = false;
+        nativeBuildInputs = [ pkgs.netcat pkgs.procps pkgs.cacert ];
+        SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+        NIX_SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+      }
+      ''
+        set -euo pipefail
+        staging=$(mktemp -d)
+        cp -a ${writeAgent}/. "$staging/"
+        chmod -R u+w "$staging"
+        ${applyDeclaredCopies}
+        export HOME="$staging"
+        export XDG_CACHE_HOME="$staging/.cache"
+        export XDG_CONFIG_HOME="$staging/.config"
+        export SSL_CERT_FILE="$SSL_CERT_FILE"
+        export NIX_SSL_CERT_FILE="$NIX_SSL_CERT_FILE"
+        export PATH="${lib.optionalString (packagesEnv != null) "${packagesEnv}/bin:"}$PATH"
+        mkdir -p "$staging/workdir" "$staging/.cache/opencode"
+        ${runInitServices}
+        mkdir -p "$out"
+        ${if initCapture == [ ] then ''
+          cp -a "$staging"/. "$out/"
+        '' else copyInitCapture}
+      '';
+
+  copiedTreesFinal =
+    let
+      underCapture = dest:
+        lib.any (cap: dest == cap || lib.hasPrefix (cap + "/") dest) initCapture;
+      kept = lib.filterAttrs (dest: _: !needInit || !underCapture dest) copiedTrees;
+    in
+    kept
+    // lib.optionalAttrs needInit (
+      lib.listToAttrs (
+        map
+          (dest: { name = dest; value = "${initHome}/${dest}"; })
+          initCapture
+      )
+    );
+
+  finalCopiesJson = builtins.toJSON (lib.mapAttrs (_: t: toString t) copiedTreesFinal);
+
+  final = pkgs.runCommand "kit-agent-${name}"
+    {
+      preferLocalBuild = true;
+      allowSubstitutes = false;
+    }
+    ''
+      set -euo pipefail
+      cp -a ${writeAgent}/. "$out/"
+      chmod -R u+w "$out"
+      ${lib.optionalString (copiedTreesFinal != { }) ''
+        printf '%s\n' ${lib.escapeShellArg finalCopiesJson} > "$out/copies.json"
+      ''}
+      ${lib.concatMapStrings
+        (dest:
+          let target = copiedTreesFinal.${dest};
+          in ''
+            mkdir -p "$out/$(dirname ${lib.escapeShellArg dest})"
+            destPath="$out/"${lib.escapeShellArg dest}
+            if [ -L "$destPath" ]; then
+              rm -f "$destPath"
+            else
+              rm -rf "$destPath"
+            fi
+            ln -sfn ${lib.escapeShellArg (toString target)} "$destPath"
+          '')
+        (lib.sort (a: b: lib.stringLength a > lib.stringLength b) (lib.attrNames copiedTreesFinal))
+      }
+    '';
+in
+if needInit then (if initCapture == [ ] then initHome else final) else writeAgent
