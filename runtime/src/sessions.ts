@@ -177,14 +177,15 @@ export class SessionStore {
     } catch (e) {
       this.pending.delete(id);
       const error = e instanceof Error ? e.message : String(e);
+      const latest = this.byId.get(id) ?? current;
       this.byId.set(id, {
-        ...current,
+        ...latest,
         status: "failed",
         progress: undefined,
         transfer: undefined,
         error,
       });
-      runtimeLog(`session ${current.name ?? id} failed: ${error}`);
+      runtimeLog(`session ${latest.name ?? id} failed: ${error}`);
       noteProcess(id, `failed: ${error}`);
       const failed = this.byId.get(id)!;
       settleSessionAnalytics(failed);

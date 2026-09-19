@@ -84,4 +84,51 @@ describe("nix create persists fs before start", () => {
       expect(reloaded.get(created.id)?.fs?.homeDir).toBe(settled.fs?.homeDir);
     }
   });
+
+  test("failed create keeps fs on the sqlite row after start throws", async () => {
+    const materialize = join(tempRoot, "materialize");
+    const root = join(tempRoot, "root");
+    mkdirSync(materialize, { recursive: true });
+    mkdirSync(root, { recursive: true });
+
+    const spy = spyOn(processes, "startSessionProcesses").mockImplementation(
+      async () => {
+        throw new Error("start boom");
+      },
+    );
+
+    const dataDir = join(tempRoot, "data");
+    try {
+      const store = new SessionStore(
+        {
+          nix: createNixBackend({
+            workspaceRoot: tempRoot,
+            resolveOutputs: async () => ({ materialize, root }),
+          }),
+        },
+        { persist: true, dataDir },
+      );
+      const created = store.beginCreate({
+        name: "fs-fail",
+        agent: "test-agent",
+        backend: "nix",
+      });
+      const settled = await store.runCreate(created.id);
+      expect(settled.status).toBe("failed");
+      expect(settled.error).toBe("start boom");
+      expect(settled.fs?.homeDir).toContain("/sessions/");
+
+      const reloaded = new SessionStore(
+        { nix: createTestNixBackend() },
+        { persist: true, dataDir },
+      );
+      const row = reloaded.get(created.id);
+      expect(row?.status).toBe("failed");
+      expect(row?.error).toBe("start boom");
+      expect(row?.fs?.homeDir).toBe(settled.fs?.homeDir);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
+
