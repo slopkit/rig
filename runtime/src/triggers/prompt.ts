@@ -279,10 +279,11 @@ async function settleTriggerSession(
   deps: PromptDeps,
 ): Promise<ResolvedTriggerSession> {
   const { store } = deps;
-  if (existing.status === "stopped" || existing.status === "failed") {
-    return rejectTriggerSession(deps, existing, `is ${existing.status}`);
+  await store.whenReady(existing.id);
+  let session = store.get(existing.id) ?? existing;
+  if (session.status === "stopped" || session.status === "failed") {
+    return rejectTriggerSession(deps, session, `is ${session.status}`);
   }
-  let session = existing;
   if (session.status === "creating") {
     session = await store.whenSettled(existing.id);
   }

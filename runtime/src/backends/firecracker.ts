@@ -5,7 +5,7 @@
  * Stub sessions are `idle` (not `running`) — no guest is executing.
  */
 import { existsSync } from "node:fs";
-import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
+import type { Backend, CreateHooks, SessionRecord, SessionSpec } from "./types.ts";
 import { applySandboxPolicy } from "../sandbox.ts";
 
 function kvmAvailable(): boolean {
@@ -16,7 +16,7 @@ export function createFirecrackerBackend(workspaceRoot = process.cwd()): Backend
   const allowStub = process.env.KIT_FIRECRACKER_STUB !== "0";
   return {
     id: "firecracker",
-    async create(spec: SessionSpec): Promise<SessionRecord> {
+    async create(spec: SessionSpec, _hooks?: CreateHooks): Promise<SessionRecord> {
       const kvm = kvmAvailable();
       if (!kvm && !allowStub) {
         throw new Error(

@@ -12,6 +12,10 @@ type McpServer = {
 
 const pidsBySession = new Map<string, Set<number>>();
 
+export function sessionHasProcesses(sessionId: string): boolean {
+  return (pidsBySession.get(sessionId)?.size ?? 0) > 0;
+}
+
 export async function startSessionProcesses(
   session: SessionRecord,
   opts: { env?: Record<string, string> } = {},

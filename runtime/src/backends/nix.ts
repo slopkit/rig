@@ -4,15 +4,17 @@ import { findCatalogAgent } from "../../../rig/src/lib/resolve-agent.ts";
 import { sessionAgentSource } from "../agent-source.ts";
 import { resolveImageOutputs } from "../image-outputs.ts";
 import { reportProgress } from "../progress.ts";
-import type { Backend, SessionRecord, SessionSpec } from "./types.ts";
+import type { Backend, CreateHooks, SessionRecord, SessionSpec } from "./types.ts";
 import { applySandboxPolicy } from "../sandbox.ts";
 import { stopSecretGuardSocket } from "../secret-guard.ts";
 import { prepareSessionFs } from "../session-fs.ts";
 import {
+  sessionHasProcesses,
   startSessionProcesses,
   stopSessionProcesses,
 } from "../session-processes.ts";
 import {
+  sessionHasAgentProcess,
   startSessionServices,
   stopSessionServices,
 } from "../session-services.ts";
@@ -65,6 +67,32 @@ type NixBackendOpts = {
   runHarness?: RunHarnessFn;
 };
 
+const runHarnessByBackend = new WeakMap<Backend, RunHarnessFn>();
+
+export function nixBackendRunHarness(
+  backend: Backend,
+): RunHarnessFn | undefined {
+  return runHarnessByBackend.get(backend);
+}
+
+export async function startNixRuntime(
+  session: SessionRecord,
+  _opts?: { runHarness?: RunHarnessFn },
+): Promise<void> {
+  const secrets = agencySessionSecrets(session.agent);
+  await Promise.all([
+    startSessionProcesses(session, { env: secrets }),
+    startSessionServices(session, {
+      env: {
+        ...secrets,
+        ...agencyMrEnvFromWork(session.work),
+        CI_PROJECT_DIR: "/home/agent/workdir",
+        CI_API_V4_URL: `https://${secrets.GITLAB_HOST || "gitlab.techtailors.net"}/api/v4`,
+      },
+    }),
+  ]);
+}
+
 export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
   const workspaceRoot =
     typeof opts === "string"
@@ -77,9 +105,9 @@ export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
   const runHarness =
     typeof opts === "string" ? undefined : opts.runHarness;
 
-  return {
+  const backend: Backend = {
     id: "nix",
-    async create(spec: SessionSpec): Promise<SessionRecord> {
+    async create(spec: SessionSpec, hooks?: CreateHooks): Promise<SessionRecord> {
       const label = spec.name ?? spec.id;
       const workdir = spec.workdir ?? {
         kind: "persistent" as const,
@@ -118,6 +146,7 @@ export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
         spec.id,
         `fs ready home=${fs.homeDir} workdir=${fs.workdirHostPath}`,
       );
+      hooks?.persistFs?.(fs);
       const sandbox = applySandboxPolicy(workspaceRoot, "nix");
       const session: SessionRecord = {
         ...spec,
@@ -130,17 +159,8 @@ export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
         sandbox,
         ...(outputs.avatarUrl ? { avatarUrl: outputs.avatarUrl } : {}),
       };
-      await Promise.all([
-        startSessionProcesses(session, { env: secrets }),
-        startSessionServices(session, {
-          env: {
-            ...secrets,
-            ...agencyMrEnvFromWork(spec.work),
-            CI_PROJECT_DIR: "/home/agent/workdir",
-            CI_API_V4_URL: `https://${secrets.GITLAB_HOST || "gitlab.techtailors.net"}/api/v4`,
-          },
-        }),
-      ]);
+      await startNixRuntime(session, { runHarness });
+      hooks?.beforeWork?.(session);
       const prompt = spec.work?.prompt;
       if (prompt) {
         runtimeLog(`session ${label} harness enqueue`);
@@ -188,6 +208,14 @@ export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
       if (session.status !== "idle" && session.status !== "suspended") {
         throw new Error(`cannot resume session in status ${session.status}`);
       }
+      if (
+        !sessionHasProcesses(session.id) &&
+        !sessionHasAgentProcess(session.id)
+      ) {
+        await stopSessionProcesses(session);
+        await stopSessionServices(session);
+        await startNixRuntime(session);
+      }
       return { ...session, status: "running" };
     },
     async stop(session: SessionRecord): Promise<SessionRecord> {
@@ -197,6 +225,8 @@ export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
       return { ...session, status: "stopped" };
     },
   };
+  if (runHarness) runHarnessByBackend.set(backend, runHarness);
+  return backend;
 }
 
 async function resolveAgentOutputs(

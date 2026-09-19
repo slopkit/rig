@@ -11,7 +11,7 @@ function rawSecretsFrom(ws: AttachWs): boolean {
   return value === "1" || value === "true";
 }
 
-export function authorizeShellUpgrade(
+export async function authorizeShellUpgrade(
   request: Request,
   sessionId: string,
   token: string,
@@ -28,13 +28,18 @@ export function onShellOpen(ws: AttachWs, store: SessionStore): void {
     ws.close(1008, "session gone");
     return;
   }
-  void openShellPty(ws, session, process.cwd(), rawSecretsFrom(ws)).catch(() => {
-    try {
-      ws.close(1011, "shell failed");
-    } catch {
-      /* */
-    }
-  });
+  void store
+    .whenReady(session.id)
+    .then(() =>
+      openShellPty(ws, store.get(session.id) ?? session, process.cwd(), rawSecretsFrom(ws)),
+    )
+    .catch(() => {
+      try {
+        ws.close(1011, "shell failed");
+      } catch {
+        /* */
+      }
+    });
 }
 
 export function onShellMessage(ws: AttachWs, message: unknown): void {

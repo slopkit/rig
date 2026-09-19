@@ -29,10 +29,10 @@ export function sessionRoutes(deps: RuntimeDeps) {
     .get("/sessions/:id", ({ params, set }) =>
       getSessionById(deps.store, params.id, set),
     )
-    .get("/sessions/:id/attach", ({ params, request, set }) =>
+    .get("/sessions/:id/attach", async ({ params, request, set }) =>
       getAttachInfo(deps.store, params.id, new URL(request.url).origin, set),
     )
-    .get("/sessions/:id/shell", ({ params, request, set }) =>
+    .get("/sessions/:id/shell", async ({ params, request, set }) =>
       getShellInfo(deps.store, params.id, new URL(request.url).origin, set),
     )
     .post("/sessions/:id/acp", async ({ params, body, set }) =>

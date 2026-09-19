@@ -49,10 +49,15 @@ export type SessionRecord = SessionSpec & {
   };
 };
 
+export type CreateHooks = {
+  persistFs?: (fs: NonNullable<SessionRecord["fs"]>) => void;
+  beforeWork?: (record: SessionRecord) => void;
+};
+
 export interface Backend {
   readonly id: "firecracker" | "nix";
   /** Create and start a session (may include initial work). */
-  create(spec: SessionSpec): Promise<SessionRecord>;
+  create(spec: SessionSpec, hooks?: CreateHooks): Promise<SessionRecord>;
   suspend?(session: SessionRecord): Promise<SessionRecord>;
   resume?(session: SessionRecord): Promise<SessionRecord>;
   stop?(session: SessionRecord): Promise<SessionRecord>;

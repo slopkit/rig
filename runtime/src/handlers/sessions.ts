@@ -123,7 +123,7 @@ export function getSessionByName(store: SessionStore, name: string, set: Handler
   return session;
 }
 
-export function getAttachInfo(
+export async function getAttachInfo(
   store: SessionStore,
   idOrName: string,
   origin: string,
@@ -134,10 +134,11 @@ export function getAttachInfo(
     set.status = 404;
     return { error: "not found" };
   }
-  return attachInfo(session, origin);
+  await store.whenReady(session.id);
+  return attachInfo(store.get(session.id) ?? session, origin);
 }
 
-export function getShellInfo(
+export async function getShellInfo(
   store: SessionStore,
   idOrName: string,
   origin: string,
@@ -148,7 +149,8 @@ export function getShellInfo(
     set.status = 404;
     return { error: "not found" };
   }
-  return shellInfo(session, origin);
+  await store.whenReady(session.id);
+  return shellInfo(store.get(session.id) ?? session, origin);
 }
 
 export async function suspendSession(
@@ -236,7 +238,8 @@ export async function postAcp(
     return { error: "not found" };
   }
   if (rpcMethod(body) === "session/prompt") {
-    let live = session;
+    await store.whenReady(session.id);
+    let live = store.get(session.id) ?? session;
     if (live.status === "creating") {
       live = await store.whenSettled(live.id);
     }

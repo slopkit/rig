@@ -103,12 +103,13 @@ export function webRoutes(deps: RuntimeDeps) {
         set.status = 404;
         return { error: "not found" };
       }
+      await deps.store.whenReady(session.id);
       const prompt = (await formParams(request)).get("prompt")?.trim() ?? "";
       if (!prompt) {
         set.status = 400;
         return { error: "prompt is required" };
       }
-      let live = session;
+      let live = deps.store.get(session.id) ?? session;
       if (live.status === "creating") {
         live = await deps.store.whenSettled(live.id);
       }
