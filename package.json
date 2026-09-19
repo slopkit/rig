@@ -1,6 +1,6 @@
 {
   "name": "slopkit-rig",
-  "version": "0.4.43",
+  "version": "0.4.44",
   "private": true,
   "workspaces": ["rig", "runtime", "runtime/web-transcript", "client"],
   "scripts": {
