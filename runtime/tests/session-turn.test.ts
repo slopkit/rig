@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createAcpBridge } from "../src/acp.ts";
 import type { SessionRecord } from "../src/backends/types.ts";
 import { enqueueSessionTurn } from "../src/session-turn.ts";
+import { SessionStore, setActiveSessionStore } from "../src/sessions.ts";
+import { createTestNixBackend } from "./test-backends.ts";
 
 function sampleSession(overrides: Partial<SessionRecord> = {}): SessionRecord {
   return {
@@ -166,5 +171,38 @@ describe("enqueueSessionTurn", () => {
     );
     const texts = bridge.transcript("sess-1").map((u) => JSON.stringify(u.update));
     expect(texts.filter((t) => t.includes("Hel"))).toHaveLength(1);
+  });
+
+  test("marks the active store in_flight then idle", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "rig-turn-"));
+    const store = new SessionStore(
+      { nix: createTestNixBackend() },
+      { persist: true, dataDir },
+    );
+    setActiveSessionStore(store);
+    const session = await store.create({
+      name: "t1",
+      agent: "devops",
+      backend: "nix",
+      work: { prompt: "go" },
+    });
+    let during: string | undefined;
+    const bridge = createAcpBridge();
+    await enqueueSessionTurn(session, { prompt: "go" }, {
+      bridge,
+      runHarness: async () => {
+        during = store.getTurnState(session.id);
+        return { code: 0, stopReason: "end_turn", output: "ok" };
+      },
+    });
+    expect(during).toBe("in_flight");
+    expect(store.getTurnState(session.id)).toBe("idle");
+    const reloaded = new SessionStore(
+      { nix: createTestNixBackend() },
+      { persist: true, dataDir },
+    );
+    expect(reloaded.getTurnState(session.id)).toBe("idle");
+    setActiveSessionStore(undefined);
+    rmSync(dataDir, { recursive: true, force: true });
   });
 });

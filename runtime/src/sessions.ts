@@ -216,6 +216,8 @@ export class SessionStore {
     throw new Error(`session ${id} still creating after ${timeoutMs}ms`);
   }
 
+  async whenReady(_id: string, _timeoutMs = 120_000): Promise<void> {}
+
   async suspend(idOrName: string): Promise<SessionRecord> {
     const session = this.resolve(idOrName);
     const backend = this.backends[session.backend];
@@ -268,4 +270,14 @@ export class SessionStore {
     if (byName) return byName;
     throw new Error(`session not found: ${idOrName}`);
   }
+}
+
+let activeSessionStore: SessionStore | undefined;
+
+export function setActiveSessionStore(store: SessionStore | undefined): void {
+  activeSessionStore = store;
+}
+
+export function getActiveSessionStore(): SessionStore | undefined {
+  return activeSessionStore;
 }

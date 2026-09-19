@@ -1,5 +1,5 @@
 import { Elysia } from "elysia";
-import { SessionStore } from "./sessions.ts";
+import { SessionStore, setActiveSessionStore } from "./sessions.ts";
 import { createAcpBridge, setAcpBridge, type RunHarnessFn } from "./acp.ts";
 import type { RuntimeDeps } from "./app/deps.ts";
 import { registerRoutes } from "./routes/index.ts";
@@ -54,6 +54,7 @@ export function createRuntimeApp(opts?: {
     loginTickets: opts?.loginTickets ?? defaultDeps.loginTickets,
     startAgents: opts?.startAgents,
   };
+  setActiveSessionStore(deps.store);
 
   return new Elysia({
     name: "rig-runtime",
