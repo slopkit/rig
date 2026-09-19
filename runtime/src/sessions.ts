@@ -6,12 +6,23 @@ import { runtimeLog } from "./log.ts";
 import { withSessionProgress } from "./progress.ts";
 import { getSessionLogStore } from "./session-logs.ts";
 import {
+  deleteSessionRow,
+  loadSessionRows,
+  type TurnState,
+  upsertSessionRow,
+} from "./session-db.ts";
+import {
   beginSessionAnalytics,
   completeSessionAnalytics,
   resumeSessionAnalytics,
   settleSessionAnalytics,
   suspendSessionAnalytics,
 } from "./analytics.ts";
+
+export type SessionStoreOpts = {
+  persist?: boolean;
+  dataDir?: string;
+};
 
 function newId(): string {
   return crypto.randomUUID();
@@ -31,13 +42,50 @@ export class SessionStore {
   private byId = new Map<string, SessionRecord>();
   private byName = new Map<string, string>();
   private pending = new Map<string, SessionSpec>();
+  private turnState = new Map<string, TurnState>();
   private backends: Record<string, Backend>;
+  private persist: boolean;
+  private dataDir?: string;
 
-  constructor(backends?: Record<string, Backend>) {
+  constructor(
+    backends?: Record<string, Backend>,
+    opts?: SessionStoreOpts,
+  ) {
     this.backends = backends ?? {
       nix: createNixBackend(),
       firecracker: createFirecrackerBackend(),
     };
+    this.persist = opts?.persist ?? false;
+    this.dataDir = opts?.dataDir;
+    if (this.persist) this.loadPersisted();
+  }
+
+  /** When persist is on, load rows into byId/byName. */
+  loadPersisted(): void {
+    for (const { record, turnState } of loadSessionRows(this.dataDir)) {
+      this.byId.set(record.id, record);
+      if (record.name) this.byName.set(record.name, record.id);
+      this.turnState.set(record.id, turnState);
+    }
+  }
+
+  setTurnState(id: string, state: TurnState): void {
+    this.turnState.set(id, state);
+    this.write(id);
+  }
+
+  getTurnState(id: string): TurnState {
+    return this.turnState.get(id) ?? "idle";
+  }
+
+  private write(id: string): void {
+    if (!this.persist) return;
+    const record = this.byId.get(id);
+    if (!record) return;
+    upsertSessionRow(
+      { record, turnState: this.turnState.get(id) ?? "idle" },
+      this.dataDir,
+    );
   }
 
   beginCreate(input: {
@@ -83,6 +131,7 @@ export class SessionStore {
     beginSessionAnalytics(record);
     runtimeLog(`session ${name} creating agent=${input.agent} backend=${backendId}`);
     noteProcess(id, `creating agent=${input.agent} backend=${backendId}`);
+    this.write(id);
     return record;
   }
 
@@ -110,6 +159,7 @@ export class SessionStore {
       noteProcess(id, `status=${record.status}`);
       const settled = this.byId.get(id)!;
       settleSessionAnalytics(settled);
+      this.write(id);
       return settled;
     } catch (e) {
       this.pending.delete(id);
@@ -125,6 +175,7 @@ export class SessionStore {
       noteProcess(id, `failed: ${error}`);
       const failed = this.byId.get(id)!;
       settleSessionAnalytics(failed);
+      this.write(id);
       return failed;
     }
   }
@@ -172,6 +223,7 @@ export class SessionStore {
     const next = await backend.suspend(session);
     this.byId.set(session.id, next);
     suspendSessionAnalytics(next);
+    this.write(session.id);
     return next;
   }
 
@@ -182,6 +234,7 @@ export class SessionStore {
     const next = await backend.resume(session);
     this.byId.set(session.id, next);
     resumeSessionAnalytics(next);
+    this.write(session.id);
     return next;
   }
 
@@ -193,6 +246,7 @@ export class SessionStore {
       : { ...session, status: "stopped" as const };
     this.byId.set(session.id, next);
     completeSessionAnalytics(next);
+    this.write(session.id);
     return next;
   }
 
@@ -202,6 +256,8 @@ export class SessionStore {
     this.byId.delete(session.id);
     if (session.name) this.byName.delete(session.name);
     this.pending.delete(session.id);
+    this.turnState.delete(session.id);
+    if (this.persist) deleteSessionRow(session.id, this.dataDir);
     return stopped;
   }
 
