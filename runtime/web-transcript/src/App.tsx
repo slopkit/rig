@@ -45,13 +45,18 @@ export function App() {
   const sessionStatus = params.get("status") ?? "";
   const sessionName = params.get("name") ?? "";
   const progress = params.get("progress") ?? "";
+  const token = params.get("token") ?? "";
   const [frames, setFrames] = useState<LogFrame[]>([]);
   const [status, setStatus] = useState(
-    path ? "Connecting…" : "Missing ?ws= path",
+    !path
+      ? "Missing ?ws= path"
+      : token !== "valid"
+        ? "Stream error — check API token in Settings."
+        : "Connecting…",
   );
 
   useEffect(() => {
-    if (!path) return;
+    if (!path || token !== "valid") return;
     return openLogsWebSocket({
       url: wsUrl(path),
       WebSocket,
@@ -59,7 +64,7 @@ export function App() {
       onFrame: (msg) => setFrames((prev) => [...prev, msg as LogFrame]),
       onStatus: setStatus,
     });
-  }, [path]);
+  }, [path, token]);
 
   const items = useMemo(() => mergeFrames(frames), [frames]);
   const prompts = useMemo(() => userPromptNav(items), [items]);

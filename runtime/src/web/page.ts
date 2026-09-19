@@ -771,6 +771,7 @@ function transcriptIframeSrc(view: SessionDetailView): string {
     ws: view.logsWsPath,
     status: view.status,
     name: view.name,
+    token: view.tokenState,
   });
   if (view.progress) qs.set("progress", view.progress);
   return `/transcript?${qs.toString()}`;
@@ -876,6 +877,7 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
     const STALE_MS = ${LOGS_WS_STALE_MS};
     const RECONNECT_MS = ${LOGS_WS_RECONNECT_MS};
     let stopped = false;
+    let opened = false;
     let socket = null;
     let heartbeat;
     let stale;
@@ -908,16 +910,25 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
       detach();
       if (stopped) return;
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      opened = false;
       socket = new WebSocket(proto + "//" + location.host + wsPath);
       socket.onopen = () => {
         if (stopped) return;
+        opened = true;
         if (statusEl) statusEl.textContent = "Streaming live.";
         heartbeat = setInterval(() => {
           try { socket.send(JSON.stringify({ type: "ping" })); } catch {}
         }, HEARTBEAT_MS);
         armStale();
       };
-      socket.onclose = () => { if (!stopped) scheduleReconnect(); };
+      socket.onclose = () => {
+        if (stopped) return;
+        if (!opened) {
+          if (statusEl) statusEl.textContent = "Stream error — check API token in Settings.";
+          return;
+        }
+        scheduleReconnect();
+      };
       socket.onerror = () => {
         if (statusEl) statusEl.textContent = "Stream error — check API token in Settings.";
       };

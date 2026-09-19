@@ -68,6 +68,22 @@ describe("session detail page", () => {
     );
   });
 
+  test("transcript iframe names the parent token state", () => {
+    expect(detailPage("running")).toContain("token=missing");
+    const html = renderSessionDetailPage({
+      name: "warming-up",
+      id: "sess-1",
+      status: "running",
+      agent: "deepwriter",
+      avatarSrc: "/avatars/deepwriter.svg",
+      imageHtml: "deepwriter",
+      uptime: "1s",
+      logsWsPath: "/v1/sessions/sess-1/logs/ws",
+      tokenState: "valid",
+    });
+    expect(html).toContain("token=valid");
+  });
+
   test("running session keeps a prompt bar that cannot shrink off the viewport", () => {
     const html = detailPage("running");
     expect(html).toContain('action="/sessions/warming-up/prompt"');

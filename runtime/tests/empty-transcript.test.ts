@@ -63,4 +63,12 @@ describe("empty transcript copy", () => {
     expect(src).toContain('target="_parent"');
     expect(src).toContain("empty.processLogsHref");
   });
+
+  test("App does not open the logs socket without a valid token", async () => {
+    const src = await Bun.file(
+      new URL("../web-transcript/src/App.tsx", import.meta.url),
+    ).text();
+    expect(src).toContain('token !== "valid"');
+    expect(src).toContain("openLogsWebSocket");
+  });
 });

@@ -100,6 +100,31 @@ describe("logs websocket client", () => {
     stop();
   });
 
+  test("does not reconnect when the socket closes before open", () => {
+    FakeSocket.instances = [];
+    const timers = clock();
+    const statuses: string[] = [];
+    const stop = openLogsWebSocket({
+      url: "ws://runtime.test/logs",
+      WebSocket: FakeSocket,
+      onBacklog() {},
+      onFrame() {},
+      onStatus(status) {
+        statuses.push(status);
+      },
+      reconnectMs: 2_000,
+      clock: timers,
+    });
+    FakeSocket.instances[0]!.onclose?.();
+    expect(statuses.at(-1)).toBe(
+      "Stream error — check API token in Settings.",
+    );
+    expect(FakeSocket.instances).toHaveLength(1);
+    timers.runTimeouts();
+    expect(FakeSocket.instances).toHaveLength(1);
+    stop();
+  });
+
   test("reconnects after the socket closes", () => {
     FakeSocket.instances = [];
     const timers = clock();

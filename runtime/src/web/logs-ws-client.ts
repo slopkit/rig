@@ -43,6 +43,7 @@ export function openLogsWebSocket(opts: {
     clearInterval: globalThis.clearInterval.bind(globalThis),
   };
   let stopped = false;
+  let opened = false;
   let socket: LogsWebSocket | null = null;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let stale: ReturnType<typeof setTimeout> | undefined;
@@ -93,9 +94,11 @@ export function openLogsWebSocket(opts: {
     clearTimers();
     detach();
     if (stopped) return;
+    opened = false;
     socket = new opts.WebSocket(opts.url);
     socket.onopen = () => {
       if (stopped) return;
+      opened = true;
       opts.onStatus("Streaming live.");
       heartbeat = clock.setInterval(() => {
         try {
@@ -108,6 +111,10 @@ export function openLogsWebSocket(opts: {
     };
     socket.onclose = () => {
       if (stopped) return;
+      if (!opened) {
+        opts.onStatus("Stream error — check API token in Settings.");
+        return;
+      }
       scheduleReconnect();
     };
     socket.onerror = () => {
