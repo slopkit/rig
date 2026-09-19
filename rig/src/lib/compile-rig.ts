@@ -183,27 +183,65 @@ export function analyticsCollectorRuntimeDownloadUrl(
   return `${baseUrl.replace(/\/$/, "")}/${analyticsCollectorRuntimeName(id)}.tar.gz`;
 }
 
+async function downloadToFile(
+  url: string,
+  dest: string,
+  label: string,
+  fetcher?: typeof fetch,
+): Promise<void> {
+  console.error(`download ${label} ← ${url}`);
+  if (fetcher) {
+    const response = await fetcher(url);
+    if (!response.ok) {
+      throw new Error(`download ${label} failed: ${response.status} ${response.statusText}`);
+    }
+    await Bun.write(dest, response);
+    return;
+  }
+  // Bun.fetch of the ~85MiB collector hangs on the Nix GitLab runner.
+  // curl streams to disk with retries and a hard timeout.
+  const result = Bun.spawnSync(
+    [
+      "curl",
+      "--fail",
+      "--show-error",
+      "--location",
+      "--retry",
+      "5",
+      "--retry-delay",
+      "2",
+      "--retry-all-errors",
+      "--max-time",
+      "180",
+      "--output",
+      dest,
+      url,
+    ],
+    { stdout: "inherit", stderr: "inherit" },
+  );
+  if (result.exitCode !== 0) {
+    throw new Error(`download ${label} failed: curl exit ${result.exitCode}`);
+  }
+}
+
 export async function downloadAnalyticsCollectorArtifacts(
   outDir: string,
   ids: RigCompileId[] = DEFAULT_RIG_COMPILE_IDS,
-  fetcher: typeof fetch = fetch,
+  fetcher?: typeof fetch,
 ): Promise<string[]> {
   mkdirSync(outDir, { recursive: true });
   const downloaded: string[] = [];
   for (const id of ids) {
     const name = analyticsCollectorArtifactName(id);
     const destination = join(outDir, name);
-    const binary = await fetcher(analyticsCollectorDownloadUrl(id));
-    if (!binary.ok) throw new Error(`download ${name} failed: ${binary.status} ${binary.statusText}`);
-    await Bun.write(destination, binary);
+    await downloadToFile(analyticsCollectorDownloadUrl(id), destination, name, fetcher);
     validateAnalyticsCollectorArtifact(destination, id);
     chmodSync(destination, 0o755);
 
-    const archive = join(outDir, `${analyticsCollectorRuntimeName(id)}.tar.gz`);
+    const archiveName = `${analyticsCollectorRuntimeName(id)}.tar.gz`;
+    const archive = join(outDir, archiveName);
     const runtime = join(outDir, analyticsCollectorRuntimeName(id));
-    const sidecar = await fetcher(analyticsCollectorRuntimeDownloadUrl(id));
-    if (!sidecar.ok) throw new Error(`download ${archive} failed: ${sidecar.status} ${sidecar.statusText}`);
-    await Bun.write(archive, sidecar);
+    await downloadToFile(analyticsCollectorRuntimeDownloadUrl(id), archive, archiveName, fetcher);
     mkdirSync(runtime, { recursive: true });
     const extracted = Bun.spawnSync(["tar", "-xzf", archive, "-C", runtime]);
     if (extracted.exitCode !== 0) {
@@ -248,6 +286,7 @@ export function compileRigTarget(
   const spec = RIG_COMPILE_TARGETS[id];
   mkdirSync(outDir, { recursive: true });
   const outfile = join(outDir, spec.file);
+  console.error(`compile ${id} → ${outfile}`);
   const bunModules = join(cwd, "node_modules/.bun/node_modules");
   const nodePath = [bunModules, process.env.NODE_PATH].filter(Boolean).join(":");
   const build = resolveBuildInfo(cwd);

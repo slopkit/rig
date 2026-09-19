@@ -39,10 +39,10 @@ if (unknown.length > 0) {
 }
 
 mkdirSync(outDir, { recursive: true });
+const collectorPaths = await downloadAnalyticsCollectorArtifacts(outDir, requested.length > 0 ? requested : undefined);
 const paths = compileRig({
   outDir,
   targets: requested.length > 0 ? requested : undefined,
   cwd: ROOT,
 });
-const collectorPaths = await downloadAnalyticsCollectorArtifacts(outDir, requested.length > 0 ? requested : undefined);
 for (const path of [...paths, ...collectorPaths]) console.log(path);

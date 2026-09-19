@@ -172,8 +172,8 @@ publish-cli:
         rig-analytics-collector-darwin-arm64.runtime.tar.gz \
         rig-analytics-collector-darwin-x64.runtime.tar.gz; do
         if [ ! -f "dist/${bin}" ]; then
-          echo "skipping missing ${bin}"
-          continue
+          echo "ERROR: missing ${bin} — publish-cli must upload every platform"
+          exit 1
         fi
         for tag in "${tags[@]}"; do
           url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
@@ -343,8 +343,8 @@ stop_review:
         rig-analytics-collector-darwin-arm64.runtime.tar.gz \
         rig-analytics-collector-darwin-x64.runtime.tar.gz; do
         if [ ! -f "dist/${bin}" ]; then
-          echo "skipping missing ${bin}"
-          continue
+          echo "ERROR: missing ${bin} — publish-cli must upload every platform"
+          exit 1
         fi
         for tag in "${tags[@]}"; do
           url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"

@@ -142,6 +142,12 @@ describe("compiled rig portability", () => {
     expect(installer).toContain("RIG_ANALYTICS_COLLECTOR_URL");
   });
 
+  test("publish-cli fails when any platform artifact is missing", () => {
+    const ci = readFileSync(join(ROOT, ".gitlab-ci.yml"), "utf8");
+    expect(ci).toContain("ERROR: missing ${bin} — publish-cli must upload every platform");
+    expect(ci).not.toContain("skipping missing");
+  });
+
   test("compile embeds bytecode for faster CLI startup", () => {
     const args = rigCompileBunArgv({
       outfile: "/tmp/rig",
