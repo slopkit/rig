@@ -2,14 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { $ } from "bun";
 import { createRuntimeApp } from "../src/app.ts";
 import type { Backend } from "../src/backends/types.ts";
 import { SessionStore } from "../src/sessions.ts";
+import { writeTestTlsPair } from "./tls-fixtures.ts";
 
 const DIR = join(tmpdir(), `kit-attach-ws-${process.pid}`);
-const CERT = join(DIR, "cert.pem");
-const KEY = join(DIR, "key.pem");
 const TOKEN = "attach-ws-token";
 const PORT = 18443 + (process.pid % 500);
 
@@ -58,9 +56,8 @@ printf '/home/agent\\n/home/agent/workdir\\n'
     process.env.KIT_TEST_HOME = homeDir;
     process.env.KIT_TEST_WORKDIR = workdirHostPath;
 
-    const gen = await $`openssl req -x509 -newkey rsa:2048 -nodes -keyout ${KEY} -out ${CERT} -days 1 -subj /CN=localhost`.quiet();
-    expect(gen.exitCode).toBe(0);
-
+    const { cert: CERT, key: KEY } = writeTestTlsPair(DIR);
+    try {
     const backend: Backend = {
       id: "nix",
       async create(spec) {
@@ -180,6 +177,7 @@ printf '/home/agent\\n/home/agent/workdir\\n'
       /* already closed */
     }
     await app.stop();
+    } finally {
     if (previousPath === undefined) delete process.env.PATH;
     else process.env.PATH = previousPath;
     if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
@@ -191,5 +189,6 @@ printf '/home/agent\\n/home/agent/workdir\\n'
     delete process.env.KIT_TEST_HOME;
     delete process.env.KIT_TEST_WORKDIR;
     rmSync(DIR, { recursive: true, force: true });
+    }
   }, 20000);
 });

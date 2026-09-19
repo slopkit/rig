@@ -1,11 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRuntimeApp } from "../src/app.ts";
 import type { Backend, SessionRecord, SessionSpec } from "../src/backends/types.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { createTestNixBackend } from "./test-backends.ts";
+import { transcriptDistDir } from "../src/web/transcript-static.ts";
+
+const hasTranscriptBuild = existsSync(join(transcriptDistDir(), "index.html"));
 
 function backendWithFs(
   fs: SessionRecord["fs"],
@@ -153,7 +156,7 @@ describe("runtime summary page", () => {
     expect(html).toContain("Disconnected — retrying…");
   });
 
-  test("GET /transcript serves the Elements session UI", async () => {
+  test.skipIf(!hasTranscriptBuild)("GET /transcript serves the Elements session UI", async () => {
     const res = await appWithStore().handle(
       new Request("http://runtime.test/transcript"),
     );
@@ -193,7 +196,7 @@ describe("runtime summary page", () => {
     expect(src).toContain("<Streamdown>{children}</Streamdown>");
   });
 
-  test("GET /transcript CodeBlock uses Shiki", async () => {
+  test.skipIf(!hasTranscriptBuild)("GET /transcript CodeBlock uses Shiki", async () => {
     const app = appWithStore();
     const html = await (
       await app.handle(new Request("http://runtime.test/transcript"))

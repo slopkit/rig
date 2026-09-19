@@ -1,20 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { $ } from "bun";
+import { writeTestTlsPair } from "./tls-fixtures.ts";
 
 const DIR = join(tmpdir(), `kit-runtime-tls-${process.pid}`);
-const CERT = join(DIR, "cert.pem");
-const KEY = join(DIR, "key.pem");
 const TOKEN = "test-token-tls";
 const PORT = 17443 + (process.pid % 1000);
 
 describe("runtime TLS API", () => {
   test("HTTPS create session + by-name + acp + attach", async () => {
-    mkdirSync(DIR, { recursive: true });
-    const gen = await $`openssl req -x509 -newkey rsa:2048 -nodes -keyout ${KEY} -out ${CERT} -days 1 -subj /CN=localhost`.quiet();
-    expect(gen.exitCode).toBe(0);
+    const { cert: CERT, key: KEY } = writeTestTlsPair(DIR);
 
     const proc = Bun.spawn(
       ["bun", "run", join(import.meta.dir, "../src/server.ts")],
@@ -114,7 +110,7 @@ describe("runtime TLS API", () => {
 
     proc.kill();
     await proc.exited;
-    await $`chmod -R u+w ${join(DIR, "data")}`.quiet();
+    Bun.spawnSync(["chmod", "-R", "u+w", join(DIR, "data")]);
     rmSync(DIR, { recursive: true, force: true });
   }, 20000);
 });

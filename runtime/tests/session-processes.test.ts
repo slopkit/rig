@@ -13,19 +13,24 @@ import { SessionStore } from "../src/sessions.ts";
 describe("session processes", () => {
   let tempRoot: string;
   let previousBwrap: string | undefined;
+  let previousRigBwrap: string | undefined;
   let previousDataDir: string | undefined;
 
   beforeEach(() => {
     tempRoot = mkdtempSync(join(tmpdir(), "kit-session-processes-"));
     previousBwrap = process.env.KIT_BWRAP;
+    previousRigBwrap = process.env.RIG_BWRAP;
     previousDataDir = process.env.KIT_DATA_DIR;
     process.env.KIT_BWRAP = "/test/bin/bwrap";
+    delete process.env.RIG_BWRAP;
     process.env.KIT_DATA_DIR = join(tempRoot, "data");
   });
 
   afterEach(() => {
     if (previousBwrap === undefined) delete process.env.KIT_BWRAP;
     else process.env.KIT_BWRAP = previousBwrap;
+    if (previousRigBwrap === undefined) delete process.env.RIG_BWRAP;
+    else process.env.RIG_BWRAP = previousRigBwrap;
     if (previousDataDir === undefined) delete process.env.KIT_DATA_DIR;
     else process.env.KIT_DATA_DIR = previousDataDir;
     rmSync(tempRoot, { recursive: true, force: true });
