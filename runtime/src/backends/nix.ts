@@ -197,11 +197,7 @@ export function createNixBackend(opts: NixBackendOpts | string = {}): Backend {
       return { ...session, status: "idle" };
     },
     async resume(session: SessionRecord): Promise<SessionRecord> {
-      if (
-        session.status !== "idle" &&
-        session.status !== "suspended" &&
-        session.status !== "stopped"
-      ) {
+      if (session.status !== "idle" && session.status !== "suspended") {
         throw new Error(`cannot resume session in status ${session.status}`);
       }
       if (
