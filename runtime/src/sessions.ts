@@ -151,7 +151,20 @@ export class SessionStore {
     try {
       const record = await withSessionProgress(
         (update) => this.setProgress(id, update.message, update.transfer),
-        () => backend.create(spec),
+        () =>
+          backend.create(spec, {
+            persistFs: (fs) => {
+              const current = this.byId.get(id);
+              if (!current) return;
+              this.byId.set(id, { ...current, fs });
+              this.write(id);
+            },
+            beforeWork: (next) => {
+              this.byId.set(id, next);
+              if (spec.work?.prompt) this.setTurnState(id, "in_flight");
+              this.write(id);
+            },
+          }),
       );
       this.pending.delete(id);
       this.byId.set(id, { ...record, progress: undefined, transfer: undefined });
