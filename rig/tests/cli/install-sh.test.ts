@@ -144,6 +144,7 @@ describe("install.sh analytics collector sidecar", () => {
     expect(src).not.toContain('collector_dest="${dir}/${COLLECTOR_FILE}"');
     expect(src).toContain('rig_wrap_fhs_if_needed "$collector_dest"');
     expect(src).toContain(".fhs.runtime");
+    expect(src).toContain("${real}.runtime:${dest}.runtime");
   });
 });
 

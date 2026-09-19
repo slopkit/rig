@@ -173,6 +173,9 @@ rig_wrap_fhs_if_needed() {
   done
   real="${dest}.fhs"
   mv -f "$dest" "$real"
+  # ld-linux --library-path replaces $ORIGIN, so DuckDB's libduckdb.so
+  # next to duckdb.node in the sidecar runtime is invisible unless listed.
+  lib="${lib}:${real}.runtime:${dest}.runtime"
   cat >"$dest" <<EOF
 #!/usr/bin/env bash
 export RIG_CLI_WRAPPER=$(printf '%q' "$dest")
