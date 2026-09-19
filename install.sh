@@ -163,6 +163,14 @@ rig_wrap_fhs_if_needed() {
     return 1
   fi
   lib="$(dirname "$ldso")"
+  local cxx
+  for cxx in /nix/store/*-gcc-*-lib/lib/libstdc++.so.6; do
+    [ -e "$cxx" ] || continue
+    if [ "$(od -An -j4 -N1 -tu1 "$cxx" | tr -d ' ')" = 2 ]; then
+      lib="${lib}:$(dirname "$cxx")"
+      break
+    fi
+  done
   real="${dest}.fhs"
   mv -f "$dest" "$real"
   cat >"$dest" <<EOF

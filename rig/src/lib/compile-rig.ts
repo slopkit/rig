@@ -162,12 +162,9 @@ export function validateAnalyticsCollectorArtifact(
 
 function analyticsCollectorPackageBaseUrl(): string {
   const host = process.env.RIG_GITLAB_HOST ?? "gitlab.techtailors.net";
-  const project = process.env.RIG_GITLAB_PROJECT ?? "slopkit%2Frig";
-  const version =
-    process.env.RIG_RELEASE_VERSION ??
-    process.env.RIG_VERSION ??
-    resolveBuildInfo(join(import.meta.dir, "../../..")).version;
-  return `https://${host}/api/v4/projects/${project}/packages/generic/rig/${version}`;
+  const project = process.env.RIG_ANALYTICS_COLLECTOR_PROJECT ?? "slopkit%2Fanalytics";
+  const version = process.env.RIG_ANALYTICS_COLLECTOR_VERSION ?? "latest";
+  return `https://${host}/api/v4/projects/${project}/packages/generic/collector/${version}`;
 }
 
 export function analyticsCollectorDownloadUrl(

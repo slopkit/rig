@@ -163,6 +163,7 @@ describe("install.sh NixOS FHS wrap", () => {
     expect(src).not.toContain("nix profile");
     expect(src).toContain("nix-portable");
     expect(src).toContain("#!/usr/bin/env bash\nexport RIG_CLI_WRAPPER");
+    expect(src).toContain("libstdc++.so.6");
   });
 
   test("skips wrap when the host is not NixOS", () => {

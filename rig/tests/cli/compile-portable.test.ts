@@ -48,16 +48,15 @@ describe("compiled rig portability", () => {
     }
   });
 
-  test("defaults collector downloads to the versioned rig package", () => {
+  test("defaults collector downloads to the analytics collector package", () => {
     const original = process.env.RIG_ANALYTICS_COLLECTOR_URL;
     delete process.env.RIG_ANALYTICS_COLLECTOR_URL;
     try {
-      const version = readFileSync(join(ROOT, "VERSION"), "utf8").trim();
       expect(analyticsCollectorDownloadUrl("linux-x64")).toBe(
-        `https://gitlab.techtailors.net/api/v4/projects/slopkit%2Frig/packages/generic/rig/${version}/rig-analytics-collector-linux-x64`,
+        "https://gitlab.techtailors.net/api/v4/projects/slopkit%2Fanalytics/packages/generic/collector/latest/rig-analytics-collector-linux-x64",
       );
       expect(analyticsCollectorRuntimeDownloadUrl("linux-x64")).toBe(
-        `https://gitlab.techtailors.net/api/v4/projects/slopkit%2Frig/packages/generic/rig/${version}/rig-analytics-collector-linux-x64.runtime.tar.gz`,
+        "https://gitlab.techtailors.net/api/v4/projects/slopkit%2Fanalytics/packages/generic/collector/latest/rig-analytics-collector-linux-x64.runtime.tar.gz",
       );
     } finally {
       if (original === undefined) delete process.env.RIG_ANALYTICS_COLLECTOR_URL;
@@ -107,6 +106,14 @@ describe("compiled rig portability", () => {
     expect(
       existsSync(join(outDir, "rig-analytics-collector-darwin-x64.runtime", "native.node")),
     ).toBe(true);
+  });
+
+  test("fails when a collector target is not published", async () => {
+    const outDir = mkdtempSync(join(tmpdir(), "rig-collector-skip-"));
+    const fetcher = async () => new Response("missing", { status: 404 });
+    await expect(
+      downloadAnalyticsCollectorArtifacts(outDir, ["linux-arm64"], fetcher),
+    ).rejects.toThrow(/download rig-analytics-collector-linux-arm64 failed: 404/);
   });
 
   test("selects the collector matching each installer host", () => {

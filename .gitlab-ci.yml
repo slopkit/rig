@@ -115,6 +115,8 @@ publish-cli:
   stage: package
   needs:
     - set-version
+  variables:
+    RIG_ANALYTICS_COLLECTOR_URL: "https://gitlab.techtailors.net/api/v4/projects/slopkit%2Fanalytics/packages/generic/collector/latest"
   script:
     - bun install --frozen-lockfile --os '*' --cpu '*'
     - mkdir -p dist
@@ -154,7 +156,8 @@ publish-cli:
       fi
     - |
       set -euo pipefail
-      ls -lh dist/rig-* dist/*.runtime.tar.gz
+      ls -lh dist/rig-*
+      ls -lh dist/*.runtime.tar.gz 2>/dev/null || true
       # GitLab occasionally returns 500 mid-upload for the ~135MiB compiled binary.
       # nix-portable is fetched from GitHub by install.sh; do not upload it here.
       tags=("${CI_COMMIT_SHORT_SHA}" latest)
@@ -168,6 +171,10 @@ publish-cli:
         rig-analytics-collector-linux-arm64.runtime.tar.gz \
         rig-analytics-collector-darwin-arm64.runtime.tar.gz \
         rig-analytics-collector-darwin-x64.runtime.tar.gz; do
+        if [ ! -f "dist/${bin}" ]; then
+          echo "skipping missing ${bin}"
+          continue
+        fi
         for tag in "${tags[@]}"; do
           url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
           echo "uploading ${bin} → ${tag}"
@@ -300,6 +307,8 @@ stop_review:
     - nix
   stage: package
   needs: []
+  variables:
+    RIG_ANALYTICS_COLLECTOR_URL: "https://gitlab.techtailors.net/api/v4/projects/slopkit%2Fanalytics/packages/generic/collector/latest"
   script:
     - bun install --frozen-lockfile --os '*' --cpu '*'
     - |
@@ -333,6 +342,10 @@ stop_review:
         rig-analytics-collector-linux-arm64.runtime.tar.gz \
         rig-analytics-collector-darwin-arm64.runtime.tar.gz \
         rig-analytics-collector-darwin-x64.runtime.tar.gz; do
+        if [ ! -f "dist/${bin}" ]; then
+          echo "skipping missing ${bin}"
+          continue
+        fi
         for tag in "${tags[@]}"; do
           url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
           echo "uploading ${bin} → ${tag}"
