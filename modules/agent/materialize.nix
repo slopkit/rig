@@ -114,6 +114,19 @@ let
         pathsToLink = [ "/bin" ];
       };
 
+  # Same package set as sessionRootAgent. Init bwrap-binds this at / so
+  # /lib/node_modules and /bin match a running session.
+  initSessionRoot = import ./session-root.nix {
+    inherit pkgs;
+    name = "kit-agent-${name}-init-root";
+    packages = lib.unique (allPackages ++ [
+      pkgs.bashInteractive
+      pkgs.coreutils
+      pkgs.bubblewrap
+      pkgs.util-linux
+    ]);
+  };
+
   runtimeJson = builtins.toJSON (
     { }
     // lib.optionalAttrs (packagesEnv != null) {
@@ -519,8 +532,23 @@ let
         echo "init service ${svcName} listen=${s.ready.tcp}"
         ${envExports}
         (
-          cd "$HOME"
-          ${argv}
+          # Session root at /, staging home at /home/agent. Paths like
+          # /lib/node_modules/... resolve, and writes under HOME stay in staging.
+          ${pkgs.bubblewrap}/bin/bwrap \
+            --die-with-parent \
+            --ro-bind ${initSessionRoot} / \
+            --ro-bind /nix/store /nix/store \
+            --tmpfs /tmp \
+            --dev /dev \
+            --proc /proc \
+            --bind "$staging" /home/agent \
+            --chdir /home/agent \
+            --setenv HOME /home/agent \
+            --setenv PATH /bin:/usr/bin \
+            --setenv XDG_CACHE_HOME /home/agent/.cache \
+            --setenv XDG_CONFIG_HOME /home/agent/.config \
+            --setenv TMPDIR /tmp \
+            ${argv}
         ) &
         init_pid=$!
         ready=0

@@ -79,8 +79,12 @@
               agent.compose = [ layers.copy ];
             };
           };
+          libMarker = pkgs.runCommand "init-lib-marker" { } ''
+            mkdir -p "$out/lib"
+            printf 'present\n' > "$out/lib/init-marker"
+          '';
           initLayer = {
-            packages = [ pkgs.netcat ];
+            packages = [ pkgs.netcat libMarker ];
             materializeGenerator = _: {
               initCapture = [ "init.marker" ];
             };
@@ -88,7 +92,7 @@
               command = [
                 "sh"
                 "-c"
-                "printf 'ok\\n' > \"$HOME/init.marker\"; exec nc -l 127.0.0.1 18421"
+                "test -f /lib/init-marker && printf 'ok\\n' > \"$HOME/init.marker\" && exec nc -l 127.0.0.1 18421"
               ];
               ready = { tcp = "127.0.0.1:18421"; timeoutMs = 10000; };
             };
