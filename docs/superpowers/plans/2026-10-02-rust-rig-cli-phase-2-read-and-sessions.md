@@ -17,7 +17,8 @@
 - **One crate:** `rig-cli/`. Never modify `rig/` or `runtime/`; call `nix`/`git` only as subprocesses.
 - **Rust stable, edition 2021. `main` stays synchronous**; `core::async_rt::block_on` is the only tokio entry. Attach/shell may use its own tokio runtime via `block_on`.
 - **No OpenSSL.** HTTP/WS TLS uses rustls only (`reqwest` and `tokio-tungstenite` rustls features).
-- **Nix is only reached by shelling out to `nix eval`** (`.#rig.catalog`, `.#rig.catalog.layers.<name>`, `.#rig.catalog.agents.<name>`); never parse `default.nix` or the workspace tree in Rust.
+- **Nix is only reached by shelling out to `nix eval`** (`.#rig.catalog`, `.#rig.catalog.layers.<name>`, `.#rig.catalog.agents.<name>`); never parse `default.nix` or the workspace tree to extract module data in Rust.
+- **Nix source text is parsed with `rnix`** (`nix-community/rnix-parser`) — a real Nix lexer/parser. Do not hand-roll comment/string stripping or other Nix text munging. The only place we inspect Nix source is the `flake.nix` workspace marker (`rig.lib.workspace`), and that uses `rnix::tokenize`.
 - **Read state contracts (spec §7):** `rigdb.sqlite` at `$RIG_DATA_DIR` (`Paths::data_dir()`), tables `images`/`units` with the existing schema; `runtimes.json`/`runtime.json` unchanged; env `RIG_ROOT|KIT_ROOT|AGENTFILE_ROOT`, `RIG_DATA_DIR|KIT_DATA_DIR`, `RIG_NIX_BIN`/`NIX`.
 - **Output:** global `--json` emits JSON; human output matches the TS shape; errors `error: …` exit 1; usage errors exit 2. `#![allow(dead_code)]` stays for now.
 - **WS wire contract (from `runtime/src/attach-resize.ts`, `runtime/src/attach.ts`):** resize frame = 5 bytes `0x1E, cols>>8, cols&0xff, rows>>8, rows&0xff`; shell ready marker `[rig-runtime] pty ready\r\n`; shell exit marker `[rig-runtime] shell exited`; attach ready `[rig-runtime] attach ready\r\n`.
@@ -32,6 +33,7 @@
 ### Task 1: Workspace root discovery (`core::root`)
 
 **Files:**
+- Modify: `rig-cli/Cargo.toml` (`rnix = "0.14"`)
 - Create: `rig-cli/src/core/root.rs`
 - Modify: `rig-cli/src/core/mod.rs`
 - Test: inline `#[cfg(test)]`
@@ -72,6 +74,15 @@ mod tests {
     }
 
     #[test]
+    fn marker_inside_strings_does_not_count_but_code_does() {
+        assert!(!flake_uses_workspace_api("x = \"rig.lib.workspace\";"));
+        assert!(flake_uses_workspace_api("outputs = a: a.rig.lib.workspace a;"));
+        assert!(flake_uses_workspace_api(
+            "outputs = a: a.rig . lib . workspace a;"
+        ));
+    }
+
+    #[test]
     fn walks_up_at_most_eight_levels() {
         let dir = tmp("walk");
         fs::create_dir_all(dir.join("agents")).unwrap();
@@ -105,51 +116,28 @@ use std::path::{Path, PathBuf};
 use super::env::env_first;
 use super::error::RigError;
 
-/// Strip `#` comments, `"…"` strings, and `''…''` strings so API mentions in
-/// them do not count. Nix is not parsed — this only guards the flake marker.
-fn nix_code(text: &str) -> String {
-    let mut out = String::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
-                out.push('\n');
-            }
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' { i += 1; }
-                    i += 1;
-                }
-                i += 1; // consume the closing quote
-                out.push_str("\"\"");
-            }
-            b'\'' if i + 1 < bytes.len() && bytes[i + 1] == b'\'' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'\'' && bytes[i + 1] == b'\'') {
-                    i += 1;
-                }
-                i += 2;
-            }
-            _ => {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-        }
-    }
-    out
+/// True when `flake.nix` uses the rig workspace API (`rig.lib.workspace`).
+///
+/// Uses the `rnix` Nix parser (a real lexer, not hand-rolled text munging): walk
+/// the token stream, drop trivia (comments/whitespace), and look for the
+/// `rig . lib . workspace` select. A mention inside a comment or a string does
+/// not count — comments are trivia, and string contents are one
+/// `TOKEN_STRING_CONTENT` token.
+fn flake_uses_workspace_api(text: &str) -> bool {
+    let significant: Vec<&str> = rnix::tokenize(text)
+        .filter(|(kind, _)| !kind.is_trivia())
+        .map(|(_, text)| text)
+        .collect();
+    significant
+        .windows(5)
+        .any(|window| window == ["rig", ".", "lib", ".", "workspace"])
 }
 
 pub fn is_workspace_root(dir: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(dir.join("flake.nix")) else {
-        return false;
-    };
-    let code = nix_code(&text);
-    // Collapse whitespace around dots so `rig . lib . workspace` also matches.
-    let squeezed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    squeezed.contains("rig.lib.workspace")
+    match std::fs::read_to_string(dir.join("flake.nix")) {
+        Ok(text) => flake_uses_workspace_api(&text),
+        Err(_) => false,
+    }
 }
 
 pub fn is_kit_root(dir: &Path) -> bool {
