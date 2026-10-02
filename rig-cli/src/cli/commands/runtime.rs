@@ -36,10 +36,78 @@ pub fn dispatch(cmd: &RuntimeCmd, out: &Output) -> i32 {
             login(out, url, name.as_deref(), token.as_deref())
         }
         RuntimeCmd::Switch { name } => switch(out, name.as_deref()),
-        _ => {
-            out.error(&RigError::new(
-                "this runtime subcommand is not implemented yet",
+        RuntimeCmd::Start { port, foreground } => start(out, *port, *foreground),
+        RuntimeCmd::Restart => restart(out),
+        RuntimeCmd::Stop => stop(out),
+    }
+}
+
+fn start(out: &Output, port: Option<u16>, foreground: bool) -> i32 {
+    let paths = Paths::from_env();
+    if foreground {
+        return match crate::runtime::supervisor::foreground(&paths, port) {
+            Ok(code) => code,
+            Err(err) => {
+                out.error(&err);
+                1
+            }
+        };
+    }
+    match crate::runtime::supervisor::background(&paths, port, None) {
+        Ok(result) => {
+            if out.json {
+                out.print_json(&serde_json::json!({
+                    "started": result.started,
+                    "url": result.url,
+                    "connect": result.connect_path.to_string_lossy(),
+                }));
+            } else {
+                let verb = if result.started {
+                    "runtime started (background)"
+                } else {
+                    "runtime already up"
+                };
+                out.human(&format!("{verb} → {}", result.url));
+                out.human(&format!("  config {}", result.connect_path.display()));
+                out.human(&format!("  log {}", paths.runtime_log_path().display()));
+            }
+            0
+        }
+        Err(err) => {
+            out.error(&err);
+            1
+        }
+    }
+}
+
+fn restart(out: &Output) -> i32 {
+    let paths = Paths::from_env();
+    match crate::runtime::supervisor::restart_background(&paths, None) {
+        Ok(result) => {
+            out.human(&format!("runtime restarted → {}", result.url));
+            out.human(&format!("  config {}", result.connect_path.display()));
+            out.human(&format!("  log {}", paths.runtime_log_path().display()));
+            0
+        }
+        Err(err) => {
+            out.error(&err);
+            1
+        }
+    }
+}
+
+fn stop(out: &Output) -> i32 {
+    let paths = Paths::from_env();
+    match crate::runtime::supervisor::stop(&paths) {
+        Ok(()) => {
+            out.human(&format!(
+                "runtime stop requested (pid file {})",
+                paths.runtime_pid_path().display()
             ));
+            0
+        }
+        Err(err) => {
+            out.error(&err);
             1
         }
     }
