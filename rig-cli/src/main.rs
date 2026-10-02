@@ -11,5 +11,12 @@ mod runtime;
 mod session;
 
 fn main() {
-    std::process::exit(cli::run());
+    // `args[0]` is the binary path; the analytics command path starts at `args[1]`.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_version = std::env::var("RIG_VERSION")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| core::version::BUILD_INFO.version.to_string());
+    let code = analytics::lifecycle::with_analytics(&args, &cli_version, cli::run);
+    std::process::exit(code);
 }

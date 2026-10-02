@@ -5,7 +5,11 @@
 //! registry, and a filesystem path resolves the local source tree.
 
 use std::path::Path;
+use std::time::Instant;
 
+use crate::analytics::event::{AgentKind, AnalyticsErrorCategory, AnalyticsResult};
+use crate::analytics::lifecycle::{self, PublishCompleted};
+use crate::analytics::sanitize::sanitize_agent_ref;
 use crate::cli::args::PublishArgs;
 use crate::core::error::RigError;
 use crate::core::image_ref::{format_image_ref, is_image_repo_ref, ImageKind, ImageRef};
@@ -35,12 +39,14 @@ pub fn run(root: &Path, cwd: &Path, args: &PublishArgs, out: &Output) -> i32 {
         out.error(&err);
         return 1;
     }
+    let started = Instant::now();
     match parsed {
         PublishAllArgs::All { repo, tags, system } => {
             match publish_all(root, &repo, &tags, PublishOpts { tags: None, system }) {
                 Ok(results) => {
                     for result in results {
                         out.human(&format_publish_line(&result));
+                        emit_publish(&result.image, AnalyticsResult::Success, None, started);
                     }
                     0
                 }
@@ -52,11 +58,13 @@ pub fn run(root: &Path, cwd: &Path, args: &PublishArgs, out: &Output) -> i32 {
         }
         PublishAllArgs::One { image, system } => {
             match publish_one(root, cwd, &image, args.path.as_deref(), system) {
-                Ok(line) => {
-                    out.human(&line);
+                Ok(published) => {
+                    out.human(&published.line);
+                    emit_publish(&published.image, AnalyticsResult::Success, None, started);
                     0
                 }
                 Err(err) => {
+                    emit_publish(&image, AnalyticsResult::Failure, Some(&err), started);
                     out.error(&err);
                     1
                 }
@@ -65,14 +73,20 @@ pub fn run(root: &Path, cwd: &Path, args: &PublishArgs, out: &Output) -> i32 {
     }
 }
 
-/// Publish one ref/path. Returns the human line to print.
+/// A completed publish: the human line plus the image it landed at.
+struct Published {
+    line: String,
+    image: String,
+}
+
+/// Publish one ref/path. Returns the line to print and its image reference.
 fn publish_one(
     root: &Path,
     cwd: &Path,
     reference: &str,
     path: Option<&str>,
     system: Option<crate::core::nix_system::NixSystem>,
-) -> Result<String, RigError> {
+) -> Result<Published, RigError> {
     let config_path = find_kit_config(root).unwrap_or_else(|| root.join("rig.toml"));
     let cfg = load_kit_config(&config_path)?;
 
@@ -81,7 +95,10 @@ fn publish_one(
         if cfg.registries.contains_key(&parsed.registry) {
             let source = find_push_source(cwd, path, &parsed.name, root, Some(ImageKind::Layer))?;
             let dest = push_layer(&source.dir, reference, &cfg)?;
-            return Ok(dest.to_string_lossy().into_owned());
+            return Ok(Published {
+                line: dest.to_string_lossy().into_owned(),
+                image: reference.to_string(),
+            });
         }
     }
 
@@ -93,7 +110,10 @@ fn publish_one(
             &format_image_ref(&image_ref),
             PublishOpts { tags: None, system },
         )?;
-        return Ok(format_publish_line(&result));
+        return Ok(Published {
+            line: format_publish_line(&result),
+            image: result.image,
+        });
     }
 
     // A filesystem path or a bare workspace name: resolve the source tree, then
@@ -117,7 +137,36 @@ fn publish_one(
         &format_image_ref(&image_ref),
         PublishOpts { tags: None, system },
     )?;
-    Ok(format_publish_line(&result))
+    Ok(Published {
+        line: format_publish_line(&result),
+        image: result.image,
+    })
+}
+
+fn emit_publish(image: &str, result: AnalyticsResult, error: Option<&RigError>, started: Instant) {
+    let Some((name, tag)) = sanitize_agent_ref(image) else {
+        return;
+    };
+    lifecycle::record_publish(PublishCompleted {
+        name,
+        kind: publish_kind(image),
+        tag,
+        result,
+        error_category: match error {
+            Some(error) => lifecycle::error_category_for(error),
+            None => AnalyticsErrorCategory::None,
+        },
+        duration_ms: lifecycle::elapsed_ms(started),
+    });
+}
+
+/// `image.includes("/layers/") ? "layer" : "agent"` from the TypeScript.
+fn publish_kind(image: &str) -> AgentKind {
+    if image.contains("/layers/") {
+        AgentKind::Layer
+    } else {
+        AgentKind::Agent
+    }
 }
 
 /// True when `raw` names a filesystem path rather than an artifact.

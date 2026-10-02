@@ -1,0 +1,6 @@
+# Point analytics at a dead local endpoint for cargo-invoked processes so the
+# test suite never sends telemetry to the production collector. An explicit
+# COLLECTOR_ANALYTICS_INGEST_URL in the environment still wins, and release
+# binaries run outside cargo are unaffected.
+[env]
+COLLECTOR_ANALYTICS_INGEST_URL = "http://127.0.0.1:1"
