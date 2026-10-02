@@ -1,4 +1,6 @@
+pub mod add;
 pub mod attach;
+pub mod build;
 pub mod catalog;
 pub mod inspect;
 pub mod publish;

@@ -254,7 +254,25 @@ async fn fetch_card(image_ref: &ImageRef) -> Result<Option<ArtifactCard>, RigErr
 
 /// Fetch and select a published image for the host system.
 pub fn pull_image(raw: &str, cfg: &KitConfig, system: NixSystem) -> Result<PullResult, RigError> {
-    let candidates = resolve_image_name(raw, cfg, None)?;
+    pull_image_with_kind(raw, cfg, system, None)
+}
+
+/// Fetch a published image forcing the layer kind (`rig layer add`).
+pub fn pull_layer_image(
+    raw: &str,
+    cfg: &KitConfig,
+    system: NixSystem,
+) -> Result<PullResult, RigError> {
+    pull_image_with_kind(raw, cfg, system, Some(ImageKind::Layer))
+}
+
+fn pull_image_with_kind(
+    raw: &str,
+    cfg: &KitConfig,
+    system: NixSystem,
+    kind: Option<ImageKind>,
+) -> Result<PullResult, RigError> {
+    let candidates = resolve_image_name(raw, cfg, kind)?;
     let mut chosen: Option<(ImageRef, ArtifactCard)> = None;
     let mut errors: Vec<String> = Vec::new();
     for candidate in &candidates {
