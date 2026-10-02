@@ -1,6 +1,6 @@
 use clap::Parser;
 
-use crate::cli::args::{AgentCmd, Cli, Command, LayerCmd, RepoCmd};
+use crate::cli::args::{AgentCmd, CardCmd, Cli, Command, LayerCmd, RepoCmd};
 use crate::cli::commands::catalog::{self, ArtifactKind};
 use crate::cli::commands::inspect;
 use crate::cli::{completion, help};
@@ -157,6 +157,13 @@ pub fn run() -> i32 {
                 &out,
             ),
             _ => catalog::not_implemented(&invoked, &out),
+        },
+        Some(Command::Card { cmd }) => match cmd {
+            CardCmd::Serve { port } => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let root = resolve_root(&cwd);
+                crate::cli::commands::card::run(&root, port, &out)
+            }
         },
         Some(_) => {
             out.error(&RigError::new(format!(
