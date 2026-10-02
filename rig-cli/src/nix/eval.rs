@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::core::error::RigError;
+use crate::core::image_ref::ImageKind;
 use crate::nix::bin::resolve_nix;
 
 /// A skill declaration collected onto a layer or agent.
@@ -134,6 +135,14 @@ pub struct AgentMeta {
 pub struct Catalog {
     pub layers: BTreeMap<String, LayerMeta>,
     pub agents: BTreeMap<String, AgentMeta>,
+}
+
+/// Result of evaluating one local `default.nix` via `.#rig.inspect`, tagged by
+/// the requested kind. Mirrors the TypeScript `evalLocalPath` overloads.
+#[derive(Debug, Clone)]
+pub enum LocalInspect {
+    Layer(LayerMeta),
+    Agent(AgentMeta),
 }
 
 /// Context used to render a `nix eval` failure. `command`/`target` mirror the
@@ -268,6 +277,47 @@ pub fn eval_agent(root: &Path, name: &str) -> Result<AgentMeta, RigError> {
         Ok(agent) => Ok(agent),
         Err(_) => Err(agent_missing(name)),
     }
+}
+
+/// Evaluate one local `default.nix` (layer or agent) via the impure
+/// `.#rig.inspect` output. Port of `evalLocalPath` in `rig/src/lib/nix-eval.ts`.
+///
+/// The `--apply` string is byte-for-byte the TypeScript template: the module
+/// path goes through `builtins.toPath`, and `kind`/`name` are JSON-quoted.
+pub fn eval_local_path(
+    root: &Path,
+    module_path: &str,
+    kind: ImageKind,
+    name: &str,
+) -> Result<LocalInspect, RigError> {
+    let apply = local_inspect_apply(module_path, kind, name);
+    let ctx = || EvalContext {
+        command: "rig inspect".to_string(),
+        target: module_path.to_string(),
+        apply: Some(apply.clone()),
+        impure: true,
+    };
+    match kind {
+        ImageKind::Layer => {
+            let mut layer: LayerMeta = eval_typed(root, ".#rig.inspect", ctx())?;
+            layer.normalize();
+            Ok(LocalInspect::Layer(layer))
+        }
+        ImageKind::Agent => {
+            let agent: AgentMeta = eval_typed(root, ".#rig.inspect", ctx())?;
+            Ok(LocalInspect::Agent(agent))
+        }
+    }
+}
+
+/// The `--apply` template for `.#rig.inspect`, matching `evalLocalPath`.
+pub fn local_inspect_apply(module_path: &str, kind: ImageKind, name: &str) -> String {
+    format!(
+        "inspect: inspect {{ path = builtins.toPath {}; kind = {}; name = {}; }}",
+        nix_string(module_path),
+        nix_string(kind.as_str()),
+        nix_string(name)
+    )
 }
 
 fn layer_missing(name: &str) -> RigError {
@@ -448,6 +498,18 @@ mod tests {
     fn maps_failure_with_command_and_target() {
         let message = map_nix_failure("boom", &ctx());
         assert_eq!(message, "while rig inspect workspace catalog:\nboom");
+    }
+
+    #[test]
+    fn local_inspect_apply_matches_ts_template() {
+        assert_eq!(
+            local_inspect_apply("/ws/layers/git/default.nix", ImageKind::Layer, "git"),
+            "inspect: inspect { path = builtins.toPath \"/ws/layers/git/default.nix\"; kind = \"layer\"; name = \"git\"; }"
+        );
+        assert_eq!(
+            local_inspect_apply("/ws/agents/a/default.nix", ImageKind::Agent, "a"),
+            "inspect: inspect { path = builtins.toPath \"/ws/agents/a/default.nix\"; kind = \"agent\"; name = \"a\"; }"
+        );
     }
 
     #[test]

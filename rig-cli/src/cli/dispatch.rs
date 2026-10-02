@@ -2,9 +2,11 @@ use clap::Parser;
 
 use crate::cli::args::{AgentCmd, Cli, Command, LayerCmd};
 use crate::cli::commands::catalog::{self, ArtifactKind};
+use crate::cli::commands::inspect;
 use crate::cli::{completion, help};
 use crate::core::error::RigError;
 use crate::core::output::Output;
+use crate::core::root::resolve_root;
 use crate::core::version::{format_version, BUILD_INFO};
 
 #[derive(serde::Serialize)]
@@ -61,6 +63,11 @@ pub fn run() -> i32 {
             0
         }
         Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
+        Some(Command::Inspect { reference }) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let root = resolve_root(&cwd);
+            inspect::run(&root, &reference, &cwd, &out)
+        }
         Some(Command::Layer { cmd }) => match cmd {
             LayerCmd::List { catalog, pulled } => {
                 catalog::dispatch(ArtifactKind::Layer, catalog, pulled, &out)
