@@ -120,6 +120,8 @@ pub enum Command {
     Attach {
         #[arg(value_name = "SESSION")]
         target: String,
+        #[arg(long)]
+        runtime: Option<String>,
     },
     /// Attach to a session shell.
     Shell {
@@ -127,6 +129,8 @@ pub enum Command {
         target: String,
         #[arg(long)]
         script: Option<String>,
+        #[arg(long)]
+        runtime: Option<String>,
         #[arg(long = "raw-secrets")]
         raw_secrets: bool,
     },
