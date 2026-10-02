@@ -100,6 +100,50 @@ describe("session-fs", () => {
     }
   });
 
+  test("prepareSessionFs replaces copies.json symlinks under read-only store dirs", async () => {
+    const store = mkdtempSync(join(tmpdir(), "dest-store-ro-"));
+    const pkgHash = "cccccccccccccccccccccccccccccccc";
+    const rootHash = "dddddddddddddddddddddddddddddddd";
+    const pkg = join(store, "nix", "store", `${pkgHash}-pkg`, "lib", "node_modules");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, "marker.txt"), "from-store\n");
+    const root = join(store, "nix", "store", `${rootHash}-root`);
+    mkdirSync(root, { recursive: true });
+
+    const mat = mkdtempSync(join(tmpdir(), "mat-ro-"));
+    mkdirSync(join(mat, ".cache"));
+    writeFileSync(
+      join(mat, "copies.json"),
+      JSON.stringify({
+        ".cache/opencode": `/nix/store/${pkgHash}-pkg/lib/node_modules`,
+      }),
+    );
+    symlinkSync(
+      `/nix/store/${pkgHash}-pkg/lib/node_modules`,
+      join(mat, ".cache", "opencode"),
+    );
+    // Mimic /nix/store: a read-only parent dir guarding a copies.json symlink.
+    chmodSync(join(mat, ".cache"), 0o555);
+    const hostWd = mkdtempSync(join(tmpdir(), "wd-ro-"));
+    try {
+      const prepared = await prepareSessionFs({
+        sessionId: "cow-ro",
+        workdir: { kind: "host", path: hostWd },
+        rootStorePath: root,
+        materializeStorePath: mat,
+      });
+      const dest = join(prepared.homeDir, ".cache", "opencode");
+      expect(lstatSync(dest).isSymbolicLink()).toBe(false);
+      expect(readFileSync(join(dest, "marker.txt"), "utf8")).toBe("from-store\n");
+      writeFileSync(join(dest, "scratch.txt"), "ok\n");
+    } finally {
+      chmodSync(join(mat, ".cache"), 0o755);
+      rmSync(store, { recursive: true, force: true });
+      rmSync(mat, { recursive: true, force: true });
+      rmSync(hostWd, { recursive: true, force: true });
+    }
+  });
+
   test("prepareSessionFs leaves the home writable after a read-only store copy", async () => {
     const mat = mkdtempSync(join(tmpdir(), "mat-"));
     mkdirSync(join(mat, "skills", "demo"), { recursive: true });

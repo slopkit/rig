@@ -271,6 +271,10 @@ export async function prepareSessionFs(input: {
     host: input.gitlabHost,
   });
   cpSync(input.materializeStorePath, layout.homeDir, { recursive: true });
+  // Store trees are read-only; make the copied home writable before replacing
+  // copies.json symlinks (rmSync needs write on the parent dir), then again
+  // because cp -a restores read-only perms on the reflinked trees.
+  makeWritable(layout.homeDir);
   await applyHomeCopies(layout.homeDir, input.rootStorePath);
   makeWritable(layout.homeDir);
   writeFileSync(layout.rootPathFile, input.rootStorePath, "utf8");
