@@ -81,7 +81,7 @@ export async function startNixRuntime(
 ): Promise<void> {
   const secrets = agencySessionSecrets(session.agent);
   await Promise.all([
-    startSessionProcesses(session, { env: { ...secrets, ...(session.env ?? {}) } }),
+    startSessionProcesses(session, { env: { ...(session.env ?? {}), ...secrets } }),
     startSessionServices(session, {
       env: {
         ...secrets,
