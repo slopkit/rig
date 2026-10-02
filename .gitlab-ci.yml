@@ -208,16 +208,14 @@ build-rig-cli:
   before_script:
     - |
       set -euo pipefail
-      if command -v cargo >/dev/null 2>&1; then
-        cargo --version
-        exit 0
+      if ! command -v cargo >/dev/null 2>&1; then
+        export PATH="$HOME/.cargo/bin:$PATH"
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal
+        fi
+        rustup toolchain install stable --profile minimal
       fi
-      export PATH="$HOME/.cargo/bin:$PATH"
-      if ! command -v rustup >/dev/null 2>&1; then
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-          | sh -s -- -y --default-toolchain stable --profile minimal
-      fi
-      rustup toolchain install stable --profile minimal
       cargo --version
   script:
     - cargo test --manifest-path rig-cli/Cargo.toml
