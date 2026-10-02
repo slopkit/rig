@@ -1,8 +1,12 @@
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use crate::core::error::RigError;
+
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeSource {
@@ -55,12 +59,24 @@ pub fn download_url(base: &str, _version: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), artifact_name())
 }
 
+fn tmp_path(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().map(|n| n.to_owned()).unwrap_or_default();
+    name.push(".tmp");
+    dest.with_file_name(name)
+}
+
 pub async fn download(url: &str, dest: &Path) -> Result<(), RigError> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
     }
-    let response = reqwest::get(url)
+    let client = reqwest::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .build()
+        .map_err(|e| RigError::new(format!("cannot build HTTP client: {e}")))?;
+    let response = client
+        .get(url)
+        .send()
         .await
         .map_err(|e| RigError::new(format!("cannot download {url}: {e}")))?;
     if !response.status().is_success() {
@@ -69,18 +85,81 @@ pub async fn download(url: &str, dest: &Path) -> Result<(), RigError> {
             response.status()
         )));
     }
+    if let Some(len) = response.content_length() {
+        if len > MAX_DOWNLOAD_BYTES {
+            return Err(RigError::new(format!(
+                "refusing to download {url}: {len} bytes exceeds {MAX_DOWNLOAD_BYTES}"
+            )));
+        }
+    }
     let bytes = response
         .bytes()
         .await
         .map_err(|e| RigError::new(format!("cannot read {url}: {e}")))?;
-    std::fs::write(dest, &bytes)
-        .map_err(|e| RigError::new(format!("cannot write {}: {e}", dest.display())))?;
+    if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+        return Err(RigError::new(format!(
+            "refusing to write {url}: {} bytes exceeds {MAX_DOWNLOAD_BYTES}",
+            bytes.len()
+        )));
+    }
+    let tmp = tmp_path(dest);
+    std::fs::write(&tmp, &bytes)
+        .map_err(|e| RigError::new(format!("cannot write {}: {e}", tmp.display())))?;
+    match std::fs::rename(&tmp, dest) {
+        Ok(()) => {}
+        Err(_) => {
+            std::fs::copy(&tmp, dest)
+                .map_err(|e| RigError::new(format!("cannot write {}: {e}", dest.display())))?;
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    set_executable(dest)?;
+    verify_sidecar(&client, url, dest).await
+}
+
+fn set_executable(dest: &Path) -> Result<(), RigError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755));
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).map_err(|e| {
+            RigError::new(format!("cannot make {} executable: {e}", dest.display()))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dest;
     }
     Ok(())
+}
+
+async fn verify_sidecar(client: &reqwest::Client, url: &str, dest: &Path) -> Result<(), RigError> {
+    let sidecar_url = format!("{url}.sha256");
+    let response = match client.get(&sidecar_url).send().await {
+        Ok(response) if response.status().is_success() => response,
+        other => {
+            if let Ok(response) = other {
+                if response.status() != reqwest::StatusCode::NOT_FOUND {
+                    eprintln!(
+                        "rig: warning: sha256 sidecar {sidecar_url} returned HTTP {}; skipping verification",
+                        response.status()
+                    );
+                    return Ok(());
+                }
+            }
+            eprintln!("rig: warning: no sha256 sidecar at {sidecar_url}; skipping verification");
+            return Ok(());
+        }
+    };
+    let body = response
+        .text()
+        .await
+        .map_err(|e| RigError::new(format!("cannot read {sidecar_url}: {e}")))?;
+    let expected = body.split_whitespace().next().unwrap_or("");
+    if expected.is_empty() {
+        eprintln!("rig: warning: empty sha256 sidecar at {sidecar_url}; skipping verification");
+        return Ok(());
+    }
+    verify_sha256(dest, expected)
 }
 
 pub fn resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError> {
