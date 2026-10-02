@@ -276,6 +276,24 @@ describe("ACP bridge", () => {
     ]);
   });
 
+  test("subscribe receives raw updates and stops after unsubscribe", () => {
+    const bridge = createAcpBridge();
+    const seen: unknown[] = [];
+    const unsub = bridge.subscribe("s1", (update) => seen.push(update));
+    bridge.pushUpdate("s1", {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "hi" },
+    });
+    unsub();
+    bridge.pushUpdate("s1", {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "after" },
+    });
+    expect(seen).toEqual([
+      { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } },
+    ]);
+  });
+
   test("recordSessionTurn prefers structured updates over the output blob", async () => {
     const { createSessionLogStore } = await import("../src/session-logs.ts");
     const { recordSessionTurn } = await import("../src/acp.ts");

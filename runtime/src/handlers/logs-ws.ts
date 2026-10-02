@@ -1,9 +1,4 @@
 import type { SessionStore } from "../sessions.ts";
-import { accessTokenOk, extractAccessToken } from "../auth.ts";
-import {
-  readCookie,
-  TOKEN_COOKIE,
-} from "../web/token-cookie.ts";
 import type { LogFrame, SessionLogStore } from "../session-logs.ts";
 import { bytesToUtf8 } from "../bytes.ts";
 import { LOGS_WS_HEARTBEAT_MS } from "../web/logs-ws-client.ts";
@@ -13,29 +8,6 @@ export type LogsWs = {
   close: (code?: number, reason?: string) => unknown;
   data: { params: { id: string }; id?: string };
 };
-
-export function authorizeLogsUpgrade(
-  request: Request,
-  sessionId: string,
-  token: string,
-  store: SessionStore,
-  set: { status: number },
-) {
-  const url = new URL(request.url);
-  const presented =
-    extractAccessToken(request, url) ??
-    readCookie(request.headers.get("cookie"), TOKEN_COOKIE);
-  if (!accessTokenOk(presented, token)) {
-    set.status = 401;
-    return { error: "unauthorized" };
-  }
-  const session = store.get(sessionId) ?? store.getByName(sessionId);
-  if (!session) {
-    set.status = 404;
-    return { error: "not found" };
-  }
-  return undefined;
-}
 
 export function logsBacklogPayload(
   logs: SessionLogStore,
