@@ -41,7 +41,7 @@ bun run runtime
 | GET | `/` | Public session list (HTML) |
 | GET | `/sessions/:name` | Session detail — Session / Process log tabs (HTML) |
 | GET | `/v1/sessions/:id/logs/ws` | **WebSocket** live logs (cookie or `?access_token=` / Bearer) |
-| POST | `/v1/sessions` | `{ name?, agent, backend?, work? }` |
+| POST | `/v1/sessions` | `{ name?, agent, backend?, work?, env? }` |
 | GET | `/v1/sessions` | List |
 | GET | `/v1/sessions/:id` | By id |
 | GET | `/v1/sessions/by-name/:name` | By name |
@@ -52,6 +52,8 @@ bun run runtime
 | GET | `/v1/sessions/:id/shell` | Shell info (`live`, `websocketPath`) |
 | GET | `/v1/sessions/:id/shell/ws` | **WebSocket PTY** bash in the session root |
 | POST | `/v1/sessions/:id/acp` | ACP JSON-RPC (`initialize`, `session/new`, `session/prompt`, …) |
+
+`env` is an optional `Record<string, string>` passed to the session and its stdio MCP processes. Roast uses it to inject `ROAST_MCP_URL` and `ROAST_MCP_TOKEN`. Agent secrets take precedence over a same-named `env` key.
 
 ## rig client
 

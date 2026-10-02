@@ -4,6 +4,18 @@ import type { SessionRecord } from "../src/backends/types.ts";
 import * as processes from "../src/session-processes.ts";
 import * as services from "../src/session-services.ts";
 import { createSessionBodySchema } from "../src/schemas.ts";
+import { SessionStore } from "../src/sessions.ts";
+
+describe("SessionStore beginCreate env", () => {
+  test("a created session carries its env", () => {
+    const store = new SessionStore(undefined, { persist: false });
+    const record = store.beginCreate({
+      agent: "coder",
+      env: { ROAST_MCP_TOKEN: "tok" },
+    });
+    expect(store.get(record.id)?.env).toEqual({ ROAST_MCP_TOKEN: "tok" });
+  });
+});
 
 describe("createSession env", () => {
   test("accepts a string env map", () => {
