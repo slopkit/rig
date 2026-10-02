@@ -1,4 +1,4 @@
-use clap::{ArgAction, Args, ValueEnum};
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ColorWhen {
@@ -26,10 +26,13 @@ pub struct GlobalArgs {
     pub quiet: bool,
 }
 
-use clap::{Parser, Subcommand};
-
 #[derive(Debug, Parser)]
-#[command(name = "rig", about = "SlopKit Rig CLI", disable_version_flag = true)]
+#[command(
+    name = "rig",
+    about = "SlopKit Rig CLI",
+    disable_version_flag = true,
+    disable_help_subcommand = true
+)]
 pub struct Cli {
     #[command(flatten)]
     pub global: GlobalArgs,
@@ -41,4 +44,289 @@ pub struct Cli {
 pub enum Command {
     /// Print release version, build date, and commit.
     Version,
+    /// Show help, optionally for one command.
+    Help {
+        #[arg(value_name = "COMMAND")]
+        command: Option<String>,
+    },
+    /// Generate a shell completion script.
+    Completion {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+
+    /// Create and scaffold workspaces.
+    Workspace {
+        #[command(subcommand)]
+        cmd: WorkspaceCmd,
+    },
+    /// Work with layers.
+    Layer {
+        #[command(subcommand)]
+        cmd: LayerCmd,
+    },
+    /// Work with agents.
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
+    /// Run and inspect sessions.
+    Session {
+        #[command(subcommand)]
+        cmd: SessionCmd,
+    },
+    /// Manage the local runtime and saved runtimes.
+    Runtime {
+        #[command(subcommand)]
+        cmd: RuntimeCmd,
+    },
+    /// Remove a published artifact from a registry.
+    Repo {
+        #[command(subcommand)]
+        cmd: RepoCmd,
+    },
+    /// Preview business cards locally.
+    Card {
+        #[command(subcommand)]
+        cmd: CardCmd,
+    },
+    /// Diagnose secrets.
+    Secrets {
+        #[command(subcommand)]
+        cmd: SecretsCmd,
+    },
+    /// Show or change configuration.
+    Config {
+        #[command(subcommand)]
+        cmd: ConfigCmd,
+    },
+
+    /// Show metadata for a layer or agent ref/path.
+    Inspect {
+        #[arg(value_name = "REF")]
+        reference: String,
+    },
+    /// Download an agent or layer into the local store.
+    Pull {
+        #[arg(value_name = "REF")]
+        reference: String,
+    },
+    /// Build NARs and publish an artifact, or bulk-publish a catalog.
+    Publish {
+        #[command(flatten)]
+        args: PublishArgs,
+    },
+    /// Attach stdin/stdout to a session's agent process.
+    Attach {
+        #[arg(value_name = "SESSION")]
+        target: String,
+    },
+    /// Attach to a session shell.
+    Shell {
+        #[arg(value_name = "SESSION")]
+        target: String,
+        #[arg(long)]
+        script: Option<String>,
+        #[arg(long = "raw-secrets")]
+        raw_secrets: bool,
+    },
+    /// Delete local rig state.
+    Nuke {
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Download and run the latest installer.
+    Update,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCmd {
+    /// Create an empty rig workspace.
+    New {
+        #[arg(value_name = "DIR")]
+        dir: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LayerCmd {
+    /// Scaffold a new layer.
+    New { name: String },
+    /// List catalog and/or pulled layers.
+    List {
+        #[arg(long, conflicts_with = "pulled")]
+        catalog: bool,
+        #[arg(long, conflicts_with = "catalog")]
+        pulled: bool,
+    },
+    /// Pull a published layer and add it to the workspace.
+    Add {
+        #[arg(value_name = "REF")]
+        reference: String,
+    },
+    /// Delete a pulled layer.
+    Remove {
+        #[arg(value_name = "REF")]
+        reference: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCmd {
+    /// Scaffold a new agent.
+    New { name: String },
+    /// List catalog and/or pulled agents.
+    List {
+        #[arg(long, conflicts_with = "pulled")]
+        catalog: bool,
+        #[arg(long, conflicts_with = "catalog")]
+        pulled: bool,
+    },
+    /// Build an agent with Nix.
+    Build {
+        #[arg(value_name = "AGENT")]
+        agent: String,
+        #[arg(long)]
+        harness: Option<String>,
+        #[arg(long)]
+        system: Option<String>,
+    },
+    /// Delete a pulled agent.
+    Remove {
+        #[arg(value_name = "REF")]
+        reference: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCmd {
+    /// Create a session.
+    Create {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        backend: Option<String>,
+        #[arg(long)]
+        prompt: Option<String>,
+        #[arg(long = "workdir-host")]
+        workdir_host: Option<String>,
+        #[arg(long = "workdir-clone")]
+        workdir_clone: Option<String>,
+        #[arg(long = "workdir-persistent")]
+        workdir_persistent: Option<String>,
+        #[arg(long = "workdir-ref")]
+        workdir_ref: Option<String>,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// List sessions.
+    List {
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Show one session.
+    Get {
+        target: String,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Suspend a session.
+    Suspend {
+        target: String,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Resume a session.
+    Resume {
+        target: String,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RuntimeCmd {
+    /// Start the local runtime.
+    Start {
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long, short = 'f')]
+        foreground: bool,
+    },
+    /// Restart the background runtime.
+    Restart,
+    /// Stop the background runtime.
+    Stop,
+    /// Show whether the runtime is up.
+    Status,
+    /// Save a runtime and make it current.
+    Login {
+        url: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Switch the current runtime.
+    Switch { name: Option<String> },
+    /// List saved runtimes.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RepoCmd {
+    /// Delete a published artifact from a registry.
+    Remove {
+        target: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CardCmd {
+    /// Serve business cards locally.
+    Serve {
+        #[arg(long)]
+        port: Option<u16>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretsCmd {
+    /// Run the secretspec check for an agent.
+    Check { agent: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    /// Show or change anonymous telemetry.
+    Analytics {
+        #[arg(value_parser = ["on", "off"])]
+        action: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PublishArgs {
+    #[arg(value_name = "REF")]
+    pub reference: Option<String>,
+    #[arg(long, value_name = "REPO")]
+    pub all: Option<String>,
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+    #[arg(long)]
+    pub system: Option<String>,
 }
