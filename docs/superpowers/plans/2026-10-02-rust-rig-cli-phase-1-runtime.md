@@ -102,6 +102,8 @@ pub struct Paths {
     config: PathBuf,
     data: PathBuf,
     cache: PathBuf,
+    /// Resolved once from `RIG_RUNTIME_CONNECT` in `from_env`; `None` for `with_home`.
+    connect_override: Option<PathBuf>,
 }
 
 fn home() -> PathBuf {
@@ -116,7 +118,12 @@ fn xdg(env: &str, fallback: &str) -> PathBuf {
 
 impl Paths {
     pub fn with_home(config: impl Into<PathBuf>, data: impl Into<PathBuf>, cache: impl Into<PathBuf>) -> Self {
-        Self { config: config.into(), data: data.into(), cache: cache.into() }
+        Self {
+            config: config.into(),
+            data: data.into(),
+            cache: cache.into(),
+            connect_override: None,
+        }
     }
 
     pub fn from_env() -> Self {
@@ -129,7 +136,9 @@ impl Paths {
         let cache = env_first(&["RIG_CACHE_DIR", "KIT_CACHE_DIR"])
             .map(PathBuf::from)
             .unwrap_or_else(|| xdg("XDG_CACHE_HOME", ".cache").join("rig"));
-        Self { config, data, cache }
+        let connect_override = env_first(&["RIG_RUNTIME_CONNECT", "KIT_RUNTIME_CONNECT"])
+            .map(PathBuf::from);
+        Self { config, data, cache, connect_override }
     }
 
     pub fn config_dir(&self) -> &Path { &self.config }
@@ -138,8 +147,8 @@ impl Paths {
     pub fn cert_dir(&self) -> PathBuf { self.config.join("certs") }
     pub fn runtimes_path(&self) -> PathBuf { self.config.join("runtimes.json") }
     pub fn runtime_connect_path(&self) -> PathBuf {
-        env_first(&["RIG_RUNTIME_CONNECT", "KIT_RUNTIME_CONNECT"])
-            .map(PathBuf::from)
+        self.connect_override
+            .clone()
             .unwrap_or_else(|| self.config.join("runtime.json"))
     }
     pub fn runtime_pid_path(&self) -> PathBuf { self.config.join("runtime.pid") }
