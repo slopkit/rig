@@ -221,7 +221,7 @@ git commit -m "feat(rig-cli): add XDG/env path resolution"
 - Produces:
   - `runtime::endpoint::RuntimeEndpoint { base_url: String, token: String, insecure_tls: bool }`
   - `runtime::endpoint::is_local_url(&str) -> bool`
-  - `runtime::endpoint::{resolve, resolve_with}` (env precedence: `RIG_RUNTIME_URL` → runtimes.json `current` → `runtime.json` → `https://127.0.0.1:7443`, token likewise → `dev`; insecure TLS when explicit or localhost, unless explicitly off).
+  - `runtime::endpoint::resolve(&Paths) -> RuntimeEndpoint` (env precedence: `RIG_RUNTIME_URL` → runtimes.json `current` → `runtime.json` → `https://127.0.0.1:7443`, token likewise → `dev`; insecure TLS when explicit or localhost, unless explicitly off). Pure decision logic lives in a private `resolution(&ResolveInputs, default_url)`.
 
 - [ ] **Step 1: Add the `url` dependency**
 
@@ -339,7 +339,8 @@ mod tests {
         assert!(is_local_url("https://localhost:7443"));
         assert!(is_local_url("https://[::1]:7443"));
         assert!(!is_local_url("https://rig-runtime.slopkit.dev"));
-        assert!(!is_local_url("not a url"));
+        // Unparseable URLs are treated as local, matching the TypeScript fallback.
+        assert!(is_local_url("not a url"));
     }
 
     #[test]
