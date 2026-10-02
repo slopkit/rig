@@ -4,6 +4,7 @@
 
 mod cli;
 mod core;
+mod runtime;
 
 fn main() {
     std::process::exit(cli::run());
