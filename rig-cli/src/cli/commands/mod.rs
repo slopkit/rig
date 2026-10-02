@@ -3,6 +3,7 @@ pub mod attach;
 pub mod build;
 pub mod card;
 pub mod catalog;
+pub mod config;
 pub mod inspect;
 pub mod new;
 pub mod publish;

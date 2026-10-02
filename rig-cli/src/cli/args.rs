@@ -329,10 +329,7 @@ pub enum SecretsCmd {
 #[derive(Debug, Subcommand)]
 pub enum ConfigCmd {
     /// Show or change anonymous telemetry.
-    Analytics {
-        #[arg(value_parser = ["on", "off"])]
-        action: Option<String>,
-    },
+    Analytics { action: Option<String> },
 }
 
 #[derive(Debug, Args)]

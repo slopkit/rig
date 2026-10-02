@@ -85,6 +85,9 @@ impl Paths {
     pub fn runtime_bin_cache_dir(&self, version: &str) -> PathBuf {
         self.cache.join("runtime").join(version)
     }
+    pub fn analytics_install_id_path(&self) -> PathBuf {
+        self.data.join("analytics-install-id")
+    }
 }
 
 /// Process-wide paths resolved from the environment. Later phases read this.
@@ -119,6 +122,10 @@ mod tests {
         assert_eq!(
             p.runtime_bin_cache_dir("1.2.3"),
             std::path::Path::new("/cache/runtime/1.2.3")
+        );
+        assert_eq!(
+            p.analytics_install_id_path(),
+            std::path::Path::new("/data/analytics-install-id")
         );
     }
 }
