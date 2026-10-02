@@ -3,55 +3,28 @@ use std::path::{Path, PathBuf};
 use super::env::env_first;
 use super::error::RigError;
 
-/// Strip `#` comments, `"…"` strings, and `''…''` strings so API mentions in
-/// them do not count. Nix is not parsed — this only guards the flake marker.
-fn nix_code(text: &str) -> String {
-    let mut out = String::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                out.push('\n');
-            }
-            b'"' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    if bytes[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                i += 1; // consume the closing quote
-                out.push_str("\"\"");
-            }
-            b'\'' if i + 1 < bytes.len() && bytes[i + 1] == b'\'' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'\'' && bytes[i + 1] == b'\'') {
-                    i += 1;
-                }
-                i += 2;
-            }
-            _ => {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-        }
-    }
-    out
+/// True when `flake.nix` uses the rig workspace API (`rig.lib.workspace`).
+///
+/// Uses the `rnix` Nix parser (a real lexer/parser, not hand-rolled text
+/// munging): walk the token stream, drop trivia (comments/whitespace), and look
+/// for the `rig . lib . workspace` select. A mention inside a comment or a
+/// string does not count, because comments are trivia and string contents are a
+/// single `TOKEN_STRING_CONTENT` token.
+fn flake_uses_workspace_api(text: &str) -> bool {
+    let significant: Vec<&str> = rnix::tokenize(text)
+        .filter(|(kind, _)| !kind.is_trivia())
+        .map(|(_, text)| text)
+        .collect();
+    significant
+        .windows(5)
+        .any(|window| window == ["rig", ".", "lib", ".", "workspace"])
 }
 
 pub fn is_workspace_root(dir: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(dir.join("flake.nix")) else {
-        return false;
-    };
-    let code = nix_code(&text);
-    // Collapse whitespace around dots so `rig . lib . workspace` also matches.
-    let squeezed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    squeezed.contains("rig.lib.workspace")
+    match std::fs::read_to_string(dir.join("flake.nix")) {
+        Ok(text) => flake_uses_workspace_api(&text),
+        Err(_) => false,
+    }
 }
 
 pub fn is_kit_root(dir: &Path) -> bool {
@@ -135,6 +108,17 @@ mod tests {
         assert!(is_workspace_root(&dir));
         assert!(is_kit_root(&dir));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_inside_strings_does_not_count_but_code_does() {
+        assert!(!flake_uses_workspace_api("x = \"rig.lib.workspace\";"));
+        assert!(flake_uses_workspace_api(
+            "outputs = a: a.rig.lib.workspace a;"
+        ));
+        assert!(flake_uses_workspace_api(
+            "outputs = a: a.rig . lib . workspace a;"
+        ));
     }
 
     #[test]
