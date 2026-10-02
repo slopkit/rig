@@ -25,6 +25,7 @@ fn nix_code(text: &str) -> String {
                     }
                     i += 1;
                 }
+                i += 1; // consume the closing quote
                 out.push_str("\"\"");
             }
             b'\'' if i + 1 < bytes.len() && bytes[i + 1] == b'\'' => {
@@ -117,6 +118,22 @@ mod tests {
         // A comment mentioning the API must not count.
         fs::write(dir.join("flake.nix"), "# rig.lib.workspace\n{}").unwrap();
         assert!(!is_workspace_root(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_empty_workspace_template() {
+        // Exact template written by `rig new workspace`
+        // (rig/src/lib/workspace.ts EMPTY_WORKSPACE_TEMPLATE); its strings
+        // appear before the `args.rig.lib.workspace` marker.
+        let dir = tmp("template");
+        fs::write(
+            dir.join("flake.nix"),
+            "{\n  description = \"rig workspace\";\n  inputs.rig.url = \"git+https://gitlab.techtailors.net/slopkit/rig?ref=main\";\n  inputs.nixpkgs.follows = \"rig/nixpkgs\";\n  outputs = args: args.rig.lib.workspace args;\n}\n",
+        )
+        .unwrap();
+        assert!(is_workspace_root(&dir));
+        assert!(is_kit_root(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 
