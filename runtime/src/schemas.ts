@@ -38,6 +38,7 @@ export const createSessionBodySchema = z
       .strict()
       .optional(),
     workdir: workdirSpecSchema.optional(),
+    env: z.record(z.string(), z.string()).optional(),
   })
   .strict();
 

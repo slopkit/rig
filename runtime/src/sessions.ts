@@ -132,6 +132,7 @@ export class SessionStore {
     backend?: "nix" | "firecracker";
     work?: SessionSpec["work"];
     workdir?: SessionSpec["workdir"];
+    env?: SessionSpec["env"];
   }): SessionRecord {
     const backendId = input.backend ?? "nix";
     if (!this.backends[backendId]) throw new Error(`unknown backend '${backendId}'`);
@@ -154,6 +155,7 @@ export class SessionStore {
       backend: backendId,
       work: input.work,
       workdir: input.workdir,
+      env: input.env,
     };
     const record: SessionRecord = {
       ...spec,
@@ -238,6 +240,7 @@ export class SessionStore {
     backend?: "nix" | "firecracker";
     work?: SessionSpec["work"];
     workdir?: SessionSpec["workdir"];
+    env?: SessionSpec["env"];
   }): Promise<SessionRecord> {
     const record = this.beginCreate(input);
     return this.runCreate(record.id);
@@ -335,6 +338,7 @@ export class SessionStore {
         backend: retry.backend,
         work: retry.work,
         workdir: retry.workdir,
+        env: retry.env,
       };
       this.pending.set(session.id, spec);
       await this.runCreate(session.id);

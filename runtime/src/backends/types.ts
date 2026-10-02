@@ -12,6 +12,7 @@ export type SessionSpec = {
   backend: "firecracker" | "nix";
   work?: { prompt?: string; event?: unknown };
   workdir?: WorkdirSpec;
+  env?: Record<string, string>;
 };
 
 export type SessionStatus =

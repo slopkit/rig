@@ -20,6 +20,7 @@ export type CreateSessionBody = {
   backend?: "nix" | "firecracker";
   work?: { prompt?: string; event?: unknown };
   workdir?: WorkdirSpec;
+  env?: Record<string, string>;
 };
 
 export type HandlerSet = {
@@ -76,6 +77,7 @@ export async function createSession(
       backend: candidate.backend,
       work: candidate.work,
       workdir: candidate.workdir,
+      env: candidate.env,
     });
     void store.runCreate(session.id).then(
       (record) => {
