@@ -185,6 +185,7 @@ pub struct ArtifactCard {
     pub materialize_nar_hash: Option<String>,
     /// Compressed unique NAR download for a fresh pull (`FileSize`). Agents: unique(root∪home).
     pub size_bytes: u64,
+    #[serde(rename = "sizeMiB")]
     pub size_mib: f64,
     pub pulls: u64,
     pub versions: Vec<CardVersion>,
@@ -194,9 +195,70 @@ pub struct ArtifactCard {
     pub flake: Option<CardFlake>,
 }
 
+/// One artifact in a repository's `catalog.json` (`RepoCatalogEntry` in `card.ts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RepoCatalogEntry {
+    pub kind: ImageKind,
+    pub name: String,
+    pub latest: String,
+    pub description: String,
+    pub image: String,
+    pub avatar_url: String,
+    pub size_bytes: u64,
+    pub pulls: u64,
+    pub versions: Vec<CardVersion>,
+    pub compose: Option<Vec<String>>,
+    pub depends: Option<Vec<String>>,
+    pub skills: Option<Vec<String>>,
+    pub packages: Option<Vec<String>>,
+    pub mcp: Option<Vec<String>>,
+}
+
+/// A repository home-page catalog (`RepoCatalog` in `card.ts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RepoCatalog {
+    pub repo: String,
+    pub updated_at: String,
+    pub agents: Vec<RepoCatalogEntry>,
+    pub layers: Vec<RepoCatalogEntry>,
+}
+
+/// Stable fake pull counter until the repo records real traffic.
+pub fn fake_pulls(name: &str, tag: &str) -> u64 {
+    let mut h: u32 = 2_166_136_261;
+    let s = format!("{name}@{tag}");
+    for unit in s.encode_utf16() {
+        h ^= unit as u32;
+        h = h.wrapping_mul(16_777_619);
+    }
+    120 + (h % 9800) as u64
+}
+
+pub fn bytes_to_mib(bytes: u64) -> f64 {
+    (bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fake_pulls_matches_js_fnv1a() {
+        assert_eq!(fake_pulls("a", "b"), 7770);
+        assert_eq!(fake_pulls("devops", "latest"), 779);
+        assert_eq!(fake_pulls("base", "latest"), 8611);
+        assert_eq!(fake_pulls("deepwriter", "latest"), 3459);
+        assert_eq!(fake_pulls("gitlab", "1.2.0"), 1263);
+    }
+
+    #[test]
+    fn bytes_to_mib_rounds_to_one_decimal() {
+        assert_eq!(bytes_to_mib(8 * 1024 * 1024), 8.0);
+        assert_eq!(bytes_to_mib(575), 0.0);
+        assert_eq!(bytes_to_mib(256 * 1024), 0.3);
+    }
 
     #[test]
     fn deserializes_camel_case_card() {
