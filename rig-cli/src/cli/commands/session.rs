@@ -190,10 +190,17 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
         }
     };
     if resolved.source == SessionSource::Catalog {
-        let secrets = load_agent_secrets_sync(&root, &resolved.agent);
-        if let Err(err) = assert_required_secrets(&secrets) {
-            out.error(&err);
-            return 1;
+        match load_agent_secrets_sync(&root, &resolved.agent) {
+            Ok(secrets) => {
+                if let Err(err) = assert_required_secrets(&secrets) {
+                    out.error(&err);
+                    return 1;
+                }
+            }
+            Err(err) => {
+                out.error(&err);
+                return 1;
+            }
         }
     }
 

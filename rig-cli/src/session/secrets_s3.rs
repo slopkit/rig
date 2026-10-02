@@ -13,10 +13,11 @@
 
 use std::path::Path;
 
-use secretspec::{NamedResolution, ResolvedSecret, SecretSpecError, Secrets};
+use secretspec::{SecretSpecError, Secrets};
 
 use crate::core::error::RigError;
 use crate::registry::s3::S3Credentials;
+use crate::session::secretspec_util;
 
 const DEFAULT_REGION: &str = "us-east-1";
 const NO_MANIFEST_MESSAGE: &str =
@@ -33,58 +34,25 @@ pub fn load_s3_credentials(root: &Path) -> Result<S3Credentials, RigError> {
     let spec = spec.with_reason("rig publish NAR to S3");
 
     let (Some(access_key_id), Some(secret_access_key)) = (
-        resolve_text(&spec, "AWS_ACCESS_KEY_ID")?,
-        resolve_text(&spec, "AWS_SECRET_ACCESS_KEY")?,
+        secretspec_util::resolve_named_text(&spec, "AWS_ACCESS_KEY_ID")?,
+        secretspec_util::resolve_named_text(&spec, "AWS_SECRET_ACCESS_KEY")?,
     ) else {
         return Err(RigError::new(MISSING_MESSAGE));
     };
 
-    let region = match resolve_text(&spec, "AWS_REGION")? {
+    let region = match secretspec_util::resolve_named_text(&spec, "AWS_REGION")? {
         Some(region) => region,
-        None => {
-            resolve_text(&spec, "AWS_DEFAULT_REGION")?.unwrap_or_else(|| DEFAULT_REGION.to_string())
-        }
+        None => secretspec_util::resolve_named_text(&spec, "AWS_DEFAULT_REGION")?
+            .unwrap_or_else(|| DEFAULT_REGION.to_string()),
     };
 
     Ok(S3Credentials {
         access_key_id,
         secret_access_key,
-        session_token: resolve_text(&spec, "AWS_SESSION_TOKEN")?,
+        session_token: secretspec_util::resolve_named_text(&spec, "AWS_SESSION_TOKEN")?,
         region: Some(region),
-        endpoint: resolve_text(&spec, "AWS_ENDPOINT_URL")?,
+        endpoint: secretspec_util::resolve_named_text(&spec, "AWS_ENDPOINT_URL")?,
     })
-}
-
-/// Resolve one name on the active scope. Missing and undeclared names are
-/// `None`; a genuine provider/configuration failure becomes a `RigError`.
-fn resolve_text(spec: &Secrets, name: &str) -> Result<Option<String>, RigError> {
-    match spec
-        .resolve_named(name)
-        .map_err(|e| RigError::new(format_secretspec_error(&e)))?
-    {
-        NamedResolution::Resolved(secret) => resolved_text(secret),
-        NamedResolution::Missing { .. } | NamedResolution::Undeclared => Ok(None),
-    }
-}
-
-/// A resolved secret is either an inline value or, for `as_path`, a file whose
-/// contents hold the value. Empty values count as absent.
-fn resolved_text(secret: ResolvedSecret) -> Result<Option<String>, RigError> {
-    if secret.as_path {
-        let Some(path) = secret.path else {
-            return Ok(None);
-        };
-        let contents = std::fs::read_to_string(&path).map_err(|e| {
-            RigError::new(format!("cannot read secretspec value file '{path}': {e}"))
-        })?;
-        Ok(non_empty(contents))
-    } else {
-        Ok(secret.value.and_then(non_empty))
-    }
-}
-
-fn non_empty(value: String) -> Option<String> {
-    (!value.is_empty()).then_some(value)
 }
 
 /// Map a `Secrets::load_from` failure. A missing manifest and an unsupported
@@ -105,12 +73,7 @@ fn map_load_error(error: &SecretSpecError) -> RigError {
 /// First line of a secretspec error, with the two TypeScript special cases:
 /// no manifest and the "no provider configured / keyring" hint.
 fn format_secretspec_error(error: &SecretSpecError) -> String {
-    let first = error
-        .to_string()
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_string();
+    let first = secretspec_util::first_line(error);
     match error {
         SecretSpecError::NoManifest => NO_MANIFEST_MESSAGE.to_string(),
         SecretSpecError::NoProviderConfigured | SecretSpecError::Keyring(_) => {

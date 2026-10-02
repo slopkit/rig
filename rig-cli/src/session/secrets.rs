@@ -15,10 +15,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use secretspec::{NamedResolution, ResolvedSecret, SecretSpecError, Secrets};
+use secretspec::Secrets;
 
 use crate::core::error::RigError;
 use crate::nix::eval::{eval_agent, AgentMeta};
+use crate::session::secretspec_util;
 
 #[derive(Debug, Clone, Default)]
 pub struct AgentSecrets {
@@ -120,9 +121,9 @@ fn resolve_manifest(
     let dotenv_spec = load_spec(manifest, &dotenv_provider(root), reason)?;
 
     for name in names {
-        let value = match resolve_found(&dotenv_spec, name)? {
+        let value = match secretspec_util::resolve_named_text(&dotenv_spec, name)? {
             Some(value) => Some(value),
-            None => resolve_found(&env_spec, name)?,
+            None => secretspec_util::resolve_named_text(&env_spec, name)?,
         };
         if let Some(value) = value.filter(|value| !value.is_empty()) {
             values.insert(name.clone(), value);
@@ -133,7 +134,7 @@ fn resolve_manifest(
 
 /// Load a manifest, select the `development` profile, and pin one provider.
 fn load_spec(manifest: &Path, provider: &str, reason: &str) -> Result<Secrets, RigError> {
-    let mut spec = Secrets::load_from(manifest).map_err(map_load_error)?;
+    let mut spec = Secrets::load_from(manifest).map_err(secretspec_util::format_error)?;
     spec.set_profile("development");
     spec.set_provider(provider.to_string());
     Ok(spec.with_reason(reason))
@@ -153,69 +154,38 @@ fn dotenv_provider(root: &Path) -> String {
     }
 }
 
-/// Resolve one name on the active surface. Undeclared and missing names are
-/// `None`; a genuine provider/configuration failure becomes a `RigError`.
-fn resolve_found(spec: &Secrets, name: &str) -> Result<Option<String>, RigError> {
-    match spec.resolve_named(name).map_err(format_secretspec_error)? {
-        NamedResolution::Resolved(secret) => resolved_text(secret),
-        NamedResolution::Missing { .. } | NamedResolution::Undeclared => Ok(None),
-    }
+/// Required secret names for `agents/<agent>`, following `project.extends`, via
+/// the secretspec crate's value-free report (TS `requiredSecretNames`).
+fn required_secret_names(manifest: &Path) -> Result<Vec<String>, RigError> {
+    let mut spec = Secrets::load_from(manifest).map_err(secretspec_util::format_error)?;
+    spec.set_profile("default");
+    spec.set_provider("env");
+    let spec = spec.with_reason("rig session required-secrets check");
+    let report = spec.report().map_err(secretspec_util::format_error)?;
+    Ok(report
+        .secrets
+        .into_iter()
+        .filter(|secret| secret.required)
+        .map(|secret| secret.name)
+        .collect())
 }
 
-/// A resolved secret is either an inline value or, for `as_path`, a file whose
-/// contents hold the value. Empty values count as absent.
-fn resolved_text(secret: ResolvedSecret) -> Result<Option<String>, RigError> {
-    if secret.as_path {
-        match secret.path {
-            Some(path) => {
-                let contents = std::fs::read_to_string(&path).map_err(|e| {
-                    RigError::new(format!("cannot read secretspec value file '{path}': {e}"))
-                })?;
-                Ok((!contents.is_empty()).then_some(contents))
-            }
-            None => Ok(None),
-        }
-    } else {
-        Ok(secret.value.filter(|value| !value.is_empty()))
-    }
-}
-
-/// Map a `Secrets::load_from` failure to the first line of its message.
-fn map_load_error(error: SecretSpecError) -> RigError {
-    format_secretspec_error(error)
-}
-
-/// First line of a secretspec error (matches `formatSecretSpecError`).
-fn format_secretspec_error(error: SecretSpecError) -> RigError {
-    let first = error
-        .to_string()
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_string();
-    RigError::new(first)
-}
-
-/// Required secrets declared by the agent's own `[profiles.default]` profile.
+/// Required secrets declared by the agent's manifest chain.
 ///
-/// This backs the `session create` pre-check. Values are resolved with the
-/// secretspec crate; a resolution failure leaves the name missing rather than
-/// failing the function, since the caller only needs a fail-fast hint.
-pub fn load_agent_secrets_sync(root: &Path, agent: &str) -> AgentSecrets {
-    let mut secrets = AgentSecrets::default();
+/// This backs the `session create` pre-check. A genuinely missing manifest has
+/// no requirements (`Ok`); a manifest the crate rejects (unsupported revision,
+/// provider/config error) is surfaced as a `RigError` rather than misreported
+/// as every secret missing. Descriptions are not exposed by the crate report,
+/// so `hints` stays empty.
+pub fn load_agent_secrets_sync(root: &Path, agent: &str) -> Result<AgentSecrets, RigError> {
     let manifest = manifest_path(root, agent);
-    let text = match std::fs::read_to_string(&manifest) {
-        Ok(text) => text,
-        Err(_) => return secrets,
-    };
-    let doc: toml::Value = match text.parse() {
-        Ok(doc) => doc,
-        Err(_) => return secrets,
-    };
+    if !manifest.exists() {
+        return Ok(AgentSecrets::default());
+    }
 
-    let names = required_names(&doc);
-    let values =
-        resolve_manifest(root, &manifest, &names, "rig session secrets").unwrap_or_default();
+    let names = required_secret_names(&manifest)?;
+    let values = resolve_manifest(root, &manifest, &names, "rig session secrets")?;
+    let mut secrets = AgentSecrets::default();
     for name in names {
         match values.get(&name) {
             Some(value) => {
@@ -223,12 +193,9 @@ pub fn load_agent_secrets_sync(root: &Path, agent: &str) -> AgentSecrets {
             }
             None => secrets.missing_required.push(name.clone()),
         }
-        if let Some(description) = description(&doc, &name) {
-            secrets.hints.insert(name, description);
-        }
     }
     secrets.missing = secrets.missing_required.clone();
-    secrets
+    Ok(secrets)
 }
 
 pub fn assert_required_secrets(secrets: &AgentSecrets) -> Result<(), RigError> {
@@ -256,36 +223,6 @@ pub fn format_missing_required(names: &[String], hints: &BTreeMap<String, String
         text.push_str(&format!(". {hint_text}"));
     }
     text
-}
-
-fn required_names(doc: &toml::Value) -> Vec<String> {
-    let mut names = Vec::new();
-    if let Some(profile) = doc
-        .get("profiles")
-        .and_then(|p| p.get("default"))
-        .and_then(|d| d.as_table())
-    {
-        for (name, spec) in profile {
-            if spec
-                .get("required")
-                .and_then(|r| r.as_bool())
-                .unwrap_or(false)
-            {
-                names.push(name.clone());
-            }
-        }
-    }
-    names.sort();
-    names
-}
-
-fn description(doc: &toml::Value, name: &str) -> Option<String> {
-    doc.get("profiles")
-        .and_then(|p| p.get("default"))
-        .and_then(|d| d.get(name))
-        .and_then(|spec| spec.get("description"))
-        .and_then(|d| d.as_str())
-        .map(str::to_string)
 }
 
 #[cfg(test)]
@@ -361,8 +298,82 @@ mod tests {
     fn absent_manifest_has_no_requirements() {
         let dir = std::env::temp_dir().join(format!("rig-secrets-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let secrets = load_agent_secrets_sync(&dir, "nope");
+        let secrets = load_agent_secrets_sync(&dir, "nope").unwrap();
         assert!(assert_required_secrets(&secrets).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn required_names_follow_extends_chain() {
+        let dir = std::env::temp_dir().join(format!("rig-secrets-extends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("agents/demo")).unwrap();
+        std::fs::create_dir_all(dir.join("layers/git")).unwrap();
+        std::fs::write(
+            dir.join("layers/git/secretspec.toml"),
+            r#"[project]
+name = "layer-git"
+revision = "1.0"
+
+[profiles.default]
+INHERITED = { description = "inherited", required = true }
+OPTIONAL = { description = "optional", required = false }
+
+[profiles.development]
+INHERITED = { description = "inherited", required = true }
+OPTIONAL = { description = "optional", required = false }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("agents/demo/secretspec.toml"),
+            r#"[project]
+name = "agent-demo"
+revision = "1.0"
+extends = ["../../layers/git/secretspec.toml"]
+
+[providers]
+env = "env://"
+
+[profiles.default]
+
+[profiles.development]
+"#,
+        )
+        .unwrap();
+
+        let names = required_secret_names(&manifest_path(&dir, "demo")).unwrap();
+        assert_eq!(names, vec!["INHERITED".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsupported_revision_surfaces_an_error() {
+        let dir = std::env::temp_dir().join(format!("rig-secrets-badrev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("agents/demo")).unwrap();
+        std::fs::write(
+            dir.join("agents/demo/secretspec.toml"),
+            r#"[project]
+name = "agent-demo"
+revision = "2.0"
+
+[profiles.default]
+
+[profiles.development]
+"#,
+        )
+        .unwrap();
+
+        let err = load_agent_secrets_sync(&dir, "demo").unwrap_err();
+        assert!(
+            err.message
+                .contains("Unsupported secretspec revision '2.0'"),
+            "got: {}",
+            err.message
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
