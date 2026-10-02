@@ -59,6 +59,7 @@ pub fn run() -> i32 {
             completion::print_completion(shell);
             0
         }
+        Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
         Some(_) => {
             out.error(&RigError::new(format!(
                 "'rig {invoked}' is not implemented yet in the Rust CLI"
