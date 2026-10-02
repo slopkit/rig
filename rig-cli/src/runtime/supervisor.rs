@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,63 @@ pub struct EnsureResult {
 
 pub fn runtime_version_matches(health: &Option<Health>, want: &str) -> bool {
     matches!(health, Some(h) if h.ok && h.service.as_deref() == Some("rig-runtime") && h.version.as_deref() == Some(want))
+}
+
+fn program_basename(program: &str) -> &str {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(program)
+}
+
+/// Parse a pid file of the form `<pid> <program>` (program optional for legacy files).
+fn parse_pid_file(text: &str) -> Option<(i32, Option<String>)> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    match text.split_once(char::is_whitespace) {
+        Some((pid, program)) => {
+            let program = program.trim();
+            let program = if program.is_empty() {
+                None
+            } else {
+                Some(program.to_string())
+            };
+            pid.parse::<i32>().ok().map(|pid| (pid, program))
+        }
+        None => text.parse::<i32>().ok().map(|pid| (pid, None)),
+    }
+}
+
+/// Whether the recorded program basename appears anywhere in the process argv.
+fn cmdline_contains_program(cmdline: &str, program: &str) -> bool {
+    let base = program_basename(program);
+    cmdline
+        .split('\0')
+        .any(|arg| !arg.is_empty() && program_basename(arg) == base)
+}
+
+/// Decide whether it is safe to signal `pid`. On Linux, refuse when `/proc` is
+/// readable and does not mention the recorded program. Fall back to killing when
+/// identity cannot be determined (gone, empty, non-Linux, or legacy pid file).
+fn pid_identity_matches(pid: i32, program: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let path = format!("/proc/{pid}/cmdline");
+        match std::fs::read(&path) {
+            Ok(bytes) if !bytes.is_empty() => {
+                let cmdline = String::from_utf8_lossy(&bytes);
+                cmdline_contains_program(&cmdline, program)
+            }
+            _ => true,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (pid, program);
+        true
+    }
 }
 
 struct Prepared {
@@ -179,12 +236,12 @@ fn spawn(
     })
 }
 
-fn write_pid(paths: &Paths, pid: u32) {
+fn write_pid(paths: &Paths, pid: u32, program: &Path) {
     let path = paths.runtime_pid_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    let _ = std::fs::write(path, format!("{pid}\n"));
+    let _ = std::fs::write(path, format!("{pid} {}\n", program.display()));
 }
 
 pub fn background(
@@ -193,6 +250,23 @@ pub fn background(
     token: Option<String>,
 ) -> Result<EnsureResult, RigError> {
     let prepared = prepare(paths, port, token)?;
+    let first = probe(&prepared.endpoint);
+    if runtime_version_matches(&first, RUNTIME_VERSION) {
+        return Ok(EnsureResult {
+            started: false,
+            url: prepared.connect.url,
+            connect_path: prepared.connect_path,
+        });
+    }
+    if let Some(health) = &first {
+        eprintln!(
+            "rig: background runtime version {} ≠ {} — restarting it",
+            health.version.as_deref().unwrap_or("(none)"),
+            RUNTIME_VERSION
+        );
+        let _ = stop(paths);
+        wait_unhealthy(&prepared.endpoint, Duration::from_secs(5));
+    }
     if runtime_version_matches(&probe(&prepared.endpoint), RUNTIME_VERSION) {
         return Ok(EnsureResult {
             started: false,
@@ -200,13 +274,14 @@ pub fn background(
             connect_path: prepared.connect_path,
         });
     }
-    let _ = stop(paths);
     let launcher = launcher(paths)?;
-    let child = spawn(paths, &launcher, &prepared, false)?;
-    write_pid(paths, child.id());
+    let mut child = spawn(paths, &launcher, &prepared, false)?;
+    write_pid(paths, child.id(), &launcher.program);
     let health = wait_healthy(&prepared.endpoint, Duration::from_secs(12));
     if !runtime_version_matches(&health, RUNTIME_VERSION) {
-        let _ = Command::new("kill").arg(child.id().to_string()).status();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(paths.runtime_pid_path());
         return Err(RigError::new(format!(
             "background runtime did not become healthy (see {})",
             paths.runtime_log_path().display()
@@ -243,9 +318,15 @@ pub fn stop(paths: &Paths) -> Result<(), RigError> {
         Ok(text) => text,
         Err(_) => return Ok(()),
     };
-    if let Ok(pid) = pid_text.trim().parse::<i32>() {
+    if let Some((pid, program)) = parse_pid_file(&pid_text) {
         if pid > 0 {
-            let _ = Command::new("kill").arg(pid.to_string()).status();
+            let kill = match &program {
+                Some(program) => pid_identity_matches(pid, program),
+                None => true,
+            };
+            if kill {
+                let _ = Command::new("kill").arg(pid.to_string()).status();
+            }
         }
     }
     let _ = std::fs::remove_file(&path);
@@ -256,7 +337,7 @@ pub fn foreground(paths: &Paths, port: Option<u16>) -> Result<i32, RigError> {
     let prepared = prepare(paths, port, None)?;
     let launcher = launcher(paths)?;
     let mut child = spawn(paths, &launcher, &prepared, true)?;
-    write_pid(paths, child.id());
+    write_pid(paths, child.id(), &launcher.program);
     let status = child.wait().map_err(|e| RigError::new(e.to_string()))?;
     let _ = stop(paths);
     Ok(status.code().unwrap_or(1))
@@ -295,6 +376,24 @@ mod tests {
             }),
             want
         ));
+    }
+
+    #[test]
+    fn parses_pid_file_with_and_without_program() {
+        assert_eq!(
+            parse_pid_file("123 /usr/bin/bun\n"),
+            Some((123, Some("/usr/bin/bun".into())))
+        );
+        assert_eq!(parse_pid_file("123\n"), Some((123, None)));
+        assert_eq!(parse_pid_file("  \n"), None);
+        assert_eq!(parse_pid_file("notapid /bin/x"), None);
+    }
+
+    #[test]
+    fn matches_recorded_program_in_cmdline() {
+        let cmdline = "/usr/bin/bun\0run\0/app/runtime/src/server.ts\0";
+        assert!(cmdline_contains_program(cmdline, "/usr/local/bin/bun"));
+        assert!(!cmdline_contains_program(cmdline, "/usr/bin/node"));
     }
 
     #[test]
