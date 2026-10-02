@@ -17,20 +17,17 @@ fn unimplemented_command_fails_loudly() {
 
 #[test]
 fn attach_and_shell_accept_a_runtime_url() {
+    // Exit 1 (connection failure) proves clap accepted the flags; a usage
+    // error would be exit 2. Both commands are implemented now.
     for args in [
-        ["attach", "s", "--runtime", "https://example.com"],
-        ["shell", "s", "--runtime", "https://example.com"],
+        ["attach", "s", "--runtime", "https://127.0.0.1:1"],
+        ["shell", "s", "--runtime", "https://127.0.0.1:1"],
     ] {
-        let assert = Command::cargo_bin("rig")
+        Command::cargo_bin("rig")
             .unwrap()
             .args(args)
             .assert()
             .code(1);
-        let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-        assert!(
-            stderr.contains("not implemented yet in the Rust CLI"),
-            "args {args:?} got: {stderr:?}"
-        );
     }
 }
 

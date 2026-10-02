@@ -64,6 +64,21 @@ pub fn run() -> i32 {
         }
         Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
         Some(Command::Session { cmd }) => crate::cli::commands::session::dispatch(&cmd, &out),
+        Some(Command::Attach { target, runtime }) => {
+            crate::cli::commands::attach::attach(&out, &target, runtime.as_deref())
+        }
+        Some(Command::Shell {
+            target,
+            script,
+            raw_secrets,
+            runtime,
+        }) => crate::cli::commands::attach::shell(
+            &out,
+            &target,
+            script.as_deref(),
+            raw_secrets,
+            runtime.as_deref(),
+        ),
         Some(Command::Inspect { reference }) => {
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let root = resolve_root(&cwd);
