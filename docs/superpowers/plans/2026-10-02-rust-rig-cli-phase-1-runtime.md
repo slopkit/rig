@@ -1566,7 +1566,7 @@ use crate::runtime::binary::{self, ResolveConfig};
 use crate::runtime::certs;
 use crate::runtime::client::{Health, RuntimeClient};
 use crate::runtime::connect::{self, RuntimeConnectFile};
-use crate::runtime::endpoint::RuntimeEndpoint;
+use crate::runtime::endpoint::{self, RuntimeEndpoint};
 
 #[derive(Debug, Clone)]
 pub struct EnsureResult {
@@ -1683,6 +1683,17 @@ fn wait_healthy(endpoint: &RuntimeEndpoint, timeout: Duration) -> Option<Health>
     }
 }
 
+/// Block (bounded) until the endpoint stops answering `/healthz`.
+fn wait_unhealthy(endpoint: &RuntimeEndpoint, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if probe(endpoint).is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn spawn(paths: &Paths, launcher: &binary::RuntimeLauncher, prepared: &Prepared, foreground: bool) -> Result<std::process::Child, RigError> {
     let log_path = paths.runtime_log_path();
     if let Some(parent) = log_path.parent() {
@@ -1730,8 +1741,11 @@ pub fn background(paths: &Paths, port: Option<u16>, token: Option<String>) -> Re
 }
 
 pub fn restart_background(paths: &Paths, port: Option<u16>) -> Result<EnsureResult, RigError> {
+    // Capture the runtime we are replacing, stop it, and wait until it is gone
+    // (bounded) so `background` cannot reuse the process we meant to restart.
+    let existing = endpoint::resolve(paths);
     let _ = stop(paths);
-    std::thread::sleep(Duration::from_millis(200));
+    wait_unhealthy(&existing, Duration::from_secs(5));
     background(paths, port, None)
 }
 
@@ -1805,11 +1819,18 @@ fn start(out: &Output, port: Option<u16>, foreground: bool) -> i32 {
 fn restart(out: &Output) -> i32 {
     let paths = Paths::from_env();
     match crate::runtime::supervisor::restart_background(&paths, None) {
-        Ok(result) => {
+        Ok(result) if result.started => {
             out.human(&format!("runtime restarted → {}", result.url));
             out.human(&format!("  config {}", result.connect_path.display()));
             out.human(&format!("  log {}", paths.runtime_log_path().display()));
             0
+        }
+        Ok(result) => {
+            out.error(&RigError::new(format!(
+                "runtime restart did not replace a running runtime ({})",
+                result.url
+            )));
+            1
         }
         Err(err) => { out.error(&err); 1 }
     }

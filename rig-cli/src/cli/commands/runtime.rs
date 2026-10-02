@@ -83,11 +83,18 @@ fn start(out: &Output, port: Option<u16>, foreground: bool) -> i32 {
 fn restart(out: &Output) -> i32 {
     let paths = Paths::from_env();
     match crate::runtime::supervisor::restart_background(&paths, None) {
-        Ok(result) => {
+        Ok(result) if result.started => {
             out.human(&format!("runtime restarted → {}", result.url));
             out.human(&format!("  config {}", result.connect_path.display()));
             out.human(&format!("  log {}", paths.runtime_log_path().display()));
             0
+        }
+        Ok(result) => {
+            out.error(&RigError::new(format!(
+                "runtime restart did not replace a running runtime ({})",
+                result.url
+            )));
+            1
         }
         Err(err) => {
             out.error(&err);
