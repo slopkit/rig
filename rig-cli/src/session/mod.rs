@@ -2,3 +2,4 @@
 
 pub mod agent;
 pub mod secrets;
+pub mod secrets_s3;
