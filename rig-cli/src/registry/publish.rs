@@ -1,0 +1,2364 @@
+//! `rig publish` and `rig repo remove`.
+//!
+//! Ports `rig/src/lib/publish.ts` and `rig/src/lib/repo-remove.ts`: evaluate the
+//! workspace, build session roots, copy NARs into a local `file://` binary cache,
+//! sync that cache to S3, write business cards (+ `@latest` mirror), and upsert
+//! the repo catalog. Sizes come from the local cache's `narinfo` files.
+
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::json;
+
+use crate::core::async_rt::block_on;
+use crate::core::card::{
+    ArtifactCard, CardFlake, CardSystemClosure, CardSystemLayer, CardVersion, RepoCatalog,
+};
+use crate::core::error::RigError;
+use crate::core::image_ref::{format_image_ref, parse_image_ref, ImageKind, ImageRef};
+use crate::core::nix_system::{
+    host_nix_system, parse_nix_system, try_closure_for_system, NixSystem,
+};
+use crate::core::paths::Paths;
+use crate::nix::bin::resolve_nix;
+use crate::nix::build::{build_out_path, flake_installable};
+use crate::nix::cache::{copy_to_cache, default_cache_dir};
+use crate::nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
+use crate::registry::card_build::{
+    build_agent_card, build_layer_card, catalog_entry_from_card, empty_catalog, layer_ref,
+    now_iso8601, object_prefix, retarget_card, stamp_published_card, upsert_catalog_entry,
+    website_url, AgentCardOptions, LayerCardOptions,
+};
+use crate::registry::card_html::{render_artifact_card, render_repo_home};
+use crate::registry::catalog::{list_agents, list_layers};
+use crate::registry::s3::{public_object_url, split_s3_repo, S3Client, S3Credentials};
+use crate::session::secrets_s3::load_s3_credentials;
+
+/// Default repository for bare image refs.
+pub const DEFAULT_REPOSITORY: &str = "https://repo.slopkit.dev";
+
+fn log(message: &str) {
+    eprintln!("rig: {message}");
+}
+
+// ---------------------------------------------------------------------------
+// Result + formatting
+// ---------------------------------------------------------------------------
+
+/// One published image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishResult {
+    pub image: String,
+    pub website: String,
+    pub store_path: String,
+    pub cache_url: String,
+    pub uploaded: u64,
+    pub layers_published: Vec<String>,
+}
+
+/// `published <website|image=image> storePath=<p> cache=<c> uploaded=<n> layers=<list|(none new)>`.
+pub fn format_publish_line(result: &PublishResult) -> String {
+    let dest = if result.website == result.image {
+        result.website.clone()
+    } else {
+        format!("{} image={}", result.website, result.image)
+    };
+    let layers = if result.layers_published.is_empty() {
+        "(none new)".to_string()
+    } else {
+        result.layers_published.join(",")
+    };
+    format!(
+        "published {dest} storePath={} cache={} uploaded={} layers={layers}",
+        result.store_path, result.cache_url, result.uploaded
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing
+// ---------------------------------------------------------------------------
+
+/// Parsed `rig publish` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishAllArgs {
+    One {
+        image: String,
+        system: Option<NixSystem>,
+    },
+    All {
+        repo: String,
+        tags: Vec<String>,
+        system: Option<NixSystem>,
+    },
+}
+
+impl PublishAllArgs {
+    pub fn system(&self) -> Option<NixSystem> {
+        match self {
+            PublishAllArgs::One { system, .. } | PublishAllArgs::All { system, .. } => *system,
+        }
+    }
+}
+
+/// Dedupe tags keeping order; empty → `["latest"]`.
+pub fn normalize_publish_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        if !tag.is_empty() && !out.contains(tag) {
+            out.push(tag.clone());
+        }
+    }
+    if out.is_empty() {
+        out.push("latest".to_string());
+    }
+    out
+}
+
+/// Validate the `rig publish` surface. Errors mirror `parsePublishArgs`.
+pub fn parse_publish_args(
+    reference: Option<&str>,
+    all: bool,
+    tags: &[String],
+    system: Option<&str>,
+) -> Result<PublishAllArgs, RigError> {
+    let system = match system {
+        Some(raw) => Some(parse_nix_system(raw)?),
+        None => None,
+    };
+    if all {
+        let repo = reference
+            .map(str::trim)
+            .filter(|repo| !repo.is_empty())
+            .ok_or_else(|| {
+                RigError::new("publish --all requires a repository (https://repo.slopkit.dev)")
+            })?;
+        return Ok(PublishAllArgs::All {
+            repo: repo.to_string(),
+            tags: normalize_publish_tags(tags),
+            system,
+        });
+    }
+    if !tags.is_empty() {
+        return Err(RigError::new("publish --tag requires --all"));
+    }
+    let image = reference
+        .map(str::trim)
+        .filter(|image| !image.is_empty())
+        .ok_or_else(|| RigError::new("publish requires an image or --all <repo>"))?;
+    Ok(PublishAllArgs::One {
+        image: image.to_string(),
+        system,
+    })
+}
+
+/// One URL per catalog layer/agent at `@latest`.
+pub fn catalog_publish_images(repo: &str, layers: &[String], agents: &[String]) -> Vec<String> {
+    let base = repo.trim_end_matches('/');
+    let mut images = Vec::new();
+    for layer in layers {
+        images.push(format!("{base}/layers/{layer}@latest"));
+    }
+    for agent in agents {
+        images.push(format!("{base}/agents/{agent}@latest"));
+    }
+    images
+}
+
+// ---------------------------------------------------------------------------
+// Repo keys + cache URLs
+// ---------------------------------------------------------------------------
+
+pub fn catalog_key(repo: &str) -> String {
+    let split = split_s3_repo(repo);
+    if split.bucket_prefix.is_empty() {
+        "catalog.json".to_string()
+    } else {
+        format!("{}/catalog.json", split.bucket_prefix)
+    }
+}
+
+pub fn repo_index_key(repo: &str) -> String {
+    let split = split_s3_repo(repo);
+    if split.bucket_prefix.is_empty() {
+        "index.html".to_string()
+    } else {
+        format!("{}/index.html", split.bucket_prefix)
+    }
+}
+
+pub fn cache_object_prefix(repo: &str) -> String {
+    let split = split_s3_repo(repo);
+    if split.bucket_prefix.is_empty() {
+        "cache".to_string()
+    } else {
+        format!("{}/cache", split.bucket_prefix)
+    }
+}
+
+pub fn cache_url(repo: &str) -> String {
+    public_object_url(repo, &cache_object_prefix(repo))
+}
+
+// ---------------------------------------------------------------------------
+// Catalog loading (HTTPS first)
+// ---------------------------------------------------------------------------
+
+/// A source of repository catalog bytes. The real implementation reads the
+/// anonymous HTTPS `catalog.json` first and falls back to authenticated S3.
+pub trait CatalogFetch {
+    fn fetch_public(&self, repo: &str) -> Result<Option<String>, RigError>;
+    fn read_key(&self, key: &str) -> Result<Option<String>, RigError>;
+}
+
+/// S3 + anonymous HTTPS catalog reader.
+pub struct S3CatalogFetch<'a> {
+    pub client: &'a S3Client,
+}
+
+impl CatalogFetch for S3CatalogFetch<'_> {
+    fn fetch_public(&self, repo: &str) -> Result<Option<String>, RigError> {
+        let url = public_object_url(repo, &catalog_key(repo));
+        block_on(fetch_public_text(&url))
+    }
+
+    fn read_key(&self, key: &str) -> Result<Option<String>, RigError> {
+        match block_on(self.client.get(key))? {
+            Some(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+            None => Ok(None),
+        }
+    }
+}
+
+async fn fetch_public_text(url: &str) -> Result<Option<String>, RigError> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(|e| RigError::new(format!("cannot build HTTP client: {e}")))?;
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| RigError::new(format!("anonymous GET {url} failed: {e}")))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        return Err(RigError::new(format!(
+            "anonymous GET {url} failed: {status}"
+        )));
+    }
+    let text = response
+        .text()
+        .await
+        .map_err(|e| RigError::new(format!("anonymous GET {url} read failed: {e}")))?;
+    Ok(Some(text))
+}
+
+fn parse_catalog(repo: &str, raw: &str) -> Result<RepoCatalog, RigError> {
+    serde_json::from_str(raw)
+        .map_err(|e| RigError::new(format!("invalid catalog.json for {repo}: {e}")))
+}
+
+/// Load the repo catalog, preferring anonymous HTTPS over S3.
+pub fn load_catalog(repo: &str, fetch: &dyn CatalogFetch) -> Result<RepoCatalog, RigError> {
+    if let Some(raw) = fetch.fetch_public(repo)? {
+        return parse_catalog(repo, &raw);
+    }
+    match fetch.read_key(&catalog_key(repo))? {
+        Some(raw) => parse_catalog(repo, &raw),
+        None => Ok(empty_catalog(repo)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Card helpers
+// ---------------------------------------------------------------------------
+
+async fn s3_read_text(client: &S3Client, key: &str) -> Result<Option<String>, RigError> {
+    match block_on(client.get(key))? {
+        Some(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
+        None => Ok(None),
+    }
+}
+
+/// Small `card.json` GET — used to skip unchanged publishes.
+pub fn read_remote_card(
+    client: &S3Client,
+    image_ref: &ImageRef,
+) -> Result<Option<ArtifactCard>, RigError> {
+    let key = format!("{}/card.json", object_prefix(image_ref));
+    match block_on(s3_read_text(client, &key))? {
+        Some(raw) => serde_json::from_str(&raw)
+            .map(Some)
+            .map_err(|e| RigError::new(format!("invalid remote card {key}: {e}"))),
+        None => Ok(None),
+    }
+}
+
+/// True when the remote `@latest` card already has this system's closure.
+pub fn same_published_store(
+    remote: Option<&ArtifactCard>,
+    store_path: &str,
+    system: NixSystem,
+    materialize_store_path: Option<&str>,
+) -> bool {
+    let Some(remote) = remote else {
+        return false;
+    };
+    let existing = try_closure_for_system(remote, system);
+    if store_path.is_empty() {
+        return existing.and_then(|closure| closure.store_path).is_none();
+    }
+    let Some(existing) = existing else {
+        return false;
+    };
+    if existing.store_path.as_deref() != Some(store_path) {
+        return false;
+    }
+    if let Some(materialize) = materialize_store_path {
+        return existing.materialize_store_path.as_deref().unwrap_or("") == materialize;
+    }
+    true
+}
+
+struct AvatarFile {
+    bytes: Vec<u8>,
+    content_type: &'static str,
+    file: &'static str,
+}
+
+fn avatar_file(root: &Path, name: &str) -> AvatarFile {
+    let png = root
+        .join("assets")
+        .join("avatars")
+        .join(format!("avatar-{name}.png"));
+    if png.exists() {
+        if let Ok(bytes) = std::fs::read(&png) {
+            return AvatarFile {
+                bytes,
+                content_type: "image/png",
+                file: "avatar.png",
+            };
+        }
+    }
+    AvatarFile {
+        bytes: svg_avatar(name).into_bytes(),
+        content_type: "image/svg+xml",
+        file: "avatar.svg",
+    }
+}
+
+fn svg_avatar(name: &str) -> String {
+    let mut h: i32 = 0;
+    for ch in name.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(ch as i32);
+    }
+    let hue = h.unsigned_abs() % 360;
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 128 128\">\n  <rect width=\"128\" height=\"128\" fill=\"#11100c\"/>\n  <circle cx=\"64\" cy=\"64\" r=\"40\" fill=\"hsl({hue} 42% 42%)\"/>\n  <rect x=\"28\" y=\"54\" width=\"72\" height=\"20\" rx=\"6\" fill=\"hsl({} 50% 62%)\"/>\n</svg>",
+        (hue + 40) % 360
+    )
+}
+
+fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Result<(), RigError> {
+    block_on(client.put(key, text.as_bytes(), content_type))
+}
+
+/// Write `card.json`, the HTML page, and the avatar, mirroring non-`latest`
+/// tags to `@latest`.
+fn write_card_objects(
+    client: &S3Client,
+    root: &Path,
+    image_ref: &ImageRef,
+    card: &ArtifactCard,
+    mirror_latest: bool,
+) -> Result<(), RigError> {
+    let prefix = object_prefix(image_ref);
+    let html = render_artifact_card(card);
+    let json = serde_json::to_string_pretty(card)
+        .map_err(|e| RigError::new(format!("cannot encode card.json: {e}")))?;
+    put_text(
+        client,
+        &format!("{prefix}/card.json"),
+        &json,
+        "application/json",
+    )?;
+    put_text(client, &prefix, &html, "text/html; charset=utf-8")?;
+    let avatar = avatar_file(root, &image_ref.name);
+    let key = format!("{prefix}/{}", avatar.file);
+    block_on(client.put(&key, &avatar.bytes, avatar.content_type))?;
+
+    if mirror_latest && image_ref.tag != "latest" {
+        let latest_ref = ImageRef {
+            tag: "latest".to_string(),
+            ..image_ref.clone()
+        };
+        let latest_card = retarget_card(card, "latest");
+        let latest_html = render_artifact_card(&latest_card);
+        let latest_json = serde_json::to_string_pretty(&latest_card)
+            .map_err(|e| RigError::new(format!("cannot encode card.json: {e}")))?;
+        let latest_prefix = object_prefix(&latest_ref);
+        put_text(
+            client,
+            &format!("{latest_prefix}/card.json"),
+            &latest_json,
+            "application/json",
+        )?;
+        put_text(
+            client,
+            &latest_prefix,
+            &latest_html,
+            "text/html; charset=utf-8",
+        )?;
+        let avatar_key = format!("{latest_prefix}/{}", avatar.file);
+        block_on(client.put(&avatar_key, &avatar.bytes, avatar.content_type))?;
+    }
+    Ok(())
+}
+
+/// Write `catalog.json`, `index.html`, and the repo avatar.
+pub fn write_repo_home(
+    client: &S3Client,
+    root: &Path,
+    catalog: &RepoCatalog,
+) -> Result<(), RigError> {
+    let json = serde_json::to_string_pretty(catalog)
+        .map_err(|e| RigError::new(format!("cannot encode catalog.json: {e}")))?;
+    put_text(
+        client,
+        &catalog_key(&catalog.repo),
+        &json,
+        "application/json",
+    )?;
+    put_text(
+        client,
+        &repo_index_key(&catalog.repo),
+        &render_repo_home(catalog),
+        "text/html; charset=utf-8",
+    )?;
+    let avatar = avatar_file(root, "repo");
+    let split = split_s3_repo(&catalog.repo);
+    let key = if split.bucket_prefix.is_empty() {
+        "avatar.png".to_string()
+    } else {
+        format!("{}/avatar.png", split.bucket_prefix)
+    };
+    block_on(client.put(&key, &avatar.bytes, avatar.content_type))
+}
+
+// ---------------------------------------------------------------------------
+// narinfo sizes
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NarinfoEntry {
+    pub hash: String,
+    pub file_size: u64,
+    pub references: Vec<String>,
+    pub store_path: Option<String>,
+}
+
+pub fn store_path_hash(store_path: &str) -> String {
+    let base = store_path
+        .rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(store_path);
+    base.chars().take(32).collect()
+}
+
+pub fn parse_narinfo(text: &str) -> NarinfoEntry {
+    let store_path = narinfo_value(text, "StorePath:");
+    let file_size: u64 = narinfo_value(text, "FileSize:")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let references: Vec<String> = narinfo_value(text, "References:")
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter(|reference| !reference.is_empty())
+        .map(|reference| reference.chars().take(32).collect())
+        .collect();
+    NarinfoEntry {
+        hash: store_path
+            .as_deref()
+            .map(store_path_hash)
+            .unwrap_or_default(),
+        file_size,
+        references,
+        store_path,
+    }
+}
+
+fn narinfo_value(text: &str, prefix: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(prefix))
+        .map(|value| value.trim().to_string())
+}
+
+fn visit_local(
+    cache_dir: &Path,
+    hash: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<NarinfoEntry>,
+) {
+    if !seen.insert(hash.to_string()) {
+        return;
+    }
+    let path = cache_dir.join(format!("{hash}.narinfo"));
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut entry = parse_narinfo(&text);
+    if entry.hash.is_empty() {
+        entry.hash = hash.to_string();
+    }
+    let references = entry.references.clone();
+    out.push(entry);
+    for reference in references {
+        visit_local(cache_dir, &reference, seen, out);
+    }
+}
+
+/// Unique narinfo closure from a local `file://` cache.
+pub fn walk_local_closure(cache_dir: &Path, store_path: &str) -> Vec<NarinfoEntry> {
+    let mut out = Vec::new();
+    visit_local(
+        cache_dir,
+        &store_path_hash(store_path),
+        &mut HashSet::new(),
+        &mut out,
+    );
+    out
+}
+
+pub fn closure_file_size(entries: &[NarinfoEntry]) -> u64 {
+    entries.iter().map(|entry| entry.file_size).sum()
+}
+
+pub fn local_closure_file_size(cache_dir: &Path, store_path: &str) -> u64 {
+    closure_file_size(&walk_local_closure(cache_dir, store_path))
+}
+
+/// First unit that needs a NAR keeps its FileSize; later units skip it.
+pub fn assign_incremental(units: Vec<(String, Vec<NarinfoEntry>)>) -> Vec<(String, u64)> {
+    let mut seen: HashSet<String> = HashSet::new();
+    units
+        .into_iter()
+        .map(|(name, entries)| {
+            let mut size = 0u64;
+            for entry in entries {
+                if seen.insert(entry.hash) {
+                    size += entry.file_size;
+                }
+            }
+            (name, size)
+        })
+        .collect()
+}
+
+/// One pull unit (layer, root, or home).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardPullUnit {
+    pub name: String,
+    pub store_path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CardPullSizes {
+    pub size_bytes: u64,
+    pub home_size_bytes: u64,
+    pub size_by_name: std::collections::BTreeMap<String, u64>,
+}
+
+/// Layer roots first, then agent root, then home.
+pub fn agent_publish_pull_units(
+    layers: &[(String, String)],
+    store_path: &str,
+    materialize_path: &str,
+) -> Vec<CardPullUnit> {
+    let mut units: Vec<CardPullUnit> = layers
+        .iter()
+        .map(|(name, store_path)| CardPullUnit {
+            name: name.clone(),
+            store_path: store_path.clone(),
+        })
+        .collect();
+    units.push(CardPullUnit {
+        name: "root".to_string(),
+        store_path: store_path.to_string(),
+    });
+    units.push(CardPullUnit {
+        name: "home".to_string(),
+        store_path: materialize_path.to_string(),
+    });
+    units
+}
+
+/// Incremental FileSize per unit from a local `file://` cache.
+pub fn card_pull_sizes(cache_dir: &Path, units: &[CardPullUnit]) -> CardPullSizes {
+    let incremental = assign_incremental(
+        units
+            .iter()
+            .map(|unit| {
+                (
+                    unit.name.clone(),
+                    walk_local_closure(cache_dir, &unit.store_path),
+                )
+            })
+            .collect(),
+    );
+    let size_by_name: std::collections::BTreeMap<String, u64> = incremental.into_iter().collect();
+    CardPullSizes {
+        size_bytes: size_by_name.values().sum(),
+        home_size_bytes: size_by_name.get("home").copied().unwrap_or(0),
+        size_by_name,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Binary-cache sync
+// ---------------------------------------------------------------------------
+
+fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RigError> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| RigError::new(format!("cannot read {}: {e}", dir.display())))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| RigError::new(format!("cannot read {}: {e}", dir.display())))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| RigError::new(format!("cannot stat {}: {e}", path.display())))?;
+        if file_type.is_dir() {
+            walk_files(&path, out)?;
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Upload every file in a local binary cache once. Content-addressed files that
+/// already exist remotely are skipped.
+pub fn sync_binary_cache_to_s3(
+    client: &S3Client,
+    repo: &str,
+    local_dir: &Path,
+) -> Result<(u64, u64), RigError> {
+    if !local_dir.exists() {
+        return Err(RigError::new(format!(
+            "binary cache dir missing: {}",
+            local_dir.display()
+        )));
+    }
+    let prefix = cache_object_prefix(repo);
+    let mut files = Vec::new();
+    walk_files(local_dir, &mut files)?;
+    files.sort();
+    let mut uploaded = 0u64;
+    let mut skipped = 0u64;
+    for file in files {
+        let rel = file
+            .strip_prefix(local_dir)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let key = format!("{prefix}/{rel}");
+        if block_on(client.head(&key))? {
+            skipped += 1;
+            continue;
+        }
+        let bytes = std::fs::read(&file)
+            .map_err(|e| RigError::new(format!("cannot read {}: {e}", file.display())))?;
+        log(&format!("cache {rel}: uploading ({} B)", bytes.len()));
+        block_on(client.put(&key, &bytes, cache_content_type(&rel)))?;
+        uploaded += 1;
+    }
+    log(&format!(
+        "cache sync: uploaded {uploaded}, skipped {skipped}"
+    ));
+    Ok((uploaded, skipped))
+}
+
+fn cache_content_type(rel: &str) -> &'static str {
+    if rel.ends_with(".narinfo") || rel == "nix-cache-info" {
+        "text/plain"
+    } else if rel.ends_with(".nar.xz") || rel.ends_with(".nar") {
+        "application/x-nix-nar"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn push_paths_to_cache(
+    client: &S3Client,
+    repo: &str,
+    store_paths: &[String],
+) -> Result<u64, RigError> {
+    let cache_dir = default_cache_dir();
+    copy_to_cache(&cache_dir, store_paths)?;
+    let (uploaded, _skipped) = sync_binary_cache_to_s3(client, repo, &cache_dir)?;
+    Ok(uploaded)
+}
+
+// ---------------------------------------------------------------------------
+// Layer flake archive
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerFlakeArchive {
+    pub bytes: Vec<u8>,
+    pub nar_hash: String,
+    pub file_name: String,
+}
+
+/// SRI lock from flake prefetch (`hash`) or path-info (array/CppNix map).
+pub fn lock_hash_from_nix_json(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Array(items) => lock_hash_from_nix_json(items.first()?),
+        serde_json::Value::Object(map) => {
+            for key in ["hash", "narHash"] {
+                if let Some(found) = map.get(key).and_then(serde_json::Value::as_str) {
+                    if found.starts_with("sha256-") {
+                        return Some(found.to_string());
+                    }
+                }
+            }
+            for nested in map.values() {
+                if let Some(found) = lock_hash_from_nix_json(nested) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn import_regex() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r#"\b(?:import|path)\s+(?:"([^"]+)"|'([^']+)'|(\.\.?/[^\s;,)]+))"#).unwrap()
+    })
+}
+
+fn safe_layer_rel(path: &str) -> Result<String, RigError> {
+    if path.is_empty()
+        || Path::new(path).is_absolute()
+        || path.split(['/', '\\']).any(|part| part == "..")
+    {
+        return Err(RigError::new(format!("unsafe layer path '{path}'")));
+    }
+    Ok(path.to_string())
+}
+
+/// Make sure the source tree is a self-contained, evaluable layer flake.
+pub fn validate_layer_flake(source_dir: &Path, name: &str) -> Result<(), RigError> {
+    let root = std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+    if !root.join("flake.nix").exists() {
+        return Err(RigError::new(format!(
+            "layer '{name}' cannot be published: missing flake.nix"
+        )));
+    }
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut queue = vec![root.join("flake.nix")];
+    while let Some(file) = queue.pop() {
+        let file = std::path::absolute(&file).unwrap_or(file);
+        if !seen.insert(file.clone()) {
+            continue;
+        }
+        let body = std::fs::read_to_string(&file)
+            .map_err(|e| RigError::new(format!("cannot read {}: {e}", file.display())))?;
+        for caps in import_regex().captures_iter(&body) {
+            let raw = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .or_else(|| caps.get(3))
+                .map(|m| m.as_str().to_string());
+            let Some(raw) = raw else { continue };
+            let base = file.parent().unwrap_or(Path::new("."));
+            let target = std::path::absolute(base.join(&raw)).unwrap_or_else(|_| base.join(&raw));
+            match target.strip_prefix(&root) {
+                Ok(rel) => {
+                    if rel
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir)
+                    {
+                        return Err(RigError::new(format!(
+                            "layer '{name}' imports a path outside the layer ({}); the flake archive must be self-contained",
+                            target.display()
+                        )));
+                    }
+                }
+                Err(_) => {
+                    return Err(RigError::new(format!(
+                        "layer '{name}' imports a path outside the layer ({}); the flake archive must be self-contained",
+                        target.display()
+                    )));
+                }
+            }
+            if target.is_file() {
+                queue.push(target);
+            }
+        }
+    }
+
+    let nix = resolve_nix()?;
+    let expr = format!(
+        "builtins.typeOf ((builtins.getFlake \"path:{}\").layer)",
+        root.display()
+    );
+    let argv = vec![
+        nix.to_string_lossy().into_owned(),
+        "--extra-experimental-features".to_string(),
+        "nix-command".to_string(),
+        "--extra-experimental-features".to_string(),
+        "flakes".to_string(),
+        "eval".to_string(),
+        "--impure".to_string(),
+        "--raw".to_string(),
+        "--expr".to_string(),
+        expr,
+    ];
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .map_err(|e| RigError::new(format!("failed to run nix: {e}")))?;
+    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "lambda" {
+        return Err(RigError::new(format!(
+            "layer '{name}' cannot be published: flake has no evaluable layer output"
+        )));
+    }
+    Ok(())
+}
+
+fn unique_staging(tag: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("rig-{tag}-{}-{n}", std::process::id()))
+}
+
+fn chmod_tree_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !metadata.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        chmod_tree_writable(&entry.path());
+    }
+}
+
+/// Remove publish staging, tolerating Nix's read-only trees.
+pub fn remove_publish_staging(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    chmod_tree_writable(path);
+    let _ = std::fs::remove_dir_all(path);
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), RigError> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| RigError::new(format!("cannot create {}: {e}", dst.display())))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| RigError::new(format!("cannot read {}: {e}", src.display())))?
+    {
+        let entry =
+            entry.map_err(|e| RigError::new(format!("cannot read {}: {e}", src.display())))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| RigError::new(format!("cannot stat {:?}: {e}", entry.path())))?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)
+                .map_err(|e| RigError::new(format!("cannot copy {:?}: {e}", entry.path())))?;
+        }
+    }
+    Ok(())
+}
+
+fn run_nix_json(argv: &[String], label: &str) -> Result<Vec<u8>, RigError> {
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .map_err(|e| RigError::new(format!("failed to run nix: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RigError::new(format!("{label}: {}", stderr.trim())));
+    }
+    Ok(output.stdout)
+}
+
+/// Deterministic gzip archive of a layer flake plus its content lock.
+pub fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeArchive, RigError> {
+    validate_layer_flake(source_dir, name)?;
+    let staging = unique_staging("layer");
+    let archive = staging.join("flake.tar.gz");
+    let result = (|| {
+        std::fs::create_dir_all(staging.join("layer"))
+            .map_err(|e| RigError::new(format!("cannot create staging: {e}")))?;
+        copy_dir_all(source_dir, &staging.join("layer"))?;
+        let status = Command::new("tar")
+            .args([
+                "-czf",
+                archive.to_string_lossy().as_ref(),
+                "--sort=name",
+                "--mtime=@0",
+                "--owner=0",
+                "--group=0",
+                "--numeric-owner",
+                "-C",
+                staging.to_string_lossy().as_ref(),
+                "layer",
+            ])
+            .status()
+            .map_err(|e| RigError::new(format!("could not archive layer '{name}': {e}")))?;
+        if !status.success() {
+            return Err(RigError::new(format!(
+                "could not archive layer '{name}': tar exited with {status}"
+            )));
+        }
+        let bytes = std::fs::read(&archive)
+            .map_err(|e| RigError::new(format!("cannot read archive: {e}")))?;
+        let nix = resolve_nix()?;
+        let source = std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+        let prefetch = run_nix_json(
+            &[
+                nix.to_string_lossy().into_owned(),
+                "--extra-experimental-features".to_string(),
+                "nix-command".to_string(),
+                "--extra-experimental-features".to_string(),
+                "flakes".to_string(),
+                "flake".to_string(),
+                "prefetch".to_string(),
+                "--json".to_string(),
+                format!("path:{}", source.display()),
+            ],
+            &format!("could not lock layer '{name}'"),
+        )
+        .ok()
+        .and_then(|stdout| serde_json::from_slice::<serde_json::Value>(&stdout).ok())
+        .and_then(|value| lock_hash_from_nix_json(&value));
+        let nar_hash = match prefetch {
+            Some(hash) => hash,
+            None => {
+                let hashed = Command::new(&nix)
+                    .args([
+                        "--extra-experimental-features",
+                        "nix-command",
+                        "hash",
+                        "path",
+                        source.to_string_lossy().as_ref(),
+                    ])
+                    .output()
+                    .map_err(|e| RigError::new(format!("could not hash layer '{name}': {e}")))?;
+                let printed = String::from_utf8_lossy(&hashed.stdout).trim().to_string();
+                if hashed.status.success() && printed.starts_with("sha256-") {
+                    printed
+                } else {
+                    return Err(RigError::new(format!(
+                        "could not lock layer '{name}': Nix returned no narHash"
+                    )));
+                }
+            }
+        };
+        Ok(LayerFlakeArchive {
+            bytes,
+            nar_hash,
+            file_name: "flake.tar.gz".to_string(),
+        })
+    })();
+    remove_publish_staging(&staging);
+    result
+}
+
+struct ResolvedLayerSource {
+    dir: PathBuf,
+    ephemeral: bool,
+}
+
+fn existing_layer_source(root: &Path, layer: &LayerMeta) -> Option<PathBuf> {
+    if !layer.dir.is_empty() {
+        let dir = PathBuf::from(&layer.dir);
+        if dir.exists() {
+            return Some(dir);
+        }
+    }
+    let checkout = root.join("layers").join(&layer.name);
+    if checkout.join("flake.nix").exists() {
+        return Some(checkout);
+    }
+    None
+}
+
+fn locked_input_url(locked: &serde_json::Value) -> Option<String> {
+    if let Some(url) = locked.get("url").and_then(serde_json::Value::as_str) {
+        if !url.is_empty() {
+            return Some(url.to_string());
+        }
+    }
+    let node_type = locked.get("type").and_then(serde_json::Value::as_str);
+    if node_type == Some("github") {
+        let owner = locked.get("owner").and_then(serde_json::Value::as_str)?;
+        let repo = locked.get("repo").and_then(serde_json::Value::as_str)?;
+        let rev = locked.get("rev").and_then(serde_json::Value::as_str)?;
+        return Some(format!("github:{owner}/{repo}/{rev}"));
+    }
+    None
+}
+
+fn prefetch_locked_layer_input(root: &Path, name: &str) -> Option<PathBuf> {
+    let lock_path = root.join("flake.lock");
+    if !lock_path.exists() {
+        return None;
+    }
+    let lock: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&lock_path).ok()?).ok()?;
+    let locked = lock.get("nodes")?.get(name)?.get("locked")?;
+    if locked.get("type").and_then(serde_json::Value::as_str) == Some("path") {
+        if let Some(path) = locked.get("path").and_then(serde_json::Value::as_str) {
+            let candidate = PathBuf::from(path);
+            if candidate.join("flake.nix").exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    let url = locked_input_url(locked)?;
+    let nix = resolve_nix().ok()?;
+    let stdout = run_nix_json(
+        &[
+            nix.to_string_lossy().into_owned(),
+            "--extra-experimental-features".to_string(),
+            "nix-command".to_string(),
+            "--extra-experimental-features".to_string(),
+            "flakes".to_string(),
+            "flake".to_string(),
+            "prefetch".to_string(),
+            "--json".to_string(),
+            url,
+        ],
+        "nix flake prefetch failed",
+    )
+    .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&stdout).ok()?;
+    let store_path = value.get("storePath").and_then(serde_json::Value::as_str)?;
+    let candidate = PathBuf::from(store_path);
+    candidate.join("flake.nix").exists().then_some(candidate)
+}
+
+fn assert_reconstructable(layer: &LayerMeta) -> Result<(), RigError> {
+    let blocked = !layer.packages.is_empty()
+        || !layer.mcp.is_empty()
+        || !layer.models.providers.is_empty()
+        || layer.models.default.is_some()
+        || !layer.scripts.is_empty();
+    if blocked {
+        return Err(RigError::new(format!(
+            "layer '{}' source directory is missing; cannot publish a flake archive",
+            layer.name
+        )));
+    }
+    Ok(())
+}
+
+/// Skill-only layers are fully described by the eval export; write that as a
+/// self-contained flake when no source tree exists.
+fn materialize_layer_source(layer: &LayerMeta) -> Result<PathBuf, RigError> {
+    assert_reconstructable(layer)?;
+    if !Regex::new(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+        .unwrap()
+        .is_match(&layer.name)
+    {
+        return Err(RigError::new(format!("unsafe layer name '{}'", layer.name)));
+    }
+    let dir = unique_staging("layer-src");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
+    let mut skills = Vec::new();
+    for skill in &layer.skills {
+        safe_layer_rel(&skill.name)?;
+        let mut path_json = serde_json::Value::Null;
+        if let Some(path) = &skill.path {
+            let source = PathBuf::from(path);
+            if !source.exists() {
+                return Err(RigError::new(format!(
+                    "layer '{}' skill '{}' source is missing",
+                    layer.name, skill.name
+                )));
+            }
+            let rel = if source.is_dir() {
+                format!("skills/{}", skill.name)
+            } else {
+                let base = source
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("skills/{}/{base}", skill.name)
+            };
+            let target = dir.join(&rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    RigError::new(format!("cannot create {}: {e}", parent.display()))
+                })?;
+            }
+            if source.is_dir() {
+                copy_dir_all(&source, &target)?;
+            } else {
+                std::fs::copy(&source, &target)
+                    .map_err(|e| RigError::new(format!("cannot copy {}: {e}", source.display())))?;
+            }
+            path_json = serde_json::Value::String(rel);
+        }
+        skills.push(json!({
+            "name": skill.name,
+            "repo": skill.repo,
+            "skill": skill.skill,
+            "rev": skill.rev,
+            "hash": skill.hash,
+            "path": path_json,
+        }));
+    }
+    let mut files = serde_json::Map::new();
+    for file in &layer.files {
+        let rel = format!("files/{}", safe_layer_rel(&file.path)?);
+        let source = PathBuf::from(&file.source);
+        if !source.exists() {
+            return Err(RigError::new(format!(
+                "layer '{}' file '{}' source is missing",
+                layer.name, file.path
+            )));
+        }
+        let target = dir.join(&rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
+        }
+        if source.is_dir() {
+            copy_dir_all(&source, &target)?;
+        } else {
+            std::fs::copy(&source, &target)
+                .map_err(|e| RigError::new(format!("cannot copy {}: {e}", source.display())))?;
+        }
+        files.insert(
+            file.path.clone(),
+            json!({ "source": rel, "mergeable": file.mergeable }),
+        );
+    }
+    let spec = json!({
+        "description": layer.description.clone(),
+        "compose": layer.depends.clone(),
+        "skills": skills,
+        "files": files,
+        "hooks": layer.hooks.iter().map(|hook| json!({ "id": hook.id, "command": hook.command })).collect::<Vec<_>>(),
+        "secrets": layer.secrets.iter().map(|(name, secret)| (name.clone(), json!({
+            "description": secret.description.clone(),
+            "required": secret.required,
+            "default": secret.default.clone(),
+            "secret": secret.secret,
+        }))).collect::<serde_json::Map<_, _>>(),
+        "sandbox": {
+            "networkAllow": layer.sandbox.network_allow.iter().map(|rule| json!({
+                "domain": rule.domain.clone(),
+                "ip": rule.ip.clone(),
+                "cidr": rule.cidr.clone(),
+            })).collect::<Vec<_>>(),
+            "networkDeny": layer.sandbox.network_deny.iter().map(|rule| json!({
+                "domain": rule.domain.clone(),
+                "ip": rule.ip.clone(),
+                "cidr": rule.cidr.clone(),
+            })).collect::<Vec<_>>(),
+            "fsWriteAllow": layer.sandbox.fs_write_allow.clone(),
+            "fsWriteDeny": layer.sandbox.fs_write_deny.clone(),
+        },
+    });
+    std::fs::write(
+        dir.join("spec.json"),
+        serde_json::to_string(&spec).unwrap_or_default(),
+    )
+    .map_err(|e| RigError::new(format!("cannot write spec.json: {e}")))?;
+    std::fs::write(
+        dir.join("flake.nix"),
+        "{\n  description = \"rig layer\";\n  outputs = { self, ... }: {\n    layer = import ./default.nix;\n  };\n}\n",
+    )
+    .map_err(|e| RigError::new(format!("cannot write flake.nix: {e}")))?;
+    const DEFAULT_NIX: &str = r#"{ lib, layers, ... }:
+let
+  spec = builtins.fromJSON (builtins.readFile ./spec.json);
+  rel = p: ./. + ("/" + p);
+  skill = s: {
+    inherit (s) name;
+  }
+  // lib.optionalAttrs (s.repo != null) { inherit (s) repo; }
+  // lib.optionalAttrs (s.skill != null) { inherit (s) skill; }
+  // lib.optionalAttrs (s.rev != null) { inherit (s) rev; }
+  // lib.optionalAttrs (s.hash != null) { inherit (s) hash; }
+  // lib.optionalAttrs (s.path != null) { path = rel s.path; };
+  file = f: {
+    source = rel f.source;
+    mergeable = f.mergeable;
+  };
+in
+{
+  description = spec.description;
+  skills = map skill spec.skills;
+  sandbox = {
+    network.allow = spec.sandbox.networkAllow;
+    network.deny = spec.sandbox.networkDeny;
+    fs.writeAllow = spec.sandbox.fsWriteAllow;
+    fs.writeDeny = spec.sandbox.fsWriteDeny;
+  };
+}
+// lib.optionalAttrs (spec.compose != [ ]) {
+  compose = map (name: layers.${name}) spec.compose;
+}
+// lib.optionalAttrs (spec.files != { }) {
+  files = lib.mapAttrs (_: file) spec.files;
+}
+// lib.optionalAttrs (spec.hooks != [ ]) {
+  hooks = spec.hooks;
+}
+// lib.optionalAttrs (spec.secrets != { }) {
+  secrets = spec.secrets;
+}
+"#;
+    std::fs::write(dir.join("default.nix"), DEFAULT_NIX)
+        .map_err(|e| RigError::new(format!("cannot write default.nix: {e}")))?;
+    Ok(dir)
+}
+
+/// Source tree for the published flake. Never skip the archive.
+fn resolve_layer_source(root: &Path, layer: &LayerMeta) -> Result<ResolvedLayerSource, RigError> {
+    if let Some(dir) = existing_layer_source(root, layer) {
+        return Ok(ResolvedLayerSource {
+            dir,
+            ephemeral: false,
+        });
+    }
+    if let Some(dir) = prefetch_locked_layer_input(root, &layer.name) {
+        return Ok(ResolvedLayerSource {
+            dir,
+            ephemeral: false,
+        });
+    }
+    Ok(ResolvedLayerSource {
+        dir: materialize_layer_source(layer)?,
+        ephemeral: true,
+    })
+}
+
+fn archive_resolved_layer(root: &Path, layer: &LayerMeta) -> Result<LayerFlakeArchive, RigError> {
+    let source = resolve_layer_source(root, layer)?;
+    let result = archive_layer_flake(&source.dir, &layer.name);
+    if source.ephemeral {
+        remove_publish_staging(&source.dir);
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Publish flow
+// ---------------------------------------------------------------------------
+
+/// Options for [`publish_image`].
+#[derive(Debug, Clone, Default)]
+pub struct PublishOpts {
+    /// Tags to write on change; default: the image ref's tag.
+    pub tags: Option<Vec<String>>,
+    /// Target Nix system; default: this host.
+    pub system: Option<NixSystem>,
+}
+
+struct PublishedLayer {
+    reference: ImageRef,
+    store_path: String,
+    uploaded: u64,
+    card: ArtifactCard,
+    unchanged: bool,
+}
+
+fn versions_for(catalog: &RepoCatalog, kind: ImageKind, name: &str) -> Vec<CardVersion> {
+    let list = if kind == ImageKind::Agent {
+        &catalog.agents
+    } else {
+        &catalog.layers
+    };
+    list.iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.versions.clone())
+        .unwrap_or_default()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_layer_image(
+    root: &Path,
+    client: &S3Client,
+    repo: &str,
+    name: &str,
+    tag: &str,
+    tags: &[String],
+    catalog: &mut RepoCatalog,
+    system: NixSystem,
+) -> Result<PublishedLayer, RigError> {
+    log(&format!("layer {name}: evaluating"));
+    let layer = eval_layer(root, name)?;
+    let substituter = cache_url(repo);
+    let reference = ImageRef {
+        repo: repo.to_string(),
+        kind: ImageKind::Layer,
+        name: name.to_string(),
+        tag: tag.to_string(),
+    };
+    let latest_ref = ImageRef {
+        tag: "latest".to_string(),
+        ..reference.clone()
+    };
+    let versions = versions_for(catalog, ImageKind::Layer, name);
+
+    let mut store_path = String::new();
+    let mut size_bytes = 0u64;
+    let mut uploaded = 0u64;
+    if !layer.packages.is_empty() {
+        store_path = build_out_path(
+            root,
+            &flake_installable(
+                root.to_string_lossy().as_ref(),
+                &format!("layers-{name}-root"),
+                system,
+            ),
+        )?;
+    }
+
+    let remote_latest = read_remote_card(client, &latest_ref)?;
+    if same_published_store(remote_latest.as_ref(), &store_path, system, None)
+        && remote_latest
+            .as_ref()
+            .and_then(|card| card.flake.as_ref())
+            .is_some()
+    {
+        log(&format!(
+            "layer {name}: unchanged ({})",
+            if store_path.is_empty() {
+                "no storePath"
+            } else {
+                store_path.as_str()
+            }
+        ));
+        return Ok(PublishedLayer {
+            reference: latest_ref,
+            store_path,
+            uploaded: 0,
+            card: remote_latest.expect("checked is_some"),
+            unchanged: true,
+        });
+    }
+
+    let archive = archive_resolved_layer(root, &layer)?;
+
+    if !layer.packages.is_empty() {
+        uploaded = push_paths_to_cache(client, repo, std::slice::from_ref(&store_path))?;
+        size_bytes = local_closure_file_size(&default_cache_dir(), &store_path);
+    }
+
+    let published_at = now_iso8601();
+    let new_versions: Vec<CardVersion> = tags
+        .iter()
+        .map(|tag| CardVersion {
+            tag: tag.clone(),
+            published_at: published_at.clone(),
+            size_bytes,
+            pulls: 0,
+        })
+        .collect();
+    let next_versions: Vec<CardVersion> = new_versions
+        .iter()
+        .cloned()
+        .chain(
+            versions
+                .into_iter()
+                .filter(|version| !tags.contains(&version.tag)),
+        )
+        .collect();
+    let mirror_latest = !tags.iter().any(|tag| tag == "latest");
+    let mut card: Option<ArtifactCard> = None;
+    for (index, tag) in tags.iter().enumerate() {
+        let tag_ref = ImageRef {
+            tag: tag.clone(),
+            ..reference.clone()
+        };
+        let flake_url = public_object_url(
+            repo,
+            &format!("{}/{}", object_prefix(&tag_ref), archive.file_name),
+        );
+        let built = build_layer_card(LayerCardOptions {
+            root,
+            repo,
+            layer: &layer,
+            tag,
+            nar_hash: None,
+            store_path: (!store_path.is_empty()).then_some(store_path.as_str()),
+            cache_url: &substituter,
+            size_bytes,
+            versions: next_versions.clone(),
+            flake: Some(CardFlake {
+                url: flake_url,
+                nar_hash: archive.nar_hash.clone(),
+            }),
+        });
+        let stamped = stamp_published_card(
+            built,
+            system,
+            layer_closure(&store_path, size_bytes),
+            remote_latest.as_ref(),
+        );
+        log(&format!("layer {name}: writing card @{tag}"));
+        let archive_key = format!("{}/{}", object_prefix(&tag_ref), archive.file_name);
+        block_on(client.put(&archive_key, &archive.bytes, "application/gzip"))?;
+        let is_last = index + 1 == tags.len();
+        let mirror_this = mirror_latest && is_last && tag != "latest";
+        if mirror_this {
+            let latest_key = format!("{}/{}", object_prefix(&latest_ref), archive.file_name);
+            block_on(client.put(&latest_key, &archive.bytes, "application/gzip"))?;
+        }
+        write_card_objects(client, root, &tag_ref, &stamped, mirror_this)?;
+        card = Some(stamped);
+    }
+    let card = card.expect("at least one tag");
+    upsert_catalog_entry(catalog, catalog_entry_from_card(&card));
+    let first_tag = tags
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "latest".to_string());
+    Ok(PublishedLayer {
+        reference: ImageRef {
+            tag: first_tag,
+            ..reference
+        },
+        store_path,
+        uploaded,
+        card,
+        unchanged: false,
+    })
+}
+
+fn layer_closure(store_path: &str, size_bytes: u64) -> CardSystemClosure {
+    CardSystemClosure {
+        store_path: (!store_path.is_empty()).then_some(store_path.to_string()),
+        size_bytes: Some(size_bytes),
+        ..CardSystemClosure::default()
+    }
+}
+
+/// Publish one image (parsed from `image`) to its repository.
+pub fn publish_image(
+    root: &Path,
+    image: &str,
+    opts: PublishOpts,
+) -> Result<PublishResult, RigError> {
+    let reference = parse_image_ref(image, None, ImageKind::Agent)?;
+    let system = match opts.system {
+        Some(system) => system,
+        None => host_nix_system()?,
+    };
+    log(&format!("push {}", format_image_ref(&reference)));
+    log("loading S3 credentials");
+    let creds = load_s3_credentials(root)?;
+    let client = S3Client::for_repo(&reference.repo, creds)?;
+    publish_image_with_client(root, &reference, &client, opts, system)
+}
+
+fn publish_image_with_client(
+    root: &Path,
+    reference: &ImageRef,
+    client: &S3Client,
+    opts: PublishOpts,
+    system: NixSystem,
+) -> Result<PublishResult, RigError> {
+    let tags_to_write = normalize_publish_tags(
+        opts.tags
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&reference.tag)),
+    );
+    log(&format!("loading catalog from {}", reference.repo));
+    let mut catalog = load_catalog(&reference.repo, &S3CatalogFetch { client })?;
+    let substituter = cache_url(&reference.repo);
+
+    if reference.kind == ImageKind::Layer {
+        let published = publish_layer_image(
+            root,
+            client,
+            &reference.repo,
+            &reference.name,
+            &reference.tag,
+            &tags_to_write,
+            &mut catalog,
+            system,
+        )?;
+        if !published.unchanged {
+            log("writing catalog");
+            write_repo_home(client, root, &catalog)?;
+        }
+        return Ok(PublishResult {
+            image: format_image_ref(&published.reference),
+            website: website_url(&published.reference),
+            store_path: published.store_path,
+            cache_url: substituter,
+            uploaded: published.uploaded,
+            layers_published: vec![published.reference.name.clone()],
+        });
+    }
+
+    log(&format!("evaluating agent {}", reference.name));
+    let nix_catalog = eval_catalog(root)?;
+    let agent = eval_agent(root, &reference.name)?;
+    let mut layer_names: Vec<String> = Vec::new();
+    for name in &agent.compose {
+        if !layer_names.contains(name) {
+            layer_names.push(name.clone());
+        }
+    }
+
+    let mut layer_results: Vec<PublishedLayer> = Vec::new();
+    for name in &layer_names {
+        layer_results.push(publish_layer_image(
+            root,
+            client,
+            &reference.repo,
+            name,
+            &reference.tag,
+            &tags_to_write,
+            &mut catalog,
+            system,
+        )?);
+    }
+
+    let store_path = build_out_path(
+        root,
+        &flake_installable(
+            root.to_string_lossy().as_ref(),
+            &format!("agents-{}-root", reference.name),
+            system,
+        ),
+    )?;
+    let materialize_path = build_out_path(
+        root,
+        &flake_installable(
+            root.to_string_lossy().as_ref(),
+            &format!("agents-{}", reference.name),
+            system,
+        ),
+    )?;
+
+    let latest_ref = ImageRef {
+        tag: "latest".to_string(),
+        ..reference.clone()
+    };
+    let remote_latest = read_remote_card(client, &latest_ref)?;
+    if same_published_store(
+        remote_latest.as_ref(),
+        &store_path,
+        system,
+        Some(&materialize_path),
+    ) {
+        log(&format!(
+            "agent {}: unchanged ({store_path})",
+            reference.name
+        ));
+        let layers_published: Vec<String> = layer_results
+            .iter()
+            .filter(|published| published.uploaded > 0)
+            .map(|published| published.reference.name.clone())
+            .collect();
+        let uploaded: u64 = layer_results
+            .iter()
+            .map(|published| published.uploaded)
+            .sum();
+        if layer_results.iter().any(|published| !published.unchanged) {
+            log("writing catalog");
+            write_repo_home(client, root, &catalog)?;
+        }
+        return Ok(PublishResult {
+            image: format_image_ref(&latest_ref),
+            website: website_url(&latest_ref),
+            store_path,
+            cache_url: substituter,
+            uploaded,
+            layers_published,
+        });
+    }
+
+    let root_push =
+        push_paths_to_cache(client, &reference.repo, std::slice::from_ref(&store_path))?;
+    let home_push = push_paths_to_cache(
+        client,
+        &reference.repo,
+        std::slice::from_ref(&materialize_path),
+    )?;
+
+    let cache_dir = default_cache_dir();
+    let units = agent_publish_pull_units(
+        &layer_results
+            .iter()
+            .filter(|published| !published.store_path.is_empty())
+            .map(|published| {
+                (
+                    published.reference.name.clone(),
+                    published.store_path.clone(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        &store_path,
+        &materialize_path,
+    );
+    let sizes = card_pull_sizes(&cache_dir, &units);
+    let size_bytes = sizes.size_bytes;
+    let home_size_bytes = sizes.home_size_bytes;
+
+    let uploaded: u64 = layer_results
+        .iter()
+        .map(|published| published.uploaded)
+        .sum::<u64>()
+        + root_push
+        + home_push;
+
+    let versions = versions_for(&catalog, ImageKind::Agent, &reference.name);
+    let published_at = now_iso8601();
+    let new_versions: Vec<CardVersion> = tags_to_write
+        .iter()
+        .map(|tag| CardVersion {
+            tag: tag.clone(),
+            published_at: published_at.clone(),
+            size_bytes,
+            pulls: 0,
+        })
+        .collect();
+    let next_versions: Vec<CardVersion> = new_versions
+        .iter()
+        .cloned()
+        .chain(
+            versions
+                .into_iter()
+                .filter(|version| !tags_to_write.contains(&version.tag)),
+        )
+        .collect();
+    let mirror_latest = !tags_to_write.iter().any(|tag| tag == "latest");
+    let primary_tag = if tags_to_write.iter().any(|tag| tag == "latest") {
+        "latest".to_string()
+    } else {
+        tags_to_write
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "latest".to_string())
+    };
+
+    let mut card: Option<ArtifactCard> = None;
+    for (index, tag) in tags_to_write.iter().enumerate() {
+        let layer_refs = layer_results
+            .iter()
+            .map(|published| {
+                layer_ref(
+                    &reference.repo,
+                    &published.reference.name,
+                    tag,
+                    &published.store_path,
+                    Some(
+                        sizes
+                            .size_by_name
+                            .get(&published.reference.name)
+                            .copied()
+                            .unwrap_or(published.card.size_bytes),
+                    ),
+                )
+            })
+            .collect();
+        let built = build_agent_card(AgentCardOptions {
+            root,
+            repo: &reference.repo,
+            agent: &agent,
+            catalog: &nix_catalog,
+            tag,
+            nar_hash: None,
+            store_path: store_path.as_str(),
+            materialize_store_path: Some(materialize_path.as_str()),
+            cache_url: &substituter,
+            size_bytes,
+            home_size_bytes: Some(home_size_bytes),
+            layer_refs,
+            versions: next_versions.clone(),
+        });
+        let layers_map: std::collections::BTreeMap<String, CardSystemLayer> = layer_results
+            .iter()
+            .filter(|published| !published.store_path.is_empty())
+            .map(|published| {
+                (
+                    published.reference.name.clone(),
+                    CardSystemLayer {
+                        store_path: Some(published.store_path.clone()),
+                        size_bytes: Some(
+                            sizes
+                                .size_by_name
+                                .get(&published.reference.name)
+                                .copied()
+                                .unwrap_or(published.card.size_bytes),
+                        ),
+                    },
+                )
+            })
+            .collect();
+        let closure = CardSystemClosure {
+            store_path: Some(store_path.clone()),
+            materialize_store_path: Some(materialize_path.clone()),
+            size_bytes: Some(size_bytes),
+            home_size_bytes: Some(home_size_bytes),
+            layers: Some(layers_map),
+        };
+        let stamped = stamp_published_card(built, system, closure, remote_latest.as_ref());
+        log(&format!("writing card @{tag}"));
+        let tag_ref = ImageRef {
+            tag: tag.clone(),
+            ..reference.clone()
+        };
+        let mirror_this = mirror_latest && index + 1 == tags_to_write.len();
+        write_card_objects(client, root, &tag_ref, &stamped, mirror_this)?;
+        card = Some(stamped);
+    }
+    let card = card.expect("at least one tag");
+    upsert_catalog_entry(&mut catalog, catalog_entry_from_card(&card));
+    log("writing catalog");
+    write_repo_home(client, root, &catalog)?;
+
+    Ok(PublishResult {
+        image: format_image_ref(&ImageRef {
+            tag: primary_tag.clone(),
+            ..reference.clone()
+        }),
+        website: website_url(&ImageRef {
+            tag: primary_tag,
+            ..reference.clone()
+        }),
+        store_path,
+        cache_url: substituter,
+        uploaded,
+        layers_published: layer_results
+            .iter()
+            .filter(|published| published.uploaded > 0)
+            .map(|published| published.reference.name.clone())
+            .collect(),
+    })
+}
+
+/// Publish every catalog layer then agent at `@latest`.
+pub fn publish_all(
+    root: &Path,
+    repo: &str,
+    tags: &[String],
+    opts: PublishOpts,
+) -> Result<Vec<PublishResult>, RigError> {
+    let layers: Vec<String> = list_layers(root)?
+        .into_iter()
+        .map(|layer| layer.name)
+        .collect();
+    let agents: Vec<String> = list_agents(root)?
+        .into_iter()
+        .map(|agent| agent.name)
+        .collect();
+    let publish_tags = normalize_publish_tags(tags);
+    let images = catalog_publish_images(repo, &layers, &agents);
+    let mut results = Vec::new();
+    for image in images {
+        results.push(publish_image(
+            root,
+            &image,
+            PublishOpts {
+                tags: Some(publish_tags.clone()),
+                system: opts.system,
+            },
+        )?);
+    }
+    Ok(results)
+}
+
+// ---------------------------------------------------------------------------
+// repo remove
+// ---------------------------------------------------------------------------
+
+/// Resolved `rig repo remove <target>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoRemoveTarget {
+    pub repo: String,
+    pub kind: ImageKind,
+    pub name: String,
+}
+
+fn host_prefix_regex() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/").unwrap())
+}
+
+fn kind_path_regex() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"^(layers|agents)/([^/@]+)(?:@[^/]*)?$").unwrap())
+}
+
+/// Resolve a full/short image ref, a kind path, or a bare catalog name.
+pub fn resolve_repo_remove_target(
+    raw: &str,
+    default_repo: &str,
+    catalog: &RepoCatalog,
+) -> Result<RepoRemoveTarget, RigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(RigError::new("empty name"));
+    }
+    if let Some(caps) = kind_path_regex().captures(trimmed) {
+        return Ok(RepoRemoveTarget {
+            repo: default_repo.to_string(),
+            kind: if &caps[1] == "layers" {
+                ImageKind::Layer
+            } else {
+                ImageKind::Agent
+            },
+            name: caps[2].to_string(),
+        });
+    }
+    let has_scheme = trimmed.starts_with("s3://")
+        || trimmed
+            .get(..7)
+            .is_some_and(|h| h.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|h| h.eq_ignore_ascii_case("https://"));
+    if has_scheme || host_prefix_regex().is_match(trimmed) {
+        let reference = parse_image_ref(trimmed, Some(default_repo), ImageKind::Agent)?;
+        return Ok(RepoRemoveTarget {
+            repo: reference.repo,
+            kind: reference.kind,
+            name: reference.name,
+        });
+    }
+    let name = match trimmed.rfind('@') {
+        Some(at) if at > 0 => &trimmed[..at],
+        _ => trimmed,
+    };
+    let in_layers = catalog.layers.iter().any(|entry| entry.name == name);
+    let in_agents = catalog.agents.iter().any(|entry| entry.name == name);
+    if in_layers && in_agents {
+        return Err(RigError::new(format!(
+            "'{name}' is both a layer and an agent; use layers/{name} or agents/{name}"
+        )));
+    }
+    if in_layers {
+        return Ok(RepoRemoveTarget {
+            repo: default_repo.to_string(),
+            kind: ImageKind::Layer,
+            name: name.to_string(),
+        });
+    }
+    if in_agents {
+        return Ok(RepoRemoveTarget {
+            repo: default_repo.to_string(),
+            kind: ImageKind::Agent,
+            name: name.to_string(),
+        });
+    }
+    Err(RigError::new(format!(
+        "'{name}' not found in {default_repo}; use layers/{name} or agents/{name}"
+    )))
+}
+
+/// Result of [`remove_repo_artifact`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveRepoResult {
+    pub repo: String,
+    pub kind: ImageKind,
+    pub name: String,
+    pub deleted: Vec<String>,
+    pub catalog_entry_removed: bool,
+    pub dry_run: bool,
+}
+
+/// Delete a published artifact's card objects, flake archive, and catalog entry.
+/// NAR cache objects are left in place (shared across images).
+pub fn remove_repo_artifact(
+    root: &Path,
+    client: &S3Client,
+    repo: &str,
+    kind: ImageKind,
+    name: &str,
+    dry_run: bool,
+    mut catalog: RepoCatalog,
+) -> Result<RemoveRepoResult, RigError> {
+    let list = if kind == ImageKind::Agent {
+        &catalog.agents
+    } else {
+        &catalog.layers
+    };
+    let entry = list.iter().find(|entry| entry.name == name).cloned();
+
+    let mut tags: BTreeSet<String> = BTreeSet::new();
+    tags.insert("latest".to_string());
+    if let Some(entry) = &entry {
+        tags.insert(entry.latest.clone());
+        for version in &entry.versions {
+            tags.insert(version.tag.clone());
+        }
+    }
+
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for tag in &tags {
+        let reference = ImageRef {
+            repo: repo.to_string(),
+            kind,
+            name: name.to_string(),
+            tag: tag.clone(),
+        };
+        let prefix = object_prefix(&reference);
+        keys.insert(prefix.clone());
+        keys.insert(format!("{prefix}/card.json"));
+        keys.insert(format!("{prefix}/avatar.png"));
+        keys.insert(format!("{prefix}/avatar.svg"));
+        if let Some(raw) = block_on(s3_read_text(client, &format!("{prefix}/card.json")))? {
+            if let Ok(card) = serde_json::from_str::<ArtifactCard>(&raw) {
+                if let Some(avatar) = card.avatar_url.rsplit('/').next() {
+                    if !avatar.is_empty() {
+                        keys.insert(format!("{prefix}/{avatar}"));
+                    }
+                }
+                if let Some(flake) = card
+                    .flake
+                    .as_ref()
+                    .and_then(|flake| flake.url.rsplit('/').next())
+                {
+                    if !flake.is_empty() {
+                        keys.insert(format!("{prefix}/{flake}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut deleted = Vec::new();
+    for key in &keys {
+        if dry_run {
+            log(&format!("would delete {key}"));
+            continue;
+        }
+        block_on(client.delete(key))?;
+        log(&format!("deleted {key}"));
+        deleted.push(key.clone());
+    }
+
+    let catalog_entry_removed = entry.is_some();
+    if entry.is_some() && !dry_run {
+        let list = if kind == ImageKind::Agent {
+            &mut catalog.agents
+        } else {
+            &mut catalog.layers
+        };
+        list.retain(|candidate| candidate.name != name);
+        catalog.updated_at = now_iso8601();
+        write_repo_home(client, root, &catalog)?;
+    }
+
+    Ok(RemoveRepoResult {
+        repo: repo.to_string(),
+        kind,
+        name: name.to_string(),
+        deleted,
+        catalog_entry_removed,
+        dry_run,
+    })
+}
+
+/// Load S3 credentials for a repo and build a client.
+pub fn s3_client_for_repo(repo: &str, creds: S3Credentials) -> Result<S3Client, RigError> {
+    S3Client::for_repo(repo, creds)
+}
+
+/// Exposed for callers that need the default repo name.
+pub fn default_paths() -> Paths {
+    Paths::from_env()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::card::{CardSystemClosure, RepoCatalogEntry};
+
+    fn empty_repo() -> RepoCatalog {
+        empty_catalog("https://repo.slopkit.dev")
+    }
+
+    #[test]
+    fn parse_publish_errors_match_ts() {
+        let tagged = vec!["dev".to_string()];
+        assert_eq!(
+            parse_publish_args(Some("repo.slopkit.dev/x:1"), false, &tagged, None)
+                .unwrap_err()
+                .message,
+            "publish --tag requires --all"
+        );
+        assert_eq!(
+            parse_publish_args(None, false, &tagged, None)
+                .unwrap_err()
+                .message,
+            "publish --tag requires --all"
+        );
+        assert_eq!(
+            parse_publish_args(None, false, &[], None)
+                .unwrap_err()
+                .message,
+            "publish requires an image or --all <repo>"
+        );
+        assert_eq!(
+            parse_publish_args(None, true, &[], None)
+                .unwrap_err()
+                .message,
+            "publish --all requires a repository (https://repo.slopkit.dev)"
+        );
+        assert_eq!(
+            parse_publish_args(Some("   "), true, &[], None)
+                .unwrap_err()
+                .message,
+            "publish --all requires a repository (https://repo.slopkit.dev)"
+        );
+    }
+
+    #[test]
+    fn parse_publish_one_and_all() {
+        assert_eq!(
+            parse_publish_args(Some("repo.slopkit.dev/x:1"), false, &[], None).unwrap(),
+            PublishAllArgs::One {
+                image: "repo.slopkit.dev/x:1".to_string(),
+                system: None,
+            }
+        );
+        let all = parse_publish_args(
+            Some("https://repo.slopkit.dev"),
+            true,
+            &["1".to_string(), "1".to_string(), String::new()],
+            Some("aarch64-linux"),
+        )
+        .unwrap();
+        assert_eq!(
+            all,
+            PublishAllArgs::All {
+                repo: "https://repo.slopkit.dev".to_string(),
+                tags: vec!["1".to_string()],
+                system: Some(NixSystem::Aarch64Linux),
+            }
+        );
+    }
+
+    #[test]
+    fn format_publish_line_exact() {
+        let same = PublishResult {
+            image: "https://repo.slopkit.dev/agents/x@latest".into(),
+            website: "https://repo.slopkit.dev/agents/x@latest".into(),
+            store_path: "/nix/store/a".into(),
+            cache_url: "https://repo.slopkit.dev/cache".into(),
+            uploaded: 3,
+            layers_published: vec!["base".into(), "git".into()],
+        };
+        assert_eq!(
+            format_publish_line(&same),
+            "published https://repo.slopkit.dev/agents/x@latest storePath=/nix/store/a cache=https://repo.slopkit.dev/cache uploaded=3 layers=base,git"
+        );
+
+        let different = PublishResult {
+            image: "s3://bucket/agents/x@1".into(),
+            website: "https://bucket.s3.amazonaws.com/agents/x@1".into(),
+            store_path: String::new(),
+            cache_url: "c".into(),
+            uploaded: 0,
+            layers_published: Vec::new(),
+        };
+        assert_eq!(
+            format_publish_line(&different),
+            "published https://bucket.s3.amazonaws.com/agents/x@1 image=s3://bucket/agents/x@1 storePath= cache=c uploaded=0 layers=(none new)"
+        );
+    }
+
+    #[test]
+    fn catalog_images_use_latest() {
+        assert_eq!(
+            catalog_publish_images(
+                "https://repo.slopkit.dev/",
+                &["base".to_string()],
+                &["devops".to_string()]
+            ),
+            vec![
+                "https://repo.slopkit.dev/layers/base@latest".to_string(),
+                "https://repo.slopkit.dev/agents/devops@latest".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn same_published_store_rules() {
+        let card = ArtifactCard {
+            kind: ImageKind::Agent,
+            name: "a".into(),
+            tag: "latest".into(),
+            system: Some("x86_64-linux".into()),
+            store_path: Some("/nix/store/root".into()),
+            materialize_store_path: Some("/nix/store/home".into()),
+            size_bytes: 1,
+            ..ArtifactCard::default()
+        };
+        assert!(same_published_store(
+            Some(&card),
+            "/nix/store/root",
+            NixSystem::X86_64Linux,
+            Some("/nix/store/home")
+        ));
+        assert!(!same_published_store(
+            Some(&card),
+            "/nix/store/root",
+            NixSystem::X86_64Linux,
+            Some("/nix/store/other")
+        ));
+        assert!(!same_published_store(
+            Some(&card),
+            "/nix/store/other",
+            NixSystem::X86_64Linux,
+            Some("/nix/store/home")
+        ));
+        assert!(!same_published_store(
+            Some(&card),
+            "/nix/store/root",
+            NixSystem::Aarch64Linux,
+            None
+        ));
+        assert!(!same_published_store(
+            None,
+            "/nix/store/root",
+            NixSystem::X86_64Linux,
+            None
+        ));
+
+        let package_less = ArtifactCard {
+            kind: ImageKind::Layer,
+            name: "u".into(),
+            tag: "latest".into(),
+            ..ArtifactCard::default()
+        };
+        assert!(same_published_store(
+            Some(&package_less),
+            "",
+            NixSystem::X86_64Linux,
+            None
+        ));
+        assert!(!same_published_store(
+            Some(&card),
+            "",
+            NixSystem::X86_64Linux,
+            None
+        ));
+    }
+
+    struct MockCatalog {
+        public: Option<String>,
+        s3: Option<String>,
+    }
+
+    impl CatalogFetch for MockCatalog {
+        fn fetch_public(&self, _repo: &str) -> Result<Option<String>, RigError> {
+            Ok(self.public.clone())
+        }
+        fn read_key(&self, _key: &str) -> Result<Option<String>, RigError> {
+            Ok(self.s3.clone())
+        }
+    }
+
+    #[test]
+    fn load_catalog_prefers_https() {
+        let https =
+            r#"{"repo":"https://repo.slopkit.dev","updatedAt":"x","agents":[],"layers":[]}"#;
+        let s3 = r#"{"repo":"https://repo.slopkit.dev","updatedAt":"y","agents":[],"layers":[]}"#;
+        let fetch = MockCatalog {
+            public: Some(https.to_string()),
+            s3: Some(s3.to_string()),
+        };
+        let catalog = load_catalog("https://repo.slopkit.dev", &fetch).unwrap();
+        assert_eq!(catalog.updated_at, "x");
+    }
+
+    #[test]
+    fn load_catalog_falls_back_to_s3_then_empty() {
+        let fetch = MockCatalog {
+            public: None,
+            s3: Some(r#"{"repo":"r","updatedAt":"y","agents":[],"layers":[]}"#.to_string()),
+        };
+        assert_eq!(
+            load_catalog("https://repo.slopkit.dev", &fetch)
+                .unwrap()
+                .updated_at,
+            "y"
+        );
+        let fetch = MockCatalog {
+            public: None,
+            s3: None,
+        };
+        let catalog = load_catalog("https://repo.slopkit.dev", &fetch).unwrap();
+        assert!(catalog.agents.is_empty() && catalog.layers.is_empty());
+        assert_eq!(catalog.repo, "https://repo.slopkit.dev");
+    }
+
+    #[test]
+    fn narinfo_sizes_are_incremental() {
+        let dir = std::env::temp_dir().join(format!("rig-narinfo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |hash: &str, file_size: u64, refs: &str| {
+            std::fs::write(
+                dir.join(format!("{hash}.narinfo")),
+                format!(
+                    "StorePath: /nix/store/{hash}-x\nFileSize: {file_size}\nReferences: {refs}\n"
+                ),
+            )
+            .unwrap();
+        };
+        let home = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let root = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let shared = "cccccccccccccccccccccccccccccccc";
+        write(home, 10, shared);
+        write(root, 20, shared);
+        write(shared, 5, "");
+        let sizes = card_pull_sizes(
+            &dir,
+            &[
+                CardPullUnit {
+                    name: "root".into(),
+                    store_path: format!("/nix/store/{root}-x"),
+                },
+                CardPullUnit {
+                    name: "home".into(),
+                    store_path: format!("/nix/store/{home}-x"),
+                },
+            ],
+        );
+        assert_eq!(sizes.size_by_name.get("root"), Some(&25));
+        assert_eq!(sizes.home_size_bytes, 10);
+        assert_eq!(sizes.size_bytes, 35);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_repo_remove_target_forms() {
+        let mut catalog = empty_repo();
+        catalog.layers.push(RepoCatalogEntry {
+            kind: ImageKind::Layer,
+            name: "base".into(),
+            latest: "1".into(),
+            ..RepoCatalogEntry::default()
+        });
+        catalog.agents.push(RepoCatalogEntry {
+            kind: ImageKind::Agent,
+            name: "devops".into(),
+            latest: "latest".into(),
+            ..RepoCatalogEntry::default()
+        });
+
+        assert_eq!(
+            resolve_repo_remove_target("layers/base@1", "https://repo.slopkit.dev", &catalog)
+                .unwrap(),
+            RepoRemoveTarget {
+                repo: "https://repo.slopkit.dev".into(),
+                kind: ImageKind::Layer,
+                name: "base".into(),
+            }
+        );
+        assert_eq!(
+            resolve_repo_remove_target("base", "https://repo.slopkit.dev", &catalog).unwrap(),
+            RepoRemoveTarget {
+                repo: "https://repo.slopkit.dev".into(),
+                kind: ImageKind::Layer,
+                name: "base".into(),
+            }
+        );
+        assert_eq!(
+            resolve_repo_remove_target("devops@latest", "https://repo.slopkit.dev", &catalog)
+                .unwrap()
+                .kind,
+            ImageKind::Agent
+        );
+        assert_eq!(
+            resolve_repo_remove_target(
+                "https://repo.slopkit.dev/agents/devops@1",
+                "https://repo.slopkit.dev",
+                &catalog
+            )
+            .unwrap()
+            .repo,
+            "https://repo.slopkit.dev"
+        );
+        assert_eq!(
+            resolve_repo_remove_target("", "https://repo.slopkit.dev", &catalog)
+                .unwrap_err()
+                .message,
+            "empty name"
+        );
+        assert_eq!(
+            resolve_repo_remove_target("ghost", "https://repo.slopkit.dev", &catalog)
+                .unwrap_err()
+                .message,
+            "'ghost' not found in https://repo.slopkit.dev; use layers/ghost or agents/ghost"
+        );
+
+        let mut both = empty_repo();
+        for kind in [ImageKind::Layer, ImageKind::Agent] {
+            both.layers.push(RepoCatalogEntry {
+                kind,
+                name: "dup".into(),
+                ..RepoCatalogEntry::default()
+            });
+        }
+        // Manually place dup in agents too.
+        both.agents.push(RepoCatalogEntry {
+            kind: ImageKind::Agent,
+            name: "dup".into(),
+            ..RepoCatalogEntry::default()
+        });
+        assert_eq!(
+            resolve_repo_remove_target("dup", "https://repo.slopkit.dev", &both)
+                .unwrap_err()
+                .message,
+            "'dup' is both a layer and an agent; use layers/dup or agents/dup"
+        );
+    }
+
+    #[test]
+    fn lock_hash_finds_nested_hash() {
+        let value = serde_json::json!({"a": [{"narHash": "sha256-abc"}]});
+        assert_eq!(
+            lock_hash_from_nix_json(&value).as_deref(),
+            Some("sha256-abc")
+        );
+        assert_eq!(lock_hash_from_nix_json(&serde_json::json!(1)), None);
+    }
+
+    #[test]
+    fn layer_closure_omits_empty_store_path() {
+        let closure = layer_closure("", 0);
+        assert!(closure.store_path.is_none());
+        let closure = layer_closure("/nix/store/x", 5);
+        assert_eq!(closure.store_path.as_deref(), Some("/nix/store/x"));
+    }
+
+    #[test]
+    fn card_system_closure_default_is_empty() {
+        assert_eq!(CardSystemClosure::default().store_path, None);
+    }
+}

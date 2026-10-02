@@ -1,0 +1,103 @@
+//! `rig repo remove <name|image>`.
+
+use std::path::Path;
+
+use crate::core::output::Output;
+use crate::registry::publish::{
+    load_catalog, remove_repo_artifact, resolve_repo_remove_target, s3_client_for_repo,
+    S3CatalogFetch, DEFAULT_REPOSITORY,
+};
+use crate::session::secrets_s3::load_s3_credentials;
+
+pub fn run(root: &Path, target: &str, repo: Option<&str>, dry_run: bool, out: &Output) -> i32 {
+    let default_repo = repo.unwrap_or(DEFAULT_REPOSITORY);
+    let creds = match load_s3_credentials(root) {
+        Ok(creds) => creds,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+    let default_client = match s3_client_for_repo(default_repo, creds.clone()) {
+        Ok(client) => client,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+    let default_catalog = match load_catalog(
+        default_repo,
+        &S3CatalogFetch {
+            client: &default_client,
+        },
+    ) {
+        Ok(catalog) => catalog,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+    let resolved = match resolve_repo_remove_target(target, default_repo, &default_catalog) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+
+    let same_repo = resolved.repo == default_repo;
+    let client = if same_repo {
+        default_client
+    } else {
+        match s3_client_for_repo(&resolved.repo, creds) {
+            Ok(client) => client,
+            Err(err) => {
+                out.error(&err);
+                return 1;
+            }
+        }
+    };
+    let catalog = if same_repo {
+        default_catalog
+    } else {
+        match load_catalog(&resolved.repo, &S3CatalogFetch { client: &client }) {
+            Ok(catalog) => catalog,
+            Err(err) => {
+                out.error(&err);
+                return 1;
+            }
+        }
+    };
+
+    match remove_repo_artifact(
+        root,
+        &client,
+        &resolved.repo,
+        resolved.kind,
+        &resolved.name,
+        dry_run,
+        catalog,
+    ) {
+        Ok(result) => {
+            out.human(&format!(
+                "{} {} {} from {}",
+                if result.dry_run {
+                    "would remove"
+                } else {
+                    "removed"
+                },
+                result.kind.as_str(),
+                result.name,
+                result.repo
+            ));
+            if !result.catalog_entry_removed {
+                out.human("  (no catalog entry found — deleted card objects only)");
+            }
+            0
+        }
+        Err(err) => {
+            out.error(&err);
+            1
+        }
+    }
+}
