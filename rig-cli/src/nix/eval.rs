@@ -85,6 +85,39 @@ pub struct Hook {
     pub command: String,
 }
 
+/// A layer script (`agent.layers.<name>.scripts.<name>`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Script {
+    pub exec: String,
+}
+
+/// A model display name inside a provider's `models` map.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ModelName {
+    pub name: String,
+}
+
+/// One portable model provider declared by a layer.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ModelProvider {
+    pub name: String,
+    pub kind: String,
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub models: BTreeMap<String, ModelName>,
+}
+
+/// Portable model configuration declared by a layer (`NixModels`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Models {
+    pub default: Option<String>,
+    pub providers: BTreeMap<String, ModelProvider>,
+}
+
 /// Catalog metadata for one layer (the `.#rig.catalog.layers.<name>` shape).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -103,6 +136,9 @@ pub struct LayerMeta {
     pub sandbox: Sandbox,
     pub files: Vec<FileSpec>,
     pub hooks: Vec<Hook>,
+    pub packages: Vec<String>,
+    pub scripts: BTreeMap<String, Script>,
+    pub models: Models,
 }
 
 impl LayerMeta {
@@ -141,8 +177,10 @@ pub struct Catalog {
 /// the requested kind. Mirrors the TypeScript `evalLocalPath` overloads.
 #[derive(Debug, Clone)]
 pub enum LocalInspect {
-    Layer(LayerMeta),
-    Agent(AgentMeta),
+    // Boxed: `LayerMeta` grew past clippy's large-enum-variant threshold once
+    // card build started reading packages/scripts/models.
+    Layer(Box<LayerMeta>),
+    Agent(Box<AgentMeta>),
 }
 
 /// Context used to render a `nix eval` failure. `command`/`target` mirror the
@@ -301,11 +339,11 @@ pub fn eval_local_path(
         ImageKind::Layer => {
             let mut layer: LayerMeta = eval_typed(root, ".#rig.inspect", ctx())?;
             layer.normalize();
-            Ok(LocalInspect::Layer(layer))
+            Ok(LocalInspect::Layer(Box::new(layer)))
         }
         ImageKind::Agent => {
             let agent: AgentMeta = eval_typed(root, ".#rig.inspect", ctx())?;
-            Ok(LocalInspect::Agent(agent))
+            Ok(LocalInspect::Agent(Box::new(agent)))
         }
     }
 }
