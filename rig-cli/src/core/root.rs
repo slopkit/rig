@@ -3,26 +3,9 @@ use std::path::{Path, PathBuf};
 use super::env::env_first;
 use super::error::RigError;
 
-/// True when `flake.nix` uses the rig workspace API (`rig.lib.workspace`).
-///
-/// Uses the `rnix` Nix parser (a real lexer/parser, not hand-rolled text
-/// munging): walk the token stream, drop trivia (comments/whitespace), and look
-/// for the `rig . lib . workspace` select. A mention inside a comment or a
-/// string does not count, because comments are trivia and string contents are a
-/// single `TOKEN_STRING_CONTENT` token.
-fn flake_uses_workspace_api(text: &str) -> bool {
-    let significant: Vec<&str> = rnix::tokenize(text)
-        .filter(|(kind, _)| !kind.is_trivia())
-        .map(|(_, text)| text)
-        .collect();
-    significant
-        .windows(5)
-        .any(|window| window == ["rig", ".", "lib", ".", "workspace"])
-}
-
 pub fn is_workspace_root(dir: &Path) -> bool {
     match std::fs::read_to_string(dir.join("flake.nix")) {
-        Ok(text) => flake_uses_workspace_api(&text),
+        Ok(text) => crate::nix::source::flake_uses_workspace_api(&text),
         Err(_) => false,
     }
 }
@@ -108,17 +91,6 @@ mod tests {
         assert!(is_workspace_root(&dir));
         assert!(is_kit_root(&dir));
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn marker_inside_strings_does_not_count_but_code_does() {
-        assert!(!flake_uses_workspace_api("x = \"rig.lib.workspace\";"));
-        assert!(flake_uses_workspace_api(
-            "outputs = a: a.rig.lib.workspace a;"
-        ));
-        assert!(flake_uses_workspace_api(
-            "outputs = a: a.rig . lib . workspace a;"
-        ));
     }
 
     #[test]
