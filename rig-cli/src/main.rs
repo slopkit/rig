@@ -4,6 +4,7 @@
 
 mod cli;
 mod core;
+mod nix;
 mod runtime;
 
 fn main() {
