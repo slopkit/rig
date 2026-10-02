@@ -49,6 +49,9 @@ export async function createSession(
     if (parsed.error.issues.some((issue) => issue.path[0] === "workdir")) {
       return { error: "invalid workdir" };
     }
+    if (parsed.error.issues.some((issue) => issue.path[0] === "env")) {
+      return { error: "invalid env" };
+    }
     return { error: "agent is required" };
   }
 

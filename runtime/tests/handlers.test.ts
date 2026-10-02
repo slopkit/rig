@@ -52,6 +52,17 @@ describe("handlers/sessions", () => {
     expect(res).toEqual({ error: "agent is required" });
   });
 
+  test("createSession rejects a non-string env value with a specific error", async () => {
+    const set = { status: 200 };
+    const res = await createSession(
+      new SessionStore(),
+      { agent: "devops", env: { N: 1 } },
+      set,
+    );
+    expect(set.status).toBe(400);
+    expect(res).toEqual({ error: "invalid env" });
+  });
+
   test("getAttachInfo resolves by name; live from status", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     const created = (await createSession(

@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { startNixRuntime } from "../src/backends/nix.ts";
 import type { SessionRecord } from "../src/backends/types.ts";
 import * as processes from "../src/session-processes.ts";
@@ -14,6 +17,37 @@ describe("SessionStore beginCreate env", () => {
       env: { ROAST_MCP_TOKEN: "tok" },
     });
     expect(store.get(record.id)?.env).toEqual({ ROAST_MCP_TOKEN: "tok" });
+  });
+
+  test("persisted session env survives a reload", () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "rig-session-env-persist-"));
+    try {
+      const first = new SessionStore(undefined, { persist: true, dataDir });
+      const record = first.beginCreate({
+        agent: "coder",
+        env: { ROAST_MCP_TOKEN: "tok", ROAST_MCP_URL: "https://roast.test/mcp" },
+      });
+
+      const second = new SessionStore(undefined, { persist: true, dataDir });
+      const reloaded = second.get(record.id);
+      expect(reloaded?.env).toEqual({
+        ROAST_MCP_TOKEN: "tok",
+        ROAST_MCP_URL: "https://roast.test/mcp",
+      });
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("mergeMcpEnv", () => {
+  test("session env wins over static mcp env, unrelated static keys survive", () => {
+    const merged = processes.mergeMcpEnv(
+      { ROAST_MCP_TOKEN: "static", GITLAB_API_URL: "https://gitlab.test/api/v4" },
+      { ROAST_MCP_TOKEN: "session" },
+    );
+    expect(merged.ROAST_MCP_TOKEN).toBe("session");
+    expect(merged.GITLAB_API_URL).toBe("https://gitlab.test/api/v4");
   });
 });
 

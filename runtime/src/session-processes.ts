@@ -16,6 +16,13 @@ export function sessionHasProcesses(sessionId: string): boolean {
   return (pidsBySession.get(sessionId)?.size ?? 0) > 0;
 }
 
+export function mergeMcpEnv(
+  serverEnv: Record<string, string> | undefined,
+  sessionEnv: Record<string, string> | undefined,
+): Record<string, string> {
+  return { ...(serverEnv ?? {}), ...(sessionEnv ?? {}) };
+}
+
 export async function startSessionProcesses(
   session: SessionRecord,
   opts: { env?: Record<string, string> } = {},
@@ -57,8 +64,9 @@ export async function startSessionProcesses(
 
       // Declared `env` goes through bwrap --setenv, not the host environment:
       // with --clearenv this is the only way the server sees its config, and
-      // nothing else from the host leaks into it.
-      const merged = { ...(opts.env ?? {}), ...(server.env ?? {}) };
+      // nothing else from the host leaks into it. Session env wins over a
+      // same-named static `mcp.json` value.
+      const merged = mergeMcpEnv(server.env, opts.env);
       const guard = await applySecretGuard({
         sessionId: session.id,
         homeDir: session.fs.homeDir,
