@@ -265,10 +265,13 @@ fn parse_catalog(repo: &str, raw: &str) -> Result<RepoCatalog, RigError> {
 
 /// Load the repo catalog, preferring anonymous HTTPS over S3.
 pub fn load_catalog(repo: &str, fetch: &dyn CatalogFetch) -> Result<RepoCatalog, RigError> {
-    if let Some(raw) = fetch.fetch_public(repo)? {
+    if let Some(raw) = fetch.fetch_public(repo)?.filter(|raw| !raw.is_empty()) {
         return parse_catalog(repo, &raw);
     }
-    match fetch.read_key(&catalog_key(repo))? {
+    match fetch
+        .read_key(&catalog_key(repo))?
+        .filter(|raw| !raw.is_empty())
+    {
         Some(raw) => parse_catalog(repo, &raw),
         None => Ok(empty_catalog(repo)),
     }
@@ -2193,6 +2196,20 @@ mod tests {
         };
         let catalog = load_catalog("https://repo.slopkit.dev", &fetch).unwrap();
         assert_eq!(catalog.updated_at, "x");
+    }
+
+    #[test]
+    fn load_catalog_ignores_empty_public_body() {
+        let fetch = MockCatalog {
+            public: Some(String::new()),
+            s3: Some(r#"{"repo":"r","updatedAt":"s3","agents":[],"layers":[]}"#.to_string()),
+        };
+        assert_eq!(
+            load_catalog("https://repo.slopkit.dev", &fetch)
+                .unwrap()
+                .updated_at,
+            "s3"
+        );
     }
 
     #[test]
