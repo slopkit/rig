@@ -197,6 +197,36 @@ publish-cli:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
+# Native Rust build of the rig CLI (cross-build artifacts land in the
+# packaging plan). Runs the cargo test suite and records size/boot metrics.
+build-rig-cli:
+  stage: package
+  tags:
+    - nix
+  needs:
+    - set-version
+  before_script:
+    - |
+      set -euo pipefail
+      if command -v cargo >/dev/null 2>&1; then
+        cargo --version
+        exit 0
+      fi
+      export PATH="$HOME/.cargo/bin:$PATH"
+      if ! command -v rustup >/dev/null 2>&1; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+          | sh -s -- -y --default-toolchain stable --profile minimal
+      fi
+      rustup toolchain install stable --profile minimal
+      cargo --version
+  script:
+    - cargo test --manifest-path rig-cli/Cargo.toml
+    - bash scripts/rig-cli-metrics.sh
+    - bash scripts/build-rig-cli.sh dist
+    - ls -lh dist/rig
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
 # Portable runtime SDK for Agency (`npm i @slopkit/runtime-client`).
 publish-npm:
   extends: .install_bun
