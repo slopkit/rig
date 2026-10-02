@@ -6,7 +6,7 @@ use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::root::resolve_root;
-use crate::runtime::client::RuntimeClient;
+use crate::runtime::client::{percent_encode_path_segment, RuntimeClient};
 use crate::runtime::endpoint::{is_local_url, resolve};
 use crate::runtime::session::{CreateSession, RuntimeSession, WorkdirSpec};
 use crate::runtime::supervisor;
@@ -160,14 +160,12 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
         }
     };
 
-    let client = match client(out, args.runtime) {
-        Ok(client) => client,
-        Err(code) => return code,
-    };
     let paths = Paths::from_env();
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let root = resolve_root(&cwd);
 
+    // Resolve the agent and check required secrets before creating a client,
+    // so a bad `--agent` never auto-starts a runtime (TS index.ts:1083-1103).
     let resolved = match resolve_session_agent(&root, paths.data_dir(), args.agent) {
         Ok(resolved) => resolved,
         Err(err) => {
@@ -182,6 +180,11 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
             return 1;
         }
     }
+
+    let client = match client(out, args.runtime) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
 
     let body = CreateSession {
         name: args.name.map(str::to_string),
@@ -247,9 +250,13 @@ pub fn format_session_started(
     let origin = url::Url::parse(runtime_url)
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_else(|_| runtime_url.trim_end_matches('/').to_string());
-    let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+    let encoded = percent_encode_path_segment(&name);
     let url = match login {
-        Some(ticket) => format!("{origin}/sessions/{encoded}?login={ticket}"),
+        Some(ticket) => {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("login", ticket);
+            format!("{origin}/sessions/{encoded}?{}", query.finish())
+        }
         None => format!("{origin}/sessions/{encoded}"),
     };
     [

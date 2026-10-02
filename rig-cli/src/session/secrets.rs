@@ -75,7 +75,8 @@ pub fn format_missing_required(names: &[String], hints: &BTreeMap<String, String
     );
     let hint_text = names
         .iter()
-        .filter_map(|name| hints.get(name).map(|hint| format!("{name}: {hint}")))
+        .filter_map(|name| hints.get(name))
+        .cloned()
         .collect::<Vec<_>>()
         .join("; ");
     if !hint_text.is_empty() {
@@ -142,7 +143,7 @@ mod tests {
         hints.insert("TOKEN".to_string(), "a token".to_string());
         assert_eq!(
             format_missing_required(&["TOKEN".to_string()], &hints),
-            "missing required secrets: TOKEN — copy .env.example to .env (or export them) for the layers on this agent. TOKEN: a token"
+            "missing required secrets: TOKEN — copy .env.example to .env (or export them) for the layers on this agent. a token"
         );
     }
 

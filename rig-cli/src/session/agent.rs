@@ -46,10 +46,10 @@ pub fn resolve_session_agent(
     if root.join("flake.nix").exists() {
         match eval_catalog(root) {
             Ok(catalog) => {
-                let names: Vec<(String, String)> = catalog
+                let names: Vec<String> = catalog
                     .agents
-                    .iter()
-                    .map(|(key, agent)| (key.clone(), agent.name.clone()))
+                    .values()
+                    .map(|agent| agent.name.clone())
                     .collect();
                 match resolve_agent_name(trimmed, &names) {
                     Ok(name) => {
@@ -95,14 +95,14 @@ fn try_pulled_agent(data_dir: &Path, raw: &str) -> Result<Option<LocalImage>, Ri
     }
 }
 
-/// Exact-name resolution over `(attrKey, exportedName)` pairs.
-pub fn resolve_agent_name(input: &str, agents: &[(String, String)]) -> Result<String, RigError> {
-    for (key, name) in agents {
-        if key == input || name == input {
-            return Ok(name.clone());
-        }
+/// Exact-name resolution against exported agent names (TS `resolveAgentName`).
+///
+/// Catalog attr keys are workspace directory names; callers pass exported names.
+pub fn resolve_agent_name(input: &str, names: &[String]) -> Result<String, RigError> {
+    if let Some(name) = names.iter().find(|name| name.as_str() == input) {
+        return Ok(name.clone());
     }
-    let mut known: Vec<String> = agents.iter().map(|(_, name)| name.clone()).collect();
+    let mut known: Vec<String> = names.to_vec();
     known.sort();
     known.dedup();
     let list = if known.is_empty() {
@@ -129,10 +129,7 @@ mod tests {
 
     #[test]
     fn unknown_catalog_name_errors_with_known_list() {
-        let agents = vec![
-            ("base".to_string(), "base".to_string()),
-            ("git".to_string(), "git".to_string()),
-        ];
+        let agents = vec!["base".to_string(), "git".to_string()];
         let err = resolve_agent_name("nope", &agents).unwrap_err();
         assert_eq!(err.message, "unknown agent 'nope'. known agents: base, git");
     }

@@ -70,11 +70,13 @@ pub fn ws_url(
     } else {
         format!("/{websocket_path}")
     };
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("access_token", &endpoint.token);
     let mut url = format!(
-        "{}{}?access_token={}",
+        "{}{}?{}",
         base.trim_end_matches('/'),
         path,
-        endpoint.token
+        serializer.finish()
     );
     if surface == Surface::Shell && raw_secrets {
         url.push_str("&raw_secrets=1");

@@ -100,8 +100,15 @@ impl RuntimeClient {
             .send()
             .await
             .map_err(connect_error)?;
-        if !response.status().is_success() {
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(RigError::new(format!("session not found: {name}")));
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!(
+                "get session failed: {status} {body}"
+            )));
         }
         response
             .json::<RuntimeSession>()
@@ -269,8 +276,15 @@ impl RuntimeClient {
     }
 }
 
+/// Percent-encode a single URL path segment (space → `%20`, not `+`).
+pub fn percent_encode_path_segment(value: &str) -> String {
+    url::form_urlencoded::byte_serialize(value.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+}
+
 fn encode(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    percent_encode_path_segment(value)
 }
 
 fn connect_error(e: reqwest::Error) -> RigError {
