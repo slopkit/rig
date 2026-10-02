@@ -1058,6 +1058,7 @@ dependencies = [
  "hex",
  "predicates",
  "rcgen",
+ "regex",
  "reqwest",
  "rnix",
  "serde",

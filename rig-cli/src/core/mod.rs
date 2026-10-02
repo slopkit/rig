@@ -1,6 +1,9 @@
 pub mod async_rt;
+pub mod card;
 pub mod env;
 pub mod error;
+pub mod image_ref;
+pub mod nix_system;
 pub mod output;
 pub mod paths;
 pub mod root;
