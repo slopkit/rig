@@ -2,5 +2,7 @@
 //! only place that inspects Nix source text (via `rnix`).
 
 pub mod bin;
+pub mod build;
+pub mod cache;
 pub mod eval;
 pub mod source;
