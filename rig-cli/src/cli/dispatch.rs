@@ -1,6 +1,7 @@
 use clap::Parser;
 
-use crate::cli::args::{Cli, Command};
+use crate::cli::args::{AgentCmd, Cli, Command, LayerCmd};
+use crate::cli::commands::catalog::{self, ArtifactKind};
 use crate::cli::{completion, help};
 use crate::core::error::RigError;
 use crate::core::output::Output;
@@ -60,6 +61,18 @@ pub fn run() -> i32 {
             0
         }
         Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
+        Some(Command::Layer { cmd }) => match cmd {
+            LayerCmd::List { catalog, pulled } => {
+                catalog::dispatch(ArtifactKind::Layer, catalog, pulled, &out)
+            }
+            _ => catalog::not_implemented(&invoked, &out),
+        },
+        Some(Command::Agent { cmd }) => match cmd {
+            AgentCmd::List { catalog, pulled } => {
+                catalog::dispatch(ArtifactKind::Agent, catalog, pulled, &out)
+            }
+            _ => catalog::not_implemented(&invoked, &out),
+        },
         Some(_) => {
             out.error(&RigError::new(format!(
                 "'rig {invoked}' is not implemented yet in the Rust CLI"
