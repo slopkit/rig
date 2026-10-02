@@ -181,6 +181,7 @@ pub fn run() -> i32 {
                 &out,
             ),
         },
+        Some(Command::Nuke { confirm }) => crate::cli::commands::nuke::run(&out, confirm),
         Some(Command::Card { cmd }) => match cmd {
             CardCmd::Serve { port } => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));

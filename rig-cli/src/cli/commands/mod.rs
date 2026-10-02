@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod config;
 pub mod inspect;
 pub mod new;
+pub mod nuke;
 pub mod publish;
 pub mod pull;
 pub mod repo;
