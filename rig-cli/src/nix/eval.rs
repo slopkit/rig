@@ -105,6 +105,8 @@ pub struct ModelName {
 pub struct ModelProvider {
     pub name: String,
     pub kind: String,
+    /// The engine emits `baseURL` (not `baseUrl`).
+    #[serde(rename = "baseURL")]
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
     pub models: BTreeMap<String, ModelName>,
@@ -555,5 +557,30 @@ mod tests {
         let err = parse_eval_stdout("not json").unwrap_err();
         assert!(err.message.starts_with("nix eval returned invalid JSON: "));
         assert!(err.message.contains("not json"));
+    }
+
+    #[test]
+    fn model_provider_reads_engine_base_url_key() {
+        let json = serde_json::json!({
+            "default": "deepseek/deepseek-chat",
+            "providers": {
+                "deepseek": {
+                    "name": "DeepSeek",
+                    "kind": "openai-compatible",
+                    "baseURL": "https://api.deepseek.com/v1",
+                    "apiKeyEnv": "DEEPSEEK_API_KEY",
+                    "models": { "deepseek-chat": { "name": "DeepSeek Chat" } }
+                }
+            }
+        });
+        let models: Models = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            models.providers["deepseek"].base_url.as_deref(),
+            Some("https://api.deepseek.com/v1")
+        );
+        assert_eq!(
+            models.providers["deepseek"].api_key_env.as_deref(),
+            Some("DEEPSEEK_API_KEY")
+        );
     }
 }

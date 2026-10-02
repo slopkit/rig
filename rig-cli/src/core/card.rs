@@ -53,6 +53,7 @@ pub struct CardModelProvider {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CardModels {
+    /// Always emitted: TS `cardModels` writes `"default": null` when unset.
     pub default: Option<String>,
     pub providers: Vec<CardModelProvider>,
 }
@@ -86,21 +87,34 @@ pub struct CardLayerRef {
     pub image: String,
     pub card_url: String,
     /// Layer session-root store path when this layer has packages.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub store_path: Option<String>,
     /// Compressed unique NAR download for this layer on this card (FileSize).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
-    #[serde(rename = "narHash")]
+    #[serde(rename = "narHash", skip_serializing_if = "Option::is_none")]
     pub nar_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub depends: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub packages: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scripts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<CardSkill>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<CardModels>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp: Option<Vec<CardMcp>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub secrets: Option<Vec<CardSecret>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hooks: Option<Vec<CardHook>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<CardSandboxRules>,
 }
 
@@ -117,7 +131,9 @@ pub struct CardVersion {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CardSystemLayer {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub store_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
 }
 
@@ -125,10 +141,15 @@ pub struct CardSystemLayer {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CardSystemClosure {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub store_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub materialize_store_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub home_size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub layers: Option<BTreeMap<String, CardSystemLayer>>,
 }
 
@@ -159,29 +180,48 @@ pub struct ArtifactCard {
     pub skills: Vec<String>,
     pub mcp: Vec<String>,
     pub sandbox: CardSandboxCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub packages: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hooks: Option<Vec<CardHook>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scripts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_details: Option<Vec<CardSkill>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<Vec<CardMcp>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub models_info: Option<CardModels>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_rules: Option<CardSandboxRules>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub harnesses: Option<Vec<String>>,
+    /// Always emitted: TS writes `"defaultModel": null` when there is no default.
     pub default_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub run_commands: Option<Vec<CardRunCommand>>,
     /// Session-root store path. Pull key for `nix copy`. Omitted on package-less layers.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub store_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub materialize_store_path: Option<String>,
     /// Unique FileSize of home NARs not already in the session root. Agents only.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub home_size_bytes: Option<u64>,
     /// Nix system of the top-level storePath. Set on every published card.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
     /// Per-system closures for the same name@tag. Pull uses the host entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub systems: Option<CardSystems>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nar_hash: Option<String>,
     /// @deprecated unused — materialize is a store path in the cache.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub materialize_nar_hash: Option<String>,
     /// Compressed unique NAR download for a fresh pull (`FileSize`). Agents: unique(root∪home).
     pub size_bytes: u64,
@@ -192,6 +232,7 @@ pub struct ArtifactCard {
     pub published_at: String,
     pub pull_command: String,
     /// Published, self-contained layer composition flake.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub flake: Option<CardFlake>,
 }
 
@@ -208,10 +249,15 @@ pub struct RepoCatalogEntry {
     pub size_bytes: u64,
     pub pulls: u64,
     pub versions: Vec<CardVersion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub compose: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub depends: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub packages: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp: Option<Vec<String>>,
 }
 
