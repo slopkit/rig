@@ -43,10 +43,28 @@ export type AcpUpdate = {
   at: string;
 };
 
+export type AcpUpdateNotification = {
+  jsonrpc: "2.0";
+  method: "session/update";
+  params: { sessionId: string; update: unknown };
+};
+
+export function sessionUpdateNotification(
+  sessionId: string,
+  update: unknown,
+): AcpUpdateNotification {
+  return {
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId, update },
+  };
+}
+
 export type AcpBridge = {
   drainUpdates(sessionId: string): AcpUpdate[];
   pushUpdate(sessionId: string, update: unknown): void;
   transcript(sessionId: string): AcpUpdate[];
+  subscribe(sessionId: string, listener: (update: unknown) => void): () => void;
 };
 
 type AcpBridgeInternal = AcpBridge & { _workReplayed: Set<string> };
@@ -124,6 +142,7 @@ export function createAcpBridge(opts?: { logs?: SessionLogStore }): AcpBridge {
   const logs = opts?.logs ?? getSessionLogStore();
   const pending = new Map<string, AcpUpdate[]>();
   const history = new Map<string, AcpUpdate[]>();
+  const subscribers = new Map<string, Set<(update: unknown) => void>>();
   const workReplayed = new Set<string>();
   const bridge: AcpBridgeInternal = {
     pushUpdate(sessionId, update) {
@@ -146,6 +165,10 @@ export function createAcpBridge(opts?: { logs?: SessionLogStore }): AcpBridge {
         kind: part.kind,
         ...(part.tool ? { tool: part.tool } : {}),
       });
+      const subs = subscribers.get(sessionId);
+      if (subs) {
+        for (const listener of subs) listener(update);
+      }
     },
     drainUpdates(sessionId) {
       const list = pending.get(sessionId) ?? [];
@@ -154,6 +177,20 @@ export function createAcpBridge(opts?: { logs?: SessionLogStore }): AcpBridge {
     },
     transcript(sessionId) {
       return history.get(sessionId) ?? [];
+    },
+    subscribe(sessionId, listener) {
+      let set = subscribers.get(sessionId);
+      if (!set) {
+        set = new Set();
+        subscribers.set(sessionId, set);
+      }
+      set.add(listener);
+      return () => {
+        set!.delete(listener);
+        if (set!.size === 0) {
+          subscribers.delete(sessionId);
+        }
+      };
     },
     _workReplayed: workReplayed,
   };
