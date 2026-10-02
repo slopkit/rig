@@ -7,6 +7,7 @@ pub struct Paths {
     config: PathBuf,
     data: PathBuf,
     cache: PathBuf,
+    connect_override: Option<PathBuf>,
 }
 
 fn home() -> PathBuf {
@@ -31,6 +32,7 @@ impl Paths {
             config: config.into(),
             data: data.into(),
             cache: cache.into(),
+            connect_override: None,
         }
     }
 
@@ -44,10 +46,13 @@ impl Paths {
         let cache = env_first(&["RIG_CACHE_DIR", "KIT_CACHE_DIR"])
             .map(PathBuf::from)
             .unwrap_or_else(|| xdg("XDG_CACHE_HOME", ".cache").join("rig"));
+        let connect_override =
+            env_first(&["RIG_RUNTIME_CONNECT", "KIT_RUNTIME_CONNECT"]).map(PathBuf::from);
         Self {
             config,
             data,
             cache,
+            connect_override,
         }
     }
 
@@ -67,8 +72,8 @@ impl Paths {
         self.config.join("runtimes.json")
     }
     pub fn runtime_connect_path(&self) -> PathBuf {
-        env_first(&["RIG_RUNTIME_CONNECT", "KIT_RUNTIME_CONNECT"])
-            .map(PathBuf::from)
+        self.connect_override
+            .clone()
             .unwrap_or_else(|| self.config.join("runtime.json"))
     }
     pub fn runtime_pid_path(&self) -> PathBuf {
