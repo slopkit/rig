@@ -50,16 +50,21 @@
 
 ### Task 2: S3 credentials via secretspec (`secrets::s3`)
 
-**Files:** Create `rig-cli/src/session/secrets_s3.rs` (or `secrets/s3.rs`); Modify `mod.rs`; Test inline.
+**Files:** Modify `rig-cli/Cargo.toml`; Create `rig-cli/src/session/secrets_s3.rs`; Modify `mod.rs`; Test inline.
 
 **Interfaces:**
-- `load_s3_credentials(root) -> Result<S3Credentials, RigError>` reading `${root}/.env` (and, when the native `secretspec` crate is available, the `s3` scope) for `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`/`AWS_REGION` (`AWS_DEFAULT_REGION` fallback, default `us-east-1`)/`AWS_ENDPOINT_URL`.
-- Missing key/secret → `secretspec scope s3 is missing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY`; no `.env`/manifest → `no secretspec.toml here — publish/push needs a rig workspace with S3 credentials (scopes.s3)`.
+- `load_s3_credentials(root) -> Result<S3Credentials, RigError>` using the **`secretspec` crate** (`default-features = false, features = ["keyring"]` — env + dotenv are built in, keyring matches the TS provider set):
+  - `let mut spec = secretspec::Secrets::load_from(&root.join("secretspec.toml"))?;`
+  - `spec.set_profile("default"); spec.set_scope("s3"); spec.with_reason("rig publish NAR to S3");`
+  - For each name call `spec.resolve_named(name)`: `Resolved(_)` → value (or `as_path` file read); `Missing { required: true }` for `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` → error; missing optional (`AWS_SESSION_TOKEN`/`AWS_ENDPOINT_URL`) → `None`.
+  - Map `AWS_REGION` (fallback `AWS_DEFAULT_REGION`, default `us-east-1`).
+- Missing key/secret → `secretspec scope s3 is missing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY`; load error (`no manifest`, etc.) → `no secretspec.toml here — publish/push needs a rig workspace with S3 credentials (scopes.s3)` (or the mapped provider message).
+- The crate owns provider resolution; do **not** read `process.env` or `.env` by hand.
 
-- [ ] **Step 1: Failing tests** — parses `.env`; missing → exact error.
+- [ ] **Step 1: Failing tests** — a temp `secretspec.toml` with `[scopes.s3]` + `[providers] env` and env-provided values resolves; missing required → exact error; absent manifest → exact error. (Use the `env://` provider or a temp dotenv so no keyring is touched.)
 - [ ] **Step 2: Run to verify failure.**
-- [ ] **Step 3: Implement.** Prefer the `secretspec` crate if its API matches the TS (`withScope("s3").withProfile("default")`); otherwise read `.env` (note the divergence). Never read `process.env` (TS parity).
-- [ ] **Step 4: Commit** — `feat(rig-cli): load S3 credentials`.
+- [ ] **Step 3: Implement** with the crate; do not hand-roll a `.env` parser.
+- [ ] **Step 4: Commit** — `feat(rig-cli): load S3 credentials via the secretspec crate`.
 
 ---
 
