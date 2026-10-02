@@ -1,3 +1,8 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::core::error::RigError;
 use crate::core::paths::Paths;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7,14 +12,85 @@ pub struct SavedRuntime {
     pub token: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuntimeBook {
     pub current: Option<String>,
     pub runtimes: Vec<SavedRuntime>,
 }
 
-pub fn load(_paths: &Paths) -> RuntimeBook {
-    RuntimeBook::default()
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct BookFile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<String>,
+    #[serde(default)]
+    runtimes: BTreeMap<String, SavedEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SavedEntry {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    token: String,
+}
+
+pub fn default_name_for_url(url: &str) -> String {
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() {
+        "runtime".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+pub fn load(paths: &Paths) -> RuntimeBook {
+    let text = match std::fs::read_to_string(paths.runtimes_path()) {
+        Ok(text) => text,
+        Err(_) => return RuntimeBook::default(),
+    };
+    let file: BookFile = serde_json::from_str(&text).unwrap_or_default();
+    let runtimes = file
+        .runtimes
+        .into_iter()
+        .filter(|(_, entry)| !entry.url.is_empty() && !entry.token.is_empty())
+        .map(|(name, entry)| SavedRuntime {
+            name,
+            url: entry.url,
+            token: entry.token,
+        })
+        .collect();
+    RuntimeBook {
+        current: file.current,
+        runtimes,
+    }
+}
+
+pub fn save(paths: &Paths, book: &RuntimeBook) -> Result<(), RigError> {
+    let path = paths.runtimes_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
+    }
+    let mut runtimes = BTreeMap::new();
+    for entry in &book.runtimes {
+        runtimes.insert(
+            entry.name.clone(),
+            SavedEntry {
+                url: entry.url.clone(),
+                token: entry.token.clone(),
+            },
+        );
+    }
+    let file = BookFile {
+        current: book.current.clone(),
+        runtimes,
+    };
+    let text = serde_json::to_string_pretty(&file).expect("serialize runtimes.json");
+    std::fs::write(&path, format!("{text}\n"))
+        .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
 }
 
 pub fn current(book: &RuntimeBook) -> Option<SavedRuntime> {
@@ -22,4 +98,87 @@ pub fn current(book: &RuntimeBook) -> Option<SavedRuntime> {
         .iter()
         .find(|e| Some(&e.name) == book.current.as_ref())
         .cloned()
+}
+
+pub fn login(
+    paths: &Paths,
+    url: &str,
+    token: &str,
+    name: Option<&str>,
+) -> Result<SavedRuntime, RigError> {
+    let url = url.trim_end_matches('/').to_string();
+    let name = name
+        .map(str::to_string)
+        .unwrap_or_else(|| default_name_for_url(&url));
+    let mut book = load(paths);
+    let entry = SavedRuntime {
+        name: name.clone(),
+        url,
+        token: token.to_string(),
+    };
+    book.runtimes.retain(|e| e.name != name);
+    book.runtimes.push(entry.clone());
+    book.current = Some(name);
+    save(paths, &book)?;
+    Ok(entry)
+}
+
+pub fn switch(paths: &Paths, name: &str) -> Result<SavedRuntime, RigError> {
+    let mut book = load(paths);
+    let entry = book.runtimes.iter().find(|e| e.name == name).cloned();
+    let known = book
+        .runtimes
+        .iter()
+        .map(|e| e.name.clone())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let known = if known.is_empty() {
+        "(none)".to_string()
+    } else {
+        known
+    };
+    let entry =
+        entry.ok_or_else(|| RigError::new(format!("unknown runtime '{name}' — saved: {known}")))?;
+    book.current = Some(name.to_string());
+    save(paths, &book)?;
+    Ok(entry)
+}
+
+pub fn format_list(book: &RuntimeBook) -> String {
+    if book.runtimes.is_empty() {
+        return "(no runtimes)".to_string();
+    }
+    book.runtimes
+        .iter()
+        .map(|e| {
+            let mark = if Some(&e.name) == book.current.as_ref() {
+                "*"
+            } else {
+                " "
+            };
+            format!("{mark} {}  {}", e.name, e.url)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::paths::Paths;
+
+    #[test]
+    fn round_trips_and_marks_current() {
+        let dir = std::env::temp_dir().join(format!("rig-book-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::with_home(&dir, &dir, &dir);
+        let one = login(&paths, "https://one.example/", "t1", None).unwrap();
+        assert_eq!(one.name, "one.example");
+        let two = login(&paths, "https://two.example", "t2", Some("prod")).unwrap();
+        assert_eq!(two.name, "prod");
+        assert_eq!(current(&load(&paths)).unwrap().name, "prod");
+        switch(&paths, "one.example").unwrap();
+        assert_eq!(current(&load(&paths)).unwrap().name, "one.example");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
