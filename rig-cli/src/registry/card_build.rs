@@ -925,14 +925,14 @@ mod tests {
     }
 
     #[test]
-    fn layer_card_omits_store_path_when_package_less() {
+    fn layer_card_omits_absent_optionals() {
         let source = layer("unslop");
         let card = build_layer_card(LayerCardOptions {
             root: Path::new("/tmp"),
             repo: "https://repo.slopkit.dev",
             layer: &source,
             tag: "latest",
-            nar_hash: Some("sha256-x"),
+            nar_hash: None,
             store_path: None,
             cache_url: "https://repo.slopkit.dev/cache",
             size_bytes: 0,
@@ -943,22 +943,132 @@ mod tests {
         assert_eq!(card.image, "https://repo.slopkit.dev/layers/unslop@latest");
         assert_eq!(card.pulls, fake_pulls("unslop", "latest"));
 
+        // Serialized card.json must omit absent optionals (not emit null).
+        let value = serde_json::to_value(&card).unwrap();
+        let obj = value.as_object().unwrap();
+        for key in [
+            "storePath",
+            "materializeStorePath",
+            "homeSizeBytes",
+            "system",
+            "systems",
+            "narHash",
+            "materializeNarHash",
+            "flake",
+        ] {
+            assert!(!obj.contains_key(key), "expected {key} to be omitted");
+        }
+        // TS always emits `defaultModel` (null) and the empty collections.
+        assert_eq!(obj.get("defaultModel"), Some(&serde_json::Value::Null));
+        assert_eq!(obj["packages"], serde_json::json!([]));
+        assert_eq!(obj["hooks"], serde_json::json!([]));
+        assert_eq!(obj["files"], serde_json::json!([]));
+        assert_eq!(obj["skillDetails"], serde_json::json!([]));
+        assert_eq!(obj["mcpServers"], serde_json::json!([]));
+        assert_eq!(
+            obj["modelsInfo"],
+            serde_json::json!({ "default": null, "providers": [] })
+        );
+        assert_eq!(
+            obj["sandboxRules"],
+            serde_json::json!({ "networkAllow": [], "writeAllow": [] })
+        );
+
         let with_root = build_layer_card(LayerCardOptions {
             root: Path::new("/tmp"),
             repo: "https://repo.slopkit.dev",
             layer: &source,
             tag: "latest",
-            nar_hash: None,
+            nar_hash: Some("sha256-x"),
             store_path: Some("/nix/store/aaa-unslop-root"),
             cache_url: "https://repo.slopkit.dev/cache",
             size_bytes: 0,
             versions: Vec::new(),
-            flake: None,
+            flake: Some(CardFlake {
+                url: "https://repo.slopkit.dev/layers/unslop@latest/flake.tar.gz".to_string(),
+                nar_hash: "sha256-y".to_string(),
+            }),
         });
         assert_eq!(
             with_root.store_path.as_deref(),
             Some("/nix/store/aaa-unslop-root")
         );
+        let value = serde_json::to_value(&with_root).unwrap();
+        let obj = value.as_object().unwrap();
+        assert!(obj.contains_key("storePath"));
+        assert!(obj.contains_key("narHash"));
+        assert!(obj.contains_key("flake"));
+    }
+
+    #[test]
+    fn agent_card_omits_models_info_without_default_model() {
+        let gitlab = layer("gitlab");
+        let no_model = agent("devops", vec!["gitlab"], vec![gitlab.clone()]);
+        let card = build_agent_card(AgentCardOptions {
+            root: Path::new("/tmp"),
+            repo: "https://repo.slopkit.dev",
+            agent: &no_model,
+            catalog: &catalog(vec![gitlab.clone()]),
+            tag: "latest",
+            nar_hash: None,
+            store_path: "/nix/store/aaa-root",
+            materialize_store_path: None,
+            cache_url: "https://repo.slopkit.dev/cache",
+            size_bytes: 1,
+            home_size_bytes: None,
+            layer_refs: vec![layer_ref(
+                "https://repo.slopkit.dev",
+                "gitlab",
+                "latest",
+                "",
+                None,
+            )],
+            versions: Vec::new(),
+        });
+        let value = serde_json::to_value(&card).unwrap();
+        let obj = value.as_object().unwrap();
+        // No default model: TS omits `modelsInfo` but keeps `"defaultModel": null`.
+        assert!(!obj.contains_key("modelsInfo"));
+        assert_eq!(obj.get("defaultModel"), Some(&serde_json::Value::Null));
+        assert!(!obj.contains_key("materializeStorePath"));
+        assert!(!obj.contains_key("homeSizeBytes"));
+        assert!(!obj.contains_key("narHash"));
+        assert!(!obj.contains_key("flake"));
+        assert!(!obj.contains_key("system"));
+        assert!(!obj.contains_key("systems"));
+        // Agent cards always have a session-root store path.
+        assert!(obj.contains_key("storePath"));
+
+        let mut with_model = gitlab.clone();
+        with_model.models = Models {
+            default: Some("deepseek/deepseek-chat".to_string()),
+            ..Models::default()
+        };
+        let agent_with_model = agent("devops", vec!["gitlab"], vec![with_model.clone()]);
+        let card = build_agent_card(AgentCardOptions {
+            root: Path::new("/tmp"),
+            repo: "https://repo.slopkit.dev",
+            agent: &agent_with_model,
+            catalog: &catalog(vec![with_model]),
+            tag: "latest",
+            nar_hash: None,
+            store_path: "/nix/store/aaa-root",
+            materialize_store_path: None,
+            cache_url: "https://repo.slopkit.dev/cache",
+            size_bytes: 1,
+            home_size_bytes: None,
+            layer_refs: vec![layer_ref(
+                "https://repo.slopkit.dev",
+                "gitlab",
+                "latest",
+                "",
+                None,
+            )],
+            versions: Vec::new(),
+        });
+        let value = serde_json::to_value(&card).unwrap();
+        assert_eq!(value["defaultModel"], "deepseek/deepseek-chat");
+        assert!(value.as_object().unwrap().contains_key("modelsInfo"));
     }
 
     #[test]
@@ -1150,20 +1260,13 @@ mod tests {
                 { "label": "Inspect", "command": "rig inspect base" }
             ],
             "storePath": "/nix/store/aaa-base-root",
-            "materializeStorePath": null,
-            "homeSizeBytes": null,
-            "system": null,
-            "systems": null,
             "cacheUrl": "https://repo.slopkit.dev/cache",
-            "narHash": null,
-            "materializeNarHash": null,
             "sizeBytes": 262144,
             "sizeMiB": 0.3,
             "pulls": 8611,
             "versions": [],
             "publishedAt": "2026-10-02T00:00:00.000Z",
-            "pullCommand": "rig pull https://repo.slopkit.dev/layers/base@latest",
-            "flake": null
+            "pullCommand": "rig pull https://repo.slopkit.dev/layers/base@latest"
         });
 
         assert_eq!(serde_json::to_value(&card).unwrap(), expected);
