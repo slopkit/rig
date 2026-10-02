@@ -1,3 +1,4 @@
+pub mod binary;
 pub mod book;
 pub mod certs;
 pub mod client;
