@@ -7,6 +7,7 @@ mod core;
 mod nix;
 mod registry;
 mod runtime;
+mod session;
 
 fn main() {
     std::process::exit(cli::run());
