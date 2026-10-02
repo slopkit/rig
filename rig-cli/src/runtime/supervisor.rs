@@ -10,7 +10,7 @@ use crate::runtime::binary::{self, ResolveConfig};
 use crate::runtime::certs;
 use crate::runtime::client::{Health, RuntimeClient};
 use crate::runtime::connect::{self, RuntimeConnectFile};
-use crate::runtime::endpoint::RuntimeEndpoint;
+use crate::runtime::endpoint::{self, RuntimeEndpoint};
 
 #[derive(Debug, Clone)]
 pub struct EnsureResult {
@@ -219,9 +219,21 @@ pub fn background(
     })
 }
 
+/// Block (bounded) until the endpoint stops answering `/healthz`.
+fn wait_unhealthy(endpoint: &RuntimeEndpoint, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if probe(endpoint).is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub fn restart_background(paths: &Paths, port: Option<u16>) -> Result<EnsureResult, RigError> {
+    let existing = endpoint::resolve(paths);
     let _ = stop(paths);
-    std::thread::sleep(Duration::from_millis(200));
+    wait_unhealthy(&existing, Duration::from_secs(5));
     background(paths, port, None)
 }
 
@@ -283,5 +295,17 @@ mod tests {
             }),
             want
         ));
+    }
+
+    #[test]
+    fn wait_unhealthy_returns_when_endpoint_is_unreachable() {
+        let endpoint = RuntimeEndpoint {
+            base_url: "https://127.0.0.1:1".into(),
+            token: "dev".into(),
+            insecure_tls: true,
+        };
+        let start = Instant::now();
+        wait_unhealthy(&endpoint, Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 }
