@@ -366,14 +366,12 @@ fn site_header(tagline: &str, home_href: Option<&str>) -> String {
 }
 
 fn format_day(iso: &str) -> String {
-    if iso.len() >= 10
-        && iso.as_bytes().get(4) == Some(&b'-')
-        && iso.as_bytes().get(7) == Some(&b'-')
-    {
-        iso[..10].to_string()
-    } else {
-        iso.to_string()
+    if iso.get(4..5) == Some("-") && iso.get(7..8) == Some("-") {
+        if let Some(day) = iso.get(..10) {
+            return day.to_string();
+        }
     }
+    iso.to_string()
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -395,7 +393,10 @@ fn format_grouped(value: u64) -> String {
 fn short_hash(hash: Option<&str>) -> String {
     match hash {
         None | Some("") => String::new(),
-        Some(hash) if hash.len() > 18 => format!("{}…", &hash[..18]),
+        Some(hash) if hash.len() > 18 => hash
+            .get(..18)
+            .map(|prefix| format!("{prefix}…"))
+            .unwrap_or_else(|| hash.to_string()),
         Some(hash) => hash.to_string(),
     }
 }
@@ -919,6 +920,21 @@ mod tests {
     fn format_day_slices_iso() {
         assert_eq!(format_day("2026-10-02T00:00:00.000Z"), "2026-10-02");
         assert_eq!(format_day("not-a-date"), "not-a-date");
+        // A multibyte char straddling byte 10 must not panic; return unchanged.
+        assert_eq!(format_day("2026-10-0ézz"), "2026-10-0ézz");
+    }
+
+    #[test]
+    fn short_hash_truncates_on_char_boundaries() {
+        assert_eq!(
+            short_hash(Some("0123456789abcdefghij")),
+            "0123456789abcdefgh…"
+        );
+        assert_eq!(short_hash(None), "");
+        assert_eq!(short_hash(Some("short")), "short");
+        // Byte 18 falls inside the multibyte tail: fall back to the input.
+        let straddling = "aaaaaaaaaaaaaaaaaé";
+        assert_eq!(short_hash(Some(straddling)), straddling);
     }
 
     #[test]

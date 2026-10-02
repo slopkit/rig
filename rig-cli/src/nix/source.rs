@@ -7,6 +7,7 @@
 
 use rnix::ast::{self, HasEntry};
 use rnix::Root;
+use rowan::ast::AstNode as _;
 
 use crate::core::error::RigError;
 use crate::core::image_ref::ImageKind;
@@ -43,6 +44,62 @@ pub fn flake_output_kind(text: &str) -> Option<ImageKind> {
             _ => None,
         }
     })
+}
+
+/// The literal targets of every `import <path>` application in Nix source.
+///
+/// Uses the rnix AST: only `import` applied to a path literal (`./x.nix`,
+/// `../y.nix`, `/abs`, `<search>`) or a literal string is reported. Text that
+/// merely mentions `import` inside a comment or string is never returned.
+/// Interpolated paths keep their source spelling so the caller can still apply
+/// lexical containment; an argument the AST cannot pin down is skipped.
+///
+/// Used by `publish` to reject layer imports that escape the layer root.
+pub fn import_targets(text: &str) -> Vec<String> {
+    let parsed = Root::parse(text);
+    let root = parsed.tree();
+    let mut targets = Vec::new();
+    for node in root.syntax().descendants() {
+        let Some(ast::Expr::Apply(apply)) = ast::Expr::cast(node) else {
+            continue;
+        };
+        if !is_import_apply(&apply) {
+            continue;
+        }
+        if let Some(target) = apply.argument().and_then(|arg| literal_target(&arg)) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+/// True when the applied function is the `import` identifier.
+fn is_import_apply(apply: &ast::Apply) -> bool {
+    matches!(
+        apply.lambda(),
+        Some(ast::Expr::Ident(ident))
+            if ident.ident_token().is_some_and(|token| token.text() == "import")
+    )
+}
+
+/// The source spelling of a path-valued argument, or a literal string.
+fn literal_target(expr: &ast::Expr) -> Option<String> {
+    match expr {
+        ast::Expr::PathAbs(_)
+        | ast::Expr::PathRel(_)
+        | ast::Expr::PathHome(_)
+        | ast::Expr::PathSearch(_) => Some(expr.syntax().text().to_string()),
+        ast::Expr::Str(string) => {
+            let mut parts = string.normalized_parts();
+            if parts.len() == 1 {
+                if let ast::InterpolPart::Literal(literal) = parts.remove(0) {
+                    return Some(literal);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// A name we are willing to write as a flake input attrpath. Mirrors the
@@ -156,6 +213,40 @@ mod tests {
         assert_eq!(flake_output_kind("outputs = { other = 1; };"), None);
         assert_eq!(flake_output_kind("# agent = 1\n{}"), None);
         assert_eq!(flake_output_kind("x = \"layer =\";"), None);
+    }
+
+    #[test]
+    fn import_targets_only_reports_real_imports() {
+        assert_eq!(
+            import_targets("{ x = import ./a.nix; }"),
+            vec!["./a.nix".to_string()]
+        );
+        assert_eq!(
+            import_targets("[ (import ../common.nix) (import ./sub/b.nix) ]"),
+            vec!["../common.nix".to_string(), "./sub/b.nix".to_string()]
+        );
+        // Absolute and search paths are reported so containment can reject them.
+        assert_eq!(
+            import_targets("import /etc/x.nix"),
+            vec!["/etc/x.nix".to_string()]
+        );
+        assert_eq!(
+            import_targets("import <nixpkgs>"),
+            vec!["<nixpkgs>".to_string()]
+        );
+        // A literal string argument is preserved; an interpolated path keeps
+        // its source spelling so the caller can still apply containment.
+        assert_eq!(
+            import_targets(r#"import "foo.nix""#),
+            vec!["foo.nix".to_string()]
+        );
+        assert_eq!(
+            import_targets(r#"import ./${name}.nix"#),
+            vec!["./${name}.nix".to_string()]
+        );
+        // Comments and strings that mention `import` do not count.
+        assert!(import_targets("# import ./nope.nix\n{ x = \"import ./also\"; }").is_empty());
+        assert!(import_targets("{ x = builtins.path { path = ./p; }; }").is_empty());
     }
 
     #[test]

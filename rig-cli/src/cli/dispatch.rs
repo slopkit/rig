@@ -92,7 +92,7 @@ pub fn run() -> i32 {
         Some(Command::Publish { args }) => {
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let root = resolve_root(&cwd);
-            crate::cli::commands::publish::run(&root, &args, &out)
+            crate::cli::commands::publish::run(&root, &cwd, &args, &out)
         }
         Some(Command::Repo { cmd }) => match cmd {
             RepoCmd::Remove {

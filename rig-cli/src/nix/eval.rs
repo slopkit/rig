@@ -92,6 +92,26 @@ pub struct Script {
     pub exec: String,
 }
 
+/// A trigger declared by a layer (`agent.layers.<name>.triggers.<name>`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Trigger {
+    pub name: String,
+    pub provider: String,
+    pub kind: String,
+    pub prompt: Option<String>,
+    pub handler: Option<String>,
+    pub session: Option<String>,
+}
+
+/// A layer's trigger provider (`agent.layers.<name>.triggerProvider`). Only the
+/// presence is needed here; the provider's auth/routes stay opaque.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TriggerProvider {
+    pub id: String,
+}
+
 /// A model display name inside a provider's `models` map.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -141,6 +161,10 @@ pub struct LayerMeta {
     pub packages: Vec<String>,
     pub scripts: BTreeMap<String, Script>,
     pub models: Models,
+    /// `agent.layers.<name>.triggers` — collected triggers keyed by name.
+    pub triggers: BTreeMap<String, Trigger>,
+    /// `agent.layers.<name>.triggerProvider`, when the layer declares one.
+    pub trigger_provider: Option<TriggerProvider>,
 }
 
 impl LayerMeta {

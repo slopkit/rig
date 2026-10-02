@@ -639,7 +639,7 @@ pub fn pull_layer(reference: &str, cfg: &KitConfig, cache_dir: &Path) -> Result<
     Ok(dest)
 }
 
-fn write_flake_ref(dir: &Path, record: &FlakeRefRecord) -> Result<(), RigError> {
+pub(crate) fn write_flake_ref(dir: &Path, record: &FlakeRefRecord) -> Result<(), RigError> {
     std::fs::create_dir_all(dir)
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
     let json = serde_json::to_string_pretty(record)

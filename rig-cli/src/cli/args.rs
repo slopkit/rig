@@ -339,6 +339,9 @@ pub enum ConfigCmd {
 pub struct PublishArgs {
     #[arg(value_name = "REF")]
     pub reference: Option<String>,
+    /// Source directory when `REF` is an image without a discoverable path.
+    #[arg(value_name = "PATH")]
+    pub path: Option<String>,
     /// Publish every catalog layer then agent. `REF` is the repository.
     #[arg(long)]
     pub all: bool,
