@@ -24,26 +24,28 @@ pub fn pick_label(labels: &[String]) -> io::Result<Option<String>> {
     };
     paint(index);
     terminal::enable_raw_mode()?;
-    let result = loop {
-        match read()? {
-            Event::Key(key) => match key.code {
-                KeyCode::Char('c') | KeyCode::Char('q') | KeyCode::Esc => break None,
-                KeyCode::Enter => break labels.get(index).cloned(),
-                KeyCode::Up | KeyCode::Char('k') => {
-                    index = (index + labels.len() - 1) % labels.len();
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    index = (index + 1) % labels.len();
-                }
+    let result = (|| -> io::Result<Option<String>> {
+        loop {
+            match read()? {
+                Event::Key(key) => match key.code {
+                    KeyCode::Char('c') | KeyCode::Char('q') | KeyCode::Esc => break Ok(None),
+                    KeyCode::Enter => break Ok(labels.get(index).cloned()),
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        index = (index + labels.len() - 1) % labels.len();
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        index = (index + 1) % labels.len();
+                    }
+                    _ => continue,
+                },
                 _ => continue,
-            },
-            _ => continue,
+            }
+            eprint!("\x1b[{}A", labels.len());
+            paint(index);
         }
-        eprint!("\x1b[{}A", labels.len());
-        paint(index);
-    };
-    terminal::disable_raw_mode()?;
-    Ok(result)
+    })();
+    let _ = terminal::disable_raw_mode();
+    result
 }
 
 #[cfg(test)]
