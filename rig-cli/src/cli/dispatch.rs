@@ -1,6 +1,6 @@
 use clap::Parser;
 
-use crate::cli::args::{AgentCmd, Cli, Command, LayerCmd};
+use crate::cli::args::{AgentCmd, Cli, Command, LayerCmd, RepoCmd};
 use crate::cli::commands::catalog::{self, ArtifactKind};
 use crate::cli::commands::inspect;
 use crate::cli::{completion, help};
@@ -89,6 +89,22 @@ pub fn run() -> i32 {
             let root = resolve_root(&cwd);
             crate::cli::commands::pull::run(&root, &reference, &out)
         }
+        Some(Command::Publish { args }) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let root = resolve_root(&cwd);
+            crate::cli::commands::publish::run(&root, &args, &out)
+        }
+        Some(Command::Repo { cmd }) => match cmd {
+            RepoCmd::Remove {
+                target,
+                repo,
+                dry_run,
+            } => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let root = resolve_root(&cwd);
+                crate::cli::commands::repo::run(&root, &target, repo.as_deref(), dry_run, &out)
+            }
+        },
         Some(Command::Layer { cmd }) => match cmd {
             LayerCmd::List { catalog, pulled } => {
                 catalog::dispatch(ArtifactKind::Layer, catalog, pulled, &out)

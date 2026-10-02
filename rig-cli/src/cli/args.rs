@@ -339,8 +339,9 @@ pub enum ConfigCmd {
 pub struct PublishArgs {
     #[arg(value_name = "REF")]
     pub reference: Option<String>,
-    #[arg(long, value_name = "REPO")]
-    pub all: Option<String>,
+    /// Publish every catalog layer then agent. `REF` is the repository.
+    #[arg(long)]
+    pub all: bool,
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
     #[arg(long)]

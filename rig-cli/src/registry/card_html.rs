@@ -1,0 +1,960 @@
+//! Business-card HTML pages, ported from `rig/src/lib/card-html.ts`.
+//!
+//! `publish` writes these pages at `<objectPrefix>` and the repo home at
+//! `<bucketPrefix>/index.html`. The structure and CSS mirror the TypeScript so
+//! the published pages stay equivalent; number grouping uses ASCII commas
+//! instead of a locale.
+
+use std::fmt::Write as _;
+
+use crate::core::card::{ArtifactCard, CardLayerRef, CardRunCommand, CardSecret, CardSkill};
+use crate::core::card::{RepoCatalog, RepoCatalogEntry};
+use crate::core::image_ref::ImageRef;
+use crate::registry::card_build::{run_commands_for, website_url};
+
+const RIG_LIME: &str = "#84cc16";
+const RIG_LIME_DEEP: &str = "#4d7c0f";
+
+const SK_MARK: &str = r####"<span class="logo-mark" aria-hidden="true">
+  <svg viewBox="0 0 96 96" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <rect width="96" height="96" rx="22" fill="url(#brand-grad)"/>
+    <text x="48" y="50" text-anchor="middle" dominant-baseline="middle" fill="#fff" font-family="ui-sans-serif, system-ui, sans-serif" font-weight="800" font-size="38" letter-spacing="-0.08em">SK</text>
+    <circle cx="32" cy="74" r="3.5" fill="#84cc16"/>
+    <circle cx="48" cy="74" r="3.5" fill="#fff" fill-opacity="0.85"/>
+    <circle cx="64" cy="74" r="3.5" fill="#a855f7"/>
+    <defs>
+      <linearGradient id="brand-grad" x1="14" y1="10" x2="82" y2="86" gradientUnits="userSpaceOnUse">
+        <stop stop-color="#84cc16"/>
+        <stop offset="1" stop-color="#4d7c0f"/>
+      </linearGradient>
+    </defs>
+  </svg>
+</span>"####;
+
+const CSS: &str = r####"
+:root {
+  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
+  --rig-primary: #84cc16;
+  --rig-secondary: #4d7c0f;
+  --page-bg: #0a0c10;
+  --text: #e8e8ec;
+  --text-muted: #8b92a0;
+  --surface: #12151c;
+  --surface-border: #252a36;
+  --surface-divider: #1e232d;
+  --vk-color-primary: var(--rig-primary);
+  --vk-color-primary-hover: #a3e635;
+  --vk-color-accent: var(--rig-secondary);
+  --vk-gradient-brand-end: var(--rig-secondary);
+  color-scheme: dark;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100vh; }
+body {
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 1rem;
+  line-height: 1.5;
+  color: var(--text);
+  background:
+    radial-gradient(ellipse 80% 45% at 50% -5%, color-mix(in srgb, var(--rig-primary) 18%, transparent), transparent),
+    var(--page-bg);
+}
+a { color: inherit; text-decoration: none; }
+code, pre {
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 0.88em;
+}
+pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: #0e1016;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--surface-border);
+}
+.page-shell {
+  width: 100%;
+  max-width: 80rem;
+  margin: 0 auto;
+  padding: clamp(1.5rem, 4vw, 3rem) 1.5rem 4rem;
+}
+.site-header { padding: 0 0 clamp(1.5rem, 4vw, 2.5rem); }
+.brand {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: clamp(1rem, 3vw, 1.75rem);
+}
+a.brand { color: inherit; }
+.logo-mark {
+  flex-shrink: 0;
+  width: clamp(4.5rem, 12vw, 6.5rem);
+  height: clamp(4.5rem, 12vw, 6.5rem);
+}
+.logo-mark svg { width: 100%; height: 100%; display: block; filter: drop-shadow(0 12px 28px color-mix(in srgb, var(--rig-primary) 28%, transparent)); }
+.brand-text { display: flex; flex-direction: column; gap: 0.35rem; min-width: 0; }
+.logo-text {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(2.5rem, 8vw, 4.5rem);
+  font-weight: 800;
+  letter-spacing: -0.045em;
+  line-height: 0.95;
+  background: linear-gradient(135deg, var(--rig-primary), var(--rig-secondary));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.logo-tagline {
+  margin: 0;
+  font-size: clamp(1.05rem, 2.4vw, 1.5rem);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--text-muted);
+}
+.hero { margin-bottom: 2rem; }
+.hero-title {
+  margin: 0 0 0.75rem;
+  font-family: var(--font-display);
+  font-size: clamp(1.5rem, 2.2vw + 0.75rem, 2.25rem);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+}
+.hero-lede { margin: 0; max-width: 40rem; font-size: 1.125rem; color: var(--text-muted); }
+.stats-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 1rem;
+  margin: 1.5rem 0 2rem;
+}
+@media (min-width: 768px) {
+  .stats-row { grid-template-columns: repeat(4, 1fr); }
+}
+.catalog-list { display: flex; flex-direction: column; gap: 0.75rem; }
+.catalog-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.9rem 1.1rem;
+  padding: 1.1rem 1.2rem;
+  border-radius: 1rem;
+  border: 1px solid var(--surface-border);
+  background: var(--surface);
+  color: inherit;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+.catalog-row:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--rig-primary) 10%, transparent);
+  border-color: color-mix(in srgb, var(--rig-primary) 22%, var(--surface-border));
+}
+.catalog-row-body { min-width: 0; }
+.catalog-row-body h3 {
+  margin: 0 0 0.25rem;
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--rig-primary);
+}
+.catalog-lede { margin: 0; color: var(--text-muted); font-size: 0.95rem; }
+.catalog-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.85rem;
+  margin: 0.55rem 0 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.catalog-row-body .chip-list { margin-top: 0.65rem; }
+.catalog-aside {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.6rem;
+  grid-column: 2;
+}
+@media (min-width: 768px) {
+  .catalog-row { grid-template-columns: auto 1fr auto; align-items: center; }
+  .catalog-aside { grid-column: auto; flex-direction: column; align-items: flex-end; }
+}
+.avatar {
+  width: 3.5rem; height: 3.5rem; border-radius: 0.9rem; object-fit: cover;
+  border: 1px solid var(--surface-border); background: #0e1016; flex-shrink: 0;
+}
+.avatar.lg { width: 5.5rem; height: 5.5rem; border-radius: 1.1rem; }
+.section { margin: 2.25rem 0; }
+.section-label {
+  margin: 0 0 0.5rem;
+  font-size: 0.75rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--rig-primary);
+  font-weight: 600;
+}
+.chip-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.chip {
+  display: inline-flex; align-items: center;
+  padding: 6px 10px; border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--rig-primary) 22%, var(--surface-border));
+  background: color-mix(in srgb, var(--rig-primary) 6%, transparent);
+  font-size: 13px; font-weight: 600; color: var(--rig-primary);
+}
+.ver-list { margin: 0; padding: 0; list-style: none; }
+.ver-list li {
+  display: flex; justify-content: space-between; gap: 12px;
+  padding: 8px 0; border-bottom: 1px solid var(--surface-divider); font-size: 14px;
+}
+.ver-list a { color: var(--text); font-weight: 600; }
+.ver-list a:hover { color: var(--rig-primary); }
+.image-ref { margin-top: 1rem; font-family: "Geist Mono", ui-monospace, monospace; font-size: 12px; color: var(--rig-primary); word-break: break-all; }
+.hero-row { display: flex; gap: 1.25rem; align-items: flex-start; }
+.hero-meta { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.5rem; }
+.two-col { display: grid; gap: 1.25rem; }
+.site-footer {
+  margin-top: 3rem;
+  padding-top: 1.5rem;
+  border-top: 1px solid var(--surface-divider);
+  color: var(--text-muted);
+  font-size: 0.875rem;
+}
+@media (min-width: 768px) { .two-col { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 700px) {
+  .stats-row { grid-template-columns: 1fr; }
+  .hero-row { flex-direction: column; }
+}
+.table-wrap { overflow-x: auto; }
+.crumbs { margin: 0 0 1.5rem; }
+.crumbs ol {
+  display: flex; flex-wrap: wrap; gap: 0.35rem 0.5rem;
+  margin: 0; padding: 0; list-style: none;
+  font-size: 0.875rem; color: var(--text-muted);
+}
+.crumbs li { display: flex; align-items: center; gap: 0.5rem; }
+.crumbs li:not(:last-child)::after { content: "/"; color: var(--surface-border); }
+.crumbs a { color: var(--rig-primary); font-weight: 600; }
+.crumbs a:hover { text-decoration: underline; }
+.crumbs [aria-current="page"] { color: var(--text); font-weight: 600; }
+.install { margin: 0 0 2.25rem; }
+.install-card {
+  padding: 1.5rem 1.75rem;
+  border-radius: 1.15rem;
+  border: 1px solid color-mix(in srgb, var(--rig-primary) 35%, var(--surface-border));
+  background: color-mix(in srgb, var(--rig-primary) 7%, var(--surface));
+  box-shadow: 0 12px 40px color-mix(in srgb, var(--rig-primary) 12%, transparent);
+}
+.install-label {
+  margin: 1.1rem 0 0.4rem;
+  font-size: 0.7rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  font-weight: 700;
+  color: var(--rig-primary);
+}
+.install-label:first-child { margin-top: 0; }
+.install pre {
+  font-size: 0.95rem;
+  border-color: color-mix(in srgb, var(--rig-primary) 25%, var(--surface-border));
+}
+.ver-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.ver-table th {
+  text-align: left;
+  font-size: 0.7rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 0.5rem 0.75rem 0.5rem 0;
+  border-bottom: 1px solid var(--surface-divider);
+}
+.ver-table td {
+  padding: 0.75rem 0.75rem 0.75rem 0;
+  border-bottom: 1px solid var(--surface-divider);
+  vertical-align: middle;
+}
+.ver-table a { color: var(--rig-primary); font-weight: 700; }
+.ver-table a:hover { text-decoration: underline; }
+.ver-table .muted { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.ver-table code { color: var(--text); font-size: 0.85em; }
+.layer-list { display: grid; gap: 1.25rem; }
+.layer-panel {
+  padding: 1.35rem 1.5rem;
+  border-radius: 1rem;
+  border: 1px solid var(--surface-border);
+  background: var(--surface);
+}
+.layer-head {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem;
+  margin-bottom: 0.45rem;
+}
+.layer-panel h3 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+}
+.layer-panel h3 a { color: var(--rig-primary); }
+.layer-panel h3 a:hover { text-decoration: underline; }
+.layer-desc { margin: 0 0 0.85rem; color: var(--text-muted); }
+.layer-group { margin: 0.9rem 0 0; }
+.layer-group h4 {
+  margin: 0 0 0.4rem;
+  font-size: 0.7rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--rig-primary);
+}
+.cmd-list { margin: 0; padding: 0; list-style: none; }
+.cmd-list li {
+  font-family: "Geist Mono", ui-monospace, monospace;
+  font-size: 0.8rem;
+  padding: 0.4rem 0;
+  border-bottom: 1px solid var(--surface-divider);
+  word-break: break-word;
+}
+.cmd-list .k { color: var(--rig-primary); font-weight: 600; margin-right: 0.55rem; }
+.identity { font-size: 0.85rem; color: var(--text-muted); }
+.identity dt { font-size: 0.7rem; letter-spacing: 0.12em; text-transform: uppercase; color: var(--rig-primary); margin: 0.85rem 0 0.25rem; font-weight: 600; }
+.identity dt:first-child { margin-top: 0; }
+.identity dd { margin: 0; }
+.identity code { color: var(--text); word-break: break-all; font-size: 0.8rem; }
+.hash-short { font-family: "Geist Mono", ui-monospace, monospace; font-size: 0.75rem; color: var(--text-muted); }
+.desc-empty { color: var(--text-muted); font-style: italic; }
+"####;
+
+const REPO_HOME: &str = "../../index.html";
+
+/// Port of `Bun.escapeHTML`.
+pub fn escape_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn esc(value: &str) -> String {
+    escape_html(value)
+}
+
+fn page(title: &str, body: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"en\" data-vk-theme=\"dark\">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n  <title>{title}</title>\n  <link rel=\"preconnect\" href=\"https://fonts.googleapis.com\" />\n  <link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin />\n  <link href=\"https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Geist+Mono:wght@400..600&display=swap\" rel=\"stylesheet\" />\n  <link rel=\"stylesheet\" href=\"https://ui.slopkit.dev/slopkit-ui.css\" />\n  <script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"https://ui.slopkit.dev/\"}}}}</script>\n  <style>{CSS}</style>\n</head>\n<body>\n  <div class=\"page-shell\">{body}</div>\n  <script type=\"module\">import '@slopkit/vk-all.js';</script>\n</body>\n</html>\n",
+        title = esc(title),
+    )
+}
+
+fn site_header(tagline: &str, home_href: Option<&str>) -> String {
+    let inner = format!(
+        "{SK_MARK}\n      <div class=\"brand-text\">\n        <h1 class=\"logo-text\">SlopKit</h1>\n        <p class=\"logo-tagline\">{}</p>\n      </div>",
+        esc(tagline)
+    );
+    let brand = match home_href {
+        Some(href) => format!("<a class=\"brand\" href=\"{}\">{inner}</a>", esc(href)),
+        None => format!("<div class=\"brand\">{inner}</div>"),
+    };
+    format!("<header class=\"site-header\">{brand}</header>")
+}
+
+fn format_day(iso: &str) -> String {
+    if iso.len() >= 10
+        && iso.as_bytes().get(4) == Some(&b'-')
+        && iso.as_bytes().get(7) == Some(&b'-')
+    {
+        iso[..10].to_string()
+    } else {
+        iso.to_string()
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn format_grouped(value: u64) -> String {
+    let raw = value.to_string();
+    let mut out = String::new();
+    for (i, ch) in raw.chars().enumerate() {
+        if i > 0 && (raw.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn short_hash(hash: Option<&str>) -> String {
+    match hash {
+        None | Some("") => String::new(),
+        Some(hash) if hash.len() > 18 => format!("{}…", &hash[..18]),
+        Some(hash) => hash.to_string(),
+    }
+}
+
+fn chips(items: &[String], href_of: impl Fn(&str) -> Option<String>) -> String {
+    if items.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<ul class=\"chip-list\">");
+    for item in items {
+        match href_of(item) {
+            Some(href) => {
+                let _ = write!(
+                    out,
+                    "<li><a class=\"chip\" href=\"{}\">{}</a></li>",
+                    esc(&href),
+                    esc(item)
+                );
+            }
+            None => {
+                let _ = write!(out, "<li><span class=\"chip\">{}</span></li>", esc(item));
+            }
+        }
+    }
+    out.push_str("</ul>");
+    out
+}
+
+fn group(title: &str, inner: &str) -> String {
+    if inner.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<div class=\"layer-group\"><h4>{}</h4>{inner}</div>",
+        esc(title)
+    )
+}
+
+fn skill_chip(skill: &CardSkill) -> String {
+    let label = match skill.rev.as_deref() {
+        Some(rev) => format!("{}@{}", skill.name, rev.chars().take(7).collect::<String>()),
+        None => skill.name.clone(),
+    };
+    match skill.url.as_deref() {
+        Some(url) => format!(
+            "<li><a class=\"chip\" href=\"{}\">{}</a></li>",
+            esc(url),
+            esc(&label)
+        ),
+        None => format!("<li><span class=\"chip\">{}</span></li>", esc(&label)),
+    }
+}
+
+fn render_skills(skills: Option<&[CardSkill]>) -> String {
+    let Some(skills) = skills.filter(|skills| !skills.is_empty()) else {
+        return String::new();
+    };
+    let mut out = String::from("<ul class=\"chip-list\">");
+    for skill in skills {
+        out.push_str(&skill_chip(skill));
+    }
+    out.push_str("</ul>");
+    out
+}
+
+fn cmd_rows(rows: &[(String, String)]) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("<ul class=\"cmd-list\">");
+    for (key, value) in rows {
+        let _ = write!(
+            out,
+            "<li><span class=\"k\">{}</span><span>{}</span></li>",
+            esc(key),
+            esc(value)
+        );
+    }
+    out.push_str("</ul>");
+    out
+}
+
+fn secrets_table(secrets: Option<&[CardSecret]>) -> String {
+    let Some(secrets) = secrets.filter(|secrets| !secrets.is_empty()) else {
+        return String::new();
+    };
+    let mut rows = String::new();
+    for secret in secrets {
+        let badge = if secret.required {
+            "<vk-badge variant=\"soft\">required</vk-badge>"
+        } else {
+            "<vk-badge variant=\"outline\">optional</vk-badge>"
+        };
+        let description = match secret.description.as_deref() {
+            Some(description) => esc(description),
+            None => "<span class=\"muted\">—</span>".to_string(),
+        };
+        let _ = write!(
+            rows,
+            "<tr>\n        <td><code>{}</code></td>\n        <td>{badge}</td>\n        <td>{description}</td>\n      </tr>",
+            esc(&secret.name)
+        );
+    }
+    format!(
+        "<div class=\"table-wrap\">\n    <table class=\"ver-table\">\n      <thead>\n        <tr><th>Name</th><th>Required</th><th>Description</th></tr>\n      </thead>\n      <tbody>{rows}</tbody>\n    </table>\n  </div>"
+    )
+}
+
+fn render_layer_panel(layer: &CardLayerRef, kind_dir: &str) -> String {
+    let hooks: Vec<(String, String)> = layer
+        .hooks
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| (h.id, h.command))
+        .collect();
+    let mcp: Vec<(String, String)> = layer
+        .mcp
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let value = if m.description.is_empty() {
+                m.command
+            } else {
+                m.description
+            };
+            (m.name, value)
+        })
+        .collect();
+    let mut model_chips: Vec<String> = Vec::new();
+    if let Some(models) = &layer.models {
+        if let Some(default) = &models.default {
+            model_chips.push(format!("default {default}"));
+        }
+        for provider in &models.providers {
+            if provider.models.is_empty() {
+                model_chips.push(provider.name.clone());
+            } else {
+                for name in &provider.models {
+                    model_chips.push(format!("{}: {name}", provider.name));
+                }
+            }
+        }
+    }
+    let sandbox_items = layer
+        .sandbox
+        .as_ref()
+        .map(|sandbox| {
+            let mut items: Vec<String> = sandbox
+                .network_allow
+                .iter()
+                .map(|d| format!("net {d}"))
+                .collect();
+            items.extend(sandbox.write_allow.iter().map(|p| format!("write {p}")));
+            items
+        })
+        .unwrap_or_default();
+
+    format!(
+        "<article class=\"layer-panel\" id=\"{kind_dir}-{name}\">\n    <div class=\"layer-head\">\n      <h3><a href=\"{card_url}\">{name}</a></h3>\n      <vk-badge variant=\"outline\">@{tag}</vk-badge>\n      {hash}\n    </div>\n    <p class=\"layer-desc\">{desc}</p>\n    {skills}\n    {secrets}\n    {hooks}\n    {packages}\n    {mcp}\n    {scripts}\n    {files}\n    {models}\n    {sandbox}\n    {depends}\n  </article>",
+        name = esc(&layer.name),
+        card_url = esc(&layer.card_url),
+        tag = esc(&layer.tag),
+        hash = match short_hash(layer.nar_hash.as_deref()) {
+            empty if empty.is_empty() => String::new(),
+            short => format!("<span class=\"hash-short\">{}</span>", esc(&short)),
+        },
+        desc = match layer.description.as_deref().filter(|d| !d.is_empty()) {
+            Some(description) => esc(description),
+            None => "No description.".to_string(),
+        },
+        skills = group("Skills", &render_skills(layer.skills.as_deref())),
+        secrets = group("Secrets", &secrets_table(layer.secrets.as_deref())),
+        hooks = group("Hooks", &cmd_rows(&hooks)),
+        packages = group(
+            "Packages",
+            &chips(&layer.packages.clone().unwrap_or_default(), |_| None)
+        ),
+        mcp = group("MCP", &cmd_rows(&mcp)),
+        scripts = group(
+            "Scripts",
+            &chips(&layer.scripts.clone().unwrap_or_default(), |_| None)
+        ),
+        files = group(
+            "Files",
+            &chips(&layer.files.clone().unwrap_or_default(), |_| None)
+        ),
+        models = group("Models", &chips(&model_chips, |_| None)),
+        sandbox = group("Sandbox", &chips(&sandbox_items, |_| None)),
+        depends = group(
+            "Depends",
+            &chips(&layer.depends.clone().unwrap_or_default(), |_| None)
+        ),
+    )
+}
+
+fn breadcrumbs(card: &ArtifactCard) -> String {
+    let kind_dir = if card.kind == crate::core::image_ref::ImageKind::Agent {
+        "agents"
+    } else {
+        "layers"
+    };
+    let current = format!("{}@{}", card.name, card.tag);
+    format!(
+        "<nav class=\"crumbs\" aria-label=\"Breadcrumb\">\n    <ol>\n      <li><a href=\"{REPO_HOME}\">Repo</a></li>\n      <li><a href=\"{REPO_HOME}#{kind_dir}\">{kind_dir}</a></li>\n      <li aria-current=\"page\">{}</li>\n    </ol>\n  </nav>",
+        esc(&current)
+    )
+}
+
+fn install_hero(card: &ArtifactCard) -> String {
+    let commands: Vec<CardRunCommand> = match &card.run_commands {
+        Some(commands) if !commands.is_empty() => commands.clone(),
+        _ => run_commands_for(card.kind, &card.name, &card.image),
+    };
+    let mut blocks = String::new();
+    for command in &commands {
+        let _ = write!(
+            blocks,
+            "<p class=\"install-label\">{}</p><pre>{}</pre>",
+            esc(&command.label),
+            esc(&command.command)
+        );
+    }
+    format!(
+        "<section class=\"install\" id=\"install\">\n    <p class=\"section-label\">Pull and run</p>\n    <div class=\"install-card\">{blocks}</div>\n  </section>"
+    )
+}
+
+fn version_table(card: &ArtifactCard) -> String {
+    if card.versions.is_empty() {
+        return "<p class=\"hero-lede\">No published versions yet.</p>".to_string();
+    }
+    let mut rows = String::new();
+    for version in &card.versions {
+        let href = website_url(&ImageRef {
+            repo: card.repo.clone(),
+            kind: card.kind,
+            name: card.name.clone(),
+            tag: version.tag.clone(),
+        });
+        let current = if version.tag == card.tag {
+            " <vk-badge variant=\"soft\">this</vk-badge>"
+        } else {
+            ""
+        };
+        let _ = write!(
+            rows,
+            "<tr>\n        <td><a href=\"{}\">{}</a>{current}</td>\n        <td class=\"muted\"><time datetime=\"{}\">{}</time></td>\n        <td class=\"muted\">{}</td>\n        <td class=\"muted\">{}</td>\n      </tr>",
+            esc(&href),
+            esc(&version.tag),
+            esc(&version.published_at),
+            esc(&format_day(&version.published_at)),
+            esc(&format_bytes(version.size_bytes)),
+            format_grouped(version.pulls),
+        );
+    }
+    format!(
+        "<div class=\"table-wrap\">\n    <table class=\"ver-table\">\n      <thead>\n        <tr><th>Tag</th><th>Published</th><th>Size</th><th>Pulls</th></tr>\n      </thead>\n      <tbody>{rows}</tbody>\n    </table>\n  </div>"
+    )
+}
+
+fn self_layer(card: &ArtifactCard) -> CardLayerRef {
+    let skills = match &card.skill_details {
+        Some(skills) => skills.clone(),
+        None => card
+            .skills
+            .iter()
+            .map(|name| CardSkill {
+                name: name.clone(),
+                ..CardSkill::default()
+            })
+            .collect(),
+    };
+    CardLayerRef {
+        name: card.name.clone(),
+        tag: card.tag.clone(),
+        image: card.image.clone(),
+        card_url: card.image.clone(),
+        store_path: card.store_path.clone(),
+        size_bytes: None,
+        nar_hash: card.nar_hash.clone().or(Some(String::new())),
+        description: Some(card.description.clone()),
+        depends: Some(card.depends.clone()),
+        packages: card.packages.clone(),
+        scripts: card.scripts.clone(),
+        skills: Some(skills),
+        models: card.models_info.clone(),
+        mcp: card.mcp_servers.clone(),
+        secrets: Some(card.secrets.clone()),
+        hooks: card.hooks.clone(),
+        files: card.files.clone(),
+        sandbox: card.sandbox_rules.clone(),
+    }
+}
+
+/// Port of `renderArtifactCard`.
+pub fn render_artifact_card(card: &ArtifactCard) -> String {
+    let kind_dir = if card.kind == crate::core::image_ref::ImageKind::Agent {
+        "agents"
+    } else {
+        "layers"
+    };
+    let layer_panels: String = card
+        .layers
+        .iter()
+        .map(|layer| render_layer_panel(layer, kind_dir))
+        .collect();
+    let harnesses: String = card
+        .harnesses
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| format!("<vk-badge variant=\"outline\">{}</vk-badge>", esc(&h)))
+        .collect();
+    let description = if card.description.trim().is_empty() {
+        format!(
+            "<span class=\"desc-empty\">No description published for this {}.</span>",
+            card.kind.as_str()
+        )
+    } else {
+        esc(&card.description)
+    };
+    let contents_panel = if card.kind == crate::core::image_ref::ImageKind::Layer {
+        render_layer_panel(&self_layer(card), "contents")
+    } else {
+        String::new()
+    };
+
+    let layers_section_body = if card.kind == crate::core::image_ref::ImageKind::Agent {
+        if layer_panels.is_empty() {
+            "<p class='hero-lede'>No composed layers.</p>".to_string()
+        } else {
+            layer_panels.clone()
+        }
+    } else {
+        contents_panel
+    };
+    let depends_section = if card.kind == crate::core::image_ref::ImageKind::Layer
+        && !card.layers.is_empty()
+    {
+        format!(
+            "<section class=\"section\" id=\"depends\">\n        <p class=\"section-label\">Depends</p>\n        <div class=\"layer-list\">{layer_panels}</div>\n      </section>"
+        )
+    } else {
+        String::new()
+    };
+    let cache_dd = match &card.cache_url {
+        Some(cache) => format!("<dt>Cache</dt><dd><code>{}</code></dd>", esc(cache)),
+        None => String::new(),
+    };
+    let layers_title = if card.kind == crate::core::image_ref::ImageKind::Agent {
+        "Layers"
+    } else {
+        "This layer"
+    };
+    let layers_id = if card.kind == crate::core::image_ref::ImageKind::Agent {
+        "layers"
+    } else {
+        "contents"
+    };
+
+    let body = format!(
+        "\n    {header}\n    <main>\n      {crumbs}\n      <section class=\"hero\">\n        <div class=\"hero-row\">\n          <img class=\"avatar lg\" src=\"{avatar}\" alt=\"\" />\n          <div>\n            <div class=\"hero-meta\">\n              <vk-badge variant=\"soft\">{kind}</vk-badge>\n              <vk-badge variant=\"outline\">{tag}</vk-badge>\n              {harnesses}\n              {default_model}\n            </div>\n            <h2 class=\"hero-title\">{name}</h2>\n            <p class=\"hero-lede\">{description}</p>\n            <div class=\"image-ref\">{image}</div>\n          </div>\n        </div>\n      </section>\n      {install}\n      <div class=\"stats-row\">\n        <vk-stat title=\"Pulls (est.)\" value=\"{pulls}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Closure MiB\" value=\"{size_mib}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Versions\" value=\"{versions}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Published\" value=\"{published}\" variant=\"outlined\"></vk-stat>\n      </div>\n      <section class=\"section\" id=\"versions\">\n        <p class=\"section-label\">Published versions</p>\n        {version_table}\n      </section>\n      <section class=\"section\" id=\"{layers_id}\">\n        <p class=\"section-label\">{layers_title}</p>\n        <div class=\"layer-list\">{layers_body}</div>\n      </section>\n      {depends_section}\n      <section class=\"section\" id=\"identity\">\n        <p class=\"section-label\">Identity</p>\n        <vk-card variant=\"outlined\">\n          <dl class=\"identity\">\n            <dt>Image</dt><dd><code>{image}</code></dd>\n            {cache_dd}\n            <dt>Published</dt><dd><time datetime=\"{published_raw}\">{published}</time></dd>\n          </dl>\n        </vk-card>\n      </section>\n    </main>\n    <footer class=\"site-footer\">SlopKit Rig · lime · build, push, run</footer>",
+        header = site_header(&format!("Rig · {}", card.kind.as_str()), Some(REPO_HOME)),
+        crumbs = breadcrumbs(card),
+        avatar = esc(&card.avatar_url),
+        kind = esc(card.kind.as_str()),
+        tag = esc(&card.tag),
+        harnesses = harnesses,
+        default_model = match &card.default_model {
+            Some(model) => format!("<vk-badge variant=\"outline\">{}</vk-badge>", esc(model)),
+            None => String::new(),
+        },
+        name = esc(&card.name),
+        description = description,
+        image = esc(&card.image),
+        install = install_hero(card),
+        pulls = format_grouped(card.pulls),
+        size_mib = card.size_mib,
+        versions = card.versions.len(),
+        published = esc(&format_day(&card.published_at)),
+        published_raw = esc(&card.published_at),
+        version_table = version_table(card),
+        layers_id = layers_id,
+        layers_title = layers_title,
+        layers_body = layers_section_body,
+        depends_section = depends_section,
+        cache_dd = cache_dd,
+    );
+    page(&format!("{} · SlopKit Rig", card.name), &body)
+}
+
+fn catalog_row(entry: &RepoCatalogEntry) -> String {
+    let kind_dir = if entry.kind == crate::core::image_ref::ImageKind::Agent {
+        "agents"
+    } else {
+        "layers"
+    };
+    let href = format!("{kind_dir}/{}@{}", entry.name, entry.latest);
+    let published = entry
+        .versions
+        .first()
+        .map(|version| format_day(&version.published_at))
+        .unwrap_or_default();
+    let related = if entry.kind == crate::core::image_ref::ImageKind::Agent {
+        entry.compose.clone().unwrap_or_default()
+    } else {
+        entry.depends.clone().unwrap_or_default()
+    };
+    let packages_all = entry.packages.clone().unwrap_or_default();
+    let packages: Vec<String> = packages_all.iter().take(6).cloned().collect();
+    let overflow = packages_all.len().saturating_sub(packages.len());
+    let mut chip_items = related;
+    chip_items.extend(packages);
+    if overflow > 0 {
+        chip_items.push(format!("+{overflow}"));
+    }
+    let description = if entry.description.is_empty() {
+        "<span class=\"desc-empty\">No description.</span>".to_string()
+    } else {
+        esc(&entry.description)
+    };
+    let published_span = if published.is_empty() {
+        String::new()
+    } else {
+        format!("<span>Published {}</span>", esc(&published))
+    };
+    let skills = entry.skills.clone().unwrap_or_default();
+    let mcp = entry.mcp.clone().unwrap_or_default();
+    let skills_span = if skills.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<span>{} skill{}</span>",
+            skills.len(),
+            if skills.len() == 1 { "" } else { "s" }
+        )
+    };
+    let mcp_span = if mcp.is_empty() {
+        String::new()
+    } else {
+        format!("<span>{} MCP</span>", mcp.len())
+    };
+    let versions = entry.versions.len();
+    format!(
+        "<a class=\"catalog-row\" href=\"{href}\">\n    <img class=\"avatar\" src=\"{avatar}\" alt=\"\" />\n    <div class=\"catalog-row-body\">\n      <h3>{name}</h3>\n      <p class=\"catalog-lede\">{description}</p>\n      <div class=\"catalog-meta\">\n        {published_span}\n        <span>{size}</span>\n        <span>{pulls} pulls</span>\n        <span>{versions} version{version_s}</span>\n        {skills_span}\n        {mcp_span}\n      </div>\n      {chips}\n    </div>\n    <div class=\"catalog-aside\">\n      <vk-badge variant=\"soft\">{kind}</vk-badge>\n      <vk-badge variant=\"outline\">{latest}</vk-badge>\n    </div>\n  </a>",
+        href = esc(&href),
+        avatar = esc(&entry.avatar_url),
+        name = esc(&entry.name),
+        description = description,
+        published_span = published_span,
+        size = esc(&format_bytes(entry.size_bytes)),
+        pulls = format_grouped(entry.pulls),
+        versions = versions,
+        version_s = if versions == 1 { "" } else { "s" },
+        skills_span = skills_span,
+        mcp_span = mcp_span,
+        chips = chips(&chip_items, |_| None),
+        kind = esc(entry.kind.as_str()),
+        latest = esc(&entry.latest),
+    )
+}
+
+/// Port of `renderRepoHome`.
+pub fn render_repo_home(catalog: &RepoCatalog) -> String {
+    let agent_rows: String = catalog.agents.iter().map(catalog_row).collect();
+    let layer_rows: String = catalog.layers.iter().map(catalog_row).collect();
+    let all = catalog.agents.iter().chain(catalog.layers.iter());
+    let total_pulls: u64 = all.clone().map(|entry| entry.pulls).sum();
+    let total_bytes: u64 = all.map(|entry| entry.size_bytes).sum();
+    let empty = |kind: &str| format!("<p class=\"catalog-lede\">No {kind} published yet.</p>");
+    let size_mib = format!("{:.0}", total_bytes as f64 / (1024.0 * 1024.0));
+
+    let body = format!(
+        "\n    {header}\n    <main>\n      <div class=\"stats-row\">\n        <vk-stat title=\"Pulls (est.)\" value=\"{total_pulls}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Size MiB\" value=\"{size_mib}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Agents\" value=\"{agents}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Layers\" value=\"{layers}\" variant=\"outlined\"></vk-stat>\n      </div>\n      <section class=\"section\" id=\"agents\">\n        <p class=\"section-label\">Agents</p>\n        <div class=\"catalog-list\">{agent_rows}</div>\n      </section>\n      <section class=\"section\" id=\"layers\">\n        <p class=\"section-label\">Layers</p>\n        <div class=\"catalog-list\">{layer_rows}</div>\n      </section>\n      <section class=\"section\">\n        <p class=\"section-label\">Pull</p>\n        <pre>rig pull {repo}/agents/&lt;name&gt;@latest\nrig pull {repo}/layers/&lt;name&gt;@latest</pre>\n      </section>\n    </main>\n    <footer class=\"site-footer\">SlopKit Rig · lime · build, push, run</footer>",
+        header = site_header("Rig", None),
+        total_pulls = format_grouped(total_pulls),
+        size_mib = size_mib,
+        agents = catalog.agents.len(),
+        layers = catalog.layers.len(),
+        agent_rows = if agent_rows.is_empty() {
+            empty("agents")
+        } else {
+            agent_rows
+        },
+        layer_rows = if layer_rows.is_empty() {
+            empty("layers")
+        } else {
+            layer_rows
+        },
+        repo = esc(&catalog.repo),
+    );
+    page(&format!("SlopKit Rig · {}", catalog.repo), &body)
+}
+
+/// The `RIG_LIME` product color, exposed for callers that theme the family UI.
+pub const fn rig_lime() -> &'static str {
+    RIG_LIME
+}
+
+/// The deep `RIG_LIME` shade.
+pub const fn rig_lime_deep() -> &'static str {
+    RIG_LIME_DEEP
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::image_ref::ImageKind;
+
+    #[test]
+    fn escape_html_matches_bun_entities() {
+        assert_eq!(
+            escape_html("<a & \"b\" 'c'>"),
+            "&lt;a &amp; &quot;b&quot; &#39;c&#39;&gt;"
+        );
+    }
+
+    #[test]
+    fn format_day_slices_iso() {
+        assert_eq!(format_day("2026-10-02T00:00:00.000Z"), "2026-10-02");
+        assert_eq!(format_day("not-a-date"), "not-a-date");
+    }
+
+    #[test]
+    fn grouped_numbers_insert_commas() {
+        assert_eq!(format_grouped(7), "7");
+        assert_eq!(format_grouped(1_234), "1,234");
+        assert_eq!(format_grouped(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn card_renders_expected_markers() {
+        let card = ArtifactCard {
+            kind: ImageKind::Agent,
+            name: "devops".to_string(),
+            tag: "latest".to_string(),
+            image: "https://repo.slopkit.dev/agents/devops@latest".to_string(),
+            published_at: "2026-10-02T00:00:00.000Z".to_string(),
+            ..ArtifactCard::default()
+        };
+        let html = render_artifact_card(&card);
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("devops"));
+        assert!(html.contains("SlopKit Rig"));
+    }
+
+    #[test]
+    fn repo_home_renders_sections() {
+        let catalog = RepoCatalog {
+            repo: "https://repo.slopkit.dev".to_string(),
+            updated_at: "2026-10-02T00:00:00.000Z".to_string(),
+            agents: Vec::new(),
+            layers: Vec::new(),
+        };
+        let html = render_repo_home(&catalog);
+        assert!(html.contains("No agents published yet."));
+        assert!(html.contains("No layers published yet."));
+        assert!(html.contains("https://repo.slopkit.dev"));
+    }
+}
