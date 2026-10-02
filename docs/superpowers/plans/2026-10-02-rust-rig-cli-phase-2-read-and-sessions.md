@@ -18,7 +18,7 @@
 - **Rust stable, edition 2021. `main` stays synchronous**; `core::async_rt::block_on` is the only tokio entry. Attach/shell may use its own tokio runtime via `block_on`.
 - **No OpenSSL.** HTTP/WS TLS uses rustls only (`reqwest` and `tokio-tungstenite` rustls features).
 - **Nix is only reached by shelling out to `nix eval`** (`.#rig.catalog`, `.#rig.catalog.layers.<name>`, `.#rig.catalog.agents.<name>`); never parse `default.nix` or the workspace tree to extract module data in Rust.
-- **Nix source text is parsed with `rnix`** (`nix-community/rnix-parser`) — a real Nix lexer/parser. Do not hand-roll comment/string stripping or other Nix text munging. The only place we inspect Nix source is the `flake.nix` workspace marker (`rig.lib.workspace`), and that uses `rnix::tokenize`.
+- **All Nix source inspection/editing lives in `nix::source`, using `rnix`** (`nix-community/rnix-parser`), a real Nix lexer/parser. Never hand-roll comment/string stripping, regexes, or substring scans over Nix source anywhere. `nix::source` currently exposes `flake_uses_workspace_api` and `flake_output_kind`. When future plans implement `rig layer add` (which edits `flake.nix` inputs) or `rig push` source discovery, they must call `nix::source` — **do not port the TypeScript regex/`indexOf("{")` editing in `rig/src/lib/add-layer.ts` or the `\bagent\s*=` regex in `rig/src/lib/push-source.ts`.** Add rnix-based helpers (e.g. `declare_flake_input`) to this module instead.
 - **Read state contracts (spec §7):** `rigdb.sqlite` at `$RIG_DATA_DIR` (`Paths::data_dir()`), tables `images`/`units` with the existing schema; `runtimes.json`/`runtime.json` unchanged; env `RIG_ROOT|KIT_ROOT|AGENTFILE_ROOT`, `RIG_DATA_DIR|KIT_DATA_DIR`, `RIG_NIX_BIN`/`NIX`.
 - **Output:** global `--json` emits JSON; human output matches the TS shape; errors `error: …` exit 1; usage errors exit 2. `#![allow(dead_code)]` stays for now.
 - **WS wire contract (from `runtime/src/attach-resize.ts`, `runtime/src/attach.ts`):** resize frame = 5 bytes `0x1E, cols>>8, cols&0xff, rows>>8, rows&0xff`; shell ready marker `[rig-runtime] pty ready\r\n`; shell exit marker `[rig-runtime] shell exited`; attach ready `[rig-runtime] attach ready\r\n`.
@@ -34,8 +34,11 @@
 
 **Files:**
 - Modify: `rig-cli/Cargo.toml` (`rnix = "0.14"`)
+- Create: `rig-cli/src/nix/mod.rs` (`pub mod source;`)
+- Create: `rig-cli/src/nix/source.rs` (all Nix-source inspection; `rnix`)
 - Create: `rig-cli/src/core/root.rs`
 - Modify: `rig-cli/src/core/mod.rs`
+- Modify: `rig-cli/src/main.rs` (add `mod nix;`)
 - Test: inline `#[cfg(test)]`
 
 **Interfaces:**
@@ -266,7 +269,7 @@ mod tests {
 ### Task 3: Nix eval wrapper (`nix`)
 
 **Files:**
-- Create: `rig-cli/src/nix/mod.rs`
+- Modify: `rig-cli/src/nix/mod.rs` (add `pub mod bin; pub mod eval;`)
 - Create: `rig-cli/src/nix/bin.rs`
 - Create: `rig-cli/src/nix/eval.rs`
 - Modify: `rig-cli/src/main.rs` (add `mod nix;`)
