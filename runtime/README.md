@@ -53,7 +53,7 @@ bun run runtime
 | GET | `/v1/sessions/:id/shell/ws` | **WebSocket PTY** bash in the session root |
 | POST | `/v1/sessions/:id/acp` | ACP JSON-RPC (`initialize`, `session/new`, `session/prompt`, …) |
 
-`env` is an optional `Record<string, string>` passed to the session's stdio MCP processes only (not services or the harness). Roast uses it to inject `ROAST_MCP_URL` and `ROAST_MCP_TOKEN`. Agent secrets take precedence over a same-named `env` key, and session env takes precedence over a same-named static `mcp.json` value.
+`env` is an optional `Record<string, string>` passed to the session's stdio MCP processes only (not services or the harness). Roast uses it to inject `ROAST_MCP_URL` and `ROAST_MCP_TOKEN`. Session env takes precedence over a same-named agent secret and over a same-named static `mcp.json` value.
 
 ## rig client
 

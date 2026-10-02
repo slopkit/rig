@@ -83,7 +83,7 @@ describe("startNixRuntime env precedence", () => {
     else process.env.GITLAB_TOKEN = previousGitlabToken;
   });
 
-  test("agent secrets win over a same-named session env key", async () => {
+  test("session env wins over a same-named agent secret", async () => {
     let captured: Record<string, string> | undefined;
     const procSpy = spyOn(processes, "startSessionProcesses").mockImplementation(
       async (_session, opts) => {
@@ -108,7 +108,7 @@ describe("startNixRuntime env precedence", () => {
       svcSpy.mockRestore();
     }
 
-    expect(captured?.GITLAB_TOKEN).toBe("real-secret");
+    expect(captured?.GITLAB_TOKEN).toBe("client-token");
     expect(captured?.ROAST_MCP_TOKEN).toBe("tok");
   });
 });
