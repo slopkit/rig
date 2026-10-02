@@ -1,0 +1,293 @@
+# Rust `rig` CLI Rewrite — Design
+
+- **Date:** 2026-10-02
+- **Status:** Draft for review
+- **Worktree:** `.worktrees/rig-rust-rewrite` (branch `rig-rust-rewrite`, based on `main`)
+- **Supersedes:** the "`rig` (CLI) is Bun/TypeScript" parts of `AGENTS.md`
+
+## 1. Context
+
+`rig` is the SlopKit Rig CLI: authoring, pulling/publishing layers and agents,
+and talking to the runtime. Today it is ~10,500 lines of TypeScript across
+`rig/src/lib` plus a 1,355-line dispatcher in `rig/src/index.ts`, compiled with
+`bun build --compile` and shipped as four ~135 MiB binaries.
+
+The CLI imports the TypeScript runtime **in process** (`runtime/src/listen.ts`,
+`runtime/src/session-fs.ts`), uses `bun:sqlite`, `Bun.S3Client`, `wait-on`, the
+`@slopkit/analytics` npm package, and a separate native analytics-collector
+binary. None of that survives a move to a native Rust binary.
+
+The runtime is a **separate product** and stays TypeScript/Bun in this work.
+
+## 2. Goals and non-goals
+
+**Goals**
+
+- A single native Rust binary named `rig` that replaces the Bun CLI entirely
+  (the Bun CLI is deleted once parity is reached).
+- No Bun/Node prerequisite to run `rig`.
+- Better UX: a coherent command tree, consistent flags/output, smaller binary,
+  faster cold start.
+- Full feature parity with today's commands. Do **not** drop commands to make
+  the rewrite easier.
+- Keep the Nix composition engine as the single source of truth: Rust never
+  parses `default.nix` or reimplements layer/agent merge semantics.
+
+**Non-goals**
+
+- Rewriting the runtime in Rust. That is a future project; this design keeps the
+  seam so it can drop in later.
+- Preserving byte-compatible CLI output, flags, or on-disk CLI formats. There is
+  no compatibility contract.
+- Changing the Nix module system, materialize semantics, or the runtime HTTP
+  API.
+
+## 3. Decisions
+
+| # | Decision | Rationale |
+|---|----------|-----------|
+| D1 | Full replacement; Bun CLI removed at parity | No users to migrate; keep one implementation |
+| D2 | Runtime stays TypeScript; Rust never imports it | Separate product; avoids a second rewrite |
+| D3 | Local runtime is a standalone Bun-compiled binary that `rig runtime` pulls on demand | Removes `bun` on PATH for users; supervisor just execs a binary |
+| D4 | Single crate at `rig-cli/` (repo root), not a multi-crate workspace | User preference; split later only if a seam demands it |
+| D5 | Rust-only stack: tokio, clap, reqwest+rustls, tokio-tungstenite, rusqlite (bundled), rcgen | No OpenSSL; static-friendly; predictable TLS |
+| D6 | Linkage chosen per target by measured size and boot time (musl static candidate on Linux; macOS uses system libs) | Explicit size/boot UX goal |
+| D7 | Darwin artifacts cross-built from Linux with an Apple SDK (osxcross) | Keeps the current CI topology (Linux runners) |
+| D8 | Nix is reached only by shelling out (`nix eval` / `nix build`); JSON in/out | Inherited hard rule from `AGENTS.md` |
+| D9 | Kind-aware ops are noun-first; ref-addressed ops stay top-level and kind-agnostic | Refs do not reveal agent vs layer until the card is read |
+| D10 | No CLI-compat contract; runtime-consumed contracts stay unchanged | Runtime is a separate consumer of `rig.toml`, `secretspec.toml`, `rigdb.sqlite` |
+
+## 4. Command surface
+
+Rename/reorg rules: kind-aware operations live under a noun
+(`agent`, `layer`, `session`, `runtime`). Operations addressed by an opaque ref
+stay top-level and read the kind from the card. `agent/layer list` shows **both**
+the local catalog and the pulled store by default.
+
+```
+rig version | rig help [cmd] | rig completion <shell>
+
+# Authoring / catalog
+rig workspace new [dir]
+rig layer new <name>
+rig agent new <name>
+rig layer list [--catalog|--pulled] [--json]
+rig agent list [--catalog|--pulled] [--json]
+
+# Artifacts by ref (kind read from card)
+rig inspect <ref|path> [--json]
+rig pull <ref>
+rig publish <ref|path> [--system SYSTEM]         # single image → S3/repo
+rig publish --all <repo> [--tag TAG]…           # bulk catalog publish
+
+# Layer wiring / removal
+rig layer add <ref>
+rig layer remove <name|image> [--force] [--runtime URL]
+rig agent remove <name|image> [--force] [--runtime URL]
+
+# Build
+rig agent build <agent> [--harness opencode|claude] [--system SYSTEM]
+
+# Registry housekeeping
+rig repo remove <name|image> [--repo URL] [--dry-run]
+rig card serve [--port N]
+
+# Sessions
+rig session create --agent <ref> [--name N] [--backend nix|firecracker]
+                     [--prompt TEXT]
+                     [--workdir-host P | --workdir-clone U | --workdir-persistent N]
+                     [--workdir-ref R] [--runtime URL]
+rig session list|get|suspend|resume [<name|id>] [--runtime URL]
+rig attach <name|id> [--runtime URL]
+rig shell  <name|id> [--script 'cmd;…'] [--runtime URL] [--raw-secrets]
+
+# Runtime (local runtime is spawned/supervised)
+rig runtime start [--port N] [--foreground|-f]
+rig runtime restart | stop | status
+rig runtime login <url> [--name N] [--token T]
+rig runtime switch [name] | list
+
+# Misc
+rig secrets check <agent>
+rig config analytics [on|off]
+rig nuke --confirm
+rig update
+```
+
+**`list` semantics.** Default: render a `Catalog` section (from the workspace
+flake, via `nix eval`) and a `Pulled` section (from `rigdb.sqlite`). `--catalog`
+and `--pulled` narrow to one. Outside a workspace, the catalog section is
+omitted with a short note rather than erroring (the pulled section still works).
+JSON shape: `{ "catalog": [...], "pulled": [...] }`.
+
+**`publish` absorbs `push`.** `push`'s targets are folded in: an image ref
+publishes to its registry/S3, an explicit filesystem path publishes a
+filesystem registry, and a named registry resolves through `rig.toml`. `--all`
+keeps the single bulk-build path. There is no separate `push` verb.
+
+**Cross-cutting conventions.** Global `--json`; global
+`--color=auto|always|never` (default auto, TTY-detected); human text on TTY and
+plain text when piped; `-v/--verbose`, `-q/--quiet`. Errors print
+`error: <message>` plus optional `hint:` lines and exit 1; success exits 0.
+`--runtime` / `RIG_RUNTIME_URL` stays the runtime override.
+
+## 5. Architecture
+
+Single Cargo project at the repo root:
+
+```
+rig-cli/
+  Cargo.toml                 # binary crate named `rig`
+  build.rs                   # bake RUNTIME_VERSION (runtime/package.json) and build metadata
+  src/
+    main.rs                  # sync entry; dispatch; trivial cmds never start tokio
+    cli/                     # clap tree + thin per-command handlers (no business logic)
+    core/                    # AgentRef/LayerRef/ImageRef/ArtifactKind, XDG paths,
+                             #   config, RigError + context, Output model
+    nix/                     # nix eval/build/materialize shell-out (JSON only)
+    registry/                # catalog.json, pull/publish, NAR, S3/SigV4, card.json
+    runtime/                 # HTTP+WS client, rcgen dev certs, local supervisor
+    secrets/                 # secretspec
+    cards/                   # card HTML build/serve
+    analytics/               # telemetry HTTP (replaces @slopkit/analytics + collector)
+  tests/                     # integration tests
+```
+
+Boundaries are enforced by folder plus `pub(crate)` visibility; each folder
+exposes a small public API. A folder can later be promoted to its own crate
+without changing call sites.
+
+**Orchestration rule.** `rig-cli` holds no domain logic. `nix/` is the only
+place that runs Nix, and only through `nix eval` / `nix build` against
+`.#rig.catalog` / `.#agents-<name>` (per `AGENTS.md`). Materialize output stays a
+Nix derivation; Rust never `cp`s store paths with `std::fs`.
+
+**Error handling.** `RigError` (thiserror) in `core/` carries a context chain so
+the CLI can reproduce today's `error: …` + hint formatting. Command handlers
+return `Result`; `main` maps to an exit code.
+
+**Startup.** `main` parses args synchronously and only constructs the tokio
+runtime inside the commands that need async work. `version`, `help`,
+`completion`, and `config` must not pay tokio startup.
+
+## 6. Runtime integration
+
+The runtime stays TypeScript. Rust never imports it. `runtime/` in the crate:
+
+- **Supervisor.** `rig runtime start` (background or `--foreground`),
+  `restart`, `stop`, `status`. Reproduces: dev TLS cert generation, pid/log
+  files, `/healthz` polling, and recycling when `/healthz` `version` differs
+  from the CLI's baked `RUNTIME_VERSION`.
+- **Cert generation.** Port `scripts/gen-dev-certs.ts` to `rcgen`, writing to
+  the existing `$XDG_CONFIG_HOME/rig/certs` (`RIG_CONFIG_DIR` override honored).
+- **HTTP/WS client.** `reqwest` (rustls) for the control API; `tokio-tungstenite`
+  (rustls) for attach and shell PTY WebSockets; `crossterm` for raw terminal
+  mode and resize. Local self-signed certs are accepted only for localhost, as
+  today.
+- **Runtime binary acquisition (D3).** The CLI resolves `RUNTIME_VERSION`,
+  looks for a cached runtime at
+  `$XDG_CACHE_HOME/rig/runtime/<version>/rig-runtime-<os>-<arch>`, and otherwise
+  downloads it from the same release host `install.sh` uses, verifying a
+  checksum. Overrides: `RIG_RUNTIME_BIN` (explicit binary) and a dev fallback to
+  `bun run runtime/src/server.ts` in a checkout. The supervisor only ever execs
+  a `runtime` binary, so a future Rust runtime drops in unchanged.
+
+`rig runtime __listen` disappears; it existed only for in-process re-exec.
+
+## 7. Shared on-disk state
+
+No CLI-compat contract, but the runtime consumes several of these; keep them:
+
+- **Paths / env:** `$XDG_CONFIG_HOME/rig` (`RIG_CONFIG_DIR`), `certs/`,
+  `runtimes.json`, `runtime.json`, `runtime.pid`, `runtime.log`;
+  `$XDG_DATA_HOME/rig` (`RIG_DATA_DIR`) for `rigdb.sqlite` and `sessions/`;
+  `RIG_CACHE_DIR`. Keep `RIG_*`/`KIT_*` aliases where the runtime reads them.
+- **`rigdb.sqlite`:** open with `rusqlite`, set a `busy_timeout`, and read/write
+  only the CLI-owned `images` / `units` tables with the **existing schema**.
+  Leave the runtime-owned `sessions` table untouched.
+- **`rig.toml` / `secretspec.toml`:** unchanged formats (runtime and secretspec
+  consume them).
+
+## 8. Packaging and distribution
+
+- **Artifact names stay:** `rig-linux-x64`, `rig-linux-arm64`,
+  `rig-darwin-arm64`, `rig-darwin-x64`.
+- **New artifacts:** `rig-runtime-linux-x64|arm64`, `rig-runtime-darwin-arm64|x64`
+  (Bun `--compile` of `runtime/src/server.ts`). The runtime's transcript assets
+  must be embedded or shipped alongside.
+- **Removed artifacts:** `rig-analytics-collector-*` (telemetry is plain HTTP).
+- **Linkage (D6):** chosen per target by measuring stripped size and cold start.
+  Leading candidate is `x86_64/aarch64-unknown-linux-musl` static with rustls
+  and `webpki-roots`; macOS links system libraries. TLS roots: prefer native
+  certs where the target has them, fall back to `webpki-roots`. If musl static
+  wins, the NixOS FHS wrapper in `install.sh` can be dropped for Linux.
+- **CI:** replace the `bun --compile` CLI job with cargo cross-builds (Linux via
+  `cargo-zigbuild`; Darwin via `osxcross`), publish the runtime binaries, and
+  keep `install.sh` and the GitLab generic-package layout. `install.sh` keeps
+  its shape; the CLI no longer needs Bun, and nix-portable logic stays for
+  builds.
+- **Release profile:** `lto = "fat"`, `codegen-units = 1`, `strip`, and
+  `panic = "abort"`; `opt-level` chosen by measurement. Record size and
+  `hyperfine` boot numbers in the ADR.
+- **Smoke test:** update `scripts/test-rig-vms.sh` (QEMU, Ubuntu) for the Rust
+  binary; keep the existing guarantees.
+
+## 9. Testing
+
+- **Unit:** `core` (refs, config, paths, error formatting), `registry` (catalog
+  parse, ref handling), `runtime` (client, supervisor decision logic), `nix`
+  (argument construction).
+- **Integration:** a stub runtime over HTTP/WS (axum or wiremock) for
+  `session`/`attach`/`shell`; a fake S3 or SigV4 test vectors for publish;
+  temp-dir XDG homes for state.
+- **Nix:** existing flake `checks` remain and stay independent of the Rust tree;
+  `bun run test:nix` keeps passing. Add `cargo test` and `cargo clippy` to CI.
+- **TS tests:** port those that assert real behavior; retire those that tested
+  the Bun implementation.
+
+## 10. Migration phases
+
+Each phase lands at feature parity for its commands, with tests.
+
+0. **Scaffold:** `rig-cli/` crate, clap tree skeleton, `Output`/global flags,
+   `version`, `help`, `completion`; CI cross-builds the four CLI artifacts.
+1. **Runtime:** `rig runtime *`, supervisor, cert generation, runtime-binary
+   acquisition. Foundation for sessions.
+2. **Sessions:** `rig session *`, `attach`, `shell` (HTTP + WS PTY).
+3. **Registry read:** `pull`, `inspect`, `layer/agent list` (both sections),
+   `layer add`; rusqlite image index; catalog via `nix eval`.
+4. **Build/publish:** `agent build`, `publish`, `repo remove`, `card serve`;
+   `nix build` + NAR + S3/SigV4.
+5. **Remaining:** `workspace/layer/agent new`, `secrets check`, `config`,
+   `nuke`, `update`, analytics, completion.
+6. **Cutover:** packaging/CI/install.sh, new ADR, update `AGENTS.md`, delete
+   `rig/` and its Bun tests.
+
+## 11. Risks and open questions
+
+- **Darwin cross-compile (D7):** `osxcross` needs an Apple SDK provisioned in
+  CI. Decide the exact image/toolchain during planning; this is the top
+  packaging risk.
+- **Standalone runtime binary:** verify Bun `--compile` embeds the transcript web
+  assets and that dev certs / data paths behave outside the container.
+- **`secretspec` crate:** confirm the Rust crate's version and API match the npm
+  `secretspec@0.20.0` behavior; otherwise shell out to the binary.
+- **`rigdb.sqlite` concurrency:** confirm `rusqlite` and `bun:sqlite` coexist
+  under `busy_timeout` and WAL/journal settings.
+- **Size:** `rusqlite` bundled + rustls + tokio + reqwest + clap may need feature
+  trimming to hit the size goal; measure early (phase 0).
+- **Analytics schema:** the event catalog lives in the `rig-analytics` repo;
+  Rust must emit the same events/metrics that the collector dropped.
+- **Card HTML:** porting `card-html.ts` (697 lines) — pick a template engine
+  (e.g. minijinja/askama) and keep the produced pages equivalent.
+- **DNS/CA on musl:** confirm name resolution and trust roots for the static
+  Linux build before committing to musl.
+
+## 12. Documentation impact
+
+- New ADR: `docs/adr/2026-10-02-rust-rig-cli-adr.md` (Rust CLI, Bun removed,
+  runtime spawn/download model, linkage by measurement, Darwin via osxcross).
+- Update `AGENTS.md`: three-projects table says `rig` is Rust; remove/replace the
+  "Thin CLI — TypeScript" wording; update the Bun-compile/install.sh learned
+  preferences; keep the runtime version-bump rule
+  (`runtime/package.json` → `/healthz`).
