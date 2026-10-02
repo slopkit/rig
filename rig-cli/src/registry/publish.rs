@@ -328,13 +328,13 @@ pub fn same_published_store(
     true
 }
 
-struct AvatarFile {
-    bytes: Vec<u8>,
-    content_type: &'static str,
-    file: &'static str,
+pub(crate) struct AvatarFile {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) content_type: &'static str,
+    pub(crate) file: &'static str,
 }
 
-fn avatar_file(root: &Path, name: &str) -> AvatarFile {
+pub(crate) fn avatar_file(root: &Path, name: &str) -> AvatarFile {
     let png = root
         .join("assets")
         .join("avatars")
