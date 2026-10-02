@@ -85,7 +85,7 @@ pub struct CreateSession {
 }
 
 /// `attachInfo` / `shellInfo` response.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachInfo {
     #[serde(default)]

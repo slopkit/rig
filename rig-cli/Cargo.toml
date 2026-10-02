@@ -23,6 +23,10 @@ sha2 = "0.10"
 hex = "0.4"
 rnix = "0.14"
 toml = "0.8"
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+signal-hook = "0.3"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 

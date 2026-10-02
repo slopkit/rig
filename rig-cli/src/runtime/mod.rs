@@ -1,3 +1,4 @@
+pub mod attach;
 pub mod binary;
 pub mod book;
 pub mod certs;
