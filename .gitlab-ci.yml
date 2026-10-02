@@ -213,9 +213,9 @@ build-rig-cli:
         export PATH="$HOME/.cargo/bin:$PATH"
         if ! command -v rustup >/dev/null 2>&1; then
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --profile minimal
+            | sh -s -- -y --default-toolchain stable --profile default
         fi
-        rustup toolchain install stable --profile minimal
+        rustup toolchain install stable --profile default
       fi
       cargo --version
       rustc --version
