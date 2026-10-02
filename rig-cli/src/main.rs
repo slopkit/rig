@@ -5,6 +5,7 @@
 mod cli;
 mod core;
 mod nix;
+mod registry;
 mod runtime;
 
 fn main() {
