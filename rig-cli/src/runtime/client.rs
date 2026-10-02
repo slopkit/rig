@@ -35,6 +35,10 @@ impl RuntimeClient {
         format!("{}{}", self.endpoint.base_url.trim_end_matches('/'), path)
     }
 
+    pub fn base_url(&self) -> String {
+        self.endpoint.base_url.clone()
+    }
+
     pub async fn healthz(&self) -> Result<Health, RigError> {
         let response = self
             .http

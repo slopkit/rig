@@ -5,10 +5,13 @@ use crate::core::async_rt::block_on;
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
+use crate::core::root::resolve_root;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::{is_local_url, resolve};
-use crate::runtime::session::RuntimeSession;
+use crate::runtime::session::{CreateSession, RuntimeSession, WorkdirSpec};
 use crate::runtime::supervisor;
+use crate::session::agent::{resolve_session_agent, SessionSource};
+use crate::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
 
 /// Apply a `--runtime URL` flag by overriding the env the endpoint resolver reads.
 pub fn apply_runtime_flag(url: Option<&str>) {
@@ -71,11 +74,192 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
             action(out, target, runtime.as_deref(), "suspend")
         }
         SessionCmd::Resume { target, runtime } => action(out, target, runtime.as_deref(), "resume"),
-        SessionCmd::Create { .. } => {
-            out.error(&RigError::new("session create is not implemented yet"));
-            1
+        SessionCmd::Create {
+            agent,
+            name,
+            backend,
+            prompt,
+            workdir_host,
+            workdir_clone,
+            workdir_persistent,
+            workdir_ref,
+            runtime,
+        } => create(
+            out,
+            CreateArgs {
+                agent,
+                name: name.as_deref(),
+                backend: backend.as_deref(),
+                prompt: prompt.as_deref(),
+                workdir_host: workdir_host.as_deref(),
+                workdir_clone: workdir_clone.as_deref(),
+                workdir_persistent: workdir_persistent.as_deref(),
+                workdir_ref: workdir_ref.as_deref(),
+                runtime: runtime.as_deref(),
+            },
+        ),
+    }
+}
+
+struct CreateArgs<'a> {
+    agent: &'a str,
+    name: Option<&'a str>,
+    backend: Option<&'a str>,
+    prompt: Option<&'a str>,
+    workdir_host: Option<&'a str>,
+    workdir_clone: Option<&'a str>,
+    workdir_persistent: Option<&'a str>,
+    workdir_ref: Option<&'a str>,
+    runtime: Option<&'a str>,
+}
+
+fn workdir_for(args: &CreateArgs) -> Result<Option<WorkdirSpec>, RigError> {
+    let selected = [
+        args.workdir_host.is_some(),
+        args.workdir_clone.is_some(),
+        args.workdir_persistent.is_some(),
+    ]
+    .into_iter()
+    .filter(|set| *set)
+    .count();
+    if selected > 1 {
+        return Err(RigError::new(
+            "session create accepts exactly one of --workdir-host, --workdir-clone, or --workdir-persistent",
+        ));
+    }
+    if args.workdir_ref.is_some() && args.workdir_clone.is_none() {
+        return Err(RigError::new("--workdir-ref requires --workdir-clone"));
+    }
+    Ok(
+        match (
+            args.workdir_host,
+            args.workdir_clone,
+            args.workdir_persistent,
+        ) {
+            (Some(path), _, _) => Some(WorkdirSpec::Host {
+                path: path.to_string(),
+            }),
+            (_, Some(url), _) => Some(WorkdirSpec::Clone {
+                url: url.to_string(),
+                r#ref: args.workdir_ref.map(str::to_string),
+            }),
+            (_, _, Some(name)) => Some(WorkdirSpec::Persistent {
+                name: name.to_string(),
+            }),
+            _ => None,
+        },
+    )
+}
+
+fn create(out: &Output, args: CreateArgs) -> i32 {
+    let workdir = match workdir_for(&args) {
+        Ok(workdir) => workdir,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+
+    let client = match client(out, args.runtime) {
+        Ok(client) => client,
+        Err(code) => return code,
+    };
+    let paths = Paths::from_env();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let root = resolve_root(&cwd);
+
+    let resolved = match resolve_session_agent(&root, paths.data_dir(), args.agent) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+    if resolved.source == SessionSource::Catalog {
+        let secrets = load_agent_secrets_sync(&root, &resolved.agent);
+        if let Err(err) = assert_required_secrets(&secrets) {
+            out.error(&err);
+            return 1;
         }
     }
+
+    let body = CreateSession {
+        name: args.name.map(str::to_string),
+        image: Some(args.agent.to_string()),
+        agent: resolved.agent.clone(),
+        backend: Some(args.backend.unwrap_or("nix").to_string()),
+        work: args
+            .prompt
+            .map(|prompt| serde_json::json!({ "prompt": prompt })),
+        workdir,
+    };
+
+    let created = match block_on(client.create_session(&body)) {
+        Ok(created) => created,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+
+    let session = if created.status == "creating" {
+        match block_on(client.wait_for_session(&created.id, |current| {
+            let detail = current
+                .progress
+                .clone()
+                .unwrap_or_else(|| current.status.clone());
+            eprintln!("rig: session {} {detail}", current.label());
+        })) {
+            Ok(session) => session,
+            Err(err) => {
+                out.error(&err);
+                return 1;
+            }
+        }
+    } else {
+        created
+    };
+
+    if session.status == "failed" {
+        out.error(&RigError::new(format!(
+            "session failed: {}",
+            session.error.as_deref().unwrap_or("unknown error")
+        )));
+        return 1;
+    }
+
+    let login = block_on(client.create_login_ticket()).ok().flatten();
+    out.human(&format_session_started(
+        &session,
+        &client.base_url(),
+        login.as_deref(),
+    ));
+    0
+}
+
+/// Human `session create` summary (5 lines), matching `formatSessionStarted`.
+pub fn format_session_started(
+    session: &RuntimeSession,
+    runtime_url: &str,
+    login: Option<&str>,
+) -> String {
+    let name = session.label();
+    let origin = url::Url::parse(runtime_url)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|_| runtime_url.trim_end_matches('/').to_string());
+    let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+    let url = match login {
+        Some(ticket) => format!("{origin}/sessions/{encoded}?login={ticket}"),
+        None => format!("{origin}/sessions/{encoded}"),
+    };
+    [
+        format!("{name}  {}", session.status),
+        url,
+        format!("agent    {}", session.agent),
+        format!("backend {}", session.backend),
+        format!("id       {}", session.id),
+    ]
+    .join("\n")
 }
 
 fn list(out: &Output, runtime: Option<&str>) -> i32 {
