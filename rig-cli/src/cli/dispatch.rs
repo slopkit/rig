@@ -32,7 +32,12 @@ pub fn run() -> i32 {
         }
     };
 
-    let out = Output::from_global(&cli.global);
+    let out = Output::new(
+        cli.global.json,
+        cli.global.color.into(),
+        cli.global.quiet,
+        cli.global.verbose,
+    );
     let invoked = argv.get(1).cloned().unwrap_or_default();
 
     match cli.command {

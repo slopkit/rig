@@ -1,10 +1,22 @@
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
+use crate::core::output::ColorChoice;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ColorWhen {
     Auto,
     Always,
     Never,
+}
+
+impl From<ColorWhen> for ColorChoice {
+    fn from(value: ColorWhen) -> Self {
+        match value {
+            ColorWhen::Auto => ColorChoice::Auto,
+            ColorWhen::Always => ColorChoice::Always,
+            ColorWhen::Never => ColorChoice::Never,
+        }
+    }
 }
 
 #[derive(Debug, Args)]

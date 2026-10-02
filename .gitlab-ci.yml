@@ -198,7 +198,8 @@ publish-cli:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 # Native Rust build of the rig CLI (cross-build artifacts land in the
-# packaging plan). Runs the cargo test suite and records size/boot metrics.
+# packaging plan). Runs clippy, fmt, and the cargo test suite, then records
+# size/boot metrics.
 build-rig-cli:
   stage: package
   tags:
@@ -208,7 +209,7 @@ build-rig-cli:
   before_script:
     - |
       set -euo pipefail
-      if ! command -v cargo >/dev/null 2>&1; then
+      if ! rustc --version >/dev/null 2>&1; then
         export PATH="$HOME/.cargo/bin:$PATH"
         if ! command -v rustup >/dev/null 2>&1; then
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -217,13 +218,17 @@ build-rig-cli:
         rustup toolchain install stable --profile minimal
       fi
       cargo --version
+      rustc --version
   script:
+    - cargo clippy --manifest-path rig-cli/Cargo.toml --all-targets -- -D warnings
+    - cargo fmt --manifest-path rig-cli/Cargo.toml -- --check
     - cargo test --manifest-path rig-cli/Cargo.toml
     - bash scripts/rig-cli-metrics.sh
     - bash scripts/build-rig-cli.sh dist
     - ls -lh dist/rig
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH
 
 # Portable runtime SDK for Agency (`npm i @slopkit/runtime-client`).
 publish-npm:
