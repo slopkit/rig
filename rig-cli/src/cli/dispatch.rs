@@ -109,6 +109,10 @@ pub fn run() -> i32 {
             LayerCmd::List { catalog, pulled } => {
                 catalog::dispatch(ArtifactKind::Layer, catalog, pulled, &out)
             }
+            LayerCmd::Add { reference } => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                crate::cli::commands::add::run(&cwd, &reference, &out)
+            }
             LayerCmd::Remove {
                 reference,
                 force,
@@ -125,6 +129,21 @@ pub fn run() -> i32 {
         Some(Command::Agent { cmd }) => match cmd {
             AgentCmd::List { catalog, pulled } => {
                 catalog::dispatch(ArtifactKind::Agent, catalog, pulled, &out)
+            }
+            AgentCmd::Build {
+                agent,
+                harness,
+                system,
+            } => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let root = resolve_root(&cwd);
+                crate::cli::commands::build::run(
+                    &root,
+                    &agent,
+                    harness.as_deref(),
+                    system.as_deref(),
+                    &out,
+                )
             }
             AgentCmd::Remove {
                 reference,

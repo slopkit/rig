@@ -5,6 +5,10 @@
 //! anywhere else. If a future command needs to read or edit a flake, add a
 //! function to this module.
 
+use rnix::ast::{self, HasEntry};
+use rnix::Root;
+
+use crate::core::error::RigError;
 use crate::core::image_ref::ImageKind;
 
 /// Significant (non-trivia) tokens of Nix source: comments and whitespace are
@@ -41,6 +45,88 @@ pub fn flake_output_kind(text: &str) -> Option<ImageKind> {
     })
 }
 
+/// A name we are willing to write as a flake input attrpath. Mirrors the
+/// `INPUT_NAME` guard in `rig/src/lib/add-layer.ts`.
+fn is_safe_input_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Insert `inputs."<name>".url = "<url>";` into the root attrset of `text`.
+///
+/// `rnix` locates the outer `{` and the existing `inputs` entries, so a `{`
+/// inside a string or comment cannot confuse it. Rejects a duplicate input and
+/// an unsafe name. Returns the edited text; the caller writes it.
+pub fn declare_flake_input(text: &str, name: &str, url: &str) -> Result<String, RigError> {
+    if !is_safe_input_name(name) {
+        return Err(RigError::new(format!("unsafe layer input name '{name}'")));
+    }
+    let parsed = Root::parse(text);
+    let root = parsed.tree();
+    let attr_set = match root.expr() {
+        Some(ast::Expr::AttrSet(attr_set)) => attr_set,
+        _ => return Err(RigError::new("workspace flake is invalid")),
+    };
+    if has_input(&attr_set, name) {
+        return Err(RigError::new(format!(
+            "layer input '{name}' is already declared"
+        )));
+    }
+    let Some(l_curly) = attr_set.l_curly_token() else {
+        return Err(RigError::new("workspace flake is invalid"));
+    };
+    let offset = usize::from(l_curly.text_range().end());
+    let declaration = format!(
+        "\n  inputs.{}.url = {};\n",
+        json_string(name),
+        json_string(url)
+    );
+    let mut out = String::with_capacity(text.len() + declaration.len());
+    out.push_str(&text[..offset]);
+    out.push_str(&declaration);
+    out.push_str(&text[offset..]);
+    Ok(out)
+}
+
+/// True when the root attrset already binds `inputs.<name>…`.
+fn has_input(attr_set: &ast::AttrSet, name: &str) -> bool {
+    attr_set.attrpath_values().any(|entry| {
+        let Some(attrpath) = entry.attrpath() else {
+            return false;
+        };
+        let mut attrs = attrpath.attrs();
+        let first = attrs.next().and_then(|attr| attr_name(&attr));
+        let second = attrs.next().and_then(|attr| attr_name(&attr));
+        first.as_deref() == Some("inputs") && second.as_deref() == Some(name)
+    })
+}
+
+/// The static name of one attrpath component, if it has one.
+fn attr_name(attr: &ast::Attr) -> Option<String> {
+    match attr {
+        ast::Attr::Ident(ident) => ident.ident_token().map(|token| token.text().to_string()),
+        ast::Attr::Str(string) => {
+            let mut parts = string.normalized_parts();
+            if parts.len() == 1 {
+                if let ast::InterpolPart::Literal(literal) = parts.remove(0) {
+                    return Some(literal);
+                }
+            }
+            None
+        }
+        ast::Attr::Dynamic(_) => None,
+    }
+}
+
+/// Quote a value the way `JSON.stringify` does, for the generated declaration.
+fn json_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("\"{value}\""))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,5 +156,53 @@ mod tests {
         assert_eq!(flake_output_kind("outputs = { other = 1; };"), None);
         assert_eq!(flake_output_kind("# agent = 1\n{}"), None);
         assert_eq!(flake_output_kind("x = \"layer =\";"), None);
+    }
+
+    #[test]
+    fn declare_flake_input_inserts_after_root_attrset() {
+        let text = "{\n  description = \"rig workspace\";\n  inputs.rig.url = \"git+https://x\";\n  outputs = args: args.rig.lib.workspace args;\n}\n";
+        let out = declare_flake_input(
+            text,
+            "gitlab",
+            "https://repo.slopkit.dev/layers/gitlab@latest/flake.tar.gz",
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "{\n  inputs.\"gitlab\".url = \"https://repo.slopkit.dev/layers/gitlab@latest/flake.tar.gz\";\n\n  description = \"rig workspace\";\n  inputs.rig.url = \"git+https://x\";\n  outputs = args: args.rig.lib.workspace args;\n}\n"
+        );
+    }
+
+    #[test]
+    fn declare_flake_input_rejects_a_duplicate_bare_or_quoted() {
+        for text in [
+            "{\n  inputs.gitlab.url = \"https://old\";\n}\n",
+            "{\n  inputs.\"gitlab\".url = \"https://old\";\n}\n",
+        ] {
+            let err = declare_flake_input(text, "gitlab", "https://new").unwrap_err();
+            assert_eq!(err.message, "layer input 'gitlab' is already declared");
+        }
+    }
+
+    #[test]
+    fn declare_flake_input_is_not_fooled_by_braces_in_strings_or_comments() {
+        let text = "# a comment with {\n{\n  description = \"a string with { and inputs.gitlab.url\";\n}\n";
+        let out = declare_flake_input(text, "gitlab", "https://new").unwrap();
+        assert_eq!(
+            out,
+            "# a comment with {\n{\n  inputs.\"gitlab\".url = \"https://new\";\n\n  description = \"a string with { and inputs.gitlab.url\";\n}\n"
+        );
+    }
+
+    #[test]
+    fn declare_flake_input_rejects_an_unsafe_name() {
+        let err = declare_flake_input("{}", "bad.name", "u").unwrap_err();
+        assert_eq!(err.message, "unsafe layer input name 'bad.name'");
+    }
+
+    #[test]
+    fn declare_flake_input_accepts_a_safe_dashed_name() {
+        let out = declare_flake_input("{\n}\n", "slack-triggers", "u").unwrap();
+        assert_eq!(out, "{\n  inputs.\"slack-triggers\".url = \"u\";\n\n}\n");
     }
 }
