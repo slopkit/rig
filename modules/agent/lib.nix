@@ -433,10 +433,10 @@ rec {
                 )
               )
               compose;
-            priv = (evaluated.layers.secretGuard or { privileged = [ ]; }).privileged or [ ];
+            priv = (evaluated.layers."secret-guard" or { privileged = [ ]; }).privileged or [ ];
           in
           {
-            enabled = lib.elem "secretGuard" compose;
+            enabled = lib.elem "secret-guard" compose;
             protect = sortUnique protect;
             privileged = sortUnique priv;
           };

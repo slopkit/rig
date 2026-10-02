@@ -35,6 +35,6 @@ Two ships, one feature. Both are independent and can land in either order.
 ## Notes
 
 - Never guess OpenCode flags. Verify in a session root (`rig shell`) whether `opencode run --session <unknown id>` creates on first use, whether an auto-approve flag exists, and whether the answer reaches stdout. The spec lists the fallbacks for each answer.
-- The resolved argv must keep `harnessProcessId` returning `harness:opencode`, since that id is what the secretGuard layer privileges for real `DEEPSEEK_API_KEY`.
+- The resolved argv must keep `harnessProcessId` returning `harness:opencode`, since that id is what the secret-guard layer privileges for real `DEEPSEEK_API_KEY`.
 - No hand version bump: the default-branch `set-version` job bumps `runtime/package.json`, which is what recycles running runtimes.
 - Republish rides the existing `publish-images` job on the default branch; a session created before the republish keeps its old home.

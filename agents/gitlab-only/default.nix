@@ -4,6 +4,6 @@
   agent = {
     name = "gitlab-only";
     description = "GitLab-focused agent without GitHub layer.";
-    compose = [ layers.secretGuard layers.gitlab ];
+    compose = [ layers."secret-guard" layers.gitlab ];
   };
 }

@@ -23,17 +23,17 @@ Materialize applies `opencode`, `claude`, and `flue` ([`modules/harness/default.
 | **OpenCode** | nixpkgs `opencode`: `bun …/script/build.ts --single` → one binary ([nixpkgs `package.nix`](https://github.com/NixOS/nixpkgs/blob/nixos-unstable/pkgs/by-name/op/opencode/package.nix) v1.18.29) | No (Bun + static BoringSSL) | Likely (glibc spawn) | **Partial** |
 | **Claude Code** | Native install / npm optional deps: Bun `--compile` binary. Does not invoke Node at runtime ([install docs](https://code.claude.com/docs/en/install)). Bun’s own site: Claude Code ships as a Bun single-file executable. | No | Likely | **Partial** |
 
-v1 rule: **one list on the `secretGuard` layer.** Other layers and agents change it (listOf concatenates; `lib.mkForce` replaces).
+v1 rule: **one list on the `secret-guard` layer.** Other layers and agents change it (listOf concatenates; `lib.mkForce` replaces).
 
 ```nix
-# layers/secretGuard/default.nix
-agent.layers.secretGuard.privileged = [ "harness:opencode" "harness:claude" ];
+# layers/secret-guard/default.nix
+agent.layers."secret-guard".privileged = [ "harness:opencode" "harness:claude" ];
 
 # another layer — only where the wrap cannot carry the fakes
-agent.layers.secretGuard.privileged = [ "mcp:someGoServer" ];
+agent.layers."secret-guard".privileged = [ "mcp:someGoServer" ];
 
 # agent
-agent.layers.secretGuard.privileged = lib.mkForce [ "harness:opencode" ];
+agent.layers."secret-guard".privileged = lib.mkForce [ "harness:opencode" ];
 ```
 
 Ids: `harness:<name>`, `service:<name>`, `mcp:<name>`. Materialize unique-sorts into `secretGuard.json` and sets `privileged` on `harness.json` / `services.json` / `mcp.json`. A privileged process gets real `secret = true` env. Children still go through exec/stdio wrap. Flue is not on the default list. Codex later: append `"harness:codex"`.
@@ -57,7 +57,7 @@ MCP servers spawned as Node (`npx` / `node`) stay unprivileged: they dynamically
 
 ## What v1 will claim
 
-Support means: with `secretGuard` on the stack, in a `nix` backend session:
+Support means: with `secret-guard` on the stack, in a `nix` backend session:
 
 1. **Flue sessions: full** unless someone appends `service:flue`. Fake env; `SSL_write` and exec wrap restore reals on the wire and in children.
 2. **OpenCode / Claude Code: on the default privileged list.** Real secret env in the harness process; tools and stdout still wrapped. Agent `mkForce` can take them off.

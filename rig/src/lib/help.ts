@@ -31,6 +31,21 @@ Publish a local agent or layer to an image repo.
 Needs a rig workspace (or a path to the agent/layer directory) and
 secretspec S3 credentials (scopes.s3).
 `,
+  repo: `rig repo remove <name|image> [--repo URL] [--dry-run]
+
+Delete a published layer or agent from a registry: its card objects,
+flake archive, and catalog entry. Shared NAR cache objects stay.
+
+  rig repo remove secretGuard
+  rig repo remove layers/secretGuard
+  rig repo remove https://repo.slopkit.dev/layers/secretGuard@latest
+  rig repo remove slack-agent --dry-run
+
+Bare names are looked up in the registry catalog; use layers/<name> or
+agents/<name> when a name exists as both. Default repo is
+https://repo.slopkit.dev (override with --repo). Needs secretspec S3
+credentials (scopes.s3).
+`,
   publish: `rig publish <image> [--system SYSTEM]
 rig publish --all <repo> [--tag TAG]… [--system SYSTEM]
 

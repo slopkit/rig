@@ -36,6 +36,10 @@ export async function s3Write(
   await client.write(key, data, { type, acl: "public-read" });
 }
 
+export async function s3Delete(client: S3Client, key: string): Promise<void> {
+  await client.delete(key);
+}
+
 export async function s3ReadText(client: S3Client, key: string): Promise<string | null> {
   const file = client.file(key);
   if (!(await file.exists())) return null;

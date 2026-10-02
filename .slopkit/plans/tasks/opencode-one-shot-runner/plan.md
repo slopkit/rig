@@ -57,7 +57,7 @@ A Slack `app_mention` on `slack-agent` must reach `opencode run` instead of dyin
 - Giving `support` a model, OpenCode package, or reply tool — its mention keeps failing with the `no harness.json` notice.
 - A Claude `harness.json` one-shot runner.
 - Reading or resuming an OpenCode session from the CLI or the session page; the mapping stays helper-owned.
-- Any hand bump of `runtime/package.json`; the default-branch `set-version` job owns that. Republishing rides the existing `publish-images` job. No layer change is needed — `slack-agent` already stacks `deepseek` and `slackChat`.
+- Any hand bump of `runtime/package.json`; the default-branch `set-version` job owns that. Republishing rides the existing `publish-images` job. No layer change is needed — `slack-agent` already stacks `deepseek` and `slack-chat`.
 
 ## Notes
 

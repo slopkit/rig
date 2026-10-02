@@ -13,7 +13,7 @@
       forAllSystems = nixpkgs.lib.genAttrs systems;
       layerModules = {
         base = import ../../layers/base/default.nix;
-        secretGuard = import ../../layers/secretGuard/default.nix;
+        "secret-guard" = import ../../layers/secret-guard/default.nix;
         git = import ../../layers/git/default.nix;
         gitlab = import ../../layers/gitlab/default.nix;
       };

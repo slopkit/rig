@@ -45,7 +45,7 @@ OpenCode is also not a layer today. The CLI is a package on `deepseek`. `modules
 | Layer option `services`, collect, `services.json` / `harness.json` | Engine (`lib.eval` / materialize) |
 | `work.kind: "acp"`, stdio JSON-RPC client, ready TCP, update relay | Runtime (generic) |
 | Session tab / `/v1/sessions/:id/acp` | Runtime ACP bridge (unchanged contract) |
-| `service:opencode` on the privileged list | secretGuard layer default |
+| `service:opencode` on the privileged list | secret-guard layer default |
 | Models, `DEEPSEEK_API_KEY`, DeepSeek sandbox | `layers/deepseek` |
 
 ## Nix
@@ -63,7 +63,7 @@ OpenCode is also not a layer today. The CLI is a package on `deepseek`. `modules
 }
 ```
 
-`privileged` on the materialized service is `true` when `service:<attr>` is on the secretGuard privileged list (`service:opencode` for attr `opencode`). Layers do not copy that boolean by hand.
+`privileged` on the materialized service is `true` when `service:<attr>` is on the secret-guard privileged list (`service:opencode` for attr `opencode`). Layers do not copy that boolean by hand.
 
 `lib.eval` collects services in compose order. Same attr name: later wins. If more than one service has `work`, only the last remains `work`; earlier `work` is dropped.
 
@@ -105,7 +105,7 @@ Agents that should run OpenCode compose it. **slack-agent** and **deepwriter** a
 }
 ```
 
-`privileged` is true when `service:opencode` is on the secretGuard list (the default list includes it); the example is `false` because this template does not compose secretGuard. Keep `harness:opencode` on that list.
+`privileged` is true when `service:opencode` is on the secret-guard list (the default list includes it); the example is `false` because this template does not compose secret-guard. Keep `harness:opencode` on that list.
 
 `acp.sh` splits `OPENCODE_ACP_LISTEN` and execs:
 

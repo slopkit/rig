@@ -40,8 +40,8 @@
             touch "$out"
           '';
           bundled-agent-compose = pkgs.runCommand "rig-bundled-agent-compose" { } ''
-            test "${builtins.concatStringsSep "," catalog.agents.devops.compose}" = "base,secretGuard,git,gitlab,github"
-            test "${builtins.concatStringsSep "," catalog.agents.deepwriter.compose}" = "base,secretGuard,shell,git,git-ssh,unslop,opencode,deepseek"
+            test "${builtins.concatStringsSep "," catalog.agents.devops.compose}" = "base,secret-guard,git,gitlab,github"
+            test "${builtins.concatStringsSep "," catalog.agents.deepwriter.compose}" = "base,secret-guard,shell,git,git-ssh,unslop,opencode,deepseek"
             test "${catalog.agents.deepwriter.services.opencode.work.kind}" = acp
             touch "$out"
           '';

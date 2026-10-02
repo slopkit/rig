@@ -13,12 +13,12 @@
       forAllSystems = nixpkgs.lib.genAttrs systems;
       layerModules = {
         base = import ../../layers/base/default.nix;
-        secretGuard = import ../../layers/secretGuard/default.nix;
+        "secret-guard" = import ../../layers/secret-guard/default.nix;
         opencode = import ../../layers/opencode/default.nix;
         deepseek = import ../../layers/deepseek/default.nix;
         "slack-triggers" = import ../../layers/slack-triggers/default.nix;
         "slack-mention-reactions" = import ../../layers/slack-mention-reactions/default.nix;
-        slackChat = import ../../layers/slackChat/default.nix;
+        "slack-chat" = import ../../layers/slack-chat/default.nix;
       };
       agentModule = import ./default.nix;
       materialize = { pkgs }:

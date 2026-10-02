@@ -40,8 +40,8 @@ describe("nixEval (flake rig.catalog)", () => {
   test("evalAgent devops expands compose dependencies", async () => {
     clearNixEvalCache();
     const agent = await evalAgent(ROOT, "devops");
-    expect(agent.compose).toEqual(["base", "secretGuard", "git", "gitlab", "github"]);
-    expect(agent.composeDeclared).toEqual(["secretGuard", "gitlab", "github"]);
+    expect(agent.compose).toEqual(["base", "secret-guard", "git", "gitlab", "github"]);
+    expect(agent.composeDeclared).toEqual(["secret-guard", "gitlab", "github"]);
   }, 5_000);
 
   test("evalLocalPath evaluates the referenced module instead of matching catalog names", async () => {
@@ -73,11 +73,11 @@ describe("nixEval (flake rig.catalog)", () => {
       "gitlab",
       "gitlab-triggers",
       "opencode",
-      "secretGuard",
+      "secret-guard",
       "shell",
       "slack-mention-reactions",
       "slack-triggers",
-      "slackChat",
+      "slack-chat",
       "unslop",
     ]);
     expect(catalog.layers["agent-browser"].depends).toEqual(["chromium"]);
@@ -121,9 +121,9 @@ describe("nixEval (flake rig.catalog)", () => {
     expect(catalog.agents.support.compose).toContain("slack-triggers");
     expect(catalog.agents.support.compose).toContain("slack-mention-reactions");
     expect(catalog.agents["slack-agent"]).toBeTruthy();
-    expect(catalog.agents["slack-agent"].compose).toContain("slackChat");
+    expect(catalog.agents["slack-agent"].compose).toContain("slack-chat");
     expect(catalog.agents["slack-agent"].compose).toContain("deepseek");
     expect(catalog.agents["slack-agent"].compose).toContain("opencode");
-    expect(catalog.agents["slack-agent"].compose).toContain("secretGuard");
+    expect(catalog.agents["slack-agent"].compose).toContain("secret-guard");
   }, 30_000);
 });

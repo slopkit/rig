@@ -33,6 +33,8 @@ import {
 } from "./lib/analytics-lifecycle.ts";
 import { errorCategory } from "./lib/analytics-sanitize.ts";
 import { sanitizeAgentRef } from "./lib/analytics-sanitize.ts";
+import type { S3Credentials } from "./lib/s3-repo.ts";
+import type { RepoRemoveTarget } from "./lib/repo-remove.ts";
 
 const USAGE = `rig — SlopKit Rig: layered agent compositions (Nix modules + secretspec + runtime)
 
@@ -62,6 +64,10 @@ Usage:
                                --system selects a pkgsCross output (aarch64-linux,
                                aarch64-darwin, x86_64-darwin) instead of running a
                                foreign ELF.
+  rig repo remove <name|image> [--repo URL] [--dry-run]
+                               Delete a published layer/agent card, flake
+                               archive, and catalog entry from a registry.
+                               Leaves shared NAR cache objects in place.
   rig card serve [--port N]    Preview repo / agent / layer business cards locally
   rig push <image> [path]      Publish to an image repo or filesystem registry.
                                Image: repo.slopkit.dev/deepthinker:latest
@@ -694,6 +700,10 @@ async function main(): Promise<void> {
       await handlePulled("layer", args);
       break;
     }
+    case "repo": {
+      await handleRepo(root, args);
+      break;
+    }
     case "session": {
       await handleSessions(args);
       break;
@@ -989,6 +999,62 @@ async function handlePulled(kind: "agent" | "layer", args: string[]): Promise<vo
         `usage: rig ${kind} list|remove <name|image> [--force] [--runtime URL]`,
       );
       process.exit(1);
+  }
+}
+
+async function handleRepo(root: string, args: string[]): Promise<void> {
+  const { values, positionals } = cliArgs(args, {
+    repo: { type: "string" },
+    "dry-run": { type: "boolean" },
+  });
+  const [sub, target] = positionals;
+  if (sub !== "remove") {
+    console.error("usage: rig repo remove <name|image> [--repo URL] [--dry-run]");
+    process.exit(1);
+  }
+  if (!target || target.startsWith("--")) {
+    console.error("error: rig repo remove requires a name or image");
+    process.exit(1);
+  }
+
+  const defaultRepo = values.repo ?? "https://repo.slopkit.dev";
+  const { loadS3Credentials } = await import("./lib/secretspec-s3.ts");
+  const { s3ClientForRepo } = await import("./lib/s3-repo.ts");
+  const { loadCatalog } = await import("./lib/publish.ts");
+  const { removeRepoArtifact, resolveRepoRemoveTarget } = await import("./lib/repo-remove.ts");
+
+  let creds: S3Credentials;
+  try {
+    creds = await loadS3Credentials(root);
+  } catch (e) {
+    await dieSecretSpec(e);
+  }
+
+  const defaultClient = s3ClientForRepo(defaultRepo, creds);
+  const defaultCatalog = await loadCatalog(defaultClient, defaultRepo);
+  let resolved: RepoRemoveTarget;
+  try {
+    resolved = resolveRepoRemoveTarget(target, defaultRepo, defaultCatalog);
+  } catch (e) {
+    die(e, { command: "rig repo remove", target });
+  }
+
+  const client = resolved.repo === defaultRepo ? defaultClient : s3ClientForRepo(resolved.repo, creds);
+  const catalog = resolved.repo === defaultRepo ? defaultCatalog : await loadCatalog(client, resolved.repo);
+  const result = await removeRepoArtifact({
+    root,
+    client,
+    ...resolved,
+    dryRun: Boolean(values["dry-run"]),
+    catalog,
+    log: (message) => console.error(`rig: ${message}`),
+  });
+
+  console.log(
+    `${result.dryRun ? "would remove" : "removed"} ${result.kind} ${result.name} from ${result.repo}`,
+  );
+  if (!result.catalogEntryRemoved) {
+    console.log("  (no catalog entry found — deleted card objects only)");
   }
 }
 

@@ -39,7 +39,7 @@
 - Modify: `modules/harness/default.nix` (`names = [ "claude" "flue" ]`)
 - Delete: `modules/harness/opencode.nix`, `modules/harness/opencode-acp.sh`
 - Modify: `layers/deepseek/default.nix`, `layers/deepseek/AGENTS.md` (drop `pkgs.opencode`)
-- Modify: `layers/secretGuard/default.nix` (keep `service:opencode`; already added in `675ff73`)
+- Modify: `layers/secret-guard/default.nix` (keep `service:opencode`; already added in `675ff73`)
 - Modify: `agents/slack-agent/default.nix`, `agents/slack-agent/flake.nix`
 - Modify: `agents/deepwriter/default.nix`, `agents/deepwriter/flake.nix`
 - Modify: `flake.nix` (`kitLayers.opencode`, slim catalog checks, drop `opencode-acp-helper`)
@@ -66,7 +66,7 @@ In `modules/agent/flake.nix`, next to `empty-harnesses`, add fixtures and checks
 ```nix
 opencodeLayer = import ../../layers/opencode/default.nix;
 deepseekLayer = import ../../layers/deepseek/default.nix;
-secretGuardLayer = import ../../layers/secretGuard/default.nix;
+secretGuardLayer = import ../../layers/secret-guard/default.nix;
 ```
 
 `empty-harnesses` (existing check): change it to
@@ -95,7 +95,7 @@ jq -e '.mode == "service"' "$mat/harness.json"
 
 Same-name later wins: `b.services.dup.command = ["later"]` overwrites `a.services.dup`.
 
-Privileged: stack `secretGuard` + a service named `opencode`. `jq -e '.services.opencode.privileged == true'`.
+Privileged: stack `secret-guard` + a service named `opencode`. `jq -e '.services.opencode.privileged == true'`.
 
 New `opencode-layer`:
 
@@ -455,7 +455,7 @@ Create `layers/opencode/flake.nix` like `layers/deepseek/flake.nix`:
 
 `layers/deepseek/default.nix`: delete `packages = [ pkgs.opencode ];`. Update `layers/deepseek/AGENTS.md` so it no longer says it contributes `pkgs.opencode`.
 
-`layers/secretGuard/default.nix` already lists `service:opencode`. Leave `harness:opencode` in place.
+`layers/secret-guard/default.nix` already lists `service:opencode`. Leave `harness:opencode` in place.
 
 `agents/slack-agent/default.nix` and `agents/deepwriter/default.nix`: add `"opencode"` to `stack` (before `deepseek` is fine) and `layers.opencode.enable = true`.
 
@@ -499,7 +499,7 @@ Expected: PASS.
 
 ```bash
 git add layers/opencode modules/agent modules/harness layers/deepseek \
-  layers/secretGuard agents/slack-agent agents/deepwriter flake.nix
+  layers/secret-guard agents/slack-agent agents/deepwriter flake.nix
 git rm -f modules/harness/opencode.nix modules/harness/opencode-acp.sh
 git commit -m "$(cat <<'EOF'
 feat(layers): OpenCode is a stacked ACP session service

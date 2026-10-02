@@ -18,7 +18,7 @@ Session `eeb10c14-fdce-4d58-9b81-6b09791ec16b`. Eyes still worked. The mention p
 
 `evalKit` rejects a collected tool name that does not match `[a-zA-Z0-9_-]+` (Nix `builtins.match` is whole-string). Throw during eval, same as unknown trigger kinds, so a dotted name fails the build instead of the live Slack call.
 
-Rename the slackChat tool to `slack-send-message`. That is the smallest legal spelling of the old id. Hyphens and underscores stay allowed. Update the plugin key, permission allow, mention prompt, layer copy, and the slack-agent flake check. No alias for the dotted name.
+Rename the slack-chat tool to `slack-send-message`. That is the smallest legal spelling of the old id. Hyphens and underscores stay allowed. Update the plugin key, permission allow, mention prompt, layer copy, and the slack-agent flake check. No alias for the dotted name.
 
 ## Testing
 

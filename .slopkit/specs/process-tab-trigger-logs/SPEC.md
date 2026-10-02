@@ -164,7 +164,7 @@ session the webhook targeted.
 - Harness write order in `modules/harness/default.nix` is `opencode`, `claude`,
   `flue`, and Flue overwrites `harness.json` last. That order is now load-bearing,
   so a Flue stack always lands service mode. Keep it and assert it.
-- `slack-agent` already stacks `deepseek` and `slackChat`. No layer change is
+- `slack-agent` already stacks `deepseek` and `slack-chat`. No layer change is
   needed; the image is republished by the existing `publish-images` job on the
   default branch.
 - Update the stale sentence in

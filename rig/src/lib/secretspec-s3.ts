@@ -32,39 +32,55 @@ export function formatSecretSpecError(err: unknown): string {
   return first;
 }
 
-/** S3 push credentials from the secretspec SDK (`scopes.s3`). Never reads process.env. */
-export async function loadS3Credentials(root: string): Promise<S3Credentials> {
-  try {
-    const dotenv = join(root, ".env");
-    const resolved = await SecretSpec.builder()
-      .withPath(join(root, "secretspec.toml"))
-      .withScope("s3")
-      .withProfile("default")
-      .withProvider(existsSync(dotenv) ? `dotenv://${dotenv}` : "keyring")
-      .withReason("rig publish NAR to S3")
-      .loadAsync();
+async function loadS3CredentialsFrom(root: string, provider: string): Promise<S3Credentials> {
+  const resolved = await SecretSpec.builder()
+    .withPath(join(root, "secretspec.toml"))
+    .withScope("s3")
+    .withProfile("default")
+    .withProvider(provider)
+    .withReason("rig publish NAR to S3")
+    .loadAsync();
 
-    try {
-      const accessKeyId = secretValue(resolved.secrets, "AWS_ACCESS_KEY_ID");
-      const secretAccessKey = secretValue(resolved.secrets, "AWS_SECRET_ACCESS_KEY");
-      if (!accessKeyId || !secretAccessKey) {
-        throw new Error(
-          "secretspec scope s3 is missing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY",
-        );
-      }
-      return {
-        accessKeyId,
-        secretAccessKey,
-        sessionToken: secretValue(resolved.secrets, "AWS_SESSION_TOKEN"),
-        region: secretValue(resolved.secrets, "AWS_REGION") ??
-          secretValue(resolved.secrets, "AWS_DEFAULT_REGION") ??
-          "us-east-1",
-        endpoint: secretValue(resolved.secrets, "AWS_ENDPOINT_URL"),
-      };
-    } finally {
-      resolved.dispose();
+  try {
+    const accessKeyId = secretValue(resolved.secrets, "AWS_ACCESS_KEY_ID");
+    const secretAccessKey = secretValue(resolved.secrets, "AWS_SECRET_ACCESS_KEY");
+    if (!accessKeyId || !secretAccessKey) {
+      throw new Error(
+        "secretspec scope s3 is missing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY",
+      );
     }
-  } catch (e) {
-    throw new Error(formatSecretSpecError(e));
+    return {
+      accessKeyId,
+      secretAccessKey,
+      sessionToken: secretValue(resolved.secrets, "AWS_SESSION_TOKEN"),
+      region: secretValue(resolved.secrets, "AWS_REGION") ??
+        secretValue(resolved.secrets, "AWS_DEFAULT_REGION") ??
+        "us-east-1",
+      endpoint: secretValue(resolved.secrets, "AWS_ENDPOINT_URL"),
+    };
+  } finally {
+    resolved.dispose();
   }
+}
+
+/**
+ * S3 push credentials from the secretspec SDK (`scopes.s3`). Never reads process.env.
+ * Tries the keyring first (the configured provider), then a repo-root `.env` so CI,
+ * which materializes `.env` from CI/CD variables, keeps working.
+ */
+export async function loadS3Credentials(root: string): Promise<S3Credentials> {
+  const dotenv = join(root, ".env");
+  const providers = [
+    "keyring",
+    ...(existsSync(dotenv) ? [`dotenv://${dotenv}`] : []),
+  ];
+  let lastError: unknown;
+  for (const provider of providers) {
+    try {
+      return await loadS3CredentialsFrom(root, provider);
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw new Error(formatSecretSpecError(lastError));
 }

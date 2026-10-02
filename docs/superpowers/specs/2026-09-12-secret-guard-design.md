@@ -1,4 +1,4 @@
-# Design: secretGuard layer
+# Design: secret-guard layer
 
 **Status:** Accepted
 **Date:** 2026-09-12
@@ -10,11 +10,11 @@ SecretSpec values are injected into every session process with `bwrap --setenv`.
 
 ## Decision
 
-An opt-in **`secretGuard` layer** wraps session processes with `LD_PRELOAD`. The runtime holds a real↔fake map. Guest env is fakes unless the process id is on the privileged list.
+An opt-in **`secret-guard` layer** wraps session processes with `LD_PRELOAD`. The runtime holds a real↔fake map. Guest env is fakes unless the process id is on the privileged list.
 
 ## Nix catalog
 
-Layers declare secrets in Nix. The engine submodule has `description`, `required`, and `default` only. The `secretGuard` layer extends `secrets.*.secret` (default false).
+Layers declare secrets in Nix. The engine submodule has `description`, `required`, and `default` only. The `secret-guard` layer extends `secrets.*.secret` (default false).
 
 Materialize generates `secrets/<layer>.secretspec.toml` plus an agent `extends` file for the SecretSpec SDK. Repo-root `secretspec.toml` stays handwritten (`scopes.s3`). Layer and agent `secretspec.toml` files in git go away.
 
@@ -30,7 +30,7 @@ Pulled agents read `secretGuard.json` from session home:
 
 ## Privileged list
 
-One list on the `secretGuard` layer (`agent.layers.secretGuard.privileged`). Other layers and agents append (`listOf` merge). `lib.mkForce` replaces.
+One list on the `secret-guard` layer (`agent.layers."secret-guard".privileged`). Other layers and agents append (`listOf` merge). `lib.mkForce` replaces.
 
 Ids: `harness:<name>`, `service:<name>`, `mcp:<name>`.
 

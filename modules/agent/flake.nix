@@ -43,6 +43,18 @@
             inherit nixpkgs;
             remote = { layer = fixture.notes; };
           };
+          # Published skill-only flake added the way `rig add` records an input.
+          skillWorkspace = (import ./workspace.nix {
+            inherit lib pkgs;
+          }) {
+            self = ./tests/skill-workspace;
+            rig = testRig;
+            inherit nixpkgs;
+            added = {
+              outPath = ./tests/added-layer;
+              layer = import ./tests/added-layer/default.nix;
+            };
+          };
           empty = engine.eval { layerModules = { base = fixture.base; }; mode = "layers"; };
           local = engine.eval {
             layerModules = { base = fixture.base; notes = fixture.notes; };
@@ -231,7 +243,7 @@
           secretGuardMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
-              secretGuard = import ../../layers/secretGuard/default.nix;
+              "secret-guard" = import ../../layers/secret-guard/default.nix;
               protected = {
                 secrets.API_TOKEN = {
                   description = "API token";
@@ -243,7 +255,7 @@
             };
             agentModule = { layers, ... }: {
               agent.name = "secret-guard-smoke";
-              agent.compose = [ layers.secretGuard layers.protected ];
+              agent.compose = [ layers."secret-guard" layers.protected ];
             };
           };
           rootAgent = engine.sessionRootAgent {
@@ -336,6 +348,18 @@
             test "${remoteWorkspace.layers.remote.description}" = notes
             touch "$out"
           '';
+          skills-only-added-layer = pkgs.runCommand "rig-skills-only-added-layer"
+            { mat = skillWorkspace.packages.${system}.agents-skillnotes; }
+            ''
+              test "${skillWorkspace.rig.catalog.agents.skillnotes.name}" = skillnotes
+              test "${lib.concatStringsSep "," skillWorkspace.rig.catalog.agents.skillnotes.compose}" = "base,added"
+              test -n "${skillWorkspace.rig.catalog.layers.added.dir}"
+              test "${toString (builtins.length skillWorkspace.rig.catalog.layers.added.packages)}" = 0
+              test "${(builtins.head skillWorkspace.rig.catalog.layers.added.skills).name}" = added-skill
+              test -f "$mat/skills/added-skill/SKILL.md"
+              grep -q added-skill "$mat/skills/added-skill/SKILL.md"
+              touch "$out"
+            '';
           workspace-generated-agent-build = pkgs.runCommand "rig-workspace-generated-agent-build"
             { agent = workspace.packages.${system}.agents-notes; }
             ''

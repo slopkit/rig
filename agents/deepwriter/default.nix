@@ -4,6 +4,6 @@
   agent = {
     name = "deepwriter";
     description = "OpenCode + DeepSeek + pstack unslop + git/SSH secrets.";
-    compose = [ layers.secretGuard layers.shell layers.git layers."git-ssh" layers.unslop layers.opencode layers.deepseek ];
+    compose = [ layers."secret-guard" layers.shell layers.git layers."git-ssh" layers.unslop layers.opencode layers.deepseek ];
   };
 }

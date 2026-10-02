@@ -4,7 +4,7 @@
   agent = {
     name = "slack-agent";
     description = "Slack conversation agent: eyes on mention, replies only via slack-send-message.";
-    compose = [ layers.secretGuard layers.opencode layers.deepseek layers."slack-triggers" layers."slack-mention-reactions" layers.slackChat ];
+    compose = [ layers."secret-guard" layers.opencode layers.deepseek layers."slack-triggers" layers."slack-mention-reactions" layers."slack-chat" ];
     disableNativeTools = true;
 
     triggers.mention = {

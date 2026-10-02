@@ -99,6 +99,11 @@ describe("publish catalog merge", () => {
       catalog,
       log: () => {},
       evalLayer: async () => nixLayer({ name: "unslop" }),
+      archiveLayer: async () => ({
+        bytes: new Uint8Array([1]),
+        narHash: "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+        fileName: "flake.tar.gz",
+      }),
     });
     expect(catalog.agents.map((a) => a.name)).toContain("third-party");
     expect(catalog.layers.map((l) => l.name)).toContain("unslop");

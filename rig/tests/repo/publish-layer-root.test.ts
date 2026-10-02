@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emptyCatalog } from "../../src/lib/card.ts";
-import { archiveLayerFlake, lockHashFromNixJson, publishLayerImage, removePublishStaging, samePublishedStore, agentPublishPullUnits } from "../../src/lib/publish.ts";
+import { archiveLayerFlake, lockHashFromNixJson, publishLayerImage, removePublishStaging, resolveLayerSource, samePublishedStore, agentPublishPullUnits } from "../../src/lib/publish.ts";
 import { flakeInstallable } from "../../src/lib/nix-system.ts";
 import type { NixLayer } from "../../src/lib/nix-eval.ts";
 
@@ -26,6 +26,14 @@ function nixLayer(partial: Partial<NixLayer> & Pick<NixLayer, "name">): NixLayer
     hooks: [],
     dir: `/workspace/layers/${partial.name}`,
     ...partial,
+  };
+}
+
+function stubArchive() {
+  return {
+    bytes: new Uint8Array([1]),
+    narHash: "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+    fileName: "flake.tar.gz",
   };
 }
 
@@ -112,6 +120,7 @@ describe("publishLayerImage session root", () => {
       catalog: emptyCatalog("https://repo.slopkit.dev"),
       log: () => {},
       evalLayer: async () => nixLayer({ name: "unslop" }),
+      archiveLayer: async () => stubArchive(),
       nixBuild: async (installable) => {
         built.push(installable);
         throw new Error(`should not build ${installable}`);
@@ -206,6 +215,7 @@ describe("publishLayerImage session root", () => {
         built.push(installable);
         return "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-kit-layer-shell-root";
       },
+      archiveLayer: async () => stubArchive(),
       cachePullSize: async () => 12_345,
       pushStorePaths: async () => ({ uploaded: 1 }),
     });
@@ -229,6 +239,10 @@ describe("publishLayerImage session root", () => {
       system: "x86_64-linux",
       storePath,
       sizeBytes: 12_345,
+      flake: {
+        url: "https://repo.slopkit.dev/layers/shell@latest/flake.tar.gz",
+        narHash: "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+      },
     };
     const published = await publishLayerImage({
       root: "/kit",
@@ -258,6 +272,141 @@ describe("publishLayerImage session root", () => {
     expect(published.storePath).toBe(storePath);
   });
 
+  test("publishes a flake archive when the layer source directory is absent", async () => {
+    const writes: string[] = [];
+    const published = await publishLayerImage({
+      root: "/kit",
+      client: fakeS3(writes),
+      repo: "https://repo.slopkit.dev",
+      name: "unslop",
+      tag: "latest",
+      catalog: emptyCatalog("https://repo.slopkit.dev"),
+      log: () => {},
+      evalLayer: async () =>
+        nixLayer({
+          name: "unslop",
+          description: "pstack unslop — cut AI tells from writing (fetchFromGitHub pin).",
+          dir: "/no/such/layers/unslop",
+          skills: [
+            {
+              name: "unslop",
+              path: null,
+              repo: "backnotprop/pstack",
+              skill: "unslop",
+              rev: "18e0e908a13553b0e58d065ab26dbc9a972ec8ba",
+              hash: "sha256-NRg2kDFSV1O6v9YgHkYx2Yv8dZDs7pdQXPuyqXaGSNo=",
+            },
+          ],
+        }),
+      nixBuild: async () => {
+        throw new Error("should not build a package-less layer");
+      },
+    });
+    expect(published.unchanged).toBe(false);
+    expect(published.card.flake?.url).toBe(
+      "https://repo.slopkit.dev/layers/unslop@latest/flake.tar.gz",
+    );
+    expect(published.card.flake?.narHash).toMatch(/^sha256-/);
+    expect(writes).toContain("layers/unslop@latest/flake.tar.gz");
+  });
+
+  test("reconstructed skill-only flake keeps the pinned skill", async () => {
+    const source = await resolveLayerSource("/kit", nixLayer({
+      name: "unslop",
+      description: "pstack unslop — cut AI tells from writing (fetchFromGitHub pin).",
+      dir: "/no/such/layers/unslop",
+      skills: [
+        {
+          name: "unslop",
+          path: null,
+          repo: "backnotprop/pstack",
+          skill: "unslop",
+          rev: "18e0e908a13553b0e58d065ab26dbc9a972ec8ba",
+          hash: "sha256-NRg2kDFSV1O6v9YgHkYx2Yv8dZDs7pdQXPuyqXaGSNo=",
+        },
+      ],
+    }));
+    try {
+      const result = Bun.spawnSync([
+        "nix", "--extra-experimental-features", "nix-command flakes",
+        "eval", "--impure", "--json", "--expr",
+        `let
+          lib = {
+            optionalAttrs = cond: attrs: if cond then attrs else { };
+            mapAttrs = f: set:
+              builtins.listToAttrs (map
+                (name: { inherit name; value = f name set.\${name}; })
+                (builtins.attrNames set));
+          };
+          layer = import ${JSON.stringify(`${source.dir}/default.nix`)} { inherit lib; layers = { }; };
+        in map (s: s.name) layer.skills`,
+      ], { stdout: "pipe", stderr: "pipe" });
+      if (result.exitCode !== 0) {
+        throw new Error(result.stderr.toString() || result.stdout.toString());
+      }
+      expect(JSON.parse(result.stdout.toString())).toEqual(["unslop"]);
+    } finally {
+      if (source.ephemeral) removePublishStaging(source.dir);
+    }
+  });
+
+  test("uses the workspace checkout when layer.dir is absent", async () => {
+    const workspaceRoot = `${import.meta.dir}/../../..`;
+    const source = `${workspaceRoot}/layers/unslop`;
+    const direct = await archiveLayerFlake(source, "unslop");
+    const published = await publishLayerImage({
+      root: workspaceRoot,
+      client: fakeS3(),
+      repo: "https://repo.slopkit.dev",
+      name: "unslop",
+      tag: "latest",
+      catalog: emptyCatalog("https://repo.slopkit.dev"),
+      log: () => {},
+      evalLayer: async () =>
+        nixLayer({
+          name: "unslop",
+          description: "pstack unslop — cut AI tells from writing (fetchFromGitHub pin).",
+          dir: "/no/such/layers/unslop",
+        }),
+    });
+    expect(published.card.flake?.narHash).toBe(direct.narHash);
+    expect(published.card.flake?.url).toBe(
+      "https://repo.slopkit.dev/layers/unslop@latest/flake.tar.gz",
+    );
+  });
+
+  test("an existing layer directory keeps its source flake lock", async () => {
+    const workspaceRoot = `${import.meta.dir}/../../..`;
+    const source = `${workspaceRoot}/layers/git`;
+    const direct = await archiveLayerFlake(source, "git");
+    const published = await publishLayerImage({
+      root: workspaceRoot,
+      client: fakeS3(),
+      repo: "https://repo.slopkit.dev",
+      name: "git",
+      tag: "latest",
+      catalog: emptyCatalog("https://repo.slopkit.dev"),
+      log: () => {},
+      evalLayer: async () =>
+        nixLayer({
+          name: "git",
+          dir: source,
+          description: "Git CLI and base VCS conventions.",
+          packages: ["/nix/store/abcdefghijklmnopqrstuvwxyz012345-git-minimal"],
+        }),
+      nixBuild: async () => "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-kit-layer-git-root",
+      cachePullSize: async () => 1,
+      pushStorePaths: async () => ({ uploaded: 1 }),
+    });
+    expect(published.card.flake?.narHash).toBe(direct.narHash);
+    expect(published.card.flake?.url).toBe(
+      "https://repo.slopkit.dev/layers/git@latest/flake.tar.gz",
+    );
+    expect(published.card.storePath).toBe(
+      "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-kit-layer-git-root",
+    );
+  });
+
   test("skips package-less layer when remote card already exists", async () => {
     const writes: string[] = [];
     const published = await publishLayerImage({
@@ -275,6 +424,10 @@ describe("publishLayerImage session root", () => {
           name: "unslop",
           tag: "latest",
           sizeBytes: 0,
+          flake: {
+            url: "https://repo.slopkit.dev/layers/unslop@latest/flake.tar.gz",
+            narHash: "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+          },
         }) as never,
     });
     expect(writes).toEqual([]);
@@ -316,6 +469,10 @@ describe("publishLayerImage session root", () => {
             system: "x86_64-linux",
             storePath,
             sizeBytes: 12_345,
+            flake: {
+              url: "https://repo.slopkit.dev/layers/shell@latest/flake.tar.gz",
+              narHash: "sha256-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa=",
+            },
           } as never;
         }
         return null;
@@ -349,6 +506,7 @@ describe("publishLayerImage session root", () => {
         }),
       nixBuild: async () => storePath,
       cachePullSize: async () => 99,
+      archiveLayer: async () => stubArchive(),
       pushStorePaths: async () => {
         pushed++;
         return { uploaded: 2 };
@@ -393,6 +551,7 @@ describe("publishLayerImage session root", () => {
         built.push(installable);
         return "/nix/store/dddddddddddddddddddddddddddddddd-kit-layer-shell-root";
       },
+      archiveLayer: async () => stubArchive(),
       cachePullSize: async () => 1,
       pushStorePaths: async () => ({ uploaded: 1 }),
       system: "aarch64-linux",

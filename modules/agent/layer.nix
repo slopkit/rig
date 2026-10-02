@@ -93,7 +93,7 @@
           secret = lib.mkOption {
             type = lib.types.bool;
             default = false;
-            description = "When the secretGuard layer is composed, fake this value in unprivileged processes. Layers should only set true when secretGuard is in layerModules.";
+            description = "When the secret-guard layer is composed, fake this value in unprivileged processes. Layers should only set true when secret-guard is in layerModules.";
           };
         };
       });
@@ -104,7 +104,7 @@
     privileged = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Process ids (`harness:`/`service:`/`mcp:`) that get real secret env. Only `agent.layers.secretGuard.privileged` is consumed; other layers and agents append to it (listOf merge, `lib.mkForce` replaces). Use it only where the LD_PRELOAD wrap cannot carry the fakes (static BoringSSL, Go, rustls).";
+      description = "Process ids (`harness:`/`service:`/`mcp:`) that get real secret env. Only `agent.layers.secret-guard.privileged` is consumed; other layers and agents append to it (listOf merge, `lib.mkForce` replaces). Use it only where the LD_PRELOAD wrap cannot carry the fakes (static BoringSSL, Go, rustls).";
     };
 
     sandbox = {

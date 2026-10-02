@@ -9,9 +9,10 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { S3Client } from "bun";
 import { parseCli } from "./cli-args.ts";
 import { avatarFile } from "./avatar.ts";
@@ -214,6 +215,212 @@ export async function archiveLayerFlake(sourceDir: string, name: string): Promis
   }
 }
 
+type ResolvedLayerSource = { dir: string; ephemeral: boolean };
+
+function safeLayerRel(path: string): string {
+  if (!path || isAbsolute(path) || path.split(/[/\\]/).includes("..")) {
+    throw new Error(`unsafe layer path '${path}'`);
+  }
+  return path;
+}
+
+/** Directory that already contains this layer's flake, when one is on disk. */
+function existingLayerSource(root: string, layer: Pick<NixLayer, "name" | "dir">): string | undefined {
+  if (layer.dir && existsSync(layer.dir)) return layer.dir;
+  const checkout = join(root, "layers", layer.name);
+  if (existsSync(join(checkout, "flake.nix"))) return checkout;
+  return undefined;
+}
+
+function lockedInputUrl(locked: Record<string, unknown>): string | undefined {
+  if (typeof locked.url === "string" && locked.url.length > 0) return locked.url;
+  if (
+    locked.type === "github" &&
+    typeof locked.owner === "string" &&
+    typeof locked.repo === "string" &&
+    typeof locked.rev === "string"
+  ) {
+    return `github:${locked.owner}/${locked.repo}/${locked.rev}`;
+  }
+  return undefined;
+}
+
+/** Store path of this layer's flake input, when the workspace lock names one. */
+async function prefetchLockedLayerInput(root: string, name: string): Promise<string | undefined> {
+  const lockPath = join(root, "flake.lock");
+  if (!existsSync(lockPath)) return undefined;
+  let locked: Record<string, unknown> | undefined;
+  try {
+    const lock = JSON.parse(readFileSync(lockPath, "utf8")) as {
+      nodes?: Record<string, { locked?: Record<string, unknown> }>;
+    };
+    locked = lock.nodes?.[name]?.locked;
+  } catch {
+    return undefined;
+  }
+  if (!locked) return undefined;
+  if (locked.type === "path" && typeof locked.path === "string" && existsSync(join(locked.path, "flake.nix"))) {
+    return locked.path;
+  }
+  const url = lockedInputUrl(locked);
+  if (!url) return undefined;
+  const nix = await resolveNix();
+  const result = await $`${nix} --extra-experimental-features nix-command --extra-experimental-features flakes flake prefetch --json ${url}`
+    .quiet().nothrow();
+  if (result.exitCode !== 0) return undefined;
+  let storePath: string | undefined;
+  try {
+    const parsed = JSON.parse(result.stdout.toString() || "null") as { storePath?: string };
+    storePath = parsed.storePath;
+  } catch {
+    return undefined;
+  }
+  if (storePath && existsSync(join(storePath, "flake.nix"))) return storePath;
+  return undefined;
+}
+
+function assertReconstructable(layer: NixLayer): void {
+  const blocked =
+    layer.packages.length > 0 ||
+    Object.keys(layer.mcp ?? {}).length > 0 ||
+    Object.keys(layer.models?.providers ?? {}).length > 0 ||
+    Boolean(layer.models?.default) ||
+    Boolean(layer.triggerProvider) ||
+    Object.keys(layer.triggers ?? {}).length > 0 ||
+    Object.keys(layer.scripts ?? {}).length > 0;
+  if (blocked) {
+    throw new Error(
+      `layer '${layer.name}' source directory is missing; cannot publish a flake archive`,
+    );
+  }
+}
+
+/**
+ * Skill-only layers are fully described by the eval export (pinned skills and
+ * copied files). Write that as a self-contained flake when no source tree exists.
+ */
+function materializeLayerSource(layer: NixLayer): string {
+  assertReconstructable(layer);
+  if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(layer.name)) {
+    throw new Error(`unsafe layer name '${layer.name}'`);
+  }
+  const dir = mkdtempSync(join(tmpdir(), "rig-layer-src-"));
+  const skills = (layer.skills ?? []).map((skill) => {
+    safeLayerRel(skill.name);
+    let path: string | null = null;
+    if (skill.path) {
+      if (!existsSync(skill.path)) {
+        throw new Error(`layer '${layer.name}' skill '${skill.name}' source is missing`);
+      }
+      const rel = statSync(skill.path).isDirectory()
+        ? `skills/${skill.name}`
+        : `skills/${skill.name}/${basename(skill.path)}`;
+      mkdirSync(dirname(join(dir, rel)), { recursive: true });
+      cpSync(skill.path, join(dir, rel), { recursive: true });
+      path = rel;
+    }
+    return {
+      name: skill.name,
+      repo: skill.repo,
+      skill: skill.skill,
+      rev: skill.rev,
+      hash: skill.hash,
+      path,
+    };
+  });
+  const files: Record<string, { source: string; mergeable: boolean }> = {};
+  for (const file of layer.files ?? []) {
+    const rel = `files/${safeLayerRel(file.path)}`;
+    if (!existsSync(file.source)) {
+      throw new Error(`layer '${layer.name}' file '${file.path}' source is missing`);
+    }
+    mkdirSync(dirname(join(dir, rel)), { recursive: true });
+    cpSync(file.source, join(dir, rel), { recursive: true });
+    files[file.path] = { source: rel, mergeable: file.mergeable };
+  }
+  const spec = {
+    description: layer.description ?? "",
+    compose: layer.depends ?? layer.compose ?? [],
+    skills,
+    files,
+    hooks: layer.hooks ?? [],
+    secrets: layer.secrets ?? {},
+    sandbox: layer.sandbox ?? {
+      networkAllow: [],
+      networkDeny: [],
+      fsWriteAllow: [],
+      fsWriteDeny: [],
+    },
+  };
+  writeFileSync(join(dir, "spec.json"), JSON.stringify(spec));
+  writeFileSync(join(dir, "flake.nix"), `{
+  description = "rig layer";
+  outputs = { self, ... }: {
+    layer = import ./default.nix;
+  };
+}
+`);
+  writeFileSync(join(dir, "default.nix"), `{ lib, layers, ... }:
+let
+  spec = builtins.fromJSON (builtins.readFile ./spec.json);
+  rel = p: ./. + ("/" + p);
+  skill = s: {
+    inherit (s) name;
+  }
+  // lib.optionalAttrs (s.repo != null) { inherit (s) repo; }
+  // lib.optionalAttrs (s.skill != null) { inherit (s) skill; }
+  // lib.optionalAttrs (s.rev != null) { inherit (s) rev; }
+  // lib.optionalAttrs (s.hash != null) { inherit (s) hash; }
+  // lib.optionalAttrs (s.path != null) { path = rel s.path; };
+  file = f: {
+    source = rel f.source;
+    mergeable = f.mergeable;
+  };
+in
+{
+  description = spec.description;
+  skills = map skill spec.skills;
+  sandbox = {
+    network.allow = spec.sandbox.networkAllow;
+    network.deny = spec.sandbox.networkDeny;
+    fs.writeAllow = spec.sandbox.fsWriteAllow;
+    fs.writeDeny = spec.sandbox.fsWriteDeny;
+  };
+}
+// lib.optionalAttrs (spec.compose != [ ]) {
+  compose = map (name: layers.\${name}) spec.compose;
+}
+// lib.optionalAttrs (spec.files != { }) {
+  files = lib.mapAttrs (_: file) spec.files;
+}
+// lib.optionalAttrs (spec.hooks != [ ]) {
+  hooks = spec.hooks;
+}
+// lib.optionalAttrs (spec.secrets != { }) {
+  secrets = spec.secrets;
+}
+`);
+  return dir;
+}
+
+/** Source tree for the published flake. Never skip the archive. */
+export async function resolveLayerSource(root: string, layer: NixLayer): Promise<ResolvedLayerSource> {
+  const present = existingLayerSource(root, layer);
+  if (present) return { dir: present, ephemeral: false };
+  const locked = await prefetchLockedLayerInput(root, layer.name);
+  if (locked) return { dir: locked, ephemeral: false };
+  return { dir: materializeLayerSource(layer), ephemeral: true };
+}
+
+async function archiveResolvedLayer(root: string, layer: NixLayer): Promise<LayerFlakeArchive> {
+  const source = await resolveLayerSource(root, layer);
+  try {
+    return await archiveLayerFlake(source.dir, layer.name);
+  } finally {
+    if (source.ephemeral) removePublishStaging(source.dir);
+  }
+}
+
 export function defaultPublishLog(message: string): void {
   console.error(`rig: ${message}`);
 }
@@ -334,7 +541,7 @@ export function samePublishedStore(
   return true;
 }
 
-async function writeRepoHome(client: S3Client, root: string, catalog: RepoCatalog): Promise<void> {
+export async function writeRepoHome(client: S3Client, root: string, catalog: RepoCatalog): Promise<void> {
   await s3Write(client, catalogKey(catalog.repo), JSON.stringify(catalog, null, 2), "application/json");
   await s3Write(client, repoIndexKey(catalog.repo), renderRepoHome(catalog), "text/html; charset=utf-8");
   const avatar = avatarFile(root, "repo");
@@ -504,14 +711,10 @@ export async function publishLayerImage(opts: {
   const build = opts.nixBuild ?? nixBuild;
   const loadLayer = opts.evalLayer ?? evalLayer;
   const loadRemote = opts.readRemoteCard ?? ((r: ImageRef) => readRemoteCard(opts.client, r));
-  const makeArchive = opts.archiveLayer ?? archiveLayerFlake;
   const tagsToWrite = normalizePublishTags(opts.tags ?? [opts.tag]);
   const system = opts.system ?? hostNixSystem();
   log(`layer ${opts.name}: evaluating`);
   const layer = await loadLayer(opts.root, opts.name);
-  const archive = existsSync(layer.dir)
-    ? await makeArchive(layer.dir, opts.name)
-    : undefined;
   const substituter = cacheUrl(opts.repo);
   const ref: ImageRef = { repo: opts.repo, kind: "layer", name: opts.name, tag: opts.tag };
   const latestRef: ImageRef = { ...ref, tag: "latest" };
@@ -525,22 +728,23 @@ export async function publishLayerImage(opts: {
     storePath = await build(flakeInstallable(opts.root, `layers-${opts.name}-root`, system));
   }
 
-  // Tag-on-change default: skip when @latest already points at this storePath.
+  // Tag-on-change: skip when @latest already has this store and a flake archive.
   const remoteLatest = await loadRemote(latestRef);
-  if (
-    samePublishedStore(remoteLatest, storePath, system) &&
-    (!archive || Boolean(remoteLatest?.flake))
-  ) {
+  if (samePublishedStore(remoteLatest, storePath, system) && remoteLatest?.flake) {
     log(`layer ${opts.name}: unchanged (${storePath || "no storePath"})`);
     opts.onStatus?.("skipped", sizeBytes || remoteLatest?.sizeBytes || 0);
     return {
       ref: latestRef,
       storePath,
       uploaded: 0,
-      card: remoteLatest!,
+      card: remoteLatest,
       unchanged: true,
     };
   }
+
+  const archive = opts.archiveLayer
+    ? await opts.archiveLayer(layer.dir, opts.name)
+    : await archiveResolvedLayer(opts.root, layer);
 
   if (layer.packages.length > 0) {
     opts.onStatus?.("pushing");
@@ -580,28 +784,24 @@ export async function publishLayerImage(opts: {
         cacheUrl: substituter,
         sizeBytes,
         versions: nextVersions,
-        ...(archive ? {
-          flake: {
-            url: publicObjectUrl(opts.repo, `${objectPrefix(tagRef)}/${archive.fileName}`),
-            narHash: archive.narHash,
-          },
-        } : {}),
+        flake: {
+          url: publicObjectUrl(opts.repo, `${objectPrefix(tagRef)}/${archive.fileName}`),
+          narHash: archive.narHash,
+        },
       }),
       system,
       { storePath: storePath || undefined, sizeBytes },
       remoteLatest,
     );
     log(`layer ${opts.name}: writing card @${tag}`);
-    if (archive) {
-      await s3Write(opts.client, `${objectPrefix(tagRef)}/${archive.fileName}`, archive.bytes, "application/gzip");
-      if (mirrorLatest && tag === tagsToWrite[tagsToWrite.length - 1] && tag !== "latest") {
-        await s3Write(
-          opts.client,
-          `${objectPrefix({ ...tagRef, tag: "latest" })}/${archive.fileName}`,
-          archive.bytes,
-          "application/gzip",
-        );
-      }
+    await s3Write(opts.client, `${objectPrefix(tagRef)}/${archive.fileName}`, archive.bytes, "application/gzip");
+    if (mirrorLatest && tag === tagsToWrite[tagsToWrite.length - 1] && tag !== "latest") {
+      await s3Write(
+        opts.client,
+        `${objectPrefix({ ...tagRef, tag: "latest" })}/${archive.fileName}`,
+        archive.bytes,
+        "application/gzip",
+      );
     }
     await writeCardObjects(opts.client, opts.root, tagRef, card, {
       mirrorLatest: mirrorLatest && tag === tagsToWrite[tagsToWrite.length - 1],
