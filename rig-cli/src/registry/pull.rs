@@ -109,7 +109,8 @@ pub struct RealizedImage {
 
 /// Case-insensitive scheme prefix test (mirrors `/^scheme/i` in TS).
 fn has_prefix_ci(raw: &str, prefix: &str) -> bool {
-    raw.len() >= prefix.len() && raw[..prefix.len()].eq_ignore_ascii_case(prefix)
+    raw.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 fn has_http_scheme(raw: &str) -> bool {
@@ -287,6 +288,7 @@ pub fn pull_image(raw: &str, cfg: &KitConfig, system: NixSystem) -> Result<PullR
     let substituter = selected
         .cache_url
         .clone()
+        .filter(|cache| !cache.is_empty())
         .unwrap_or_else(|| cache_url(&image_ref.repo));
     let flake_path = match (&selected.kind, &selected.flake) {
         (ImageKind::Layer, Some(flake)) => Some(prefetch_layer_flake(flake)?),
@@ -830,6 +832,17 @@ mod tests {
         assert!(is_image_pull_ref("deepwriter", &some));
         assert!(is_image_pull_ref("deepwriter@v1", &some));
         assert!(!is_image_pull_ref("a/b", &some));
+    }
+
+    #[test]
+    fn is_image_pull_ref_does_not_panic_on_multibyte_after_a_short_prefix() {
+        // `abcdé` is 6 bytes; the scheme test slices the first 5 bytes, which
+        // lands inside the two-byte `é`. The old `raw[..n]` panicked here.
+        let none = cfg(&[]);
+        assert!(!is_image_pull_ref("abcdé", &none));
+        assert!(!has_prefix_ci("abcdé", "s3://"));
+        assert!(!has_prefix_ci("abé", "http://"));
+        assert!(has_prefix_ci("https://x", "HTTPS://"));
     }
 
     #[test]
