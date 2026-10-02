@@ -10,4 +10,5 @@ pub mod publish;
 pub mod pull;
 pub mod repo;
 pub mod runtime;
+pub mod secrets;
 pub mod session;

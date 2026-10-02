@@ -1,6 +1,8 @@
 use clap::Parser;
 
-use crate::cli::args::{AgentCmd, CardCmd, Cli, Command, LayerCmd, RepoCmd, WorkspaceCmd};
+use crate::cli::args::{
+    AgentCmd, CardCmd, Cli, Command, LayerCmd, RepoCmd, SecretsCmd, WorkspaceCmd,
+};
 use crate::cli::commands::catalog::{self, ArtifactKind};
 use crate::cli::commands::inspect;
 use crate::cli::commands::new;
@@ -70,6 +72,13 @@ pub fn run() -> i32 {
             }
         },
         Some(Command::Config { cmd }) => crate::cli::commands::config::dispatch(&cmd, &out),
+        Some(Command::Secrets { cmd }) => match cmd {
+            SecretsCmd::Check { agent } => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let root = resolve_root(&cwd);
+                crate::cli::commands::secrets::run(&root, &agent, &out)
+            }
+        },
         Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
         Some(Command::Session { cmd }) => crate::cli::commands::session::dispatch(&cmd, &out),
         Some(Command::Attach { target, runtime }) => {
