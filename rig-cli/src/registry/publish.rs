@@ -758,19 +758,37 @@ fn safe_layer_rel(path: &str) -> Result<String, RigError> {
     Ok(path.to_string())
 }
 
-/// Make sure the source tree is a self-contained, evaluable layer flake.
-pub fn validate_layer_flake(source_dir: &Path, name: &str) -> Result<(), RigError> {
-    let root = std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
-    if !root.join("flake.nix").exists() {
-        return Err(RigError::new(format!(
-            "layer '{name}' cannot be published: missing flake.nix"
-        )));
+/// Lexically normalize a path: drop `.`, resolve `..` by popping the previous
+/// component. Never touches the filesystem. Mirrors `path.resolve`, so
+/// `root/sub/../common.nix` becomes `root/common.nix` and can be containment
+/// checked against `root` even though the original spelling had a `..`.
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
     }
+    out
+}
+
+/// Reject layer imports that escape the layer root. Pure, filesystem-read only
+/// (no `nix`), so it is directly testable. `root` must already be absolute.
+pub fn check_layer_imports(root: &Path, name: &str) -> Result<(), RigError> {
+    let root = normalize_lexical(root);
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut queue = vec![root.join("flake.nix")];
     while let Some(file) = queue.pop() {
-        let file = std::path::absolute(&file).unwrap_or(file);
         if !seen.insert(file.clone()) {
+            continue;
+        }
+        if !file.is_file() {
             continue;
         }
         let body = std::fs::read_to_string(&file)
@@ -783,31 +801,32 @@ pub fn validate_layer_flake(source_dir: &Path, name: &str) -> Result<(), RigErro
                 .map(|m| m.as_str().to_string());
             let Some(raw) = raw else { continue };
             let base = file.parent().unwrap_or(Path::new("."));
-            let target = std::path::absolute(base.join(&raw)).unwrap_or_else(|_| base.join(&raw));
-            match target.strip_prefix(&root) {
-                Ok(rel) => {
-                    if rel
-                        .components()
-                        .any(|c| c == std::path::Component::ParentDir)
-                    {
-                        return Err(RigError::new(format!(
-                            "layer '{name}' imports a path outside the layer ({}); the flake archive must be self-contained",
-                            target.display()
-                        )));
-                    }
-                }
-                Err(_) => {
-                    return Err(RigError::new(format!(
-                        "layer '{name}' imports a path outside the layer ({}); the flake archive must be self-contained",
-                        target.display()
-                    )));
-                }
+            let target = normalize_lexical(&base.join(&raw));
+            if target.strip_prefix(&root).is_err() {
+                return Err(RigError::new(format!(
+                    "layer '{name}' imports a path outside the layer ({}); the flake archive must be self-contained",
+                    target.display()
+                )));
             }
             if target.is_file() {
                 queue.push(target);
             }
         }
     }
+    Ok(())
+}
+
+/// Make sure the source tree is a self-contained, evaluable layer flake.
+pub fn validate_layer_flake(source_dir: &Path, name: &str) -> Result<(), RigError> {
+    let root = normalize_lexical(
+        &std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf()),
+    );
+    if !root.join("flake.nix").exists() {
+        return Err(RigError::new(format!(
+            "layer '{name}' cannot be published: missing flake.nix"
+        )));
+    }
+    check_layer_imports(&root, name)?;
 
     let nix = resolve_nix()?;
     let expr = format!(
@@ -2377,5 +2396,74 @@ mod tests {
     #[test]
     fn card_system_closure_default_is_empty() {
         assert_eq!(CardSystemClosure::default().store_path, None);
+    }
+
+    #[test]
+    fn normalize_lexical_resolves_dot_and_dotdot() {
+        assert_eq!(
+            normalize_lexical(Path::new("/a/b/../c/./d")),
+            PathBuf::from("/a/c/d")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(normalize_lexical(Path::new("/a/..")), PathBuf::from("/"));
+    }
+
+    struct ImportTemp(PathBuf);
+
+    impl ImportTemp {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("rig-layer-imports-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, body).unwrap();
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ImportTemp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn transitive_dotdot_import_inside_root_is_accepted() {
+        let tmp = ImportTemp::new("inside");
+        tmp.write("flake.nix", "import ./sub/x.nix\n");
+        tmp.write("sub/x.nix", "import ../common.nix\n");
+        tmp.write("common.nix", "{ }\n");
+        assert!(check_layer_imports(tmp.path(), "inside").is_ok());
+    }
+
+    #[test]
+    fn dotdot_import_escaping_root_is_rejected() {
+        // `outside.nix` sits next to (not inside) the layer root.
+        let parent = ImportTemp::new("outside");
+        parent.write("outside.nix", "{ }\n");
+        let root = parent.path().join("layer");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("flake.nix"), "import ./sub/x.nix\n").unwrap();
+        std::fs::write(root.join("sub/x.nix"), "import ../../outside.nix\n").unwrap();
+        let err = check_layer_imports(&root, "escape").unwrap_err();
+        assert!(
+            err.message.contains("imports a path outside the layer"),
+            "got: {}",
+            err.message
+        );
     }
 }
