@@ -4,7 +4,7 @@ use assert_cmd::Command;
 fn unimplemented_command_fails_loudly() {
     let assert = Command::cargo_bin("rig")
         .unwrap()
-        .args(["pull", "some-agent"])
+        .args(["nuke", "--confirm"])
         .assert()
         .failure()
         .code(1);

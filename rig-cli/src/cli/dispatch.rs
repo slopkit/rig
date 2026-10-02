@@ -84,6 +84,11 @@ pub fn run() -> i32 {
             let root = resolve_root(&cwd);
             inspect::run(&root, &reference, &cwd, &out)
         }
+        Some(Command::Pull { reference }) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let root = resolve_root(&cwd);
+            crate::cli::commands::pull::run(&root, &reference, &out)
+        }
         Some(Command::Layer { cmd }) => match cmd {
             LayerCmd::List { catalog, pulled } => {
                 catalog::dispatch(ArtifactKind::Layer, catalog, pulled, &out)
