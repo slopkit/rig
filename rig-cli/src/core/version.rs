@@ -13,6 +13,9 @@ pub const BUILD_INFO: BuildInfo = BuildInfo {
     sha: env!("RIG_BUILD_SHA"),
 };
 
+/// Runtime contract version baked from `runtime/package.json` (see spec §6).
+pub const RUNTIME_VERSION: &str = env!("RIG_RUNTIME_VERSION");
+
 pub fn format_version(info: &BuildInfo) -> String {
     format!(
         "version: {}\nbuilt: {}\ncommit: {}",
