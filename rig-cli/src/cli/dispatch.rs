@@ -72,12 +72,34 @@ pub fn run() -> i32 {
             LayerCmd::List { catalog, pulled } => {
                 catalog::dispatch(ArtifactKind::Layer, catalog, pulled, &out)
             }
+            LayerCmd::Remove {
+                reference,
+                force,
+                runtime,
+            } => catalog::remove(
+                ArtifactKind::Layer,
+                &reference,
+                force,
+                runtime.as_deref(),
+                &out,
+            ),
             _ => catalog::not_implemented(&invoked, &out),
         },
         Some(Command::Agent { cmd }) => match cmd {
             AgentCmd::List { catalog, pulled } => {
                 catalog::dispatch(ArtifactKind::Agent, catalog, pulled, &out)
             }
+            AgentCmd::Remove {
+                reference,
+                force,
+                runtime,
+            } => catalog::remove(
+                ArtifactKind::Agent,
+                &reference,
+                force,
+                runtime.as_deref(),
+                &out,
+            ),
             _ => catalog::not_implemented(&invoked, &out),
         },
         Some(_) => {

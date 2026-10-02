@@ -14,7 +14,8 @@ use crate::core::paths::Paths;
 use crate::core::root::{is_workspace_root, resolve_root};
 use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
 use crate::registry::local_images::{
-    list_local_agents, list_local_layers, open_rig_db, LocalAgent, LocalLayer,
+    list_local_agents, list_local_layers, open_rig_db, remove_local_agent, remove_local_layer,
+    LocalAgent, LocalLayer, RemoveOptions, SessionRef,
 };
 
 /// Which noun the `list` subcommand was invoked for.
@@ -215,6 +216,71 @@ pub fn dispatch(kind: ArtifactKind, catalog: bool, pulled: bool, out: &Output) -
         }
     }
     0
+}
+
+/// Run `rig layer remove` / `rig agent remove`. Without `--force`, the runtime
+/// session list guards the removal; a runtime that cannot be reached is an
+/// error rather than a silent delete.
+pub fn remove(
+    kind: ArtifactKind,
+    reference: &str,
+    force: bool,
+    runtime: Option<&str>,
+    out: &Output,
+) -> i32 {
+    if let Some(url) = runtime {
+        std::env::set_var("RIG_RUNTIME_URL", url);
+        std::env::set_var("KIT_RUNTIME_URL", url);
+    }
+    let paths = Paths::from_env();
+    let db = match open_rig_db(paths.data_dir()) {
+        Ok(db) => db,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+
+    let list_sessions = || -> Result<Vec<SessionRef>, RigError> {
+        let endpoint = crate::runtime::endpoint::resolve(&paths);
+        let client = crate::runtime::client::RuntimeClient::new(endpoint)?;
+        let sessions = crate::core::async_rt::block_on(client.list())?;
+        Ok(sessions
+            .into_iter()
+            .map(|s| SessionRef {
+                id: s.id,
+                name: s.name,
+                agent: s.agent,
+            })
+            .collect())
+    };
+
+    let mut opts = RemoveOptions::new(paths.data_dir().join("store"));
+    opts.force = force;
+    if !force {
+        opts.list_sessions = Some(&list_sessions);
+    }
+
+    let result = match kind {
+        ArtifactKind::Agent => remove_local_agent(&db, reference, &opts),
+        ArtifactKind::Layer => remove_local_layer(&db, reference, &opts),
+    };
+    match result {
+        Ok(result) => {
+            out.human(&format!("removed {}", result.image));
+            for name in &result.dropped {
+                out.human(&format!("  dropped {name}"));
+            }
+            for name in &result.kept {
+                out.human(&format!("  kept {name} (used by other images)"));
+            }
+            0
+        }
+        Err(err) => {
+            out.error(&err);
+            1
+        }
+    }
 }
 
 /// A short error used for `layer`/`agent` subcommands not yet ported.
