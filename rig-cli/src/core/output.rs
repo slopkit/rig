@@ -2,8 +2,14 @@ use std::io::{IsTerminal, Write};
 
 use serde::Serialize;
 
-use crate::cli::args::{ColorWhen, GlobalArgs};
 use crate::core::error::RigError;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
 
 pub struct Output {
     pub json: bool,
@@ -13,17 +19,17 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn from_global(global: &GlobalArgs) -> Self {
-        let color = match global.color {
-            ColorWhen::Always => true,
-            ColorWhen::Never => false,
-            ColorWhen::Auto => std::io::stdout().is_terminal(),
+    pub fn new(json: bool, color: ColorChoice, quiet: bool, verbose: u8) -> Self {
+        let color = match color {
+            ColorChoice::Always => true,
+            ColorChoice::Never => false,
+            ColorChoice::Auto => std::io::stdout().is_terminal(),
         };
         Self {
-            json: global.json,
+            json,
             color,
-            quiet: global.quiet,
-            verbose: global.verbose,
+            quiet,
+            verbose,
         }
     }
 
@@ -55,18 +61,9 @@ impl Output {
 mod tests {
     use super::*;
 
-    fn global(color: ColorWhen) -> GlobalArgs {
-        GlobalArgs {
-            json: false,
-            color,
-            quiet: false,
-            verbose: 0,
-        }
-    }
-
     #[test]
     fn always_and_never_override_tty_detection() {
-        assert!(Output::from_global(&global(ColorWhen::Always)).color);
-        assert!(!Output::from_global(&global(ColorWhen::Never)).color);
+        assert!(Output::new(false, ColorChoice::Always, false, 0).color);
+        assert!(!Output::new(false, ColorChoice::Never, false, 0).color);
     }
 }
