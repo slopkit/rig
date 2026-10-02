@@ -69,6 +69,7 @@ pub fn run() -> i32 {
                 new::run_workspace(&cwd, dir.as_deref(), &out)
             }
         },
+        Some(Command::Config { cmd }) => crate::cli::commands::config::dispatch(&cmd, &out),
         Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
         Some(Command::Session { cmd }) => crate::cli::commands::session::dispatch(&cmd, &out),
         Some(Command::Attach { target, runtime }) => {
