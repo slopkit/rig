@@ -337,9 +337,14 @@ pub fn realized_store_path(dest_store: &Path, store_path: &str) -> PathBuf {
 }
 
 /// Nix dest-store paths are 0555; chmod then rm so `rig agent remove --force`
-/// can GC.
+/// can GC. A path that is not a directory (e.g. a store symlink) is removed as
+/// a file.
 pub fn remove_store_path(path: &Path) {
     if !path.exists() {
+        return;
+    }
+    if !path.is_dir() {
+        let _ = std::fs::remove_file(path);
         return;
     }
     chmod_tree_writable(path);
@@ -884,6 +889,21 @@ mod tests {
         )
         .unwrap();
         image
+    }
+
+    #[test]
+    fn remove_store_path_removes_files_and_dirs() {
+        let tmp = TempDir::new("remove-path");
+        let file = tmp.path().join("a-store-file");
+        fs::write(&file, b"x").unwrap();
+        remove_store_path(&file);
+        assert!(!file.exists());
+
+        let dir = tmp.path().join("a-store-dir");
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        fs::write(dir.join("nested/f"), b"x").unwrap();
+        remove_store_path(&dir);
+        assert!(!dir.exists());
     }
 
     #[test]
