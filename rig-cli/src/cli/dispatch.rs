@@ -63,6 +63,7 @@ pub fn run() -> i32 {
             0
         }
         Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
+        Some(Command::Session { cmd }) => crate::cli::commands::session::dispatch(&cmd, &out),
         Some(Command::Inspect { reference }) => {
             let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
             let root = resolve_root(&cwd);
