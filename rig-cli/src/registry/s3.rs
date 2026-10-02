@@ -1,0 +1,743 @@
+// SigV4 S3 client over reqwest (rustls). No S3 SDK, no OpenSSL.
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hmac::{Hmac, Mac};
+use sha2::{Digest, Sha256};
+
+use crate::core::error::RigError;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// SHA-256 of the empty payload, the `x-amz-content-sha256` for bodyless requests.
+pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+const SERVICE: &str = "s3";
+const DEFAULT_REGION: &str = "us-east-1";
+
+#[derive(Debug, Clone, Default)]
+pub struct S3Credentials {
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: Option<String>,
+    pub region: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitS3Repo {
+    pub bucket: String,
+    pub bucket_prefix: String,
+    pub endpoint_hint: Option<String>,
+}
+
+fn virtual_host_regex() -> &'static regex::Regex {
+    static R: OnceLock<regex::Regex> = OnceLock::new();
+    R.get_or_init(|| regex::Regex::new(r"(?i)^(.+)\.s3([.-][a-z0-9-]+)?\.amazonaws\.com$").unwrap())
+}
+
+/// Split an image repository base into S3 bucket/prefix and endpoint hint.
+/// Ported from `image-ref.ts` `splitS3Repo`.
+pub fn split_s3_repo(repo: &str) -> SplitS3Repo {
+    if let Some(rest) = repo.strip_prefix("s3://") {
+        return match rest.split_once('/') {
+            None => SplitS3Repo {
+                bucket: rest.to_string(),
+                bucket_prefix: String::new(),
+                endpoint_hint: None,
+            },
+            Some((bucket, prefix)) => SplitS3Repo {
+                bucket: bucket.to_string(),
+                bucket_prefix: prefix.strip_suffix('/').unwrap_or(prefix).to_string(),
+                endpoint_hint: None,
+            },
+        };
+    }
+
+    let parsed = url::Url::parse(repo)
+        .unwrap_or_else(|_| url::Url::parse("https://invalid.invalid").expect("static URL parses"));
+    let host = parsed.host_str().unwrap_or("").to_string();
+    let path = parsed
+        .path()
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_string();
+
+    if let Some(caps) = virtual_host_regex().captures(&host) {
+        return SplitS3Repo {
+            bucket: caps[1].to_string(),
+            bucket_prefix: path,
+            endpoint_hint: Some(format!("https://{host}")),
+        };
+    }
+
+    let mut parts = path.splitn(2, '/');
+    let first = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("");
+    SplitS3Repo {
+        bucket: if first.is_empty() {
+            host.clone()
+        } else {
+            first.to_string()
+        },
+        bucket_prefix: rest.to_string(),
+        endpoint_hint: Some(format!("{}://{}", parsed.scheme(), host)),
+    }
+}
+
+fn has_http_scheme(repo: &str) -> bool {
+    let bytes = repo.as_bytes();
+    (bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://"))
+        || (bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://"))
+}
+
+/// Anonymous HTTPS URL for a public-read key.
+/// Ported from `image-ref.ts` `publicObjectUrl`.
+pub fn public_object_url(repo: &str, key: &str) -> String {
+    if has_http_scheme(repo) {
+        let base = repo.strip_suffix('/').unwrap_or(repo);
+        let split = split_s3_repo(repo);
+        let rel = if !split.bucket_prefix.is_empty()
+            && key.starts_with(&format!("{}/", split.bucket_prefix))
+        {
+            &key[split.bucket_prefix.len() + 1..]
+        } else {
+            key
+        };
+        return format!("{base}/{rel}");
+    }
+
+    let split = split_s3_repo(repo);
+    if let Some(hint) = split.endpoint_hint.as_deref() {
+        if !hint.contains("amazonaws.com") {
+            return format!("{}/{}/{}", hint.trim_end_matches('/'), split.bucket, key);
+        }
+    }
+    format!("https://{}.s3.amazonaws.com/{}", split.bucket, key)
+}
+
+/// Percent-encode per AWS SigV4 rules (unreserved `A-Za-z0-9-._~` unchanged).
+/// When `encode_slash` is false, `/` is preserved (canonical URI path).
+pub fn uri_encode(value: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let ch = byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else if ch == '/' && !encode_slash {
+            out.push('/');
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedRequest {
+    pub authorization: String,
+    pub signed_headers: String,
+    pub canonical_request: String,
+    pub string_to_sign: String,
+}
+
+/// Sign a request with AWS Signature Version 4. `headers` must include `host`,
+/// `x-amz-date`, and any `x-amz-content-sha256` / `x-amz-security-token` that
+/// the server must see. Names are matched case-insensitively and values trimmed.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_v4(
+    method: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    headers: &[(String, String)],
+    payload_hash: &str,
+    region: &str,
+    service: &str,
+    amz_date: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+) -> SignedRequest {
+    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, value) in headers {
+        grouped
+            .entry(name.trim().to_ascii_lowercase())
+            .or_default()
+            .push(collapse_whitespace(value));
+    }
+
+    let mut canonical_headers = String::new();
+    let mut signed_names: Vec<String> = Vec::with_capacity(grouped.len());
+    for (name, values) in &grouped {
+        canonical_headers.push_str(name);
+        canonical_headers.push(':');
+        canonical_headers.push_str(&values.join(","));
+        canonical_headers.push('\n');
+        signed_names.push(name.clone());
+    }
+    let signed_headers = signed_names.join(";");
+
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+
+    let date_stamp = amz_date.get(..8).unwrap_or(amz_date);
+    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_access_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+
+    SignedRequest {
+        authorization,
+        signed_headers,
+        canonical_request,
+        string_to_sign,
+    }
+}
+
+fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub struct S3Client {
+    http: reqwest::Client,
+    creds: S3Credentials,
+    bucket: String,
+    region: String,
+    endpoint: Option<String>,
+}
+
+struct ResolvedUrl {
+    url: String,
+    canonical_uri: String,
+    host: String,
+}
+
+struct PreparedRequest {
+    url: String,
+    headers: Vec<(String, String)>,
+}
+
+impl S3Client {
+    pub fn new(
+        creds: S3Credentials,
+        bucket: impl Into<String>,
+        region: impl Into<String>,
+        endpoint: Option<String>,
+    ) -> Result<Self, RigError> {
+        let http = reqwest::Client::builder()
+            .build()
+            .map_err(|e| RigError::new(format!("cannot build S3 HTTP client: {e}")))?;
+        Ok(Self {
+            http,
+            creds,
+            bucket: bucket.into(),
+            region: region.into(),
+            endpoint,
+        })
+    }
+
+    /// Build a client for a repository base, using credential region/endpoint
+    /// overrides and the repo's endpoint hint.
+    pub fn for_repo(repo: &str, creds: S3Credentials) -> Result<Self, RigError> {
+        let split = split_s3_repo(repo);
+        let region = creds
+            .region
+            .clone()
+            .unwrap_or_else(|| DEFAULT_REGION.to_string());
+        let endpoint = creds.endpoint.clone().or(split.endpoint_hint);
+        Self::new(creds, split.bucket, region, endpoint)
+    }
+
+    /// Path-style for non-AWS hosts; virtual-hosted for AWS.
+    fn resolve_url(&self, key: &str) -> Result<ResolvedUrl, RigError> {
+        let encoded_key = uri_encode(key, false);
+        match self.endpoint.as_deref() {
+            None => {
+                let host = if self.region == DEFAULT_REGION {
+                    format!("{}.s3.amazonaws.com", self.bucket)
+                } else {
+                    format!("{}.s3.{}.amazonaws.com", self.bucket, self.region)
+                };
+                Ok(ResolvedUrl {
+                    url: format!("https://{host}/{encoded_key}"),
+                    canonical_uri: format!("/{encoded_key}"),
+                    host,
+                })
+            }
+            Some(endpoint) => {
+                let parsed = url::Url::parse(endpoint)
+                    .map_err(|e| RigError::new(format!("invalid S3 endpoint '{endpoint}': {e}")))?;
+                let host = parsed.host_str().unwrap_or("").to_string();
+                if host.is_empty() {
+                    return Err(RigError::new(format!(
+                        "S3 endpoint '{endpoint}' has no host"
+                    )));
+                }
+                let authority = match parsed.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.clone(),
+                };
+                let scheme = parsed.scheme();
+
+                if host == "s3.amazonaws.com" || host.ends_with(".amazonaws.com") {
+                    let virtual_authority = if host.starts_with(&format!("{}.", self.bucket)) {
+                        authority.clone()
+                    } else {
+                        format!("{}.{}", self.bucket, authority)
+                    };
+                    Ok(ResolvedUrl {
+                        url: format!("{scheme}://{virtual_authority}/{encoded_key}"),
+                        canonical_uri: format!("/{encoded_key}"),
+                        host: virtual_authority,
+                    })
+                } else {
+                    let encoded_bucket = uri_encode(&self.bucket, true);
+                    Ok(ResolvedUrl {
+                        url: format!("{scheme}://{authority}/{encoded_bucket}/{encoded_key}"),
+                        canonical_uri: format!("/{encoded_bucket}/{encoded_key}"),
+                        host: authority,
+                    })
+                }
+            }
+        }
+    }
+
+    fn prepare(
+        &self,
+        method: &str,
+        key: &str,
+        payload_hash: &str,
+        extra: &[(&str, &str)],
+    ) -> Result<PreparedRequest, RigError> {
+        let target = self.resolve_url(key)?;
+        let amz_date = now_amz();
+        let mut canonical_headers: Vec<(String, String)> = vec![
+            ("host".to_string(), target.host.clone()),
+            ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
+            ("x-amz-date".to_string(), amz_date.clone()),
+        ];
+        if let Some(token) = self.creds.session_token.as_deref() {
+            if !token.is_empty() {
+                canonical_headers.push(("x-amz-security-token".to_string(), token.to_string()));
+            }
+        }
+        for (name, value) in extra {
+            canonical_headers.push((name.to_string(), value.to_string()));
+        }
+
+        let signed = sign_v4(
+            method,
+            &target.canonical_uri,
+            "",
+            &canonical_headers,
+            payload_hash,
+            &self.region,
+            SERVICE,
+            &amz_date,
+            &self.creds.access_key_id,
+            &self.creds.secret_access_key,
+        );
+
+        let mut headers: Vec<(String, String)> = canonical_headers
+            .into_iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("host"))
+            .collect();
+        headers.push(("authorization".to_string(), signed.authorization));
+
+        Ok(PreparedRequest {
+            url: target.url,
+            headers,
+        })
+    }
+
+    /// Upload `bytes`, always setting `x-amz-acl: public-read`.
+    pub async fn put(&self, key: &str, bytes: &[u8], content_type: &str) -> Result<(), RigError> {
+        let payload_hash = sha256_hex(bytes);
+        let prepared = self.prepare(
+            "PUT",
+            key,
+            &payload_hash,
+            &[("content-type", content_type), ("x-amz-acl", "public-read")],
+        )?;
+        let request = apply_headers(
+            self.http.put(&prepared.url).body(bytes.to_vec()),
+            &prepared.headers,
+        );
+        let response = request
+            .send()
+            .await
+            .map_err(|e| transport_error("PUT", key, e))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(RigError::new(format!(
+            "S3 PUT {key} failed: {status} {body}"
+        )))
+    }
+
+    /// Fetch an object. `None` on 404.
+    pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, RigError> {
+        let prepared = self.prepare("GET", key, EMPTY_SHA256, &[])?;
+        let response = apply_headers(self.http.get(&prepared.url), &prepared.headers)
+            .send()
+            .await
+            .map_err(|e| transport_error("GET", key, e))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!(
+                "S3 GET {key} failed: {status} {body}"
+            )));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| RigError::new(format!("S3 GET {key} read failed: {e}")))?;
+        Ok(Some(bytes.to_vec()))
+    }
+
+    /// True when the object exists.
+    pub async fn head(&self, key: &str) -> Result<bool, RigError> {
+        let prepared = self.prepare("HEAD", key, EMPTY_SHA256, &[])?;
+        let response = apply_headers(self.http.head(&prepared.url), &prepared.headers)
+            .send()
+            .await
+            .map_err(|e| transport_error("HEAD", key, e))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if status.is_success() {
+            return Ok(true);
+        }
+        Err(RigError::new(format!("S3 HEAD {key} failed: {status}")))
+    }
+
+    /// Delete an object (idempotent; a missing key is not an error).
+    pub async fn delete(&self, key: &str) -> Result<(), RigError> {
+        let prepared = self.prepare("DELETE", key, EMPTY_SHA256, &[])?;
+        let response = apply_headers(self.http.delete(&prepared.url), &prepared.headers)
+            .send()
+            .await
+            .map_err(|e| transport_error("DELETE", key, e))?;
+        let status = response.status();
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(RigError::new(format!(
+            "S3 DELETE {key} failed: {status} {body}"
+        )))
+    }
+}
+
+fn apply_headers(
+    mut request: reqwest::RequestBuilder,
+    headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    request
+}
+
+fn transport_error(method: &str, key: &str, error: reqwest::Error) -> RigError {
+    RigError::new(format!("S3 {method} {key} request failed: {error}"))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// Current UTC time as an AWS `x-amz-date` (`YYYYMMDDTHHMMSSZ`).
+fn now_amz() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Days since Unix epoch to civil (`proleptic Gregorian`) date.
+/// Howard Hinnant's `civil_from_days`.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_ACCESS: &str = "AKIDEXAMPLE";
+    const TEST_SECRET: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
+    const TEST_DATE: &str = "20150830T123600Z";
+    const TEST_TOKEN: &str = "AQoDYXdzEPT//////////wEXAMPLEtc764bNrC9SAPBSM22wDOk4x4HIZ8j4FZTwdQWLWsKWHGBuFqwAeMicRXmxfpSPfIeoIYRqTflfKD8YUuwthAx7mSEI/qkPpKPi/kMcGdQrmGdeehM4IC1NtBmUpp2wUE8phUZampKsburEDy0KPkyQDYwT7WZ0wq5VSXDvp75YU9HFvlRd8Tx6q6fE8YQcHNVXAkiY9q6d+xo0rKwT38xVqr7ZD0u0iPPkUL64lIZbqBAz+scqKmlzm8FDrypNC9Yjc8fPOLn9FX9KSYvKTr4rvx3iSIlTJabIQwj2ICCR/oLxBA==";
+
+    fn h(name: &str, value: &str) -> (String, String) {
+        (name.to_string(), value.to_string())
+    }
+
+    #[test]
+    fn sign_v4_matches_aws_get_vanilla_vector() {
+        let headers = vec![
+            h("host", "example.amazonaws.com"),
+            h("x-amz-date", TEST_DATE),
+        ];
+        let signed = sign_v4(
+            "GET",
+            "/",
+            "",
+            &headers,
+            EMPTY_SHA256,
+            "us-east-1",
+            "service",
+            TEST_DATE,
+            TEST_ACCESS,
+            TEST_SECRET,
+        );
+        assert_eq!(
+            signed.canonical_request,
+            "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            signed.string_to_sign,
+            "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\nbb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63"
+        );
+        assert_eq!(signed.signed_headers, "host;x-amz-date");
+        assert_eq!(
+            signed.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+        );
+    }
+
+    #[test]
+    fn sign_v4_matches_aws_session_token_vector() {
+        let headers = vec![
+            h("host", "example.amazonaws.com"),
+            h("x-amz-date", TEST_DATE),
+            h("x-amz-security-token", TEST_TOKEN),
+        ];
+        let signed = sign_v4(
+            "POST",
+            "/",
+            "",
+            &headers,
+            EMPTY_SHA256,
+            "us-east-1",
+            "service",
+            TEST_DATE,
+            TEST_ACCESS,
+            TEST_SECRET,
+        );
+        assert_eq!(
+            signed.signed_headers,
+            "host;x-amz-date;x-amz-security-token"
+        );
+        assert_eq!(
+            signed.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date;x-amz-security-token, Signature=85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead"
+        );
+    }
+
+    #[test]
+    fn sign_v4_put_with_session_token() {
+        // Expected signature produced by an independent reference implementation
+        // (Python hmac/hashlib) for this exact canonical request.
+        let body = br#"{"hello":"world"}"#;
+        let payload_hash = sha256_hex(body);
+        assert_eq!(
+            payload_hash,
+            "93a23971a914e5eacbf0a8d25154cda309c3c1c72fbb9914d47c60f3cb681588"
+        );
+        let headers = vec![
+            h("content-type", "application/json"),
+            h("host", "repo.slopkit.dev"),
+            h("x-amz-acl", "public-read"),
+            h("x-amz-content-sha256", &payload_hash),
+            h("x-amz-date", TEST_DATE),
+            h("x-amz-security-token", TEST_TOKEN),
+        ];
+        let signed = sign_v4(
+            "PUT",
+            "/bucket/agents/x@latest/card.json",
+            "",
+            &headers,
+            &payload_hash,
+            "us-east-1",
+            "s3",
+            TEST_DATE,
+            TEST_ACCESS,
+            TEST_SECRET,
+        );
+        assert!(signed.signed_headers.contains("x-amz-security-token"));
+        assert_eq!(
+            signed.authorization,
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-acl;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=be3fd92ce73c2a4270a7edefede3e2f0a7eec4adf37c5bda2ecefa0cbd0c0d3f"
+        );
+    }
+
+    #[test]
+    fn split_s3_repo_table() {
+        let cases: &[(&str, &str, &str, Option<&str>)] = &[
+            ("s3://bucket/a/b", "bucket", "a/b", None),
+            ("s3://bucket", "bucket", "", None),
+            ("s3://bucket/", "bucket", "", None),
+            (
+                "https://repo.slopkit.dev",
+                "repo.slopkit.dev",
+                "",
+                Some("https://repo.slopkit.dev"),
+            ),
+            (
+                "https://repo.slopkit.dev/",
+                "repo.slopkit.dev",
+                "",
+                Some("https://repo.slopkit.dev"),
+            ),
+            (
+                "https://bucket.s3.amazonaws.com/prefix",
+                "bucket",
+                "prefix",
+                Some("https://bucket.s3.amazonaws.com"),
+            ),
+            (
+                "https://bucket.s3.us-east-1.amazonaws.com/a/b",
+                "bucket",
+                "a/b",
+                Some("https://bucket.s3.us-east-1.amazonaws.com"),
+            ),
+            (
+                "https://path.example.com/mybucket/prefix",
+                "mybucket",
+                "prefix",
+                Some("https://path.example.com"),
+            ),
+        ];
+        for (repo, bucket, prefix, hint) in cases {
+            let got = split_s3_repo(repo);
+            assert_eq!(got.bucket, *bucket, "bucket for {repo}");
+            assert_eq!(got.bucket_prefix, *prefix, "prefix for {repo}");
+            assert_eq!(got.endpoint_hint.as_deref(), *hint, "hint for {repo}");
+        }
+    }
+
+    #[test]
+    fn public_object_url_table() {
+        assert_eq!(
+            public_object_url("https://repo.slopkit.dev", "agents/x@latest"),
+            "https://repo.slopkit.dev/agents/x@latest"
+        );
+        assert_eq!(
+            public_object_url("https://repo.slopkit.dev/", "catalog.json"),
+            "https://repo.slopkit.dev/catalog.json"
+        );
+        assert_eq!(
+            public_object_url("s3://bucket", "key"),
+            "https://bucket.s3.amazonaws.com/key"
+        );
+        assert_eq!(
+            public_object_url("s3://bucket/prefix", "prefix/nars/x.nar"),
+            "https://bucket.s3.amazonaws.com/prefix/nars/x.nar"
+        );
+        assert_eq!(
+            public_object_url(
+                "https://bucket.s3.amazonaws.com/prefix",
+                "prefix/catalog.json"
+            ),
+            "https://bucket.s3.amazonaws.com/prefix/catalog.json"
+        );
+        assert_eq!(
+            public_object_url("https://bucket.s3.amazonaws.com/prefix", "other"),
+            "https://bucket.s3.amazonaws.com/prefix/other"
+        );
+    }
+
+    #[test]
+    fn uri_encode_keeps_unreserved_and_slashes() {
+        assert_eq!(uri_encode("agents/x@latest", false), "agents/x%40latest");
+        assert_eq!(uri_encode("a b", false), "a%20b");
+        assert_eq!(uri_encode("a/b", true), "a%2Fb");
+        assert_eq!(uri_encode("AZaz09-._~", false), "AZaz09-._~");
+    }
+
+    #[test]
+    fn civil_from_days_handles_known_epochs() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn resolves_path_style_and_virtual_hosted_urls() {
+        let creds = S3Credentials {
+            access_key_id: "a".into(),
+            secret_access_key: "b".into(),
+            ..Default::default()
+        };
+        let custom = S3Client::new(
+            creds.clone(),
+            "repo.slopkit.dev",
+            "us-east-1",
+            Some("https://repo.slopkit.dev".into()),
+        )
+        .unwrap();
+        let resolved = custom.resolve_url("catalog.json").unwrap();
+        assert_eq!(
+            resolved.url,
+            "https://repo.slopkit.dev/repo.slopkit.dev/catalog.json"
+        );
+        assert_eq!(resolved.canonical_uri, "/repo.slopkit.dev/catalog.json");
+        assert_eq!(resolved.host, "repo.slopkit.dev");
+
+        let aws = S3Client::new(creds, "bucket", "us-east-1", None).unwrap();
+        let resolved = aws.resolve_url("nars/x.nar").unwrap();
+        assert_eq!(resolved.url, "https://bucket.s3.amazonaws.com/nars/x.nar");
+        assert_eq!(resolved.canonical_uri, "/nars/x.nar");
+        assert_eq!(resolved.host, "bucket.s3.amazonaws.com");
+    }
+}
