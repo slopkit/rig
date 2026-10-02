@@ -123,6 +123,7 @@ fn nix_code(text: &str) -> String {
                     if bytes[i] == b'\\' { i += 1; }
                     i += 1;
                 }
+                i += 1; // consume the closing quote
                 out.push_str("\"\"");
             }
             b'\'' if i + 1 < bytes.len() && bytes[i + 1] == b'\'' => {
