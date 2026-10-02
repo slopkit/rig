@@ -1,15 +1,25 @@
 use clap::Parser;
 
 use crate::cli::args::{Cli, Command};
+use crate::cli::{completion, help};
+use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::version::{format_version, BUILD_INFO};
+
+#[derive(serde::Serialize)]
+struct VersionJson<'a> {
+    version: &'a str,
+    built: &'a str,
+    commit: &'a str,
+}
 
 pub fn run() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
 
-    if argv.get(1).map(String::as_str) == Some("--version")
-        || argv.get(1).map(String::as_str) == Some("-V")
-    {
+    if matches!(
+        argv.get(1).map(String::as_str),
+        Some("--version") | Some("-V")
+    ) {
         println!("{}", format_version(&BUILD_INFO));
         return 0;
     }
@@ -23,15 +33,12 @@ pub fn run() -> i32 {
     };
 
     let out = Output::from_global(&cli.global);
+    let invoked = argv.get(1).cloned().unwrap_or_default();
+
     match cli.command {
+        None => help::print_help(None),
         Some(Command::Version) => {
             if out.json {
-                #[derive(serde::Serialize)]
-                struct VersionJson<'a> {
-                    version: &'a str,
-                    built: &'a str,
-                    commit: &'a str,
-                }
                 out.print_json(&VersionJson {
                     version: BUILD_INFO.version,
                     built: BUILD_INFO.date,
@@ -42,12 +49,16 @@ pub fn run() -> i32 {
             }
             0
         }
-        None => {
-            // `rig` with no subcommand prints help (Task 3); for now, usage.
-            use clap::CommandFactory;
-            let _ = Cli::command().print_help();
-            println!();
+        Some(Command::Help { command }) => help::print_help(command.as_deref()),
+        Some(Command::Completion { shell }) => {
+            completion::print_completion(shell);
             0
+        }
+        Some(_) => {
+            out.error(&RigError::new(format!(
+                "'rig {invoked}' is not implemented yet in the Rust CLI"
+            )));
+            1
         }
     }
 }
