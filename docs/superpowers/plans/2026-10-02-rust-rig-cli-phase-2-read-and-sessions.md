@@ -348,7 +348,7 @@ mod tests {
   - `registry::catalog::{list_layers(root) -> Vec<LayerInfo>, list_agents(root) -> Vec<AgentInfo>}` (`LayerInfo { name, description, path }`, `AgentInfo { name, compose, path }`).
   - `cli::commands::catalog::dispatch(kind: ArtifactKind, cmd: &LayerCmd|&AgentCmd, out: &Output) -> i32` for `list`, and `--json` shapes `{ catalog: [...], pulled: [...] }`. Default shows both sections; `--catalog`/`--pulled` narrow.
 
-- [ ] **Step 1: Write the failing test** — with `RIG_CONFIG_DIR` and `RIG_DATA_DIR` in a temp dir and no workspace, `rig layer list --pulled` succeeds and prints `(no pulled layers)`; `rig layer list --json` parses to an object with `catalog`/`pulled` arrays. (Catalog requires a workspace/nix, so only the pulled path is integration-tested.)
+- [ ] **Step 1: Write the failing test** — with `RIG_CONFIG_DIR` and `RIG_DATA_DIR` in a temp dir and no workspace, `rig layer list --pulled` succeeds and prints `No pulled layers.` (the TypeScript reference's empty text); `rig layer list --json` parses to an object with `catalog`/`pulled` arrays. (Catalog requires a workspace/nix, so only the pulled path is integration-tested.)
 - [ ] **Step 2: Run to verify failure.**
 - [ ] **Step 3: Implement** catalog (uses `nix::eval::eval_catalog`, `join(root,"layers",name)`) and the command; when not in a workspace, omit the catalog section with a short note instead of erroring. Add `--json`/`--catalog`/`--pulled` handling and wire `Layer`/`Agent` list arms in `dispatch.rs` (keep the stub catch-all until all subcommands are ported).
 - [ ] **Step 4: Run tests, commit** — `feat(rig-cli): list catalog and pulled layers/agents`.
