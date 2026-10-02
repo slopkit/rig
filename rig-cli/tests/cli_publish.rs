@@ -75,6 +75,52 @@ fn publish_all_without_repo_exits_1() {
 }
 
 #[test]
+fn publish_named_registry_http_push_is_refused() {
+    let dir = temp_dir("named-http");
+    std::fs::write(
+        dir.join("flake.nix"),
+        "outputs = args: args.rig.lib.workspace args;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("rig.toml"),
+        "[registries.web.layers]\nbaseUrl = \"https://example.test/layers\"\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("layers/git")).unwrap();
+    std::fs::write(
+        dir.join("layers/git/default.nix"),
+        "{ ... }: { description = \"git\"; }\n",
+    )
+    .unwrap();
+
+    let assert = rig(&dir)
+        .args(["publish", "web/git@v1"])
+        .assert()
+        .failure()
+        .code(1);
+    let stderr = stderr_of(&assert);
+    assert!(
+        stderr.contains("push to http(s) registry 'web' is not implemented"),
+        "got: {stderr:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn publish_without_workspace_reports_the_workspace_error() {
+    let dir = temp_dir("no-workspace");
+    let assert = rig(&dir)
+        .args(["publish", "repo.slopkit.dev/agents/x:1"])
+        .assert()
+        .failure()
+        .code(1);
+    let stderr = stderr_of(&assert);
+    assert!(stderr.contains("needs a rig workspace"), "got: {stderr:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn repo_remove_is_wired_and_needs_credentials() {
     let dir = temp_dir("repo-remove");
     let assert = rig(&dir)

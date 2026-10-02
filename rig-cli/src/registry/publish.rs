@@ -34,6 +34,9 @@ use crate::registry::card_build::{
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
 use crate::registry::catalog::{list_agents, list_layers};
+use crate::registry::pull::{
+    flake_metadata, parse_layer_ref, write_flake_ref, FlakeRefRecord, KitConfig,
+};
 use crate::registry::s3::{public_object_url, split_s3_repo, S3Client, S3Credentials};
 use crate::session::secrets_s3::load_s3_credentials;
 
@@ -741,13 +744,6 @@ pub fn lock_hash_from_nix_json(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn import_regex() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(r#"\b(?:import|path)\s+(?:"([^"]+)"|'([^']+)'|(\.\.?/[^\s;,)]+))"#).unwrap()
-    })
-}
-
 fn safe_layer_rel(path: &str) -> Result<String, RigError> {
     if path.is_empty()
         || Path::new(path).is_absolute()
@@ -793,13 +789,7 @@ pub fn check_layer_imports(root: &Path, name: &str) -> Result<(), RigError> {
         }
         let body = std::fs::read_to_string(&file)
             .map_err(|e| RigError::new(format!("cannot read {}: {e}", file.display())))?;
-        for caps in import_regex().captures_iter(&body) {
-            let raw = caps
-                .get(1)
-                .or_else(|| caps.get(2))
-                .or_else(|| caps.get(3))
-                .map(|m| m.as_str().to_string());
-            let Some(raw) = raw else { continue };
+        for raw in crate::nix::source::import_targets(&body) {
             let base = file.parent().unwrap_or(Path::new("."));
             let target = normalize_lexical(&base.join(&raw));
             if target.strip_prefix(&root).is_err() {
@@ -1085,7 +1075,9 @@ fn assert_reconstructable(layer: &LayerMeta) -> Result<(), RigError> {
         || !layer.mcp.is_empty()
         || !layer.models.providers.is_empty()
         || layer.models.default.is_some()
-        || !layer.scripts.is_empty();
+        || !layer.scripts.is_empty()
+        || !layer.triggers.is_empty()
+        || layer.trigger_provider.is_some();
     if blocked {
         return Err(RigError::new(format!(
             "layer '{}' source directory is missing; cannot publish a flake archive",
@@ -1287,6 +1279,94 @@ fn archive_resolved_layer(root: &Path, layer: &LayerMeta) -> Result<LayerFlakeAr
         remove_publish_staging(&source.dir);
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem flake registry (publish absorbs push's registry form)
+// ---------------------------------------------------------------------------
+
+/// Publish a layer flake to a filesystem `rig.toml` registry.
+///
+/// Port of `pushLayer` in `rig/src/lib/registry.ts`: copy the flake tree to
+/// `<baseUrl>/<name>/<tag>/`, then lock that path and write `flake-ref.json`.
+/// HTTP(S) registries are not supported.
+pub fn push_layer(
+    source_dir: &Path,
+    reference: &str,
+    cfg: &KitConfig,
+) -> Result<PathBuf, RigError> {
+    let parsed = parse_layer_ref(reference)?;
+    let registry = cfg
+        .registries
+        .get(&parsed.registry)
+        .ok_or_else(|| RigError::new(format!("unknown registry '{}'", parsed.registry)))?;
+    let base_url = registry
+        .layers
+        .as_ref()
+        .map(|layers| layers.base_url.clone())
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| {
+            RigError::new(format!(
+                "registry '{}' has no layers.baseUrl",
+                parsed.registry
+            ))
+        })?;
+    if base_url.starts_with("http://") || base_url.starts_with("https://") {
+        return Err(RigError::new(format!(
+            "push to http(s) registry '{}' is not implemented — use a filesystem layers.baseUrl",
+            parsed.registry
+        )));
+    }
+    if !source_dir.is_dir() {
+        return Err(RigError::new(format!(
+            "layer source not found: {}",
+            source_dir.display()
+        )));
+    }
+    if !source_dir.join("flake.nix").exists() {
+        return Err(RigError::new(format!(
+            "refusing to push: {} is not a flake (missing flake.nix) — layers are flakes",
+            source_dir.display()
+        )));
+    }
+
+    let dest = Path::new(&base_url).join(&parsed.name).join(&parsed.tag);
+    let src_resolved = std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
+    let dest_resolved = std::path::absolute(&dest).unwrap_or_else(|_| dest.clone());
+    if src_resolved == dest_resolved {
+        return Err(RigError::new(format!(
+            "refusing to push: source and destination are the same path ({})",
+            src_resolved.display()
+        )));
+    }
+    if dest_resolved.starts_with(&src_resolved) || src_resolved.starts_with(&dest_resolved) {
+        return Err(RigError::new(format!(
+            "refusing to push: source and destination overlap ({} vs {})",
+            src_resolved.display(),
+            dest_resolved.display()
+        )));
+    }
+
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest)
+            .map_err(|e| RigError::new(format!("cannot clear {}: {e}", dest.display())))?;
+    }
+    copy_dir_all(&src_resolved, &dest_resolved)?;
+    let flake_url = format!("path:{}", dest_resolved.display());
+    let locked = flake_metadata(&flake_url)?;
+    write_flake_ref(
+        &dest_resolved,
+        &FlakeRefRecord {
+            kind: "flake".to_string(),
+            url: flake_url,
+            locked,
+            registry: parsed.registry,
+            name: parsed.name,
+            tag: parsed.tag,
+            resolved_at: now_iso8601(),
+        },
+    )?;
+    Ok(dest_resolved)
 }
 
 // ---------------------------------------------------------------------------
@@ -2017,6 +2097,24 @@ pub fn default_paths() -> Paths {
 mod tests {
     use super::*;
     use crate::core::card::{CardSystemClosure, RepoCatalogEntry};
+    use crate::nix::eval::{Trigger, TriggerProvider};
+    use crate::registry::pull::{RegistryDecl, RegistryLayers};
+
+    fn cfg_with_layer_registry(registry: &str, base_url: &str) -> KitConfig {
+        let mut registries = std::collections::BTreeMap::new();
+        registries.insert(
+            registry.to_string(),
+            RegistryDecl {
+                layers: Some(RegistryLayers {
+                    base_url: base_url.to_string(),
+                }),
+            },
+        );
+        KitConfig {
+            registries,
+            repositories: Vec::new(),
+        }
+    }
 
     fn empty_repo() -> RepoCatalog {
         empty_catalog("https://repo.slopkit.dev")
@@ -2439,6 +2537,59 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn push_layer_rejects_unknown_http_and_non_flake_sources() {
+        let tmp = ImportTemp::new("push-layer");
+        tmp.write("src/default.nix", "{ ... }: { }\n");
+
+        let err = push_layer(
+            &tmp.path().join("src"),
+            "nope/git@v1",
+            &KitConfig::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.message, "unknown registry 'nope'");
+
+        let mut no_base = cfg_with_layer_registry("local", "");
+        no_base.registries.get_mut("local").unwrap().layers = None;
+        let err = push_layer(&tmp.path().join("src"), "local/git@v1", &no_base).unwrap_err();
+        assert_eq!(err.message, "registry 'local' has no layers.baseUrl");
+
+        let http = cfg_with_layer_registry("web", "https://example.test/layers");
+        let err = push_layer(&tmp.path().join("src"), "web/git@v1", &http).unwrap_err();
+        assert!(err.message.contains("push to http(s) registry 'web'"));
+
+        let fs = cfg_with_layer_registry("fs", tmp.path().to_string_lossy().as_ref());
+        let err = push_layer(&tmp.path().join("src"), "fs/git@v1", &fs).unwrap_err();
+        assert!(err.message.contains("missing flake.nix"));
+    }
+
+    #[test]
+    fn reconstructable_rejects_layers_with_triggers() {
+        let mut triggers = LayerMeta {
+            name: "webhook".into(),
+            ..LayerMeta::default()
+        };
+        triggers
+            .triggers
+            .insert("mention".into(), Trigger::default());
+        assert!(assert_reconstructable(&triggers).is_err());
+
+        let provider = LayerMeta {
+            name: "webhook".into(),
+            trigger_provider: Some(TriggerProvider::default()),
+            ..LayerMeta::default()
+        };
+        assert!(assert_reconstructable(&provider).is_err());
+
+        // A skill-only layer is still reconstructable.
+        let skills_only = LayerMeta {
+            name: "skills-only".into(),
+            ..LayerMeta::default()
+        };
+        assert!(assert_reconstructable(&skills_only).is_ok());
     }
 
     #[test]

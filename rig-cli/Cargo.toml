@@ -23,6 +23,7 @@ sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 rnix = "0.14"
+rowan = "0.16"
 toml = "0.8"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
