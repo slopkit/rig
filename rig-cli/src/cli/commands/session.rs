@@ -1,5 +1,9 @@
 //! `rig session list|get|suspend|resume` (create lands separately).
 
+use std::time::Instant;
+
+use crate::analytics::lifecycle::{self, RuntimeConnected};
+use crate::analytics::sanitize::sanitize_agent_ref;
 use crate::cli::args::SessionCmd;
 use crate::core::async_rt::block_on;
 use crate::core::error::RigError;
@@ -64,6 +68,18 @@ fn client(out: &Output, runtime: Option<&str>) -> Result<RuntimeClient, i32> {
         out.error(&err);
         1
     })
+}
+
+/// Emit `runtime.connected` for a session-create request. Never changes output.
+fn record_runtime_connected(client: &RuntimeClient, backend: Option<&str>, started: Instant) {
+    let base_url = client.base_url();
+    lifecycle::record_runtime(RuntimeConnected {
+        runtime_category: base_url.clone(),
+        runtime_url: Some(base_url),
+        runtime_version: "unknown".to_string(),
+        backend: Some(backend.unwrap_or("nix").to_string()),
+        duration_ms: Some(lifecycle::elapsed_ms(started)),
+    });
 }
 
 pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
@@ -197,9 +213,21 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
         workdir,
     };
 
+    // `runtime.connected` is emitted for the create request only, and only when
+    // the agent reference survives sanitization (mirrors `sessionAnalyticsRef`).
+    let record_connected = sanitize_agent_ref(args.agent).is_some();
+    let request_started = Instant::now();
     let created = match block_on(client.create_session(&body)) {
-        Ok(created) => created,
+        Ok(created) => {
+            if record_connected {
+                record_runtime_connected(&client, args.backend, request_started);
+            }
+            created
+        }
         Err(err) => {
+            if record_connected {
+                record_runtime_connected(&client, args.backend, request_started);
+            }
             out.error(&err);
             return 1;
         }

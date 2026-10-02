@@ -5,7 +5,11 @@
 //! summary lines, then optionally check a harness's generated files.
 
 use std::path::Path;
+use std::time::Instant;
 
+use crate::analytics::event::{AnalyticsErrorCategory, AnalyticsResult};
+use crate::analytics::lifecycle::{self, BuildCompleted};
+use crate::analytics::sanitize::sanitize_agent_ref;
 use crate::core::error::RigError;
 use crate::core::nix_system::{host_nix_system, parse_nix_system};
 use crate::core::output::Output;
@@ -52,7 +56,14 @@ fn build(
         None => host_nix_system()?,
     };
 
-    let evaluated = eval_agent(root, agent)?;
+    let started = Instant::now();
+    let evaluated = match eval_agent(root, agent) {
+        Ok(evaluated) => evaluated,
+        Err(err) => {
+            emit_build(agent, AnalyticsResult::Failure, Some(&err), started);
+            return Err(err);
+        }
+    };
     out.human(&format!(
         "build {}: {} (flake .#agents-{})",
         evaluated.name,
@@ -60,7 +71,18 @@ fn build(
         evaluated.name
     ));
 
-    let mat = materialize(root, &evaluated.name, system)?;
+    let mat = match materialize(root, &evaluated.name, system) {
+        Ok(mat) => mat,
+        Err(err) => {
+            emit_build(
+                &evaluated.name,
+                AnalyticsResult::Failure,
+                Some(&err),
+                started,
+            );
+            return Err(err);
+        }
+    };
     if !mat.errors.is_empty() {
         eprintln!("materialize errors:");
         for error in &mat.errors {
@@ -80,7 +102,24 @@ fn build(
     if let Some(harness) = harness {
         check_harness(harness, &mat.out_dir, out)?;
     }
+    emit_build(&evaluated.name, AnalyticsResult::Success, None, started);
     Ok(())
+}
+
+fn emit_build(name: &str, result: AnalyticsResult, error: Option<&RigError>, started: Instant) {
+    let Some((name, tag)) = sanitize_agent_ref(&format!("{name}@latest")) else {
+        return;
+    };
+    lifecycle::record_build(BuildCompleted {
+        name,
+        tag,
+        result,
+        error_category: match error {
+            Some(error) => lifecycle::error_category_for(error),
+            None => AnalyticsErrorCategory::None,
+        },
+        duration_ms: lifecycle::elapsed_ms(started),
+    });
 }
 
 /// Check that `harness` produced its expected file under the materialized dir.

@@ -12,4 +12,5 @@ pub mod client;
 pub mod config;
 pub mod event;
 pub mod install_id;
+pub mod lifecycle;
 pub mod sanitize;
