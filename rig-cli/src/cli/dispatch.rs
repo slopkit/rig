@@ -1,8 +1,9 @@
 use clap::Parser;
 
-use crate::cli::args::{AgentCmd, CardCmd, Cli, Command, LayerCmd, RepoCmd};
+use crate::cli::args::{AgentCmd, CardCmd, Cli, Command, LayerCmd, RepoCmd, WorkspaceCmd};
 use crate::cli::commands::catalog::{self, ArtifactKind};
 use crate::cli::commands::inspect;
+use crate::cli::commands::new;
 use crate::cli::{completion, help};
 use crate::core::error::RigError;
 use crate::core::output::Output;
@@ -62,6 +63,12 @@ pub fn run() -> i32 {
             completion::print_completion(shell);
             0
         }
+        Some(Command::Workspace { cmd }) => match cmd {
+            WorkspaceCmd::New { dir } => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                new::run_workspace(&cwd, dir.as_deref(), &out)
+            }
+        },
         Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
         Some(Command::Session { cmd }) => crate::cli::commands::session::dispatch(&cmd, &out),
         Some(Command::Attach { target, runtime }) => {
@@ -106,6 +113,10 @@ pub fn run() -> i32 {
             }
         },
         Some(Command::Layer { cmd }) => match cmd {
+            LayerCmd::New { name } => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                new::run_artifact(&cwd, new::ArtifactKind::Layer, &name, &out)
+            }
             LayerCmd::List { catalog, pulled } => {
                 catalog::dispatch(ArtifactKind::Layer, catalog, pulled, &out)
             }
@@ -124,9 +135,12 @@ pub fn run() -> i32 {
                 runtime.as_deref(),
                 &out,
             ),
-            _ => catalog::not_implemented(&invoked, &out),
         },
         Some(Command::Agent { cmd }) => match cmd {
+            AgentCmd::New { name } => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                new::run_artifact(&cwd, new::ArtifactKind::Agent, &name, &out)
+            }
             AgentCmd::List { catalog, pulled } => {
                 catalog::dispatch(ArtifactKind::Agent, catalog, pulled, &out)
             }
@@ -156,7 +170,6 @@ pub fn run() -> i32 {
                 runtime.as_deref(),
                 &out,
             ),
-            _ => catalog::not_implemented(&invoked, &out),
         },
         Some(Command::Card { cmd }) => match cmd {
             CardCmd::Serve { port } => {
