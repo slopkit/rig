@@ -1,22 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import {
-  authorizeLogsUpgrade,
   logsBacklogPayload,
   onLogsMessage,
   onLogsOpen,
   type LogsWs,
 } from "../src/handlers/logs-ws.ts";
+import { authorizeSessionUpgrade } from "../src/handlers/session-upgrade-auth.ts";
 import { createSessionLogStore } from "../src/session-logs.ts";
 import { SessionStore } from "../src/sessions.ts";
 import { createTestNixBackend } from "./test-backends.ts";
 import { tokenCookieHeader } from "../src/web/token-cookie.ts";
 
 describe("session logs websocket", () => {
-  test("authorizeLogsUpgrade accepts cookie token", async () => {
+  test("authorizeSessionUpgrade accepts cookie token", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     await store.create({ name: "alpha", agent: "deepwriter" });
     const set = { status: 200 };
-    const result = authorizeLogsUpgrade(
+    const result = authorizeSessionUpgrade(
       new Request("http://runtime.test/v1/sessions/alpha/logs/ws", {
         headers: { cookie: tokenCookieHeader("secret") },
       }),
@@ -29,11 +29,11 @@ describe("session logs websocket", () => {
     expect(set.status).toBe(200);
   });
 
-  test("authorizeLogsUpgrade rejects missing auth", async () => {
+  test("authorizeSessionUpgrade rejects missing auth", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     await store.create({ name: "alpha", agent: "deepwriter" });
     const set = { status: 200 };
-    const result = authorizeLogsUpgrade(
+    const result = authorizeSessionUpgrade(
       new Request("http://runtime.test/v1/sessions/alpha/logs/ws"),
       "alpha",
       "secret",

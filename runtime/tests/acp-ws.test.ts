@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { onAcpMessage, onAcpOpen, type AcpWs } from "../src/handlers/acp-ws.ts";
+import { authorizeSessionUpgrade } from "../src/handlers/session-upgrade-auth.ts";
 import { createAcpBridge, type RunHarnessFn } from "../src/acp.ts";
 import { SessionStore } from "../src/sessions.ts";
+import { tokenCookieHeader } from "../src/web/token-cookie.ts";
 import { createTestNixBackend } from "./test-backends.ts";
 
 const stubHarness: RunHarnessFn = async (_session, work) => ({
@@ -26,6 +28,38 @@ function socket(id = "alpha") {
 }
 
 describe("ACP websocket handler", () => {
+  test("authorizeSessionUpgrade accepts a valid cookie token", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "alpha", agent: "deepwriter" });
+    const set = { status: 200 };
+    const result = authorizeSessionUpgrade(
+      new Request("http://runtime.test/v1/sessions/alpha/acp/ws", {
+        headers: { cookie: tokenCookieHeader("secret") },
+      }),
+      "alpha",
+      "secret",
+      store,
+      set,
+    );
+    expect(result).toBeUndefined();
+    expect(set.status).toBe(200);
+  });
+
+  test("authorizeSessionUpgrade rejects a missing token", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    await store.create({ name: "alpha", agent: "deepwriter" });
+    const set = { status: 200 };
+    const result = authorizeSessionUpgrade(
+      new Request("http://runtime.test/v1/sessions/alpha/acp/ws"),
+      "alpha",
+      "secret",
+      store,
+      set,
+    );
+    expect(result).toEqual({ error: "unauthorized" });
+    expect(set.status).toBe(401);
+  });
+
   test("onAcpOpen streams session/update notifications and unsubscribes", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     const session = await store.create({ name: "alpha", agent: "deepwriter" });

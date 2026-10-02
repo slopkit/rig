@@ -3,8 +3,6 @@ import type { LogFrame, SessionLogStore } from "../session-logs.ts";
 import { bytesToUtf8 } from "../bytes.ts";
 import { LOGS_WS_HEARTBEAT_MS } from "../web/logs-ws-client.ts";
 
-export { authorizeSessionUpgrade as authorizeLogsUpgrade } from "./session-upgrade-auth.ts";
-
 export type LogsWs = {
   send: (data: string | ArrayBuffer | Uint8Array) => unknown;
   close: (code?: number, reason?: string) => unknown;

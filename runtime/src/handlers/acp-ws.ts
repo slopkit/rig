@@ -55,13 +55,17 @@ export async function onAcpMessage(
   try {
     request = JSON.parse(bytesToUtf8(message)) as JsonRpcRequest;
   } catch {
-    ws.send(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Parse error" },
-      }),
-    );
+    try {
+      ws.send(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error" },
+        }),
+      );
+    } catch {
+      /* socket closed */
+    }
     return;
   }
 
@@ -80,16 +84,20 @@ export async function onAcpMessage(
     }
     if (live.status !== "running" && live.status !== "idle") {
       if (request.id != null) {
-        ws.send(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: request.id,
-            error: {
-              code: -32000,
-              message: `cannot use ACP while session is ${live.status}`,
-            },
-          }),
-        );
+        try {
+          ws.send(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: request.id,
+              error: {
+                code: -32000,
+                message: `cannot use ACP while session is ${live.status}`,
+              },
+            }),
+          );
+        } catch {
+          /* socket closed */
+        }
       }
       return;
     }
@@ -102,6 +110,10 @@ export async function onAcpMessage(
     deps.runHarness ?? runSessionHarness,
   );
   if (request.id != null && response) {
-    ws.send(JSON.stringify(response));
+    try {
+      ws.send(JSON.stringify(response));
+    } catch {
+      /* socket closed */
+    }
   }
 }
