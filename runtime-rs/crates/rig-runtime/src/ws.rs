@@ -2,6 +2,11 @@
 //!
 //! Auth accepts the bearer header, the `rig-runtime-token` cookie, or
 //! `?access_token=`/`?token=` (browsers cannot set headers on WebSocket).
+//!
+//! Wire contract (`runtime/src/attach*.ts`): raw bytes both directions; resize
+//! is a 5-byte frame `0x1E, cols>>8, cols, rows>>8, rows`. Shell sends
+//! `[rig-runtime] pty ready` after spawn and `[rig-runtime] shell exited` on
+//! teardown; attach sends `[rig-runtime] attach ready`.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -21,6 +26,11 @@ use rig_runtime_core::session_logs::{session_log_store, LogStream};
 
 use crate::AppState;
 
+const RESIZE_KIND: u8 = 0x1E;
+const PTY_READY: &str = "[rig-runtime] pty ready\n";
+const SHELL_EXITED: &str = "[rig-runtime] shell exited\n";
+const ATTACH_READY: &str = "[rig-runtime] attach ready\n";
+
 fn query_token(query: &HashMap<String, String>) -> Option<&str> {
     query
         .get("access_token")
@@ -39,6 +49,16 @@ pub(crate) fn ws_authorized(
         }
     }
     crate::authorized(&state.token, headers)
+}
+
+fn resize_frame(bytes: &[u8]) -> Option<(u16, u16)> {
+    if bytes.len() == 5 && bytes[0] == RESIZE_KIND {
+        let cols = ((bytes[1] as u16) << 8) | bytes[2] as u16;
+        let rows = ((bytes[3] as u16) << 8) | bytes[4] as u16;
+        Some((cols, rows))
+    } else {
+        None
+    }
 }
 
 pub async fn logs_ws(
@@ -125,6 +145,7 @@ async fn attach_loop(mut socket: WebSocket, session: SessionRecord) {
             }
         }
     }
+    let _ = socket.send(Message::Text(ATTACH_READY.into())).await;
     let mut rx = store.subscribe(&session.id);
     loop {
         tokio::select! {
@@ -142,7 +163,9 @@ async fn attach_loop(mut socket: WebSocket, session: SessionRecord) {
             },
             incoming = socket.recv() => match incoming {
                 Some(Ok(Message::Binary(data))) => {
-                    let _ = rig_runtime_core::session_services::write_agent_stdin(&session.id, &data).await;
+                    if resize_frame(&data).is_none() {
+                        let _ = rig_runtime_core::session_services::write_agent_stdin(&session.id, &data).await;
+                    }
                 }
                 Some(Ok(Message::Text(text))) => {
                     let _ = rig_runtime_core::session_services::write_agent_stdin(&session.id, text.as_bytes()).await;
@@ -226,7 +249,7 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
     let mut command = portable_pty::CommandBuilder::new(&argv[0]);
     command.args(&argv[1..]);
     command.cwd(GUEST_WORKDIR);
-    let mut child = match pty.slave.spawn_command(command) {
+    let child = match pty.slave.spawn_command(command) {
         Ok(child) => child,
         Err(_) => return,
     };
@@ -256,16 +279,32 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
     });
 
     let (mut sink, mut stream) = socket.split();
+    let _ = sink.send(Message::Text(PTY_READY.into())).await;
     loop {
         tokio::select! {
-            Some(bytes) = rx.recv() => {
-                if sink.send(Message::Binary(bytes.into())).await.is_err() {
+            res = rx.recv() => match res {
+                Some(bytes) => {
+                    if sink.send(Message::Binary(bytes.into())).await.is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    let _ = sink.send(Message::Text(SHELL_EXITED.into())).await;
                     break;
                 }
-            }
+            },
             message = stream.next() => match message {
                 Some(Ok(Message::Binary(data))) => {
-                    let _ = writer.write_all(&data);
+                    if let Some((cols, rows)) = resize_frame(&data) {
+                        let _ = pty.master.resize(portable_pty::PtySize {
+                            rows,
+                            cols,
+                            pixel_width: 0,
+                            pixel_height: 0,
+                        });
+                    } else {
+                        let _ = writer.write_all(&data);
+                    }
                 }
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<serde_json::Value>(&text) {
@@ -289,6 +328,7 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
             }
         }
     }
+    let mut child = child;
     let _ = child.kill();
     read_task.abort();
 }

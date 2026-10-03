@@ -10,7 +10,7 @@ use rig_core::analytics::event::{
     session_turn_completed, trigger_handled, SessionCompletedInput, SessionCreatedInput,
     SessionStartedInput, SessionSuspendedInput, SessionTurnCompletedInput, TriggerHandledInput,
 };
-use rig_core::analytics::event::{AnalyticsErrorCategory, AnalyticsResult};
+use rig_core::analytics::event::{AnalyticsErrorCategory, AnalyticsEvent, AnalyticsResult};
 use rig_core::analytics::install_id::load as load_install_id;
 use rig_core::analytics::lifecycle::record_operation;
 use rig_core::analytics::sanitize::{sanitize_agent_ref, sanitize_runtime_url};
@@ -40,6 +40,13 @@ fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Dispatch best-effort on a blocking thread: `record_operation` uses its own
+/// `block_on`, which panics if called from inside the runtime's tokio workers.
+fn record(event: &AnalyticsEvent) {
+    let event = event.clone();
+    let _ = tokio::task::spawn_blocking(move || record_operation(&event));
 }
 
 fn skip_analytics() -> bool {
@@ -108,7 +115,7 @@ pub fn settle_session(session: &SessionRecord) {
     };
     let duration_ms = (now_ms() - created_at).max(1);
     let failed = session.status == crate::session::SessionStatus::Failed;
-    record_operation(
+    record(
         &session_created(&SessionCreatedInput {
             anonymous_id: anonymous_id(),
             agent_name: agent_name.clone(),
@@ -133,7 +140,7 @@ pub fn settle_session(session: &SessionRecord) {
         session.status,
         crate::session::SessionStatus::Running | crate::session::SessionStatus::Idle
     ) {
-        record_operation(
+        record(
             &session_started(&SessionStartedInput {
                 anonymous_id: anonymous_id(),
                 agent_name,
@@ -178,7 +185,7 @@ pub fn complete_session(session: &SessionRecord) {
     }
     let now = now_ms();
     let idle_ms = stats.idle_ms + (now - stats.last_activity_at).max(0);
-    record_operation(
+    record(
         &session_completed(&SessionCompletedInput {
             anonymous_id: anonymous_id(),
             agent_name,
@@ -205,7 +212,7 @@ pub fn suspend_session(session: &SessionRecord) {
     let Some((agent_name, agent_tag)) = ref_of(&session.agent) else {
         return;
     };
-    record_operation(
+    record(
         &session_suspended(&SessionSuspendedInput {
             anonymous_id: anonymous_id(),
             agent_name,
@@ -231,7 +238,7 @@ pub fn resume_session(session: &SessionRecord) {
     {
         stats.last_activity_at = now_ms();
     }
-    record_operation(
+    record(
         &session_resumed(&SessionSuspendedInput {
             anonymous_id: anonymous_id(),
             agent_name,
@@ -273,7 +280,7 @@ pub fn record_turn(session: &SessionRecord, turn: TurnStats) {
         stats.response_duration_ms += turn.response_duration_ms;
         stats.last_activity_at = now;
     }
-    record_operation(
+    record(
         &session_turn_completed(&SessionTurnCompletedInput {
             anonymous_id: anonymous_id(),
             agent_name,
@@ -298,7 +305,7 @@ pub fn record_trigger(
     if skip_analytics() {
         return;
     }
-    record_operation(
+    record(
         &trigger_handled(&TriggerHandledInput {
             anonymous_id: anonymous_id(),
             provider: provider.to_string(),
