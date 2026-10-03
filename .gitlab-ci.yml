@@ -243,9 +243,9 @@ rig-cli-mr-artifact:
           set -euo pipefail
           cargo build --manifest-path rig-cli/Cargo.toml --release
           install -m 0755 rig-cli/target/release/rig dist/rig-linux-x64
+          ./dist/rig-linux-x64 version
         '
-      file dist/rig-linux-x64
-      ./dist/rig-linux-x64 version
+      ls -lh dist/rig-linux-x64
   artifacts:
     name: "rig-linux-x64-$CI_COMMIT_SHORT_SHA"
     expose_as: "rig-linux-x64"
