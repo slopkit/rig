@@ -116,37 +116,108 @@ commit-version:
 
 # Release artifacts for the Rust `rig` CLI and its runtime (replaces the old
 # `bun --compile` publish path; the Bun CLI source is retained but not built).
+#
+# Each artifact builds in its own job so the six release builds run in
+# parallel; `publish-cli` only collects their artifacts and uploads. The CLI
+# bakes `RIG_RUNTIME_DOWNLOAD_URL`, so it pulls the matching runtime.
+.publish-cli-build:
+  tags:
+    - nix
+  stage: package
+  needs:
+    - set-version
+    - build-rig-cli
+  before_script:
+    - |
+      set -euo pipefail
+      export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${RIG_RELEASE_VERSION}"
+      mkdir -p dist
+  artifacts:
+    expire_in: 2 weeks
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# CLI: static musl (Linux) and zig-crossed Mach-O (macOS).
+build-cli-linux-x64:
+  extends: .publish-cli-build
+  script:
+    - bash scripts/build-rig-musl.sh x86_64-unknown-linux-musl dist/rig-linux-x64
+    - bash scripts/rig-cli-metrics.sh dist/rig-linux-x64
+  artifacts:
+    paths:
+      - dist/rig-linux-x64
+
+build-cli-linux-arm64:
+  extends: .publish-cli-build
+  script:
+    - bash scripts/build-rig-musl.sh aarch64-unknown-linux-musl dist/rig-linux-arm64
+  artifacts:
+    paths:
+      - dist/rig-linux-arm64
+
+build-cli-darwin-arm64:
+  extends: .publish-cli-build
+  script:
+    - bash scripts/build-rig-darwin.sh aarch64-apple-darwin dist/rig-darwin-arm64
+  artifacts:
+    paths:
+      - dist/rig-darwin-arm64
+
+build-cli-darwin-x64:
+  extends: .publish-cli-build
+  script:
+    - bash scripts/build-rig-darwin.sh x86_64-apple-darwin dist/rig-darwin-x64
+  artifacts:
+    paths:
+      - dist/rig-darwin-x64
+
+# Runtime: Rust, static musl (Linux), gzipped (raw size exceeds the limit). The
+# runtime driver needs Linux (bwrap); macOS uses a remote runtime.
+build-runtime-linux-x64:
+  extends: .publish-cli-build
+  script:
+    - |
+      set -euo pipefail
+      # The nix runner has no system gzip; these artifacts are gzipped.
+      export PATH="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; gzip')/bin:$PATH"
+      bin=dist/rig-runtime-linux-x64
+      bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl "$bin"
+      sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
+      gzip -9 "$bin"
+  artifacts:
+    paths:
+      - dist/rig-runtime-linux-x64.gz
+      - dist/rig-runtime-linux-x64.gz.sha256
+
+build-runtime-linux-arm64:
+  extends: .publish-cli-build
+  script:
+    - |
+      set -euo pipefail
+      export PATH="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; gzip')/bin:$PATH"
+      bin=dist/rig-runtime-linux-arm64
+      bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl "$bin"
+      sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
+      gzip -9 "$bin"
+  artifacts:
+    paths:
+      - dist/rig-runtime-linux-arm64.gz
+      - dist/rig-runtime-linux-arm64.gz.sha256
+
+# Collect the six parallel build artifacts and upload them.
 publish-cli:
   tags:
     - nix
   stage: package
   needs:
     - set-version
+    - build-cli-linux-x64
+    - build-cli-linux-arm64
+    - build-cli-darwin-arm64
+    - build-cli-darwin-x64
+    - build-runtime-linux-x64
+    - build-runtime-linux-arm64
   script:
-    - |
-      set -euo pipefail
-      # The nix runner has no system gzip; the runtime artifacts are gzipped.
-      export PATH="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; gzip')/bin:$PATH"
-      version="$(cat VERSION)"
-      export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${version}"
-      mkdir -p dist
-
-      # CLI: static musl (Linux) and zig-crossed Mach-O (macOS); the release
-      # runtime URL is baked in so it pulls the matching runtime.
-      bash scripts/build-rig-musl.sh x86_64-unknown-linux-musl dist/rig-linux-x64
-      bash scripts/build-rig-musl.sh aarch64-unknown-linux-musl dist/rig-linux-arm64
-      bash scripts/build-rig-darwin.sh aarch64-apple-darwin dist/rig-darwin-arm64
-      bash scripts/build-rig-darwin.sh x86_64-apple-darwin dist/rig-darwin-x64
-
-      # Runtime: Rust, static musl (Linux), gzipped (raw size exceeds the limit).
-      # The runtime driver needs Linux (bwrap); macOS uses a remote runtime.
-      bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl dist/rig-runtime-linux-x64
-      bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl dist/rig-runtime-linux-arm64
-      for bin in dist/rig-runtime-linux-x64 dist/rig-runtime-linux-arm64; do
-        sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
-        gzip -9 "$bin"
-      done
-      ls -lh dist
     - |
       set -euo pipefail
       version="$(cat VERSION)"
@@ -172,9 +243,9 @@ publish-cli:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
-# Native Rust build of the rig CLI (cross-build artifacts land in the
-# packaging plan). Runs clippy, fmt, and the cargo test suite, then records
-# size/boot metrics.
+# Native Rust checks for the rig CLI plus its path dependencies. The release
+# binaries are built (and measured) by the `build-cli-*` / `build-runtime-*`
+# jobs; this job only compiles for tests/lints.
 # Rust toolchain on the NixOS runner: use nix-provided cargo/rustc/clippy/rustfmt
 # (the rustup `sh` installer's `rustup-init` cannot run on NixOS — stub-ld).
 build-rig-cli:
@@ -193,9 +264,6 @@ build-rig-cli:
           cargo clippy --manifest-path rig-cli/Cargo.toml --all-targets -- -D warnings
           cargo fmt --manifest-path rig-cli/Cargo.toml -- --check
           cargo test --manifest-path rig-cli/Cargo.toml
-          bash scripts/rig-cli-metrics.sh
-          bash scripts/build-rig-cli.sh dist
-          ls -lh dist/rig
         '
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -217,6 +285,7 @@ rig-cli-mr-artifact:
       echo "RIG_RUNTIME_DOWNLOAD_URL=${RIG_RUNTIME_DOWNLOAD_URL}"
       bash scripts/build-rig-musl.sh x86_64-unknown-linux-musl dist/rig-linux-x64
       bash scripts/build-rig-musl.sh aarch64-unknown-linux-musl dist/rig-linux-arm64
+      bash scripts/rig-cli-metrics.sh dist/rig-linux-x64
       ls -lh dist/rig-linux-*
   artifacts:
     name: "rig-linux-x64-$CI_COMMIT_SHORT_SHA"
@@ -292,39 +361,27 @@ publish-npm:
   stage: package
   needs:
     - set-version
-  before_script:
-    - !reference [.install_bun, before_script]
-    - |
-      set -euo pipefail
-      export PATH="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; nodejs_26')/bin:$PATH"
-      node -v
-      npm -v
   script:
     - bun test client/tests
     - |
       set -euo pipefail
       cd client
       bun run build
+      # Publish with Bun (already installed) so no Node/npm needs building. Bun
+      # reads `.npmrc` from the package directory.
       registry="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/"
-      npmrc="${HOME}/.npmrc-rig-publish"
       {
         printf '@slopkit:registry=%s\n' "$registry"
         printf '//%s/api/v4/projects/%s/packages/npm/:_authToken=%s\n' \
           "$CI_SERVER_HOST" "$CI_PROJECT_ID" "$CI_JOB_TOKEN"
         printf '//%s/api/v4/projects/slopkit%%2Frig/packages/npm/:_authToken=%s\n' \
           "$CI_SERVER_HOST" "$CI_JOB_TOKEN"
-      } > "$npmrc"
-      version="$(bun -e 'console.log(require("./package.json").version)')"
-      if out="$(npm publish --ignore-scripts --userconfig "$npmrc" 2>&1)"; then
-        printf '%s\n' "$out"
-      else
-        printf '%s\n' "$out"
-        if printf '%s\n' "$out" | grep -q 'cannot publish over the previously published'; then
-          echo "already published ${version}"
-        else
-          exit 1
-        fi
+      } > .npmrc
+      republish=()
+      if bun publish --help 2>&1 | grep -q -- '--tolerate-republish'; then
+        republish+=(--tolerate-republish)
       fi
+      bun publish --ignore-scripts --access public --registry "$registry" "${republish[@]}"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 

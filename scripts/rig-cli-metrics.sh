@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
+# Measure the size and boot time of an already-built `rig` binary.
+# Usage: rig-cli-metrics.sh [path-to-rig]
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-bin="$root/rig-cli/target/release/rig"
+bin="${1:-$root/rig-cli/target/release/rig}"
 
-cargo build --manifest-path "$root/rig-cli/Cargo.toml" --release --quiet
+if [ ! -x "$bin" ]; then
+  printf 'rig-cli-metrics: not found or not executable: %s\n' "$bin" >&2
+  exit 1
+fi
 
 if size="$(stat -c '%s' "$bin" 2>/dev/null)"; then
   :
