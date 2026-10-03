@@ -1,0 +1,191 @@
+//! Trigger provider catalog reader (`trigger-providers.json`, `triggers.json`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HmacAuth {
+    pub header: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
+    pub prefix: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuth {
+    pub env: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hmac: Option<HmacAuth>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderRoute {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDedup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderRespond {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderKind {
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub match_: Option<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup: Option<ProviderDedup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub respond: Option<ProviderRespond>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerProvider {
+    #[serde(default)]
+    pub id: String,
+    pub auth: ProviderAuth,
+    pub routes: Vec<ProviderRoute>,
+    /// Declaration order is preserved by the JSON object ordering.
+    #[serde(default)]
+    pub kinds: BTreeMap<String, ProviderKind>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggerProvidersFile {
+    pub providers: Vec<TriggerProvider>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerDecl {
+    pub name: String,
+    pub provider: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TriggersFile {
+    pub triggers: Vec<TriggerDecl>,
+}
+
+fn normalize_providers(value: &Value) -> Option<Vec<TriggerProvider>> {
+    if let Value::Array(_) = value {
+        return serde_json::from_value(value.clone()).ok();
+    }
+    let Value::Object(map) = value else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (id, provider) in map {
+        let mut provider: TriggerProvider = serde_json::from_value(provider.clone()).ok()?;
+        if provider.id.is_empty() {
+            provider.id = id.clone();
+        }
+        out.push(provider);
+    }
+    Some(out)
+}
+
+pub fn read_trigger_providers(home: &str) -> Option<TriggerProvidersFile> {
+    let raw = std::fs::read_to_string(Path::new(home).join("trigger-providers.json")).ok()?;
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    let providers = normalize_providers(parsed.get("providers")?)?;
+    Some(TriggerProvidersFile { providers })
+}
+
+pub fn read_triggers(home: &str) -> Option<TriggersFile> {
+    let raw = std::fs::read_to_string(Path::new(home).join("triggers.json")).ok()?;
+    let parsed: TriggersFile = serde_json::from_str(&raw).ok()?;
+    Some(parsed)
+}
+
+/// Match a remaining path against provider routes (`:param` segments allowed).
+pub fn match_route<'a>(
+    rest: &str,
+    providers: &'a [TriggerProvider],
+) -> Option<(&'a TriggerProvider, BTreeMap<String, String>)> {
+    let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    for provider in providers {
+        for route in &provider.routes {
+            let pattern: Vec<&str> = route.path.split('/').filter(|s| !s.is_empty()).collect();
+            if pattern.len() != segments.len() {
+                continue;
+            }
+            let mut params = BTreeMap::new();
+            let mut ok = true;
+            for (pat, seg) in pattern.iter().zip(&segments) {
+                if let Some(name) = pat.strip_prefix(':') {
+                    params.insert(name.to_string(), seg.to_string());
+                } else if pat != seg {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Some((provider, params));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalizes_object_keyed_providers() {
+        let value = json!({"slack": {"auth": {"env": "SLACK"}, "routes": [{"path": "/hooks"}], "kinds": {}}});
+        let providers = normalize_providers(&value).unwrap();
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id, "slack");
+    }
+
+    #[test]
+    fn matches_param_routes() {
+        let provider = TriggerProvider {
+            id: "slack".into(),
+            auth: ProviderAuth {
+                env: "SLACK".into(),
+                header: None,
+                hmac: None,
+            },
+            routes: vec![ProviderRoute {
+                path: "/hooks/:trigger".into(),
+            }],
+            kinds: BTreeMap::new(),
+        };
+        let providers = [provider];
+        let (matched, params) = match_route("hooks/eyes", &providers).unwrap();
+        assert_eq!(matched.id, "slack");
+        assert_eq!(params["trigger"], "eyes");
+        assert!(match_route("nope", &[]).is_none());
+    }
+}

@@ -25,6 +25,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     turn_state TEXT NOT NULL DEFAULT 'idle',
     record_json TEXT NOT NULL DEFAULT '{}'
 );
+
+CREATE TABLE IF NOT EXISTS webhook_dedup (
+    agent TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (agent, kind, key)
+);
 ";
 
 #[derive(Clone)]
@@ -106,6 +114,36 @@ impl SessionStore {
             .execute("DELETE FROM sessions WHERE id = ?1", params![id])
             .map_err(|e| RigError::new(format!("cannot delete session {id}: {e}")))?;
         Ok(changed > 0)
+    }
+
+    /// Whether `(agent, kind, key)` was already accepted.
+    pub fn is_webhook_duplicate(
+        &self,
+        agent: &str,
+        kind: &str,
+        key: &str,
+    ) -> Result<bool, RigError> {
+        let exists: Option<i64> = self
+            .lock()
+            .query_row(
+                "SELECT 1 FROM webhook_dedup WHERE agent = ?1 AND kind = ?2 AND key = ?3",
+                params![agent, kind, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| RigError::new(format!("webhook dedup read failed: {e}")))?;
+        Ok(exists.is_some())
+    }
+
+    /// Record `(agent, kind, key)` as accepted. Idempotent on conflict.
+    pub fn record_webhook_dedup(&self, agent: &str, kind: &str, key: &str) -> Result<(), RigError> {
+        self.lock()
+            .execute(
+                "INSERT OR IGNORE INTO webhook_dedup (agent, kind, key, at) VALUES (?1, ?2, ?3, ?4)",
+                params![agent, kind, key, chrono::Utc::now().timestamp_millis()],
+            )
+            .map_err(|e| RigError::new(format!("webhook dedup write failed: {e}")))?;
+        Ok(())
     }
 
     fn query_one(

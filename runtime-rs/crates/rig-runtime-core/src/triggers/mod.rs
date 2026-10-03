@@ -1,0 +1,13 @@
+//! Layer trigger engine. Vendor-blind: only the catalog decides behavior.
+//!
+//! Ported from `runtime/src/triggers/*.ts`.
+
+pub mod auth;
+pub mod catalog;
+pub mod dedup;
+pub mod matching;
+
+pub use catalog::{
+    match_route, read_trigger_providers, read_triggers, HmacAuth, ProviderAuth, ProviderKind,
+    ProviderRoute, TriggerProvider, TriggerProvidersFile, TriggersFile,
+};

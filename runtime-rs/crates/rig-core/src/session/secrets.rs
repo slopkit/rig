@@ -230,14 +230,19 @@ fn secret_descriptions_from_manifest(path: &Path) -> BTreeMap<String, String> {
 /// as every secret missing. Descriptions come from a plain TOML walk of
 /// `project.extends` (the secretspec crate report does not expose them).
 pub fn load_agent_secrets_sync(root: &Path, agent: &str) -> Result<AgentSecrets, RigError> {
-    let manifest = manifest_path(root, agent);
+    load_secrets_from_manifest(&manifest_path(root, agent), root)
+}
+
+/// Load secretspec values from an arbitrary manifest path (e.g. a materialized
+/// agent home's `secretspec.toml`). Missing manifest → no requirements.
+pub fn load_secrets_from_manifest(manifest: &Path, root: &Path) -> Result<AgentSecrets, RigError> {
     if !manifest.exists() {
         return Ok(AgentSecrets::default());
     }
 
-    let names = required_secret_names(&manifest)?;
-    let values = resolve_manifest(root, &manifest, &names, "rig session secrets")?;
-    let descriptions = secret_descriptions_from_manifest(&manifest);
+    let names = required_secret_names(manifest)?;
+    let values = resolve_manifest(root, manifest, &names, "rig session secrets")?;
+    let descriptions = secret_descriptions_from_manifest(manifest);
     let mut secrets = AgentSecrets::default();
     for name in names {
         match values.get(&name) {
