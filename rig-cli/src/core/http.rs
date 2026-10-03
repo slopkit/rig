@@ -1,13 +1,23 @@
-//! Shared `reqwest` client construction with explicit whole-request timeouts.
+//! Shared `reqwest` client construction with explicit timeouts.
 
 use std::time::Duration;
 
 use crate::core::error::RigError;
 
-/// A client with a whole-request timeout and no redirect limit.
+/// A client with a whole-request timeout and the default redirect policy.
 pub fn client(timeout: Duration) -> Result<reqwest::Client, RigError> {
     reqwest::Client::builder()
         .timeout(timeout)
+        .build()
+        .map_err(build_error)
+}
+
+/// A client for large transfers: bounded connect and per-read idle time but no
+/// whole-request deadline, so a big body on a slow link is not aborted.
+pub fn streaming_client(connect: Duration, read: Duration) -> Result<reqwest::Client, RigError> {
+    reqwest::Client::builder()
+        .connect_timeout(connect)
+        .read_timeout(read)
         .build()
         .map_err(build_error)
 }
@@ -31,8 +41,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_both_clients() {
+    fn builds_all_clients() {
         assert!(client(Duration::from_secs(30)).is_ok());
         assert!(redirecting_client(Duration::from_secs(30)).is_ok());
+        assert!(streaming_client(Duration::from_secs(10), Duration::from_secs(60)).is_ok());
     }
 }

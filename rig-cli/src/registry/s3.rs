@@ -241,7 +241,9 @@ impl S3Client {
         region: impl Into<String>,
         endpoint: Option<String>,
     ) -> Result<Self, RigError> {
-        let http = crate::core::http::client(Duration::from_secs(60))?;
+        // Large NAR uploads/downloads: bound connect and idle-read, not total.
+        let http =
+            crate::core::http::streaming_client(Duration::from_secs(10), Duration::from_secs(60))?;
         Ok(Self {
             http,
             creds,

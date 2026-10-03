@@ -414,13 +414,11 @@ pub fn eval_local_path(
     name: &str,
 ) -> Result<LocalInspect, RigError> {
     let apply = local_inspect_apply(module_path, kind, name);
-    let layer = (kind == ImageKind::Layer).then(|| name.to_string());
     let ctx = || EvalContext {
         command: "rig inspect".to_string(),
         target: module_path.to_string(),
         apply: Some(apply.clone()),
         impure: true,
-        layer: layer.clone(),
         ..Default::default()
     };
     match kind {
