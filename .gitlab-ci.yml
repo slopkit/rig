@@ -365,10 +365,12 @@ publish-npm:
     - bun test client/tests
     - |
       set -euo pipefail
+      root="$PWD"
       cd client
       bun run build
       # Publish with Bun (already installed) so no Node/npm needs building. Bun
-      # reads `.npmrc` from the package directory.
+      # resolves registry/auth from the workspace-root `.npmrc`, not the
+      # member's, so write it at $root.
       registry="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/npm/"
       {
         printf '@slopkit:registry=%s\n' "$registry"
@@ -376,7 +378,7 @@ publish-npm:
           "$CI_SERVER_HOST" "$CI_PROJECT_ID" "$CI_JOB_TOKEN"
         printf '//%s/api/v4/projects/slopkit%%2Frig/packages/npm/:_authToken=%s\n' \
           "$CI_SERVER_HOST" "$CI_JOB_TOKEN"
-      } > .npmrc
+      } > "$root/.npmrc"
       republish=()
       if bun publish --help 2>&1 | grep -q -- '--tolerate-republish'; then
         republish+=(--tolerate-republish)
