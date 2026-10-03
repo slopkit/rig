@@ -1,4 +1,5 @@
 pub mod async_rt;
+pub mod atomic;
 pub mod card;
 pub mod env;
 pub mod error;

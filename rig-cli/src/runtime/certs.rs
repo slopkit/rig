@@ -20,16 +20,13 @@ pub fn generate_dev_certs(dir: &Path, force: bool) -> Result<CertPaths, RigError
             dir: dir.to_path_buf(),
         });
     }
-    std::fs::create_dir_all(dir)
-        .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
-
     let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     let generated = rcgen::generate_simple_self_signed(names)
         .map_err(|e| RigError::new(format!("cannot generate cert: {e}")))?;
 
-    std::fs::write(&cert, generated.cert.pem())
+    crate::core::atomic::write(&cert, generated.cert.pem())
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", cert.display())))?;
-    std::fs::write(&key, generated.key_pair.serialize_pem())
+    crate::core::atomic::write(&key, generated.key_pair.serialize_pem())
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", key.display())))?;
     Ok(CertPaths {
         cert,
