@@ -194,8 +194,10 @@ fn store_basename(store_path: &str) -> String {
 }
 
 fn run_nix(argv: &[String], label: &str) -> Result<(), RigError> {
-    let output = Command::new(&argv[0])
-        .args(&argv[1..])
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    crate::core::tls::apply_nix_tls(&mut command);
+    let output = command
         .output()
         .map_err(|e| RigError::new(format!("failed to run nix: {e}")))?;
     if output.status.success() {

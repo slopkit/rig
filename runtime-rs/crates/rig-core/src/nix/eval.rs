@@ -308,9 +308,10 @@ fn nix_eval_json_classified(
     }
     let nix = resolve_nix().map_err(EvalFailure::Nix)?;
     let argv = eval_argv(&nix, installable, &ctx);
-    let output = Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(root)
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).current_dir(root);
+    crate::core::tls::apply_nix_tls(&mut command);
+    let output = command
         .output()
         .map_err(|e| EvalFailure::Nix(RigError::new(format!("failed to run nix: {e}"))))?;
     if !output.status.success() {

@@ -3,10 +3,11 @@
 use std::time::Duration;
 
 use crate::core::error::RigError;
+use crate::core::tls;
 
 /// A client with a whole-request timeout and the default redirect policy.
 pub fn client(timeout: Duration) -> Result<reqwest::Client, RigError> {
-    reqwest::Client::builder()
+    tls::with_extra_roots(reqwest::Client::builder())
         .timeout(timeout)
         .build()
         .map_err(build_error)
@@ -15,7 +16,7 @@ pub fn client(timeout: Duration) -> Result<reqwest::Client, RigError> {
 /// A client for large transfers: bounded connect and per-read idle time but no
 /// whole-request deadline, so a big body on a slow link is not aborted.
 pub fn streaming_client(connect: Duration, read: Duration) -> Result<reqwest::Client, RigError> {
-    reqwest::Client::builder()
+    tls::with_extra_roots(reqwest::Client::builder())
         .connect_timeout(connect)
         .read_timeout(read)
         .build()
@@ -25,7 +26,7 @@ pub fn streaming_client(connect: Duration, read: Duration) -> Result<reqwest::Cl
 /// A client with a whole-request timeout and a bounded redirect chain (the
 /// public card/catalog/installer fetchers follow up to 10 redirects).
 pub fn redirecting_client(timeout: Duration) -> Result<reqwest::Client, RigError> {
-    reqwest::Client::builder()
+    tls::with_extra_roots(reqwest::Client::builder())
         .redirect(reqwest::redirect::Policy::limited(10))
         .timeout(timeout)
         .build()

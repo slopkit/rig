@@ -7,4 +7,5 @@ pub mod http;
 pub mod image_ref;
 pub mod nix_system;
 pub mod paths;
+pub mod tls;
 pub mod url;

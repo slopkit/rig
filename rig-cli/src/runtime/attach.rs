@@ -145,6 +145,13 @@ fn insecure_connector() -> tokio_tungstenite::Connector {
     tokio_tungstenite::Connector::Rustls(Arc::new(config))
 }
 
+/// Public roots plus any corporate/OS anchor, so attach works behind a
+/// TLS-inspecting proxy.
+fn secure_connector() -> Result<tokio_tungstenite::Connector, RigError> {
+    let config = crate::core::tls::client_config()?;
+    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
+}
+
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -158,11 +165,11 @@ async fn connect(
     let request = url
         .into_client_request()
         .map_err(|e| RigError::new(format!("invalid attach URL: {e}")))?;
-    let connector = if endpoint.insecure_tls {
-        Some(insecure_connector())
+    let connector = Some(if endpoint.insecure_tls {
+        insecure_connector()
     } else {
-        None
-    };
+        secure_connector()?
+    });
     let (ws, _response) =
         tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
             .await

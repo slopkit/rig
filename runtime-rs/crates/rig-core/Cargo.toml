@@ -13,6 +13,8 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt", "time", "macros"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"

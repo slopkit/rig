@@ -3219,6 +3219,7 @@ dependencies = [
  "rnix",
  "rowan",
  "rusqlite",
+ "rustls",
  "secretspec",
  "serde",
  "serde_json",
@@ -3228,6 +3229,7 @@ dependencies = [
  "toml 0.8.23",
  "url",
  "uuid",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]

@@ -23,7 +23,7 @@ pub struct RuntimeClient {
 
 impl RuntimeClient {
     pub fn new(endpoint: RuntimeEndpoint) -> Result<Self, RigError> {
-        let http = reqwest::Client::builder()
+        let http = crate::core::tls::with_extra_roots(reqwest::Client::builder())
             .danger_accept_invalid_certs(endpoint.insecure_tls)
             .timeout(Duration::from_secs(15))
             .build()

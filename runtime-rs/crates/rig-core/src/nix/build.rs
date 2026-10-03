@@ -186,6 +186,7 @@ fn run_command(argv: &[String], cwd: Option<&Path>) -> Result<Output, RigError> 
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
+    crate::core::tls::apply_nix_tls(&mut command);
     command
         .output()
         .map_err(|e| RigError::new(format!("failed to run nix: {e}")))
