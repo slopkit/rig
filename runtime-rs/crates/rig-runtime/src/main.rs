@@ -44,6 +44,10 @@ async fn main() {
         )
         .init();
 
+    // rustls 0.23 cannot pick a process CryptoProvider when more than one
+    // provider crate is linked; select ring explicitly before any TLS setup.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let config = match RuntimeConfig::from_env() {
         Ok(config) => config,
         Err(err) => exit_with(format!("{SERVICE}: {err}")),
