@@ -125,6 +125,8 @@ publish-cli:
   script:
     - |
       set -euo pipefail
+      # The nix runner has no system gzip; the runtime artifacts are gzipped.
+      export PATH="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; gzip')/bin:$PATH"
       version="$(cat VERSION)"
       export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${version}"
       mkdir -p dist
