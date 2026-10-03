@@ -55,6 +55,14 @@ bun run runtime
 
 `env` is an optional `Record<string, string>` passed to the session's stdio MCP processes only (not services or the harness). Roast uses it to inject `ROAST_MCP_URL` and `ROAST_MCP_TOKEN`. Session env takes precedence over a same-named agent secret and over a same-named static `mcp.json` value.
 
+## Session transcript
+
+The Session tab on `GET /sessions/:name` is the reusable `<slopkit-chat>` element, loaded from `https://ui.slopkit.dev/chat/` (`elements.js` plus `transport.js`). It streams the session's canonical ACP `session/update` notifications over `GET /v1/sessions/:id/acp/ws?replay=1`. The `?replay=1` flag replays stored history on open before live updates; without it the socket only forwards updates from the moment it opens.
+
+The element's composer is wired to `POST /sessions/:name/prompt` (`prompt=<text>`, form-encoded) on `prompt` events and `POST /sessions/:name/stop` on `stop` events.
+
+`GET /transcript` remains a plain same-origin fallback, linked as **Plain transcript** next to the tabs, for clients that do not load the chat element.
+
 ## rig client
 
 ```bash
