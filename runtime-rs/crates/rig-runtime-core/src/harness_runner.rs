@@ -176,10 +176,10 @@ fn set_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
     }
 }
 
-/// Merge resolved layer secrets with the agency env, role token taking precedence.
-pub fn merge_agency_session_secrets(
-    agent: &str,
+/// Merge layer secrets under a base env, base pairs winning on overlap.
+pub fn merge_session_secret_pairs(
     layer_values: &std::collections::BTreeMap<String, String>,
+    base: &[(String, String)],
 ) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for (key, value) in layer_values {
@@ -187,10 +187,18 @@ pub fn merge_agency_session_secrets(
             set_pair(&mut out, key, value);
         }
     }
-    for (key, value) in agency_session_secrets(agent) {
-        set_pair(&mut out, &key, &value);
+    for (key, value) in base {
+        set_pair(&mut out, key, value);
     }
     out
+}
+
+/// Merge resolved layer secrets with the agency env, role token taking precedence.
+pub fn merge_agency_session_secrets(
+    agent: &str,
+    layer_values: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    merge_session_secret_pairs(layer_values, &agency_session_secrets(agent))
 }
 
 /// Resolve every secretspec value declared by the agent's layer chain and merge it.
@@ -789,12 +797,17 @@ mod tests {
         let mut layer = BTreeMap::new();
         layer.insert("BRAVE_API_KEY".to_string(), "brave-key".to_string());
         layer.insert("GITLAB_TOKEN".to_string(), "layer-token".to_string());
-
-        let out = merge_agency_session_secrets("repo.slopkit.dev/agency-steward:latest", &layer);
+        let base = vec![
+            ("GITLAB_TOKEN".to_string(), "role-token".to_string()),
+            (
+                "GITLAB_HOST".to_string(),
+                "gitlab.techtailors.net".to_string(),
+            ),
+        ];
+        let out = merge_session_secret_pairs(&layer, &base);
         let get = |k: &str| out.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
         assert_eq!(get("BRAVE_API_KEY").as_deref(), Some("brave-key"));
-        // whitelist/role token overrides the layer's GITLAB_TOKEN
-        assert_ne!(get("GITLAB_TOKEN").as_deref(), Some("layer-token"));
+        assert_eq!(get("GITLAB_TOKEN").as_deref(), Some("role-token"));
         assert_eq!(
             get("GITLAB_HOST").as_deref(),
             Some("gitlab.techtailors.net")
