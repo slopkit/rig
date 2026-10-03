@@ -200,76 +200,55 @@ publish-cli:
 # Native Rust build of the rig CLI (cross-build artifacts land in the
 # packaging plan). Runs clippy, fmt, and the cargo test suite, then records
 # size/boot metrics.
+# Rust toolchain on the NixOS runner: use nix-provided cargo/rustc/clippy/rustfmt
+# (the rustup `sh` installer's `rustup-init` cannot run on NixOS — stub-ld).
 build-rig-cli:
   stage: package
   tags:
     - nix
   needs: []
-  before_script:
+  script:
     - |
       set -euo pipefail
-      if ! rustc --version >/dev/null 2>&1; then
-        export PATH="$HOME/.cargo/bin:$PATH"
-        if ! command -v rustup >/dev/null 2>&1; then
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --profile default
-        fi
-        rustup toolchain install stable --profile default
-      fi
-      cargo --version
-      rustc --version
-  script:
-    - cargo clippy --manifest-path rig-cli/Cargo.toml --all-targets -- -D warnings
-    - cargo fmt --manifest-path rig-cli/Cargo.toml -- --check
-    - cargo test --manifest-path rig-cli/Cargo.toml
-    - bash scripts/rig-cli-metrics.sh
-    - bash scripts/build-rig-cli.sh dist
-    - ls -lh dist/rig
+      nix --extra-experimental-features 'nix-command flakes' shell \
+        nixpkgs#cargo nixpkgs#rustc nixpkgs#clippy nixpkgs#rustfmt nixpkgs#gcc \
+        -c bash -c '
+          set -euo pipefail
+          cargo --version
+          cargo clippy --manifest-path rig-cli/Cargo.toml --all-targets -- -D warnings
+          cargo fmt --manifest-path rig-cli/Cargo.toml -- --check
+          cargo test --manifest-path rig-cli/Cargo.toml
+          bash scripts/rig-cli-metrics.sh
+          bash scripts/build-rig-cli.sh dist
+          ls -lh dist/rig
+        '
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH
 
-# Static musl Rust `rig` for hands-on testing. Exposed as an MR artifact link
+# Rust `rig` for hands-on testing. Exposed as an MR artifact link
 # (rig-linux-x64), so a reviewer can download and run it directly.
 rig-cli-mr-artifact:
   stage: package
   tags:
     - nix
   needs: []
-  before_script:
-    - |
-      set -euo pipefail
-      if ! rustc --version >/dev/null 2>&1; then
-        export PATH="$HOME/.cargo/bin:$PATH"
-        if ! command -v rustup >/dev/null 2>&1; then
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain stable --profile minimal
-        fi
-        rustup toolchain install stable --profile minimal
-      fi
-      if ! command -v nix >/dev/null 2>&1; then
-        echo "ERROR: nix is required to build the static binary" >&2
-        exit 1
-      fi
-      cargo --version
-      rustc --version
   script:
     - |
       set -euo pipefail
       mkdir -p dist
-      rustup target add x86_64-unknown-linux-musl || true
-      nix --extra-experimental-features 'nix-command flakes' \
-        shell nixpkgs#pkgsCross.musl64.stdenv.cc -c bash -c '
-          export CC_x86_64_unknown_linux_musl=x86_64-unknown-linux-musl-cc
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=x86_64-unknown-linux-musl-cc
-          cargo build --manifest-path rig-cli/Cargo.toml --release --target x86_64-unknown-linux-musl
+      nix --extra-experimental-features 'nix-command flakes' shell \
+        nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc \
+        -c bash -c '
+          set -euo pipefail
+          cargo build --manifest-path rig-cli/Cargo.toml --release
+          install -m 0755 rig-cli/target/release/rig dist/rig-linux-x64
         '
-      install -m 0755 rig-cli/target/x86_64-unknown-linux-musl/release/rig dist/rig-linux-x64
       file dist/rig-linux-x64
       ./dist/rig-linux-x64 version
   artifacts:
     name: "rig-linux-x64-$CI_COMMIT_SHORT_SHA"
-    expose_as: "rig-linux-x64 static"
+    expose_as: "rig-linux-x64"
     paths:
       - dist/rig-linux-x64
     expire_in: 2 weeks
