@@ -4,10 +4,12 @@
 //! (`.#rig.catalog`, `.#rig.catalog.layers.<name>`, `.#rig.catalog.agents.<name>`)
 //! as JSON — never by parsing `default.nix`. This module only shells out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
+use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
@@ -210,13 +212,16 @@ pub enum LocalInspect {
 }
 
 /// Context used to render a `nix eval` failure. `command`/`target` mirror the
-/// TypeScript `ErrorContext` fields.
+/// TypeScript `ErrorContext` fields; `layer`/`available_layers` back the
+/// missing-layer hint.
 #[derive(Debug, Clone, Default)]
 pub struct EvalContext {
     pub command: String,
     pub target: String,
     pub apply: Option<String>,
     pub impure: bool,
+    pub layer: Option<String>,
+    pub available_layers: Vec<String>,
 }
 
 /// Build the exact `nix eval` argv. Pure so tests never spawn a process.
@@ -243,12 +248,46 @@ pub fn eval_argv(nix: &Path, installable: &str, ctx: &EvalContext) -> Vec<String
     argv
 }
 
+/// Process-global `nix eval` memo, mirroring the TS module-level `cache` in
+/// `nix-eval.ts`. Keyed by root path, installable, apply, and impurity.
+static NIX_EVAL_CACHE: OnceLock<Mutex<HashMap<String, serde_json::Value>>> = OnceLock::new();
+
+fn nix_eval_cache() -> &'static Mutex<HashMap<String, serde_json::Value>> {
+    NIX_EVAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn nix_eval_key(root: &Path, installable: &str, ctx: &EvalContext) -> String {
+    format!(
+        "{}::{}::{}::{}",
+        root.display(),
+        installable,
+        ctx.apply.as_deref().unwrap_or(""),
+        ctx.impure
+    )
+}
+
+/// Drop every memoized `nix eval` result. Exposed for tests and long-lived
+/// callers that know the workspace changed.
+pub fn clear_nix_eval_cache() {
+    if let Ok(mut cache) = nix_eval_cache().lock() {
+        cache.clear();
+    }
+}
+
 /// Run `nix eval --json <installable>` in `root` and return the parsed JSON.
+///
+/// A hit on the process-global cache returns without spawning `nix`.
 pub fn nix_eval_json(
     root: &Path,
     installable: &str,
     ctx: EvalContext,
 ) -> Result<serde_json::Value, RigError> {
+    let key = nix_eval_key(root, installable, &ctx);
+    if let Ok(cache) = nix_eval_cache().lock() {
+        if let Some(cached) = cache.get(&key) {
+            return Ok(cached.clone());
+        }
+    }
     let nix = resolve_nix()?;
     let argv = eval_argv(&nix, installable, &ctx);
     let output = Command::new(&argv[0])
@@ -273,7 +312,11 @@ pub fn nix_eval_json(
         return Err(RigError::new(map_nix_failure(&detail, &ctx)));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_eval_stdout(&stdout)
+    let value = parse_eval_stdout(&stdout)?;
+    if let Ok(mut cache) = nix_eval_cache().lock() {
+        cache.insert(key, value.clone());
+    }
+    Ok(value)
 }
 
 /// Parse `nix eval --json` stdout, matching the TS invalid-JSON message.
@@ -313,23 +356,34 @@ pub fn eval_catalog(root: &Path) -> Result<Catalog, RigError> {
 }
 
 /// `.#rig.catalog.layers.<name>` as a typed [`LayerMeta`].
+///
+/// A failed eval maps to the missing-layer message; a successful eval whose
+/// JSON does not match [`LayerMeta`] is a distinct error naming the attribute.
 pub fn eval_layer(root: &Path, name: &str) -> Result<LayerMeta, RigError> {
     let installable = format!(".#rig.catalog.layers.{}", nix_string(name));
     let ctx = EvalContext {
         command: "rig inspect".to_string(),
         target: format!("layer '{name}'"),
+        layer: Some(name.to_string()),
         ..Default::default()
     };
-    match eval_typed::<LayerMeta>(root, &installable, ctx) {
-        Ok(mut layer) => {
-            layer.normalize();
-            Ok(layer)
-        }
-        Err(_) => Err(layer_missing(name)),
-    }
+    let value = match nix_eval_json(root, &installable, ctx) {
+        Ok(value) => value,
+        Err(_) => return Err(layer_missing(name)),
+    };
+    let mut layer: LayerMeta = serde_json::from_value(value).map_err(|e| {
+        RigError::new(format!(
+            "nix eval of {installable} returned unexpected JSON: {e}"
+        ))
+    })?;
+    layer.normalize();
+    Ok(layer)
 }
 
 /// `.#rig.catalog.agents.<name>` as a typed [`AgentMeta`].
+///
+/// A failed eval maps to the missing-agent message; a successful eval whose
+/// JSON does not match [`AgentMeta`] is a distinct error naming the attribute.
 pub fn eval_agent(root: &Path, name: &str) -> Result<AgentMeta, RigError> {
     let installable = format!(".#rig.catalog.agents.{}", nix_string(name));
     let ctx = EvalContext {
@@ -337,10 +391,15 @@ pub fn eval_agent(root: &Path, name: &str) -> Result<AgentMeta, RigError> {
         target: format!("agent '{name}'"),
         ..Default::default()
     };
-    match eval_typed::<AgentMeta>(root, &installable, ctx) {
-        Ok(agent) => Ok(agent),
-        Err(_) => Err(agent_missing(name)),
-    }
+    let value = match nix_eval_json(root, &installable, ctx) {
+        Ok(value) => value,
+        Err(_) => return Err(agent_missing(name)),
+    };
+    serde_json::from_value(value).map_err(|e| {
+        RigError::new(format!(
+            "nix eval of {installable} returned unexpected JSON: {e}"
+        ))
+    })
 }
 
 /// Evaluate one local `default.nix` (layer or agent) via the impure
@@ -355,11 +414,14 @@ pub fn eval_local_path(
     name: &str,
 ) -> Result<LocalInspect, RigError> {
     let apply = local_inspect_apply(module_path, kind, name);
+    let layer = (kind == ImageKind::Layer).then(|| name.to_string());
     let ctx = || EvalContext {
         command: "rig inspect".to_string(),
         target: module_path.to_string(),
         apply: Some(apply.clone()),
         impure: true,
+        layer: layer.clone(),
+        ..Default::default()
     };
     match kind {
         ImageKind::Layer => {
@@ -401,14 +463,198 @@ fn nix_string(name: &str) -> String {
     serde_json::to_string(name).unwrap_or_else(|_| format!("\"{name}\""))
 }
 
-/// Wrap a `nix eval` failure with the command/target context.
+macro_rules! static_re {
+    ($name:ident, $pat:expr) => {
+        fn $name() -> &'static Regex {
+            static R: OnceLock<Regex> = OnceLock::new();
+            R.get_or_init(|| Regex::new($pat).expect("static nix-failure regex"))
+        }
+    };
+}
+
+static_re!(
+    re_undefined_variable,
+    r#"(?i)undefined variable ['"]([^'"]+)['"]"#
+);
+static_re!(
+    re_missing_attribute,
+    r#"(?i)attribute ['"]([^'"]+)['"] (?:missing|不存在)|attribute ['"]([^'"]+)['"] not found"#
+);
+static_re!(
+    re_unsupported_system,
+    r#"(?i)attribute ['"]?(?:x86_64|aarch64|arm|i686)[^'"]*['"]? missing|system.*(?:unsupported|not found)"#
+);
+static_re!(re_cycle, r"(?i)cycle detected|cycle in layer|layer cycle");
+static_re!(
+    re_cycle_capture,
+    r"(?i)(?:layer )?cycle(?: detected)?[: ]+(.+)"
+);
+static_re!(
+    re_defined_twice,
+    r"(?i)defined twice|duplicate.*(?:layer|name)|already declared"
+);
+static_re!(
+    re_no_layer_output,
+    r#"(?i)has no ['"]layer['"] output|does not provide.*['"]layer['"]"#
+);
+static_re!(
+    re_no_layer_input,
+    r#"(?i)(?:input|flake input) ['"]([^'"]+)['"]"#
+);
+static_re!(
+    re_narhash,
+    r"(?i)narhash|nar hash|hash mismatch|does not match.*lock"
+);
+static_re!(
+    re_no_flake,
+    r"(?i)no flake\.nix|flake\.nix.*not found|not a flake"
+);
+static_re!(
+    re_input_missing,
+    r#"(?i)input ['"]?([^'"\s]+)['"]?.*(?:does not exist|not found|missing)"#
+);
+static_re!(re_input_capture, r#"(?i)input ['"]?([^'"\s]+)['"]?"#);
+static_re!(re_unfree, r"(?i)is unfree|unfree package|allowUnfree");
+static_re!(
+    re_unfree_pkg,
+    r#"(?i)(?:package|derivation)\s+[‘'"]?([^’'"\s]+)[’'"]?"#
+);
+
+/// `missingLayer` in `errors.ts`: the same lines and `available:` suffix.
+fn missing_layer_message(name: &str, ctx: &EvalContext) -> String {
+    let mut lines = vec![
+        format!("layer '{name}' is not in this workspace"),
+        format!("add it from a registry: rig add {name}@latest"),
+        format!("or create it locally: rig new layer {name}"),
+    ];
+    if !ctx.available_layers.is_empty() {
+        lines.push(format!("available: {}", ctx.available_layers.join(", ")));
+    }
+    lines.join("\n")
+}
+
+fn names_layer_re(name: &str) -> Option<Regex> {
+    Regex::new(&format!(
+        r#"(?i)(?:layers?|layer)\s*[.:'"]\s*{}\b"#,
+        regex::escape(name)
+    ))
+    .ok()
+}
+
+/// `knownNixMessage` in `errors.ts`: classify raw `nix` stderr into a friendly
+/// message, or `None` to fall back to the generic wrapper.
+fn known_nix_message(stderr: &str, ctx: &EvalContext) -> Option<String> {
+    let variable = re_undefined_variable()
+        .captures(stderr)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_string());
+    let missing_attribute = re_missing_attribute().captures(stderr);
+    let attribute = missing_attribute
+        .as_ref()
+        .and_then(|caps| caps.get(1).or_else(|| caps.get(2)))
+        .map(|m| m.as_str().to_string());
+    let name = variable.or(attribute);
+
+    if re_unsupported_system().is_match(stderr) {
+        let target = if ctx.target.is_empty() {
+            "this build"
+        } else {
+            ctx.target.as_str()
+        };
+        return Some(format!(
+            "unsupported system for {target}; use the host system or build with an explicit supported `--system`"
+        ));
+    }
+
+    if let Some(name) = name {
+        let names_layer = ctx.layer.as_deref() == Some(name.as_str())
+            || names_layer_re(&name).is_some_and(|re| re.is_match(stderr));
+        if names_layer {
+            let label = ctx.layer.as_deref().unwrap_or(name.as_str());
+            return Some(missing_layer_message(label, ctx));
+        }
+    }
+
+    if re_cycle().is_match(stderr) {
+        let cycle = re_cycle_capture()
+            .captures(stderr)
+            .and_then(|caps| caps.get(1))
+            .map(|m| m.as_str().trim().to_string());
+        return Some(match cycle {
+            Some(cycle) if !cycle.is_empty() => format!("layer cycle: {cycle}"),
+            _ => "layer dependency cycle detected".to_string(),
+        });
+    }
+    if re_defined_twice().is_match(stderr) {
+        return Some(stderr.trim().to_string());
+    }
+    if re_no_layer_output().is_match(stderr) {
+        let input = re_no_layer_input()
+            .captures(stderr)
+            .and_then(|caps| caps.get(1))
+            .map(|m| m.as_str().to_string())
+            .or_else(|| ctx.layer.clone());
+        return Some(match input {
+            Some(input) => format!("flake input '{input}' has no 'layer' output"),
+            None => "flake input has no 'layer' output".to_string(),
+        });
+    }
+    if re_narhash().is_match(stderr) {
+        return Some(
+            "archive does not match the card lock; run `rig add` again to refresh the lock"
+                .to_string(),
+        );
+    }
+    if re_no_flake().is_match(stderr) {
+        return Some("not a workspace; create one with `rig new workspace`".to_string());
+    }
+    if re_input_missing().is_match(stderr) {
+        let input = re_input_capture()
+            .captures(stderr)
+            .and_then(|caps| caps.get(1))
+            .map(|m| m.as_str().to_string());
+        return Some(match input {
+            Some(input) => {
+                format!("missing flake input '{input}'; add it with `rig add {input}@latest`")
+            }
+            None => "missing flake input; add the layer with `rig add <layer>@latest`".to_string(),
+        });
+    }
+    if re_unfree().is_match(stderr) {
+        let pkg = re_unfree_pkg()
+            .captures(stderr)
+            .and_then(|caps| caps.get(1))
+            .map(|m| m.as_str().to_string());
+        return Some(match pkg {
+            Some(pkg) => {
+                format!(
+                    "unfree package '{pkg}' is not allowed; remove it or enable it in the layer"
+                )
+            }
+            None => {
+                "an unfree package is not allowed; remove it or enable it in the layer".to_string()
+            }
+        });
+    }
+    None
+}
+
+/// `mapNixFailure` in `errors.ts`: a known message, else `while <context>:`.
 fn map_nix_failure(detail: &str, ctx: &EvalContext) -> String {
-    let prefix = [ctx.command.as_str(), ctx.target.as_str()]
-        .iter()
-        .filter(|part| !part.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(" ");
+    if let Some(known) = known_nix_message(detail, ctx) {
+        return known;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !ctx.command.is_empty() {
+        parts.push(ctx.command.clone());
+    }
+    if !ctx.target.is_empty() {
+        parts.push(ctx.target.clone());
+    }
+    if let Some(layer) = ctx.layer.as_deref().filter(|layer| !layer.is_empty()) {
+        parts.push(format!("(layer '{layer}')"));
+    }
+    let prefix = parts.join(" ");
     if prefix.is_empty() {
         detail.trim().to_string()
     } else {
@@ -420,12 +666,14 @@ fn map_nix_failure(detail: &str, ctx: &EvalContext) -> String {
 mod tests {
     use super::*;
 
+    /// Serializes the two tests that mutate the process-global eval cache.
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn ctx() -> EvalContext {
         EvalContext {
             command: "rig inspect".into(),
             target: "workspace catalog".into(),
-            apply: None,
-            impure: false,
+            ..Default::default()
         }
     }
 
@@ -454,6 +702,7 @@ mod tests {
                 target: "path".into(),
                 apply: Some("inspect: x".into()),
                 impure: true,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -562,6 +811,170 @@ mod tests {
     fn maps_failure_with_command_and_target() {
         let message = map_nix_failure("boom", &ctx());
         assert_eq!(message, "while rig inspect workspace catalog:\nboom");
+    }
+
+    #[test]
+    fn maps_unsupported_system() {
+        let message = map_nix_failure("error: attribute 'x86_64-linux' missing", &ctx());
+        assert_eq!(
+            message,
+            "unsupported system for workspace catalog; use the host system or build with an explicit supported `--system`"
+        );
+    }
+
+    #[test]
+    fn maps_missing_layer_when_context_names_it() {
+        let ctx = EvalContext {
+            command: "rig inspect".into(),
+            target: "layer 'gitlab'".into(),
+            layer: Some("gitlab".into()),
+            ..Default::default()
+        };
+        let message = map_nix_failure("error: undefined variable 'gitlab'", &ctx);
+        assert_eq!(
+            message,
+            "layer 'gitlab' is not in this workspace\nadd it from a registry: rig add gitlab@latest\nor create it locally: rig new layer gitlab"
+        );
+    }
+
+    #[test]
+    fn maps_missing_layer_with_available_list() {
+        let ctx = EvalContext {
+            available_layers: vec!["base".into(), "git".into()],
+            ..Default::default()
+        };
+        let message = map_nix_failure(
+            "error: undefined variable 'missing'\nlayers.missing: not found",
+            &ctx,
+        );
+        assert!(message.contains("add it from a registry: rig add missing@latest"));
+        assert!(message.ends_with("available: base, git"));
+    }
+
+    #[test]
+    fn maps_layer_cycle() {
+        let message = map_nix_failure("error: cycle detected: base -> git -> base", &ctx());
+        assert_eq!(message, "layer cycle: base -> git -> base");
+    }
+
+    #[test]
+    fn maps_defined_twice_verbatim() {
+        let stderr = "error: option 'x' is defined twice";
+        assert_eq!(map_nix_failure(stderr, &ctx()), stderr);
+    }
+
+    #[test]
+    fn maps_missing_layer_output() {
+        let message = map_nix_failure("error: flake input 'foo' has no 'layer' output", &ctx());
+        assert_eq!(message, "flake input 'foo' has no 'layer' output");
+    }
+
+    #[test]
+    fn maps_nar_hash_mismatch() {
+        let message = map_nix_failure("error: hash mismatch in fixed-output derivation", &ctx());
+        assert_eq!(
+            message,
+            "archive does not match the card lock; run `rig add` again to refresh the lock"
+        );
+    }
+
+    #[test]
+    fn maps_missing_flake() {
+        let message = map_nix_failure("error: no flake.nix found in /tmp/x", &ctx());
+        assert_eq!(
+            message,
+            "not a workspace; create one with `rig new workspace`"
+        );
+    }
+
+    #[test]
+    fn maps_missing_flake_input() {
+        let message = map_nix_failure("error: input 'nixpkgs' does not exist", &ctx());
+        assert_eq!(
+            message,
+            "missing flake input 'nixpkgs'; add it with `rig add nixpkgs@latest`"
+        );
+    }
+
+    #[test]
+    fn maps_unfree_package() {
+        let message = map_nix_failure("error: Package 'foo' is unfree", &ctx());
+        assert_eq!(
+            message,
+            "unfree package 'foo' is not allowed; remove it or enable it in the layer"
+        );
+    }
+
+    #[test]
+    fn maps_unknown_failure_to_wrapper() {
+        assert_eq!(
+            map_nix_failure("some new nix error", &ctx()),
+            "while rig inspect workspace catalog:\nsome new nix error"
+        );
+    }
+
+    #[test]
+    fn identical_calls_hit_the_cache() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        clear_nix_eval_cache();
+        let root = std::env::temp_dir().join(format!(
+            "rig-eval-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let installable = ".#rig.catalog";
+        let ctx = ctx();
+        let key = nix_eval_key(&root, installable, &ctx);
+        assert!(!nix_eval_cache().lock().unwrap().contains_key(&key));
+
+        nix_eval_cache()
+            .lock()
+            .unwrap()
+            .insert(key.clone(), serde_json::json!({"cached": true}));
+
+        // A hit returns without resolving or spawning `nix`.
+        let value = nix_eval_json(&root, installable, ctx).unwrap();
+        assert_eq!(value["cached"], true);
+        assert!(nix_eval_cache().lock().unwrap().contains_key(&key));
+        clear_nix_eval_cache();
+    }
+
+    #[test]
+    fn eval_layer_reports_a_deserialization_failure_distinctly() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        clear_nix_eval_cache();
+        let root = std::env::temp_dir().join(format!(
+            "rig-eval-deser-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let installable = ".#rig.catalog.layers.\"bad\"";
+        let ctx = EvalContext {
+            command: "rig inspect".into(),
+            target: "layer 'bad'".into(),
+            layer: Some("bad".into()),
+            ..Default::default()
+        };
+        nix_eval_cache().lock().unwrap().insert(
+            nix_eval_key(&root, installable, &ctx),
+            serde_json::json!(42),
+        );
+
+        let err = eval_layer(&root, "bad").unwrap_err();
+        assert!(
+            err.message.contains("returned unexpected JSON"),
+            "got: {}",
+            err.message
+        );
+        assert!(err.message.contains(installable), "got: {}", err.message);
+        assert!(!err.message.contains("is not in this workspace"));
+        clear_nix_eval_cache();
     }
 
     #[test]
