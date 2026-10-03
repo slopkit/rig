@@ -2,7 +2,7 @@
 # (which provides nix for agent builds, bubblewrap for the session sandbox, and
 # git/cacert for clones). There is no Bun in the runtime.
 
-FROM rust:1.85-bookworm AS builder
+FROM rust:1.88-bookworm AS builder
 RUN rustup target add x86_64-unknown-linux-musl \
  && apt-get update \
  && apt-get install -y --no-install-recommends musl-tools \
