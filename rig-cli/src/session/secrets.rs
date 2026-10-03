@@ -7,10 +7,11 @@
 //! (`agents/<agent>/secretspec.toml`) then the materialized home manifest
 //! (`<root>/.agent/secretspec.toml`), the home one winning per name.
 //!
-//! [`load_agent_secrets_sync`] still backs the `session create` fail-fast check:
-//! it reads the agent's own `[profiles.default]` required names, but values now
-//! come from the `secretspec` crate (`env` + workspace `.env`) instead of a
-//! bespoke TOML+dotenv reader.
+//! [`load_agent_secrets_sync`] backs the `session create` fail-fast check. It
+//! no longer reads its own `[profiles.default]` list: required names come from
+//! the `secretspec` crate report (which itself follows `project.extends`), and
+//! values resolve through the crate's `env` provider plus the workspace `.env`.
+//! Only descriptions are still read by a plain TOML walk of `project.extends`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
