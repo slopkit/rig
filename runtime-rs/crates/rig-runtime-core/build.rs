@@ -1,14 +1,12 @@
-//! Bake the runtime contract version from `runtime/package.json`.
+//! Bake the runtime contract version from the repo-root `VERSION` file.
 
 fn main() {
-    let path = "../../../runtime/package.json";
+    let path = "../../../VERSION";
     println!("cargo:rerun-if-changed={path}");
-    let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
-    let parsed: serde_json::Value =
-        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("cannot parse {path}: {e}"));
-    let version = parsed
-        .get("version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("0.0.0");
+    let version = std::fs::read_to_string(path)
+        .map(|text| text.trim().to_string())
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=RIG_RUNTIME_VERSION={version}");
 }

@@ -41,15 +41,16 @@ in
     pkgs.e2fsprogs
     pkgs.openssh
     pkgs.curl
+    pkgs.cargo
+    pkgs.rustc
   ];
 
   languages.javascript.bun.enable = true;
   languages.javascript.bun.package = bun;
 
-  # Run the checkout sources. `${./rig/src/index.ts}` would copy *only* that
-  # file into the Nix store, and Bun then fails on `./lib/root.ts`.
+  # Run the Rust CLI from source.
   scripts.rig.exec = ''
-    exec bun run "$DEVENV_ROOT/rig/src/index.ts" "$@"
+    exec cargo run --quiet --manifest-path "$DEVENV_ROOT/rig-cli/Cargo.toml" -- "$@"
   '';
   scripts.test-rig-vms.exec = ''
     exec bash "$DEVENV_ROOT/scripts/test-rig-vms.sh" "$@"

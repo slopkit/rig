@@ -5,10 +5,7 @@
  *   bun run ./scripts/bump-version.ts patch|minor|major
  */
 import { join } from "node:path";
-import {
-  bumpReleaseVersion,
-  type VersionBump,
-} from "../rig/src/lib/release-version.ts";
+import { bumpReleaseVersion, type VersionBump } from "./release-version.ts";
 
 const ROOT = join(import.meta.dir, "..");
 const kind = (Bun.argv[2] ?? "patch") as VersionBump;

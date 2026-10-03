@@ -150,7 +150,7 @@ rig runtime stop
 
 Bare `devenv shell` / direnv is monorepo DX only (Bun, git, rig, bubblewrap) — no agent layers.
 Agent tools live in the session root: `rig build` then `rig shell` / `rig attach`.
-Inside devenv, `rig` is on PATH and runs `$DEVENV_ROOT/rig/src/index.ts` (same as `bun run rig --`).
+Inside devenv, `rig` is on PATH and runs the Rust CLI (`cargo run --manifest-path rig-cli/Cargo.toml --`).
 
 ## Direnv
 

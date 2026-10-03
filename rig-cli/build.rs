@@ -2,18 +2,6 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs};
 
-fn json_string_field(text: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let start = text.find(&needle)? + needle.len();
-    let rest = &text[start..];
-    let colon = rest.find(':')?;
-    let after = &rest[colon + 1..];
-    let q1 = after.find('"')?;
-    let after_q = &after[q1 + 1..];
-    let q2 = after_q.find('"')?;
-    Some(after_q[..q2].to_string())
-}
-
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
         .args(args)
@@ -54,8 +42,6 @@ fn main() {
 
     let version_file = root.join("VERSION");
     println!("cargo:rerun-if-changed={}", version_file.display());
-    let runtime_pkg = root.join("runtime/package.json");
-    println!("cargo:rerun-if-changed={}", runtime_pkg.display());
 
     let version = env_nonempty("RIG_RELEASE_VERSION")
         .or_else(|| fs::read_to_string(&version_file).ok())
@@ -72,10 +58,9 @@ fn main() {
         .or_else(|| git(&root, &["rev-parse", "HEAD"]))
         .unwrap_or_else(|| "dirty".to_string());
 
-    let runtime_version = fs::read_to_string(&runtime_pkg)
-        .ok()
-        .and_then(|text| json_string_field(&text, "version"))
-        .unwrap_or_else(|| "unknown".to_string());
+    // The runtime contract version is the repo version (root `VERSION`); the
+    // reference implementation now lives in `runtime-rs`.
+    let runtime_version = version.clone();
 
     // Baked at build time so a CI/MR build of the CLI pulls the matching
     // runtime artifact (set by the MR pipeline); empty for local builds, which

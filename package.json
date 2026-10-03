@@ -2,29 +2,24 @@
   "name": "slopkit-rig",
   "version": "0.4.55",
   "private": true,
-  "workspaces": ["rig", "runtime", "runtime/web-transcript", "client"],
+  "workspaces": [
+    "client"
+  ],
   "scripts": {
-    "rig": "bun run ./rig/src/index.ts",
-    "build:transcript": "bun run --cwd runtime/web-transcript build",
-    "test": "bun test rig/tests runtime/tests client/tests",
-    "test:rig": "bun test rig/tests",
-    "test:nix": "bash ./scripts/test-nix.sh",
-    "e2e": "bun run ./scripts/e2e-verify.ts",
-    "runtime": "bun run ./runtime/src/server.ts",
-    "gen-dev-certs": "bun run ./scripts/gen-dev-certs.ts",
-    "compile:rig": "bun run ./scripts/compile-rig.ts"
+    "test": "bun test client/tests",
+    "test:nix": "bash ./scripts/test-nix.sh"
   },
   "engines": {
     "bun": ">=1.4.0"
   },
   "supportedArchitectures": {
-    "os": ["darwin", "linux"],
-    "cpu": ["arm64", "x64"]
-  },
-  "dependencies": {
-    "selfsigned": "^5.5.0"
-  },
-  "patchedDependencies": {
-    "secretspec@0.20.0": "patches/secretspec@0.20.0.patch"
+    "os": [
+      "darwin",
+      "linux"
+    ],
+    "cpu": [
+      "arm64",
+      "x64"
+    ]
   }
 }

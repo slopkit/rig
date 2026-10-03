@@ -81,8 +81,6 @@ set-version:
       - VERSION
       - version.env
       - package.json
-      - rig/package.json
-      - runtime/package.json
       - client/package.json
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -102,7 +100,7 @@ commit-version:
         exit 1
       fi
       git checkout -B "$CI_DEFAULT_BRANCH" "$CI_COMMIT_SHA"
-      git add VERSION package.json rig/package.json runtime/package.json client/package.json
+      git add VERSION package.json client/package.json
       if git diff --cached --quiet; then
         echo "version files already committed"
         exit 0
@@ -119,7 +117,6 @@ commit-version:
 # Release artifacts for the Rust `rig` CLI and its runtime (replaces the old
 # `bun --compile` publish path; the Bun CLI source is retained but not built).
 publish-cli:
-  extends: .install_bun
   tags:
     - nix
   stage: package
@@ -139,13 +136,11 @@ publish-cli:
       bash scripts/build-rig-darwin.sh aarch64-apple-darwin dist/rig-darwin-arm64
       bash scripts/build-rig-darwin.sh x86_64-apple-darwin dist/rig-darwin-x64
 
-      # Runtime: Bun cross-compiled, gzipped (raw size exceeds the upload limit).
-      bun install --frozen-lockfile --os '*' --cpu '*'
-      bun build --compile --outfile dist/rig-runtime-linux-x64 runtime/src/server.ts
-      bun build --compile --target=bun-linux-arm64 --outfile dist/rig-runtime-linux-arm64 runtime/src/server.ts
-      bun build --compile --target=bun-darwin-arm64 --outfile dist/rig-runtime-darwin-arm64 runtime/src/server.ts
-      bun build --compile --target=bun-darwin-x64-baseline --outfile dist/rig-runtime-darwin-x64 runtime/src/server.ts
-      for bin in dist/rig-runtime-linux-x64 dist/rig-runtime-linux-arm64 dist/rig-runtime-darwin-arm64 dist/rig-runtime-darwin-x64; do
+      # Runtime: Rust, static musl (Linux), gzipped (raw size exceeds the limit).
+      # The runtime driver needs Linux (bwrap); macOS uses a remote runtime.
+      bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl dist/rig-runtime-linux-x64
+      bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl dist/rig-runtime-linux-arm64
+      for bin in dist/rig-runtime-linux-x64 dist/rig-runtime-linux-arm64; do
         sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
         gzip -9 "$bin"
       done
@@ -257,23 +252,19 @@ rig-cli-mr-artifact-darwin:
 # Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
 # so an MR CLI pulls the runtime built from the same commit.
 rig-runtime-mr-artifact:
-  extends: .install_bun
   stage: package
   tags:
     - nix
   needs: []
   script:
-    - bun install --frozen-lockfile --os '*' --cpu '*'
     - mkdir -p dist
     - |
       set -euo pipefail
-      bun build --compile --outfile dist/rig-runtime-linux-x64 runtime/src/server.ts
-      bun build --compile --target=bun-linux-arm64 --outfile dist/rig-runtime-linux-arm64 runtime/src/server.ts
-      bun build --compile --target=bun-darwin-arm64 --outfile dist/rig-runtime-darwin-arm64 runtime/src/server.ts
-      bun build --compile --target=bun-darwin-x64-baseline --outfile dist/rig-runtime-darwin-x64 runtime/src/server.ts
-      # Publish gzipped (220 MB raw is over the upload limit); the checksum is
-      # of the *uncompressed* binary, which is what the CLI verifies.
-      for bin in dist/rig-runtime-linux-x64 dist/rig-runtime-linux-arm64 dist/rig-runtime-darwin-arm64 dist/rig-runtime-darwin-x64; do
+      bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl dist/rig-runtime-linux-x64
+      bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl dist/rig-runtime-linux-arm64
+      # Publish gzipped (raw is over the upload limit); the checksum is of the
+      # *uncompressed* binary, which is what the CLI verifies.
+      for bin in dist/rig-runtime-linux-x64 dist/rig-runtime-linux-arm64; do
         sha256sum "$bin" | awk '{print $1}' > "${bin}.gz.sha256"
         gzip -9 "$bin"
       done
@@ -358,7 +349,12 @@ publish-images:
         printf 'AWS_REGION=%s\n' "${AWS_REGION:-us-east-1}"
         printf 'AWS_DEFAULT_REGION=%s\n' "${AWS_DEFAULT_REGION:-${AWS_REGION:-us-east-1}}"
       } > .env
-    - bun run ./rig/src/index.ts publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
+    - |
+      set -euo pipefail
+      set -a; . ./.env; set +a
+      nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc \
+        -c cargo build --release --manifest-path rig-cli/Cargo.toml
+      ./rig-cli/target/release/rig publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
@@ -395,116 +391,3 @@ deploy_review:
 stop_review:
   extends: .push:stop-review
 
-.release_manual:
-  extends: .install_bun
-  tags:
-    - nix
-  stage: package
-  needs: []
-  variables:
-    RIG_ANALYTICS_COLLECTOR_URL: "https://gitlab.techtailors.net/api/v4/projects/slopkit%2Fanalytics/packages/generic/collector/latest"
-  script:
-    - bun install --frozen-lockfile --os '*' --cpu '*'
-    - |
-      set -euo pipefail
-      token="${CI_PUSH_TOKEN:-${GITLAB_TOKEN:-}}"
-      if [ -z "$token" ]; then
-        echo "ERROR: set CI_PUSH_TOKEN (or GITLAB_TOKEN) to tag a release"
-        exit 1
-      fi
-      git fetch origin "$CI_DEFAULT_BRANCH"
-      git checkout -B "$CI_DEFAULT_BRANCH" "origin/${CI_DEFAULT_BRANCH}"
-      bun run ./scripts/bump-version.ts "$RELEASE_BUMP"
-      export RIG_RELEASE_VERSION
-      RIG_RELEASE_VERSION="$(cat VERSION)"
-      git add VERSION package.json rig/package.json runtime/package.json client/package.json
-      git config user.email "ci@${CI_SERVER_HOST}"
-      git config user.name "rig-ci"
-      git commit -m "chore(release): ${RIG_RELEASE_VERSION} [skip ci]"
-      git tag "v${RIG_RELEASE_VERSION}"
-      export RIG_BUILD_DATE
-      RIG_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-      export RIG_BUILD_SHA
-      RIG_BUILD_SHA="$(git rev-parse HEAD)"
-      bun run compile:rig
-      export RIG_PKG_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${RIG_RELEASE_VERSION}"
-      tags=("${CI_COMMIT_SHORT_SHA}" latest "${RIG_RELEASE_VERSION}")
-      for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64 \
-        rig-analytics-collector-linux-x64 rig-analytics-collector-linux-arm64 \
-        rig-analytics-collector-darwin-arm64 rig-analytics-collector-darwin-x64 \
-        rig-analytics-collector-linux-x64.runtime.tar.gz \
-        rig-analytics-collector-linux-arm64.runtime.tar.gz \
-        rig-analytics-collector-darwin-arm64.runtime.tar.gz \
-        rig-analytics-collector-darwin-x64.runtime.tar.gz; do
-        if [ ! -f "dist/${bin}" ]; then
-          echo "ERROR: missing ${bin} — publish-cli must upload every platform"
-          exit 1
-        fi
-        for tag in "${tags[@]}"; do
-          url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
-          echo "uploading ${bin} → ${tag}"
-          curl --fail --show-error \
-            --retry 5 --retry-delay 5 --retry-all-errors \
-            --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-            --upload-file "dist/${bin}" \
-            "$url"
-        done
-      done
-      for tag in "${tags[@]}"; do
-        url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/install.sh"
-        echo "uploading install.sh → ${tag}"
-        curl --fail --show-error \
-          --retry 5 --retry-delay 5 --retry-all-errors \
-          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-          --upload-file install.sh \
-          "$url"
-      done
-      git push \
-        "https://gitlab-ci-token:${token}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" \
-        "HEAD:${CI_DEFAULT_BRANCH}" \
-        "v${RIG_RELEASE_VERSION}"
-      bun -e '
-        const v = process.env.RIG_RELEASE_VERSION;
-        const pkg = process.env.RIG_PKG_URL;
-        const files = [
-          "install.sh",
-          "rig-linux-x64", "rig-linux-arm64", "rig-darwin-arm64", "rig-darwin-x64",
-          "rig-analytics-collector-linux-x64", "rig-analytics-collector-linux-arm64",
-          "rig-analytics-collector-darwin-arm64", "rig-analytics-collector-darwin-x64",
-          "rig-analytics-collector-linux-x64.runtime.tar.gz",
-          "rig-analytics-collector-linux-arm64.runtime.tar.gz",
-          "rig-analytics-collector-darwin-arm64.runtime.tar.gz",
-          "rig-analytics-collector-darwin-x64.runtime.tar.gz",
-        ];
-        const body = {
-          name: v,
-          tag_name: `v${v}`,
-          description: `Rig ${v}`,
-          assets: {
-            links: files.map((name) => ({
-              name,
-              url: `${pkg}/${name}`,
-              link_type: name === "install.sh" ? "other" : "package",
-            })),
-          },
-        };
-        await Bun.write("/tmp/release.json", JSON.stringify(body));
-      '
-      curl --fail --show-error \
-        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-        --header "Content-Type: application/json" \
-        --data @/tmp/release.json \
-        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases"
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      when: manual
-
-release-minor:
-  extends: .release_manual
-  variables:
-    RELEASE_BUMP: minor
-
-release-major:
-  extends: .release_manual
-  variables:
-    RELEASE_BUMP: major

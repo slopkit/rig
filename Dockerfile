@@ -1,33 +1,29 @@
+# Build the Rust runtime as a static musl binary, then run it on the nix image
+# (which provides nix for agent builds, bubblewrap for the session sandbox, and
+# git/cacert for clones). There is no Bun in the runtime.
+
+FROM rust:1.85-bookworm AS builder
+RUN rustup target add x86_64-unknown-linux-musl \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends musl-tools \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY VERSION ./VERSION
+COPY runtime-rs ./runtime-rs
+RUN cargo build --release -p rig-runtime \
+      --manifest-path runtime-rs/Cargo.toml \
+      --target x86_64-unknown-linux-musl
+
 FROM nixos/nix:2.28.3
-
-ARG BUN_VERSION=1.4.0
-ENV BUN_INSTALL=/usr/local
-ENV PATH="/usr/local/bin:${PATH}"
-
+ENV PATH="/root/.nix-profile/bin:/usr/local/bin:${PATH}"
 RUN set -eu \
  && printf '%s\n' \
       'experimental-features = nix-command flakes' \
       'filter-syscalls = false' \
       >> /etc/nix/nix.conf \
- && nix-env -iA nixpkgs.bashInteractive nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl nixpkgs.unzip nixpkgs.patchelf \
- && set -o pipefail \
- && curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}" \
- && INTERP="$(patchelf --print-interpreter "$(command -v nix)")" \
- && GCC_LIB="$(nix-build --no-out-link '<nixpkgs>' -A stdenv.cc.cc.lib)/lib" \
- && patchelf --set-interpreter "$INTERP" --set-rpath "$GCC_LIB:$(dirname "$INTERP")" /usr/local/bin/bun \
- && bun --version
+ && nix-env -iA nixpkgs.bashInteractive nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl
 
-WORKDIR /app
-
-COPY package.json bun.lock .npmrc ./
-COPY rig/package.json rig/
-COPY runtime/package.json runtime/
-COPY runtime/web-transcript/package.json runtime/web-transcript/
-COPY patches ./patches
-RUN bun install --frozen-lockfile
-
-COPY . .
-RUN bun run build:transcript
+COPY --from=builder /src/runtime-rs/target/x86_64-unknown-linux-musl/release/rig-runtime /usr/local/bin/rig-runtime
 
 ENV RIG_RUNTIME_PLAIN=1 \
     RIG_RUNTIME_PORT=80 \
@@ -37,4 +33,4 @@ ENV RIG_RUNTIME_PLAIN=1 \
 EXPOSE 80
 VOLUME ["/data"]
 
-CMD ["bun", "run", "/app/runtime/src/server.ts"]
+CMD ["rig-runtime"]
