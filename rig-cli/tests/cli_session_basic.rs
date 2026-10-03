@@ -1,12 +1,12 @@
 use assert_cmd::Command;
 
+mod common;
+
 /// A `rig` invocation that will not auto-start anything: it targets an
 /// unreachable remote URL, so it must fail on connection, not on a stub.
 fn rig() -> Command {
-    let mut cmd = Command::cargo_bin("rig").unwrap();
-    cmd.env_remove("RIG_ROOT")
-        .env_remove("KIT_ROOT")
-        .env_remove("RIG_RUNTIME_TOKEN");
+    let mut cmd = common::rig("session-basic");
+    cmd.env_remove("RIG_RUNTIME_TOKEN");
     cmd
 }
 

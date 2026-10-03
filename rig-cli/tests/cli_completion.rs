@@ -1,9 +1,8 @@
-use assert_cmd::Command;
+mod common;
 
 #[test]
 fn bash_completion_mentions_rig() {
-    let assert = Command::cargo_bin("rig")
-        .unwrap()
+    let assert = common::rig("completion")
         .args(["completion", "bash"])
         .assert()
         .success();

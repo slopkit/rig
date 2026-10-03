@@ -1,43 +1,31 @@
-use assert_cmd::Command;
 use serde_json::Value;
-use std::path::PathBuf;
 
-fn config_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rig-book-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
-}
+mod common;
 
 #[test]
 fn login_then_list_marks_current() {
-    let dir = config_dir("login");
-    Command::cargo_bin("rig")
-        .unwrap()
+    let base = common::temp_dir("book-login");
+    let mut login = common::rig("book-login-login");
+    common::isolate(&mut login, &base);
+    login
         .args(["runtime", "login", "https://one.example", "--token", "t1"])
-        .env("RIG_CONFIG_DIR", &dir)
         .assert()
         .success();
-    let assert = Command::cargo_bin("rig")
-        .unwrap()
-        .args(["runtime", "list", "--json"])
-        .env("RIG_CONFIG_DIR", &dir)
-        .assert()
-        .success();
+
+    let mut list = common::rig("book-login-list");
+    common::isolate(&mut list, &base);
+    let assert = list.args(["runtime", "list", "--json"]).assert().success();
     let value: Value = serde_json::from_slice(&assert.get_output().stdout).unwrap();
     assert_eq!(value["current"], "one.example");
     assert_eq!(value["runtimes"][0]["url"], "https://one.example");
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn switch_unknown_name_fails() {
-    let dir = config_dir("switch");
-    Command::cargo_bin("rig")
-        .unwrap()
+    common::rig("book-switch")
         .args(["runtime", "switch", "nope"])
-        .env("RIG_CONFIG_DIR", &dir)
         .assert()
         .failure()
         .code(1);
-    let _ = std::fs::remove_dir_all(&dir);
 }

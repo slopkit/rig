@@ -66,11 +66,33 @@ fn nix_portable_home(lookup: EnvLookup) -> PathBuf {
         .unwrap_or_else(|| home(lookup).join(".nix-portable"))
 }
 
+/// Collapse a leading `//` (or longer) run to a single `/`, matching POSIX
+/// treatment of `//` before the denylist check.
+fn normalize_leading_slashes(text: &str) -> String {
+    match text.strip_prefix("//") {
+        Some(rest) => format!("/{}", rest.trim_start_matches('/')),
+        None => text.to_string(),
+    }
+}
+
 /// Refuse host Nix and other system trees.
+///
+/// Rejects `.`/`..` components outright (so `/nix/..` cannot bypass the check)
+/// and normalizes a leading `//` before comparing against the denylist, then
+/// re-checks the lexically normalized form.
 pub fn is_nuke_safe_path(path: &Path) -> bool {
     let Some(text) = path.to_str() else {
         return false;
     };
+    // Check the raw string, not `Path::components`: the latter normalizes away
+    // a leading `.` (e.g. `/./nix` becomes `/nix`).
+    if text
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return false;
+    }
+    let text = normalize_leading_slashes(text);
     if text.is_empty() || text == "/" {
         return false;
     }
@@ -297,6 +319,33 @@ mod tests {
                 "should be safe: {safe_path:?}"
             );
         }
+    }
+
+    #[test]
+    fn is_nuke_safe_path_rejects_dot_components_and_double_slash_bypasses() {
+        for unsafe_path in [
+            "/nix/..",
+            "/nix/../..",
+            "/usr/..",
+            "/etc/./passwd",
+            "/./nix",
+            "//nix",
+            "///nix",
+            "//nix/store",
+            "//usr",
+            "//etc",
+            "//",
+            "..",
+            "/..",
+        ] {
+            assert!(
+                !is_nuke_safe_path(Path::new(unsafe_path)),
+                "should be unsafe: {unsafe_path:?}"
+            );
+        }
+        // A leading `//` is normalized, not rejected by itself.
+        assert!(is_nuke_safe_path(Path::new("//home/u/rig")));
+        assert!(is_nuke_safe_path(Path::new("//tmp/rig")));
     }
 
     #[test]

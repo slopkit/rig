@@ -1,12 +1,11 @@
-use assert_cmd::Command;
+mod common;
 
 /// `rig update` is wired into clap and takes no arguments. Rejecting an extra
 /// positional is a usage error (exit 2), which proves dispatch handles the
 /// subcommand without touching the network in tests.
 #[test]
 fn update_rejects_extra_argument_with_usage_error() {
-    let assert = Command::cargo_bin("rig")
-        .unwrap()
+    let assert = common::rig("update-extra")
         .args(["update", "extra"])
         .assert()
         .failure()
@@ -17,8 +16,7 @@ fn update_rejects_extra_argument_with_usage_error() {
 
 #[test]
 fn update_help_documents_the_command() {
-    let assert = Command::cargo_bin("rig")
-        .unwrap()
+    let assert = common::rig("update-help")
         .args(["update", "--help"])
         .assert()
         .success();

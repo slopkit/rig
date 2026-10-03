@@ -170,13 +170,64 @@ fn required_secret_names(manifest: &Path) -> Result<Vec<String>, RigError> {
         .collect())
 }
 
+/// Resolve an `extends` entry relative to the manifest that declares it.
+/// Mirrors `resolveExtendPath` in `session-secrets.ts`.
+fn resolve_extend_path(from_manifest: &Path, rel: &str) -> PathBuf {
+    let base = from_manifest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(rel);
+    if rel.ends_with(".toml") {
+        base
+    } else {
+        base.join("secretspec.toml")
+    }
+}
+
+/// `profiles.default` descriptions, walking `project.extends` so the layer copy
+/// wins over the manifests it extends. Mirrors `secretDescriptionsFromManifest`.
+fn secret_descriptions_from_manifest(path: &Path) -> BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(value) = text.parse::<toml::Value>() else {
+        return BTreeMap::new();
+    };
+
+    let mut out = BTreeMap::new();
+    if let Some(extends) = value
+        .get("project")
+        .and_then(|project| project.get("extends"))
+        .and_then(toml::Value::as_array)
+    {
+        for rel in extends.iter().filter_map(toml::Value::as_str) {
+            let child = resolve_extend_path(path, rel);
+            out.extend(secret_descriptions_from_manifest(&child));
+        }
+    }
+    if let Some(defaults) = value
+        .get("profiles")
+        .and_then(|profiles| profiles.get("default"))
+        .and_then(toml::Value::as_table)
+    {
+        for (name, decl) in defaults {
+            if let Some(description) = decl.get("description").and_then(toml::Value::as_str) {
+                if !description.is_empty() {
+                    out.insert(name.clone(), description.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Required secrets declared by the agent's manifest chain.
 ///
 /// This backs the `session create` pre-check. A genuinely missing manifest has
 /// no requirements (`Ok`); a manifest the crate rejects (unsupported revision,
 /// provider/config error) is surfaced as a `RigError` rather than misreported
-/// as every secret missing. Descriptions are not exposed by the crate report,
-/// so `hints` stays empty.
+/// as every secret missing. Descriptions come from a plain TOML walk of
+/// `project.extends` (the secretspec crate report does not expose them).
 pub fn load_agent_secrets_sync(root: &Path, agent: &str) -> Result<AgentSecrets, RigError> {
     let manifest = manifest_path(root, agent);
     if !manifest.exists() {
@@ -185,13 +236,19 @@ pub fn load_agent_secrets_sync(root: &Path, agent: &str) -> Result<AgentSecrets,
 
     let names = required_secret_names(&manifest)?;
     let values = resolve_manifest(root, &manifest, &names, "rig session secrets")?;
+    let descriptions = secret_descriptions_from_manifest(&manifest);
     let mut secrets = AgentSecrets::default();
     for name in names {
         match values.get(&name) {
             Some(value) => {
                 secrets.values.insert(name.clone(), value.clone());
             }
-            None => secrets.missing_required.push(name.clone()),
+            None => {
+                if let Some(description) = descriptions.get(&name) {
+                    secrets.hints.insert(name.clone(), description.clone());
+                }
+                secrets.missing_required.push(name.clone());
+            }
         }
     }
     secrets.missing = secrets.missing_required.clone();
@@ -344,6 +401,76 @@ env = "env://"
 
         let names = required_secret_names(&manifest_path(&dir, "demo")).unwrap();
         assert_eq!(names, vec!["INHERITED".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hints_follow_extends_chain_and_layer_copy_wins() {
+        let dir = std::env::temp_dir().join(format!("rig-secrets-hints-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("agents/demo")).unwrap();
+        std::fs::create_dir_all(dir.join("layers/git")).unwrap();
+        std::fs::write(
+            dir.join("layers/git/secretspec.toml"),
+            r#"[project]
+name = "layer-git"
+revision = "1.0"
+
+[profiles.default]
+INHERITED = { description = "from layer", required = true }
+OVERRIDDEN = { description = "from layer", required = true }
+
+[profiles.development]
+INHERITED = { description = "from layer", required = true }
+OVERRIDDEN = { description = "from layer", required = true }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("agents/demo/secretspec.toml"),
+            r#"[project]
+name = "agent-demo"
+revision = "1.0"
+extends = ["../../layers/git/secretspec.toml"]
+
+[providers]
+env = "env://"
+
+[profiles.default]
+OVERRIDDEN = { description = "from agent", required = true }
+
+[profiles.development]
+OVERRIDDEN = { description = "from agent", required = true }
+"#,
+        )
+        .unwrap();
+
+        let descriptions = secret_descriptions_from_manifest(&manifest_path(&dir, "demo"));
+        assert_eq!(
+            descriptions.get("INHERITED").map(String::as_str),
+            Some("from layer")
+        );
+        assert_eq!(
+            descriptions.get("OVERRIDDEN").map(String::as_str),
+            Some("from agent")
+        );
+
+        let secrets = load_agent_secrets_sync(&dir, "demo").unwrap();
+        let mut missing = secrets.missing_required.clone();
+        missing.sort();
+        assert_eq!(
+            missing,
+            vec!["INHERITED".to_string(), "OVERRIDDEN".to_string()]
+        );
+        assert_eq!(
+            secrets.hints.get("INHERITED").map(String::as_str),
+            Some("from layer")
+        );
+        assert_eq!(
+            secrets.hints.get("OVERRIDDEN").map(String::as_str),
+            Some("from agent")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

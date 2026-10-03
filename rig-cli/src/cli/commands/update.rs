@@ -21,7 +21,10 @@ pub struct Fetched {
 }
 
 pub fn run() -> Result<i32, RigError> {
-    run_with(http_fetch, spawn_bash, &default_tmp_root())
+    let tmp_root = create_temp_dir()?;
+    let result = run_with(http_fetch, spawn_bash, &tmp_root);
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    result
 }
 
 /// Injectable seam: `fetch` returns the installer, `exec` runs the written
@@ -82,12 +85,53 @@ fn spawn_bash(path: &Path) -> Result<i32, RigError> {
     Ok(status.code().unwrap_or(1))
 }
 
-fn default_tmp_root() -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!("rig-update-{}-{nanos}", std::process::id()))
+/// Create a private (0700) temp directory, failing if the path already exists
+/// (`create_dir` is the directory equivalent of `O_EXCL`). The caller removes
+/// it after `bash` exits.
+fn create_temp_dir() -> Result<PathBuf, RigError> {
+    let base = std::env::temp_dir();
+    for attempt in 0..1024u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = base.join(format!(
+            "rig-update-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &candidate,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(RigError::new(format!("rig: cannot create temp dir: {err}"))),
+        }
+    }
+    Err(RigError::new("rig: cannot create a unique temp dir"))
+}
+
+#[cfg(test)]
+fn temp_dir_has_mode_0700(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|meta| meta.permissions().mode() & 0o777 == 0o700)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 #[cfg(test)]
@@ -112,6 +156,18 @@ mod tests {
 
     fn exec_ok(_: &Path) -> Result<i32, RigError> {
         Ok(0)
+    }
+
+    #[test]
+    fn create_temp_dir_is_private_and_unique() {
+        let first = create_temp_dir().unwrap();
+        let second = create_temp_dir().unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+        assert!(temp_dir_has_mode_0700(&first), "mode was not 0700");
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
     }
 
     #[test]

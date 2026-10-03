@@ -1,4 +1,4 @@
-use assert_cmd::Command;
+mod common;
 
 const NOUNS: &[&str] = &[
     "workspace",
@@ -14,11 +14,7 @@ const NOUNS: &[&str] = &[
 
 #[test]
 fn top_level_help_lists_every_noun() {
-    let assert = Command::cargo_bin("rig")
-        .unwrap()
-        .arg("--help")
-        .assert()
-        .success();
+    let assert = common::rig("help-top").arg("--help").assert().success();
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).unwrap();
     for noun in NOUNS {
         assert!(stdout.contains(noun), "help missing {noun}: {stdout}");
@@ -33,8 +29,7 @@ fn top_level_help_lists_every_noun() {
 #[test]
 fn every_noun_has_help() {
     for noun in NOUNS {
-        Command::cargo_bin("rig")
-            .unwrap()
+        common::rig("help-noun")
             .args([*noun, "--help"])
             .assert()
             .success();
@@ -43,8 +38,7 @@ fn every_noun_has_help() {
 
 #[test]
 fn help_subcommand_shows_a_topic() {
-    let assert = Command::cargo_bin("rig")
-        .unwrap()
+    let assert = common::rig("help-topic")
         .args(["help", "layer"])
         .assert()
         .success();
