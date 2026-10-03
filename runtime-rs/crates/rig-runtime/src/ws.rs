@@ -79,20 +79,27 @@ pub async fn logs_ws(
 
 async fn logs_loop(mut socket: WebSocket, session_id: String) {
     let store = session_log_store().clone();
-    for frame in store.backlog(&session_id, None) {
-        if let Ok(text) = serde_json::to_string(&frame) {
-            if socket.send(Message::Text(text.into())).await.is_err() {
-                return;
-            }
-        }
+    // Envelope protocol the page expects: `{type:"backlog",frames}` once, then
+    // `{type:"frame",...}` per live frame, plus application ping/pong.
+    let backlog = store.backlog(&session_id, None);
+    let envelope = serde_json::json!({ "type": "backlog", "frames": backlog });
+    if socket
+        .send(Message::Text(envelope.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
     }
     let mut rx = store.subscribe(&session_id);
     loop {
         tokio::select! {
             frame = rx.recv() => match frame {
                 Ok(frame) => {
-                    if let Ok(text) = serde_json::to_string(&frame) {
-                        if socket.send(Message::Text(text.into())).await.is_err() {
+                    if let Ok(mut value) = serde_json::to_value(&frame) {
+                        if let Some(map) = value.as_object_mut() {
+                            map.insert("type".to_string(), serde_json::Value::String("frame".to_string()));
+                        }
+                        if socket.send(Message::Text(value.to_string().into())).await.is_err() {
                             return;
                         }
                     }
