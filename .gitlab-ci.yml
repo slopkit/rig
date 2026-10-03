@@ -245,18 +245,11 @@ rig-cli-mr-artifact:
   script:
     - |
       set -euo pipefail
-      mkdir -p dist
-      # Bake this pipeline's runtime URL so the MR CLI pulls the MR runtime.
+      # Bake this pipeline's runtime URL so the MR CLI pulls the MR runtime,
+      # and build a portable static-musl binary.
       export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${CI_COMMIT_SHA}"
       echo "RIG_RUNTIME_DOWNLOAD_URL=${RIG_RUNTIME_DOWNLOAD_URL}"
-      nix --extra-experimental-features 'nix-command flakes' shell \
-        nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc \
-        -c bash -c '
-          set -euo pipefail
-          cargo build --manifest-path rig-cli/Cargo.toml --release
-          install -m 0755 rig-cli/target/release/rig dist/rig-linux-x64
-          ./dist/rig-linux-x64 version
-        '
+      bash scripts/build-rig-musl.sh dist/rig-linux-x64
       ls -lh dist/rig-linux-x64
   artifacts:
     name: "rig-linux-x64-$CI_COMMIT_SHORT_SHA"
