@@ -34,15 +34,19 @@ struct SavedEntry {
     token: String,
 }
 
+/// `defaultNameForUrl` in `runtimes.ts`: `new URL(url).hostname || "runtime"`.
+///
+/// Uses the same URL parser as the browser, so an IPv6 literal keeps its
+/// brackets (`https://[::1]:7443` → `[::1]`) and an unparseable value falls
+/// back to `runtime`.
 pub fn default_name_for_url(url: &str) -> String {
-    let after_scheme = url.split("://").nth(1).unwrap_or(url);
-    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit('@').next().unwrap_or(host);
-    let host = host.split(':').next().unwrap_or(host);
-    if host.is_empty() {
-        "runtime".to_string()
-    } else {
-        host.to_string()
+    match url::Url::parse(url) {
+        Ok(parsed) => parsed
+            .host_str()
+            .filter(|host| !host.is_empty())
+            .unwrap_or("runtime")
+            .to_string(),
+        Err(_) => "runtime".to_string(),
     }
 }
 
@@ -166,6 +170,20 @@ pub fn format_list(book: &RuntimeBook) -> String {
 mod tests {
     use super::*;
     use crate::core::paths::Paths;
+
+    #[test]
+    fn default_name_matches_url_hostname() {
+        assert_eq!(default_name_for_url("https://one.example/"), "one.example");
+        assert_eq!(
+            default_name_for_url("https://user:pw@one.example:7443/path"),
+            "one.example"
+        );
+        // IPv6 hostnames keep their brackets, like `URL.hostname`.
+        assert_eq!(default_name_for_url("https://[::1]:7443"), "[::1]");
+        // Unparseable and host-less values fall back.
+        assert_eq!(default_name_for_url("one.example"), "runtime");
+        assert_eq!(default_name_for_url(""), "runtime");
+    }
 
     #[test]
     fn round_trips_and_marks_current() {

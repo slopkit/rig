@@ -276,15 +276,8 @@ impl RuntimeClient {
     }
 }
 
-/// Percent-encode a single URL path segment (space → `%20`, not `+`).
-pub fn percent_encode_path_segment(value: &str) -> String {
-    url::form_urlencoded::byte_serialize(value.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20")
-}
-
 fn encode(value: &str) -> String {
-    percent_encode_path_segment(value)
+    crate::core::url::encode_path_segment(value)
 }
 
 fn connect_error(e: reqwest::Error) -> RigError {

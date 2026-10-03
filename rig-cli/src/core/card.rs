@@ -92,7 +92,7 @@ pub struct CardLayerRef {
     /// Compressed unique NAR download for this layer on this card (FileSize).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
-    #[serde(rename = "narHash", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nar_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -127,7 +127,7 @@ pub struct CardVersion {
     pub pulls: u64,
 }
 
-/// One system's closure inside `systems`.
+/// One layer's closure inside a system (`systems.<system>.layers.<name>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CardSystemLayer {
@@ -163,11 +163,18 @@ pub struct CardFlake {
     pub nar_hash: String,
 }
 
+/// `card.tag ?? "latest"` in the TS: an absent tag defaults to `latest`, while
+/// an explicitly empty tag is preserved.
+fn latest_tag() -> String {
+    "latest".to_string()
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ArtifactCard {
     pub kind: ImageKind,
     pub name: String,
+    #[serde(default = "latest_tag")]
     pub tag: String,
     pub description: String,
     pub repo: String,
@@ -370,6 +377,15 @@ mod tests {
         assert!(card.systems.is_none());
         assert!(card.sandbox_rules.is_none());
         assert_eq!(card.sandbox.network_allow, 0);
+    }
+
+    #[test]
+    fn absent_tag_defaults_to_latest_but_empty_is_preserved() {
+        let absent: ArtifactCard = serde_json::from_str(r#"{"kind":"agent","name":"a"}"#).unwrap();
+        assert_eq!(absent.tag, "latest");
+        let empty: ArtifactCard =
+            serde_json::from_str(r#"{"kind":"agent","name":"a","tag":""}"#).unwrap();
+        assert_eq!(empty.tag, "");
     }
 
     #[test]

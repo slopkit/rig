@@ -8,7 +8,10 @@
 //! Every path here gates on [`config_enabled`] first, so `rig config analytics
 //! off` stops all sends. A missing or unreadable config counts as enabled.
 
+use std::sync::OnceLock;
 use std::time::Instant;
+
+use regex::Regex;
 
 use crate::analytics::client;
 use crate::analytics::config;
@@ -105,8 +108,9 @@ fn host_arch() -> &'static str {
     }
 }
 
-/// Wrap `run` with analytics timing. `enabled` is read before the command runs
-/// so `rig config analytics off` is still recorded for that one invocation.
+/// Wrap `run` with analytics timing. `enabled` is read before the command runs,
+/// so a command that flips the setting runs under the prior value. `config` is
+/// skipped entirely (see [`SKIPPED_COMMANDS`]), so it never records itself.
 ///
 /// The installation id is loaded *after* the command finishes: creating its
 /// data directory before the command would make a fresh workspace look
@@ -192,24 +196,43 @@ pub fn record_operation_with(sink: &dyn Sink, enabled: bool, event: &AnalyticsEv
     }
 }
 
+/// A status code after an explicit status word, so stray 401/403/404 digits in
+/// byte counts and sizes never misclassify an error.
+fn status_re() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:http|status|returned|code|error)\s*[:=]?\s*(401|403|404)\b")
+            .expect("status regex")
+    })
+}
+
+fn status_code(message: &str) -> Option<u16> {
+    status_re()
+        .captures(message)
+        .and_then(|caps| caps.get(1))
+        .and_then(|code| code.as_str().parse().ok())
+}
+
 /// Reduce a [`RigError`] to the same categories `errorCategory(e)` maps from a
-/// JavaScript error. Rust errors carry only a message, so classify by content.
+/// JavaScript error. Rust errors carry only a message, so classify by content:
+/// status words and reason phrases first, then network/input tokens.
 pub fn error_category_for(error: &RigError) -> AnalyticsErrorCategory {
     let message = error.message.to_ascii_lowercase();
     let mut info = ErrorInfo {
         name: Some("Error".to_string()),
         ..Default::default()
     };
+    let status = status_code(&message);
     if message.contains("timed out") || message.contains("timeout") {
         info.name = Some("TimeoutError".to_string());
-    } else if message.contains("401") || message.contains("unauthorized") {
+    } else if status == Some(401) || message.contains("unauthorized") {
         info.status = Some(401);
-    } else if message.contains("403")
+    } else if status == Some(403)
         || message.contains("forbidden")
         || message.contains("permission denied")
     {
         info.status = Some(403);
-    } else if message.contains("404")
+    } else if status == Some(404)
         || message.contains("not found")
         || message.contains("no such file")
     {
@@ -586,6 +609,25 @@ mod tests {
         assert_eq!(
             error_category_for(&RigError::new("boom")),
             AnalyticsErrorCategory::Internal
+        );
+    }
+
+    #[test]
+    fn error_categories_ignore_stray_digits() {
+        for message in [
+            "downloaded 1404 bytes",
+            "wrote 404 bytes",
+            "size 1401 and 1403",
+        ] {
+            assert_eq!(
+                error_category_for(&RigError::new(message)),
+                AnalyticsErrorCategory::Internal,
+                "{message:?} must not look like a status"
+            );
+        }
+        assert_eq!(
+            error_category_for(&RigError::new("HTTP 404 Not Found")),
+            AnalyticsErrorCategory::NotFound
         );
     }
 }
