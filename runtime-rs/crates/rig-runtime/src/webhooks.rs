@@ -1,0 +1,242 @@
+//! Webhook / trigger ingress: `POST /v1/agents/:agent/<route>`.
+//!
+//! Not bearer-guarded — the provider secret is the credential. Ported from
+//! `runtime/src/routes/webhooks.ts`.
+
+use std::collections::BTreeMap;
+use std::path::Path as StdPath;
+
+use axum::{
+    extract::{Path, RawQuery, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use rig_core::registry::local_images::{find_agent_materialize_path, open_rig_db};
+use rig_runtime_core::triggers::{
+    auth::{verify_provider_auth, AuthContext},
+    catalog::{match_route, read_trigger_providers, read_triggers},
+    dedup::{dedup_key, DedupContext},
+    handler::{run_matching_handlers, RunHandlersArgs},
+    matching::{match_kinds, MatchContext},
+    mustache::render_template,
+    prompt::{
+        deliver_trigger_prompts, prompt_session_target, session_template_of, DeliverPromptsArgs,
+        RenderContext,
+    },
+};
+use serde_json::{json, Value};
+
+use crate::AppState;
+
+pub async fn webhook(
+    State(state): State<AppState>,
+    Path((agent, route)): Path<(String, String)>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let db = match open_rig_db(&state.data_dir) {
+        Ok(db) => db,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "db unavailable\n").into_response(),
+    };
+    let Some(home) = find_agent_materialize_path(&db, &agent, &state.data_dir.join("store")) else {
+        return (StatusCode::NOT_FOUND, "unknown agent\n").into_response();
+    };
+    let home = home.to_string_lossy().into_owned();
+    let Some(providers) = read_trigger_providers(&home) else {
+        return (StatusCode::NOT_FOUND, "no trigger providers\n").into_response();
+    };
+    let Some((provider, params)) = match_route(&route, &providers.providers) else {
+        return (StatusCode::NOT_FOUND, "no route\n").into_response();
+    };
+    let triggers = read_triggers(&home).map(|t| t.triggers).unwrap_or_default();
+
+    let secrets = rig_core::session::secrets::load_secrets_from_manifest(
+        &StdPath::new(&home).join("secretspec.toml"),
+        StdPath::new(&home),
+    )
+    .map(|s| s.values)
+    .unwrap_or_default();
+    let Some(secret) = secrets.get(&provider.auth.env) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "provider secret missing\n").into_response();
+    };
+
+    let query = parse_query(raw_query.as_deref());
+    let auth_ctx = AuthContext {
+        headers: lower_headers(&headers),
+        query: query.clone(),
+        body: body.clone(),
+    };
+    if !verify_provider_auth(provider, secret, &auth_ctx) {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let payload: Value = if content_type.is_empty() || content_type.contains("json") {
+        serde_json::from_str(&body).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+
+    let match_ctx = MatchContext {
+        headers: lower_headers(&headers),
+        payload: payload.clone(),
+    };
+    let matched = match_kinds(provider, &match_ctx);
+    if matched.is_empty() {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let matched_names: Vec<String> = matched.iter().map(|(name, _)| name.to_string()).collect();
+
+    // Dedup on the first matching kind.
+    if let Some((_, kind)) = matched.first() {
+        let dedup_ctx = DedupContext {
+            headers: lower_headers(&headers),
+            payload: payload.clone(),
+        };
+        if let Some(key) = dedup_key(kind, &dedup_ctx) {
+            if state
+                .registry
+                .is_webhook_duplicate(&agent, &matched_names[0], &key)
+                .unwrap_or(false)
+            {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            let _ = state
+                .registry
+                .record_webhook_dedup(&agent, &matched_names[0], &key);
+        }
+    }
+
+    let render_ctx = RenderContext {
+        payload: payload.clone(),
+        headers: lower_headers(&headers),
+        query: query.clone(),
+        body: body.clone(),
+    };
+
+    // `respond` kinds short-circuit with a rendered body.
+    for (_, kind) in &matched {
+        if let Some(respond) = &kind.respond {
+            let content_type = respond
+                .content_type
+                .clone()
+                .unwrap_or_else(|| "text/plain; charset=utf-8".to_string());
+            let rendered = render_template(&respond.body, &render_ctx.to_mustache_value());
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, content_type)],
+                rendered,
+            )
+                .into_response();
+        }
+    }
+
+    // Resolve the session once so handler IO can be teed onto it.
+    let needs_session = triggers.iter().any(|t| {
+        (t.prompt.is_some() || t.session.is_some())
+            && matched_names.contains(&t.kind)
+            && t.provider == provider.id
+    });
+    let resolved = if needs_session {
+        let template = session_template_of(&triggers);
+        let target = prompt_session_target(&agent, &render_ctx, template.as_deref());
+        Some(
+            rig_runtime_core::triggers::prompt::resolve_trigger_session(
+                &state.registry,
+                &agent,
+                &target,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+
+    let session_id = resolved
+        .as_ref()
+        .and_then(|r| r.session.as_ref())
+        .map(|s| s.id.clone());
+    let fs = resolved
+        .as_ref()
+        .and_then(|r| r.session.as_ref())
+        .and_then(|s| s.fs.clone());
+
+    let stdin = json!({
+        "headers": lower_headers(&headers),
+        "query": query_object(&query),
+        "payload": payload,
+        "body": body,
+    })
+    .to_string();
+
+    let _ = run_matching_handlers(RunHandlersArgs {
+        home: home.clone(),
+        fs,
+        triggers: triggers.clone(),
+        provider_id: provider.id.clone(),
+        matched_kind_names: matched_names.clone(),
+        route_params: params.clone(),
+        secrets: secrets.clone().into_iter().collect(),
+        stdin,
+        timeout_ms: 10_000,
+        logs: Some(rig_runtime_core::session_logs::session_log_store().clone()),
+        session_id,
+    })
+    .await;
+
+    let delivery = deliver_trigger_prompts(
+        &state.registry,
+        DeliverPromptsArgs {
+            home,
+            triggers: rig_runtime_core::triggers::catalog::TriggersFile { triggers },
+            provider_id: provider.id.clone(),
+            matched_kind_names: matched_names,
+            route_params: params,
+            agent,
+            render_ctx,
+            resolved,
+        },
+    )
+    .await;
+
+    if delivery.status == 409 {
+        return (StatusCode::CONFLICT, "session is not running\n").into_response();
+    }
+    axum::Json(json!({"ok": true, "session": delivery.session.and_then(|s| s.name)}))
+        .into_response()
+}
+
+fn lower_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (name, value) in headers {
+        if let Ok(value) = value.to_str() {
+            out.insert(name.as_str().to_ascii_lowercase(), value.to_string());
+        }
+    }
+    out
+}
+
+fn parse_query(raw: Option<&str>) -> Vec<(String, String)> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    raw.split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((key, value)) => (key.to_string(), value.to_string()),
+            None => (pair.to_string(), String::new()),
+        })
+        .collect()
+}
+
+fn query_object(query: &[(String, String)]) -> Value {
+    let map: serde_json::Map<String, Value> = query
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    Value::Object(map)
+}

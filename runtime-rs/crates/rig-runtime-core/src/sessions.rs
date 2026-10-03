@@ -73,6 +73,19 @@ impl SessionRegistry {
         self.db.list()
     }
 
+    pub fn is_webhook_duplicate(
+        &self,
+        agent: &str,
+        kind: &str,
+        key: &str,
+    ) -> Result<bool, RigError> {
+        self.db.is_webhook_duplicate(agent, kind, key)
+    }
+
+    pub fn record_webhook_dedup(&self, agent: &str, kind: &str, key: &str) -> Result<(), RigError> {
+        self.db.record_webhook_dedup(agent, kind, key)
+    }
+
     pub fn resolve(&self, id_or_name: &str) -> Result<Option<SessionRecord>, RigError> {
         match self.db.get(id_or_name)? {
             Some(record) => Ok(Some(record)),
@@ -131,36 +144,79 @@ impl SessionRegistry {
             .clone()
     }
 
+    /// Begin and run a create, returning the settled record.
+    pub async fn create(&self, spec: &mut SessionSpec) -> Result<SessionRecord, RigError> {
+        self.begin_create(spec)?;
+        Ok(self.run_create(spec.clone()).await)
+    }
+
     /// Create and start the session, then persist and enqueue initial work.
-    pub async fn run_create(self: &Arc<Self>, spec: SessionSpec) {
+    /// Returns the settled (or failed) record.
+    pub async fn run_create(&self, spec: SessionSpec) -> SessionRecord {
         let label = spec.name.clone().unwrap_or_else(|| spec.id.clone());
         let lock = self.lock_for(&spec.id);
         let _guard = lock.lock().await;
         let Some(backend) = self.backends.get(spec.backend.as_str()) else {
-            return;
+            return self.fail_create(&spec.id, format!("unknown backend '{}'", spec.backend));
         };
         match backend.create(&spec).await {
             Ok(record) => {
                 if let Err(err) = self.db.upsert(&record) {
                     runtime_log(format!("session {label} persist failed: {}", err.message));
-                    return;
                 }
                 runtime_log(format!(
                     "session {label} created status={}",
                     record.status.as_str()
                 ));
                 if let Some(work) = record.work.clone().filter(|w| w.prompt.is_some()) {
-                    self.enqueue_turn(record, work).await;
+                    self.enqueue_turn(record.clone(), work).await;
                 }
+                record
             }
             Err(err) => {
                 runtime_log(format!("session {label} create failed: {}", err.message));
-                if let Some(mut current) = self.db.get(&spec.id).ok().flatten() {
-                    current.status = SessionStatus::Failed;
-                    current.error = Some(err.message);
-                    let _ = self.db.upsert(&current);
-                }
+                self.fail_create(&spec.id, err.message)
             }
+        }
+    }
+
+    fn fail_create(&self, session_id: &str, message: String) -> SessionRecord {
+        let mut current = self.db.get(session_id).ok().flatten().unwrap_or_else(|| {
+            SessionRecord::new(
+                session_id.to_string(),
+                None,
+                String::new(),
+                "nix".into(),
+                String::new(),
+            )
+        });
+        current.status = SessionStatus::Failed;
+        current.error = Some(message);
+        let _ = self.db.upsert(&current);
+        current
+    }
+
+    /// Wait until a `creating` session settles (poll; no readiness latch).
+    pub async fn when_settled(&self, session_id: &str, timeout_ms: u64) -> SessionRecord {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            match self.db.get(session_id) {
+                Ok(Some(record)) if record.status != SessionStatus::Creating => return record,
+                Ok(Some(record)) if std::time::Instant::now() >= deadline => return record,
+                _ => {}
+            }
+            if std::time::Instant::now() >= deadline {
+                return self.db.get(session_id).ok().flatten().unwrap_or_else(|| {
+                    SessionRecord::new(
+                        session_id.to_string(),
+                        None,
+                        String::new(),
+                        "nix".into(),
+                        String::new(),
+                    )
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
 
@@ -236,7 +292,7 @@ impl SessionRegistry {
 
     /// Resume running/idle/creating sessions on listen. Only the `nix` backend
     /// is recoverable today (matching the TypeScript runtime).
-    pub async fn recover(self: &Arc<Self>) {
+    pub async fn recover(&self) {
         let records = match self.db.list() {
             Ok(records) => records,
             Err(_) => return,
@@ -252,7 +308,7 @@ impl SessionRegistry {
         }
     }
 
-    async fn recover_one(self: &Arc<Self>, mut record: SessionRecord) {
+    async fn recover_one(&self, mut record: SessionRecord) {
         if record.backend != "nix" {
             return;
         }

@@ -22,6 +22,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 mod web;
+mod webhooks;
 mod ws;
 
 #[derive(Clone)]
@@ -151,6 +152,7 @@ fn router(state: AppState) -> Router {
     let web = web::routes(state.clone());
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/agents/{agent}/{*route}", post(webhooks::webhook))
         .nest("/v1", api)
         .merge(web)
         .with_state(state)

@@ -1,0 +1,387 @@
+//! Trigger prompt delivery + trigger session upsert. Vendor-blind.
+
+use std::path::Path;
+
+use serde_json::{json, Value};
+
+use crate::log::runtime_log;
+use crate::schemas::WorkdirSpec;
+use crate::session::{SessionRecord, SessionSpec, SessionStatus, SessionWork};
+use crate::session_logs::{session_log_store, LogAppend, LogCategory, ProcessChannel};
+use crate::session_names::{allocate_from_base, image_name_base, is_nato_sibling};
+use crate::sessions::SessionRegistry;
+use crate::triggers::catalog::{TriggerDecl, TriggersFile};
+use crate::triggers::mustache::render_template;
+
+/// Mustache render context: `{ payload, headers, query, body }`.
+#[derive(Debug, Clone, Default)]
+pub struct RenderContext {
+    pub payload: Value,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub query: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl RenderContext {
+    pub fn query_get(&self, key: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn to_mustache_value(&self) -> Value {
+        let query: serde_json::Map<String, Value> = self
+            .query
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        let headers: serde_json::Map<String, Value> = self
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+            .collect();
+        json!({
+            "payload": if self.payload.is_null() { json!({}) } else { self.payload.clone() },
+            "headers": headers,
+            "query": query,
+            "body": self.body,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PromptSessionTarget {
+    pub session_name: String,
+    pub workdir: Option<WorkdirSpec>,
+    pub pinned: bool,
+}
+
+pub fn default_session_name(agent: &str) -> String {
+    image_name_base(agent).unwrap_or_else(|_| agent.to_string())
+}
+
+/// Unpinned session name: template → sanitize → prefix agent leaf.
+pub fn canonical_trigger_session_name(
+    agent: &str,
+    ctx: &RenderContext,
+    template: Option<&str>,
+) -> String {
+    let fallback = default_session_name(agent);
+    let Some(template) = template else {
+        return fallback;
+    };
+    let rendered: String = render_template(template, &ctx.to_mustache_value())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    if rendered.is_empty() {
+        return fallback;
+    }
+    if rendered == fallback || rendered.starts_with(&format!("{fallback}-")) {
+        return rendered;
+    }
+    format!("{fallback}-{rendered}")
+}
+
+pub fn session_template_of(triggers: &[TriggerDecl]) -> Option<String> {
+    triggers.iter().find_map(|t| t.session.clone())
+}
+
+pub fn prompt_session_target(
+    agent: &str,
+    ctx: &RenderContext,
+    template: Option<&str>,
+) -> PromptSessionTarget {
+    let requested = ctx.query_get("session").map(str::to_string);
+    PromptSessionTarget {
+        session_name: requested
+            .clone()
+            .unwrap_or_else(|| canonical_trigger_session_name(agent, ctx, template)),
+        workdir: workdir_from_query(&ctx.query),
+        pinned: requested.is_some(),
+    }
+}
+
+pub fn select_matching_triggers(
+    triggers: &[TriggerDecl],
+    provider_id: &str,
+    matched_kinds: &[String],
+    route_params: &std::collections::BTreeMap<String, String>,
+) -> Vec<TriggerDecl> {
+    let trigger_param = route_params.get("trigger");
+    triggers
+        .iter()
+        .filter(|t| t.provider == provider_id)
+        .filter(|t| matched_kinds.contains(&t.kind))
+        .filter(|t| trigger_param.map(|name| name == &t.name).unwrap_or(true))
+        .cloned()
+        .collect()
+}
+
+pub fn select_prompt_triggers(
+    triggers: &[TriggerDecl],
+    provider_id: &str,
+    matched_kinds: &[String],
+    route_params: &std::collections::BTreeMap<String, String>,
+) -> Vec<TriggerDecl> {
+    select_matching_triggers(triggers, provider_id, matched_kinds, route_params)
+        .into_iter()
+        .filter(|t| t.prompt.is_some())
+        .collect()
+}
+
+pub fn workdir_from_query(query: &[(String, String)]) -> Option<WorkdirSpec> {
+    let get = |key: &str| query.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    if let Some(host) = get("workdirHost") {
+        return Some(WorkdirSpec::Host { path: host });
+    }
+    if let Some(url) = get("workdirClone") {
+        let git_ref = get("workdirRef");
+        return Some(WorkdirSpec::Clone { url, git_ref });
+    }
+    get("workdir").map(|name| WorkdirSpec::Persistent { name })
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedTriggerSession {
+    pub status: u16,
+    pub session: Option<SessionRecord>,
+}
+
+fn is_dead(record: &SessionRecord) -> bool {
+    matches!(
+        record.status,
+        SessionStatus::Stopped | SessionStatus::Failed
+    )
+}
+
+fn live_status(status: SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Running
+            | SessionStatus::Idle
+            | SessionStatus::Creating
+            | SessionStatus::Suspended
+    )
+}
+
+pub async fn resolve_trigger_session(
+    registry: &SessionRegistry,
+    agent: &str,
+    target: &PromptSessionTarget,
+) -> ResolvedTriggerSession {
+    let canonical = &target.session_name;
+
+    if target.pinned {
+        if let Ok(Some(existing)) = registry.get_by_name(canonical) {
+            return settle_trigger_session(registry, existing).await;
+        }
+        return create_trigger_session(registry, agent, target, Some(canonical.clone())).await;
+    }
+
+    if let Ok(Some(exact)) = registry.get_by_name(canonical) {
+        if !is_dead(&exact) {
+            return settle_trigger_session(registry, exact).await;
+        }
+    }
+    if let Some(sibling) = pick_nato_live(registry, canonical) {
+        return settle_trigger_session(registry, sibling).await;
+    }
+    let taken: std::collections::HashSet<String> = registry
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| s.name)
+        .collect();
+    let name = allocate_from_base(canonical, &taken);
+    create_trigger_session(registry, agent, target, name).await
+}
+
+fn pick_nato_live(registry: &SessionRegistry, canonical: &str) -> Option<SessionRecord> {
+    let mut live: Vec<SessionRecord> = registry
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| live_status(s.status) && s.name.is_some())
+        .filter(|s| is_nato_sibling(canonical, s.name.as_deref().unwrap_or("")))
+        .collect();
+    live.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    live.into_iter().next()
+}
+
+async fn settle_trigger_session(
+    registry: &SessionRegistry,
+    existing: SessionRecord,
+) -> ResolvedTriggerSession {
+    let mut session = registry
+        .get(&existing.id)
+        .ok()
+        .flatten()
+        .unwrap_or(existing);
+    if is_dead(&session) {
+        let why = format!("is {}", session.status.as_str());
+        return reject(registry, &session, why);
+    }
+    if session.status == SessionStatus::Creating {
+        session = registry.when_settled(&session.id, 120_000).await;
+    }
+    if matches!(
+        session.status,
+        SessionStatus::Idle | SessionStatus::Suspended
+    ) {
+        if let Ok(resumed) = registry.resume(&session.id).await {
+            session = resumed;
+        }
+    }
+    if is_dead(&session) {
+        let why = format!("settled to {}", session.status.as_str());
+        return reject(registry, &session, why);
+    }
+    ResolvedTriggerSession {
+        status: 202,
+        session: Some(session),
+    }
+}
+
+async fn create_trigger_session(
+    registry: &SessionRegistry,
+    agent: &str,
+    target: &PromptSessionTarget,
+    name: Option<String>,
+) -> ResolvedTriggerSession {
+    let mut spec = SessionSpec {
+        id: uuid::Uuid::new_v4().to_string(),
+        name,
+        agent: agent.to_string(),
+        backend: "nix".to_string(),
+        work: None,
+        workdir: target.workdir.clone(),
+        env: Default::default(),
+    };
+    match registry.create(&mut spec).await {
+        Ok(session) if session.status == SessionStatus::Failed => {
+            let why = format!(
+                "failed to create: {}",
+                session.error.clone().unwrap_or_default()
+            );
+            reject(registry, &session, why)
+        }
+        Ok(session) => ResolvedTriggerSession {
+            status: 202,
+            session: Some(session),
+        },
+        Err(err) => ResolvedTriggerSession {
+            status: 409,
+            session: None,
+        }
+        .map_err_log(err),
+    }
+}
+
+impl ResolvedTriggerSession {
+    fn map_err_log(self, err: rig_core::core::error::RigError) -> Self {
+        runtime_log(format!("trigger session create failed: {}", err.message));
+        self
+    }
+}
+
+fn reject(
+    registry: &SessionRegistry,
+    session: &SessionRecord,
+    why: String,
+) -> ResolvedTriggerSession {
+    let message = format!(
+        "trigger prompt rejected: session '{}' {why}",
+        session.address()
+    );
+    runtime_log(&message);
+    append_trigger(registry, &session.id, &format!("{message}\n"));
+    ResolvedTriggerSession {
+        status: 409,
+        session: Some(session.clone()),
+    }
+}
+
+fn append_trigger(registry: &SessionRegistry, session_id: &str, text: &str) {
+    let _ = registry;
+    session_log_store().append(
+        session_id,
+        LogAppend::process(ProcessChannel::Stdout, text.to_string()).category(LogCategory::Trigger),
+    );
+}
+
+pub struct DeliverPromptsArgs {
+    pub home: String,
+    pub triggers: TriggersFile,
+    pub provider_id: String,
+    pub matched_kind_names: Vec<String>,
+    pub route_params: std::collections::BTreeMap<String, String>,
+    pub agent: String,
+    pub render_ctx: RenderContext,
+    pub resolved: Option<ResolvedTriggerSession>,
+}
+
+/// Fan out one rendered prompt per matching trigger. Returns the webhook status.
+pub async fn deliver_trigger_prompts(
+    registry: &SessionRegistry,
+    args: DeliverPromptsArgs,
+) -> ResolvedTriggerSession {
+    let targets = select_prompt_triggers(
+        &args.triggers.triggers,
+        &args.provider_id,
+        &args.matched_kind_names,
+        &args.route_params,
+    );
+    if targets.is_empty() {
+        return ResolvedTriggerSession {
+            status: 202,
+            session: None,
+        };
+    }
+    let resolved = match args.resolved {
+        Some(resolved) => resolved,
+        None => {
+            let target = prompt_session_target(
+                &args.agent,
+                &args.render_ctx,
+                session_template_of(&targets).as_deref(),
+            );
+            resolve_trigger_session(registry, &args.agent, &target).await
+        }
+    };
+    let Some(session) = resolved.session.clone().filter(|_| resolved.status == 202) else {
+        return ResolvedTriggerSession {
+            status: 409,
+            session: resolved.session,
+        };
+    };
+    for trigger in &targets {
+        let Some(prompt_rel) = &trigger.prompt else {
+            continue;
+        };
+        let prompt_path = Path::new(&args.home).join(prompt_rel);
+        let template = std::fs::read_to_string(&prompt_path).unwrap_or_default();
+        let prompt = render_template(&template, &args.render_ctx.to_mustache_value());
+        let message = format!(
+            "trigger prompt enqueue session={} promptBytes={}",
+            session.address(),
+            prompt.len()
+        );
+        runtime_log(&message);
+        append_trigger(registry, &session.id, &format!("{message}\n"));
+        registry
+            .enqueue_turn(
+                session.clone(),
+                SessionWork {
+                    prompt: Some(prompt),
+                    event: None,
+                },
+            )
+            .await;
+    }
+    ResolvedTriggerSession {
+        status: 202,
+        session: Some(session),
+    }
+}
