@@ -249,13 +249,15 @@ rig-cli-mr-artifact:
       # and build a portable static-musl binary.
       export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${CI_COMMIT_SHA}"
       echo "RIG_RUNTIME_DOWNLOAD_URL=${RIG_RUNTIME_DOWNLOAD_URL}"
-      bash scripts/build-rig-musl.sh dist/rig-linux-x64
-      ls -lh dist/rig-linux-x64
+      bash scripts/build-rig-musl.sh x86_64-unknown-linux-musl dist/rig-linux-x64
+      bash scripts/build-rig-musl.sh aarch64-unknown-linux-musl dist/rig-linux-arm64
+      ls -lh dist/rig-linux-*
   artifacts:
     name: "rig-linux-x64-$CI_COMMIT_SHORT_SHA"
     expose_as: "rig-linux-x64"
     paths:
       - dist/rig-linux-x64
+      - dist/rig-linux-arm64
     expire_in: 2 weeks
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -274,6 +276,9 @@ rig-runtime-mr-artifact:
     - |
       set -euo pipefail
       bun build --compile --outfile dist/rig-runtime-linux-x64 runtime/src/server.ts
+      bun build --compile --target=bun-linux-arm64 --outfile dist/rig-runtime-linux-arm64 runtime/src/server.ts
+      bun build --compile --target=bun-darwin-arm64 --outfile dist/rig-runtime-darwin-arm64 runtime/src/server.ts
+      bun build --compile --target=bun-darwin-x64-baseline --outfile dist/rig-runtime-darwin-x64 runtime/src/server.ts
       for bin in dist/rig-runtime-*; do
         sha256sum "$bin" | awk '{print $1}' > "${bin}.sha256"
       done
