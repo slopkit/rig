@@ -9,12 +9,10 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use rig_runtime_core::version::{RUNTIME_VERSION, SERVICE};
 use rig_runtime_core::{config::RuntimeConfig, session::SessionRecord, store::SessionStore};
 use serde::Deserialize;
 use serde_json::json;
-
-pub const SERVICE: &str = "rig-runtime";
-pub const RUNTIME_VERSION: &str = env!("RIG_RUNTIME_VERSION");
 
 #[derive(Clone)]
 struct AppState {

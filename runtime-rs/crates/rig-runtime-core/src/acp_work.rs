@@ -1,0 +1,453 @@
+//! Outbound ACP client over a child process's stdin/stdout.
+//!
+//! Ported from `runtime/src/acp-work.ts`. Newline-delimited JSON-RPC: the
+//! runtime is the *client* (it drives an ACP agent service like OpenCode), does
+//! the `initialize` + `session/new` handshake, forwards `session/update`
+//! notifications to the turn, and auto-answers `session/request_permission`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rig_core::core::error::RigError;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::oneshot;
+
+use crate::version::RUNTIME_VERSION;
+
+pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
+
+pub type UpdateCallback = Arc<dyn Fn(&Value) + Send + Sync>;
+
+#[derive(Debug, Clone, Default)]
+pub struct AcpWorkResult {
+    pub code: i32,
+    pub stop_reason: String,
+    pub output: String,
+    pub updates: Vec<Value>,
+    pub streamed_updates: bool,
+}
+
+pub fn select_permission_option(options: &[Value]) -> Option<Value> {
+    let find = |kind: &str| {
+        options
+            .iter()
+            .find(|option| option.get("kind").and_then(Value::as_str) == Some(kind))
+            .cloned()
+    };
+    find("allow_once")
+        .or_else(|| find("allow_always"))
+        .or_else(|| find("reject_once"))
+        .or_else(|| find("reject_always"))
+}
+
+struct UpdateSlot {
+    updates: Vec<Value>,
+    on_update: Option<UpdateCallback>,
+}
+
+struct Inner {
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
+    updates: Mutex<Option<UpdateSlot>>,
+    permission_ids: Mutex<HashSet<u64>>,
+    session_id: Mutex<String>,
+    next_id: AtomicU64,
+    closed: AtomicBool,
+}
+
+#[derive(Clone)]
+pub struct AcpWorkClient {
+    inner: Arc<Inner>,
+}
+
+impl AcpWorkClient {
+    pub fn session_id(&self) -> String {
+        self.inner
+            .session_id
+            .lock()
+            .expect("acp session id")
+            .clone()
+    }
+
+    pub fn close(&self) {
+        if self.inner.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = self.inner.clone();
+        tokio::spawn(async move {
+            if let Some(mut stdin) = inner.stdin.lock().await.take() {
+                let _ = stdin.shutdown().await;
+            }
+        });
+    }
+
+    async fn write_line(&self, message: &Value) {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut guard = self.inner.stdin.lock().await;
+        if let Some(stdin) = guard.as_mut() {
+            let mut line = serde_json::to_vec(message).unwrap_or_default();
+            line.push(b'\n');
+            let _ = stdin.write_all(&line).await;
+            let _ = stdin.flush().await;
+        }
+    }
+
+    async fn request(&self, method: &str, params: Value) -> (u64, oneshot::Receiver<Value>) {
+        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .pending
+            .lock()
+            .expect("acp pending")
+            .insert(id, tx);
+        self.write_line(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await;
+        (id, rx)
+    }
+
+    async fn await_response(
+        rx: oneshot::Receiver<Value>,
+        timeout_ms: u64,
+    ) -> Result<Value, RigError> {
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(_)) => Err(RigError::new("ACP request cancelled")),
+            Err(_) => Err(RigError::new("ACP request timeout")),
+        }
+    }
+
+    /// Send a prompt and collect updates until the agent ends the turn.
+    pub async fn prompt(
+        &self,
+        message: &str,
+        on_update: Option<UpdateCallback>,
+        timeout_ms: Option<u64>,
+    ) -> AcpWorkResult {
+        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        *self.inner.updates.lock().expect("acp updates") = Some(UpdateSlot {
+            updates: Vec::new(),
+            on_update,
+        });
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .pending
+            .lock()
+            .expect("acp pending")
+            .insert(id, tx);
+        let session_id = self.session_id();
+        self.write_line(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": message}]}
+        }))
+        .await;
+
+        let response = match timeout_ms {
+            None => rx.await.ok(),
+            Some(timeout_ms) => {
+                match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
+                    Ok(Ok(value)) => Some(value),
+                    Ok(Err(_)) => None,
+                    Err(_) => {
+                        let permissions: Vec<u64> = self
+                            .inner
+                            .permission_ids
+                            .lock()
+                            .expect("acp permissions")
+                            .iter()
+                            .copied()
+                            .collect();
+                        for permission_id in permissions {
+                            self.write_line(&json!({"jsonrpc": "2.0", "id": permission_id, "result": {"outcome": {"outcome": "cancelled"}}})).await;
+                        }
+                        self.write_line(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})).await;
+                        let updates = self.take_updates();
+                        return AcpWorkResult {
+                            code: 1,
+                            stop_reason: "error".into(),
+                            output: "acp work timeout".into(),
+                            updates,
+                            streamed_updates: true,
+                        };
+                    }
+                }
+            }
+        };
+
+        let updates = self.take_updates();
+        self.inner.pending.lock().expect("acp pending").remove(&id);
+        self.inner
+            .permission_ids
+            .lock()
+            .expect("acp permissions")
+            .clear();
+
+        let Some(response) = response else {
+            return AcpWorkResult {
+                code: 1,
+                stop_reason: "error".into(),
+                output: "ACP peer closed".into(),
+                updates,
+                streamed_updates: true,
+            };
+        };
+        if response.get("error").is_some() {
+            return AcpWorkResult {
+                code: 1,
+                stop_reason: "error".into(),
+                output: response["error"]["message"]
+                    .as_str()
+                    .unwrap_or("ACP prompt failed")
+                    .to_string(),
+                updates,
+                streamed_updates: true,
+            };
+        }
+        if response["result"]["stopReason"].as_str() != Some("end_turn") {
+            return AcpWorkResult {
+                code: 1,
+                stop_reason: "error".into(),
+                output: String::new(),
+                updates,
+                streamed_updates: true,
+            };
+        }
+        AcpWorkResult {
+            code: 0,
+            stop_reason: "end_turn".into(),
+            output: collect_message_text(&updates),
+            updates,
+            streamed_updates: true,
+        }
+    }
+
+    fn take_updates(&self) -> Vec<Value> {
+        self.inner
+            .updates
+            .lock()
+            .expect("acp updates")
+            .take()
+            .map(|slot| slot.updates)
+            .unwrap_or_default()
+    }
+}
+
+/// Handshake with an ACP agent service and return a client.
+pub async fn connect_acp_work(
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    handshake_timeout_ms: Option<u64>,
+) -> Result<AcpWorkClient, RigError> {
+    let inner = Arc::new(Inner {
+        stdin: tokio::sync::Mutex::new(Some(stdin)),
+        pending: Mutex::new(HashMap::new()),
+        updates: Mutex::new(None),
+        permission_ids: Mutex::new(HashSet::new()),
+        session_id: Mutex::new(String::new()),
+        next_id: AtomicU64::new(1),
+        closed: AtomicBool::new(false),
+    });
+    let client = AcpWorkClient {
+        inner: inner.clone(),
+    };
+    spawn_reader(inner, stdout);
+
+    let timeout = handshake_timeout_ms.unwrap_or(DEFAULT_HANDSHAKE_TIMEOUT_MS);
+    let (_id, rx) = client
+        .request(
+            "initialize",
+            json!({"protocolVersion": 1, "clientInfo": {"name": "rig-runtime", "version": RUNTIME_VERSION}}),
+        )
+        .await;
+    let initialize = match AcpWorkClient::await_response(rx, timeout).await {
+        Ok(value) => value,
+        Err(err) => {
+            client.close();
+            return Err(err);
+        }
+    };
+    if initialize.get("error").is_some()
+        || initialize["result"]["protocolVersion"].as_i64() != Some(1)
+    {
+        client.close();
+        return Err(RigError::new(
+            initialize["error"]["message"]
+                .as_str()
+                .unwrap_or("ACP initialize failed"),
+        ));
+    }
+
+    let (_id, rx) = client
+        .request(
+            "session/new",
+            json!({"cwd": "/home/agent/workdir", "mcpServers": []}),
+        )
+        .await;
+    let created = match AcpWorkClient::await_response(rx, timeout).await {
+        Ok(value) => value,
+        Err(err) => {
+            client.close();
+            return Err(err);
+        }
+    };
+    let Some(created_session) = created["result"]["sessionId"].as_str() else {
+        client.close();
+        return Err(RigError::new(
+            created["error"]["message"]
+                .as_str()
+                .unwrap_or("ACP session/new failed"),
+        ));
+    };
+    *client.inner.session_id.lock().expect("acp session id") = created_session.to_string();
+    Ok(client)
+}
+
+fn spawn_reader(inner: Arc<Inner>, stdout: ChildStdout) {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(message) = serde_json::from_str::<Value>(&line) {
+                dispatch(&inner, message).await;
+            }
+        }
+        let mut pending = inner.pending.lock().expect("acp pending");
+        pending.clear();
+    });
+}
+
+async fn dispatch(inner: &Arc<Inner>, message: Value) {
+    let method = message
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let id = message.get("id").and_then(Value::as_u64);
+    if let Some(method) = method {
+        if method == "session/update" {
+            let update = message["params"]["update"].clone();
+            if update.is_null() {
+                return;
+            }
+            if let Some(slot) = inner.updates.lock().expect("acp updates").as_mut() {
+                slot.updates.push(update.clone());
+                if let Some(callback) = slot.on_update.clone() {
+                    callback(&update);
+                }
+            }
+            return;
+        }
+        if method == "session/request_permission" {
+            if let Some(id) = id {
+                let options = message["params"]["options"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let selected = select_permission_option(&options);
+                let result = match selected.and_then(|option| option.get("optionId").cloned()) {
+                    Some(option_id) => {
+                        json!({"outcome": {"outcome": "selected", "optionId": option_id}})
+                    }
+                    None => json!({"outcome": {"outcome": "cancelled"}}),
+                };
+                inner
+                    .permission_ids
+                    .lock()
+                    .expect("acp permissions")
+                    .insert(id);
+                write_raw(
+                    inner,
+                    &json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                )
+                .await;
+                inner
+                    .permission_ids
+                    .lock()
+                    .expect("acp permissions")
+                    .remove(&id);
+            }
+            return;
+        }
+        if let Some(id) = id {
+            write_raw(
+                inner,
+                &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}),
+            )
+            .await;
+        }
+        return;
+    }
+    if let Some(id) = id {
+        if let Some(tx) = inner.pending.lock().expect("acp pending").remove(&id) {
+            let _ = tx.send(message);
+        }
+    }
+}
+
+async fn write_raw(inner: &Arc<Inner>, message: &Value) {
+    let mut guard = inner.stdin.lock().await;
+    if let Some(stdin) = guard.as_mut() {
+        let mut line = serde_json::to_vec(message).unwrap_or_default();
+        line.push(b'\n');
+        let _ = stdin.write_all(&line).await;
+        let _ = stdin.flush().await;
+    }
+}
+
+fn collect_message_text(updates: &[Value]) -> String {
+    updates
+        .iter()
+        .filter(|update| {
+            update.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
+        })
+        .filter_map(|update| {
+            update
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prefers_allow_once_then_reject() {
+        let options = vec![
+            json!({"optionId": "r", "kind": "reject_once"}),
+            json!({"optionId": "a", "kind": "allow_once"}),
+        ];
+        assert_eq!(
+            select_permission_option(&options).unwrap()["optionId"],
+            json!("a")
+        );
+        let only_reject = vec![json!({"optionId": "r", "kind": "reject_always"})];
+        assert_eq!(
+            select_permission_option(&only_reject).unwrap()["optionId"],
+            json!("r")
+        );
+        assert!(select_permission_option(&[]).is_none());
+    }
+
+    #[test]
+    fn collects_agent_message_text() {
+        let updates = vec![
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "he"}}),
+            json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "x"}}),
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "llo"}}),
+        ];
+        assert_eq!(collect_message_text(&updates), "hello");
+    }
+}

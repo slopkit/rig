@@ -1,0 +1,526 @@
+//! Session services: long-lived agent processes in the session root.
+//!
+//! Ported from `runtime/src/session-services.ts`. Each session rebinds the
+//! layer's default loopback port, spawns the service under bwrap, waits for
+//! `ready.tcp`, and — for `work.kind = "acp"` — connects the ACP work client.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use rig_core::core::error::RigError;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::acp_work::{connect_acp_work, AcpWorkClient};
+use crate::bwrap::{bwrap_enter_args, format_bwrap_spawn_hint, BwrapOpts};
+use crate::log::runtime_log;
+use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
+use crate::session::SessionRecord;
+use crate::session_logs::{
+    session_log_store, LogAppend, LogCategory, ProcessChannel, SessionLogStore,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ServiceWork {
+    Http { url: String },
+    Acp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadyTcp {
+    pub tcp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionService {
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready: Option<ReadyTcp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<ServiceWork>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServicesFile {
+    pub services: BTreeMap<String, SessionService>,
+}
+
+fn pids() -> &'static Mutex<HashMap<String, HashSet<u32>>> {
+    static PIDS: OnceLock<Mutex<HashMap<String, HashSet<u32>>>> = OnceLock::new();
+    PIDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn stdins() -> &'static Mutex<HashMap<String, Arc<AsyncMutex<ChildStdin>>>> {
+    static STDINS: OnceLock<Mutex<HashMap<String, Arc<AsyncMutex<ChildStdin>>>>> = OnceLock::new();
+    STDINS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn acp_works() -> &'static Mutex<HashMap<String, AcpWorkClient>> {
+    static ACP: OnceLock<Mutex<HashMap<String, AcpWorkClient>>> = OnceLock::new();
+    ACP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn get_acp_work(session_id: &str) -> Option<AcpWorkClient> {
+    acp_works()
+        .lock()
+        .expect("acp work")
+        .get(session_id)
+        .cloned()
+}
+
+pub fn register_acp_work(session_id: &str, client: AcpWorkClient) {
+    acp_works()
+        .lock()
+        .expect("acp work")
+        .insert(session_id.to_string(), client);
+}
+
+pub fn unregister_acp_work(session_id: &str) {
+    acp_works().lock().expect("acp work").remove(session_id);
+}
+
+pub fn session_has_agent_process(session_id: &str) -> bool {
+    pids()
+        .lock()
+        .expect("service pids")
+        .get(session_id)
+        .is_some_and(|set| !set.is_empty())
+}
+
+pub async fn write_agent_stdin(session_id: &str, data: &[u8]) -> bool {
+    let stdin = stdins()
+        .lock()
+        .expect("service stdins")
+        .get(session_id)
+        .cloned();
+    let Some(stdin) = stdin else {
+        return false;
+    };
+    let mut guard = stdin.lock().await;
+    guard.write_all(data).await.is_ok()
+}
+
+pub fn read_services_json(home_dir: &str) -> Result<Option<ServicesFile>, RigError> {
+    let path = Path::new(home_dir).join("services.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let parsed: ServicesFile =
+        serde_json::from_str(&text).map_err(|e| RigError::new(format!("services.json: {e}")))?;
+    Ok(Some(parsed))
+}
+
+pub fn write_services_json(home_dir: &str, file: &ServicesFile) -> Result<(), RigError> {
+    let path = Path::new(home_dir).join("services.json");
+    let json = serde_json::to_string_pretty(file)
+        .map_err(|e| RigError::new(format!("services.json: {e}")))?;
+    rig_core::core::atomic::write(&path, format!("{json}\n"))
+        .map_err(|e| RigError::new(format!("services.json: {e}")))
+}
+
+pub fn primary_work_service(services: &ServicesFile) -> Option<&SessionService> {
+    services
+        .services
+        .values()
+        .find(|service| service.work.is_some())
+}
+
+/// Listen address a service declares, as `host:port`.
+pub fn service_address(service: &SessionService) -> Option<String> {
+    if let Some(ready) = &service.ready {
+        return Some(ready.tcp.clone());
+    }
+    if let Some(ServiceWork::Http { url }) = &service.work {
+        if let Ok(parsed) = url::Url::parse(url) {
+            let port = parsed.port().map(|p| p.to_string()).unwrap_or_else(|| {
+                (if parsed.scheme() == "https" {
+                    "443"
+                } else {
+                    "80"
+                })
+                .to_string()
+            });
+            let host = parsed.host_str().unwrap_or("127.0.0.1");
+            return Some(format!("{host}:{port}"));
+        }
+    }
+    None
+}
+
+/// Bind a free loopback TCP port.
+pub fn allocate_ephemeral_port(host: &str) -> Result<u16, RigError> {
+    let listener = std::net::TcpListener::bind((host, 0))
+        .map_err(|e| RigError::new(format!("cannot allocate a port on {host}: {e}")))?;
+    Ok(listener
+        .local_addr()
+        .map_err(|e| RigError::new(format!("cannot read bound port: {e}")))?
+        .port())
+}
+
+/// Replace the declared listen address everywhere the service refers to it.
+pub fn rebind_service(service: &SessionService, port: u16) -> SessionService {
+    let Some(declared) = service_address(service) else {
+        return service.clone();
+    };
+    let host = declared
+        .rsplit_once(':')
+        .map(|(host, _)| host.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string());
+    let bound = format!("{host}:{port}");
+    if bound == declared {
+        return service.clone();
+    }
+    let mut out = service.clone();
+    if let Some(env) = &service.env {
+        out.env = Some(
+            env.iter()
+                .map(|(key, value)| (key.clone(), value.replace(&declared, &bound)))
+                .collect(),
+        );
+    }
+    if let Some(ready) = &service.ready {
+        out.ready = Some(ReadyTcp {
+            tcp: bound.clone(),
+            timeout_ms: ready.timeout_ms,
+        });
+    }
+    if let Some(ServiceWork::Http { url }) = &service.work {
+        out.work = Some(ServiceWork::Http {
+            url: with_port(url, port),
+        });
+    }
+    out
+}
+
+fn with_port(raw_url: &str, port: u16) -> String {
+    match url::Url::parse(raw_url) {
+        Ok(mut url) => {
+            let _ = url.set_port(Some(port));
+            url.to_string()
+        }
+        Err(_) => raw_url.to_string(),
+    }
+}
+
+pub async fn wait_tcp_ready(host_port: &str, timeout_ms: u64) -> Result<(), RigError> {
+    let Some((host, port)) = host_port.rsplit_once(':') else {
+        return Err(RigError::new(format!("invalid ready.tcp: {host_port}")));
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return Err(RigError::new(format!("invalid ready.tcp: {host_port}")));
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if tokio::time::timeout(remaining, tokio::net::TcpStream::connect((host, port)))
+            .await
+            .map(|result| result.is_ok())
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Err(RigError::new(format!(
+        "service ready timeout waiting for {host_port}"
+    )))
+}
+
+pub struct StartServicesOpts {
+    pub env: BTreeMap<String, String>,
+    pub acp_handshake_timeout_ms: Option<u64>,
+    pub logs: Option<SessionLogStore>,
+}
+
+pub async fn start_session_services(
+    session: &SessionRecord,
+    opts: StartServicesOpts,
+) -> Result<(), RigError> {
+    let Some(fs) = session.fs.as_ref() else {
+        return Err(RigError::new(format!(
+            "session {} has no filesystem",
+            session.id
+        )));
+    };
+    let Some(declared) = read_services_json(&fs.home_dir)? else {
+        return Ok(());
+    };
+    let logs = opts
+        .logs
+        .clone()
+        .unwrap_or_else(|| session_log_store().clone());
+
+    let mut bound = ServicesFile {
+        services: BTreeMap::new(),
+    };
+    for (name, service) in &declared.services {
+        if service.command.is_empty() {
+            return Err(RigError::new(format!(
+                "services.json: {name}.command must be a non-empty string array"
+            )));
+        }
+        match service_address(service) {
+            None => {
+                bound.services.insert(name.clone(), service.clone());
+            }
+            Some(address) => {
+                let host = address
+                    .rsplit_once(':')
+                    .map(|(host, _)| host.to_string())
+                    .unwrap_or_else(|| "127.0.0.1".to_string());
+                let port = allocate_ephemeral_port(&host)?;
+                bound
+                    .services
+                    .insert(name.clone(), rebind_service(service, port));
+            }
+        }
+    }
+    write_services_json(&fs.home_dir, &bound)?;
+
+    pids()
+        .lock()
+        .expect("service pids")
+        .entry(session.id.clone())
+        .or_default();
+
+    let mut started: Vec<u32> = Vec::new();
+    let result = start_each(session, &bound, opts, &logs, &mut started).await;
+    if let Err(err) = result {
+        if let Some(client) = get_acp_work(&session.id) {
+            client.close();
+        }
+        unregister_acp_work(&session.id);
+        stop_pids(&started);
+        pids().lock().expect("service pids").remove(&session.id);
+        stdins().lock().expect("service stdins").remove(&session.id);
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn start_each(
+    session: &SessionRecord,
+    bound: &ServicesFile,
+    opts: StartServicesOpts,
+    logs: &SessionLogStore,
+    started: &mut Vec<u32>,
+) -> Result<(), RigError> {
+    let fs = session.fs.as_ref().expect("fs checked");
+    let label = session.name.clone().unwrap_or_else(|| session.id.clone());
+    for (name, service) in &bound.services {
+        let mut env = opts.env.clone();
+        if let Some(service_env) = &service.env {
+            for (key, value) in service_env {
+                env.insert(key.clone(), value.clone());
+            }
+        }
+        let guard = apply_secret_guard(&ApplySecretGuardOpts {
+            session_id: session.id.clone(),
+            home_dir: fs.home_dir.clone(),
+            root_store_path: fs.root_store_path.clone(),
+            process_id: format!("service:{name}"),
+            env: env.into_iter().collect(),
+            raw: false,
+        })?;
+        let argv = bwrap_enter_args(&BwrapOpts {
+            root_store_path: fs.root_store_path.clone(),
+            home_dir: fs.home_dir.clone(),
+            workdir_host_path: fs.workdir_host_path.clone(),
+            command: service.command.clone(),
+            clear_env: Some(true),
+            env: guard.env,
+            unshare_pid: true,
+            die_with_parent: true,
+            extra_args: guard.extra_args,
+        })?;
+        let ready_note = service
+            .ready
+            .as_ref()
+            .map(|ready| format!(" listen={}", ready.tcp))
+            .unwrap_or_default();
+        runtime_log(format!(
+            "session {label} service start name={name}{ready_note}"
+        ));
+        logs.append(
+            &session.id,
+            LogAppend::process(
+                ProcessChannel::Stdout,
+                format!("service start name={name}{ready_note}\n"),
+            )
+            .category(LogCategory::Service),
+        );
+
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| RigError::new(format!("service '{name}' failed to start: {e}")))?;
+        let pid = child.id().unwrap_or(0);
+        started.push(pid);
+        if let Some(set) = pids().lock().expect("service pids").get_mut(&session.id) {
+            set.insert(pid);
+        }
+
+        let mut stdin = child.stdin.take();
+        let mut stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let is_acp = matches!(service.work, Some(ServiceWork::Acp));
+
+        // Non-ACP: stdout is a plain process stream.
+        if !is_acp {
+            if let Some(stdout) = stdout.take() {
+                spawn_pump(
+                    stdout,
+                    session.id.clone(),
+                    ProcessChannel::Stdout,
+                    logs.clone(),
+                    None,
+                );
+            }
+        }
+        // Stash stdin as the attach sink when the service has no work.
+        if service.work.is_none() {
+            if let Some(stdin) = stdin.take() {
+                stdins()
+                    .lock()
+                    .expect("service stdins")
+                    .entry(session.id.clone())
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(stdin)));
+            }
+        }
+        let stderr_text = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = stderr {
+            spawn_pump(
+                stderr,
+                session.id.clone(),
+                ProcessChannel::Stderr,
+                logs.clone(),
+                Some(stderr_text.clone()),
+            );
+        }
+
+        if let Some(ready) = &service.ready {
+            let timeout_ms = ready.timeout_ms.unwrap_or(60_000);
+            let tcp = ready.tcp.clone();
+            let outcome = tokio::select! {
+                status = child.wait() => Ok(Some(status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1))),
+                result = wait_tcp_ready(&tcp, timeout_ms) => result.map(|_| None),
+            };
+            match outcome {
+                Err(err) => return Err(err),
+                Ok(Some(code)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let hint =
+                        format_bwrap_spawn_hint(&stderr_text.lock().expect("stderr").clone());
+                    let tail: String = stderr_text
+                        .lock()
+                        .expect("stderr")
+                        .chars()
+                        .rev()
+                        .take(800)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    let detail = if tail.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", tail.trim())
+                    };
+                    return Err(RigError::new(format!(
+                        "service '{name}' exited with code {code}{hint}{detail}"
+                    )));
+                }
+                Ok(None) => {
+                    // ready; reap in the background and clean up the pid.
+                    let session_id = session.id.clone();
+                    tokio::spawn(async move {
+                        let _ = child.wait().await;
+                        if let Some(set) = pids().lock().expect("service pids").get_mut(&session_id)
+                        {
+                            set.remove(&pid);
+                        }
+                    });
+                }
+            }
+        } else {
+            let session_id = session.id.clone();
+            tokio::spawn(async move {
+                let _ = child.wait().await;
+                if let Some(set) = pids().lock().expect("service pids").get_mut(&session_id) {
+                    set.remove(&pid);
+                }
+            });
+        }
+
+        if is_acp {
+            let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+                return Err(RigError::new(format!(
+                    "ACP service '{name}' requires piped stdin and stdout"
+                )));
+            };
+            let client = connect_acp_work(stdin, stdout, opts.acp_handshake_timeout_ms).await?;
+            register_acp_work(&session.id, client);
+        }
+    }
+    Ok(())
+}
+
+fn spawn_pump<R>(
+    mut reader: R,
+    session_id: String,
+    channel: ProcessChannel,
+    logs: SessionLogStore,
+    tee: Option<Arc<Mutex<String>>>,
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut buffer = vec![0u8; 8192];
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&buffer[..n]).into_owned();
+                    if let Some(tee) = &tee {
+                        tee.lock().expect("stderr tee").push_str(&text);
+                    }
+                    logs.append(
+                        &session_id,
+                        LogAppend::process(channel, text).category(LogCategory::Service),
+                    );
+                }
+            }
+        }
+    });
+}
+
+pub async fn stop_session_services(session: &SessionRecord) {
+    if let Some(client) = get_acp_work(&session.id) {
+        client.close();
+    }
+    unregister_acp_work(&session.id);
+    let removed = pids().lock().expect("service pids").remove(&session.id);
+    stdins().lock().expect("service stdins").remove(&session.id);
+    if let Some(pids) = removed {
+        stop_pids(&pids.into_iter().collect::<Vec<_>>());
+    }
+}
+
+fn stop_pids(pids: &[u32]) {
+    for pid in pids {
+        crate::session_processes::terminate(*pid);
+    }
+}

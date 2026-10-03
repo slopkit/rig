@@ -9,7 +9,8 @@ publish = false
 rig-core = { path = "../rig-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+url = "2"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "io-util", "process"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -20,6 +21,9 @@ sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[build-dependencies]
+serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"

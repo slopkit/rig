@@ -1,5 +1,4 @@
-//! Bake the runtime contract version from `runtime/package.json`. Bumping that
-//! version is how the CLI recycles a running background runtime.
+//! Bake the runtime contract version from `runtime/package.json`.
 
 fn main() {
     let path = "../../../runtime/package.json";
