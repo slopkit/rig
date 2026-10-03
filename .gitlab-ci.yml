@@ -294,11 +294,8 @@ rig-runtime-mr-artifact:
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
           --upload-file "$f" "${base}/$(basename "$f")"
       done
-  artifacts:
-    name: "rig-runtime-$CI_COMMIT_SHORT_SHA"
-    paths:
-      - dist/rig-runtime-*
-    expire_in: 2 weeks
+  # Delivered via the package registry (the CLI downloads it); deliberately no
+  # job-artifact archive, which would exceed the artifact size limit.
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
 
