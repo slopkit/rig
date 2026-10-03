@@ -1,16 +1,18 @@
 use assert_cmd::Command;
 
 #[test]
-fn unimplemented_command_fails_loudly() {
+fn unknown_subcommand_is_a_usage_error() {
+    // Every command is implemented; clap rejects an unknown subcommand with a
+    // usage error (exit 2) rather than the old "not implemented" path.
     let assert = Command::cargo_bin("rig")
         .unwrap()
-        .args(["update"])
+        .args(["definitely-not-a-command"])
         .assert()
         .failure()
-        .code(1);
+        .code(2);
     let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
     assert!(
-        stderr.contains("not implemented yet in the Rust CLI"),
+        stderr.contains("unrecognized subcommand"),
         "got: {stderr:?}"
     );
 }
