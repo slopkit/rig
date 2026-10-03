@@ -1,0 +1,203 @@
+//! SQLite-backed session store (`$RIG_DATA_DIR/rigdb.sqlite`).
+//!
+//! The schema matches the TypeScript runtime's `sessions` table so an existing
+//! data dir keeps working. A single connection behind a `Mutex` is enough for
+//! the current write volume; the server serializes access through it.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rig_core::core::error::RigError;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::session::{SessionRecord, SessionStatus};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    name TEXT UNIQUE,
+    agent TEXT NOT NULL,
+    backend TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    error TEXT,
+    work_json TEXT,
+    turn_state TEXT NOT NULL DEFAULT 'idle',
+    record_json TEXT NOT NULL DEFAULT '{}'
+);
+";
+
+#[derive(Clone)]
+pub struct SessionStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl SessionStore {
+    pub fn open(data_dir: &Path) -> Result<Self, RigError> {
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| RigError::new(format!("cannot create {}: {e}", data_dir.display())))?;
+        let path = data_dir.join("rigdb.sqlite");
+        let conn = Connection::open(&path)
+            .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))?;
+        conn.execute_batch(SCHEMA)
+            .map_err(|e| RigError::new(format!("cannot migrate {}: {e}", path.display())))?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().expect("session store mutex poisoned")
+    }
+
+    pub fn upsert(&self, record: &SessionRecord) -> Result<(), RigError> {
+        let extra = serde_json::to_string(&record.extra)
+            .map_err(|e| RigError::new(format!("cannot encode session record: {e}")))?;
+        self.lock()
+            .execute(
+                "INSERT INTO sessions (id, name, agent, backend, status, created_at, error, record_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   agent = excluded.agent,
+                   backend = excluded.backend,
+                   status = excluded.status,
+                   created_at = excluded.created_at,
+                   error = excluded.error,
+                   record_json = excluded.record_json",
+                params![
+                    record.id,
+                    record.name,
+                    record.agent,
+                    record.backend,
+                    record.status.as_str(),
+                    record.created_at,
+                    record.error,
+                    extra,
+                ],
+            )
+            .map_err(|e| RigError::new(format!("cannot write session {}: {e}", record.id)))?;
+        Ok(())
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {
+        self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE id = ?1", params![id])
+    }
+
+    pub fn get_by_name(&self, name: &str) -> Result<Option<SessionRecord>, RigError> {
+        self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE name = ?1", params![name])
+    }
+
+    pub fn list(&self) -> Result<Vec<SessionRecord>, RigError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions ORDER BY created_at")
+            .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))?;
+        let rows = stmt
+            .query_map([], row_to_record)
+            .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))
+    }
+
+    pub fn delete(&self, id: &str) -> Result<bool, RigError> {
+        let changed = self
+            .lock()
+            .execute("DELETE FROM sessions WHERE id = ?1", params![id])
+            .map_err(|e| RigError::new(format!("cannot delete session {id}: {e}")))?;
+        Ok(changed > 0)
+    }
+
+    fn query_one(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+    ) -> Result<Option<SessionRecord>, RigError> {
+        self.lock()
+            .query_row(sql, params, row_to_record)
+            .optional()
+            .map_err(|e| RigError::new(format!("cannot read session: {e}")))
+    }
+}
+
+fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
+    let status: String = row.get(4)?;
+    let record_json: String = row.get(7)?;
+    Ok(SessionRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        agent: row.get(2)?,
+        backend: row.get(3)?,
+        status: SessionStatus::parse(&status).unwrap_or(SessionStatus::Failed),
+        created_at: row.get(5)?,
+        error: row.get(6)?,
+        extra: serde_json::from_str(&record_json).unwrap_or_default(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, SessionStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn upsert_get_list_delete_round_trip() {
+        let (_dir, store) = store();
+        let mut record = SessionRecord::new(
+            "id-1".into(),
+            Some("review-mr-42".into()),
+            "deepwriter".into(),
+            "nix".into(),
+            "2026-10-03T00:00:00Z".into(),
+        );
+        record.status = SessionStatus::Running;
+        record
+            .extra
+            .insert("webUrl".into(), "/sessions/review-mr-42".into());
+        store.upsert(&record).unwrap();
+
+        let got = store.get("id-1").unwrap().unwrap();
+        assert_eq!(got.name.as_deref(), Some("review-mr-42"));
+        assert_eq!(got.status, SessionStatus::Running);
+        assert_eq!(
+            got.extra["webUrl"],
+            serde_json::json!("/sessions/review-mr-42")
+        );
+        assert!(store.get_by_name("review-mr-42").unwrap().is_some());
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        record.status = SessionStatus::Stopped;
+        store.upsert(&record).unwrap();
+        assert_eq!(
+            store.get("id-1").unwrap().unwrap().status,
+            SessionStatus::Stopped
+        );
+
+        assert!(store.delete("id-1").unwrap());
+        assert!(store.get("id-1").unwrap().is_none());
+    }
+
+    #[test]
+    fn reuses_an_existing_database_file() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = SessionStore::open(dir.path()).unwrap();
+            store
+                .upsert(&SessionRecord::new(
+                    "id-1".into(),
+                    None,
+                    "a".into(),
+                    "nix".into(),
+                    "t".into(),
+                ))
+                .unwrap();
+        }
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+}

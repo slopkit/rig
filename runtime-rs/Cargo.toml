@@ -2,4 +2,6 @@
 resolver = "2"
 members = [
   "crates/rig-core",
+  "crates/rig-runtime-core",
+  "crates/rig-runtime",
 ]
