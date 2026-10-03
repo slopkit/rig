@@ -116,7 +116,8 @@ commit-version:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
-# Single-file `rig` for Agency CI (`RIG_CLI_URL` → generic package).
+# Release artifacts for the Rust `rig` CLI and its runtime (replaces the old
+# `bun --compile` publish path; the Bun CLI source is retained but not built).
 publish-cli:
   extends: .install_bun
   tags:
@@ -124,84 +125,52 @@ publish-cli:
   stage: package
   needs:
     - set-version
-  variables:
-    RIG_ANALYTICS_COLLECTOR_URL: "https://gitlab.techtailors.net/api/v4/projects/slopkit%2Fanalytics/packages/generic/collector/latest"
   script:
-    - bun install --frozen-lockfile --os '*' --cpu '*'
-    - mkdir -p dist
-    - bun run compile:rig
     - |
       set -euo pipefail
-      bun -e '
-        import { LINUX_FHS_X64_INTERPRETER, linuxProgramInterpreter } from "./rig/src/lib/compile-rig.ts";
-        const interp = linuxProgramInterpreter("dist/rig-linux-x64");
-        if (interp !== LINUX_FHS_X64_INTERPRETER) {
-          console.error(`ERROR: linux binary interpreter is not FHS: ${interp}`);
-          process.exit(1);
-        }
-      '
+      version="$(cat VERSION)"
+      export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${version}"
+      mkdir -p dist
+
+      # CLI: static musl (Linux) and zig-crossed Mach-O (macOS); the release
+      # runtime URL is baked in so it pulls the matching runtime.
+      bash scripts/build-rig-musl.sh x86_64-unknown-linux-musl dist/rig-linux-x64
+      bash scripts/build-rig-musl.sh aarch64-unknown-linux-musl dist/rig-linux-arm64
+      bash scripts/build-rig-darwin.sh aarch64-apple-darwin dist/rig-darwin-arm64
+      bash scripts/build-rig-darwin.sh x86_64-apple-darwin dist/rig-darwin-x64
+
+      # Runtime: Bun cross-compiled, gzipped (raw size exceeds the upload limit).
+      bun install --frozen-lockfile --os '*' --cpu '*'
+      bun build --compile --outfile dist/rig-runtime-linux-x64 runtime/src/server.ts
+      bun build --compile --target=bun-linux-arm64 --outfile dist/rig-runtime-linux-arm64 runtime/src/server.ts
+      bun build --compile --target=bun-darwin-arm64 --outfile dist/rig-runtime-darwin-arm64 runtime/src/server.ts
+      bun build --compile --target=bun-darwin-x64-baseline --outfile dist/rig-runtime-darwin-x64 runtime/src/server.ts
+      for bin in dist/rig-runtime-linux-x64 dist/rig-runtime-linux-arm64 dist/rig-runtime-darwin-arm64 dist/rig-runtime-darwin-x64; do
+        sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
+        gzip -9 "$bin"
+      done
+      ls -lh dist
     - |
       set -euo pipefail
-      # Do not execute the portable FHS binary on NixOS (stub-ld / segfault).
-      # Host compile embeds the same secretspec addon the published targets use.
-      hostbin="$(mktemp)"
-      bun build --compile --bytecode --format=esm --outfile="$hostbin" ./rig/src/index.ts
-      chmod +x "$hostbin"
-      "$hostbin" help
-      # `help` does not import secretspec. `publish` with no args does, and
-      # must not die on the NAPI addon before it can parse arguments.
-      set +e
-      out="$("$hostbin" publish 2>&1)"
-      status=$?
-      set -e
-      printf '%s\n' "$out"
-      if printf '%s\n' "$out" | grep -q 'failed to load the secretspec native addon'; then
-        echo "ERROR: compiled rig is missing the secretspec NAPI addon"
-        exit 1
-      fi
-      if ! printf '%s\n' "$out" | grep -q 'publish requires an image or --all'; then
-        echo "ERROR: compiled rig publish did not reach argument parsing (exit ${status})"
-        exit 1
-      fi
-    - |
-      set -euo pipefail
-      ls -lh dist/rig-*
-      ls -lh dist/*.runtime.tar.gz 2>/dev/null || true
-      # GitLab occasionally returns 500 mid-upload for the ~135MiB compiled binary.
-      # nix-portable is fetched from GitHub by install.sh; do not upload it here.
+      version="$(cat VERSION)"
       tags=("${CI_COMMIT_SHORT_SHA}" latest)
-      if [ -n "${RIG_RELEASE_VERSION:-}" ]; then
-        tags+=("${RIG_RELEASE_VERSION}")
-      fi
-      for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64 \
-        rig-analytics-collector-linux-x64 rig-analytics-collector-linux-arm64 \
-        rig-analytics-collector-darwin-arm64 rig-analytics-collector-darwin-x64 \
-        rig-analytics-collector-linux-x64.runtime.tar.gz \
-        rig-analytics-collector-linux-arm64.runtime.tar.gz \
-        rig-analytics-collector-darwin-arm64.runtime.tar.gz \
-        rig-analytics-collector-darwin-x64.runtime.tar.gz; do
-        if [ ! -f "dist/${bin}" ]; then
-          echo "ERROR: missing ${bin} — publish-cli must upload every platform"
-          exit 1
-        fi
+      if [ -n "${RIG_RELEASE_VERSION:-}" ]; then tags+=("${RIG_RELEASE_VERSION}"); fi
+      for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64; do
         for tag in "${tags[@]}"; do
-          url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
-          echo "uploading ${bin} → ${tag}"
-          curl --fail --show-error \
-            --retry 5 --retry-delay 5 --retry-all-errors \
-            --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-            --upload-file "dist/${bin}" \
-            "$url"
+          curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+            --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "dist/${bin}" \
+            "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
         done
       done
       for tag in "${tags[@]}"; do
-        url="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/install.sh"
-        echo "uploading install.sh → ${tag}"
-        curl --fail --show-error \
-          --retry 5 --retry-delay 5 --retry-all-errors \
-          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-          --upload-file install.sh \
-          "$url"
+        curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file install.sh \
+          "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/install.sh"
+      done
+      for f in dist/rig-runtime-*.gz dist/rig-runtime-*.gz.sha256; do
+        curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "$f" \
+          "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${version}/$(basename "$f")"
       done
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
