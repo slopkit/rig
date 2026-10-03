@@ -50,7 +50,7 @@ where
     std::fs::create_dir_all(tmp_root)
         .map_err(|e| RigError::new(format!("rig: cannot create temp dir: {e}")))?;
     let path = tmp_root.join("install.sh");
-    std::fs::write(&path, &response.body)
+    crate::core::atomic::write(&path, &response.body)
         .map_err(|e| RigError::new(format!("rig: cannot write installer: {e}")))?;
 
     exec(&path)

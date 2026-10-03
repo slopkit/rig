@@ -71,12 +71,6 @@ pub fn download_url(base: &str, _version: &str) -> String {
     format!("{}/{}", base.trim_end_matches('/'), artifact_file_name())
 }
 
-fn tmp_path(dest: &Path) -> PathBuf {
-    let mut name = dest.file_name().map(|n| n.to_owned()).unwrap_or_default();
-    name.push(".tmp");
-    dest.with_file_name(name)
-}
-
 pub async fn download(url: &str, dest: &Path) -> Result<(), RigError> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
@@ -119,17 +113,8 @@ pub async fn download(url: &str, dest: &Path) -> Result<(), RigError> {
             binary.len()
         )));
     }
-    let tmp = tmp_path(dest);
-    std::fs::write(&tmp, &binary)
-        .map_err(|e| RigError::new(format!("cannot write {}: {e}", tmp.display())))?;
-    match std::fs::rename(&tmp, dest) {
-        Ok(()) => {}
-        Err(_) => {
-            std::fs::copy(&tmp, dest)
-                .map_err(|e| RigError::new(format!("cannot write {}: {e}", dest.display())))?;
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
+    crate::core::atomic::write(dest, &binary)
+        .map_err(|e| RigError::new(format!("cannot write {}: {e}", dest.display())))?;
     set_executable(dest)?;
     verify_sidecar(&client, url, dest).await
 }

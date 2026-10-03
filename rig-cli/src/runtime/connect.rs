@@ -19,9 +19,6 @@ pub fn read(paths: &Paths) -> Option<RuntimeConnectFile> {
 
 pub fn write(paths: &Paths, connect: &RuntimeConnectFile) -> std::io::Result<()> {
     let path = paths.runtime_connect_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(connect).expect("serialize connect file");
-    std::fs::write(path, format!("{text}\n"))
+    crate::core::atomic::write(&path, format!("{text}\n"))
 }

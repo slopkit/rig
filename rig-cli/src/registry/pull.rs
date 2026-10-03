@@ -214,9 +214,12 @@ fn cache_url(repo: &str) -> String {
     public_object_url(repo, &prefix)
 }
 
-/// Anonymous HTTPS GET. `None` on 404; an error on any other non-2xx.
-async fn fetch_public_text(url: &str) -> Result<Option<String>, RigError> {
-    let client = crate::core::http::redirecting_client(std::time::Duration::from_secs(30))?;
+/// Anonymous HTTPS GET. `None` on 404; an error on any other non-2xx. Takes a
+/// shared client so a candidate loop reuses one TLS pool.
+async fn fetch_public_text(
+    client: &reqwest::Client,
+    url: &str,
+) -> Result<Option<String>, RigError> {
     let response = client
         .get(url)
         .send()
@@ -238,10 +241,13 @@ async fn fetch_public_text(url: &str) -> Result<Option<String>, RigError> {
     Ok(Some(text))
 }
 
-async fn fetch_card(image_ref: &ImageRef) -> Result<Option<ArtifactCard>, RigError> {
+async fn fetch_card(
+    client: &reqwest::Client,
+    image_ref: &ImageRef,
+) -> Result<Option<ArtifactCard>, RigError> {
     let key = format!("{}/card.json", object_prefix(image_ref));
     let url = public_object_url(&image_ref.repo, &key);
-    let Some(text) = fetch_public_text(&url).await? else {
+    let Some(text) = fetch_public_text(client, &url).await? else {
         return Ok(None);
     };
     serde_json::from_str(&text)
@@ -270,18 +276,22 @@ fn pull_image_with_kind(
     kind: Option<ImageKind>,
 ) -> Result<PullResult, RigError> {
     let candidates = resolve_image_name(raw, cfg, kind)?;
+    // One client (TLS pool) and one runtime for the whole candidate walk.
+    let client = crate::core::http::redirecting_client(std::time::Duration::from_secs(30))?;
     let mut chosen: Option<(ImageRef, ArtifactCard)> = None;
     let mut errors: Vec<String> = Vec::new();
-    for candidate in &candidates {
-        match crate::core::async_rt::block_on(fetch_card(candidate)) {
-            Ok(Some(card)) => {
-                chosen = Some((candidate.clone(), card));
-                break;
+    crate::core::async_rt::block_on(async {
+        for candidate in &candidates {
+            match fetch_card(&client, candidate).await {
+                Ok(Some(card)) => {
+                    chosen = Some((candidate.clone(), card));
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => errors.push(format!("{}: {}", format_image_ref(candidate), e.message)),
             }
-            Ok(None) => {}
-            Err(e) => errors.push(format!("{}: {}", format_image_ref(candidate), e.message)),
         }
-    }
+    });
     let Some((image_ref, card)) = chosen else {
         let suffix = errors
             .first()
@@ -637,11 +647,10 @@ pub fn pull_layer(reference: &str, cfg: &KitConfig, cache_dir: &Path) -> Result<
 }
 
 pub(crate) fn write_flake_ref(dir: &Path, record: &FlakeRefRecord) -> Result<(), RigError> {
-    std::fs::create_dir_all(dir)
-        .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
     let json = serde_json::to_string_pretty(record)
         .map_err(|e| RigError::new(format!("cannot encode flake-ref.json: {e}")))?;
-    std::fs::write(dir.join(FLAKE_REF_FILE), format!("{json}\n"))
+    let path = dir.join(FLAKE_REF_FILE);
+    crate::core::atomic::write(&path, format!("{json}\n"))
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", dir.display())))
 }
 
@@ -681,11 +690,13 @@ fn pull_http_flake_ref(base_url: &str, name: &str, tag: &str) -> Result<String, 
     assert_safe_segment("tag", tag)?;
     let root = base_url.trim_end_matches('/');
     let url = format!("{root}/{name}/{tag}/{FLAKE_REF_FILE}");
-    let text = crate::core::async_rt::block_on(fetch_public_text(&url))?.ok_or_else(|| {
-        RigError::new(format!(
+    let client = crate::core::http::redirecting_client(std::time::Duration::from_secs(30))?;
+    let text =
+        crate::core::async_rt::block_on(fetch_public_text(&client, &url))?.ok_or_else(|| {
+            RigError::new(format!(
             "failed to fetch {url}: 404 (registries serve {FLAKE_REF_FILE}, not file manifests)"
         ))
-    })?;
+        })?;
     let record: FlakeRefRecord = serde_json::from_str(&text)
         .map_err(|_| RigError::new(format!("invalid {FLAKE_REF_FILE} at {url}")))?;
     if record.kind != "flake" || record.url.is_empty() {

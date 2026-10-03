@@ -74,10 +74,6 @@ pub fn load(paths: &Paths) -> RuntimeBook {
 
 pub fn save(paths: &Paths, book: &RuntimeBook) -> Result<(), RigError> {
     let path = paths.runtimes_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
-    }
     let mut runtimes = BTreeMap::new();
     for entry in &book.runtimes {
         runtimes.insert(
@@ -93,7 +89,7 @@ pub fn save(paths: &Paths, book: &RuntimeBook) -> Result<(), RigError> {
         runtimes,
     };
     let text = serde_json::to_string_pretty(&file).expect("serialize runtimes.json");
-    std::fs::write(&path, format!("{text}\n"))
+    crate::core::atomic::write(&path, format!("{text}\n"))
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
 }
 

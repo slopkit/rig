@@ -277,24 +277,42 @@ pub fn clear_nix_eval_cache() {
 /// Run `nix eval --json <installable>` in `root` and return the parsed JSON.
 ///
 /// A hit on the process-global cache returns without spawning `nix`.
-pub fn nix_eval_json(
+/// Why `nix eval` produced no usable JSON.
+enum EvalFailure {
+    /// `nix` itself failed (spawn error or non-zero exit). The attribute may be
+    /// absent, so callers may map this to a "missing layer/agent" message.
+    Nix(RigError),
+    /// `nix` exited 0 but its stdout was not a JSON value. Never a "missing"
+    /// case: surfacing it avoids hiding a corrupt evaluator output.
+    InvalidJson(RigError),
+}
+
+impl From<EvalFailure> for RigError {
+    fn from(failure: EvalFailure) -> Self {
+        match failure {
+            EvalFailure::Nix(err) | EvalFailure::InvalidJson(err) => err,
+        }
+    }
+}
+
+fn nix_eval_json_classified(
     root: &Path,
     installable: &str,
     ctx: EvalContext,
-) -> Result<serde_json::Value, RigError> {
+) -> Result<serde_json::Value, EvalFailure> {
     let key = nix_eval_key(root, installable, &ctx);
     if let Ok(cache) = nix_eval_cache().lock() {
         if let Some(cached) = cache.get(&key) {
             return Ok(cached.clone());
         }
     }
-    let nix = resolve_nix()?;
+    let nix = resolve_nix().map_err(EvalFailure::Nix)?;
     let argv = eval_argv(&nix, installable, &ctx);
     let output = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(root)
         .output()
-        .map_err(|e| RigError::new(format!("failed to run nix: {e}")))?;
+        .map_err(|e| EvalFailure::Nix(RigError::new(format!("failed to run nix: {e}"))))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -309,14 +327,24 @@ pub fn nix_eval_json(
         } else {
             joined
         };
-        return Err(RigError::new(map_nix_failure(&detail, &ctx)));
+        return Err(EvalFailure::Nix(RigError::new(map_nix_failure(
+            &detail, &ctx,
+        ))));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let value = parse_eval_stdout(&stdout)?;
+    let value = parse_eval_stdout(&stdout).map_err(EvalFailure::InvalidJson)?;
     if let Ok(mut cache) = nix_eval_cache().lock() {
         cache.insert(key, value.clone());
     }
     Ok(value)
+}
+
+pub fn nix_eval_json(
+    root: &Path,
+    installable: &str,
+    ctx: EvalContext,
+) -> Result<serde_json::Value, RigError> {
+    nix_eval_json_classified(root, installable, ctx).map_err(RigError::from)
 }
 
 /// Parse `nix eval --json` stdout, matching the TS invalid-JSON message.
@@ -367,9 +395,25 @@ pub fn eval_layer(root: &Path, name: &str) -> Result<LayerMeta, RigError> {
         layer: Some(name.to_string()),
         ..Default::default()
     };
-    let value = match nix_eval_json(root, &installable, ctx) {
+    layer_from_eval(
+        name,
+        &installable,
+        nix_eval_json_classified(root, &installable, ctx),
+    )
+}
+
+/// Map an eval outcome to a [`LayerMeta`]. A `nix` failure means the layer is
+/// absent; invalid JSON is surfaced (never hidden as "missing"); a JSON shape
+/// mismatch names the attribute.
+fn layer_from_eval(
+    name: &str,
+    installable: &str,
+    result: Result<serde_json::Value, EvalFailure>,
+) -> Result<LayerMeta, RigError> {
+    let value = match result {
         Ok(value) => value,
-        Err(_) => return Err(layer_missing(name)),
+        Err(EvalFailure::Nix(_)) => return Err(layer_missing(name)),
+        Err(EvalFailure::InvalidJson(err)) => return Err(err),
     };
     let mut layer: LayerMeta = serde_json::from_value(value).map_err(|e| {
         RigError::new(format!(
@@ -391,9 +435,23 @@ pub fn eval_agent(root: &Path, name: &str) -> Result<AgentMeta, RigError> {
         target: format!("agent '{name}'"),
         ..Default::default()
     };
-    let value = match nix_eval_json(root, &installable, ctx) {
+    agent_from_eval(
+        name,
+        &installable,
+        nix_eval_json_classified(root, &installable, ctx),
+    )
+}
+
+/// Map an eval outcome to an [`AgentMeta`]. Same rules as [`layer_from_eval`].
+fn agent_from_eval(
+    name: &str,
+    installable: &str,
+    result: Result<serde_json::Value, EvalFailure>,
+) -> Result<AgentMeta, RigError> {
+    let value = match result {
         Ok(value) => value,
-        Err(_) => return Err(agent_missing(name)),
+        Err(EvalFailure::Nix(_)) => return Err(agent_missing(name)),
+        Err(EvalFailure::InvalidJson(err)) => return Err(err),
     };
     serde_json::from_value(value).map_err(|e| {
         RigError::new(format!(
@@ -973,6 +1031,50 @@ mod tests {
         assert!(err.message.contains(installable), "got: {}", err.message);
         assert!(!err.message.contains("is not in this workspace"));
         clear_nix_eval_cache();
+    }
+
+    #[test]
+    fn invalid_json_is_surfaced_not_reported_missing() {
+        let err = layer_from_eval(
+            "bad",
+            ".#rig.catalog.layers.\"bad\"",
+            Err(EvalFailure::InvalidJson(RigError::new(
+                "nix eval returned invalid JSON: expected value at line 1",
+            ))),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("invalid JSON"), "got: {}", err.message);
+        assert!(!err.message.contains("is not in this workspace"));
+
+        let err = agent_from_eval(
+            "bad",
+            ".#rig.catalog.agents.\"bad\"",
+            Err(EvalFailure::InvalidJson(RigError::new(
+                "nix eval returned invalid JSON: expected value at line 1",
+            ))),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("invalid JSON"), "got: {}", err.message);
+        assert!(!err.message.contains("not found"));
+    }
+
+    #[test]
+    fn nix_failure_maps_to_missing_messages() {
+        let err = layer_from_eval(
+            "nope",
+            ".#rig.catalog.layers.\"nope\"",
+            Err(EvalFailure::Nix(RigError::new("attribute 'nope' missing"))),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("is not in this workspace"));
+
+        let err = agent_from_eval(
+            "nope",
+            ".#rig.catalog.agents.\"nope\"",
+            Err(EvalFailure::Nix(RigError::new("attribute 'nope' missing"))),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("agent 'nope' not found (agents/nope)"));
     }
 
     #[test]

@@ -169,12 +169,21 @@ fn latest_tag() -> String {
     "latest".to_string()
 }
 
+/// `null` a tag and a missing tag both mean `latest` (`card.tag ?? "latest"`),
+/// while `""` is preserved. `#[serde(default)]` alone rejects `null`.
+fn deserialize_tag<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(latest_tag))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ArtifactCard {
     pub kind: ImageKind,
     pub name: String,
-    #[serde(default = "latest_tag")]
+    #[serde(default = "latest_tag", deserialize_with = "deserialize_tag")]
     pub tag: String,
     pub description: String,
     pub repo: String,
@@ -386,6 +395,9 @@ mod tests {
         let empty: ArtifactCard =
             serde_json::from_str(r#"{"kind":"agent","name":"a","tag":""}"#).unwrap();
         assert_eq!(empty.tag, "");
+        let null: ArtifactCard =
+            serde_json::from_str(r#"{"kind":"agent","name":"a","tag":null}"#).unwrap();
+        assert_eq!(null.tag, "latest");
     }
 
     #[test]
