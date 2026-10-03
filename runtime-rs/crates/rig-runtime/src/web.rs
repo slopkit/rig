@@ -376,7 +376,7 @@ const HEAD: &str = r#"<meta charset="utf-8" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;700&family=Geist+Mono:wght@400;600&display=swap" rel="stylesheet" />
 <link rel="stylesheet" href="https://ui.slopkit.dev/slopkit-ui.css" />
-<script type="importmap">{"imports":{"@slopkit/":"https://ui.slopkit.dev/"}}</script>"#;
+<script type="importmap">{"imports":{"@slopkit/":"https://ui.slopkit.dev/","@slopkit/chat":"https://ui.slopkit.dev/chat/elements.js","@slopkit/chat/transport":"https://ui.slopkit.dev/chat/transport.js"}}</script>"#;
 
 const CSS: &str = r#"
 :root{color-scheme:dark}body{margin:0;background:#0c0b08;color:#efeadd;font-family:"Bricolage Grotesque",system-ui,sans-serif}
@@ -459,9 +459,16 @@ fn detail_page(session: &SessionRecord, token_state: &str, token: &str) -> Strin
 <p><span class="chip">{status}</span> <span class="muted">{agent} · token: {token_state}</span></p>
 <form method="post" action="/sessions/{name}/prompt"><textarea name="prompt" rows="2" placeholder="prompt"></textarea><button type="submit">send</button></form>
 <form method="post" action="/sessions/{name}/stop"><button type="submit">stop</button></form>
-<h2>Session</h2><div id="chat"></div>
+<h2>Session</h2><slopkit-chat id="chat"></slopkit-chat>
 <h2>Process</h2><pre id="process"></pre>
 <script type="module">
+  import "@slopkit/chat";
+  import {{ acpChat }} from "@slopkit/chat/transport";
+  const chat = document.getElementById("chat");
+  const acp = acpChat({{ url: `${{location.origin.replace(/^http/, "ws")}}/v1/acp`, sessionId: {session_id_json} }});
+  chat.connect(acp.source);
+  chat.addEventListener("prompt", (event) => {{ void acp.prompt(event.detail.text); }});
+  chat.addEventListener("stop", () => {{ void acp.cancel(); }});
   const token = {token_json};
   const wsPath = {ws_json};
   const process = document.getElementById("process");
@@ -483,6 +490,7 @@ fn detail_page(session: &SessionRecord, token_state: &str, token: &str) -> Strin
         agent = esc(&session.agent),
         token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into()),
         ws_json = serde_json::to_string(ws).unwrap_or_else(|_| "\"\"".into()),
+        session_id_json = serde_json::to_string(&session.id).unwrap_or_else(|_| "\"\"".into()),
     )
 }
 
