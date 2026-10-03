@@ -21,6 +21,7 @@ use rig_runtime_core::{
 use serde::Deserialize;
 use serde_json::json;
 
+mod acp_transport;
 mod web;
 mod webhooks;
 mod ws;
@@ -150,12 +151,21 @@ fn router(state: AppState) -> Router {
         );
 
     let web = web::routes(state.clone());
+    let acp = acp_transport::acp_router(
+        state.registry.clone(),
+        std::env::var("RIG_DEFAULT_AGENT").ok(),
+    )
+    .layer(middleware::from_fn_with_state(
+        state.clone(),
+        require_bearer,
+    ));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/agents/{agent}/{*route}", post(webhooks::webhook))
         .nest("/v1", api)
         .merge(web)
         .with_state(state)
+        .merge(acp)
 }
 
 async fn healthz() -> impl IntoResponse {

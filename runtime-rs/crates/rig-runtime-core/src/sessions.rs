@@ -224,6 +224,33 @@ impl SessionRegistry {
         }
     }
 
+    /// Run one turn inline (FIFO) and return its result — used by the ACP
+    /// `session/prompt` request, which must respond after the turn ends.
+    pub async fn run_turn_and_wait(
+        &self,
+        session: SessionRecord,
+        prompt: String,
+    ) -> crate::harness_runner::HarnessRunResult {
+        let work = SessionWork {
+            prompt: Some(prompt),
+            event: None,
+        };
+        let bridge = self.bridge.clone();
+        let session_for_run = session.clone();
+        let work_for_run = work.clone();
+        crate::session_turn::enqueue_session_turn(&session, Some(&work), &bridge, || async move {
+            run_session_harness(&session_for_run, Some(&work_for_run), None)
+                .await
+                .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
+                    code: 1,
+                    stop_reason: "error".into(),
+                    output: err.message,
+                    ..Default::default()
+                })
+        })
+        .await
+    }
+
     pub async fn enqueue_turn(&self, record: SessionRecord, work: SessionWork) {
         let bridge = self.bridge.clone();
         let session = record.clone();
