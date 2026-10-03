@@ -279,14 +279,17 @@ rig-runtime-mr-artifact:
       bun build --compile --target=bun-linux-arm64 --outfile dist/rig-runtime-linux-arm64 runtime/src/server.ts
       bun build --compile --target=bun-darwin-arm64 --outfile dist/rig-runtime-darwin-arm64 runtime/src/server.ts
       bun build --compile --target=bun-darwin-x64-baseline --outfile dist/rig-runtime-darwin-x64 runtime/src/server.ts
-      for bin in dist/rig-runtime-*; do
-        sha256sum "$bin" | awk '{print $1}' > "${bin}.sha256"
+      # Publish gzipped (220 MB raw is over the upload limit); the checksum is
+      # of the *uncompressed* binary, which is what the CLI verifies.
+      for bin in dist/rig-runtime-linux-x64 dist/rig-runtime-linux-arm64 dist/rig-runtime-darwin-arm64 dist/rig-runtime-darwin-x64; do
+        sha256sum "$bin" | awk '{print $1}' > "${bin}.gz.sha256"
+        gzip -9 "$bin"
       done
       ls -lh dist
     - |
       set -euo pipefail
       base="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${CI_COMMIT_SHA}"
-      for f in dist/rig-runtime-*; do
+      for f in dist/rig-runtime-*.gz dist/rig-runtime-*.gz.sha256; do
         curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
           --upload-file "$f" "${base}/$(basename "$f")"

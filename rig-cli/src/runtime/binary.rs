@@ -49,6 +49,11 @@ pub fn artifact_name() -> String {
     artifact_name_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Runtime artifacts are published gzipped (the Bun runtime is ~220 MB raw).
+pub fn artifact_file_name() -> String {
+    format!("{}.gz", artifact_name())
+}
+
 /// Runtime download base baked by `build.rs` from `RIG_RUNTIME_DOWNLOAD_URL`
 /// (set by the MR pipeline). Empty for local/release builds.
 pub const BAKED_RUNTIME_DOWNLOAD_URL: &str = env!("RIG_RUNTIME_DOWNLOAD_URL");
@@ -63,7 +68,7 @@ pub fn default_download_base(version: &str) -> String {
 }
 
 pub fn download_url(base: &str, _version: &str) -> String {
-    format!("{}/{}", base.trim_end_matches('/'), artifact_name())
+    format!("{}/{}", base.trim_end_matches('/'), artifact_file_name())
 }
 
 fn tmp_path(dest: &Path) -> PathBuf {
@@ -103,14 +108,19 @@ pub async fn download(url: &str, dest: &Path) -> Result<(), RigError> {
         .bytes()
         .await
         .map_err(|e| RigError::new(format!("cannot read {url}: {e}")))?;
-    if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
+    // The published runtime artifact is gzip-compressed; decompress to the binary.
+    let mut decoder = flate2::read::GzDecoder::new(bytes.as_ref());
+    let mut binary = Vec::new();
+    std::io::Read::read_to_end(&mut decoder, &mut binary)
+        .map_err(|e| RigError::new(format!("cannot gunzip {url}: {e}")))?;
+    if binary.len() as u64 > MAX_DOWNLOAD_BYTES {
         return Err(RigError::new(format!(
             "refusing to write {url}: {} bytes exceeds {MAX_DOWNLOAD_BYTES}",
-            bytes.len()
+            binary.len()
         )));
     }
     let tmp = tmp_path(dest);
-    std::fs::write(&tmp, &bytes)
+    std::fs::write(&tmp, &binary)
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", tmp.display())))?;
     match std::fs::rename(&tmp, dest) {
         Ok(()) => {}
