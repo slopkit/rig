@@ -1,0 +1,328 @@
+//! Nix backend: raw host/devenv sessions in a bubblewrap root.
+//!
+//! Ported from `runtime/src/backends/nix.ts`. Resolves the agent's materialize
+//! tree and session root (from a registry image or the workspace catalog),
+//! prepares the session home, and starts MCP + service processes.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use rig_core::core::error::RigError;
+use rig_core::core::image_ref::is_session_image_ref;
+use rig_core::core::nix_system::host_nix_system;
+use rig_core::nix::build::build_out_path;
+use rig_core::nix::eval::eval_catalog;
+use rig_core::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
+use rig_core::registry::pull::{
+    load_user_repositories, pull_image, realize_pulled_image, KitConfig,
+};
+
+use crate::backends::{Backend, Capabilities};
+use crate::harness_runner::{agency_mr_env_from_work, agency_session_secrets};
+use crate::log::runtime_log;
+use crate::sandbox::apply_sandbox_policy;
+use crate::schemas::WorkdirSpec;
+use crate::secret_guard::stop_secret_guard_socket;
+use crate::session::{SessionRecord, SessionSpec, SessionStatus};
+use crate::session_fs::{prepare_session_fs, PrepareInput, SessionFs};
+use crate::session_logs::{session_log_store, LogAppend, LogCategory, ProcessChannel};
+use crate::session_processes::{
+    session_has_processes, start_session_processes, stop_session_processes,
+};
+use crate::session_services::{
+    session_has_agent_process, start_session_services, stop_session_services, StartServicesOpts,
+};
+
+pub struct NixBackend {
+    pub workspace_root: PathBuf,
+    pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedOutputs {
+    pub materialize: String,
+    pub root: String,
+    pub avatar_url: Option<String>,
+}
+
+enum AgentSource {
+    Image(String),
+    Catalog(String),
+}
+
+fn session_agent_source(agent: &str, workspace_root: &Path) -> AgentSource {
+    let trimmed = agent.trim();
+    if is_session_image_ref(trimmed) {
+        return AgentSource::Image(trimmed.to_string());
+    }
+    let authoring =
+        workspace_root.join("flake.nix").exists() && workspace_root.join(".git").exists();
+    if authoring {
+        AgentSource::Catalog(trimmed.to_string())
+    } else {
+        AgentSource::Image(format!("{trimmed}@latest"))
+    }
+}
+
+impl NixBackend {
+    async fn resolve_outputs(&self, agent: &str) -> Result<ResolvedOutputs, RigError> {
+        match session_agent_source(agent, &self.workspace_root) {
+            AgentSource::Image(reference) => self.resolve_image_outputs(&reference),
+            AgentSource::Catalog(name) => self.resolve_catalog_outputs(&name),
+        }
+    }
+
+    fn resolve_image_outputs(&self, reference: &str) -> Result<ResolvedOutputs, RigError> {
+        if !is_session_image_ref(reference) {
+            return Err(RigError::new(format!("not an image ref: {reference}")));
+        }
+        let system = host_nix_system()?;
+        let cfg = KitConfig {
+            registries: BTreeMap::new(),
+            repositories: load_user_repositories(),
+        };
+        let pulled = pull_image(reference, &cfg, system)?;
+        if pulled.store_path.is_none() {
+            return Err(RigError::new(format!(
+                "card for {} has no storePath",
+                pulled.image
+            )));
+        }
+        let realized = realize_pulled_image(&pulled, &self.data_dir.join("store"))?;
+        let mut db = open_rig_db(&self.data_dir)?;
+        record_pulled_image(
+            &mut db,
+            &PulledImage {
+                image: pulled.image.clone(),
+                card: pulled.card.clone(),
+                store_path: pulled.store_path.clone(),
+                materialize_store_path: pulled.materialize_store_path.clone(),
+            },
+        )?;
+        Ok(ResolvedOutputs {
+            materialize: realized.materialize.to_string_lossy().into_owned(),
+            root: realized.root.to_string_lossy().into_owned(),
+            avatar_url: Some(pulled.card.avatar_url).filter(|a| !a.is_empty()),
+        })
+    }
+
+    fn resolve_catalog_outputs(&self, name: &str) -> Result<ResolvedOutputs, RigError> {
+        let catalog = eval_catalog(&self.workspace_root)?;
+        let resolved = catalog
+            .agents
+            .get(name)
+            .or_else(|| {
+                catalog
+                    .agents
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value)
+            })
+            .ok_or_else(|| {
+                RigError::new(format!("agent '{name}' is not in the workspace catalog"))
+            })?;
+        let resolved_name = if resolved.name.is_empty() {
+            name.to_string()
+        } else {
+            resolved.name.clone()
+        };
+        let installable = format!("{}#agents-{resolved_name}", self.workspace_root.display());
+        let root_installable = format!(
+            "{}#agents-{resolved_name}-root",
+            self.workspace_root.display()
+        );
+        let materialize = build_out_path(&self.workspace_root, &installable)?;
+        let root = build_out_path(&self.workspace_root, &root_installable)?;
+        let avatar = resolved
+            .avatar
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        Ok(ResolvedOutputs {
+            materialize,
+            root,
+            avatar_url: (avatar.starts_with("http://") || avatar.starts_with("https://"))
+                .then_some(avatar),
+        })
+    }
+
+    async fn start_runtime(&self, session: &SessionRecord) -> Result<(), RigError> {
+        let secrets = agency_session_secrets(&session.agent);
+        let mut process_env: BTreeMap<String, String> = secrets.iter().cloned().collect();
+        for (key, value) in &session.env {
+            process_env.insert(key.clone(), value.clone());
+        }
+        let mut service_env: BTreeMap<String, String> = secrets.iter().cloned().collect();
+        for (key, value) in agency_mr_env_from_work(session.work.as_ref()) {
+            service_env.insert(key, value);
+        }
+        service_env.insert("CI_PROJECT_DIR".into(), "/home/agent/workdir".into());
+        let gitlab_host = secrets
+            .iter()
+            .find(|(key, _)| key == "GITLAB_HOST")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| "gitlab.techtailors.net".into());
+        service_env.insert(
+            "CI_API_V4_URL".into(),
+            format!("https://{gitlab_host}/api/v4"),
+        );
+
+        let processes = start_session_processes(session, &process_env);
+        let services = start_session_services(
+            session,
+            StartServicesOpts {
+                env: service_env,
+                acp_handshake_timeout_ms: None,
+                logs: None,
+            },
+        )
+        .await;
+        processes?;
+        services?;
+        Ok(())
+    }
+}
+
+fn note_process(session_id: &str, text: &str) {
+    let line = format!("{}\n", text.trim_end());
+    session_log_store().append(
+        session_id,
+        LogAppend::process(ProcessChannel::Stdout, line).category(LogCategory::Runtime),
+    );
+}
+
+#[async_trait]
+impl Backend for NixBackend {
+    fn id(&self) -> &'static str {
+        "nix"
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::nix()
+    }
+
+    async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError> {
+        let label = spec.name.clone().unwrap_or_else(|| spec.id.clone());
+        let workdir = spec.workdir.clone().unwrap_or(WorkdirSpec::Persistent {
+            name: spec.id.clone(),
+        });
+        runtime_log(format!(
+            "session {label} nix create start agent={} workdir.kind={}",
+            spec.agent,
+            workdir_kind(&workdir)
+        ));
+        let outputs = self.resolve_outputs(&spec.agent).await?;
+        runtime_log(format!(
+            "session {label} roots materialize={} root={}",
+            outputs.materialize, outputs.root
+        ));
+        note_process(
+            &spec.id,
+            &format!(
+                "roots materialize={} root={}",
+                outputs.materialize, outputs.root
+            ),
+        );
+        let secrets = agency_session_secrets(&spec.agent);
+        let clone_token = secrets
+            .iter()
+            .find(|(key, _)| key == "GITLAB_TOKEN")
+            .map(|(_, value)| value.clone());
+        let gitlab_host = secrets
+            .iter()
+            .find(|(key, _)| key == "GITLAB_HOST")
+            .map(|(_, value)| value.clone());
+
+        let fs: SessionFs = prepare_session_fs(
+            &self.data_dir,
+            &PrepareInput {
+                session_id: spec.id.clone(),
+                workdir: workdir.clone(),
+                root_store_path: outputs.root.clone(),
+                materialize_store_path: outputs.materialize.clone(),
+                clone_token,
+                gitlab_host,
+            },
+        )?;
+        runtime_log(format!(
+            "session {label} fs ready home={} workdir={}",
+            fs.home_dir, fs.workdir_host_path
+        ));
+        note_process(
+            &spec.id,
+            &format!(
+                "fs ready home={} workdir={}",
+                fs.home_dir, fs.workdir_host_path
+            ),
+        );
+
+        let mut record = SessionRecord::new(
+            spec.id.clone(),
+            spec.name.clone(),
+            spec.agent.clone(),
+            "nix".to_string(),
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        );
+        record.status = SessionStatus::Running;
+        record.work = spec.work.clone();
+        record.env = spec.env.clone();
+        record.workdir = Some(workdir);
+        record.fs = Some(fs);
+        record.attach_url = Some(record.attach_url());
+        record.acp_url = Some(record.acp_url());
+        record.avatar_url = outputs.avatar_url.clone();
+        record.sandbox = Some(apply_sandbox_policy(&self.workspace_root, "nix"));
+
+        self.start_runtime(&record).await?;
+        Ok(record)
+    }
+
+    async fn suspend(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+        if !matches!(record.status, SessionStatus::Running | SessionStatus::Idle) {
+            return Err(RigError::new(format!(
+                "cannot suspend session in status {}",
+                record.status.as_str()
+            )));
+        }
+        // No RAM snapshot — park as idle.
+        record.status = SessionStatus::Idle;
+        Ok(())
+    }
+
+    async fn resume(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+        if !matches!(
+            record.status,
+            SessionStatus::Idle | SessionStatus::Suspended
+        ) {
+            return Err(RigError::new(format!(
+                "cannot resume session in status {}",
+                record.status.as_str()
+            )));
+        }
+        if !session_has_processes(&record.id) && !session_has_agent_process(&record.id) {
+            stop_session_processes(record);
+            stop_session_services(record).await;
+            self.start_runtime(record).await?;
+        }
+        record.status = SessionStatus::Running;
+        Ok(())
+    }
+
+    async fn stop(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+        stop_session_processes(record);
+        stop_session_services(record).await;
+        stop_secret_guard_socket(&record.id);
+        record.status = SessionStatus::Stopped;
+        Ok(())
+    }
+}
+
+fn workdir_kind(workdir: &WorkdirSpec) -> &'static str {
+    match workdir {
+        WorkdirSpec::Host { .. } => "host",
+        WorkdirSpec::Clone { .. } => "clone",
+        WorkdirSpec::Persistent { .. } => "persistent",
+    }
+}

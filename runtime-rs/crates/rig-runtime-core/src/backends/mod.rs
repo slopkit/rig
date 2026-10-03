@@ -6,6 +6,7 @@ use rig_core::core::error::RigError;
 use crate::session::{SessionRecord, SessionSpec};
 
 pub mod firecracker;
+pub mod nix;
 
 /// What a backend can actually do, surfaced on the API so callers know the
 /// limits (e.g. `nix` cannot RAM-suspend, `firecracker` is a stub today).

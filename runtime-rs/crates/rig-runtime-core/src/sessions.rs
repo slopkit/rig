@@ -1,0 +1,304 @@
+//! Session registry: the process-wide owner of sessions and backends.
+//!
+//! Ported from `runtime/src/sessions.ts`. One actor per session is approximated
+//! here with a synchronous record plus a background create task; concurrency is
+//! serialized through the SQLite store and the backend trait.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rig_core::core::error::RigError;
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::acp::AcpBridge;
+use crate::backends::firecracker::FirecrackerBackend;
+use crate::backends::nix::NixBackend;
+use crate::backends::Backend;
+use crate::harness_runner::run_session_harness;
+use crate::log::runtime_log;
+use crate::session::{SessionRecord, SessionSpec, SessionStatus, SessionWork};
+use crate::session_names::allocate_session_name;
+use crate::session_turn::enqueue_session_turn;
+use crate::store::SessionStore;
+
+pub struct SessionRegistry {
+    backends: HashMap<&'static str, Box<dyn Backend>>,
+    db: SessionStore,
+    bridge: AcpBridge,
+    #[allow(dead_code)]
+    data_dir: PathBuf,
+    create_locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+}
+
+impl SessionRegistry {
+    pub fn new(data_dir: &Path, workspace_root: &Path) -> Result<Arc<Self>, RigError> {
+        let db = SessionStore::open(data_dir)?;
+        let mut backends: HashMap<&'static str, Box<dyn Backend>> = HashMap::new();
+        backends.insert(
+            "nix",
+            Box::new(NixBackend {
+                workspace_root: workspace_root.to_path_buf(),
+                data_dir: data_dir.to_path_buf(),
+            }),
+        );
+        backends.insert(
+            "firecracker",
+            Box::new(FirecrackerBackend {
+                workspace_root: workspace_root.to_path_buf(),
+            }),
+        );
+        Ok(Arc::new(Self {
+            backends,
+            db,
+            bridge: crate::acp::acp_bridge().clone(),
+            data_dir: data_dir.to_path_buf(),
+            create_locks: std::sync::Mutex::new(HashMap::new()),
+        }))
+    }
+
+    pub fn bridge(&self) -> &AcpBridge {
+        &self.bridge
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {
+        self.db.get(id)
+    }
+
+    pub fn get_by_name(&self, name: &str) -> Result<Option<SessionRecord>, RigError> {
+        self.db.get_by_name(name)
+    }
+
+    pub fn list(&self) -> Result<Vec<SessionRecord>, RigError> {
+        self.db.list()
+    }
+
+    pub fn resolve(&self, id_or_name: &str) -> Result<Option<SessionRecord>, RigError> {
+        match self.db.get(id_or_name)? {
+            Some(record) => Ok(Some(record)),
+            None => self.db.get_by_name(id_or_name),
+        }
+    }
+
+    fn take_names(&self) -> Result<HashSet<String>, RigError> {
+        Ok(self
+            .db
+            .list()?
+            .into_iter()
+            .filter_map(|record| record.name)
+            .collect())
+    }
+
+    /// Begin a create: assign id/name, persist a `creating` record, and return
+    /// it. The caller runs [`Self::run_create`] in the background.
+    pub fn begin_create(&self, spec: &mut SessionSpec) -> Result<SessionRecord, RigError> {
+        if !self.backends.contains_key(spec.backend.as_str()) {
+            return Err(RigError::new(format!("unknown backend '{}'", spec.backend)));
+        }
+        let taken = self.take_names()?;
+        let name = match spec.name.clone() {
+            Some(name) => {
+                if taken.contains(&name) {
+                    return Err(RigError::new(format!(
+                        "session name '{name}' already exists"
+                    )));
+                }
+                name
+            }
+            None => allocate_session_name(&spec.agent, &taken).map_err(RigError::new)?,
+        };
+        spec.name = Some(name.clone());
+        let mut record = SessionRecord::new(
+            spec.id.clone(),
+            Some(name),
+            spec.agent.clone(),
+            spec.backend.clone(),
+            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        );
+        record.work = spec.work.clone();
+        record.workdir = spec.workdir.clone();
+        record.env = spec.env.clone();
+        self.db.upsert(&record)?;
+        Ok(record)
+    }
+
+    fn lock_for(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
+        self.create_locks
+            .lock()
+            .expect("create locks")
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    /// Create and start the session, then persist and enqueue initial work.
+    pub async fn run_create(self: &Arc<Self>, spec: SessionSpec) {
+        let label = spec.name.clone().unwrap_or_else(|| spec.id.clone());
+        let lock = self.lock_for(&spec.id);
+        let _guard = lock.lock().await;
+        let Some(backend) = self.backends.get(spec.backend.as_str()) else {
+            return;
+        };
+        match backend.create(&spec).await {
+            Ok(record) => {
+                if let Err(err) = self.db.upsert(&record) {
+                    runtime_log(format!("session {label} persist failed: {}", err.message));
+                    return;
+                }
+                runtime_log(format!(
+                    "session {label} created status={}",
+                    record.status.as_str()
+                ));
+                if let Some(work) = record.work.clone().filter(|w| w.prompt.is_some()) {
+                    self.enqueue_turn(record, work).await;
+                }
+            }
+            Err(err) => {
+                runtime_log(format!("session {label} create failed: {}", err.message));
+                if let Some(mut current) = self.db.get(&spec.id).ok().flatten() {
+                    current.status = SessionStatus::Failed;
+                    current.error = Some(err.message);
+                    let _ = self.db.upsert(&current);
+                }
+            }
+        }
+    }
+
+    pub async fn enqueue_turn(&self, record: SessionRecord, work: SessionWork) {
+        let bridge = self.bridge.clone();
+        let session = record.clone();
+        tokio::spawn(async move {
+            let work_for_run = work.clone();
+            let session_for_run = session.clone();
+            let result = enqueue_session_turn(&session, Some(&work), &bridge, || async move {
+                run_session_harness(&session_for_run, Some(&work_for_run), None)
+                    .await
+                    .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
+                        code: 1,
+                        stop_reason: "error".into(),
+                        output: err.message,
+                        ..Default::default()
+                    })
+            })
+            .await;
+            runtime_log(format!(
+                "session {} turn done stop={} code={}",
+                session.id, result.stop_reason, result.code
+            ));
+        });
+    }
+
+    pub async fn suspend(&self, id_or_name: &str) -> Result<SessionRecord, RigError> {
+        let mut record = self
+            .resolve(id_or_name)?
+            .ok_or_else(|| RigError::new(format!("session '{id_or_name}' not found")))?;
+        if let Some(backend) = self.backends.get(record.backend.as_str()) {
+            backend.suspend(&mut record).await?;
+        }
+        self.db.upsert(&record)?;
+        Ok(record)
+    }
+
+    pub async fn resume(&self, id_or_name: &str) -> Result<SessionRecord, RigError> {
+        let mut record = self
+            .resolve(id_or_name)?
+            .ok_or_else(|| RigError::new(format!("session '{id_or_name}' not found")))?;
+        if let Some(backend) = self.backends.get(record.backend.as_str()) {
+            backend.resume(&mut record).await?;
+        }
+        self.db.upsert(&record)?;
+        Ok(record)
+    }
+
+    pub async fn stop(&self, id_or_name: &str) -> Result<SessionRecord, RigError> {
+        let mut record = self
+            .resolve(id_or_name)?
+            .ok_or_else(|| RigError::new(format!("session '{id_or_name}' not found")))?;
+        if let Some(backend) = self.backends.get(record.backend.as_str()) {
+            backend.stop(&mut record).await?;
+        } else {
+            record.status = SessionStatus::Stopped;
+        }
+        self.db.upsert(&record)?;
+        Ok(record)
+    }
+
+    pub async fn delete(&self, id_or_name: &str) -> Result<bool, RigError> {
+        let Some(mut record) = self.resolve(id_or_name)? else {
+            return Ok(false);
+        };
+        if let Some(backend) = self.backends.get(record.backend.as_str()) {
+            let _ = backend.stop(&mut record).await;
+        }
+        crate::session_logs::session_log_store().clear(&record.id);
+        self.db.delete(&record.id)
+    }
+
+    /// Resume running/idle/creating sessions on listen. Only the `nix` backend
+    /// is recoverable today (matching the TypeScript runtime).
+    pub async fn recover(self: &Arc<Self>) {
+        let records = match self.db.list() {
+            Ok(records) => records,
+            Err(_) => return,
+        };
+        for record in records {
+            if !matches!(
+                record.status,
+                SessionStatus::Creating | SessionStatus::Running | SessionStatus::Idle
+            ) {
+                continue;
+            }
+            self.recover_one(record).await;
+        }
+    }
+
+    async fn recover_one(self: &Arc<Self>, mut record: SessionRecord) {
+        if record.backend != "nix" {
+            return;
+        }
+        let Some(fs) = record.fs.clone() else {
+            return;
+        };
+        if !Path::new(&fs.home_dir).exists() {
+            // Home is gone: a `creating` session can be recreated; anything else fails.
+            if record.status == SessionStatus::Creating {
+                let Some(spec) = spec_from_record(&record) else {
+                    return;
+                };
+                let _ = std::fs::remove_dir_all(
+                    Path::new(&fs.home_dir).parent().unwrap_or(Path::new("/")),
+                );
+                self.run_create(spec).await;
+            } else {
+                record.status = SessionStatus::Failed;
+                record.error = Some("session home is missing".into());
+                let _ = self.db.upsert(&record);
+            }
+            return;
+        }
+        // Re-lift the runtime (processes + services) if the backend is there.
+        if let Some(backend) = self.backends.get("nix") {
+            let mut running = record.clone();
+            if let Err(err) = backend.resume(&mut running).await {
+                runtime_log(format!(
+                    "session {} recovery failed: {}",
+                    record.id, err.message
+                ));
+            } else {
+                let _ = self.db.upsert(&running);
+            }
+        }
+    }
+}
+
+fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
+    Some(SessionSpec {
+        id: record.id.clone(),
+        name: record.name.clone(),
+        agent: record.agent.clone(),
+        backend: record.backend.clone(),
+        work: record.work.clone(),
+        workdir: record.workdir.clone(),
+        env: record.env.clone(),
+    })
+}

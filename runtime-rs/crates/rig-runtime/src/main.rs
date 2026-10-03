@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
@@ -9,15 +11,20 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use rig_runtime_core::version::{RUNTIME_VERSION, SERVICE};
-use rig_runtime_core::{config::RuntimeConfig, session::SessionRecord, store::SessionStore};
+use rig_runtime_core::{
+    config::RuntimeConfig,
+    schemas::parse_workdir_spec,
+    session::{SessionRecord, SessionSpec, SessionStatus, SessionWork},
+    sessions::SessionRegistry,
+    version::{RUNTIME_VERSION, SERVICE},
+};
 use serde::Deserialize;
 use serde_json::json;
 
 #[derive(Clone)]
 struct AppState {
     token: Arc<String>,
-    store: SessionStore,
+    registry: Arc<SessionRegistry>,
 }
 
 #[tokio::main]
@@ -36,8 +43,9 @@ async fn main() {
     if let Err(err) = config.validate() {
         exit_with(format!("{SERVICE}: {err}"));
     }
-    let store = match SessionStore::open(&config.data_dir) {
-        Ok(store) => store,
+    let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let registry = match SessionRegistry::new(&config.data_dir, &workspace_root) {
+        Ok(registry) => registry,
         Err(err) => exit_with(format!("{SERVICE}: {err}")),
     };
     tracing::info!(
@@ -48,9 +56,13 @@ async fn main() {
         config.plain
     );
 
+    // Resume persisted sessions in the background, before serving.
+    let recover = registry.clone();
+    tokio::spawn(async move { recover.recover().await });
+
     let state = AppState {
         token: Arc::new(config.token.clone()),
-        store,
+        registry,
     };
     let app = router(state);
 
@@ -95,7 +107,7 @@ async fn serve_tls(
 
 fn exit_with(message: String) -> ! {
     eprintln!("{message}");
-    std::process::exit(1);
+    std::process::exit(1)
 }
 
 fn router(state: AppState) -> Router {
@@ -103,6 +115,12 @@ fn router(state: AppState) -> Router {
         .route("/sessions", post(create_session).get(list_sessions))
         .route("/sessions/by-name/{name}", get(get_by_name))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
+        .route("/sessions/{id}/suspend", post(suspend_session))
+        .route("/sessions/{id}/resume", post(resume_session))
+        .route("/sessions/{id}/stop", post(stop_session))
+        .route("/sessions/{id}/attach", get(attach_info))
+        .route("/sessions/{id}/shell", get(shell_info))
+        .route("/sessions/{id}/acp", post(acp_request))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
@@ -167,6 +185,9 @@ struct CreateSessionBody {
     name: Option<String>,
     agent: String,
     backend: Option<String>,
+    work: Option<SessionWork>,
+    workdir: Option<serde_json::Value>,
+    env: Option<BTreeMap<String, String>>,
 }
 
 async fn create_session(
@@ -174,44 +195,34 @@ async fn create_session(
     Json(body): Json<CreateSessionBody>,
 ) -> Response {
     let backend = body.backend.unwrap_or_else(|| "nix".to_string());
-    if backend != "nix" && backend != "firecracker" {
-        return (
-            StatusCode::BAD_REQUEST,
-            format!("unknown backend '{backend}'\n"),
-        )
-            .into_response();
-    }
-    if let Some(name) = body.name.as_deref() {
-        match state.store.get_by_name(name) {
-            Ok(Some(_)) => {
-                return (StatusCode::CONFLICT, "session name already exists\n").into_response()
-            }
-            Ok(None) => {}
-            Err(err) => return internal(err),
-        }
-    }
-    let record = SessionRecord::new(
-        uuid::Uuid::new_v4().to_string(),
-        body.name,
-        body.agent,
+    let mut spec = SessionSpec {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: body.name,
+        agent: body.agent,
         backend,
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    );
-    if let Err(err) = state.store.upsert(&record) {
-        return internal(err);
-    }
+        work: body.work,
+        workdir: body.workdir.as_ref().and_then(parse_workdir_spec),
+        env: body.env.unwrap_or_default(),
+    };
+    let record = match state.registry.begin_create(&mut spec) {
+        Ok(record) => record,
+        Err(err) => return conflict_or_internal(err),
+    };
+    let registry = state.registry.clone();
+    let create_spec = spec.clone();
+    tokio::spawn(async move { registry.run_create(create_spec).await });
     (StatusCode::CREATED, Json(record)).into_response()
 }
 
 async fn list_sessions(State(state): State<AppState>) -> Response {
-    match state.store.list() {
+    match state.registry.list() {
         Ok(sessions) => Json(json!({ "sessions": sessions })).into_response(),
         Err(err) => internal(err),
     }
 }
 
 async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.store.get(&id) {
+    match state.registry.get(&id) {
         Ok(Some(record)) => Json(record).into_response(),
         Ok(None) => not_found("session", &id),
         Err(err) => internal(err),
@@ -219,7 +230,7 @@ async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> R
 }
 
 async fn get_by_name(State(state): State<AppState>, Path(name): Path<String>) -> Response {
-    match state.store.get_by_name(&name) {
+    match state.registry.get_by_name(&name) {
         Ok(Some(record)) => Json(record).into_response(),
         Ok(None) => not_found("session", &name),
         Err(err) => internal(err),
@@ -227,15 +238,168 @@ async fn get_by_name(State(state): State<AppState>, Path(name): Path<String>) ->
 }
 
 async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.store.delete(&id) {
+    match state.registry.delete(&id).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => not_found("session", &id),
         Err(err) => internal(err),
     }
 }
 
+async fn suspend_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.registry.suspend(&id).await {
+        Ok(record) => Json(record).into_response(),
+        Err(err) => bad_request_or_not_found(err),
+    }
+}
+
+async fn resume_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.registry.resume(&id).await {
+        Ok(record) => Json(record).into_response(),
+        Err(err) => bad_request_or_not_found(err),
+    }
+}
+
+async fn stop_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.registry.stop(&id).await {
+        Ok(record) => Json(record).into_response(),
+        Err(err) => bad_request_or_not_found(err),
+    }
+}
+
+fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<String>) -> Response {
+    if !session.status.is_live() {
+        return (
+            StatusCode::CONFLICT,
+            format!("session {} is {}", session.id, session.status.as_str()),
+        )
+            .into_response();
+    }
+    Json(json!({
+        "mode": "tty",
+        "status": session.status.as_str(),
+        "sessionId": session.id,
+        "name": session.name,
+        "websocketPath": websocket_path,
+        "live": matches!(session.status, SessionStatus::Running | SessionStatus::Idle),
+        "note": note,
+    }))
+    .into_response()
+}
+
+async fn attach_info(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.registry.resolve(&id) {
+        Ok(Some(session)) => {
+            let path = format!("/v1/sessions/{}/attach/ws", session.id);
+            let has_process =
+                rig_runtime_core::session_services::session_has_agent_process(&session.id)
+                    || rig_runtime_core::session_processes::session_has_processes(&session.id);
+            let note = (!has_process).then(|| "no agent process".to_string());
+            socket_info(&session, path, note)
+        }
+        Ok(None) => not_found("session", &id),
+        Err(err) => internal(err),
+    }
+}
+
+async fn shell_info(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.registry.resolve(&id) {
+        Ok(Some(session)) => {
+            let path = format!("/v1/sessions/{}/shell/ws", session.id);
+            socket_info(&session, path, None)
+        }
+        Ok(None) => not_found("session", &id),
+        Err(err) => internal(err),
+    }
+}
+
+async fn acp_request(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<serde_json::Value>,
+) -> Response {
+    let session = match state.registry.resolve(&id) {
+        Ok(Some(session)) => session,
+        Ok(None) => return not_found("session", &id),
+        Err(err) => return internal(err),
+    };
+    if request.get("method").and_then(|m| m.as_str()) == Some("session/prompt")
+        && !matches!(session.status, SessionStatus::Running | SessionStatus::Idle)
+    {
+        return (
+            StatusCode::CONFLICT,
+            format!("session {} is {}", session.id, session.status.as_str()),
+        )
+            .into_response();
+    }
+    let bridge = state.registry.bridge().clone();
+    let registry = state.registry.clone();
+    let response = {
+        let prompt_session = session.clone();
+        rig_runtime_core::acp::handle_acp_request(
+            &bridge,
+            &session,
+            &request,
+            move |prompt, event| {
+                let registry = registry.clone();
+                let session = prompt_session.clone();
+                async move {
+                    let work = SessionWork {
+                        prompt: Some(prompt),
+                        event,
+                    };
+                    let bridge = registry.bridge().clone();
+                    rig_runtime_core::session_turn::enqueue_session_turn(
+                        &session,
+                        Some(&work),
+                        &bridge,
+                        || {
+                            let session = session.clone();
+                            let work = work.clone();
+                            async move {
+                                rig_runtime_core::harness_runner::run_session_harness(
+                                    &session,
+                                    Some(&work),
+                                    None,
+                                )
+                                .await
+                                .unwrap_or_else(|err| {
+                                    rig_runtime_core::harness_runner::HarnessRunResult {
+                                        code: 1,
+                                        stop_reason: "error".into(),
+                                        output: err.message,
+                                        ..Default::default()
+                                    }
+                                })
+                            }
+                        },
+                    )
+                    .await
+                }
+            },
+        )
+        .await
+    };
+    Json(response).into_response()
+}
+
 fn not_found(kind: &str, id: &str) -> Response {
     (StatusCode::NOT_FOUND, format!("{kind} '{id}' not found\n")).into_response()
+}
+
+fn conflict_or_internal(err: rig_core::core::error::RigError) -> Response {
+    if err.message.contains("already exists") {
+        (StatusCode::CONFLICT, format!("{}\n", err.message)).into_response()
+    } else {
+        internal(err)
+    }
+}
+
+fn bad_request_or_not_found(err: rig_core::core::error::RigError) -> Response {
+    if err.message.contains("not found") {
+        (StatusCode::NOT_FOUND, format!("{}\n", err.message)).into_response()
+    } else {
+        (StatusCode::BAD_REQUEST, format!("{}\n", err.message)).into_response()
+    }
 }
 
 fn internal(err: rig_core::core::error::RigError) -> Response {
