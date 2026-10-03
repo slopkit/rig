@@ -270,7 +270,7 @@ rig-cli-mr-artifact:
       ./dist/rig-linux-x64 version
   artifacts:
     name: "rig-linux-x64-$CI_COMMIT_SHORT_SHA"
-    expose_as: "rig-linux-x64 (static)"
+    expose_as: "rig-linux-x64 static"
     paths:
       - dist/rig-linux-x64
     expire_in: 2 weeks
