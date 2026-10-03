@@ -53,7 +53,7 @@ pub fn apply_sandbox_policy(workspace_root: &Path, backend: &str) -> AppliedSand
     let gaps = if backend == "nix" {
         vec![
             "nix backend: no host network namespace isolation in v1".to_string(),
-            "nix backend: writeAllow is enforced with landlock (fs) where available; network remains advisory".to_string(),
+            "nix backend: writeAllow is advisory — not landlock/enforced".to_string(),
         ]
     } else {
         vec!["firecracker: guest LSM/landlock + net filter apply when VMM is wired".to_string()]

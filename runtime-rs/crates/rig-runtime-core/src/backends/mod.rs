@@ -22,7 +22,9 @@ impl Capabilities {
     pub const fn nix() -> Self {
         Self {
             ram_suspend: false,
-            fs_enforce: true,
+            // bwrap is the isolation; fs-write policy is advisory until a
+            // guest-side `rig-enter` applies landlock (see follow-up spec).
+            fs_enforce: false,
             net_enforce: false,
             attach: true,
         }
