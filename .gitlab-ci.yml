@@ -262,6 +262,30 @@ rig-cli-mr-artifact:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
 
+# macOS CLI. The Apple SDK cannot be cross-built on the Linux/NixOS runners, so
+# this runs only on a runner tagged `macos` when RIG_MACOS_CI=1 is set. Without
+# that runner/variable the job is not created, so pipelines are unaffected.
+rig-cli-mr-artifact-macos:
+  stage: package
+  tags:
+    - macos
+  needs: []
+  variables:
+    RIG_RUNTIME_DOWNLOAD_URL: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${CI_COMMIT_SHA}"
+  script:
+    - rustup target add aarch64-apple-darwin x86_64-apple-darwin
+    - bash scripts/build-rig-darwin.sh aarch64-apple-darwin dist/rig-darwin-arm64
+    - bash scripts/build-rig-darwin.sh x86_64-apple-darwin dist/rig-darwin-x64
+    - ls -lh dist/rig-darwin-*
+  artifacts:
+    name: "rig-darwin-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - dist/rig-darwin-arm64
+      - dist/rig-darwin-x64
+    expire_in: 2 weeks
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $RIG_MACOS_CI == "1"
+
 # Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
 # so an MR CLI pulls the runtime built from the same commit.
 rig-runtime-mr-artifact:
