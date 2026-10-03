@@ -119,20 +119,21 @@ must_contain "$SHELL_OUT" "RIG_E2E_SHELL_OK" "shell ran inside the session"
 must_contain "$SHELL_OUT" "/home/agent/workdir" "shell cwd is /home/agent/workdir"
 
 say "web: healthz + summary page"
-HEALTH="$(curl -fsS "http://127.0.0.1:${PORT}/healthz")"
+# The local background runtime serves TLS with a self-signed cert.
+HEALTH="$(curl -fsS -k "https://127.0.0.1:${PORT}/healthz")"
 echo "$HEALTH"
 must_contain "$HEALTH" '"ok":true' "healthz ok"
 
-SUMMARY="$(curl -fsS "http://127.0.0.1:${PORT}/")"
+SUMMARY="$(curl -fsS -k "https://127.0.0.1:${PORT}/")"
 must_contain "$SUMMARY" "Sessions on this host" "summary page renders"
 
 say "web: session detail via login ticket"
-LOGIN_URL="$(printf '%s\n' "$CREATE" | grep -oE "http://[^[:space:]]*/sessions/[^[:space:]]+login=[^[:space:]]+" | head -n1 || true)"
+LOGIN_URL="$(printf '%s\n' "$CREATE" | grep -oE "https?://[^[:space:]]*/sessions/[^[:space:]]+login=[^[:space:]]+" | head -n1 || true)"
 if [ -n "$LOGIN_URL" ]; then
-  curl -fsS -c /tmp/rig-e2e-cookies -b /tmp/rig-e2e-cookies -L "$LOGIN_URL" -o /tmp/rig-e2e-detail.html
+  curl -fsS -k -c /tmp/rig-e2e-cookies -b /tmp/rig-e2e-cookies -L "$LOGIN_URL" -o /tmp/rig-e2e-detail.html
   must_contain "$(cat /tmp/rig-e2e-detail.html)" "session-chrome" "detail page renders after login"
   # Replay of the one-time ticket must be rejected.
-  code="$(curl -s -o /dev/null -w '%{http_code}' "$LOGIN_URL")"
+  code="$(curl -sk -o /dev/null -w '%{http_code}' "$LOGIN_URL")"
   [ "$code" = "401" ] || fail "replayed login ticket returned $code, want 401"
   ok "login ticket is one-time (replay 401)"
 else
