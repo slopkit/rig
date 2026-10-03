@@ -21,7 +21,17 @@
     handler = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "TypeScript handler script (runtime spawn, no model).";
+      description = "JS handler file copied to the session root (runtime spawn, no model).";
+    };
+
+    command = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default = null;
+      description = ''
+        Handler argv, run inside the session sandbox. Relative `./` paths
+        resolve against the agent home. Defaults to
+        [ "qjs" "./triggers/handlers/<name>.js" ] when `handler` is set.
+      '';
     };
 
     session = lib.mkOption {
@@ -36,10 +46,10 @@
       visible = false;
       default = true;
       apply = v:
-        if (config.prompt != null) != (config.handler != null) then
+        if (config.prompt != null) != ((config.handler != null) || (config.command != null)) then
           v
         else
-          throw "trigger: exactly one of prompt or handler must be set.";
+          throw "trigger: exactly one of prompt or handler/command must be set.";
     };
   };
 }

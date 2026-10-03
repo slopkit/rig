@@ -106,6 +106,7 @@ let
     inherit (t) provider kind;
     prompt = t.prompt;
     handler = t.handler;
+    command = t.command;
     session = t.session;
   };
 

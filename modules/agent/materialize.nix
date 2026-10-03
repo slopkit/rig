@@ -242,13 +242,17 @@ let
     triggers = map (t: {
       inherit (t) name provider kind;
       prompt = if t.prompt == null then null else "triggers/prompts/${t.name}.md";
-      handler = if t.handler == null then null else "triggers/handlers/${t.name}.ts";
+      # Handler is an argv command run inside the session sandbox (Q28(2)).
+      handler =
+        if t.command != null then t.command
+        else if t.handler != null then [ "qjs" "./triggers/handlers/${t.name}.js" ]
+        else null;
       session = t.session;
     }) agent.triggers;
   };
 
   # Prompt files are copied raw (Mustache is rendered by the runtime, not here).
-  # Handler files are copied as `.ts` even if the source was `.mjs`.
+  # Handler files are copied as `.js` (run by QuickJS per the trigger layer).
   triggerPromptCopies = lib.concatMapStrings
     (t:
       lib.optionalString (t.prompt != null) ''
@@ -262,7 +266,7 @@ let
     (t:
       lib.optionalString (t.handler != null) ''
         mkdir -p "$out/triggers/handlers"
-        cp -a "${t.handler}" "$out/triggers/handlers/${t.name}.ts"
+        cp -a "${t.handler}" "$out/triggers/handlers/${t.name}.js"
       ''
     )
     agent.triggers;

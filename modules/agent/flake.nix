@@ -443,7 +443,8 @@
               jq -e '.providers.smoke.auth.env == "SIGNING_SECRET"' "$mat/trigger-providers.json" >/dev/null
               jq -e '(.providers.smoke.auth | has("value")) | not' "$mat/trigger-providers.json" >/dev/null
               jq -e '.triggers | length == 2' "$mat/triggers.json" >/dev/null
-              test -f "$mat/$(jq -r '.triggers[] | select(.name=="eyes") | .handler' "$mat/triggers.json")"
+              jq -e '.triggers[] | select(.name=="eyes") | .handler[0] == "qjs"' "$mat/triggers.json" >/dev/null
+              test -f "$mat/triggers/handlers/eyes.js"
               prompt=$(jq -r '.triggers[] | select(.name=="mention") | .prompt' "$mat/triggers.json")
               test -f "$mat/$prompt"
               grep -q '{{payload.text}}' "$mat/$prompt"
