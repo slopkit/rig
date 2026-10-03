@@ -1,0 +1,374 @@
+//! ACP JSON-RPC bridge: records session updates, replays transcript, and
+//! serves the editor/CI JSON-RPC methods.
+//!
+//! Ported from `runtime/src/acp.ts`. The transport (HTTP POST / WebSocket) is
+//! owned by the server; this module holds the protocol logic.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+
+use crate::harness_runner::HarnessRunResult;
+use crate::session::SessionRecord;
+use crate::session_logs::{session_log_store, LogAppend, LogStream, SessionLogStore};
+use crate::session_part::session_part_from_acp;
+
+#[derive(Debug, Clone)]
+pub struct AcpUpdate {
+    pub session_id: String,
+    pub update: Value,
+    pub at: String,
+}
+
+struct Inner {
+    pending: HashMap<String, Vec<AcpUpdate>>,
+    history: HashMap<String, Vec<AcpUpdate>>,
+    subscribers: HashMap<String, broadcast::Sender<Value>>,
+    work_replayed: HashSet<String>,
+    logs: SessionLogStore,
+}
+
+#[derive(Clone)]
+pub struct AcpBridge {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl AcpBridge {
+    pub fn new(logs: SessionLogStore) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner {
+                pending: HashMap::new(),
+                history: HashMap::new(),
+                subscribers: HashMap::new(),
+                work_replayed: HashSet::new(),
+                logs,
+            })),
+        }
+    }
+
+    pub fn push_update(&self, session_id: &str, update: Value) {
+        let (sender, logs) = {
+            let mut inner = self.inner.lock().expect("acp bridge");
+            let item = AcpUpdate {
+                session_id: session_id.to_string(),
+                update: update.clone(),
+                at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            };
+            inner
+                .pending
+                .entry(session_id.to_string())
+                .or_default()
+                .push(item.clone());
+            inner
+                .history
+                .entry(session_id.to_string())
+                .or_default()
+                .push(item.clone());
+            (
+                inner.subscribers.get(session_id).cloned(),
+                inner.logs.clone(),
+            )
+        };
+        // Log outside the bridge lock.
+        let part = session_part_from_acp(&update);
+        logs.append(
+            session_id,
+            LogAppend {
+                stream: LogStream::Session,
+                channel: None,
+                category: None,
+                text: part.text,
+                at: None,
+                kind: Some(part.kind),
+                tool: part.tool,
+            },
+        );
+        if let Some(sender) = sender {
+            let _ = sender.send(update);
+        }
+    }
+
+    pub fn drain_updates(&self, session_id: &str) -> Vec<AcpUpdate> {
+        self.inner
+            .lock()
+            .expect("acp bridge")
+            .pending
+            .insert(session_id.to_string(), Vec::new())
+            .unwrap_or_default()
+    }
+
+    pub fn transcript(&self, session_id: &str) -> Vec<AcpUpdate> {
+        self.inner
+            .lock()
+            .expect("acp bridge")
+            .history
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn subscribe(&self, session_id: &str) -> broadcast::Receiver<Value> {
+        let mut inner = self.inner.lock().expect("acp bridge");
+        inner
+            .subscribers
+            .entry(session_id.to_string())
+            .or_insert_with(|| broadcast::channel(1024).0)
+            .subscribe()
+    }
+
+    pub fn mark_replayed(&self, session_id: &str) {
+        self.inner
+            .lock()
+            .expect("acp bridge")
+            .work_replayed
+            .insert(session_id.to_string());
+    }
+
+    pub fn is_replayed(&self, session_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("acp bridge")
+            .work_replayed
+            .contains(session_id)
+    }
+}
+
+static SHARED: OnceLock<AcpBridge> = OnceLock::new();
+
+pub fn acp_bridge() -> &'static AcpBridge {
+    SHARED.get_or_init(|| AcpBridge::new(session_log_store().clone()))
+}
+
+pub fn session_update_notification(session_id: &str, update: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": update},
+    })
+}
+
+/// Record a user prompt as the first update of a turn.
+pub fn begin_session_turn(bridge: &AcpBridge, session_id: &str, prompt: &str) {
+    bridge.push_update(
+        session_id,
+        json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": prompt}}),
+    );
+}
+
+/// Record the turn's result (unless updates were streamed live).
+pub fn complete_session_turn(
+    bridge: &AcpBridge,
+    session_id: &str,
+    output: &str,
+    updates: Option<&[Value]>,
+    streamed_updates: bool,
+) {
+    if !streamed_updates {
+        push_work_updates(bridge, session_id, output, updates);
+    }
+    bridge.mark_replayed(session_id);
+}
+
+fn push_work_updates(
+    bridge: &AcpBridge,
+    session_id: &str,
+    output: &str,
+    updates: Option<&[Value]>,
+) {
+    if let Some(updates) = updates {
+        if !updates.is_empty() {
+            for update in updates {
+                bridge.push_update(session_id, update.clone());
+            }
+            return;
+        }
+    }
+    bridge.push_update(
+        session_id,
+        json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": if output.is_empty() { "(empty)" } else { output }},
+        }),
+    );
+}
+
+pub fn record_session_turn(
+    bridge: &AcpBridge,
+    session_id: &str,
+    prompt: &str,
+    output: &str,
+    updates: Option<&[Value]>,
+) {
+    begin_session_turn(bridge, session_id, prompt);
+    complete_session_turn(bridge, session_id, output, updates, false);
+}
+
+fn prompt_text(params: &Value) -> Option<String> {
+    if let Some(text) = params.as_str() {
+        return Some(text.to_string());
+    }
+    let prompt = params.get("prompt")?;
+    if let Some(text) = prompt.as_str() {
+        return Some(text.to_string());
+    }
+    if let Some(items) = prompt.as_array() {
+        return Some(
+            items
+                .iter()
+                .map(|item| {
+                    item.get("text")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| item.to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(""),
+        );
+    }
+    None
+}
+
+/// Run one JSON-RPC request against a session, using `run_prompt` to drive the
+/// turn (the server wires this to the sessions registry).
+pub async fn handle_acp_request<F, Fut>(
+    bridge: &AcpBridge,
+    session: &SessionRecord,
+    request: &Value,
+    run_prompt: F,
+) -> Value
+where
+    F: FnOnce(String, Option<Value>) -> Fut,
+    Fut: std::future::Future<Output = HarnessRunResult>,
+{
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let Some(method) = request.get("method").and_then(Value::as_str) else {
+        return json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": "Invalid Request"}});
+    };
+    let params = request.get("params").cloned().unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true}
+                },
+                "agentInfo": {
+                    "name": "rig-runtime",
+                    "version": crate::version::RUNTIME_VERSION,
+                    "sessionId": session.id,
+                    "agent": session.agent,
+                    "backend": session.backend,
+                }
+            }
+        }),
+        "session/new" => {
+            replay_session_work(bridge, session);
+            let updates: Vec<Value> = bridge
+                .drain_updates(&session.id)
+                .into_iter()
+                .map(|u| u.update)
+                .collect();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"sessionId": session.id, "name": session.name, "agent": session.agent, "updates": updates}
+            })
+        }
+        "session/load" => {
+            replay_session_work(bridge, session);
+            let updates: Vec<Value> = bridge
+                .transcript(&session.id)
+                .into_iter()
+                .map(|u| u.update)
+                .collect();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"sessionId": session.id, "name": session.name, "agent": session.agent, "updates": updates}
+            })
+        }
+        "session/prompt" => {
+            let prompt = prompt_text(&params)
+                .or_else(|| session.work.as_ref().and_then(|w| w.prompt.clone()))
+                .unwrap_or_default();
+            let event = session.work.as_ref().and_then(|w| w.event.clone());
+            let result = run_prompt(prompt, event).await;
+            let updates: Vec<Value> = bridge
+                .drain_updates(&session.id)
+                .into_iter()
+                .map(|u| u.update)
+                .collect();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"stopReason": result.stop_reason, "updates": updates}
+            })
+        }
+        "session/cancel" => json!({"jsonrpc": "2.0", "id": id, "result": Value::Null}),
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": format!("Method not found: {other}")}
+        }),
+    }
+}
+
+fn replay_session_work(bridge: &AcpBridge, session: &SessionRecord) {
+    let already = bridge.is_replayed(&session.id);
+    if let Some(prompt) = session.work.as_ref().and_then(|w| w.prompt.clone()) {
+        if !already {
+            bridge.mark_replayed(&session.id);
+            bridge.push_update(
+                &session.id,
+                json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": prompt}}),
+            );
+            bridge.push_update(
+                &session.id,
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": format!(
+                        "[rig-runtime/{}] session {} ready for agent '{}'.",
+                        session.backend,
+                        session.name.clone().unwrap_or_else(|| session.id.clone()),
+                        session.agent
+                    )},
+                }),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_records_history_and_drains() {
+        let logs = SessionLogStore::new(1024);
+        let bridge = AcpBridge::new(logs.clone());
+        bridge.push_update("s1", json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}}));
+        assert_eq!(bridge.transcript("s1").len(), 1);
+        assert_eq!(bridge.drain_updates("s1").len(), 1);
+        assert_eq!(bridge.drain_updates("s1").len(), 0);
+        assert_eq!(logs.backlog("s1", Some(LogStream::Session)).len(), 1);
+    }
+
+    #[test]
+    fn prompt_text_reads_string_and_blocks() {
+        assert_eq!(
+            prompt_text(&json!({"prompt": "hi"})),
+            Some("hi".to_string())
+        );
+        assert_eq!(
+            prompt_text(&json!({"prompt": [{"text": "a"}, {"text": "b"}]})),
+            Some("ab".to_string())
+        );
+        assert_eq!(prompt_text(&json!("direct")), Some("direct".to_string()));
+    }
+}

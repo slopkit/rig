@@ -2,10 +2,12 @@
 //! and the web data the server renders. The server binary lives in
 //! `rig-runtime`.
 
+pub mod acp;
 pub mod acp_work;
 pub mod backends;
 pub mod bwrap;
 pub mod config;
+pub mod harness_runner;
 pub mod log;
 pub mod sandbox;
 pub mod schemas;
@@ -17,5 +19,6 @@ pub mod session_names;
 pub mod session_part;
 pub mod session_processes;
 pub mod session_services;
+pub mod session_turn;
 pub mod store;
 pub mod version;
