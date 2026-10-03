@@ -30,11 +30,26 @@ function sessionFor(
 }
 
 /** Subscribe to the session's raw ACP updates; returns unsubscribe. */
-export function onAcpOpen(ws: AcpWs, deps: AcpWsDeps): () => void {
+export function onAcpOpen(
+  ws: AcpWs,
+  deps: AcpWsDeps,
+  opts: { replay?: boolean } = {},
+): () => void {
   const session = sessionFor(deps.store, ws.data.params.id);
   if (!session) {
     ws.close(1008, "session gone");
     return () => {};
+  }
+  if (opts.replay) {
+    for (const item of deps.acp.transcript(session.id)) {
+      try {
+        ws.send(
+          JSON.stringify(sessionUpdateNotification(session.id, item.update)),
+        );
+      } catch {
+        return () => {};
+      }
+    }
   }
   return deps.acp.subscribe(session.id, (update) => {
     try {

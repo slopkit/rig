@@ -119,4 +119,36 @@ describe("ACP websocket handler", () => {
     await onAcpMessage(ws, { store, acp: bridge }, "not json");
     expect(JSON.parse(sent[0]!)).toMatchObject({ error: { code: -32700 } });
   });
+
+  test("onAcpOpen replays the transcript when replay is set", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    const session = await store.create({ name: "alpha", agent: "deepwriter" });
+    const bridge = createAcpBridge();
+    bridge.pushUpdate(session.id, {
+      sessionUpdate: "user_message_chunk",
+      content: { type: "text", text: "first" },
+    });
+    bridge.pushUpdate(session.id, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "second" },
+    });
+    const { ws, sent } = socket();
+    const unsub = onAcpOpen(ws, { store, acp: bridge }, { replay: true });
+    expect(sent.map((s) => JSON.parse(s).params.update.sessionUpdate)).toEqual([
+      "user_message_chunk",
+      "agent_message_chunk",
+    ]);
+    unsub();
+  });
+
+  test("onAcpOpen does not replay without the flag", async () => {
+    const store = new SessionStore({ nix: createTestNixBackend() });
+    const session = await store.create({ name: "alpha", agent: "deepwriter" });
+    const bridge = createAcpBridge();
+    bridge.pushUpdate(session.id, { sessionUpdate: "agent_message_chunk" });
+    const { ws, sent } = socket();
+    const unsub = onAcpOpen(ws, { store, acp: bridge });
+    expect(sent).toHaveLength(0);
+    unsub();
+  });
 });
