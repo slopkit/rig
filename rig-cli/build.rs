@@ -77,8 +77,15 @@ fn main() {
         .and_then(|text| json_string_field(&text, "version"))
         .unwrap_or_else(|| "unknown".to_string());
 
+    // Baked at build time so a CI/MR build of the CLI pulls the matching
+    // runtime artifact (set by the MR pipeline); empty for local builds, which
+    // fall back to the version-keyed release URL.
+    println!("cargo:rerun-if-env-changed=RIG_RUNTIME_DOWNLOAD_URL");
+    let runtime_download_url = env_nonempty("RIG_RUNTIME_DOWNLOAD_URL").unwrap_or_default();
+
     println!("cargo:rustc-env=RIG_RELEASE_VERSION={version}");
     println!("cargo:rustc-env=RIG_BUILD_DATE={date}");
     println!("cargo:rustc-env=RIG_BUILD_SHA={sha}");
     println!("cargo:rustc-env=RIG_RUNTIME_VERSION={runtime_version}");
+    println!("cargo:rustc-env=RIG_RUNTIME_DOWNLOAD_URL={runtime_download_url}");
 }

@@ -246,6 +246,9 @@ rig-cli-mr-artifact:
     - |
       set -euo pipefail
       mkdir -p dist
+      # Bake this pipeline's runtime URL so the MR CLI pulls the MR runtime.
+      export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${CI_COMMIT_SHA}"
+      echo "RIG_RUNTIME_DOWNLOAD_URL=${RIG_RUNTIME_DOWNLOAD_URL}"
       nix --extra-experimental-features 'nix-command flakes' shell \
         nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc \
         -c bash -c '
@@ -260,6 +263,40 @@ rig-cli-mr-artifact:
     expose_as: "rig-linux-x64"
     paths:
       - dist/rig-linux-x64
+    expire_in: 2 weeks
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+
+# Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
+# so an MR CLI pulls the runtime built from the same commit.
+rig-runtime-mr-artifact:
+  extends: .install_bun
+  stage: package
+  tags:
+    - nix
+  needs: []
+  script:
+    - bun install --frozen-lockfile --os '*' --cpu '*'
+    - mkdir -p dist
+    - |
+      set -euo pipefail
+      bun build --compile --outfile dist/rig-runtime-linux-x64 runtime/src/server.ts
+      for bin in dist/rig-runtime-*; do
+        sha256sum "$bin" | awk '{print $1}' > "${bin}.sha256"
+      done
+      ls -lh dist
+    - |
+      set -euo pipefail
+      base="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${CI_COMMIT_SHA}"
+      for f in dist/rig-runtime-*; do
+        curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+          --upload-file "$f" "${base}/$(basename "$f")"
+      done
+  artifacts:
+    name: "rig-runtime-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - dist/rig-runtime-*
     expire_in: 2 weeks
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"

@@ -49,7 +49,14 @@ pub fn artifact_name() -> String {
     artifact_name_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// Runtime download base baked by `build.rs` from `RIG_RUNTIME_DOWNLOAD_URL`
+/// (set by the MR pipeline). Empty for local/release builds.
+pub const BAKED_RUNTIME_DOWNLOAD_URL: &str = env!("RIG_RUNTIME_DOWNLOAD_URL");
+
 pub fn default_download_base(version: &str) -> String {
+    if !BAKED_RUNTIME_DOWNLOAD_URL.is_empty() {
+        return BAKED_RUNTIME_DOWNLOAD_URL.to_string();
+    }
     format!(
         "https://gitlab.techtailors.net/api/v4/projects/slopkit%2Frig/packages/generic/rig/{version}"
     )
