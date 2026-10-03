@@ -7,7 +7,6 @@ use crate::cli::commands::catalog::{self, ArtifactKind};
 use crate::cli::commands::inspect;
 use crate::cli::commands::new;
 use crate::cli::{completion, help};
-use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::root::resolve_root;
 use crate::core::version::{format_version, BUILD_INFO};
@@ -44,7 +43,6 @@ pub fn run() -> i32 {
         cli.global.quiet,
         cli.global.verbose,
     );
-    let invoked = argv.get(1).cloned().unwrap_or_default();
 
     match cli.command {
         None => help::print_help(None),
@@ -182,6 +180,13 @@ pub fn run() -> i32 {
             ),
         },
         Some(Command::Nuke { confirm }) => crate::cli::commands::nuke::run(&out, confirm),
+        Some(Command::Update) => match crate::cli::commands::update::run() {
+            Ok(code) => code,
+            Err(err) => {
+                out.error(&err);
+                1
+            }
+        },
         Some(Command::Card { cmd }) => match cmd {
             CardCmd::Serve { port } => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -189,11 +194,5 @@ pub fn run() -> i32 {
                 crate::cli::commands::card::run(&root, port, &out)
             }
         },
-        Some(_) => {
-            out.error(&RigError::new(format!(
-                "'rig {invoked}' is not implemented yet in the Rust CLI"
-            )));
-            1
-        }
     }
 }
