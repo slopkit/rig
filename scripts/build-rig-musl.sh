@@ -21,7 +21,11 @@ let
   overlay = import (builtins.getFlake "github:oxalica/rust-overlay");
   pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/nixos-unstable") { overlays = [ overlay ]; };
   rust = pkgs.rust-bin.stable.latest.default.override { targets = [ "x86_64-unknown-linux-musl" ]; };
-in [ rust pkgs.pkgsCross.musl64.stdenv.cc ]
+in [
+  rust
+  pkgs.stdenv.cc              # host `cc` for build scripts / proc-macros
+  pkgs.pkgsCross.musl64.stdenv.cc  # musl linker for the final target
+]
 ' -c bash -c "
   set -euo pipefail
   export CC_x86_64_unknown_linux_musl=x86_64-unknown-linux-musl-cc
