@@ -11,7 +11,7 @@ use rig_core::analytics::event::{
     SessionStartedInput, SessionSuspendedInput, SessionTurnCompletedInput, TriggerHandledInput,
 };
 use rig_core::analytics::event::{AnalyticsErrorCategory, AnalyticsEvent, AnalyticsResult};
-use rig_core::analytics::install_id::load as load_install_id;
+use rig_core::analytics::install_id::load_silent as load_install_id;
 use rig_core::analytics::lifecycle::record_operation;
 use rig_core::analytics::sanitize::{sanitize_agent_ref, sanitize_runtime_url};
 

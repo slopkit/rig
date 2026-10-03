@@ -21,6 +21,20 @@ pub fn load() -> String {
 }
 
 pub fn load_from(path: &Path) -> String {
+    load_with(path, true)
+}
+
+/// Load the install id without printing the first-run notice — the runtime
+/// server must not emit CLI telemetry prose on startup.
+pub fn load_silent() -> String {
+    load_silent_from(&install_id_path())
+}
+
+pub fn load_silent_from(path: &Path) -> String {
+    load_with(path, false)
+}
+
+fn load_with(path: &Path, print: bool) -> String {
     if let Ok(existing) = fs::read_to_string(path) {
         let existing = existing.trim();
         if !existing.is_empty() {
@@ -29,7 +43,7 @@ pub fn load_from(path: &Path) -> String {
     }
 
     let value = Uuid::new_v4().to_string();
-    if write_install_id(path, &value).is_ok() {
+    if write_install_id(path, &value).is_ok() && print {
         print_notice();
     }
     value
