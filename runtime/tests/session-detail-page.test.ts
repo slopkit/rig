@@ -75,6 +75,7 @@ describe("session detail page", () => {
     expect(html).toContain("https://ui.slopkit.dev/chat/elements.js");
     expect(html).toContain("https://ui.slopkit.dev/chat/transport.js");
     expect(html).toContain("/v1/sessions/sess-1/acp/ws?replay=1");
+    expect(html).toContain("reconnectMs");
     expect(html).not.toContain("<iframe");
   });
 

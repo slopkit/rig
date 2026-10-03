@@ -738,7 +738,7 @@ function chatScript(view: SessionDetailView): string {
   if (chat && !valid) chat.setAttribute("disabled", "");
   if (chat && valid) {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    chat.connect(webSocketSource({ url: proto + "//" + location.host + wsPath }));
+    chat.connect(webSocketSource({ url: proto + "//" + location.host + wsPath, reconnectMs: 2000 }));
     chat.addEventListener("prompt", async (ev) => {
       const text = String(ev.detail?.text ?? "").trim();
       if (!text) return;
