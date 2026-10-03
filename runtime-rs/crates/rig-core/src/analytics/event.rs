@@ -14,7 +14,7 @@ use crate::core::error::RigError;
 
 use super::sanitize::{
     sanitize_agent_ref, sanitize_backend, sanitize_command, sanitize_runtime_location,
-    sanitize_runtime_url, sanitize_version,
+    sanitize_runtime_url, sanitize_session_status, sanitize_trigger_token, sanitize_version,
 };
 
 pub const CATALOG_VERSION: &str = "1.0.0";
@@ -512,6 +512,290 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
         month as u32,
         day as u32,
     )
+}
+
+// ---- session + trigger builders (runtime) ----
+
+#[derive(Debug, Clone)]
+pub struct SessionCreatedInput {
+    pub anonymous_id: String,
+    pub agent_name: String,
+    pub agent_tag: String,
+    pub backend: String,
+    pub runtime_version: String,
+    pub result: AnalyticsResult,
+    pub error_category: AnalyticsErrorCategory,
+    pub launch_duration_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionStartedInput {
+    pub anonymous_id: String,
+    pub agent_name: String,
+    pub agent_tag: String,
+    pub backend: String,
+    pub runtime_version: String,
+    pub result: AnalyticsResult,
+    pub start_duration_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionCompletedInput {
+    pub anonymous_id: String,
+    pub agent_name: String,
+    pub agent_tag: String,
+    pub backend: String,
+    pub runtime_version: String,
+    pub runtime_location: String,
+    pub status: String,
+    pub run_duration_ms: i64,
+    pub prompt_count: i64,
+    pub response_count: i64,
+    pub prompt_to_first_response_duration_ms: i64,
+    pub response_duration_ms: i64,
+    pub idle_duration_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionTurnCompletedInput {
+    pub anonymous_id: String,
+    pub agent_name: String,
+    pub agent_tag: String,
+    pub backend: String,
+    pub result: AnalyticsResult,
+    pub prompt_count: i64,
+    pub response_count: i64,
+    pub prompt_to_first_response_duration_ms: i64,
+    pub response_duration_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionSuspendedInput {
+    pub anonymous_id: String,
+    pub agent_name: String,
+    pub agent_tag: String,
+    pub backend: String,
+    pub runtime_version: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TriggerHandledInput {
+    pub anonymous_id: String,
+    pub provider: String,
+    pub kind: String,
+    pub result: AnalyticsResult,
+    pub error_category: AnalyticsErrorCategory,
+}
+
+fn session_failure_count(status: &str) -> i64 {
+    if status == "failure" || status == "failed" {
+        1
+    } else {
+        0
+    }
+}
+
+fn agent_props(properties: &mut Map<String, Value>, name: &str, tag: &str, backend: &str) {
+    properties.insert("agentName".into(), Value::from(name));
+    properties.insert("agentTag".into(), Value::from(tag));
+    properties.insert(
+        "backend".into(),
+        Value::from(sanitize_backend(Some(backend))),
+    );
+}
+
+pub fn session_created(input: &SessionCreatedInput) -> Result<AnalyticsEvent, RigError> {
+    let (name, tag) = require_safe_agent_ref(&input.agent_name, &input.agent_tag)?;
+    let mut properties = Map::new();
+    agent_props(&mut properties, &name, &tag, &input.backend);
+    properties.insert(
+        "runtimeVersion".into(),
+        Value::from(sanitize_version(Some(&input.runtime_version))),
+    );
+    properties.insert("result".into(), Value::from(input.result.as_str()));
+    properties.insert(
+        "errorCategory".into(),
+        Value::from(input.error_category.as_str()),
+    );
+    properties.insert(
+        "launchDurationMs".into(),
+        Value::from(input.launch_duration_ms),
+    );
+    properties.insert(metric::SESSION_COUNT.into(), Value::from(1));
+    properties.insert(
+        metric::SESSION_LAUNCH_DURATION_MS.into(),
+        Value::from(input.launch_duration_ms),
+    );
+    properties.insert(
+        metric::SESSION_FAILURE_COUNT.into(),
+        Value::from(failure_count(input.result)),
+    );
+    create_event(&input.anonymous_id, "session.created", properties)
+}
+
+pub fn session_started(input: &SessionStartedInput) -> Result<AnalyticsEvent, RigError> {
+    let (name, tag) = require_safe_agent_ref(&input.agent_name, &input.agent_tag)?;
+    let mut properties = Map::new();
+    agent_props(&mut properties, &name, &tag, &input.backend);
+    properties.insert(
+        "runtimeVersion".into(),
+        Value::from(sanitize_version(Some(&input.runtime_version))),
+    );
+    properties.insert("result".into(), Value::from(input.result.as_str()));
+    properties.insert(
+        "startDurationMs".into(),
+        Value::from(input.start_duration_ms),
+    );
+    properties.insert(metric::SESSION_COUNT.into(), Value::from(1));
+    properties.insert(
+        metric::SESSION_FAILURE_COUNT.into(),
+        Value::from(failure_count(input.result)),
+    );
+    create_event(&input.anonymous_id, "session.started", properties)
+}
+
+pub fn session_completed(input: &SessionCompletedInput) -> Result<AnalyticsEvent, RigError> {
+    let (name, tag) = require_safe_agent_ref(&input.agent_name, &input.agent_tag)?;
+    let mut properties = Map::new();
+    agent_props(&mut properties, &name, &tag, &input.backend);
+    properties.insert(
+        "runtimeVersion".into(),
+        Value::from(sanitize_version(Some(&input.runtime_version))),
+    );
+    properties.insert(
+        "runtimeLocation".into(),
+        Value::from(sanitize_runtime_location(Some(&input.runtime_location))),
+    );
+    properties.insert(
+        "status".into(),
+        Value::from(sanitize_session_status(Some(&input.status))),
+    );
+    properties.insert("runDurationMs".into(), Value::from(input.run_duration_ms));
+    properties.insert("promptCount".into(), Value::from(input.prompt_count));
+    properties.insert("responseCount".into(), Value::from(input.response_count));
+    properties.insert(
+        "promptToFirstResponseDurationMs".into(),
+        Value::from(input.prompt_to_first_response_duration_ms),
+    );
+    properties.insert(
+        "responseDurationMs".into(),
+        Value::from(input.response_duration_ms),
+    );
+    properties.insert("idleDurationMs".into(), Value::from(input.idle_duration_ms));
+    properties.insert(metric::SESSION_COUNT.into(), Value::from(1));
+    properties.insert(
+        metric::SESSION_RUN_DURATION_MS.into(),
+        Value::from(input.run_duration_ms),
+    );
+    properties.insert(
+        metric::SESSION_PROMPT_COUNT.into(),
+        Value::from(input.prompt_count),
+    );
+    properties.insert(
+        metric::SESSION_RESPONSE_COUNT.into(),
+        Value::from(input.response_count),
+    );
+    properties.insert(
+        metric::SESSION_PROMPT_TO_FIRST_RESPONSE_DURATION_MS.into(),
+        Value::from(input.prompt_to_first_response_duration_ms),
+    );
+    properties.insert(
+        metric::SESSION_RESPONSE_DURATION_MS.into(),
+        Value::from(input.response_duration_ms),
+    );
+    properties.insert(
+        metric::SESSION_IDLE_DURATION_MS.into(),
+        Value::from(input.idle_duration_ms),
+    );
+    properties.insert(
+        metric::SESSION_FAILURE_COUNT.into(),
+        Value::from(session_failure_count(&input.status)),
+    );
+    create_event(&input.anonymous_id, "session.completed", properties)
+}
+
+pub fn session_turn_completed(
+    input: &SessionTurnCompletedInput,
+) -> Result<AnalyticsEvent, RigError> {
+    let (name, tag) = require_safe_agent_ref(&input.agent_name, &input.agent_tag)?;
+    let mut properties = Map::new();
+    agent_props(&mut properties, &name, &tag, &input.backend);
+    properties.insert("result".into(), Value::from(input.result.as_str()));
+    properties.insert("promptCount".into(), Value::from(input.prompt_count));
+    properties.insert("responseCount".into(), Value::from(input.response_count));
+    properties.insert(
+        "promptToFirstResponseDurationMs".into(),
+        Value::from(input.prompt_to_first_response_duration_ms),
+    );
+    properties.insert(
+        "responseDurationMs".into(),
+        Value::from(input.response_duration_ms),
+    );
+    properties.insert(metric::SESSION_TURN_COUNT.into(), Value::from(1));
+    properties.insert(
+        metric::SESSION_PROMPT_COUNT.into(),
+        Value::from(input.prompt_count),
+    );
+    properties.insert(
+        metric::SESSION_RESPONSE_COUNT.into(),
+        Value::from(input.response_count),
+    );
+    properties.insert(
+        metric::SESSION_PROMPT_TO_FIRST_RESPONSE_DURATION_MS.into(),
+        Value::from(input.prompt_to_first_response_duration_ms),
+    );
+    properties.insert(
+        metric::SESSION_RESPONSE_DURATION_MS.into(),
+        Value::from(input.response_duration_ms),
+    );
+    create_event(&input.anonymous_id, "session.turn.completed", properties)
+}
+
+pub fn session_suspended(input: &SessionSuspendedInput) -> Result<AnalyticsEvent, RigError> {
+    let (name, tag) = require_safe_agent_ref(&input.agent_name, &input.agent_tag)?;
+    let mut properties = Map::new();
+    agent_props(&mut properties, &name, &tag, &input.backend);
+    properties.insert(
+        "runtimeVersion".into(),
+        Value::from(sanitize_version(Some(&input.runtime_version))),
+    );
+    properties.insert(metric::SESSION_SUSPEND_COUNT.into(), Value::from(1));
+    create_event(&input.anonymous_id, "session.suspended", properties)
+}
+
+pub fn session_resumed(input: &SessionSuspendedInput) -> Result<AnalyticsEvent, RigError> {
+    let (name, tag) = require_safe_agent_ref(&input.agent_name, &input.agent_tag)?;
+    let mut properties = Map::new();
+    agent_props(&mut properties, &name, &tag, &input.backend);
+    properties.insert(
+        "runtimeVersion".into(),
+        Value::from(sanitize_version(Some(&input.runtime_version))),
+    );
+    properties.insert(metric::SESSION_RESUME_COUNT.into(), Value::from(1));
+    create_event(&input.anonymous_id, "session.resumed", properties)
+}
+
+pub fn trigger_handled(input: &TriggerHandledInput) -> Result<AnalyticsEvent, RigError> {
+    let mut properties = Map::new();
+    properties.insert(
+        "provider".into(),
+        Value::from(sanitize_trigger_token(Some(&input.provider))),
+    );
+    properties.insert(
+        "kind".into(),
+        Value::from(sanitize_trigger_token(Some(&input.kind))),
+    );
+    properties.insert("result".into(), Value::from(input.result.as_str()));
+    properties.insert(
+        "errorCategory".into(),
+        Value::from(input.error_category.as_str()),
+    );
+    properties.insert(metric::TRIGGER_COUNT.into(), Value::from(1));
+    properties.insert(
+        metric::TRIGGER_FAILURE_COUNT.into(),
+        Value::from(failure_count(input.result)),
+    );
+    create_event(&input.anonymous_id, "trigger.handled", properties)
 }
 
 #[cfg(test)]

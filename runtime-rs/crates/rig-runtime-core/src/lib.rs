@@ -4,6 +4,7 @@
 
 pub mod acp;
 pub mod acp_work;
+pub mod analytics;
 pub mod backends;
 pub mod bwrap;
 pub mod config;

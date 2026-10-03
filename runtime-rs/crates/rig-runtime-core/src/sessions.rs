@@ -132,6 +132,7 @@ impl SessionRegistry {
         record.workdir = spec.workdir.clone();
         record.env = spec.env.clone();
         self.db.upsert(&record)?;
+        crate::analytics::begin_session(&record);
         Ok(record)
     }
 
@@ -168,6 +169,7 @@ impl SessionRegistry {
                     "session {label} created status={}",
                     record.status.as_str()
                 ));
+                crate::analytics::settle_session(&record);
                 if let Some(work) = record.work.clone().filter(|w| w.prompt.is_some()) {
                     self.enqueue_turn(record.clone(), work).await;
                 }
@@ -175,7 +177,9 @@ impl SessionRegistry {
             }
             Err(err) => {
                 runtime_log(format!("session {label} create failed: {}", err.message));
-                self.fail_create(&spec.id, err.message)
+                let failed = self.fail_create(&spec.id, err.message);
+                crate::analytics::settle_session(&failed);
+                failed
             }
         }
     }
@@ -226,6 +230,7 @@ impl SessionRegistry {
         tokio::spawn(async move {
             let work_for_run = work.clone();
             let session_for_run = session.clone();
+            let started = std::time::Instant::now();
             let result = enqueue_session_turn(&session, Some(&work), &bridge, || async move {
                 run_session_harness(&session_for_run, Some(&work_for_run), None)
                     .await
@@ -237,6 +242,21 @@ impl SessionRegistry {
                     })
             })
             .await;
+            let duration_ms = started.elapsed().as_millis() as i64;
+            crate::analytics::record_turn(
+                &session,
+                crate::analytics::TurnStats {
+                    prompt_count: work.prompt.is_some() as i64,
+                    response_count: (!result.output.is_empty() || result.updates.is_some()) as i64,
+                    prompt_to_first_response_duration_ms: duration_ms.max(1),
+                    response_duration_ms: duration_ms.max(1),
+                    result: if result.stop_reason == "error" {
+                        rig_core::analytics::event::AnalyticsResult::Failure
+                    } else {
+                        rig_core::analytics::event::AnalyticsResult::Success
+                    },
+                },
+            );
             runtime_log(format!(
                 "session {} turn done stop={} code={}",
                 session.id, result.stop_reason, result.code
@@ -252,6 +272,7 @@ impl SessionRegistry {
             backend.suspend(&mut record).await?;
         }
         self.db.upsert(&record)?;
+        crate::analytics::suspend_session(&record);
         Ok(record)
     }
 
@@ -263,6 +284,7 @@ impl SessionRegistry {
             backend.resume(&mut record).await?;
         }
         self.db.upsert(&record)?;
+        crate::analytics::resume_session(&record);
         Ok(record)
     }
 
@@ -276,6 +298,7 @@ impl SessionRegistry {
             record.status = SessionStatus::Stopped;
         }
         self.db.upsert(&record)?;
+        crate::analytics::complete_session(&record);
         Ok(record)
     }
 
@@ -286,6 +309,7 @@ impl SessionRegistry {
         if let Some(backend) = self.backends.get(record.backend.as_str()) {
             let _ = backend.stop(&mut record).await;
         }
+        crate::analytics::complete_session(&record);
         crate::session_logs::session_log_store().clear(&record.id);
         self.db.delete(&record.id)
     }

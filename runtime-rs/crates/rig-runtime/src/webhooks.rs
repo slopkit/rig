@@ -188,6 +188,7 @@ pub async fn webhook(
     })
     .await;
 
+    let trigger_kind = matched_names.first().cloned().unwrap_or_default();
     let delivery = deliver_trigger_prompts(
         &state.registry,
         DeliverPromptsArgs {
@@ -204,8 +205,20 @@ pub async fn webhook(
     .await;
 
     if delivery.status == 409 {
+        rig_runtime_core::analytics::record_trigger(
+            &provider.id,
+            &trigger_kind,
+            rig_core::analytics::event::AnalyticsResult::Failure,
+            rig_core::analytics::event::AnalyticsErrorCategory::Internal,
+        );
         return (StatusCode::CONFLICT, "session is not running\n").into_response();
     }
+    rig_runtime_core::analytics::record_trigger(
+        &provider.id,
+        &trigger_kind,
+        rig_core::analytics::event::AnalyticsResult::Success,
+        rig_core::analytics::event::AnalyticsErrorCategory::None,
+    );
     axum::Json(json!({"ok": true, "session": delivery.session.and_then(|s| s.name)}))
         .into_response()
 }
