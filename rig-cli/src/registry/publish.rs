@@ -1410,7 +1410,7 @@ fn publish_layer_image(
     name: &str,
     tag: &str,
     tags: &[String],
-    catalog: &mut RepoCatalog,
+    catalog: &RepoCatalog,
     system: NixSystem,
 ) -> Result<PublishedLayer, RigError> {
     log(&format!("layer {name}: evaluating"));
@@ -1537,7 +1537,6 @@ fn publish_layer_image(
         card = Some(stamped);
     }
     let card = card.expect("at least one tag");
-    upsert_catalog_entry(catalog, catalog_entry_from_card(&card));
     let first_tag = tags
         .first()
         .cloned()
@@ -1604,10 +1603,11 @@ fn publish_image_with_client(
             &reference.name,
             &reference.tag,
             &tags_to_write,
-            &mut catalog,
+            &catalog,
             system,
         )?;
         if !published.unchanged {
+            upsert_catalog_entry(&mut catalog, catalog_entry_from_card(&published.card));
             log("writing catalog");
             write_repo_home(client, root, &catalog)?;
         }
@@ -1631,36 +1631,73 @@ fn publish_image_with_client(
         }
     }
 
-    let mut layer_results: Vec<PublishedLayer> = Vec::new();
-    for name in &layer_names {
-        layer_results.push(publish_layer_image(
-            root,
-            client,
-            &reference.repo,
-            name,
-            &reference.tag,
-            &tags_to_write,
-            &mut catalog,
-            system,
-        )?);
+    // One thread per layer; join in compose order so `layersPublished` and the
+    // catalog upsert order stay deterministic. The catalog is read-only while
+    // the threads run and is updated sequentially afterwards.
+    let catalog_ref = &catalog;
+    let tags_ref = &tags_to_write;
+    let layer_results: Vec<PublishedLayer> = std::thread::scope(|scope| {
+        let handles: Vec<_> = layer_names
+            .iter()
+            .map(|name| {
+                scope.spawn(move || {
+                    publish_layer_image(
+                        root,
+                        client,
+                        &reference.repo,
+                        name,
+                        &reference.tag,
+                        tags_ref,
+                        catalog_ref,
+                        system,
+                    )
+                })
+            })
+            .collect();
+        let mut results: Vec<PublishedLayer> = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let published = handle.join().expect("layer publish thread panicked")?;
+            results.push(published);
+        }
+        Ok::<Vec<PublishedLayer>, RigError>(results)
+    })?;
+    for published in layer_results
+        .iter()
+        .filter(|published| !published.unchanged)
+    {
+        upsert_catalog_entry(&mut catalog, catalog_entry_from_card(&published.card));
     }
 
-    let store_path = build_out_path(
-        root,
-        &flake_installable(
-            root.to_string_lossy().as_ref(),
-            &format!("agents-{}-root", reference.name),
-            system,
-        ),
-    )?;
-    let materialize_path = build_out_path(
-        root,
-        &flake_installable(
-            root.to_string_lossy().as_ref(),
-            &format!("agents-{}", reference.name),
-            system,
-        ),
-    )?;
+    // Root and materialize are independent flake outputs: build both at once.
+    let (store_path, materialize_path) = std::thread::scope(|scope| {
+        let root_handle = scope.spawn(move || {
+            build_out_path(
+                root,
+                &flake_installable(
+                    root.to_string_lossy().as_ref(),
+                    &format!("agents-{}-root", reference.name),
+                    system,
+                ),
+            )
+        });
+        let home_handle = scope.spawn(move || {
+            build_out_path(
+                root,
+                &flake_installable(
+                    root.to_string_lossy().as_ref(),
+                    &format!("agents-{}", reference.name),
+                    system,
+                ),
+            )
+        });
+        let store_path = root_handle
+            .join()
+            .expect("agent root build thread panicked")?;
+        let materialize_path = home_handle
+            .join()
+            .expect("agent materialize build thread panicked")?;
+        Ok::<(String, String), RigError>((store_path, materialize_path))
+    })?;
 
     let latest_ref = ImageRef {
         tag: "latest".to_string(),
