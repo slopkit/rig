@@ -137,9 +137,11 @@ describe("runtime summary page", () => {
     expect(html).toContain('data-tab="process"');
     expect(html).toContain("/v1/sessions/");
     expect(html).toContain("/logs/ws");
-    expect(html).toMatch(/<iframe[^>]+src="\/transcript\?/);
+    expect(html).toContain("<slopkit-chat");
+    expect(html).not.toContain("<iframe");
     expect(html).toContain('id="pane-session"');
     expect(html).toContain("<pre id=\"pane-process\"");
+    expect(html).toContain("/transcript?");
   });
 
   test("GET /sessions/:name process stream sends application pings", async () => {
@@ -581,7 +583,7 @@ describe("runtime summary page", () => {
     expect(body).not.toContain('"id"');
   });
 
-  test("GET /sessions/:name has a form to send a custom prompt", async () => {
+  test("GET /sessions/:name forwards composer events to the prompt endpoint", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
     const html = await (
@@ -589,24 +591,27 @@ describe("runtime summary page", () => {
         new Request("http://runtime.test/sessions/deepwriter-alpha"),
       )
     ).text();
-    expect(html).toContain('action="/sessions/deepwriter-alpha/prompt"');
-    expect(html).toContain('name="prompt"');
-    expect(html).toContain("<textarea");
+    expect(html).toContain('"/sessions/deepwriter-alpha/prompt"');
+    expect(html).toContain('addEventListener("prompt"');
   });
 
-  test("GET /sessions/:name enables Send when the cookie token is valid", async () => {
+  test("GET /sessions/:name connects the chat element only with a cookie token", async () => {
     const store = new SessionStore({ nix: createTestNixBackend() });
     await store.create({ name: "deepwriter-alpha", agent: "deepwriter" });
-    const html = await (
+    const anonymous = await (
+      await appWithStore(store).handle(
+        new Request("http://runtime.test/sessions/deepwriter-alpha"),
+      )
+    ).text();
+    expect(anonymous).toContain("const valid = false;");
+    const authed = await (
       await appWithStore(store).handle(
         new Request("http://runtime.test/sessions/deepwriter-alpha", {
           headers: { cookie: "rig-runtime-token=secret-token" },
         }),
       )
     ).text();
-    expect(html).toContain('action="/sessions/deepwriter-alpha/prompt"');
-    expect(html).toContain('class="prompt-btn">Send');
-    expect(html).not.toContain('class="prompt-btn" disabled');
+    expect(authed).toContain("const valid = true;");
   });
 
   test("POST /sessions/:name/prompt without a token is unauthorized", async () => {

@@ -472,6 +472,7 @@ iframe.log-pane {
   padding: 0;
   background: #0e1016;
 }
+.session-stage > slopkit-chat.log-pane { min-height: 0; height: 100%; }
 .log-line-err { color: #fca5a5; }
 .stream-status {
   margin: 0;
@@ -736,22 +737,6 @@ function stopForm(session: SessionSummaryView): string {
     </form>`;
 }
 
-function promptBar(view: SessionDetailView): string {
-  const disabled = view.canPrompt ? "" : " disabled";
-  const hint = view.canPrompt
-    ? ""
-    : `<p class="prompt-hint">Save an API token in Settings to send a prompt.</p>`;
-  return `<div class="prompt-bar">
-    <form class="prompt-form" method="post" action="/sessions/${encodeURIComponent(view.name)}/prompt">
-      <label for="session-prompt">Prompt
-        <textarea id="session-prompt" name="prompt" rows="2" placeholder="Send a message to this agent"${disabled}></textarea>
-      </label>
-      <button type="submit" class="prompt-btn"${disabled}>Send</button>
-    </form>
-    ${hint}
-  </div>`;
-}
-
 export type SessionDetailView = {
   name: string;
   id: string;
@@ -766,7 +751,7 @@ export type SessionDetailView = {
   canPrompt?: boolean;
 };
 
-function transcriptIframeSrc(view: SessionDetailView): string {
+function transcriptFallbackHref(view: SessionDetailView): string {
   const qs = new URLSearchParams({
     ws: view.logsWsPath,
     status: view.status,
@@ -775,6 +760,40 @@ function transcriptIframeSrc(view: SessionDetailView): string {
   });
   if (view.progress) qs.set("progress", view.progress);
   return `/transcript?${qs.toString()}`;
+}
+
+function chatScript(view: SessionDetailView): string {
+  return `<script type="module" id="chat-script">
+  import "https://ui.slopkit.dev/chat/elements.js";
+  import { webSocketSource } from "https://ui.slopkit.dev/chat/transport.js";
+  const chat = document.getElementById("pane-session");
+  const wsPath = ${JSON.stringify(`/v1/sessions/${encodeURIComponent(view.id)}/acp/ws?replay=1`)};
+  const promptUrl = ${JSON.stringify(`/sessions/${encodeURIComponent(view.name)}/prompt`)};
+  const stopUrl = ${JSON.stringify(`/sessions/${encodeURIComponent(view.name)}/stop`)};
+  const valid = ${JSON.stringify(view.tokenState === "valid")};
+  if (chat && valid) {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    chat.connect(webSocketSource({ url: proto + "//" + location.host + wsPath }));
+    chat.addEventListener("prompt", async (ev) => {
+      const text = String(ev.detail?.text ?? "").trim();
+      if (!text) return;
+      await fetch(promptUrl, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+        body: new URLSearchParams({ prompt: text }),
+      });
+    });
+    chat.addEventListener("stop", () => {
+      void fetch(stopUrl, { method: "POST" });
+    });
+    chat.addEventListener("status", (ev) => {
+      const el = document.getElementById("stream-status");
+      if (!el) return;
+      const map = { connecting: "Connecting…", open: "Streaming live.", closed: "Disconnected", error: "Stream error — check API token in Settings." };
+      el.textContent = map[ev.detail?.status] ?? "";
+    });
+  }
+</script>`;
 }
 
 function pageScripts(extra = ""): string {
@@ -949,30 +968,6 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
       };
     }
     ${view.tokenState === "valid" ? "connect();" : ""}
-    const promptForm = document.querySelector(".prompt-form");
-    promptForm?.addEventListener("submit", async (evt) => {
-      evt.preventDefault();
-      const textarea = promptForm.querySelector("textarea");
-      const prompt = (textarea && "value" in textarea ? String(textarea.value) : "").trim();
-      if (!prompt) return;
-      const action = promptForm.getAttribute("action");
-      if (!action) return;
-      const submit = promptForm.querySelector("button[type=submit]");
-      if (submit) submit.disabled = true;
-      try {
-        const res = await fetch(action, {
-          method: "POST",
-          headers: {
-            accept: "application/json",
-            "content-type": "application/x-www-form-urlencoded",
-          },
-          body: new URLSearchParams({ prompt }),
-        });
-        if (res.ok && textarea) textarea.value = "";
-      } finally {
-        if (submit) submit.disabled = false;
-      }
-    });
   `;
   return `${documentHead({
     title: `${view.name} — SlopKit Rig`,
@@ -996,6 +991,7 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
         <button type="button" class="tab-btn" role="tab" data-tab="session" aria-selected="true">Session</button>
         <button type="button" class="tab-btn" role="tab" data-tab="process" aria-selected="false">Process</button>
       </div>
+      <a class="plain-transcript" href="${escapeHtml(transcriptFallbackHref(view))}">Plain transcript</a>
       <p class="stream-status" id="stream-status">${escapeHtml(authHint)}</p>
     </div>
   </div>
@@ -1006,19 +1002,17 @@ export function renderSessionDetailPage(view: SessionDetailView): string {
     ).join("\n    ")}
   </div>
   <div class="session-stage">
-    <iframe
+    <slopkit-chat
       id="pane-session"
       class="log-pane active"
       role="tabpanel"
       data-stream="session"
-      title="Session"
-      src="${escapeHtml(transcriptIframeSrc(view))}"
-    ></iframe>
+    ></slopkit-chat>
     <pre id="pane-process" class="log-pane" role="tabpanel" data-stream="process"></pre>
   </div>
-  ${promptBar(view)}
   ${settingsPanel(view.tokenState)}
   ${pageScripts(extra)}
+  ${chatScript(view)}
 </body>
 </html>
 `;

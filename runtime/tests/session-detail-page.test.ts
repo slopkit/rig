@@ -68,28 +68,27 @@ describe("session detail page", () => {
     );
   });
 
-  test("transcript iframe names the parent token state", () => {
-    expect(detailPage("running")).toContain("token=missing");
-    const html = renderSessionDetailPage({
-      name: "warming-up",
-      id: "sess-1",
-      status: "running",
-      agent: "deepwriter",
-      avatarSrc: "/avatars/deepwriter.svg",
-      imageHtml: "deepwriter",
-      uptime: "1s",
-      logsWsPath: "/v1/sessions/sess-1/logs/ws",
-      tokenState: "valid",
-    });
-    expect(html).toContain("token=valid");
+  test("session pane is a slopkit-chat element wired to the ACP socket", () => {
+    const html = detailPage("running");
+    expect(html).toContain("<slopkit-chat");
+    expect(html).toContain('id="pane-session"');
+    expect(html).toContain("https://ui.slopkit.dev/chat/elements.js");
+    expect(html).toContain("https://ui.slopkit.dev/chat/transport.js");
+    expect(html).toContain("/v1/sessions/sess-1/acp/ws?replay=1");
+    expect(html).not.toContain("<iframe");
   });
 
-  test("running session keeps a prompt bar that cannot shrink off the viewport", () => {
+  test("the chat composer events forward to the prompt and stop endpoints", () => {
     const html = detailPage("running");
-    expect(html).toContain('action="/sessions/warming-up/prompt"');
-    expect(html).toContain('name="prompt"');
-    expect(html).toMatch(/\.prompt-bar\s*\{[^}]*flex-shrink:\s*0/);
-    expect(html).toContain('accept: "application/json"');
-    expect(html).toContain("evt.preventDefault()");
+    expect(html).toContain('"/sessions/warming-up/prompt"');
+    expect(html).toContain('"/sessions/warming-up/stop"');
+    expect(html).toContain('addEventListener("prompt"');
+    expect(html).toContain('addEventListener("stop"');
+    expect(html).not.toContain('class="prompt-form"');
+  });
+
+  test("a plain transcript fallback link keeps the token state", () => {
+    expect(detailPage("running")).toContain("/transcript?");
+    expect(detailPage("running")).toContain("token=missing");
   });
 });
