@@ -236,10 +236,7 @@ impl CatalogFetch for S3CatalogFetch<'_> {
 }
 
 async fn fetch_public_text(url: &str) -> Result<Option<String>, RigError> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|e| RigError::new(format!("cannot build HTTP client: {e}")))?;
+    let client = crate::core::http::redirecting_client(std::time::Duration::from_secs(30))?;
     let response = client
         .get(url)
         .send()

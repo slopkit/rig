@@ -211,7 +211,9 @@ pub fn normalize_lexical(path: &Path) -> PathBuf {
             Component::RootDir => out.push(component.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
+                // Clamp at the filesystem root (`/a/..` → `/`), but keep a
+                // leading `..` for a relative path, matching `path.resolve`.
+                if !out.pop() && !out.has_root() {
                     out.push("..");
                 }
             }
@@ -338,6 +340,12 @@ mod tests {
             PathBuf::from("/a/b")
         );
         assert_eq!(normalize_lexical(Path::new("../x")), PathBuf::from("../x"));
+        // `..` never escapes the filesystem root.
+        assert_eq!(normalize_lexical(Path::new("/..")), PathBuf::from("/"));
+        assert_eq!(
+            normalize_lexical(Path::new("/a/b/../../..")),
+            PathBuf::from("/")
+        );
     }
 
     #[test]

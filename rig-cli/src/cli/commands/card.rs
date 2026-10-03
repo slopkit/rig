@@ -245,6 +245,9 @@ pub fn serve_listener(listener: TcpListener, out_dir: &Path) -> Result<(), RigEr
 }
 
 fn handle_connection(mut stream: TcpStream, out_dir: &Path) -> std::io::Result<()> {
+    // A stalled client must not hold its thread forever; the preview server is
+    // loopback-only and local requests are immediate.
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;

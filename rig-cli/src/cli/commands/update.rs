@@ -57,11 +57,7 @@ where
 }
 
 fn http_fetch(url: &str) -> Result<Fetched, RigError> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .map_err(|e| RigError::new(format!("rig: cannot build HTTP client: {e}")))?;
+    let client = crate::core::http::redirecting_client(std::time::Duration::from_secs(30))?;
     crate::core::async_rt::block_on(async {
         let response = client
             .get(url)

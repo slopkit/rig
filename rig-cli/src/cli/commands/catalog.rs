@@ -116,6 +116,16 @@ fn pulled_layer_json(layer: &LocalLayer) -> Value {
     })
 }
 
+/// Serialize a slice of catalog entries, surfacing the first failure instead of
+/// panicking in the render path.
+fn serialize_all<T: serde::Serialize>(items: &[T]) -> Result<Vec<Value>, RigError> {
+    items
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| RigError::new(format!("cannot encode catalog: {e}")))
+}
+
 /// Run `rig layer list` / `rig agent list`. `catalog` and `pulled` are the
 /// `--catalog` / `--pulled` flags; they conflict, so at most one is true.
 pub fn dispatch(kind: ArtifactKind, catalog: bool, pulled: bool, out: &Output) -> i32 {
@@ -135,10 +145,13 @@ pub fn dispatch(kind: ArtifactKind, catalog: bool, pulled: bool, out: &Output) -
                 ArtifactKind::Layer => match list_layers(&root) {
                     Ok(layers) => {
                         catalog_text = format_catalog_layers(&layers);
-                        catalog_json = layers
-                            .iter()
-                            .map(|l| serde_json::to_value(l).unwrap())
-                            .collect();
+                        catalog_json = match serialize_all(&layers) {
+                            Ok(json) => json,
+                            Err(err) => {
+                                out.error(&err);
+                                return 1;
+                            }
+                        };
                     }
                     Err(err) => {
                         out.error(&err);
@@ -148,10 +161,13 @@ pub fn dispatch(kind: ArtifactKind, catalog: bool, pulled: bool, out: &Output) -
                 ArtifactKind::Agent => match list_agents(&root) {
                     Ok(agents) => {
                         catalog_text = format_catalog_agents(&agents);
-                        catalog_json = agents
-                            .iter()
-                            .map(|a| serde_json::to_value(a).unwrap())
-                            .collect();
+                        catalog_json = match serialize_all(&agents) {
+                            Ok(json) => json,
+                            Err(err) => {
+                                out.error(&err);
+                                return 1;
+                            }
+                        };
                     }
                     Err(err) => {
                         out.error(&err);

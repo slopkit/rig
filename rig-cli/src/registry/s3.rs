@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
@@ -241,9 +241,7 @@ impl S3Client {
         region: impl Into<String>,
         endpoint: Option<String>,
     ) -> Result<Self, RigError> {
-        let http = reqwest::Client::builder()
-            .build()
-            .map_err(|e| RigError::new(format!("cannot build S3 HTTP client: {e}")))?;
+        let http = crate::core::http::client(Duration::from_secs(60))?;
         Ok(Self {
             http,
             creds,
