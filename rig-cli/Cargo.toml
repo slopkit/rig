@@ -30,6 +30,7 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["c
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 signal-hook = "0.3"
+flate2 = "1"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 secretspec = { version = "0.21", default-features = false, features = ["keyring"] }
