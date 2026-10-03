@@ -1,5 +1,19 @@
 //! URL helpers shared by the CLI and the runtime client.
 
+/// True when a URL points at loopback (`localhost`, `127.0.0.0/8`, `::1`) or
+/// cannot be parsed (matching the TypeScript fallback).
+pub fn is_local_url(url: &str) -> bool {
+    match url::Url::parse(url) {
+        Ok(parsed) => match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => true,
+        },
+        Err(_) => true,
+    }
+}
+
 /// Percent-encode one URL path segment exactly like JavaScript's
 /// `encodeURIComponent`: a space becomes `%20` (not `+`) and the unreserved
 /// plus sub-delimiter set `-_.!~*'()` stays literal. UTF-8 bytes not in that

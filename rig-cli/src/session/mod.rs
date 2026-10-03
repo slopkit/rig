@@ -1,6 +1,4 @@
 //! Session agent resolution and pre-create secret checks.
 
-pub mod agent;
-pub mod secrets;
-pub mod secrets_s3;
-pub mod secretspec_util;
+#[allow(unused_imports)]
+pub use rig_core::session::{agent, secrets, secrets_s3, secretspec_util};

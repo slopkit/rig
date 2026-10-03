@@ -1,0 +1,32 @@
+[package]
+name = "rig-core"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+rnix = "0.14"
+rowan = "0.16"
+toml = "0.8"
+flate2 = "1"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# `keyring` pulls `security-framework`, which needs the macOS SDK to link. Keep
+# it on other platforms; macOS builds (including the SDK-less zig cross build)
+# use only the dotenv/env providers.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+secretspec = { version = "0.21", default-features = false, features = ["keyring"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+secretspec = { version = "0.21", default-features = false }

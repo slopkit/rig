@@ -1,13 +1,9 @@
-pub mod async_rt;
-pub mod atomic;
-pub mod card;
-pub mod env;
-pub mod error;
-pub mod http;
-pub mod image_ref;
-pub mod nix_system;
+//! Shared modules live in `rig_core::core`; CLI-only modules stay here.
+
+pub use rig_core::core::{
+    async_rt, atomic, card, env, error, http, image_ref, nix_system, paths, url,
+};
+
 pub mod output;
-pub mod paths;
 pub mod root;
-pub mod url;
 pub mod version;

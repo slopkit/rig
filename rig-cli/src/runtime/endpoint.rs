@@ -1,5 +1,6 @@
 use crate::core::env::env_first;
 use crate::core::paths::Paths;
+pub use crate::core::url::is_local_url;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeEndpoint {
@@ -15,19 +16,6 @@ pub struct ResolveInputs {
     pub insecure_env: Option<String>,
     pub saved: Option<(String, String)>, // (url, token) from the current book entry
     pub connect: Option<(String, String, Option<bool>)>, // (url, token, insecure)
-}
-
-pub fn is_local_url(url: &str) -> bool {
-    match url::Url::parse(url) {
-        Ok(parsed) => match parsed.host() {
-            Some(url::Host::Domain(domain)) => domain == "localhost",
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => true,
-        },
-        // Match the TypeScript fallback: an unparseable URL is treated as local.
-        Err(_) => true,
-    }
 }
 
 fn resolution(inputs: &ResolveInputs, default_url: &str) -> RuntimeEndpoint {

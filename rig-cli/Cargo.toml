@@ -10,6 +10,7 @@ name = "rig"
 path = "src/main.rs"
 
 [dependencies]
+rig-core = { path = "../runtime-rs/crates/rig-core" }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 serde = { version = "1", features = ["derive"] }

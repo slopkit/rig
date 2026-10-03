@@ -116,7 +116,7 @@ pub fn sanitize_runtime_url(url: Option<&str>) -> Option<&'static str> {
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return None;
     }
-    Some(if crate::runtime::endpoint::is_local_url(parsed.as_str()) {
+    Some(if crate::core::url::is_local_url(parsed.as_str()) {
         "local"
     } else {
         "remote"

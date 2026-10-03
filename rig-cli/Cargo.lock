@@ -3190,6 +3190,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "rig-core",
  "rnix",
  "rowan",
  "rusqlite",
@@ -3201,6 +3202,28 @@ dependencies = [
  "signal-hook 0.3.18",
  "tokio",
  "tokio-tungstenite",
+ "toml 0.8.23",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "rig-core"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "hex",
+ "hmac 0.12.1",
+ "regex",
+ "reqwest",
+ "rnix",
+ "rowan",
+ "rusqlite",
+ "secretspec",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
  "toml 0.8.23",
  "url",
  "uuid",
