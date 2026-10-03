@@ -3212,11 +3212,16 @@ dependencies = [
 name = "rig-runtime-core"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
  "chrono",
+ "hmac 0.12.1",
+ "libc",
+ "regex",
  "rig-core",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "uuid",

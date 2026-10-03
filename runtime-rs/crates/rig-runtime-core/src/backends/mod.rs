@@ -1,0 +1,66 @@
+//! Pluggable execution backends.
+
+use async_trait::async_trait;
+use rig_core::core::error::RigError;
+
+use crate::session::{SessionRecord, SessionSpec};
+
+pub mod firecracker;
+
+/// What a backend can actually do, surfaced on the API so callers know the
+/// limits (e.g. `nix` cannot RAM-suspend, `firecracker` is a stub today).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub ram_suspend: bool,
+    pub fs_enforce: bool,
+    pub net_enforce: bool,
+    pub attach: bool,
+}
+
+impl Capabilities {
+    pub const fn nix() -> Self {
+        Self {
+            ram_suspend: false,
+            fs_enforce: true,
+            net_enforce: false,
+            attach: true,
+        }
+    }
+
+    pub const fn firecracker() -> Self {
+        Self {
+            ram_suspend: false,
+            fs_enforce: false,
+            net_enforce: false,
+            attach: false,
+        }
+    }
+}
+
+#[async_trait]
+pub trait Backend: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn capabilities(&self) -> Capabilities;
+
+    /// Create and start a session. May start processes but does not run initial
+    /// work — the registry enqueues that after persisting the record.
+    async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError>;
+
+    async fn suspend(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
+        Err(RigError::new(format!(
+            "backend '{}' cannot suspend",
+            self.id()
+        )))
+    }
+
+    async fn resume(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
+        Err(RigError::new(format!(
+            "backend '{}' cannot resume",
+            self.id()
+        )))
+    }
+
+    async fn stop(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
+        Ok(())
+    }
+}

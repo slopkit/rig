@@ -1,0 +1,222 @@
+//! Map an ACP session update onto a Session-tab part (text + optional tool).
+//! Ported from `runtime/src/session-part.ts`.
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionPartKind {
+    User,
+    Assistant,
+    Thought,
+    Tool,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ToolState {
+    InputStreaming,
+    InputAvailable,
+    ApprovalRequested,
+    ApprovalResponded,
+    OutputAvailable,
+    OutputError,
+    OutputDenied,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionToolPart {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub state: ToolState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionPart {
+    pub kind: SessionPartKind,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<SessionToolPart>,
+}
+
+fn content_text(rec: &Value) -> Option<String> {
+    rec.get("content")
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn as_str_field(rec: &Value, key: &str) -> Option<String> {
+    rec.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+fn tool_output(update: &Value) -> Option<Value> {
+    let content = update.get("content");
+    if let Some(text) = content.and_then(Value::as_str) {
+        return Some(Value::String(text.to_string()));
+    }
+    if let Some(items) = content.and_then(Value::as_array) {
+        let mut texts = Vec::new();
+        for item in items {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                texts.push(text.to_string());
+            }
+            if let Some(text) = item
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+            {
+                texts.push(text.to_string());
+            }
+        }
+        if !texts.is_empty() {
+            return Some(Value::String(texts.join("\n")));
+        }
+    }
+    update
+        .get("output")
+        .or_else(|| update.get("result"))
+        .cloned()
+}
+
+fn tool_state(status: Option<&str>) -> ToolState {
+    match status {
+        Some("pending") => ToolState::InputStreaming,
+        Some("in_progress") | Some("in-progress") => ToolState::InputAvailable,
+        Some("completed") => ToolState::OutputAvailable,
+        Some("failed") | Some("error") => ToolState::OutputError,
+        Some("cancelled") | Some("canceled") => ToolState::OutputDenied,
+        _ => ToolState::InputAvailable,
+    }
+}
+
+fn tool_name(rec: &Value) -> String {
+    for key in ["title", "name", "toolName", "kind"] {
+        if let Some(value) = rec.get(key).and_then(Value::as_str) {
+            if !value.trim().is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    "tool".to_string()
+}
+
+pub fn session_part_from_acp(update: &Value) -> SessionPart {
+    let Some(rec) = update.as_object() else {
+        return SessionPart {
+            kind: SessionPartKind::Other,
+            text: update.to_string(),
+            tool: None,
+        };
+    };
+    let kind = rec
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("update");
+    let text = content_text(update);
+
+    match kind {
+        "user_message_chunk" => SessionPart {
+            kind: SessionPartKind::User,
+            text: format!("› {}", text.unwrap_or_default()),
+            tool: None,
+        },
+        "agent_message_chunk" => SessionPart {
+            kind: SessionPartKind::Assistant,
+            text: text.unwrap_or_else(|| update.to_string()),
+            tool: None,
+        },
+        "agent_thought_chunk" => SessionPart {
+            kind: SessionPartKind::Thought,
+            text: text.unwrap_or_else(|| update.to_string()),
+            tool: None,
+        },
+        "tool_call" | "tool_call_update" => {
+            let status = rec.get("status").and_then(Value::as_str);
+            let state = tool_state(status);
+            let name = tool_name(update);
+            let id = as_str_field(update, "toolCallId");
+            let input = rec.get("rawInput").or_else(|| rec.get("input")).cloned();
+            let output = if kind == "tool_call_update" || status == Some("completed") {
+                tool_output(update)
+            } else {
+                None
+            };
+            let tool = SessionToolPart {
+                id,
+                name: name.clone(),
+                state,
+                input,
+                output,
+                error_text: (state == ToolState::OutputError)
+                    .then(|| as_str_field(update, "error").unwrap_or_else(|| "failed".to_string())),
+            };
+            SessionPart {
+                kind: SessionPartKind::Tool,
+                text: format!("[{}] {}", name, state_str(state)),
+                tool: Some(tool),
+            }
+        }
+        other => SessionPart {
+            kind: SessionPartKind::Other,
+            text: format!("[{other}] {}", text.unwrap_or_else(|| update.to_string())),
+            tool: None,
+        },
+    }
+}
+
+fn state_str(state: ToolState) -> &'static str {
+    match state {
+        ToolState::InputStreaming => "input-streaming",
+        ToolState::InputAvailable => "input-available",
+        ToolState::ApprovalRequested => "approval-requested",
+        ToolState::ApprovalResponded => "approval-responded",
+        ToolState::OutputAvailable => "output-available",
+        ToolState::OutputError => "output-error",
+        ToolState::OutputDenied => "output-denied",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn maps_message_chunks() {
+        let part = session_part_from_acp(
+            &json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "hi"}}),
+        );
+        assert_eq!(part.kind, SessionPartKind::User);
+        assert_eq!(part.text, "› hi");
+
+        let part = session_part_from_acp(
+            &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "yo"}}),
+        );
+        assert_eq!(part.kind, SessionPartKind::Assistant);
+        assert_eq!(part.text, "yo");
+    }
+
+    #[test]
+    fn maps_tool_calls() {
+        let part = session_part_from_acp(&json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "read_file",
+            "status": "in_progress",
+            "rawInput": {"path": "x"}
+        }));
+        let tool = part.tool.unwrap();
+        assert_eq!(tool.name, "read_file");
+        assert_eq!(tool.state, ToolState::InputAvailable);
+        assert_eq!(part.text, "[read_file] input-available");
+    }
+}

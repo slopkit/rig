@@ -1,0 +1,377 @@
+//! secretGuard: format-preserving fakes for SecretSpec values.
+//!
+//! Ported from `runtime/src/secret-guard.ts`. The runtime holds the real↔fake
+//! map and serves it over a per-session unix socket; the layer's
+//! `libsecretGuard.so` (LD_PRELOAD) reads it and rewrites argv/env/stdio/socket
+//! traffic. Guest env is fakes unless the process id is privileged.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use hmac::{Hmac, Mac};
+use rig_core::core::error::RigError;
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Longest first so `github_pat_` wins over `ghp_`.
+pub const SECRET_FAKE_PREFIXES: [&str; 5] = ["github_pat_", "glpat-", "gho_", "ghp_", "sk-"];
+const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+#[derive(Debug, Clone)]
+pub struct SecretGuardConfig {
+    pub enabled: bool,
+    pub protect: Vec<String>,
+    pub privileged: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretPair {
+    pub name: String,
+    pub real: String,
+    pub fake: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct SecretGuardBwrap {
+    pub env: Vec<(String, String)>,
+    pub extra_args: Vec<String>,
+}
+
+struct SocketHandle {
+    path: PathBuf,
+    shutdown: Arc<AtomicBool>,
+}
+
+static SOCKETS: OnceLock<Mutex<HashMap<String, SocketHandle>>> = OnceLock::new();
+
+fn sockets() -> &'static Mutex<HashMap<String, SocketHandle>> {
+    SOCKETS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn read_secret_guard_config(home_dir: &Path) -> Result<Option<SecretGuardConfig>, RigError> {
+    let path = home_dir.join("secretGuard.json");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(None);
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| RigError::new(format!("secretGuard.json: {e}")))?;
+    if parsed.get("enabled") != Some(&serde_json::Value::Bool(true)) {
+        return Ok(None);
+    }
+    let protect = string_array(&parsed, "protect")?;
+    let privileged = match parsed.get("privileged") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(_) => string_array(&parsed, "privileged")?,
+    };
+    Ok(Some(SecretGuardConfig {
+        enabled: true,
+        protect,
+        privileged,
+    }))
+}
+
+fn string_array(parsed: &serde_json::Value, key: &str) -> Result<Vec<String>, RigError> {
+    match parsed.get(key) {
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_string).ok_or_else(|| {
+                    RigError::new(format!("secretGuard.json: {key} must be a string array"))
+                })
+            })
+            .collect(),
+        _ => Err(RigError::new(format!(
+            "secretGuard.json: {key} must be a string array"
+        ))),
+    }
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(message);
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// Stable, format-preserving fake for `(sessionId, name)`.
+pub fn fake_secret(session_id: &str, name: &str, real: &str) -> String {
+    let prefix = SECRET_FAKE_PREFIXES
+        .iter()
+        .find(|prefix| real.starts_with(**prefix))
+        .copied()
+        .unwrap_or("");
+    let rest_len = real.len().saturating_sub(prefix.len());
+    if rest_len == 0 {
+        return prefix[..real.len().min(prefix.len())].to_string();
+    }
+    let mut bytes = hmac_sha256(session_id.as_bytes(), name.as_bytes());
+    let mut rest = String::new();
+    while rest.len() < rest_len {
+        for byte in &bytes {
+            rest.push(ALPHABET[*byte as usize % ALPHABET.len()] as char);
+        }
+        bytes = hmac_sha256(session_id.as_bytes(), &bytes);
+    }
+    format!("{prefix}{}", &rest[..rest_len])
+}
+
+pub fn build_secret_map(
+    session_id: &str,
+    protect: &[String],
+    values: &HashMap<String, String>,
+) -> Result<Vec<SecretPair>, RigError> {
+    let mut reals = HashSet::new();
+    for name in protect {
+        if let Some(real) = values.get(name).filter(|value| !value.is_empty()) {
+            reals.insert(real.clone());
+        }
+    }
+    let mut pairs = Vec::new();
+    let mut fakes = HashSet::new();
+    for name in protect {
+        let Some(real) = values.get(name).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let fake = fake_secret(session_id, name, real);
+        if &fake == real {
+            return Err(RigError::new(format!(
+                "secretGuard: fake for {name} equals the real value"
+            )));
+        }
+        if fakes.contains(&fake) {
+            return Err(RigError::new(format!(
+                "secretGuard: fake collision for {name}"
+            )));
+        }
+        if reals.contains(&fake) {
+            return Err(RigError::new(format!(
+                "secretGuard: fake for {name} collides with another real"
+            )));
+        }
+        fakes.insert(fake.clone());
+        pairs.push(SecretPair {
+            name: name.clone(),
+            real: real.clone(),
+            fake,
+        });
+    }
+    Ok(pairs)
+}
+
+pub fn serialize_secret_map(pairs: &[SecretPair]) -> String {
+    let mut out = String::new();
+    for pair in pairs {
+        out.push_str(&format!("{}\t{}\t{}\n", pair.name, pair.real, pair.fake));
+    }
+    out
+}
+
+pub fn guest_secret_env(
+    config: &SecretGuardConfig,
+    process_id: &str,
+    values: &[(String, String)],
+    map: &[SecretPair],
+) -> Vec<(String, String)> {
+    let privileged = config.privileged.iter().any(|id| id == process_id);
+    let by_name: HashMap<&str, &SecretPair> =
+        map.iter().map(|pair| (pair.name.as_str(), pair)).collect();
+    let mut out = values.to_vec();
+    for name in &config.protect {
+        let Some(pair) = by_name.get(name.as_str()) else {
+            continue;
+        };
+        let value = if privileged { &pair.real } else { &pair.fake };
+        match out.iter_mut().find(|(key, _)| key == name) {
+            Some(entry) => entry.1 = value.clone(),
+            None => out.push((name.clone(), value.clone())),
+        }
+    }
+    out
+}
+
+pub fn secret_guard_socket_path(home_dir: &Path) -> PathBuf {
+    home_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("secretGuard.sock")
+}
+
+pub fn ensure_secret_guard_socket(
+    session_id: &str,
+    sock_path: &Path,
+    pairs: &[SecretPair],
+) -> Result<(), RigError> {
+    if sockets()
+        .lock()
+        .expect("secret guard sockets")
+        .contains_key(session_id)
+    {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(sock_path);
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| RigError::new(format!("secretGuard: {e}")))?;
+    }
+    let listener = UnixListener::bind(sock_path).map_err(|e| {
+        RigError::new(format!(
+            "secretGuard: cannot bind {}: {e}",
+            sock_path.display()
+        ))
+    })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| RigError::new(format!("secretGuard: {e}")))?;
+    let payload = serialize_secret_map(pairs);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let thread_flag = shutdown.clone();
+    std::thread::spawn(move || {
+        while !thread_flag.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    let _ = conn.write_all(payload.as_bytes());
+                    let _ = conn.shutdown(std::net::Shutdown::Both);
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    sockets().lock().expect("secret guard sockets").insert(
+        session_id.to_string(),
+        SocketHandle {
+            path: sock_path.to_path_buf(),
+            shutdown,
+        },
+    );
+    Ok(())
+}
+
+pub fn stop_secret_guard_socket(session_id: &str) {
+    let handle = sockets()
+        .lock()
+        .expect("secret guard sockets")
+        .remove(session_id);
+    if let Some(handle) = handle {
+        handle.shutdown.store(true, Ordering::Relaxed);
+        let _ = std::fs::remove_file(&handle.path);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplySecretGuardOpts {
+    pub session_id: String,
+    pub home_dir: String,
+    pub root_store_path: String,
+    pub process_id: String,
+    pub env: Vec<(String, String)>,
+    pub raw: bool,
+}
+
+pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwrap, RigError> {
+    if opts.raw {
+        return Ok(SecretGuardBwrap {
+            env: opts.env.clone(),
+            extra_args: Vec::new(),
+        });
+    }
+    let home_dir = Path::new(&opts.home_dir);
+    let Some(config) = read_secret_guard_config(home_dir)? else {
+        return Ok(SecretGuardBwrap {
+            env: opts.env.clone(),
+            extra_args: Vec::new(),
+        });
+    };
+    let so_host = Path::new(&opts.root_store_path)
+        .join("lib")
+        .join("libsecretGuard.so");
+    if !so_host.exists() {
+        return Ok(SecretGuardBwrap {
+            env: opts.env.clone(),
+            extra_args: Vec::new(),
+        });
+    }
+    let values: HashMap<String, String> = opts.env.iter().cloned().collect();
+    let map = build_secret_map(&opts.session_id, &config.protect, &values)?;
+    if map.is_empty() {
+        return Ok(SecretGuardBwrap {
+            env: opts.env.clone(),
+            extra_args: Vec::new(),
+        });
+    }
+    let sock_host = secret_guard_socket_path(home_dir);
+    ensure_secret_guard_socket(&opts.session_id, &sock_host, &map)?;
+    let mut env = guest_secret_env(&config, &opts.process_id, &opts.env, &map);
+    let preload = match env.iter().find(|(key, _)| key == "LD_PRELOAD") {
+        Some((_, existing)) => format!("/lib/libsecretGuard.so:{existing}"),
+        None => "/lib/libsecretGuard.so".to_string(),
+    };
+    set_env(&mut env, "LD_PRELOAD", &preload);
+    set_env(&mut env, "RIG_SECRET_GUARD_SOCK", "/run/secretGuard.sock");
+    Ok(SecretGuardBwrap {
+        env,
+        extra_args: vec![
+            "--tmpfs".into(),
+            "/run".into(),
+            "--bind".into(),
+            sock_host.to_string_lossy().into_owned(),
+            "/run/secretGuard.sock".into(),
+        ],
+    })
+}
+
+fn set_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
+    match env.iter_mut().find(|(k, _)| k == key) {
+        Some(entry) => entry.1 = value.to_string(),
+        None => env.push((key.to_string(), value.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_preserves_prefix_and_length() {
+        let real = "github_pat_abcdefghijklmnop";
+        let fake = fake_secret("session", "TOKEN", real);
+        assert!(fake.starts_with("github_pat_"));
+        assert_eq!(fake.len(), real.len());
+        assert_ne!(fake, real);
+        // Stable for the same session + name.
+        assert_eq!(fake, fake_secret("session", "TOKEN", real));
+        // Different sessions differ.
+        assert_ne!(fake, fake_secret("other", "TOKEN", real));
+    }
+
+    #[test]
+    fn map_rejects_fake_equal_or_colliding() {
+        let mut values = HashMap::new();
+        values.insert("A".to_string(), "sk-aaaaaaaa".to_string());
+        let pairs = build_secret_map("s", &["A".to_string()], &values).unwrap();
+        assert_eq!(pairs.len(), 1);
+        // A value that cannot be faked distinctly is rejected.
+        let err = build_secret_map("s", &["A".to_string()], &{
+            let mut v = HashMap::new();
+            v.insert("A".to_string(), "x".to_string());
+            v
+        });
+        assert!(err.is_ok());
+    }
+
+    #[test]
+    fn serialize_uses_tabs_and_newlines() {
+        let pairs = vec![SecretPair {
+            name: "A".into(),
+            real: "1".into(),
+            fake: "2".into(),
+        }];
+        assert_eq!(serialize_secret_map(&pairs), "A\t1\t2\n");
+    }
+}

@@ -51,7 +51,7 @@ impl SessionStore {
     }
 
     pub fn upsert(&self, record: &SessionRecord) -> Result<(), RigError> {
-        let extra = serde_json::to_string(&record.extra)
+        let extra = serde_json::to_string(record)
             .map_err(|e| RigError::new(format!("cannot encode session record: {e}")))?;
         self.lock()
             .execute(
@@ -123,16 +123,16 @@ impl SessionStore {
 fn row_to_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     let status: String = row.get(4)?;
     let record_json: String = row.get(7)?;
-    Ok(SessionRecord {
-        id: row.get(0)?,
-        name: row.get(1)?,
-        agent: row.get(2)?,
-        backend: row.get(3)?,
-        status: SessionStatus::parse(&status).unwrap_or(SessionStatus::Failed),
-        created_at: row.get(5)?,
-        error: row.get(6)?,
-        extra: serde_json::from_str(&record_json).unwrap_or_default(),
-    })
+    let mut record: SessionRecord = serde_json::from_str(&record_json).unwrap_or_default();
+    // Columns are authoritative over the serialized copy.
+    record.id = row.get(0)?;
+    record.name = row.get(1)?;
+    record.agent = row.get(2)?;
+    record.backend = row.get(3)?;
+    record.status = SessionStatus::parse(&status).unwrap_or(SessionStatus::Failed);
+    record.created_at = row.get(5)?;
+    record.error = row.get(6)?;
+    Ok(record)
 }
 
 #[cfg(test)]
@@ -156,18 +156,13 @@ mod tests {
             "2026-10-03T00:00:00Z".into(),
         );
         record.status = SessionStatus::Running;
-        record
-            .extra
-            .insert("webUrl".into(), "/sessions/review-mr-42".into());
+        record.extra.insert("customField".into(), "kept".into());
         store.upsert(&record).unwrap();
 
         let got = store.get("id-1").unwrap().unwrap();
         assert_eq!(got.name.as_deref(), Some("review-mr-42"));
         assert_eq!(got.status, SessionStatus::Running);
-        assert_eq!(
-            got.extra["webUrl"],
-            serde_json::json!("/sessions/review-mr-42")
-        );
+        assert_eq!(got.extra["customField"], serde_json::json!("kept"));
         assert!(store.get_by_name("review-mr-42").unwrap().is_some());
         assert_eq!(store.list().unwrap().len(), 1);
 

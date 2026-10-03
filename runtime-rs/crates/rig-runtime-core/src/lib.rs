@@ -2,6 +2,17 @@
 //! and the web data the server renders. The server binary lives in
 //! `rig-runtime`.
 
+pub mod backends;
+pub mod bwrap;
 pub mod config;
+pub mod log;
+pub mod sandbox;
+pub mod schemas;
+pub mod secret_guard;
 pub mod session;
+pub mod session_fs;
+pub mod session_logs;
+pub mod session_names;
+pub mod session_part;
+pub mod session_processes;
 pub mod store;

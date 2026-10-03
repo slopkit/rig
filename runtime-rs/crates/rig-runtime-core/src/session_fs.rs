@@ -1,0 +1,460 @@
+//! Per-session volume tree: `home/`, `workdir/`, `root-path`, `meta.json`.
+//!
+//! Ported from `runtime/src/session-fs.ts`. The materialized agent tree is
+//! copied into the session home (no `.agent` wrapper), `copies.json` dests are
+//! reflinked from the dest store, and the home is made writable.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use rig_core::core::error::RigError;
+use serde::{Deserialize, Serialize};
+
+use crate::bwrap::nix_store_source;
+use crate::log::runtime_log;
+use crate::schemas::WorkdirSpec;
+
+#[derive(Debug, Clone)]
+pub struct SessionFsLayout {
+    pub session_dir: PathBuf,
+    pub home_dir: PathBuf,
+    pub workdir_dir: PathBuf,
+    pub root_path_file: PathBuf,
+    pub meta_file: PathBuf,
+}
+
+impl SessionFsLayout {
+    pub fn new(data_dir: &Path, session_id: &str) -> Self {
+        let session_dir = data_dir.join("sessions").join(session_id);
+        Self {
+            home_dir: session_dir.join("home"),
+            workdir_dir: session_dir.join("workdir"),
+            root_path_file: session_dir.join("root-path"),
+            meta_file: session_dir.join("meta.json"),
+            session_dir,
+        }
+    }
+}
+
+/// The three mount points recorded on the session record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionFs {
+    pub home_dir: String,
+    pub workdir_host_path: String,
+    pub root_store_path: String,
+}
+
+/// Map a `/nix/store/…` path onto the dest store that holds this session root.
+pub fn resolve_copied_store_path(root_store_path: &str, store_path: &str) -> String {
+    match store_path.strip_prefix("/nix/store/") {
+        Some(rest) => Path::new(&nix_store_source(root_store_path))
+            .join(rest)
+            .to_string_lossy()
+            .into_owned(),
+        None => store_path.to_string(),
+    }
+}
+
+fn assert_safe_copy_dest(dest: &str) -> Result<(), RigError> {
+    if dest.is_empty() || dest.starts_with('/') || dest.split('/').any(|s| s == "..") {
+        return Err(RigError::new(format!("copies.json: invalid dest {dest}")));
+    }
+    Ok(())
+}
+
+/// Replace `copies.json` dests with a writable reflink (or full copy) from the
+/// dest store.
+pub fn apply_home_copies(home_dir: &Path, root_store_path: &str) -> Result<(), RigError> {
+    let manifest = home_dir.join("copies.json");
+    let Ok(text) = std::fs::read_to_string(&manifest) else {
+        return Ok(());
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| RigError::new("copies.json: invalid JSON"))?;
+    let Some(entries) = parsed.as_object() else {
+        return Err(RigError::new("copies.json: expected an object"));
+    };
+    for (dest, store_path) in entries {
+        let Some(store_path) = store_path.as_str().filter(|s| !s.is_empty()) else {
+            return Err(RigError::new(format!(
+                "copies.json: invalid source for {dest}"
+            )));
+        };
+        assert_safe_copy_dest(dest)?;
+        let src = resolve_copied_store_path(root_store_path, store_path);
+        if !Path::new(&src).exists() {
+            return Err(RigError::new(format!("copies.json: missing {src}")));
+        }
+        let dest_path = home_dir.join(dest);
+        if let Some(parent) = dest_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| RigError::new(format!("copies.json: {e}")))?;
+        }
+        let _ = std::fs::remove_dir_all(&dest_path);
+        let _ = std::fs::remove_file(&dest_path);
+        let output = Command::new("cp")
+            .args(["--reflink=auto", "-a", "--", &src])
+            .arg(&dest_path)
+            .output()
+            .map_err(|e| RigError::new(format!("cp copies {dest}: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(RigError::new(format!(
+                "cp copies {dest}: {}",
+                stderr.trim()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn make_writable(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = meta.permissions();
+        perms.set_mode(perms.mode() | 0o200);
+        std::fs::set_permissions(path, perms)?;
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(path)? {
+        make_writable(&entry?.path())?;
+    }
+    Ok(())
+}
+
+fn clone_url_schemes() -> &'static [&'static str] {
+    &["http", "https", "ssh", "git", "git+ssh", "file"]
+}
+
+fn scheme_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^([A-Za-z][A-Za-z0-9+.-]*)://").expect("scheme regex"))
+}
+
+fn scp_like_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // No look-ahead: `scheme://…` is claimed by `scheme_re` first, so the
+        // scp-like branch only sees scheme-less `[user@]host:path` values.
+        Regex::new(r"^[A-Za-z0-9._~-]+(@[A-Za-z0-9._-]+)?:[^\s]+$").expect("scp regex")
+    })
+}
+
+/// A clone URL reaches `git` as argv, so reject anything git could read as an
+/// option and restrict transports.
+pub fn assert_safe_clone_url(url: &str) -> Result<(), RigError> {
+    if url.starts_with('-') {
+        return Err(RigError::new(format!(
+            "refusing clone url that looks like an option: {url}"
+        )));
+    }
+    if url.is_empty() || url.chars().any(char::is_whitespace) {
+        return Err(RigError::new(format!("invalid clone url: {url:?}")));
+    }
+    if let Some(caps) = scheme_re().captures(url) {
+        let scheme = caps[1].to_ascii_lowercase();
+        if !clone_url_schemes().contains(&scheme.as_str()) {
+            return Err(RigError::new(format!(
+                "unsupported clone url scheme '{scheme}' (allowed: {})",
+                clone_url_schemes().join(", ")
+            )));
+        }
+        return Ok(());
+    }
+    if !scp_like_re().is_match(url) {
+        return Err(RigError::new(format!(
+            "unsupported clone url '{url}' (expected {} or [user@]host:path)",
+            clone_url_schemes()
+                .iter()
+                .map(|s| format!("{s}://"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Refs also become argv, and `--branch` is not the only way git reads them.
+pub fn assert_safe_clone_ref(git_ref: &str) -> Result<(), RigError> {
+    if git_ref.starts_with('-') {
+        return Err(RigError::new(format!(
+            "refusing clone ref that looks like an option: {git_ref}"
+        )));
+    }
+    if git_ref.is_empty() || git_ref.chars().any(char::is_whitespace) {
+        return Err(RigError::new(format!("invalid clone ref: {git_ref:?}")));
+    }
+    Ok(())
+}
+
+/// Git env for private clones: Basic auth header, never a token on argv.
+pub fn clone_git_env(token: Option<&str>, host: Option<&str>) -> Vec<(String, String)> {
+    let Some(token) = token else {
+        return Vec::new();
+    };
+    let gitlab_host = host
+        .map(str::to_string)
+        .or_else(|| std::env::var("GITLAB_HOST").ok())
+        .unwrap_or_else(|| "gitlab.techtailors.net".to_string());
+    let basic = base64_encode(format!("oauth2:{token}").as_bytes());
+    vec![
+        ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+        (
+            "GIT_CONFIG_KEY_0".to_string(),
+            format!("http.https://{gitlab_host}/.extraHeader"),
+        ),
+        (
+            "GIT_CONFIG_VALUE_0".to_string(),
+            format!("Authorization: Basic {basic}"),
+        ),
+    ]
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn prepare_workdir(
+    workdir: &WorkdirSpec,
+    layout: &SessionFsLayout,
+    data_dir: &Path,
+    clone_token: Option<&str>,
+    gitlab_host: Option<&str>,
+) -> Result<String, RigError> {
+    match workdir {
+        WorkdirSpec::Host { path } => {
+            if !Path::new(path).exists() {
+                return Err(RigError::new(format!(
+                    "host workdir does not exist: {path}"
+                )));
+            }
+            Ok(path.clone())
+        }
+        WorkdirSpec::Persistent { name } => {
+            let workdir_host = data_dir.join("workdirs").join(name);
+            std::fs::create_dir_all(&workdir_host).map_err(|e| {
+                RigError::new(format!("cannot create {}: {e}", workdir_host.display()))
+            })?;
+            Ok(workdir_host.to_string_lossy().into_owned())
+        }
+        WorkdirSpec::Clone { url, git_ref } => {
+            assert_safe_clone_url(url)?;
+            if let Some(git_ref) = git_ref {
+                assert_safe_clone_ref(git_ref)?;
+            }
+            std::fs::create_dir_all(&layout.workdir_dir).map_err(|e| {
+                RigError::new(format!(
+                    "cannot create {}: {e}",
+                    layout.workdir_dir.display()
+                ))
+            })?;
+            let mut cmd = Command::new("git");
+            cmd.arg("clone").args(["--depth", "1"]);
+            if let Some(git_ref) = git_ref {
+                cmd.arg("--branch").arg(git_ref);
+            }
+            cmd.arg("--").arg(url).arg(".");
+            cmd.current_dir(&layout.workdir_dir);
+            cmd.envs(clone_git_env(clone_token, gitlab_host));
+            runtime_log(format!(
+                "git clone start url={url} ref={} token={} host={}",
+                git_ref.as_deref().unwrap_or("(default)"),
+                if clone_token.is_some() {
+                    "set"
+                } else {
+                    "missing"
+                },
+                gitlab_host.unwrap_or("(default)")
+            ));
+            let started = std::time::Instant::now();
+            let output = cmd
+                .output()
+                .map_err(|e| RigError::new(format!("git clone failed: {e}")))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                runtime_log(format!(
+                    "git clone failed ms={} stderr={}",
+                    started.elapsed().as_millis(),
+                    stderr.trim().chars().take(500).collect::<String>()
+                ));
+                return Err(RigError::new(format!(
+                    "git clone failed: {}",
+                    stderr.trim()
+                )));
+            }
+            runtime_log(format!(
+                "git clone ok ms={} path={}",
+                started.elapsed().as_millis(),
+                layout.workdir_dir.display()
+            ));
+            Ok(layout.workdir_dir.to_string_lossy().into_owned())
+        }
+    }
+}
+
+/// Recursively copy the *contents* of `src` into `dest`, preserving symlinks.
+fn copy_dir_contents(src: &Path, dest: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&from)?;
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            let target = std::fs::read_link(&from)?;
+            let _ = std::fs::remove_file(&to);
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&target, &to)?;
+        } else if file_type.is_dir() {
+            copy_dir_contents(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct PrepareInput {
+    pub session_id: String,
+    pub workdir: WorkdirSpec,
+    pub root_store_path: String,
+    pub materialize_store_path: String,
+    pub clone_token: Option<String>,
+    pub gitlab_host: Option<String>,
+}
+
+pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<SessionFs, RigError> {
+    let layout = SessionFsLayout::new(data_dir, &input.session_id);
+    std::fs::create_dir_all(&layout.session_dir).map_err(|e| {
+        RigError::new(format!(
+            "cannot create {}: {e}",
+            layout.session_dir.display()
+        ))
+    })?;
+    std::fs::create_dir_all(&layout.home_dir)
+        .map_err(|e| RigError::new(format!("cannot create {}: {e}", layout.home_dir.display())))?;
+
+    let workdir_host_path = prepare_workdir(
+        &input.workdir,
+        &layout,
+        data_dir,
+        input.clone_token.as_deref(),
+        input.gitlab_host.as_deref(),
+    )?;
+
+    copy_dir_contents(Path::new(&input.materialize_store_path), &layout.home_dir)
+        .map_err(|e| RigError::new(format!("cannot copy materialized home: {e}")))?;
+    make_writable(&layout.home_dir)
+        .map_err(|e| RigError::new(format!("cannot make home writable: {e}")))?;
+    apply_home_copies(&layout.home_dir, &input.root_store_path)?;
+    make_writable(&layout.home_dir)
+        .map_err(|e| RigError::new(format!("cannot make home writable: {e}")))?;
+    std::fs::write(&layout.root_path_file, &input.root_store_path)
+        .map_err(|e| RigError::new(format!("cannot write root-path: {e}")))?;
+
+    let fs = SessionFs {
+        home_dir: layout.home_dir.to_string_lossy().into_owned(),
+        workdir_host_path,
+        root_store_path: input.root_store_path.clone(),
+    };
+
+    let meta = serde_json::json!({
+        "sessionId": input.session_id,
+        "workdir": input.workdir,
+        "homeDir": fs.home_dir,
+        "workdirHostPath": fs.workdir_host_path,
+        "rootStorePath": fs.root_store_path,
+    });
+    std::fs::write(&layout.meta_file, format!("{meta:#}"))
+        .map_err(|e| RigError::new(format!("cannot write meta.json: {e}")))?;
+
+    Ok(fs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clone_url_hardening() {
+        for ok in [
+            "https://gitlab.com/g/r.git",
+            "ssh://git@host/repo",
+            "git+ssh://host/repo",
+            "file:///tmp/repo",
+            "git@host:group/repo.git",
+        ] {
+            assert!(assert_safe_clone_url(ok).is_ok(), "{ok} should be allowed");
+        }
+        for bad in ["--upload-pack=evil", "ftp://host/x", "-o", "a b", ""] {
+            assert!(
+                assert_safe_clone_url(bad).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn clone_ref_hardening() {
+        assert!(assert_safe_clone_ref("main").is_ok());
+        assert!(assert_safe_clone_ref("--upload-pack=evil").is_err());
+        assert!(assert_safe_clone_ref("a b").is_err());
+        assert!(assert_safe_clone_ref("").is_err());
+    }
+
+    #[test]
+    fn resolves_copied_store_paths() {
+        assert_eq!(
+            resolve_copied_store_path(
+                "/data/store/nix/store/aaaa-root",
+                "/nix/store/bbbb-tool/bin/tool"
+            ),
+            "/data/store/nix/store/bbbb-tool/bin/tool"
+        );
+        assert_eq!(
+            resolve_copied_store_path("/nix/store/aaaa-root", "./local"),
+            "./local"
+        );
+    }
+
+    #[test]
+    fn base64_matches_standard_encoding() {
+        assert_eq!(base64_encode(b"oauth2:t"), "b2F1dGgyOnQ=");
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"abc"), "YWJj");
+    }
+}

@@ -1,0 +1,164 @@
+//! MCP servers: detached processes inside the session root.
+//!
+//! Ported from `runtime/src/session-processes.ts`. A server that exits non-zero
+//! is logged and dropped — it never fails an already-created session.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+use rig_core::core::error::RigError;
+use serde::Deserialize;
+
+use crate::bwrap::{bwrap_enter_args, BwrapOpts};
+use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
+use crate::session::SessionRecord;
+
+#[derive(Debug, Deserialize)]
+struct McpFile {
+    #[serde(default, rename = "mcpServers")]
+    mcp_servers: BTreeMap<String, McpServer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct McpServer {
+    command: String,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    env: Option<BTreeMap<String, String>>,
+}
+
+fn pids() -> &'static Mutex<HashMap<String, HashSet<u32>>> {
+    static PIDS: OnceLock<Mutex<HashMap<String, HashSet<u32>>>> = OnceLock::new();
+    PIDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn session_has_processes(session_id: &str) -> bool {
+    pids()
+        .lock()
+        .expect("session pids")
+        .get(session_id)
+        .is_some_and(|set| !set.is_empty())
+}
+
+/// Session env wins over a same-named static `mcp.json` value.
+pub fn merge_mcp_env(
+    server_env: Option<&BTreeMap<String, String>>,
+    session_env: Option<&BTreeMap<String, String>>,
+) -> BTreeMap<String, String> {
+    let mut merged = server_env.cloned().unwrap_or_default();
+    if let Some(session_env) = session_env {
+        for (key, value) in session_env {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    merged
+}
+
+pub fn start_session_processes(
+    session: &SessionRecord,
+    session_env: &BTreeMap<String, String>,
+) -> Result<(), RigError> {
+    let Some(fs) = session.fs.as_ref() else {
+        return Err(RigError::new(format!(
+            "session {} has no filesystem",
+            session.id
+        )));
+    };
+    let manifest = std::path::Path::new(&fs.home_dir).join("mcp.json");
+    let Ok(text) = std::fs::read_to_string(&manifest) else {
+        return Ok(());
+    };
+    let file: McpFile =
+        serde_json::from_str(&text).map_err(|e| RigError::new(format!("invalid mcp.json: {e}")))?;
+
+    let mut children = Vec::new();
+    for (name, server) in &file.mcp_servers {
+        if server.command.is_empty() {
+            return Err(RigError::new(format!("invalid MCP server config: {name}")));
+        }
+        let merged = merge_mcp_env(server.env.as_ref(), Some(session_env));
+        let guard = apply_secret_guard(&ApplySecretGuardOpts {
+            session_id: session.id.clone(),
+            home_dir: fs.home_dir.clone(),
+            root_store_path: fs.root_store_path.clone(),
+            process_id: format!("mcp:{name}"),
+            env: merged.into_iter().collect(),
+            raw: false,
+        })?;
+        let mut command = vec![server.command.clone()];
+        command.extend(server.args.clone().unwrap_or_default());
+        let argv = bwrap_enter_args(&BwrapOpts {
+            root_store_path: fs.root_store_path.clone(),
+            home_dir: fs.home_dir.clone(),
+            workdir_host_path: fs.workdir_host_path.clone(),
+            command,
+            clear_env: Some(true),
+            env: guard.env,
+            extra_args: guard.extra_args,
+            ..Default::default()
+        })?;
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| RigError::new(format!("cannot start MCP server '{name}': {e}")))?;
+        let pid = child.id();
+        record_pid(&session.id, pid);
+        let session_id = session.id.clone();
+        let server_name = name.clone();
+        std::thread::spawn(move || {
+            let status = child.wait();
+            if let Ok(status) = status {
+                if !status.success() {
+                    crate::log::runtime_log(format!(
+                        "MCP server '{server_name}' for session {session_id} exited with code {:?}",
+                        status.code()
+                    ));
+                }
+            }
+            forget_pid(&session_id, pid);
+        });
+        children.push(pid);
+    }
+    Ok(())
+}
+
+pub fn stop_session_processes(session: &SessionRecord) {
+    let removed = pids().lock().expect("session pids").remove(&session.id);
+    if let Some(pids) = removed {
+        for pid in pids {
+            terminate(pid);
+        }
+    }
+}
+
+fn record_pid(session_id: &str, pid: u32) {
+    pids()
+        .lock()
+        .expect("session pids")
+        .entry(session_id.to_string())
+        .or_default()
+        .insert(pid);
+}
+
+fn forget_pid(session_id: &str, pid: u32) {
+    if let Some(set) = pids().lock().expect("session pids").get_mut(session_id) {
+        set.remove(&pid);
+    }
+}
+
+pub(crate) fn terminate(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        // SIGTERM; ESRCH (already gone) is fine.
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
