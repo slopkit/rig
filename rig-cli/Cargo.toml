@@ -33,7 +33,15 @@ signal-hook = "0.3"
 flate2 = "1"
 regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
+
+# `keyring` pulls `security-framework`, which needs the macOS SDK to link. Keep
+# it on other platforms; macOS builds (including the SDK-less zig cross build)
+# use only the dotenv/env providers.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 secretspec = { version = "0.21", default-features = false, features = ["keyring"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+secretspec = { version = "0.21", default-features = false }
 
 [dev-dependencies]
 assert_cmd = "2"

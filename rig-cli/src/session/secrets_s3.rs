@@ -76,11 +76,15 @@ fn format_secretspec_error(error: &SecretSpecError) -> String {
     let first = secretspec_util::first_line(error);
     match error {
         SecretSpecError::NoManifest => NO_MANIFEST_MESSAGE.to_string(),
-        SecretSpecError::NoProviderConfigured | SecretSpecError::Keyring(_) => {
-            format!("secretspec: {first}. Run 'secretspec config global init' or put AWS_* in .env")
-        }
+        SecretSpecError::NoProviderConfigured => provider_hint(&first),
+        #[cfg(not(target_os = "macos"))]
+        SecretSpecError::Keyring(_) => provider_hint(&first),
         _ => first,
     }
+}
+
+fn provider_hint(first: &str) -> String {
+    format!("secretspec: {first}. Run 'secretspec config global init' or put AWS_* in .env")
 }
 
 #[cfg(test)]
