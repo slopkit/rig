@@ -16,12 +16,17 @@ pub const GUEST_WORKDIR: &str = "/home/agent/workdir";
 
 const TLS_CA_BUNDLE: &str = "/etc/ssl/certs/ca-bundle.crt";
 
-/// TLS env for the CA bundle shipped by the base layer (`pkgs.cacert`).
-pub fn session_tls_env() -> [(&'static str, &'static str); 3] {
+/// TLS env for the CA bundle shipped by the base layer (`pkgs.cacert`). Git
+/// and libcurl ignore `SSL_CERT_FILE`, so point them at the bundle explicitly —
+/// without these, `git fetch` fails with "unable to get local issuer
+/// certificate" inside the sandbox.
+pub fn session_tls_env() -> [(&'static str, &'static str); 5] {
     [
         ("SSL_CERT_FILE", TLS_CA_BUNDLE),
         ("NIX_SSL_CERT_FILE", TLS_CA_BUNDLE),
         ("NODE_EXTRA_CA_CERTS", TLS_CA_BUNDLE),
+        ("GIT_SSL_CAINFO", TLS_CA_BUNDLE),
+        ("CURL_CA_BUNDLE", TLS_CA_BUNDLE),
     ]
 }
 
