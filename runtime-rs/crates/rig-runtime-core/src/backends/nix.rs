@@ -19,7 +19,9 @@ use rig_core::registry::pull::{
 };
 
 use crate::backends::{Backend, Capabilities};
-use crate::harness_runner::{agency_mr_env_from_work, agency_session_secrets};
+use crate::harness_runner::{
+    agency_mr_env_from_work, agency_session_secrets, agency_session_secrets_for_home,
+};
 use crate::log::runtime_log;
 use crate::sandbox::apply_sandbox_policy;
 use crate::schemas::WorkdirSpec;
@@ -149,7 +151,10 @@ impl NixBackend {
     }
 
     async fn start_runtime(&self, session: &SessionRecord) -> Result<(), RigError> {
-        let secrets = agency_session_secrets(&session.agent);
+        let secrets = match session.fs.as_ref() {
+            Some(fs) => agency_session_secrets_for_home(&session.agent, &fs.home_dir),
+            None => agency_session_secrets(&session.agent),
+        };
         let mut process_env: BTreeMap<String, String> = secrets.iter().cloned().collect();
         for (key, value) in &session.env {
             process_env.insert(key.clone(), value.clone());

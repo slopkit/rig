@@ -176,6 +176,34 @@ fn set_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
     }
 }
 
+/// Merge resolved layer secrets with the agency env, role token taking precedence.
+pub fn merge_agency_session_secrets(
+    agent: &str,
+    layer_values: &std::collections::BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (key, value) in layer_values {
+        if !value.is_empty() {
+            set_pair(&mut out, key, value);
+        }
+    }
+    for (key, value) in agency_session_secrets(agent) {
+        set_pair(&mut out, &key, &value);
+    }
+    out
+}
+
+/// Resolve every secretspec value declared by the agent's layer chain and merge it.
+pub fn agency_session_secrets_for_home(agent: &str, home_dir: &str) -> Vec<(String, String)> {
+    let home = std::path::Path::new(home_dir);
+    let manifest = home.join("secretspec.toml");
+    let mut layer_values = std::collections::BTreeMap::new();
+    if let Ok(secrets) = rig_core::session::secrets::load_secrets_from_manifest(&manifest, home) {
+        layer_values = secrets.values;
+    }
+    merge_agency_session_secrets(agent, &layer_values)
+}
+
 /// CI-shaped MR vars for Agency tools, from session `work.event`.
 pub fn agency_mr_env_from_work(
     work: Option<&crate::session::SessionWork>,
@@ -662,7 +690,7 @@ pub async fn run_session_harness(
         fs.workdir_host_path,
         fs.root_store_path
     ));
-    let secrets = agency_session_secrets(&session.agent);
+    let secrets = agency_session_secrets_for_home(&session.agent, &fs.home_dir);
     let mr_env = agency_mr_env_from_work(work.or(session.work.as_ref()));
     let mut env: Vec<(String, String)> = secrets.clone();
     for (key, value) in mr_env {
@@ -753,6 +781,24 @@ mod tests {
             "scaffolder"
         );
         assert_eq!(role_from_agent_name("deepwriter@latest"), "deepwriter");
+    }
+
+    #[test]
+    fn layer_secrets_reach_env_and_role_token_wins() {
+        use std::collections::BTreeMap;
+        let mut layer = BTreeMap::new();
+        layer.insert("BRAVE_API_KEY".to_string(), "brave-key".to_string());
+        layer.insert("GITLAB_TOKEN".to_string(), "layer-token".to_string());
+
+        let out = merge_agency_session_secrets("repo.slopkit.dev/agency-steward:latest", &layer);
+        let get = |k: &str| out.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+        assert_eq!(get("BRAVE_API_KEY").as_deref(), Some("brave-key"));
+        // whitelist/role token overrides the layer's GITLAB_TOKEN
+        assert_ne!(get("GITLAB_TOKEN").as_deref(), Some("layer-token"));
+        assert_eq!(
+            get("GITLAB_HOST").as_deref(),
+            Some("gitlab.techtailors.net")
+        );
     }
 
     #[test]
