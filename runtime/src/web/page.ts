@@ -233,8 +233,7 @@ a:hover { text-decoration: underline; }
 @media (min-width: 768px) {
   .start-fields { grid-template-columns: minmax(16rem, 22rem) 1fr auto; align-items: stretch; }
 }
-.start-form label,
-.prompt-form label {
+.start-form label {
   display: flex;
   flex-direction: column;
   gap: 0.3rem;
@@ -242,8 +241,7 @@ a:hover { text-decoration: underline; }
   color: var(--text-muted);
 }
 .start-form input,
-.start-form textarea,
-.prompt-form textarea {
+.start-form textarea {
   font: inherit;
   padding: 0.5rem 0.7rem;
   border-radius: 0.65rem;
@@ -251,8 +249,7 @@ a:hover { text-decoration: underline; }
   background: #0e1016;
   color: var(--text);
 }
-.start-form textarea,
-.prompt-form textarea { min-height: 4.5rem; resize: vertical; }
+.start-form textarea { min-height: 4.5rem; resize: vertical; }
 .agent-field { min-width: 0; }
 .agent-picker {
   position: relative;
@@ -296,8 +293,7 @@ a:hover { text-decoration: underline; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.start-btn,
-.prompt-btn {
+.start-btn {
   appearance: none;
   font: inherit;
   font-size: 13px;
@@ -310,8 +306,7 @@ a:hover { text-decoration: underline; }
   cursor: pointer;
   align-self: end;
 }
-.start-btn:disabled,
-.prompt-btn:disabled {
+.start-btn:disabled {
   cursor: not-allowed;
   opacity: 0.4;
 }
@@ -466,39 +461,9 @@ body.session-page {
   background: color-mix(in srgb, var(--rig-primary) 12%, transparent);
   color: var(--rig-primary);
 }
-iframe.log-pane {
-  width: 100%;
-  height: 100%;
-  padding: 0;
-  background: #0e1016;
-}
 .session-stage > slopkit-chat.log-pane { min-height: 0; height: 100%; }
 .log-line-err { color: #fca5a5; }
 .stream-status {
-  margin: 0;
-  font-size: 0.75rem;
-  color: var(--text-muted);
-  white-space: nowrap;
-}
-.prompt-bar {
-  display: flex;
-  flex-direction: column;
-  flex-shrink: 0;
-  gap: 0.35rem;
-  padding: 0.55rem 1rem 0.7rem;
-  border-top: 1px solid var(--surface-border);
-  background: var(--surface);
-}
-.prompt-form {
-  display: flex;
-  gap: 0.6rem;
-  align-items: flex-end;
-  width: 100%;
-  margin: 0;
-}
-.prompt-form label { flex: 1; min-width: 0; }
-.prompt-form textarea { min-height: 2.6rem; }
-.prompt-hint {
   margin: 0;
   font-size: 0.75rem;
   color: var(--text-muted);
@@ -748,7 +713,6 @@ export type SessionDetailView = {
   uptime: string;
   logsWsPath: string;
   tokenState: TokenState;
-  canPrompt?: boolean;
 };
 
 function transcriptFallbackHref(view: SessionDetailView): string {
@@ -785,12 +749,6 @@ function chatScript(view: SessionDetailView): string {
     });
     chat.addEventListener("stop", () => {
       void fetch(stopUrl, { method: "POST" });
-    });
-    chat.addEventListener("status", (ev) => {
-      const el = document.getElementById("stream-status");
-      if (!el) return;
-      const map = { connecting: "Connecting…", open: "Streaming live.", closed: "Disconnected", error: "Stream error — check API token in Settings." };
-      el.textContent = map[ev.detail?.status] ?? "";
     });
   }
 </script>`;

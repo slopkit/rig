@@ -84,7 +84,6 @@ describe("session detail page", () => {
     expect(html).toContain('"/sessions/warming-up/stop"');
     expect(html).toContain('addEventListener("prompt"');
     expect(html).toContain('addEventListener("stop"');
-    expect(html).not.toContain('class="prompt-form"');
   });
 
   test("a plain transcript fallback link keeps the token state", () => {
