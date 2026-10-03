@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 #
-# Build `rig` for a macOS target. Run this on a macOS host (or a runner that
-# has an Apple SDK); unlike the Linux musl builds, it cannot be cross-built on
-# the Linux/NixOS runners. `RIG_RUNTIME_DOWNLOAD_URL`, when set, is baked into
-# the binary by `rig-cli/build.rs`.
+# Cross-compile `rig` to macOS from Linux using zig (via cargo-zigbuild).
+#
+# No Apple SDK is required: `keyring` is disabled on macOS (see Cargo.toml), so
+# the final link needs only the libc stubs that zig bundles. `RIG_RUNTIME_DOWNLOAD_URL`,
+# when set, is baked into the binary by `rig-cli/build.rs`.
 #
 # Usage: [RIG_RUNTIME_DOWNLOAD_URL=…] scripts/build-rig-darwin.sh [target] [out]
 set -euo pipefail
@@ -22,7 +23,16 @@ esac
 
 mkdir -p "$(dirname "$out")"
 
-rustup target add "$target" >/dev/null 2>&1 || true
-cargo build --manifest-path "$root/rig-cli/Cargo.toml" --release --target "$target"
-install -m 0755 "$root/rig-cli/target/$target/release/rig" "$out"
-"$out" version
+exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
+let
+  overlay = import (builtins.getFlake "github:oxalica/rust-overlay");
+  pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/nixos-unstable") { overlays = [ overlay ]; };
+  rust = pkgs.rust-bin.stable.latest.default.override {
+    targets = [ "aarch64-apple-darwin" "x86_64-apple-darwin" ];
+  };
+in [ rust pkgs.cargo-zigbuild pkgs.zig pkgs.stdenv.cc ]
+' -c bash -c "
+  set -euo pipefail
+  cargo zigbuild --manifest-path '$root/rig-cli/Cargo.toml' --release --target '$target'
+  install -m 0755 '$root/rig-cli/target/$target/release/rig' '$out'
+"
