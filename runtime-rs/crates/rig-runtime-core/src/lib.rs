@@ -23,3 +23,4 @@ pub mod session_turn;
 pub mod sessions;
 pub mod store;
 pub mod version;
+pub mod web;

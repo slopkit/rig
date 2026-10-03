@@ -21,12 +21,16 @@ use rig_runtime_core::{
 use serde::Deserialize;
 use serde_json::json;
 
+mod web;
 mod ws;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) token: Arc<String>,
     pub(crate) registry: Arc<SessionRegistry>,
+    pub(crate) login_tickets: Arc<rig_runtime_core::web::LoginTicketStore>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) transcript_dist: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -62,9 +66,19 @@ async fn main() {
     let recover = registry.clone();
     tokio::spawn(async move { recover.recover().await });
 
+    let transcript_dist = std::env::var("RIG_TRANSCRIPT_DIST")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            let candidate = workspace_root.join("runtime/web-transcript/dist");
+            candidate.exists().then_some(candidate)
+        });
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
+        login_tickets: Arc::new(rig_runtime_core::web::LoginTicketStore::default()),
+        data_dir: config.data_dir.clone(),
+        transcript_dist,
     };
     let app = router(state);
 
@@ -134,9 +148,11 @@ fn router(state: AppState) -> Router {
                 .route("/sessions/{id}/shell/ws", get(ws::shell_ws)),
         );
 
+    let web = web::routes(state.clone());
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/v1", api)
+        .merge(web)
         .with_state(state)
 }
 
