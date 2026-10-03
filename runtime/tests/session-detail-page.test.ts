@@ -78,6 +78,10 @@ describe("session detail page", () => {
     expect(html).not.toContain("<iframe");
   });
 
+  test("the chat composer is disabled without a valid token", () => {
+    expect(detailPage("running")).toContain('chat.setAttribute("disabled"');
+  });
+
   test("the chat composer events forward to the prompt and stop endpoints", () => {
     const html = detailPage("running");
     expect(html).toContain('"/sessions/warming-up/prompt"');

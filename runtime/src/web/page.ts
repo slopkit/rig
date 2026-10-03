@@ -735,6 +735,7 @@ function chatScript(view: SessionDetailView): string {
   const promptUrl = ${JSON.stringify(`/sessions/${encodeURIComponent(view.name)}/prompt`)};
   const stopUrl = ${JSON.stringify(`/sessions/${encodeURIComponent(view.name)}/stop`)};
   const valid = ${JSON.stringify(view.tokenState === "valid")};
+  if (chat && !valid) chat.setAttribute("disabled", "");
   if (chat && valid) {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     chat.connect(webSocketSource({ url: proto + "//" + location.host + wsPath }));
