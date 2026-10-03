@@ -46,7 +46,8 @@ fn now_ms() -> i64 {
 /// `block_on`, which panics if called from inside the runtime's tokio workers.
 fn record(event: &AnalyticsEvent) {
     let event = event.clone();
-    let _ = tokio::task::spawn_blocking(move || record_operation(&event));
+    // Detached: the JoinHandle is intentionally dropped.
+    let _handle = tokio::task::spawn_blocking(move || record_operation(&event));
 }
 
 fn skip_analytics() -> bool {
