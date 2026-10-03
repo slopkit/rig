@@ -10,7 +10,8 @@ use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::root::resolve_root;
-use crate::runtime::client::{percent_encode_path_segment, RuntimeClient};
+use crate::core::url::encode_path_segment;
+use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::{is_local_url, resolve};
 use crate::runtime::session::{CreateSession, RuntimeSession, WorkdirSpec};
 use crate::runtime::supervisor;
@@ -285,7 +286,7 @@ pub fn format_session_started(
     let origin = url::Url::parse(runtime_url)
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_else(|_| runtime_url.trim_end_matches('/').to_string());
-    let encoded = percent_encode_path_segment(&name);
+    let encoded = encode_path_segment(&name);
     let url = match login {
         Some(ticket) => {
             let mut query = url::form_urlencoded::Serializer::new(String::new());

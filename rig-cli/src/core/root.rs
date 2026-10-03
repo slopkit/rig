@@ -95,8 +95,11 @@ mod tests {
 
     #[test]
     fn walks_up_at_most_eight_levels() {
-        // The devenv shell exports RIG_ROOT; clear it so the walk is exercised.
-        for key in ["RIG_ROOT", "KIT_ROOT", "AGENTFILE_ROOT"] {
+        // The devenv shell exports RIG_ROOT; clear it so the walk is exercised,
+        // then restore each variable so this test does not leak into others.
+        let keys = ["RIG_ROOT", "KIT_ROOT", "AGENTFILE_ROOT"];
+        let saved: Vec<Option<String>> = keys.iter().map(|key| std::env::var(key).ok()).collect();
+        for key in keys {
             std::env::remove_var(key);
         }
         let dir = tmp("walk");
@@ -108,6 +111,12 @@ mod tests {
         assert_eq!(resolve_root_from(&deep, &deep), deep);
         assert_eq!(resolve_root_from(&dir.join("a"), &dir.join("a")), dir);
         let _ = fs::remove_dir_all(&dir);
+        for (key, value) in keys.iter().zip(saved) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
     }
 
     #[test]

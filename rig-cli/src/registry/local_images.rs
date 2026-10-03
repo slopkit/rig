@@ -170,11 +170,9 @@ fn units_from_pull(pulled: &PulledImage) -> Vec<(String, String)> {
 
 pub fn record_pulled_image(db: &mut Connection, pulled: &PulledImage) -> Result<(), RigError> {
     let card = &pulled.card;
-    let tag = if card.tag.is_empty() {
-        "latest".to_string()
-    } else {
-        card.tag.clone()
-    };
+    // `card.tag ?? "latest"`: an absent tag was already defaulted to `latest`
+    // by deserialization, so an explicit empty tag is preserved here.
+    let tag = card.tag.clone();
     let card_json = serde_json::to_string(card).unwrap_or_else(|_| "{}".to_string());
     let tx = db.transaction()?;
     tx.execute(
