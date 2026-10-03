@@ -1,10 +1,10 @@
 use assert_cmd::Command;
 
+mod common;
+
 fn rig() -> Command {
-    let mut cmd = Command::cargo_bin("rig").unwrap();
-    cmd.env_remove("RIG_ROOT")
-        .env_remove("KIT_ROOT")
-        .env_remove("RIG_RUNTIME_URL")
+    let mut cmd = common::rig("attach-info");
+    cmd.env_remove("RIG_RUNTIME_URL")
         .env_remove("RIG_RUNTIME_TOKEN");
     cmd
 }

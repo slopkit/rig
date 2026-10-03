@@ -50,17 +50,20 @@ fn write_install_id(path: &Path, value: &str) -> std::io::Result<()> {
     writeln!(file, "{value}")
 }
 
+/// The four-line first-run notice, in order.
+pub fn notice_lines() -> [&'static str; 4] {
+    [
+        "rig: anonymous telemetry is enabled by default.",
+        "Collected: anonymous installation ID; sanitized command path; agent name, tag, and kind; runtime and CLI versions; OS and architecture; backend; timestamps; fixed results and error categories; byte counts; aggregate timings and counts; local or remote runtime.",
+        "Never collected: prompts or responses; source code or file contents; paths; raw arguments; environment variables; tokens or secrets; session names; registry credentials; user identity.",
+        "Disable with `rig config analytics off`. Aggregates are at https://analytics.slopkit.dev.",
+    ]
+}
+
 pub fn print_notice() {
-    eprintln!("rig: anonymous telemetry is enabled by default.");
-    eprintln!(
-        "Collected: anonymous installation ID; sanitized command path; agent name, tag, and kind; runtime and CLI versions; OS and architecture; backend; timestamps; fixed results and error categories; byte counts; aggregate timings and counts; local or remote runtime."
-    );
-    eprintln!(
-        "Never collected: prompts or responses; source code or file contents; paths; raw arguments; environment variables; tokens or secrets; session names; registry credentials; user identity."
-    );
-    eprintln!(
-        "Disable with `rig config analytics off`. Aggregates are at https://analytics.slopkit.dev."
-    );
+    for line in notice_lines() {
+        eprintln!("{line}");
+    }
 }
 
 #[cfg(test)]
@@ -72,6 +75,17 @@ mod tests {
             std::env::temp_dir().join(format!("rig-analytics-id-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir.join("analytics-install-id")
+    }
+
+    #[test]
+    fn notice_is_exactly_four_lines() {
+        let lines = notice_lines();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|line| !line.is_empty()));
+        assert!(lines[0].starts_with("rig: anonymous telemetry is enabled"));
+        assert!(lines[1].starts_with("Collected:"));
+        assert!(lines[2].starts_with("Never collected:"));
+        assert!(lines[3].starts_with("Disable with `rig config analytics off`"));
     }
 
     #[test]

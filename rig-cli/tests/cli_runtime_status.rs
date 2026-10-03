@@ -1,9 +1,8 @@
-use assert_cmd::Command;
+mod common;
 
 #[test]
 fn status_down_reports_failure() {
-    let assert = Command::cargo_bin("rig")
-        .unwrap()
+    let assert = common::rig("runtime-status")
         .args(["runtime", "status", "--color", "never"])
         .env("RIG_RUNTIME_URL", "https://127.0.0.1:1")
         .assert()

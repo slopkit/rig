@@ -249,6 +249,63 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_command_covers_every_noun_first_path() {
+        let paths: &[&[&str]] = &[
+            &["workspace", "new"],
+            &["layer", "new"],
+            &["layer", "list"],
+            &["layer", "add"],
+            &["layer", "remove"],
+            &["agent", "new"],
+            &["agent", "list"],
+            &["agent", "build"],
+            &["agent", "remove"],
+            &["session", "create"],
+            &["session", "list"],
+            &["session", "get"],
+            &["session", "suspend"],
+            &["session", "resume"],
+            &["runtime", "start"],
+            &["runtime", "restart"],
+            &["runtime", "stop"],
+            &["runtime", "status"],
+            &["runtime", "login"],
+            &["runtime", "switch"],
+            &["runtime", "list"],
+            &["repo", "remove"],
+            &["card", "serve"],
+            &["secrets", "check"],
+            &["config", "analytics"],
+            &["completion"],
+            &["inspect"],
+            &["pull"],
+            &["publish"],
+            &["attach"],
+            &["shell"],
+            &["nuke"],
+            &["update"],
+            &["version"],
+            &["help"],
+        ];
+        for words in paths {
+            let sanitized = sanitize_command(&args(words));
+            assert!(
+                !sanitized.is_empty(),
+                "no known path for {words:?}: sanitized to \"\""
+            );
+            assert!(
+                ANALYTICS_COMMAND_PATHS.contains(&sanitized.as_str()),
+                "{words:?} sanitized to unknown path {sanitized:?}"
+            );
+            assert_eq!(
+                sanitized,
+                words.join(" "),
+                "{words:?} did not sanitize to itself"
+            );
+        }
+    }
+
+    #[test]
     fn sanitize_agent_ref_reduces_urls_and_refs() {
         assert_eq!(
             sanitize_agent_ref("https://repo.slopkit.dev/agents/deepwriter@latest"),

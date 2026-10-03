@@ -112,30 +112,44 @@ where
     }
 }
 
-/// Fire-and-forget dispatch of one event. Every failure is swallowed.
+/// Total time the CLI will spend on one event's telemetry. Bounded so a slow
+/// or unreachable collector can never delay the command's output or exit code.
+pub const TELEMETRY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Best-effort dispatch of one event under a single, shared time budget.
+///
+/// One client is built for both the `/v1/batch` event and its `/v1/metrics`
+/// points, posted sequentially inside one [`TELEMETRY_TIMEOUT`] deadline, so
+/// telemetry adds at most ~1s and every failure is swallowed.
 pub fn record_and_dispatch(event: &AnalyticsEvent) {
     let options = resolve_options();
-    dispatch(event, &options, |url, authorization, body| {
-        let _ = post_json(url, authorization, body);
-    });
-}
+    let requests = build_requests(event);
+    if requests.is_empty() {
+        return;
+    }
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(TELEMETRY_TIMEOUT)
+        .build()
+    else {
+        return;
+    };
+    let authorization = authorization_header(&options.write_key);
 
-fn post_json(url: &str, authorization: &str, body: &Value) -> Result<(), ()> {
     block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| ())?;
-        client
-            .post(url)
-            .header("authorization", authorization)
-            .header("content-type", "application/json")
-            .json(body)
-            .send()
-            .await
-            .map_err(|_| ())?;
-        Ok::<(), ()>(())
-    })
+        let _ = tokio::time::timeout(TELEMETRY_TIMEOUT, async {
+            for request in &requests {
+                let url = format!("{}{}", options.host, request.path);
+                let _ = client
+                    .post(&url)
+                    .header("authorization", &authorization)
+                    .header("content-type", "application/json")
+                    .json(&request.body)
+                    .send()
+                    .await;
+            }
+        })
+        .await;
+    });
 }
 
 fn base64(input: &[u8]) -> String {

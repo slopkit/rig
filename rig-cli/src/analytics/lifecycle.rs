@@ -44,6 +44,35 @@ pub struct Lifecycle<'a> {
     pub sink: &'a dyn Sink,
 }
 
+/// Commands that never instrument: trivial local output (`version`, `help`,
+/// `completion`), pure local config (`config`), and state-destroying `nuke`.
+/// Skipping these avoids tokio startup, a network round trip, and recreating a
+/// data directory that the command just removed.
+pub const SKIPPED_COMMANDS: &[&str] = &["version", "help", "completion", "config", "nuke"];
+
+/// True when `args` names a command that must not touch analytics at all.
+/// An empty argv (`rig`) prints help and is skipped too. Leading global flags
+/// (`--json`, `--color <when>`, `-v`, `-q`) are stepped over first.
+pub fn should_skip(args: &[String]) -> bool {
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        match arg.as_str() {
+            "--json" | "-q" | "--quiet" | "-v" | "--verbose" => index += 1,
+            "--color" => index += 2,
+            _ if arg.starts_with("--color=") => index += 1,
+            _ if arg.len() > 1 && arg.starts_with('-') && arg[1..].bytes().all(|b| b == b'v') => {
+                index += 1
+            }
+            _ => break,
+        }
+    }
+    let Some(first) = args.get(index) else {
+        return true;
+    };
+    matches!(first.as_str(), "--version" | "-V" | "--help" | "-h")
+        || SKIPPED_COMMANDS.contains(&first.as_str())
+}
+
 /// `[analytics] enabled`, defaulting to `true` when the config is unreadable.
 pub fn config_enabled() -> bool {
     match config::load() {
@@ -86,6 +115,9 @@ pub fn with_analytics<F>(args: &[String], cli_version: &str, run: F) -> i32
 where
     F: FnOnce() -> i32,
 {
+    if should_skip(args) {
+        return run();
+    }
     let enabled = config_enabled();
     let started = Instant::now();
     let exit_code = run();
@@ -365,6 +397,39 @@ mod tests {
 
     fn words(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn should_skip_covers_trivial_and_state_destroying_commands() {
+        for args in [
+            vec!["version"],
+            vec!["help"],
+            vec!["help", "layer"],
+            vec!["completion", "bash"],
+            vec!["config", "analytics", "on"],
+            vec!["nuke", "--confirm"],
+            vec!["--version"],
+            vec!["-V"],
+            vec!["--help"],
+            vec!["-h"],
+            vec!["--json", "version"],
+            vec!["--color", "never", "version"],
+            vec!["--color=never", "help"],
+            vec!["-q", "completion", "bash"],
+        ] {
+            let args = words(&args);
+            assert!(should_skip(&args), "should skip: {args:?}");
+        }
+        assert!(should_skip(&[]), "bare rig prints help and should skip");
+        for args in [
+            vec!["pull", "deepwriter"],
+            vec!["agent", "build", "x"],
+            vec!["inspect", "x"],
+            vec!["update"],
+        ] {
+            let args = words(&args);
+            assert!(!should_skip(&args), "should not skip: {args:?}");
+        }
     }
 
     #[test]

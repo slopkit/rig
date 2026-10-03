@@ -1,9 +1,8 @@
-use assert_cmd::Command;
+mod common;
 
 #[test]
 fn json_global_flag_emits_json_for_version() {
-    let assert = Command::cargo_bin("rig")
-        .unwrap()
+    let assert = common::rig("global-flags")
         .args(["version", "--json", "--color", "never"])
         .assert()
         .success();

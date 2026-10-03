@@ -24,6 +24,18 @@ fn user_config(base: &Path) -> PathBuf {
     path
 }
 
+/// Analytics enabled with an unreachable collector: if `nuke` is correctly
+/// skipped, no install id is written back into the removed data dir.
+fn user_config_enabled(base: &Path) -> PathBuf {
+    let path = base.join("user-config-enabled.toml");
+    std::fs::write(
+        &path,
+        "[analytics]\nenabled = true\ningest_url = \"http://127.0.0.1:1\"\nwrite_key = \"test-key\"\n",
+    )
+    .unwrap();
+    path
+}
+
 #[test]
 fn confirm_removes_isolated_rig_paths_and_prints_each() {
     let base = temp_dir("confirm");
@@ -106,6 +118,55 @@ fn confirm_removes_isolated_rig_paths_and_prints_each() {
             path.display()
         );
     }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn confirm_with_analytics_enabled_leaves_the_data_dir_absent() {
+    let base = temp_dir("analytics-enabled");
+    let home = base.join("home");
+    let data = base.join("data");
+    let config = base.join("config");
+    let rig_cache = base.join("rig-cache");
+    for dir in [&home, &data, &config, &rig_cache] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let cfg = user_config_enabled(&base);
+
+    let output = Command::cargo_bin("rig")
+        .unwrap()
+        .args(["nuke", "--confirm"])
+        .env("HOME", &home)
+        .env("RIG_DATA_DIR", &data)
+        .env("RIG_CONFIG_DIR", &config)
+        .env("RIG_CACHE_DIR", &rig_cache)
+        .env("RIG_BIN", base.join("bin/rig"))
+        .env("RIG_NIX_BIN", base.join("bin/nix"))
+        .env("RIG_NIX_HOME", base.join("nix-home"))
+        .env("RIG_NIX_CACHE_DIR", base.join("nix-cache"))
+        .env("NP_LOCATION", base.join("np"))
+        .env("XDG_CACHE_HOME", base.join("xdg-cache"))
+        .env("RIG_USER_CONFIG", &cfg)
+        .env_remove("KIT_DATA_DIR")
+        .env_remove("KIT_CONFIG_DIR")
+        .env_remove("KIT_CACHE_DIR")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !data.exists(),
+        "nuke recreated the data dir; analytics ran for a state-destroying command"
+    );
+    assert!(
+        !data.join("analytics-install-id").exists(),
+        "nuke wrote an analytics install id back into the removed data dir"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
