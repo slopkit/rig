@@ -21,10 +21,12 @@ use rig_runtime_core::{
 use serde::Deserialize;
 use serde_json::json;
 
+mod ws;
+
 #[derive(Clone)]
-struct AppState {
-    token: Arc<String>,
-    registry: Arc<SessionRegistry>,
+pub(crate) struct AppState {
+    pub(crate) token: Arc<String>,
+    pub(crate) registry: Arc<SessionRegistry>,
 }
 
 #[tokio::main]
@@ -124,7 +126,13 @@ fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
-        ));
+        ))
+        .merge(
+            Router::new()
+                .route("/sessions/{id}/logs/ws", get(ws::logs_ws))
+                .route("/sessions/{id}/attach/ws", get(ws::attach_ws))
+                .route("/sessions/{id}/shell/ws", get(ws::shell_ws)),
+        );
 
     Router::new()
         .route("/healthz", get(healthz))
@@ -148,7 +156,7 @@ async fn require_bearer(
     }
 }
 
-fn authorized(token: &str, headers: &HeaderMap) -> bool {
+pub(crate) fn authorized(token: &str, headers: &HeaderMap) -> bool {
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -171,7 +179,7 @@ fn authorized(token: &str, headers: &HeaderMap) -> bool {
     false
 }
 
-fn constant_time_eq(a: &str, b: &str) -> bool {
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;

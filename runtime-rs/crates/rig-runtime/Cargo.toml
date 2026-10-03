@@ -12,7 +12,7 @@ path = "src/main.rs"
 [dependencies]
 rig-core = { path = "../rig-core" }
 rig-runtime-core = { path = "../rig-runtime-core" }
-axum = { version = "0.8", features = ["macros", "json"] }
+axum = { version = "0.8", features = ["macros", "json", "ws"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 serde = { version = "1", features = ["derive"] }
@@ -21,3 +21,5 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+portable-pty = "0.9"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
