@@ -204,8 +204,7 @@ build-rig-cli:
   stage: package
   tags:
     - nix
-  needs:
-    - set-version
+  needs: []
   before_script:
     - |
       set -euo pipefail
