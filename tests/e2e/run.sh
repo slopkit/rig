@@ -6,7 +6,7 @@
 #
 # Usage:
 #   tests/e2e/run.sh                       # install the published rig, test it
-#   RIG_E2E_AGENT=repo.slopkit.dev/support@latest tests/e2e/run.sh
+#   RIG_E2E_AGENT=repo.slopkit.dev/support:latest tests/e2e/run.sh
 #   RIG_E2E_SOURCE=bin \
 #     RIG_E2E_RIG_BIN=dist/rig-linux-x64 \
 #     RIG_E2E_RUNTIME_BIN=dist/rig-runtime-linux-x64 tests/e2e/run.sh
@@ -24,9 +24,9 @@ if [ -z "$CONTAINER" ]; then
   fi
 fi
 
-IMAGE="${RIG_E2E_IMAGE:-debian:bookworm-slim}"
+IMAGE="${RIG_E2E_IMAGE:-docker.io/library/debian:bookworm-slim}"
 SOURCE="${RIG_E2E_SOURCE:-install}"
-AGENT="${RIG_E2E_AGENT:-repo.slopkit.dev/deepwriter@latest}"
+AGENT="${RIG_E2E_AGENT:-repo.slopkit.dev/deepwriter:latest}"
 SESSION="${RIG_E2E_SESSION:-e2e-$(date +%s)}"
 
 tmp="$(mktemp -d)"

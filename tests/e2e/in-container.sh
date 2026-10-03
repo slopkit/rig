@@ -10,6 +10,12 @@ set -euo pipefail
 export PATH="$HOME/.local/bin:$PATH"
 export DEBIAN_FRONTEND=noninteractive
 
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then
+  printf "\n--- debug: runtime.log ---\n"; cat "$HOME/.config/rig/runtime.log" 2>/dev/null || true
+  printf "\n--- debug: rig cache ---\n"; find "$HOME/.cache/rig" -maxdepth 4 2>/dev/null | head -40 || true
+  printf "\n--- debug: data dir ---\n"; find "$HOME/.local/share/rig" -maxdepth 2 2>/dev/null | head -20 || true
+fi' EXIT
+
 say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 ok()   { printf '\033[1;32m  ok:\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31mFAIL: %s\033[0m\n' "$*" >&2; exit 1; }
@@ -83,13 +89,14 @@ say "pull $AGENT"
 rig pull "$AGENT"
 ok "pulled"
 
-say "inspect $AGENT"
-INSPECT="$(rig inspect "$AGENT")"
-echo "$INSPECT"
-ok "inspect prints"
+# Leaf artifact name: strip `<repo>/` and `:tag`/`@tag`.
+AGENT_LEAF="${AGENT##*/}"
+AGENT_LEAF="${AGENT_LEAF%%:*}"; AGENT_LEAF="${AGENT_LEAF%%@*}"
 
 say "agent list (pulled)"
-rig agent list --pulled
+AGENTS_OUT="$(rig agent list --pulled)"
+echo "$AGENTS_OUT"
+must_contain "$AGENTS_OUT" "$AGENT_LEAF" "pulled agent '$AGENT_LEAF' is listed"
 
 say "layer list (pulled)"
 rig layer list --pulled || true

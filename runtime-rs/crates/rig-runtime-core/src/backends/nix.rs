@@ -68,11 +68,24 @@ fn session_agent_source(agent: &str, workspace_root: &Path) -> AgentSource {
 }
 
 impl NixBackend {
+    /// Resolve the agent's materialize tree and session root. Resolution shells
+    /// out to `nix` and uses `block_on` internally, so it must run off the tokio
+    /// workers: building a runtime inside a runtime panics. Run it on a blocking
+    /// thread with an owned backend.
     async fn resolve_outputs(&self, agent: &str) -> Result<ResolvedOutputs, RigError> {
-        match session_agent_source(agent, &self.workspace_root) {
-            AgentSource::Image(reference) => self.resolve_image_outputs(&reference),
-            AgentSource::Catalog(name) => self.resolve_catalog_outputs(&name),
-        }
+        let backend = NixBackend {
+            workspace_root: self.workspace_root.clone(),
+            data_dir: self.data_dir.clone(),
+        };
+        let agent = agent.to_string();
+        tokio::task::spawn_blocking(move || {
+            match session_agent_source(&agent, &backend.workspace_root) {
+                AgentSource::Image(reference) => backend.resolve_image_outputs(&reference),
+                AgentSource::Catalog(name) => backend.resolve_catalog_outputs(&name),
+            }
+        })
+        .await
+        .map_err(|e| RigError::new(format!("session resolve task failed: {e}")))?
     }
 
     fn resolve_image_outputs(&self, reference: &str) -> Result<ResolvedOutputs, RigError> {

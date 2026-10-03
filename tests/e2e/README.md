@@ -18,7 +18,8 @@ tests/e2e/run.sh
 
 By default it installs the published `rig` from
 `https://rig.slopkit.dev/install.sh` and pulls
-`repo.slopkit.dev/deepwriter@latest`. Use `support@latest` for a smaller pull.
+`repo.slopkit.dev/deepwriter:latest`. Use `repo.slopkit.dev/support:latest` for a
+smaller pull.
 
 ## Knobs
 
@@ -26,7 +27,7 @@ By default it installs the published `rig` from
 |---|---|---|
 | `RIG_E2E_CONTAINER` | auto (`docker`, then `podman`) | Container runtime |
 | `RIG_E2E_IMAGE` | `debian:bookworm-slim` | Base image |
-| `RIG_E2E_AGENT` | `repo.slopkit.dev/deepwriter@latest` | Agent image to pull/create |
+| `RIG_E2E_AGENT` | `repo.slopkit.dev/deepwriter:latest` | Agent image to pull/create |
 | `RIG_E2E_SESSION` | `e2e-<epoch>` | Session name |
 | `RIG_E2E_PORT` | `18080` | Runtime port inside the container |
 | `RIG_VERSION` | `latest` | Published CLI version to install |
