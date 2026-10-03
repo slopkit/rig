@@ -304,7 +304,7 @@ mod tests {
         let url = download_url("https://example.test/rig/1.0.0", "1.0.0");
         assert_eq!(
             url,
-            format!("https://example.test/rig/1.0.0/{}", artifact_name())
+            format!("https://example.test/rig/1.0.0/{}", artifact_file_name())
         );
     }
 
