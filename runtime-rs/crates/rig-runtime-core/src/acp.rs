@@ -157,17 +157,20 @@ pub fn begin_session_turn(bridge: &AcpBridge, session_id: &str, prompt: &str) {
     );
 }
 
-/// Record the turn's result (unless updates were streamed live).
+/// Record the turn's result.
 pub fn complete_session_turn(
     bridge: &AcpBridge,
     session_id: &str,
     output: &str,
     updates: Option<&[Value]>,
-    streamed_updates: bool,
+    _streamed_updates: bool,
 ) {
-    if !streamed_updates {
-        push_work_updates(bridge, session_id, output, updates);
-    }
+    // Always record `updates` here. The `streamed_updates` flag was meant to
+    // suppress re-pushing updates that `on_update` already streamed live, but
+    // the current runtime never wires `on_update` (harness runs pass `None`),
+    // so the collected updates are the only copy — skipping them lost the
+    // agent's reply from the transcript.
+    push_work_updates(bridge, session_id, output, updates);
     bridge.mark_replayed(session_id);
 }
 
