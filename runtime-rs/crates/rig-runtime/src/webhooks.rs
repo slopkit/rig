@@ -11,6 +11,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use rig_core::registry::local_images::{find_agent_materialize_path, open_rig_db};
 use rig_runtime_core::triggers::{
     auth::{verify_provider_auth, AuthContext},
     catalog::{match_route, read_trigger_providers, read_triggers},
@@ -34,7 +35,7 @@ pub async fn webhook(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    let home = match state.registry.resolve_agent_materialize(&agent).await {
+    let home = match resolve_agent_home(&state, &agent).await {
         Ok(home) => home,
         Err(_) => return (StatusCode::NOT_FOUND, "unknown agent\n").into_response(),
     };
@@ -216,6 +217,26 @@ pub async fn webhook(
     );
     axum::Json(json!({"ok": true, "session": delivery.session.and_then(|s| s.name)}))
         .into_response()
+}
+
+async fn resolve_agent_home(state: &AppState, agent: &str) -> Result<String, ()> {
+    // Fast path: the local DB already has a materialized image with the trigger
+    // catalog — no network, and deterministic across redeploys.
+    if let Ok(db) = open_rig_db(&state.data_dir) {
+        if let Some(home) = find_agent_materialize_path(&db, agent, &state.data_dir.join("store"))
+        {
+            let home = home.to_string_lossy().into_owned();
+            if read_trigger_providers(&home).is_some() {
+                return Ok(home);
+            }
+        }
+    }
+    // Slow path: pull (or reuse) a fresh image, then record it.
+    state
+        .registry
+        .resolve_agent_materialize(agent)
+        .await
+        .map_err(|_| ())
 }
 
 fn lower_headers(headers: &HeaderMap) -> BTreeMap<String, String> {

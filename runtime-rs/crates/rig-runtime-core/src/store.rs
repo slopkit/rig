@@ -129,7 +129,7 @@ impl SessionStore {
     }
 
     pub fn delete(&self, id: &str) -> Result<bool, RigError> {
-        let mut conn = self.lock();
+        let conn = self.lock();
         let changed = conn
             .execute("DELETE FROM sessions WHERE id = ?1", params![id])
             .map_err(|e| RigError::new(format!("cannot delete session {id}: {e}")))?;
