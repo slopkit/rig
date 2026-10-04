@@ -20,6 +20,9 @@ in
       DEEPSEEK_API_KEY = variables.DEEPSEEK_API_KEY;
       SLACK_SIGNING_SECRET = variables.SLACK_SIGNING_SECRET;
       SLACK_BOT_TOKEN = variables.SLACK_BOT_TOKEN;
+      # Trigger provider auth: kit-relay POSTs webhooks with x-gitlab-token.
+      GITLAB_WEBHOOK_TOKEN = variables.GITLAB_WEBHOOK_TOKEN or
+        variables.KIT_WEBHOOK_TOKEN or "";
       SECRETSPEC_PROVIDER = "env";
     } // (if preview then {} else {
       GITLAB_TOKEN = variables.GITLAB_GROUP_ACCESS_TOKEN or
