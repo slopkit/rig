@@ -143,8 +143,9 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 - Names are first-class addresses: `rig attach review-mr-42`, API `/v1/sessions/by-name/review-mr-42`, etc.
 - **Create may include initial work** in one request (no create-then-message round trip required):
 
-  `POST /v1/sessions { name?, agent, backend, work?: { prompt | event }, … }`
+  `POST /v1/sessions { name?, agent, backend, work?: { prompt | event }, env?, … }`
 
+- **Create-time `env`.** `POST /v1/sessions` takes a per-session `env` map of strings. The runtime persists it with the session and merges it over agent secrets for the harness process, stdio MCP servers, and the session services declared in `services.json`. That is how a caller passes per-session secrets the shared runtime env does not carry. Runtime-set `CI_*` values and a layer's own `service.env` override `env` in turn, so `FLUE_LISTEN` and the bound port stay authoritative. Resume replays it from the persisted record.
 - Idle policy may **suspend** (`firecracker`) or leave warm (`nix`).
 - The runtime persists sessions in `$RIG_DATA_DIR/rigdb.sqlite` and resumes running/idle/creating ones on listen.
 - CI **attaches** to named/id sessions. Webhook ingress **upserts** a session from the trigger `session` Mustache (Slack: workspace + channel, prefixed with the agent leaf), else the agent image name; create if missing, prompt if running/resumed, live NATO sibling if that name is dead, 409 only when `?session=` pins a stopped/failed session. They do not spawn ad-hoc runtimes outside the runtime.
