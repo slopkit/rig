@@ -3562,6 +3562,7 @@ dependencies = [
  "axum-server",
  "chrono",
  "futures-util",
+ "percent-encoding",
  "portable-pty",
  "rig-core",
  "rig-runtime-core",
