@@ -367,23 +367,60 @@ impl S3Client {
         })
     }
 
+    /// Send one signed request, retrying transient transport failures.
+    ///
+    /// An agent publish runs one thread per layer, so a burst of TLS handshakes
+    /// to the S3 endpoint can drop one connection; a single dropped request must
+    /// not abort the whole publish. Every attempt is re-signed because the
+    /// `x-amz-date` may have advanced by the time it is retried.
+    async fn send_with_retry(
+        &self,
+        method: reqwest::Method,
+        key: &str,
+        payload_hash: &str,
+        extra: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<reqwest::Response, RigError> {
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut last_error: Option<reqwest::Error> = None;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let prepared = self.prepare(method.as_str(), key, payload_hash, extra)?;
+            let mut request = self.http.request(method.clone(), &prepared.url);
+            if let Some(bytes) = body {
+                request = request.body(bytes.to_vec());
+            }
+            let request = apply_headers(request, &prepared.headers);
+            match request.send().await {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    let transient = error.is_timeout() || error.is_connect();
+                    if !transient || attempt == MAX_ATTEMPTS {
+                        return Err(transport_error(method.as_str(), key, error));
+                    }
+                    last_error = Some(error);
+                    tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+                }
+            }
+        }
+        Err(transport_error(
+            method.as_str(),
+            key,
+            last_error.expect("at least one attempt"),
+        ))
+    }
+
     /// Upload `bytes`, always setting `x-amz-acl: public-read`.
     pub async fn put(&self, key: &str, bytes: &[u8], content_type: &str) -> Result<(), RigError> {
         let payload_hash = sha256_hex(bytes);
-        let prepared = self.prepare(
-            "PUT",
-            key,
-            &payload_hash,
-            &[("content-type", content_type), ("x-amz-acl", "public-read")],
-        )?;
-        let request = apply_headers(
-            self.http.put(&prepared.url).body(bytes.to_vec()),
-            &prepared.headers,
-        );
-        let response = request
-            .send()
-            .await
-            .map_err(|e| transport_error("PUT", key, e))?;
+        let response = self
+            .send_with_retry(
+                reqwest::Method::PUT,
+                key,
+                &payload_hash,
+                &[("content-type", content_type), ("x-amz-acl", "public-read")],
+                Some(bytes),
+            )
+            .await?;
         let status = response.status();
         if status.is_success() {
             return Ok(());
@@ -396,11 +433,9 @@ impl S3Client {
 
     /// Fetch an object. `None` on 404.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, RigError> {
-        let prepared = self.prepare("GET", key, EMPTY_SHA256, &[])?;
-        let response = apply_headers(self.http.get(&prepared.url), &prepared.headers)
-            .send()
-            .await
-            .map_err(|e| transport_error("GET", key, e))?;
+        let response = self
+            .send_with_retry(reqwest::Method::GET, key, EMPTY_SHA256, &[], None)
+            .await?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -420,11 +455,9 @@ impl S3Client {
 
     /// True when the object exists.
     pub async fn head(&self, key: &str) -> Result<bool, RigError> {
-        let prepared = self.prepare("HEAD", key, EMPTY_SHA256, &[])?;
-        let response = apply_headers(self.http.head(&prepared.url), &prepared.headers)
-            .send()
-            .await
-            .map_err(|e| transport_error("HEAD", key, e))?;
+        let response = self
+            .send_with_retry(reqwest::Method::HEAD, key, EMPTY_SHA256, &[], None)
+            .await?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(false);
@@ -437,11 +470,9 @@ impl S3Client {
 
     /// Delete an object (idempotent; a missing key is not an error).
     pub async fn delete(&self, key: &str) -> Result<(), RigError> {
-        let prepared = self.prepare("DELETE", key, EMPTY_SHA256, &[])?;
-        let response = apply_headers(self.http.delete(&prepared.url), &prepared.headers)
-            .send()
-            .await
-            .map_err(|e| transport_error("DELETE", key, e))?;
+        let response = self
+            .send_with_retry(reqwest::Method::DELETE, key, EMPTY_SHA256, &[], None)
+            .await?;
         let status = response.status();
         if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
             return Ok(());
