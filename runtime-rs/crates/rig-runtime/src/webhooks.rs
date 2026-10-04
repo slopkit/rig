@@ -11,7 +11,6 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use rig_core::registry::local_images::{find_agent_materialize_path, open_rig_db};
 use rig_runtime_core::triggers::{
     auth::{verify_provider_auth, AuthContext},
     catalog::{match_route, read_trigger_providers, read_triggers},
@@ -35,14 +34,10 @@ pub async fn webhook(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    let db = match open_rig_db(&state.data_dir) {
-        Ok(db) => db,
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "db unavailable\n").into_response(),
+    let home = match state.registry.resolve_agent_materialize(&agent).await {
+        Ok(home) => home,
+        Err(_) => return (StatusCode::NOT_FOUND, "unknown agent\n").into_response(),
     };
-    let Some(home) = find_agent_materialize_path(&db, &agent, &state.data_dir.join("store")) else {
-        return (StatusCode::NOT_FOUND, "unknown agent\n").into_response();
-    };
-    let home = home.to_string_lossy().into_owned();
     let Some(providers) = read_trigger_providers(&home) else {
         return (StatusCode::NOT_FOUND, "no trigger providers\n").into_response();
     };

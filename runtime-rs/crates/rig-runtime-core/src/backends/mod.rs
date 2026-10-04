@@ -49,6 +49,16 @@ pub trait Backend: Send + Sync {
     /// work — the registry enqueues that after persisting the record.
     async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError>;
 
+    /// Resolve (pull if needed) an agent image ref, returning the materialized
+    /// store path. Only the `nix` backend supports this today; other backends
+    /// error. Used by webhook/trigger ingress to fetch an agent on demand.
+    async fn resolve_materialize(&self, _agent: &str) -> Result<String, RigError> {
+        Err(RigError::new(format!(
+            "backend '{}' cannot resolve agents",
+            self.id()
+        )))
+    }
+
     async fn suspend(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
         Err(RigError::new(format!(
             "backend '{}' cannot suspend",

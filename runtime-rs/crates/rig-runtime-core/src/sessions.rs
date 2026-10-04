@@ -93,6 +93,16 @@ impl SessionRegistry {
         }
     }
 
+    /// Resolve (pull if needed) an agent image ref and return its materialized
+    /// store path. Used by webhook/trigger ingress to fetch an agent on demand.
+    pub async fn resolve_agent_materialize(&self, agent: &str) -> Result<String, RigError> {
+        let backend = self
+            .backends
+            .get("nix")
+            .ok_or_else(|| RigError::new("nix backend missing"))?;
+        backend.resolve_materialize(agent).await
+    }
+
     fn take_names(&self) -> Result<HashSet<String>, RigError> {
         Ok(self
             .db
