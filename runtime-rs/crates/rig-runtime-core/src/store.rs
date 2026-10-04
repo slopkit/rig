@@ -63,8 +63,13 @@ impl SessionStore {
             .map_err(|e| RigError::new(format!("cannot encode session record: {e}")))?;
         self.lock()
             .execute(
-                "INSERT INTO sessions (id, name, agent, backend, status, created_at, error, record_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                // Write `turn_state` explicitly: databases created by the
+                // TypeScript runtime have `turn_state TEXT NOT NULL` without a
+                // default, and `CREATE TABLE IF NOT EXISTS` cannot add one to an
+                // existing table. Omit it from the DO UPDATE so a future runtime
+                // turn state is preserved.
+                "INSERT INTO sessions (id, name, agent, backend, status, created_at, error, record_json, turn_state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'idle')
                  ON CONFLICT(id) DO UPDATE SET
                    name = excluded.name,
                    agent = excluded.agent,
@@ -231,6 +236,40 @@ mod tests {
                 .unwrap();
         }
         let store = SessionStore::open(dir.path()).unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn upserts_into_a_legacy_table_without_turn_state_default() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("rigdb.sqlite")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    name TEXT UNIQUE,
+                    agent TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    error TEXT,
+                    work_json TEXT,
+                    turn_state TEXT NOT NULL,
+                    record_json TEXT NOT NULL DEFAULT '{}'
+                );",
+            )
+            .unwrap();
+        }
+        let store = SessionStore::open(dir.path()).unwrap();
+        store
+            .upsert(&SessionRecord::new(
+                "id-1".into(),
+                None,
+                "a".into(),
+                "nix".into(),
+                "t".into(),
+            ))
+            .unwrap();
         assert_eq!(store.list().unwrap().len(), 1);
     }
 }
