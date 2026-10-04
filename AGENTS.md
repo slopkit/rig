@@ -143,8 +143,9 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 - Names are first-class addresses: `rig attach review-mr-42`, API `/v1/sessions/by-name/review-mr-42`, etc.
 - **Create may include initial work** in one request (no create-then-message round trip required):
 
-  `POST /v1/sessions { name?, agent, backend, work?: { prompt | event }, env?, … }`
+  `POST /v1/sessions { name?, agent, backend, work?: { prompt, context? }, env?, … }`
 
+- **Context is session-scoped.** The runtime keeps one JSON object per session at `$HOME/context.json`. `work.context` deep-merges into that object before the harness runs, and the harness receives the merged result: service work over HTTP gets `{ conversationId, prompt, context }`, and the argv runner gets `--id` / `--message` / `--data`. Triggers default the merge to the webhook `payload`, so a tool reads the triggering event from `context.json` instead of re-rendering the prompt. Writes take a per-session lock and go through a temp file then rename, so a concurrent reader never sees a partial object.
 - **Create-time `env`.** `POST /v1/sessions` takes a per-session `env` map of strings. The runtime persists it with the session and merges it over agent secrets for the harness process and, on the `nix` backend, for the stdio MCP servers and session services declared in `services.json`. That is how a caller passes per-session secrets the shared runtime env does not carry. Runtime-set `CI_*` values and a layer's own `service.env` override `env` in turn, so `FLUE_LISTEN` and the bound port stay authoritative. Resume replays it from the persisted record.
 - Idle policy may **suspend** (`firecracker`) or leave warm (`nix`).
 - The runtime persists sessions in `$RIG_DATA_DIR/rigdb.sqlite` and resumes running/idle/creating ones on listen.
@@ -154,7 +155,7 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 
 On `session create`, the runtime prepares a per-session volume tree and records mounts on the session:
 
-- **On disk:** `$RIG_DATA_DIR/sessions/<id>/home` (persisted `$HOME`), `workdir/` (clone/persistent kinds), `root-path` (Nix store path of the devenv-evaluated root), `meta.json`.
+- **On disk:** `$RIG_DATA_DIR/sessions/<id>/home` (persisted `$HOME`, holding `context.json`), `workdir/` (clone/persistent kinds), `root-path` (Nix store path of the devenv-evaluated root), `meta.json`.
 - **Inside the root** (bubblewrap today; Firecracker guest later): `/` = devenv-evaluated env; `$HOME=/home/agent` with materialized agent files at the home root (no `.agent` wrapper); cwd `/home/agent/workdir` (bind of host path, clone, or persistent volume).
 - **Workdir kinds:** `host` (bind host path), `clone` (`url` + optional `ref`), `persistent` (named dir under `$RIG_DATA_DIR/workdirs/<name>`). Default if omitted: `{ kind: "persistent", name: "<session-id>" }`. CLI: `--workdir-host`, `--workdir-clone`, `--workdir-persistent`, `--workdir-ref` (clone only). Clone URLs and refs are argv for `git`, so the runtime rejects leading `-`, restricts transports to `http(s)`, `ssh`, `git`, `git+ssh`, `file` (or scp-like `[user@]host:path`), and passes `--` before positionals.
 - **`rig shell <session>`** — runtime bash PTY (`bwrapEnterArgs` interactive `/bin/bash -i`) over `/v1/sessions/:id/shell/ws`. Same `--runtime` / `RIG_RUNTIME_URL` as attach. `--script` runs commands in that shell. Refused for `stopped` / `failed` / `suspended` sessions. Do not bwrap relay `/data` paths on the laptop.

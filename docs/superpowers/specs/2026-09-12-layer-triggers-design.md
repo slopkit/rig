@@ -190,7 +190,7 @@ GitLab/GitHub/Slack keep their native JSON body. Session/workdir ride on the que
 
 Session name, live-vs-dead lookup, and create-when-needed: [trigger session identity](./2026-09-13-trigger-session-identity-design.md). Slack uses workspace + channel, not the agent image name.
 
-Prompt files still render with Mustache (`payload`, `headers`, `query`, `body`) after the session is resolved. Missing paths are empty. Sections (`#` / `^`) are supported. HTML escaping is off. Delivery is `runSessionHarness` / ACP `session/prompt`, queued when a prompt is already in flight.
+Prompt files still render with Mustache (`payload`, `headers`, `query`, `body`) after the session is resolved. Missing paths are empty. Sections (`#` / `^`) are supported. HTML escaping is off. Delivery is `runSessionHarness` / ACP `session/prompt`, queued when a prompt is already in flight. The trigger also merges the webhook `payload` into the session context, so tools read the triggering event from `context.json`. Only a non-empty JSON object contributes; anything else leaves the context untouched.
 
 ### Handlers
 

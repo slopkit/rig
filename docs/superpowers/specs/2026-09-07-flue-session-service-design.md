@@ -121,10 +121,14 @@ Content-Type: application/json
 
 {
   "conversationId": "<session id or caller id>",
-  "message": "<prompt text>",
-  "data": { }
+  "prompt": "<prompt text>",
+  "context": { }
 }
 ```
+
+`prompt` is required. `context` is the session context object (the merged
+`context.json`); the service passes it to Flue as `initialData`. `conversationId`
+is the session context's `conversationId` when set, otherwise the session id.
 
 Response:
 
