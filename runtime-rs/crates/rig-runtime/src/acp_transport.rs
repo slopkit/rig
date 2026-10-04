@@ -13,7 +13,7 @@ use agent_client_protocol::schema::v1::{
     PromptResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
 };
 use agent_client_protocol::{on_receive_request, Agent, ConnectTo};
-use agent_client_protocol_http::{AcpHttpServer, ServerOptions};
+use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use axum::Router;
 use rig_runtime_core::session::SessionSpec;
 use rig_runtime_core::sessions::SessionRegistry;
@@ -24,6 +24,11 @@ pub fn acp_router(registry: Arc<SessionRegistry>, default_agent: Option<String>)
         .with_options(ServerOptions {
             path: "/v1/acp".to_string(),
             health_endpoint: false,
+            // The transcript page opens a same-origin WebSocket from the
+            // browser, which always sends an `Origin` header. The default
+            // `Disabled` CORS rejects any origin, so accept any origin (the
+            // endpoint is still cookie/bearer-authenticated).
+            cors: CorsOptions::allow_any_origin(),
             ..Default::default()
         });
     server.into_router()
