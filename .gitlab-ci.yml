@@ -413,7 +413,11 @@ publish-images:
       : "${AWS_ACCESS_KEY_ID:?set AWS_ACCESS_KEY_ID in CI variables}"
       : "${AWS_SECRET_ACCESS_KEY:?set AWS_SECRET_ACCESS_KEY in CI variables}"
       chmod +x dist/rig-linux-x64
-      dist/rig-linux-x64 publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
+      # Layer flake archives shell out to `tar` (and `gzip` for -z); the nix
+      # runner does not carry them on PATH.
+      nix --extra-experimental-features 'nix-command flakes' \
+        shell nixpkgs#gnutar nixpkgs#gzip \
+        -c dist/rig-linux-x64 publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
