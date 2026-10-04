@@ -53,6 +53,11 @@ impl SessionRegistry {
         for (session_id, at, update) in db.load_all_session_updates()? {
             bridge.restore(&session_id, at, update);
         }
+        let logs = crate::session_logs::session_log_store();
+        logs.set_store(db.clone());
+        for (session_id, frame) in db.load_all_log_frames()? {
+            logs.restore(&session_id, frame);
+        }
         Ok(Arc::new(Self {
             backends,
             db,

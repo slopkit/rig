@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS session_updates (
     update_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_session_updates_session ON session_updates (session_id);
+
+CREATE TABLE IF NOT EXISTS session_logs (
+    session_id TEXT NOT NULL,
+    at TEXT NOT NULL,
+    stream TEXT NOT NULL,
+    frame_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_logs_session ON session_logs (session_id);
 ";
 
 #[derive(Clone)]
@@ -121,10 +129,17 @@ impl SessionStore {
     }
 
     pub fn delete(&self, id: &str) -> Result<bool, RigError> {
-        let changed = self
-            .lock()
+        let mut conn = self.lock();
+        let changed = conn
             .execute("DELETE FROM sessions WHERE id = ?1", params![id])
             .map_err(|e| RigError::new(format!("cannot delete session {id}: {e}")))?;
+        if changed > 0 {
+            let _ = conn.execute(
+                "DELETE FROM session_updates WHERE session_id = ?1",
+                params![id],
+            );
+            let _ = conn.execute("DELETE FROM session_logs WHERE session_id = ?1", params![id]);
+        }
         Ok(changed > 0)
     }
 
@@ -218,6 +233,57 @@ impl SessionStore {
             .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
+    }
+
+    /// Append one process log frame to the durable store.
+    pub fn append_log_frame(
+        &self,
+        session_id: &str,
+        frame: &crate::session_logs::LogFrame,
+    ) -> Result<(), RigError> {
+        let json = serde_json::to_string(frame)
+            .map_err(|e| RigError::new(format!("cannot encode log frame: {e}")))?;
+        let stream = match frame.stream {
+            crate::session_logs::LogStream::Session => "session",
+            crate::session_logs::LogStream::Process => "process",
+        };
+        self.lock()
+            .execute(
+                "INSERT INTO session_logs (session_id, at, stream, frame_json) VALUES (?1, ?2, ?3, ?4)",
+                params![session_id, frame.at, stream, json],
+            )
+            .map_err(|e| RigError::new(format!("cannot write log frame: {e}")))?;
+        Ok(())
+    }
+
+    /// Load every session's process logs for recovery: `(session_id, frame)`.
+    pub fn load_all_log_frames(
+        &self,
+    ) -> Result<Vec<(String, crate::session_logs::LogFrame)>, RigError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT session_id, frame_json FROM session_logs ORDER BY rowid")
+            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let session_id: String = row.get(0)?;
+                let json: String = row.get(1)?;
+                let frame = serde_json::from_str(&json).unwrap_or_else(|_| {
+                    crate::session_logs::LogFrame {
+                        stream: crate::session_logs::LogStream::Process,
+                        channel: None,
+                        category: None,
+                        text: String::new(),
+                        at: String::new(),
+                        kind: None,
+                        tool: None,
+                    }
+                });
+                Ok((session_id, frame))
+            })
+            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))
     }
 
     fn query_one(

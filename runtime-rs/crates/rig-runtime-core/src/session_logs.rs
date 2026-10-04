@@ -100,6 +100,7 @@ struct Inner {
     max_bytes: usize,
     buckets: HashMap<String, Bucket>,
     senders: HashMap<String, broadcast::Sender<LogFrame>>,
+    store: Option<crate::store::SessionStore>,
 }
 
 #[derive(Clone)]
@@ -120,7 +121,26 @@ impl SessionLogStore {
                 max_bytes,
                 buckets: HashMap::new(),
                 senders: HashMap::new(),
+                store: None,
             })),
+        }
+    }
+
+    /// Attach the durable store so process frames persist across restarts.
+    pub fn set_store(&self, store: crate::store::SessionStore) {
+        self.inner.lock().expect("session log store").store = Some(store);
+    }
+
+    /// Restore a persisted frame into the in-memory ring buffer (recovery).
+    pub fn restore(&self, session_id: &str, frame: LogFrame) {
+        let mut inner = self.inner.lock().expect("session log store");
+        let max_bytes = inner.max_bytes;
+        let bucket = inner.buckets.entry(session_id.to_string()).or_default();
+        bucket.bytes += frame.text.len();
+        bucket.frames.push(frame);
+        while bucket.bytes > max_bytes && !bucket.frames.is_empty() {
+            let dropped = bucket.frames.remove(0);
+            bucket.bytes = bucket.bytes.saturating_sub(dropped.text.len());
         }
     }
 
@@ -140,17 +160,26 @@ impl SessionLogStore {
             kind: frame.kind,
             tool: frame.tool,
         };
-        let mut inner = self.inner.lock().expect("session log store");
-        let max_bytes = inner.max_bytes;
-        let bucket = inner.buckets.entry(session_id.to_string()).or_default();
-        bucket.bytes += item.text.len();
-        bucket.frames.push(item.clone());
-        while bucket.bytes > max_bytes && !bucket.frames.is_empty() {
-            let dropped = bucket.frames.remove(0);
-            bucket.bytes = bucket.bytes.saturating_sub(dropped.text.len());
-        }
-        if let Some(sender) = inner.senders.get(session_id) {
-            let _ = sender.send(item.clone());
+        let store = {
+            let mut inner = self.inner.lock().expect("session log store");
+            let max_bytes = inner.max_bytes;
+            let bucket = inner.buckets.entry(session_id.to_string()).or_default();
+            bucket.bytes += item.text.len();
+            bucket.frames.push(item.clone());
+            while bucket.bytes > max_bytes && !bucket.frames.is_empty() {
+                let dropped = bucket.frames.remove(0);
+                bucket.bytes = bucket.bytes.saturating_sub(dropped.text.len());
+            }
+            if let Some(sender) = inner.senders.get(session_id) {
+                let _ = sender.send(item.clone());
+            }
+            inner.store.clone()
+        };
+        // Persist process frames outside the log-store lock.
+        if let Some(store) = &store {
+            if item.stream == LogStream::Process {
+                let _ = store.append_log_frame(session_id, &item);
+            }
         }
         item
     }
