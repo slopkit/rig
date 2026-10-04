@@ -15,7 +15,7 @@ export type CreateSessionInput = {
   name?: string;
   agent: string;
   backend?: "nix" | "firecracker";
-  work?: { prompt?: string; event?: unknown };
+  work?: { prompt?: string; context?: unknown };
   workdir?: WorkdirSpec;
 };
 

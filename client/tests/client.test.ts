@@ -106,7 +106,7 @@ describe("RuntimeClient", () => {
       name: "n1",
       agent: "repo.slopkit.dev/agency-developer:latest",
       backend: "nix",
-      work: { prompt: "hi", event: { role: "developer" } },
+      work: { prompt: "hi", context: { role: "developer" } },
       workdir: { kind: "clone", url: "https://example.com/repo.git", ref: "main" },
     });
     expect(created.id).toBe("new");
@@ -117,7 +117,7 @@ describe("RuntimeClient", () => {
         name: "n1",
         agent: "repo.slopkit.dev/agency-developer:latest",
         backend: "nix",
-        work: { prompt: "hi", event: { role: "developer" } },
+        work: { prompt: "hi", context: { role: "developer" } },
         workdir: { kind: "clone", url: "https://example.com/repo.git", ref: "main" },
       },
     });
