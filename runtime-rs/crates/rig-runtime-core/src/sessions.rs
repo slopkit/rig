@@ -404,7 +404,12 @@ impl SessionRegistry {
             return;
         }
         // Re-lift the runtime (processes + services) if the backend is there.
+        // A fresh runtime has no processes, so `resume` restarts them — but it
+        // only accepts Idle/Suspended. Sessions left Running/Creating by the
+        // restart must be marked idle first, or recovery errors and the whole
+        // workflow stalls until a human recreates them.
         if let Some(backend) = self.backends.get("nix") {
+            record.status = SessionStatus::Idle;
             let mut running = record.clone();
             if let Err(err) = backend.resume(&mut running).await {
                 runtime_log(format!(
