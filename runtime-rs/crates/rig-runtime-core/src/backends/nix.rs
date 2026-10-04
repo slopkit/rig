@@ -173,6 +173,11 @@ impl NixBackend {
             process_env.insert(key.clone(), value.clone());
         }
         let mut service_env: BTreeMap<String, String> = secrets.iter().cloned().collect();
+        // Create-time env the caller supplied (e.g. per-session secrets the
+        // shared runtime env does not carry). Mirrors `process_env`.
+        for (key, value) in &session.env {
+            service_env.insert(key.clone(), value.clone());
+        }
         for (key, value) in agency_mr_env_from_work(session.work.as_ref()) {
             service_env.insert(key, value);
         }

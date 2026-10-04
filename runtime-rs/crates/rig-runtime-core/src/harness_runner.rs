@@ -701,6 +701,9 @@ pub async fn run_session_harness(
     let secrets = agency_session_secrets_for_home(&session.agent, &fs.home_dir);
     let mr_env = agency_mr_env_from_work(work.or(session.work.as_ref()));
     let mut env: Vec<(String, String)> = secrets.clone();
+    for (key, value) in &session.env {
+        set_pair(&mut env, key, value);
+    }
     for (key, value) in mr_env {
         set_pair(&mut env, &key, &value);
     }
