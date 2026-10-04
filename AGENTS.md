@@ -11,7 +11,10 @@ backlog live under `docs/superpowers/`.
 We are building this from scratch and have **no users yet**. Do not keep
 backwards-compatibility shims for on-disk layouts, card fields, API shapes, or
 published image formats. Change the contract. When the runtime HTTP/API/attach
-contract changes, bump `runtime/package.json` `version`. When the image or store
+contract changes, bump the shared release version: the root `VERSION` file,
+mirrored in `package.json` and `client/package.json`. The default-branch
+pipeline does that for you (`set-version` / `commit-version` in `.gitlab-ci.yml`
+run `scripts/bump-version.ts patch`). When the image or store
 format changes, republish — do not detect and unpack an older layout.
 
 ## Three projects
@@ -133,9 +136,9 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 
 ## Runtime version (runtime contract)
 
-`GET /healthz` and `rig runtime status` report `{ ok, service, version }` — **not** a capabilities list. Rig starts or recycles a background runtime when that `version` does not match this checkout (`runtime/package.json` → `RUNTIME_VERSION` in `runtime/src/version.ts`). A mismatch prints `rig: background runtime version … ≠ … — restarting it`.
+`GET /healthz` and `rig runtime status` report `{ ok, service, version }` — **not** a capabilities list. Rig starts or recycles a background runtime when that `version` does not match this checkout (root `VERSION` → `RIG_RUNTIME_VERSION`, baked by `rig-cli/build.rs` and `runtime-rs/crates/rig-runtime-core/build.rs`). A mismatch prints `rig: background runtime version … ≠ … — restarting it`.
 
-**When the runtime HTTP/API/attach contract changes, bump `runtime/package.json` `version`.** That is how already-running background processes get replaced. Do not reintroduce capability negotiation.
+**When the runtime HTTP/API/attach contract changes, bump the shared release version (root `VERSION`).** A push to the default branch does this automatically: `set-version` runs `scripts/bump-version.ts patch`, `commit-version` pushes `chore(release): <version> [skip ci]`, and the pipeline publishes the runtime binaries to the generic package `rig-runtime/<version>`. That is how already-running background processes get replaced. Do not reintroduce capability negotiation.
 
 ## Sessions
 
