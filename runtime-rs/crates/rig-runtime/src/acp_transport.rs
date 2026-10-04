@@ -102,7 +102,7 @@ fn build_agent(
             on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: PromptRequest, responder, _cx| {
+            async move |req: PromptRequest, responder, cx| {
                 let registry = prompt_registry.clone();
                 let id = req.session_id.to_string();
                 let Some(session) = registry.get(&id).ok().flatten() else {
@@ -110,7 +110,19 @@ fn build_agent(
                         .data(format!("unknown session {id}")));
                 };
                 let prompt = prompt_text(&req);
+                // Clear stale pending updates so only this turn's are streamed.
+                let _ = registry.bridge().drain_updates(&id);
                 let result = registry.run_turn_and_wait(session, prompt).await;
+                // Stream the turn's updates as `session/update` notifications so
+                // the transcript client renders them live (not only on reload).
+                for update in registry.bridge().drain_updates(&id) {
+                    if let Ok(typed) = serde_json::from_value::<SessionUpdate>(update.update) {
+                        let _ = cx.send_notification(SessionNotification::new(
+                            req.session_id.clone(),
+                            typed,
+                        ));
+                    }
+                }
                 let stop = if result.stop_reason == "error" {
                     StopReason::Refusal
                 } else {
