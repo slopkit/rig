@@ -52,7 +52,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [profile.release]
 opt-level = "z"
-lto = "fat"
-codegen-units = 1
+# Thin LTO and parallel codegen keep CI release builds fast (fat LTO + one
+# codegen unit roughly double the build time). Revisit if the binary size
+# measured by scripts/rig-cli-metrics.sh regresses.
+lto = "thin"
+codegen-units = 16
 panic = "abort"
 strip = true
