@@ -2,14 +2,13 @@
 //!
 //! Ported from `rig/src/lib/secretspec-s3.ts`. The TypeScript uses the secretspec
 //! SDK; this uses the native `secretspec` crate's untyped API
-//! (`Secrets::load_from` + `set_profile`/`set_scope`/`with_reason` +
-//! `resolve_named`). The crate owns provider resolution, so `process.env` and
-//! `.env` are never read here directly (TypeScript parity).
+//! (`Secrets::load_from` + `set_provider`/`set_profile`/`set_scope`/`with_reason`
+//! + `resolve_named`).
 //!
-//! Only the `keyring` provider is compiled in beyond the built-in `env`/`dotenv`
-//! providers, matching the TypeScript provider set without the default
-//! provider mega-set. Keyring-stored credentials resolve when the manifest or
-//! user-global config selects the keyring provider.
+//! Credentials come from the process environment (the `env` provider, where CI
+//! puts the `AWS_*` CI variables) or, when those are absent, the keyring. A
+//! repo-root `.env` is not read. The provider is chosen explicitly rather than
+//! through a manifest fallback chain — see [`provider_for`].
 
 use std::path::Path;
 
@@ -25,10 +24,29 @@ const NO_MANIFEST_MESSAGE: &str =
 const MISSING_MESSAGE: &str =
     "secretspec scope s3 is missing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY";
 
+/// Provider for `scopes.s3`: the process environment (`env`, where CI sets the
+/// `AWS_*` variables) when either credential variable is present, otherwise the
+/// keyring.
+///
+/// The provider is chosen up front rather than left to a manifest
+/// `[defaults].providers` fallback chain. The crate fetches a chain's primary
+/// separately from its fallback links, so a primary that lacks an optional
+/// secret (`AWS_SESSION_TOKEN`) would fall through to a keyring with no store,
+/// and that keyring error would fail the whole resolution.
+fn provider_for() -> &'static str {
+    let present = |name: &str| std::env::var(name).is_ok_and(|value| !value.is_empty());
+    if present("AWS_ACCESS_KEY_ID") || present("AWS_SECRET_ACCESS_KEY") {
+        "env"
+    } else {
+        "keyring"
+    }
+}
+
 /// Load S3 push credentials from a rig workspace root via the secretspec crate.
 pub fn load_s3_credentials(root: &Path) -> Result<S3Credentials, RigError> {
     let mut spec =
         Secrets::load_from(&root.join("secretspec.toml")).map_err(|e| map_load_error(&e))?;
+    spec.set_provider(provider_for());
     spec.set_profile("default");
     spec.set_scope("s3");
     let spec = spec.with_reason("rig publish NAR to S3");
@@ -84,7 +102,7 @@ fn format_secretspec_error(error: &SecretSpecError) -> String {
 }
 
 fn provider_hint(first: &str) -> String {
-    format!("secretspec: {first}. Run 'secretspec config global init' or put AWS_* in .env")
+    format!("secretspec: {first}. Run 'secretspec config global init' or export AWS_*")
 }
 
 #[cfg(test)]
@@ -92,8 +110,46 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, MutexGuard};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    const AWS_VARS: [&str; 6] = [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_ENDPOINT_URL",
+    ];
+
+    /// Serializes tests that mutate the process environment and clears any
+    /// ambient `AWS_*` first, so provider selection and values are deterministic.
+    struct EnvScope {
+        _guard: MutexGuard<'static, ()>,
+    }
+
+    impl EnvScope {
+        fn new(vars: &[(&str, &str)]) -> Self {
+            static LOCK: Mutex<()> = Mutex::new(());
+            let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            for name in AWS_VARS {
+                std::env::remove_var(name);
+            }
+            for (name, value) in vars {
+                std::env::set_var(name, value);
+            }
+            Self { _guard: guard }
+        }
+    }
+
+    impl Drop for EnvScope {
+        fn drop(&mut self) {
+            for name in AWS_VARS {
+                std::env::remove_var(name);
+            }
+        }
+    }
 
     struct TempRoot(PathBuf);
 
@@ -106,12 +162,8 @@ mod tests {
             Self(dir)
         }
 
-        fn write(&self, name: &str, contents: &str) {
-            std::fs::write(self.0.join(name), contents).expect("write temp file");
-        }
-
-        /// A manifest whose only provider is a `dotenv` provider pointing at this
-        /// temp root's `.env`, so no ambient keyring/global config is touched.
+        /// A manifest declaring the built-in `env` provider; the provider is
+        /// selected explicitly by [`provider_for`], so no default chain is set.
         fn write_manifest(&self, secrets: &str) {
             let manifest = format!(
                 r#"[project]
@@ -119,10 +171,7 @@ name = "rig-s3-creds-test"
 revision = "1.0"
 
 [providers]
-dotenv = "dotenv://{dotenv}"
-
-[defaults]
-providers = ["dotenv"]
+env = "env://"
 
 [profiles.default]
 {secrets}
@@ -130,9 +179,8 @@ providers = ["dotenv"]
 [scopes.s3]
 secrets = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ENDPOINT_URL"]
 "#,
-                dotenv = self.0.join(".env").display(),
             );
-            self.write("secretspec.toml", &manifest);
+            std::fs::write(self.0.join("secretspec.toml"), manifest).expect("write manifest");
         }
 
         fn path(&self) -> &Path {
@@ -157,16 +205,13 @@ AWS_ENDPOINT_URL = { description = "Optional endpoint", required = false }"#;
     fn resolves_key_secret_region_token_and_endpoint() {
         let root = TempRoot::new();
         root.write_manifest(FULL_SECRETS);
-        root.write(
-            ".env",
-            "\
-AWS_ACCESS_KEY_ID=AKIAEXAMPLE
-AWS_SECRET_ACCESS_KEY=SECRETEXAMPLE
-AWS_SESSION_TOKEN=TOKENEXAMPLE
-AWS_REGION=eu-central-1
-AWS_ENDPOINT_URL=https://repo.slopkit.dev
-",
-        );
+        let _env = EnvScope::new(&[
+            ("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", "SECRETEXAMPLE"),
+            ("AWS_SESSION_TOKEN", "TOKENEXAMPLE"),
+            ("AWS_REGION", "eu-central-1"),
+            ("AWS_ENDPOINT_URL", "https://repo.slopkit.dev"),
+        ]);
 
         let creds = load_s3_credentials(root.path()).expect("credentials");
         assert_eq!(creds.access_key_id, "AKIAEXAMPLE");
@@ -180,10 +225,10 @@ AWS_ENDPOINT_URL=https://repo.slopkit.dev
     fn region_defaults_to_us_east_1() {
         let root = TempRoot::new();
         root.write_manifest(FULL_SECRETS);
-        root.write(
-            ".env",
-            "AWS_ACCESS_KEY_ID=AKIAEXAMPLE\nAWS_SECRET_ACCESS_KEY=SECRETEXAMPLE\n",
-        );
+        let _env = EnvScope::new(&[
+            ("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", "SECRETEXAMPLE"),
+        ]);
 
         let creds = load_s3_credentials(root.path()).expect("credentials");
         assert_eq!(creds.region.as_deref(), Some(DEFAULT_REGION));
@@ -195,10 +240,11 @@ AWS_ENDPOINT_URL=https://repo.slopkit.dev
     fn region_falls_back_to_aws_default_region() {
         let root = TempRoot::new();
         root.write_manifest(FULL_SECRETS);
-        root.write(
-            ".env",
-            "AWS_ACCESS_KEY_ID=AKIAEXAMPLE\nAWS_SECRET_ACCESS_KEY=SECRETEXAMPLE\nAWS_DEFAULT_REGION=us-west-2\n",
-        );
+        let _env = EnvScope::new(&[
+            ("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", "SECRETEXAMPLE"),
+            ("AWS_DEFAULT_REGION", "us-west-2"),
+        ]);
 
         let creds = load_s3_credentials(root.path()).expect("credentials");
         assert_eq!(creds.region.as_deref(), Some("us-west-2"));
@@ -208,7 +254,9 @@ AWS_ENDPOINT_URL=https://repo.slopkit.dev
     fn missing_required_uses_exact_error() {
         let root = TempRoot::new();
         root.write_manifest(FULL_SECRETS);
-        root.write(".env", "AWS_ACCESS_KEY_ID=AKIAEXAMPLE\n");
+        // Only the access key is present; the `env` provider is selected and the
+        // missing secret key becomes the exact missing-secret error.
+        let _env = EnvScope::new(&[("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")]);
 
         let err = load_s3_credentials(root.path()).expect_err("missing secret");
         assert_eq!(err.message, MISSING_MESSAGE);
@@ -217,6 +265,7 @@ AWS_ENDPOINT_URL=https://repo.slopkit.dev
     #[test]
     fn absent_manifest_uses_exact_error() {
         let root = TempRoot::new();
+        let _env = EnvScope::new(&[]);
 
         let err = load_s3_credentials(root.path()).expect_err("absent manifest");
         assert_eq!(err.message, NO_MANIFEST_MESSAGE);

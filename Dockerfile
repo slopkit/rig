@@ -16,7 +16,8 @@ RUN set -eu \
 # Built by build-runtime-linux-x64 and gzipped to fit the artifact limit. The
 # deploy job downloads it into dist/ via its `needs` before this build runs.
 COPY dist/rig-runtime-linux-x64.gz /tmp/rig-runtime.gz
-RUN gunzip /tmp/rig-runtime.gz \
+RUN mkdir -p /usr/local/bin \
+ && gunzip /tmp/rig-runtime.gz \
  && chmod 0755 /tmp/rig-runtime \
  && mv /tmp/rig-runtime /usr/local/bin/rig-runtime
 
