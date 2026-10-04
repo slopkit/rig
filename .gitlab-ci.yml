@@ -117,9 +117,10 @@ commit-version:
 # Release artifacts for the Rust `rig` CLI and its runtime (replaces the old
 # `bun --compile` publish path; the Bun CLI source is retained but not built).
 #
-# Each artifact builds in its own job so the six release builds run in
-# parallel; `publish-cli` only collects their artifacts and uploads. The CLI
-# bakes `RIG_RUNTIME_DOWNLOAD_URL`, so it pulls the matching runtime.
+# Linux CLI and runtime build in the same job per arch so the shared
+# dependency graph compiles once in the per-target cargo cache; the macOS CLI
+# builds separately. `publish-cli` only collects their artifacts and uploads.
+# The CLI bakes `RIG_RUNTIME_DOWNLOAD_URL`, so it pulls the matching runtime.
 .publish-cli-build:
   tags:
     - nix
@@ -137,24 +138,43 @@ commit-version:
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
-# CLI: static musl (Linux) and zig-crossed Mach-O (macOS).
-build-cli-linux-x64:
+# Linux: static musl CLI + runtime (the runtime driver needs Linux/bwrap).
+# Building both in one job shares the per-target cargo cache (no lock
+# contention) and one compile of the shared dependency graph.
+build-linux-x64:
   extends: .publish-cli-build
   script:
     - bash scripts/build-rig-musl.sh x86_64-unknown-linux-musl dist/rig-linux-x64
     - bash scripts/rig-cli-metrics.sh dist/rig-linux-x64
+    - |
+      set -euo pipefail
+      bin=dist/rig-runtime-linux-x64
+      bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl "$bin"
+      sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
+      gzip -9 "$bin"
   artifacts:
     paths:
       - dist/rig-linux-x64
+      - dist/rig-runtime-linux-x64.gz
+      - dist/rig-runtime-linux-x64.gz.sha256
 
-build-cli-linux-arm64:
+build-linux-arm64:
   extends: .publish-cli-build
   script:
     - bash scripts/build-rig-musl.sh aarch64-unknown-linux-musl dist/rig-linux-arm64
+    - |
+      set -euo pipefail
+      bin=dist/rig-runtime-linux-arm64
+      bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl "$bin"
+      sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
+      gzip -9 "$bin"
   artifacts:
     paths:
       - dist/rig-linux-arm64
+      - dist/rig-runtime-linux-arm64.gz
+      - dist/rig-runtime-linux-arm64.gz.sha256
 
+# macOS CLI, cross-compiled from Linux with zig.
 build-cli-darwin-arm64:
   extends: .publish-cli-build
   script:
@@ -171,52 +191,17 @@ build-cli-darwin-x64:
     paths:
       - dist/rig-darwin-x64
 
-# Runtime: Rust, static musl (Linux), gzipped (raw size exceeds the limit). The
-# runtime driver needs Linux (bwrap); macOS uses a remote runtime.
-build-runtime-linux-x64:
-  extends: .publish-cli-build
-  script:
-    - |
-      set -euo pipefail
-      # The nix runner has no system gzip; these artifacts are gzipped.
-      export PATH="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; gzip')/bin:$PATH"
-      bin=dist/rig-runtime-linux-x64
-      bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl "$bin"
-      sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
-      gzip -9 "$bin"
-  artifacts:
-    paths:
-      - dist/rig-runtime-linux-x64.gz
-      - dist/rig-runtime-linux-x64.gz.sha256
-
-build-runtime-linux-arm64:
-  extends: .publish-cli-build
-  script:
-    - |
-      set -euo pipefail
-      export PATH="$(nix-build --no-out-link -E 'with import <nixpkgs> {}; gzip')/bin:$PATH"
-      bin=dist/rig-runtime-linux-arm64
-      bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl "$bin"
-      sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
-      gzip -9 "$bin"
-  artifacts:
-    paths:
-      - dist/rig-runtime-linux-arm64.gz
-      - dist/rig-runtime-linux-arm64.gz.sha256
-
-# Collect the six parallel build artifacts and upload them.
+# Collect the release build artifacts and upload them.
 publish-cli:
   tags:
     - nix
   stage: package
   needs:
     - set-version
-    - build-cli-linux-x64
-    - build-cli-linux-arm64
+    - build-linux-x64
+    - build-linux-arm64
     - build-cli-darwin-arm64
     - build-cli-darwin-x64
-    - build-runtime-linux-x64
-    - build-runtime-linux-arm64
   script:
     - |
       set -euo pipefail
@@ -402,10 +387,10 @@ publish-images:
     - nix
     - discworld
   stage: package
-  # Reuse the portable release CLI from build-cli-linux-x64; publishing never
+  # Reuse the portable release CLI from build-linux-x64; publishing never
   # compiles the CLI from source in this job.
   needs:
-    - build-cli-linux-x64
+    - build-linux-x64
   # Chromium layer root is a ~1h Nix build; the rest of --all follows.
   timeout: 4h
   script:
@@ -427,7 +412,7 @@ deploy:
   # publish-images (catalog push is slow).
   needs:
     - set-version
-    - build-runtime-linux-x64
+    - build-linux-x64
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   environment:
