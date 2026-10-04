@@ -281,7 +281,7 @@ pub fn load_catalog(repo: &str, fetch: &dyn CatalogFetch) -> Result<RepoCatalog,
 // Card helpers
 // ---------------------------------------------------------------------------
 
-async fn s3_read_text(client: &S3Client, key: &str) -> Result<Option<String>, RigError> {
+fn s3_read_text(client: &S3Client, key: &str) -> Result<Option<String>, RigError> {
     match block_on(client.get(key))? {
         Some(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         None => Ok(None),
@@ -294,7 +294,7 @@ pub fn read_remote_card(
     image_ref: &ImageRef,
 ) -> Result<Option<ArtifactCard>, RigError> {
     let key = format!("{}/card.json", object_prefix(image_ref));
-    match block_on(s3_read_text(client, &key))? {
+    match s3_read_text(client, &key)? {
         Some(raw) => serde_json::from_str(&raw)
             .map(Some)
             .map_err(|e| RigError::new(format!("invalid remote card {key}: {e}"))),
@@ -2064,7 +2064,7 @@ pub fn remove_repo_artifact(
         keys.insert(format!("{prefix}/card.json"));
         keys.insert(format!("{prefix}/avatar.png"));
         keys.insert(format!("{prefix}/avatar.svg"));
-        if let Some(raw) = block_on(s3_read_text(client, &format!("{prefix}/card.json")))? {
+        if let Some(raw) = s3_read_text(client, &format!("{prefix}/card.json"))? {
             if let Ok(card) = serde_json::from_str::<ArtifactCard>(&raw) {
                 if let Some(avatar) = card.avatar_url.rsplit('/').next() {
                     if !avatar.is_empty() {
