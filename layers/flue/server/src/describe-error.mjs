@@ -3,11 +3,21 @@
 export function describeError(error) {
   if (!(error instanceof Error)) return stringifyUnknown(error);
   const parts = [error.message];
+  const own = ownFields(error);
+  if (own) parts.push(own);
   if (error.cause !== undefined) {
     const cause = formatCause(error.cause);
     if (cause && cause !== error.message) parts.push(cause);
   }
   return parts.filter(Boolean).join("\n");
+}
+
+/** FlueError carries caller-safe prose in `type` + `details` on the error. */
+function ownFields(error) {
+  const bits = [error.type, error.details].filter(
+    (value) => typeof value === "string" && value.trim(),
+  );
+  return bits.filter((value, index, all) => all.indexOf(value) === index).join(": ");
 }
 
 function formatCause(cause) {

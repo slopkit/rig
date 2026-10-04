@@ -233,7 +233,7 @@ impl SessionRegistry {
     ) -> crate::harness_runner::HarnessRunResult {
         let work = SessionWork {
             prompt: Some(prompt),
-            event: None,
+            context: None,
         };
         let bridge = self.bridge.clone();
         let session_for_run = session.clone();

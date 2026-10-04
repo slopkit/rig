@@ -7,7 +7,7 @@ starts `flue-agent-server` from `services.json` and posts work to it:
 curl -fsS http://127.0.0.1:3583/healthz
 curl -fsS -X POST http://127.0.0.1:3583/v1/prompt \
   -H 'content-type: application/json' \
-  -d '{"conversationId":"<id>","message":"<text>"}'
+  -d '{"conversationId":"<id>","prompt":"<text>","context":{}}'
 ```
 
 The reply is `{ ok, stopReason, output, code, updates }`. `output` stays the

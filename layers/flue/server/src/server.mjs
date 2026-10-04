@@ -78,10 +78,10 @@ async function handle(request, response) {
     return;
   }
   const body = await readJson(request);
-  // Event-only work carries `data` with an empty message, so only the type is
-  // checked here.
-  if (typeof body.message !== "string") {
-    throw new Error("message must be a string");
+  // Event-only work carries `context` with an empty prompt, so only the type
+  // is checked here.
+  if (typeof body.prompt !== "string") {
+    throw new Error("prompt must be a string");
   }
   const agent = init(agents[0], {
     ...(body.conversationId ? { id: body.conversationId } : {}),
@@ -93,8 +93,8 @@ async function handle(request, response) {
       startNdjson(response, 200);
     }
     const receipt = await agent.dispatch({
-      message: body.message,
-      ...(body.data === undefined ? {} : { initialData: body.data }),
+      message: body.prompt,
+      ...(body.context === undefined ? {} : { initialData: body.context }),
     });
     const reply = await agent.read(receipt, {
       onEvent(chunk) {

@@ -143,6 +143,15 @@ pub fn workdir_from_query(query: &[(String, String)]) -> Option<WorkdirSpec> {
     get("workdir").map(|name| WorkdirSpec::Persistent { name })
 }
 
+/// Default trigger context: deep-merge the webhook `payload` into the session
+/// context. Only a non-empty JSON object contributes; anything else is `None`.
+fn context_overrides_from_payload(payload: &Value) -> Option<Value> {
+    match payload {
+        Value::Object(map) if !map.is_empty() => Some(payload.clone()),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedTriggerSession {
     pub status: u16,
@@ -363,6 +372,7 @@ pub async fn deliver_trigger_prompts(
         let prompt_path = Path::new(&args.home).join(prompt_rel);
         let template = std::fs::read_to_string(&prompt_path).unwrap_or_default();
         let prompt = render_template(&template, &args.render_ctx.to_mustache_value());
+        let context = context_overrides_from_payload(&args.render_ctx.payload);
         let message = format!(
             "trigger prompt enqueue session={} promptBytes={}",
             session.address(),
@@ -375,7 +385,7 @@ pub async fn deliver_trigger_prompts(
                 session.clone(),
                 SessionWork {
                     prompt: Some(prompt),
-                    event: None,
+                    context,
                 },
             )
             .await;

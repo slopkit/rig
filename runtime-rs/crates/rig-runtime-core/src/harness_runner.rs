@@ -14,6 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::acp_work::UpdateCallback;
 use crate::bwrap::{bwrap_enter_args, BwrapOpts, GUEST_HOME};
 use crate::log::runtime_log;
+use crate::session_context::merge_session_context;
 use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
 use crate::session::SessionRecord;
 use crate::session_logs::{
@@ -212,14 +213,9 @@ pub fn agency_session_secrets_for_home(agent: &str, home_dir: &str) -> Vec<(Stri
     merge_agency_session_secrets(agent, &layer_values)
 }
 
-/// CI-shaped MR vars for Agency tools, from session `work.event`.
-pub fn agency_mr_env_from_work(
-    work: Option<&crate::session::SessionWork>,
-) -> Vec<(String, String)> {
-    let Some(event) = work.and_then(|w| w.event.as_ref()) else {
-        return Vec::new();
-    };
-    let Some(rec) = event.as_object() else {
+/// CI-shaped MR vars for Agency tools, from the session `context`.
+pub fn agency_mr_env_from_context(context: &Value) -> Vec<(String, String)> {
+    let Some(rec) = context.as_object() else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -273,31 +269,29 @@ pub fn resolve_harness_run(run: &[String], guest_home: &str) -> Vec<String> {
 
 pub fn build_harness_argv(
     run: &[String],
-    work: Option<&crate::session::SessionWork>,
+    prompt: Option<&str>,
+    context: Option<&Value>,
     fallback_conversation_id: &str,
 ) -> Vec<String> {
     let mut argv = run.to_vec();
-    if let Some(conversation_id) = conversation_id_from_work(work, fallback_conversation_id) {
+    if let Some(conversation_id) = conversation_id_from_context(context, fallback_conversation_id) {
         argv.push("--id".into());
         argv.push(conversation_id);
     }
-    if let Some(prompt) = work.and_then(|w| w.prompt.as_ref()) {
+    if let Some(prompt) = prompt {
         argv.push("--message".into());
-        argv.push(prompt.clone());
+        argv.push(prompt.to_string());
     }
-    if let Some(event) = work.and_then(|w| w.event.as_ref()) {
+    if let Some(context) = context {
         argv.push("--data".into());
-        argv.push(serde_json::to_string(event).unwrap_or_else(|_| "null".to_string()));
+        argv.push(serde_json::to_string(context).unwrap_or_else(|_| "null".to_string()));
     }
     argv
 }
 
-fn conversation_id_from_work(
-    work: Option<&crate::session::SessionWork>,
-    fallback: &str,
-) -> Option<String> {
-    work.and_then(|w| w.event.as_ref())
-        .and_then(|event| event.get("conversationId"))
+fn conversation_id_from_context(context: Option<&Value>, fallback: &str) -> Option<String> {
+    context
+        .and_then(|context| context.get("conversationId"))
         .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| Some(fallback.to_string()))
@@ -625,6 +619,11 @@ pub async fn run_session_harness(
         .fs
         .as_ref()
         .ok_or_else(|| RigError::new(format!("session {} has no filesystem", session.id)))?;
+    let prompt = work.and_then(|w| w.prompt.clone()).unwrap_or_default();
+    let context = merge_session_context(
+        Path::new(&fs.home_dir),
+        work.and_then(|w| w.context.as_ref()),
+    );
     let label = session.name.clone().unwrap_or_else(|| session.id.clone());
     if !Path::new(&fs.home_dir).join("harness.json").exists() {
         runtime_log(format!("session {label} harness skipped — no harness.json"));
@@ -644,7 +643,6 @@ pub async fn run_session_harness(
             .ok_or_else(|| RigError::new("harness mode service but services.json missing"))?;
         let service = primary_work_service(&file)
             .ok_or_else(|| RigError::new("no http or acp work service in services.json"))?;
-        let message = work.and_then(|w| w.prompt.clone()).unwrap_or_default();
         match &service.work {
             Some(ServiceWork::Acp) => {
                 let Some(client) = get_acp_work(&session.id) else {
@@ -656,7 +654,7 @@ pub async fn run_session_harness(
                     });
                 };
                 let result = client
-                    .prompt(&message, on_update, Some(service_work_timeout_ms()))
+                    .prompt(&prompt, on_update, Some(service_work_timeout_ms()))
                     .await;
                 return Ok(HarnessRunResult {
                     code: result.code,
@@ -668,15 +666,15 @@ pub async fn run_session_harness(
             }
             Some(ServiceWork::Http { url }) => {
                 let mut body = json!({
-                    "conversationId": conversation_id_from_work(work, &session.id),
-                    "message": message,
+                    "conversationId": conversation_id_from_context(Some(&context), &session.id),
+                    "prompt": prompt,
                 });
-                if let Some(event) = work.and_then(|w| w.event.as_ref()) {
-                    body["data"] = event.clone();
+                if context.is_object() && !context.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                    body["context"] = context.clone();
                 }
                 runtime_log(format!(
-                    "session {label} service work start url={url} messageBytes={}",
-                    message.len()
+                    "session {label} service work start url={url} promptBytes={}",
+                    prompt.len()
                 ));
                 return Ok(deliver_http_work(url, body, on_update, None).await);
             }
@@ -691,7 +689,12 @@ pub async fn run_session_harness(
     let HarnessJson::Run { run } = harness else {
         unreachable!()
     };
-    let command = build_harness_argv(&resolve_harness_run(&run, GUEST_HOME), work, &session.id);
+    let command = build_harness_argv(
+        &resolve_harness_run(&run, GUEST_HOME),
+        Some(&prompt),
+        Some(&context),
+        &session.id,
+    );
     runtime_log(format!(
         "session {label} harness start cmd={} cwd={} root={}",
         summarize_harness_command(&command),
@@ -699,7 +702,7 @@ pub async fn run_session_harness(
         fs.root_store_path
     ));
     let secrets = agency_session_secrets_for_home(&session.agent, &fs.home_dir);
-    let mr_env = agency_mr_env_from_work(work.or(session.work.as_ref()));
+    let mr_env = agency_mr_env_from_context(&context);
     let mut env: Vec<(String, String)> = secrets.clone();
     for (key, value) in &session.env {
         set_pair(&mut env, key, value);
@@ -770,13 +773,18 @@ mod tests {
     fn builds_argv_and_summarizes() {
         let work = SessionWork {
             prompt: Some("hello".into()),
-            event: Some(serde_json::json!({"conversationId": "c1", "projectId": 7})),
+            context: Some(serde_json::json!({"conversationId": "c1", "projectId": 7})),
         };
-        let argv = build_harness_argv(&["run".into()], Some(&work), "fallback");
+        let argv = build_harness_argv(
+            &["run".into()],
+            work.prompt.as_deref(),
+            work.context.as_ref(),
+            "fallback",
+        );
         assert_eq!(argv[0], "run");
         assert_eq!(&argv[1..3], ["--id", "c1"]);
         assert_eq!(&argv[3..5], ["--message", "hello"]);
-        let data_len = serde_json::to_string(work.event.as_ref().unwrap())
+        let data_len = serde_json::to_string(work.context.as_ref().unwrap())
             .unwrap()
             .len();
         assert_eq!(
@@ -818,12 +826,9 @@ mod tests {
     }
 
     #[test]
-    fn mr_env_from_work() {
-        let work = SessionWork {
-            prompt: None,
-            event: Some(serde_json::json!({"projectId": 7, "mrIid": 42, "projectPath": "g/p"})),
-        };
-        let env = agency_mr_env_from_work(Some(&work));
+    fn mr_env_from_context() {
+        let context = serde_json::json!({"projectId": 7, "mrIid": 42, "projectPath": "g/p"});
+        let env = agency_mr_env_from_context(&context);
         let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(get("CI_PROJECT_ID"), Some("7".to_string()));
         assert_eq!(get("CI_MERGE_REQUEST_IID"), Some("42".to_string()));

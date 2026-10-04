@@ -76,7 +76,7 @@ test("serves healthz and answers prompts with the work protocol", async (t) => {
 
   const { response, body } = await prompt({
     conversationId: "smoke-1",
-    message: "ping",
+    prompt: "ping",
   });
   assert.equal(typeof body.output, "string");
   assert.notEqual(body.output, "");
@@ -90,19 +90,19 @@ test("serves healthz and answers prompts with the work protocol", async (t) => {
     assert.equal(body.code, 1);
   }
 
-  // Event-only work: the runtime sends `data` with an empty message, so the
+  // Event-only work: the runtime sends `context` with an empty prompt, so the
   // dispatch must be admitted rather than rejected as a bad request.
   const event = await prompt({
     conversationId: "smoke-event",
-    message: "",
-    data: { mode: "split" },
+    prompt: "",
+    context: { mode: "split" },
   });
-  assert.doesNotMatch(event.body.output, /message must be a string/);
+  assert.doesNotMatch(event.body.output, /prompt must be a string/);
 
-  const invalid = await prompt({ conversationId: "smoke-bad", message: 7 });
+  const invalid = await prompt({ conversationId: "smoke-bad", prompt: 7 });
   assert.equal(invalid.body.ok, false);
   assert.equal(invalid.body.code, 1);
-  assert.match(invalid.body.output, /message must be a string/);
+  assert.match(invalid.body.output, /prompt must be a string/);
 
   const missing = await fetch(`http://${listen}/nope`);
   assert.equal(missing.status, 404);

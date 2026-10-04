@@ -379,13 +379,13 @@ async fn acp_request(
             &bridge,
             &session,
             &request,
-            move |prompt, event| {
+            move |prompt, context| {
                 let registry = registry.clone();
                 let session = prompt_session.clone();
                 async move {
                     let work = SessionWork {
                         prompt: Some(prompt),
-                        event,
+                        context,
                     };
                     let bridge = registry.bridge().clone();
                     rig_runtime_core::session_turn::enqueue_session_turn(

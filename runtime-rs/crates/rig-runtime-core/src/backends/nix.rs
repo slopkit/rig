@@ -20,7 +20,7 @@ use rig_core::registry::pull::{
 
 use crate::backends::{Backend, Capabilities};
 use crate::harness_runner::{
-    agency_mr_env_from_work, agency_session_secrets, agency_session_secrets_for_home,
+    agency_mr_env_from_context, agency_session_secrets, agency_session_secrets_for_home,
 };
 use crate::log::runtime_log;
 use crate::sandbox::apply_sandbox_policy;
@@ -178,8 +178,10 @@ impl NixBackend {
         for (key, value) in &session.env {
             service_env.insert(key.clone(), value.clone());
         }
-        for (key, value) in agency_mr_env_from_work(session.work.as_ref()) {
-            service_env.insert(key, value);
+        if let Some(context) = session.work.as_ref().and_then(|w| w.context.as_ref()) {
+            for (key, value) in agency_mr_env_from_context(context) {
+                service_env.insert(key, value);
+            }
         }
         service_env.insert("CI_PROJECT_DIR".into(), "/home/agent/workdir".into());
         let gitlab_host = secrets

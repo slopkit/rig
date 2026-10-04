@@ -209,7 +209,7 @@ async fn create_from_form(
         backend: "nix".to_string(),
         work: (!prompt.is_empty()).then_some(rig_runtime_core::session::SessionWork {
             prompt: Some(prompt),
-            event: None,
+            context: None,
         }),
         workdir: None,
         env: Default::default(),
@@ -264,7 +264,7 @@ async fn prompt(
             session.clone(),
             rig_runtime_core::session::SessionWork {
                 prompt: Some(prompt),
-                event: None,
+                context: None,
             },
         )
         .await;

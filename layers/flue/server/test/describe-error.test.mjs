@@ -27,3 +27,14 @@ test("describeError includes the AgentRunError settlement cause, not the stack",
   assert.doesNotMatch(text, /nix\/store/);
   assert.doesNotMatch(text, /at awaitSettledReply/);
 });
+
+test("describeError surfaces a FlueError's type and details", () => {
+  const error = new Error("Request is malformed.");
+  error.type = "invalid_request";
+  error.details =
+    "The agent requires creation data matching its initialData schema: expected string for projectId.";
+  const text = describeError(error);
+  assert.match(text, /Request is malformed\./);
+  assert.match(text, /invalid_request/);
+  assert.match(text, /expected string for projectId/);
+});

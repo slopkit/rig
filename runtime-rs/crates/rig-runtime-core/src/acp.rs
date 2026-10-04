@@ -297,8 +297,8 @@ where
             let prompt = prompt_text(&params)
                 .or_else(|| session.work.as_ref().and_then(|w| w.prompt.clone()))
                 .unwrap_or_default();
-            let event = session.work.as_ref().and_then(|w| w.event.clone());
-            let result = run_prompt(prompt, event).await;
+            let context = session.work.as_ref().and_then(|w| w.context.clone());
+            let result = run_prompt(prompt, context).await;
             let updates: Vec<Value> = bridge
                 .drain_updates(&session.id)
                 .into_iter()

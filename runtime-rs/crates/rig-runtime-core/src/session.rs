@@ -59,8 +59,11 @@ impl SessionStatus {
 pub struct SessionWork {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Context contribution for this turn, deep-merged into the session's
+    /// persisted `context.json` before the harness runs. A trigger returns
+    /// `{ prompt, contextOverrides? }`; these overrides become this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event: Option<Value>,
+    pub context: Option<Value>,
 }
 
 /// Applied sandbox policy summary attached to a session.
