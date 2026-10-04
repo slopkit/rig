@@ -126,7 +126,7 @@ commit-version:
   stage: package
   needs:
     - set-version
-    - build-rig-cli
+    - test
   before_script:
     - |
       set -euo pipefail
@@ -248,7 +248,7 @@ publish-cli:
 # jobs; this job only compiles for tests/lints.
 # Rust toolchain on the NixOS runner: use nix-provided cargo/rustc/clippy/rustfmt
 # (the rustup `sh` installer's `rustup-init` cannot run on NixOS — stub-ld).
-build-rig-cli:
+test:
   stage: package
   tags:
     - nix
@@ -390,11 +390,14 @@ publish-npm:
 # Every kitCatalog layer, then every agent. @latest always considered; extra
 # --tag values (commit SHA) are written only when that image's storePath changes.
 publish-images:
-  extends: .install_bun
   tags:
     - nix
     - discworld
   stage: package
+  # Reuse the portable release CLI from build-cli-linux-x64; publishing never
+  # compiles the CLI from source in this job.
+  needs:
+    - build-cli-linux-x64
   # Chromium layer root is a ~1h Nix build; the rest of --all follows.
   timeout: 4h
   script:
@@ -413,9 +416,8 @@ publish-images:
     - |
       set -euo pipefail
       set -a; . ./.env; set +a
-      nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#cargo nixpkgs#rustc nixpkgs#gcc \
-        -c cargo build --release --manifest-path rig-cli/Cargo.toml
-      ./rig-cli/target/release/rig publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
+      chmod +x dist/rig-linux-x64
+      dist/rig-linux-x64 publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
