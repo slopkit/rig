@@ -393,7 +393,7 @@ impl S3Client {
             match request.send().await {
                 Ok(response) => return Ok(response),
                 Err(error) => {
-                    let transient = error.is_timeout() || error.is_connect();
+                    let transient = error.is_timeout() || error.is_connect() || error.is_request();
                     if !transient || attempt == MAX_ATTEMPTS {
                         return Err(transport_error(method.as_str(), key, error));
                     }
