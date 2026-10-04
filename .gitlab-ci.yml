@@ -348,8 +348,13 @@ rig-runtime-mr-artifact:
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
           --upload-file "$f" "${base}/$(basename "$f")"
       done
-  # Delivered via the package registry (the CLI downloads it); deliberately no
-  # job-artifact archive, which would exceed the artifact size limit.
+  # The gzipped x64 runtime is also kept as a job artifact so `deploy_review`'s
+  # Dockerfile can copy it instead of recompiling from source.
+  artifacts:
+    paths:
+      - dist/rig-runtime-linux-x64.gz
+      - dist/rig-runtime-linux-x64.gz.sha256
+    expire_in: 2 weeks
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
 
@@ -423,10 +428,12 @@ publish-images:
 
 deploy:
   extends: .push:deploy
-  # Wait for the patch bump so the image embeds the same release version.
-  # Do not wait on publish-images (catalog push is slow).
+  # Wait for the patch bump so the image embeds the same release version, and
+  # for the prebuilt runtime the Dockerfile copies in. Do not wait on
+  # publish-images (catalog push is slow).
   needs:
     - set-version
+    - build-runtime-linux-x64
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   environment:
@@ -435,6 +442,9 @@ deploy:
 
 deploy_review:
   extends: .push:review
+  # Reuse the runtime built for this MR; the Dockerfile copies dist/.
+  needs:
+    - rig-runtime-mr-artifact
   before_script:
     - !reference [.push:ci-before, before_script]
     - |
