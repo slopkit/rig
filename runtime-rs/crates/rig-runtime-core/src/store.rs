@@ -62,6 +62,8 @@ impl SessionStore {
         let path = data_dir.join("rigdb.sqlite");
         let conn = Connection::open(&path)
             .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;")
+            .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| RigError::new(format!("cannot migrate {}: {e}", path.display())))?;
         Ok(Self {

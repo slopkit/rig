@@ -232,11 +232,13 @@ async fn resolve_agent_home(state: &AppState, agent: &str) -> Result<String, ()>
         }
     }
     // Slow path: pull (or reuse) a fresh image, then record it.
-    state
-        .registry
-        .resolve_agent_materialize(agent)
-        .await
-        .map_err(|_| ())
+    match state.registry.resolve_agent_materialize(agent).await {
+        Ok(home) => Ok(home),
+        Err(err) => {
+            tracing::warn!("webhook agent {agent} resolve failed: {err}");
+            Err(())
+        }
+    }
 }
 
 fn lower_headers(headers: &HeaderMap) -> BTreeMap<String, String> {

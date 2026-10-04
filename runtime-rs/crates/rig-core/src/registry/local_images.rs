@@ -34,7 +34,8 @@ pub fn open_rig_db(data_dir: &Path) -> Result<Connection, RigError> {
     })?;
     let db = Connection::open(rig_db_path(data_dir))?;
     db.execute_batch(
-        "PRAGMA foreign_keys = ON;
+        "PRAGMA busy_timeout = 10000;
+         PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS images (
            id INTEGER PRIMARY KEY,
            kind TEXT NOT NULL,
