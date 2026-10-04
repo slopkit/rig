@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS webhook_dedup (
     at INTEGER NOT NULL,
     PRIMARY KEY (agent, kind, key)
 );
+
+CREATE TABLE IF NOT EXISTS session_updates (
+    session_id TEXT NOT NULL,
+    at TEXT NOT NULL,
+    update_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_updates_session ON session_updates (session_id);
 ";
 
 #[derive(Clone)]
@@ -149,6 +156,68 @@ impl SessionStore {
             )
             .map_err(|e| RigError::new(format!("webhook dedup write failed: {e}")))?;
         Ok(())
+    }
+
+    /// Append one ACP session update to the durable transcript.
+    pub fn append_session_update(
+        &self,
+        session_id: &str,
+        at: &str,
+        update: &serde_json::Value,
+    ) -> Result<(), RigError> {
+        let json = serde_json::to_string(update)
+            .map_err(|e| RigError::new(format!("cannot encode session update: {e}")))?;
+        self.lock()
+            .execute(
+                "INSERT INTO session_updates (session_id, at, update_json) VALUES (?1, ?2, ?3)",
+                params![session_id, at, json],
+            )
+            .map_err(|e| RigError::new(format!("cannot write session update: {e}")))?;
+        Ok(())
+    }
+
+    /// Load one session's transcript in insertion order: `(at, update)`.
+    pub fn load_session_updates(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
+            )
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                let at: String = row.get(0)?;
+                let json: String = row.get(1)?;
+                let update = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+                Ok((at, update))
+            })
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
+    }
+
+    /// Load every session's transcript for recovery: `(session_id, at, update)`.
+    pub fn load_all_session_updates(
+        &self,
+    ) -> Result<Vec<(String, String, serde_json::Value)>, RigError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT session_id, at, update_json FROM session_updates ORDER BY rowid")
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                let session_id: String = row.get(0)?;
+                let at: String = row.get(1)?;
+                let json: String = row.get(2)?;
+                let update = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
+                Ok((session_id, at, update))
+            })
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
     }
 
     fn query_one(

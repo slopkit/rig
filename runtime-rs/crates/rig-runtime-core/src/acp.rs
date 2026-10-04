@@ -28,6 +28,7 @@ struct Inner {
     subscribers: HashMap<String, broadcast::Sender<Value>>,
     work_replayed: HashSet<String>,
     logs: SessionLogStore,
+    store: Option<crate::store::SessionStore>,
 }
 
 #[derive(Clone)]
@@ -44,18 +45,38 @@ impl AcpBridge {
                 subscribers: HashMap::new(),
                 work_replayed: HashSet::new(),
                 logs,
+                store: None,
             })),
         }
     }
 
-    pub fn push_update(&self, session_id: &str, update: Value) {
-        let (sender, logs) = {
-            let mut inner = self.inner.lock().expect("acp bridge");
-            let item = AcpUpdate {
+    /// Attach the durable store so subsequent updates persist across restarts.
+    pub fn set_store(&self, store: crate::store::SessionStore) {
+        self.inner.lock().expect("acp bridge").store = Some(store);
+    }
+
+    /// Restore a persisted update into the in-memory transcript (recovery).
+    pub fn restore(&self, session_id: &str, at: String, update: Value) {
+        let mut inner = self.inner.lock().expect("acp bridge");
+        inner
+            .history
+            .entry(session_id.to_string())
+            .or_default()
+            .push(AcpUpdate {
                 session_id: session_id.to_string(),
-                update: update.clone(),
-                at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            };
+                update,
+                at,
+            });
+    }
+
+    pub fn push_update(&self, session_id: &str, update: Value) {
+        let item = AcpUpdate {
+            session_id: session_id.to_string(),
+            update: update.clone(),
+            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        };
+        let (sender, logs, store) = {
+            let mut inner = self.inner.lock().expect("acp bridge");
             inner
                 .pending
                 .entry(session_id.to_string())
@@ -69,8 +90,13 @@ impl AcpBridge {
             (
                 inner.subscribers.get(session_id).cloned(),
                 inner.logs.clone(),
+                inner.store.clone(),
             )
         };
+        // Persist the transcript update outside the bridge lock.
+        if let Some(store) = &store {
+            let _ = store.append_session_update(session_id, &item.at, &item.update);
+        }
         // Log outside the bridge lock.
         let part = session_part_from_acp(&update);
         logs.append(

@@ -48,10 +48,15 @@ impl SessionRegistry {
                 workspace_root: workspace_root.to_path_buf(),
             }),
         );
+        let bridge = crate::acp::acp_bridge();
+        bridge.set_store(db.clone());
+        for (session_id, at, update) in db.load_all_session_updates()? {
+            bridge.restore(&session_id, at, update);
+        }
         Ok(Arc::new(Self {
             backends,
             db,
-            bridge: crate::acp::acp_bridge().clone(),
+            bridge: bridge.clone(),
             data_dir: data_dir.to_path_buf(),
             create_locks: std::sync::Mutex::new(HashMap::new()),
         }))
