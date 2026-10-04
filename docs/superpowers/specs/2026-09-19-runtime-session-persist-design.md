@@ -62,10 +62,12 @@ Load every row into `SessionStore` **before** routes accept traffic. Then start 
 | Persisted status | On boot |
 |---|---|
 | `creating` | Retry create. Reuse `$HOME` if `fs` is already on the record. |
-| `running` / `idle` | Start MCP + session services in that home. Keep the same status. |
+| `running` / `idle` | Park the record as `idle`, then start MCP + session services in that home. A successful start persists `running`. |
 | `suspended` / `stopped` / `failed` | List only. Do not start. |
 
 A session dir with no row is ignored.
+
+nix `resume` accepts only `idle` / `suspended`, and a restarted runtime has no processes to reattach, so boot parks a persisted `running` record as `idle` before calling it. Without that parking, `resume` fails with `cannot resume session in status running`, no processes come back, and the session stays dead until someone recreates it.
 
 ## Recover latch
 
@@ -122,3 +124,4 @@ Use a temp `RIG_DATA_DIR`. Cover:
 - start failure → `failed`
 - prompt waits on the latch
 - nix `resume` starts processes
+- recover a row persisted as `running`: processes come back and the status settles as `running`
