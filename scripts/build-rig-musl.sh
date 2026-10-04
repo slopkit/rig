@@ -34,6 +34,13 @@ esac
 
 mkdir -p "$(dirname "$out")"
 
+# Persistent, per-target cargo caches on the runner's home volume: re-builds
+# reuse compiled dependencies instead of rebuilding them. `CARGO_HOME` is
+# shared (cargo locks it); the target dir is per triple so CLI and runtime
+# builds for the same target share compiled deps.
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cache/rig-cargo/home}"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rig-cargo/$target}"
+
 exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
 let
   overlay = import (builtins.getFlake "github:oxalica/rust-overlay");
@@ -52,5 +59,5 @@ in [
   export $cc_env=$cc
   export $linker_env=$cc
   cargo build --manifest-path '$root/rig-cli/Cargo.toml' --release --target '$target'
-  install -m 0755 '$root/rig-cli/target/$target/release/rig' '$out'
+  install -m 0755 '$CARGO_TARGET_DIR/$target/release/rig' '$out'
 "

@@ -28,24 +28,6 @@ stages:
 variables:
   KIT_WEBHOOK_URL: https://relay.slopkit.dev/hooks/gitlab
 
-# Cargo dependency cache for the Rust test/build jobs. `prefix: $CI_JOB_NAME`
-# keeps each target's artifacts separate (host, musl, darwin); the lockfiles key
-# the registry and compiled dependencies, so re-runs (including release CLI and
-# runtime builds) restore them instead of rebuilding from scratch.
-.cargo-cache:
-  variables:
-    CARGO_HOME: "$CI_PROJECT_DIR/.cargo-home"
-  cache:
-    key:
-      files:
-        - rig-cli/Cargo.lock
-        - runtime-rs/Cargo.lock
-      prefix: "$CI_JOB_NAME"
-    paths:
-      - .cargo-home/
-      - rig-cli/target/
-      - runtime-rs/target/
-
 # Official bun installer on NixOS: unzip to unpack, patchelf so the glibc
 # binary can run (same as Dockerfile). Do not use nixpkgs.bun.
 .install_bun:
@@ -139,7 +121,6 @@ commit-version:
 # parallel; `publish-cli` only collects their artifacts and uploads. The CLI
 # bakes `RIG_RUNTIME_DOWNLOAD_URL`, so it pulls the matching runtime.
 .publish-cli-build:
-  extends: .cargo-cache
   tags:
     - nix
   stage: package
@@ -268,7 +249,6 @@ publish-cli:
 # Rust toolchain on the NixOS runner: use nix-provided cargo/rustc/clippy/rustfmt
 # (the rustup `sh` installer's `rustup-init` cannot run on NixOS — stub-ld).
 test:
-  extends: .cargo-cache
   stage: package
   tags:
     - nix
@@ -276,6 +256,9 @@ test:
   script:
     - |
       set -euo pipefail
+      # Persistent host cargo caches: re-runs reuse compiled deps.
+      export CARGO_HOME="$HOME/.cache/rig-cargo/home"
+      export CARGO_TARGET_DIR="$HOME/.cache/rig-cargo/host"
       nix --extra-experimental-features 'nix-command flakes' shell \
         nixpkgs#cargo nixpkgs#rustc nixpkgs#clippy nixpkgs#rustfmt nixpkgs#gcc \
         -c bash -c '
@@ -292,7 +275,6 @@ test:
 # Rust `rig` for hands-on testing. Exposed as an MR artifact link
 # (rig-linux-x64), so a reviewer can download and run it directly.
 rig-cli-mr-artifact:
-  extends: .cargo-cache
   stage: package
   tags:
     - nix
@@ -321,7 +303,6 @@ rig-cli-mr-artifact:
 # macOS CLI, cross-compiled from Linux with zig (no Apple SDK needed; keyring
 # is disabled on macOS). Same runtime URL baking as the Linux job.
 rig-cli-mr-artifact-darwin:
-  extends: .cargo-cache
   stage: package
   tags:
     - nix
@@ -345,7 +326,6 @@ rig-cli-mr-artifact-darwin:
 # Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
 # so an MR CLI pulls the runtime built from the same commit.
 rig-runtime-mr-artifact:
-  extends: .cargo-cache
   stage: package
   tags:
     - nix
