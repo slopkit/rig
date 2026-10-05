@@ -339,6 +339,15 @@ sandbox = {
 Layers declare **portable** hooks (`session.start|idle|end`, `prompt.submit`, `tool.before|after`, `permission.ask`, …).
 Each harness module or vendor layer maps them into vendor files (Claude `settings.json`, OpenCode plugin, …). Unknown hook ids for a given surface are skipped.
 
+A hook is a shell command. It receives the pending event as JSON and blocks the tool by exiting non-zero:
+
+| Surface | Event | Payload | Blocking |
+|---|---|---|---|
+| Claude Code | `PreToolUse` (`*` matcher) | event JSON on stdin (`.tool_name`, `.tool_input`) | exit `2` blocks the call and returns stderr to the model |
+| OpenCode plugin | `tool.execute.before` / `tool.after` | `$KIT_HOOK_META` = `{ hook, layer, input, output }`; Bash command at `.output.args.command` | any non-zero exit blocks; the plugin rejects with the hook's captured stderr |
+
+`prompt.submit` (`chat.message`) and `permission.ask` carry `{ hook, layer, input }` with no `output`; session events carry `event`. An OpenCode hook inherits the server's stdin, so read stdin only when `KIT_HOOK_META` is unset (`layers/worktrunk/files/worktrunk-git-guard.sh`). `KIT_HOOK_META` is capped at 64 KiB because a single exec env string cannot exceed `MAX_ARG_STRLEN` and a tool argument can: past the cap the plugin drops `output` (`outputOmitted: true`), then everything but `hook` and `layer` (`metaOmitted: true`). Treat a missing field as "no detail available" and fail open, never block on it.
+
 ### Capabilities
 
 `depends`, `skills`, `models`, `packages` (Nix pkgs → session root and materialize `.agent/packages` + `runtime.json` `path` for `rig attach`), `mcp`, `services` (collected like `mcp`; materialize writes `services.json`; service `work.kind` is `http` or `acp`), `secrets` (secretspec), `env`, `files`, `sandbox`, `scripts`, `hooks`, `triggers`, `triggerProvider`, `tools` (harness tools; OpenCode installs `.opencode/tools/<name>.ts` — the attr key is the tool name, e.g. `slack-send-message`; not MCP), `disableNativeTools` (deny built-in harness tools; keep collected layer tools), plus a `module` escape hatch (not auto-imported). First-class `packages` / `scripts` are unioned in `modules/agent/default.nix`. Optional sibling `layers/*/devenv.nix` files may set devenv options (`languages.*`, etc.) behind `config = lib.mkIf config.agent.layers.<name>.enable { … }` for anyone who imports those modules into a devenv — the **root** project devenv does not. Never `imports = config.…`. The `shell` layer contributes `bashInteractive` on `packages`. Agents that need Python list it themselves.
