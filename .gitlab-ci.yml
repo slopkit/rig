@@ -28,6 +28,46 @@ stages:
 variables:
   KIT_WEBHOOK_URL: https://relay.slopkit.dev/hooks/gitlab
 
+# Source paths that change the shipped CLI, runtime, or service image. A
+# documentation-only MR must not rebuild binaries or redeploy the service, so
+# every build/deploy rule requires one of these paths to change. Docs live
+# under docs/, *.md, .agents/, and hub/ — none are listed here. Manual (web)
+# pipelines have no push event, so `changes` is always true and an operator can
+# still force a full rebuild.
+.rig-code-paths:
+  rules:
+    - changes: &rig_code_changes
+        - agents/**/*
+        - assets/**/*
+        - client/**/*
+        - layers/**/*
+        - modules/**/*
+        - patches/**/*
+        - rig/**/*
+        - rig-cli/**/*
+        - runtime/**/*
+        - runtime-rs/**/*
+        - scripts/**/*
+        - tests/**/*
+        - .cargo/**/*
+        - Dockerfile
+        - deploy.nix
+        - devenv.nix
+        - devenv.lock
+        - devenv.yaml
+        - flake.nix
+        - flake.lock
+        - bun.lock
+        - package.json
+        - install.sh
+        - secretspec.toml
+        - rig.toml
+        - rig.toml.example
+        - .npmrc
+        - .dockerignore
+        - .gitlab-ci.yml
+        - VERSION
+
 # Official bun installer on NixOS: unzip to unpack, patchelf so the glibc
 # binary can run (same as Dockerfile). Do not use nixpkgs.bun.
 .install_bun:
@@ -84,6 +124,7 @@ set-version:
       - client/package.json
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *rig_code_changes
 
 commit-version:
   stage: sync
@@ -113,6 +154,7 @@ commit-version:
         "HEAD:${CI_DEFAULT_BRANCH}"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *rig_code_changes
 
 # Release artifacts for the Rust `rig` CLI and its runtime (replaces the old
 # `bun --compile` publish path; the Bun CLI source is retained but not built).
@@ -137,6 +179,7 @@ commit-version:
     expire_in: 2 weeks
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *rig_code_changes
 
 # Linux: static musl CLI + runtime (the runtime driver needs Linux/bwrap).
 # Building both in one job shares the per-target cargo cache (no lock
@@ -227,6 +270,7 @@ publish-cli:
       done
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *rig_code_changes
 
 # Native Rust checks for the rig CLI plus its path dependencies. The release
 # binaries are built (and measured) by the `build-cli-*` / `build-runtime-*`
@@ -255,7 +299,9 @@ test:
         '
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
     - if: $CI_COMMIT_BRANCH
+      changes: *rig_code_changes
 
 # Rust `rig` for hands-on testing. Exposed as an MR artifact link
 # (rig-linux-x64), so a reviewer can download and run it directly.
@@ -284,6 +330,7 @@ rig-cli-mr-artifact:
     expire_in: 2 weeks
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
 
 # macOS CLI, cross-compiled from Linux with zig (no Apple SDK needed; keyring
 # is disabled on macOS). Same runtime URL baking as the Linux job.
@@ -307,6 +354,7 @@ rig-cli-mr-artifact-darwin:
     expire_in: 2 weeks
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
 
 # Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
 # so an MR CLI pulls the runtime built from the same commit.
@@ -345,6 +393,7 @@ rig-runtime-mr-artifact:
     expire_in: 2 weeks
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
 
 # Portable runtime SDK for Agency (`npm i @slopkit/runtime-client`).
 publish-npm:
@@ -379,6 +428,12 @@ publish-npm:
       bun publish --ignore-scripts --access public --registry "$registry" "${republish[@]}"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - client/**/*
+        - package.json
+        - bun.lock
+        - .npmrc
+        - .gitlab-ci.yml
 
 # Every kitCatalog layer, then every agent. @latest always considered; extra
 # --tag values (commit SHA) are written only when that image's storePath changes.
@@ -404,6 +459,7 @@ publish-images:
       dist/rig-linux-x64 publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *rig_code_changes
 
 deploy:
   extends: .push:deploy
@@ -415,6 +471,7 @@ deploy:
     - build-linux-x64
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *rig_code_changes
   environment:
     name: production
     url: https://rig-runtime.slopkit.dev
@@ -424,6 +481,9 @@ deploy_review:
   # Reuse the runtime built for this MR; the Dockerfile copies dist/.
   needs:
     - rig-runtime-mr-artifact
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
   before_script:
     - !reference [.push:ci-before, before_script]
     - |
