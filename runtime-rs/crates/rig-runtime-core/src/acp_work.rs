@@ -130,6 +130,9 @@ impl AcpWorkClient {
         timeout_ms: Option<u64>,
     ) -> AcpWorkResult {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
+        // `streamed_updates` may only be true if a callback actually consumes
+        // the updates live; otherwise the caller must record them at turn end.
+        let streamed = on_update.is_some();
         *self.inner.updates.lock().expect("acp updates") = Some(UpdateSlot {
             updates: Vec::new(),
             on_update,
@@ -174,7 +177,7 @@ impl AcpWorkClient {
                             stop_reason: "error".into(),
                             output: "acp work timeout".into(),
                             updates,
-                            streamed_updates: true,
+                            streamed_updates: streamed,
                         };
                     }
                 }
@@ -195,7 +198,7 @@ impl AcpWorkClient {
                 stop_reason: "error".into(),
                 output: "ACP peer closed".into(),
                 updates,
-                streamed_updates: true,
+                streamed_updates: streamed,
             };
         };
         if response.get("error").is_some() {
@@ -207,7 +210,7 @@ impl AcpWorkClient {
                     .unwrap_or("ACP prompt failed")
                     .to_string(),
                 updates,
-                streamed_updates: true,
+                streamed_updates: streamed,
             };
         }
         if response["result"]["stopReason"].as_str() != Some("end_turn") {
@@ -216,7 +219,7 @@ impl AcpWorkClient {
                 stop_reason: "error".into(),
                 output: String::new(),
                 updates,
-                streamed_updates: true,
+                streamed_updates: streamed,
             };
         }
         AcpWorkResult {
@@ -224,7 +227,7 @@ impl AcpWorkClient {
             stop_reason: "end_turn".into(),
             output: collect_message_text(&updates),
             updates,
-            streamed_updates: true,
+            streamed_updates: streamed,
         }
     }
 
@@ -337,11 +340,17 @@ async fn dispatch(inner: &Arc<Inner>, message: Value) {
             if update.is_null() {
                 return;
             }
-            if let Some(slot) = inner.updates.lock().expect("acp updates").as_mut() {
+            // Collect the update and clone the callback under the lock, then
+            // invoke outside it: the callback persists to the bridge and its
+            // SQLite store, which must not block `take_updates`.
+            let callback = if let Some(slot) = inner.updates.lock().expect("acp updates").as_mut() {
                 slot.updates.push(update.clone());
-                if let Some(callback) = slot.on_update.clone() {
-                    callback(&update);
-                }
+                slot.on_update.clone()
+            } else {
+                None
+            };
+            if let Some(callback) = callback {
+                callback(&update);
             }
             return;
         }

@@ -392,14 +392,14 @@ async fn acp_request(
                         &session,
                         Some(&work),
                         &bridge,
-                        || {
+                        |on_update| {
                             let session = session.clone();
                             let work = work.clone();
                             async move {
                                 rig_runtime_core::harness_runner::run_session_harness(
                                     &session,
                                     Some(&work),
-                                    None,
+                                    Some(on_update),
                                 )
                                 .await
                                 .unwrap_or_else(|err| {

@@ -189,14 +189,18 @@ pub fn complete_session_turn(
     session_id: &str,
     output: &str,
     updates: Option<&[Value]>,
-    _streamed_updates: bool,
+    streamed_updates: bool,
 ) {
-    // Always record `updates` here. The `streamed_updates` flag was meant to
-    // suppress re-pushing updates that `on_update` already streamed live, but
-    // the current runtime never wires `on_update` (harness runs pass `None`),
-    // so the collected updates are the only copy — skipping them lost the
-    // agent's reply from the transcript.
-    push_work_updates(bridge, session_id, output, updates);
+    // When the harness streamed its updates live (`on_update` already pushed
+    // them into the bridge), pushing them again here would duplicate the turn
+    // in the transcript. Only record collected updates for harnesses that did
+    // not stream (e.g. argv runs, where `output` is the only copy). A streamed
+    // turn that produced no updates (e.g. an ACP timeout) still carries its
+    // failure in `output`, so fall back to recording that.
+    let has_updates = updates.map(|items| !items.is_empty()).unwrap_or(false);
+    if !streamed_updates || !has_updates {
+        push_work_updates(bridge, session_id, output, updates);
+    }
     bridge.mark_replayed(session_id);
 }
 
@@ -386,6 +390,48 @@ mod tests {
         assert_eq!(bridge.drain_updates("s1").len(), 1);
         assert_eq!(bridge.drain_updates("s1").len(), 0);
         assert_eq!(logs.backlog("s1", Some(LogStream::Session)).len(), 1);
+    }
+
+    #[test]
+    fn complete_turn_records_updates_when_not_streamed() {
+        let logs = SessionLogStore::new(1024);
+        let bridge = AcpBridge::new(logs.clone());
+        let update = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}});
+        complete_session_turn(
+            &bridge,
+            "s1",
+            "hi",
+            Some(std::slice::from_ref(&update)),
+            false,
+        );
+        assert_eq!(logs.backlog("s1", Some(LogStream::Session)).len(), 1);
+    }
+
+    #[test]
+    fn complete_turn_does_not_duplicate_streamed_updates() {
+        let logs = SessionLogStore::new(1024);
+        let bridge = AcpBridge::new(logs.clone());
+        let update = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "hi"}});
+        // Simulate the live `on_update` push that happens during the harness run.
+        bridge.push_update("s1", update.clone());
+        complete_session_turn(
+            &bridge,
+            "s1",
+            "hi",
+            Some(std::slice::from_ref(&update)),
+            true,
+        );
+        assert_eq!(logs.backlog("s1", Some(LogStream::Session)).len(), 1);
+    }
+
+    #[test]
+    fn complete_turn_records_error_output_when_streamed_without_updates() {
+        let logs = SessionLogStore::new(1024);
+        let bridge = AcpBridge::new(logs.clone());
+        complete_session_turn(&bridge, "s1", "acp work timeout", Some(&[]), true);
+        let backlog = logs.backlog("s1", Some(LogStream::Session));
+        assert_eq!(backlog.len(), 1);
+        assert!(backlog[0].text.contains("acp work timeout"));
     }
 
     #[test]

@@ -258,16 +258,21 @@ impl SessionRegistry {
         let bridge = self.bridge.clone();
         let session_for_run = session.clone();
         let work_for_run = work.clone();
-        crate::session_turn::enqueue_session_turn(&session, Some(&work), &bridge, || async move {
-            run_session_harness(&session_for_run, Some(&work_for_run), None)
-                .await
-                .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
-                    code: 1,
-                    stop_reason: "error".into(),
-                    output: err.message,
-                    ..Default::default()
-                })
-        })
+        crate::session_turn::enqueue_session_turn(
+            &session,
+            Some(&work),
+            &bridge,
+            |on_update| async move {
+                run_session_harness(&session_for_run, Some(&work_for_run), Some(on_update))
+                    .await
+                    .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
+                        code: 1,
+                        stop_reason: "error".into(),
+                        output: err.message,
+                        ..Default::default()
+                    })
+            },
+        )
         .await
     }
 
@@ -278,16 +283,21 @@ impl SessionRegistry {
             let work_for_run = work.clone();
             let session_for_run = session.clone();
             let started = std::time::Instant::now();
-            let result = enqueue_session_turn(&session, Some(&work), &bridge, || async move {
-                run_session_harness(&session_for_run, Some(&work_for_run), None)
-                    .await
-                    .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
-                        code: 1,
-                        stop_reason: "error".into(),
-                        output: err.message,
-                        ..Default::default()
-                    })
-            })
+            let result = enqueue_session_turn(
+                &session,
+                Some(&work),
+                &bridge,
+                |on_update| async move {
+                    run_session_harness(&session_for_run, Some(&work_for_run), Some(on_update))
+                        .await
+                        .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
+                            code: 1,
+                            stop_reason: "error".into(),
+                            output: err.message,
+                            ..Default::default()
+                        })
+                },
+            )
             .await;
             let duration_ms = started.elapsed().as_millis() as i64;
             crate::analytics::record_turn(

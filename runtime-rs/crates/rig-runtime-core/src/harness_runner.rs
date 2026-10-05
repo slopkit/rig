@@ -546,7 +546,7 @@ async fn read_ndjson_work(
             final_record = record;
         }
     }
-    let streamed = !collected.is_empty();
+    let streamed = !collected.is_empty() && on_update.is_some();
     let mut record = final_record;
     if !collected.is_empty() {
         record["updates"] = Value::Array(collected.clone());
