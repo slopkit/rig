@@ -156,7 +156,9 @@ let
       if l.triggerProvider == null then null
       else exportTriggerProvider l.triggerProvider;
     triggers = lib.mapAttrs exportTrigger l.triggers;
-    dir = layerDirs.${n} or "";
+    dir =
+      if l.source != null then toString l.source
+      else layerDirs.${n} or "";
   };
 
   # Later compose entries win on the same skill name; first-seen order is kept.

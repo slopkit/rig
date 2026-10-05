@@ -15,6 +15,17 @@
       description = "Canonical published image (host/name:tag), if any.";
     };
 
+    source = lib.mkOption {
+      type = lib.types.nullOr (lib.types.either lib.types.path lib.types.str);
+      default = null;
+      description = ''
+        This layer's own source directory. `rig publish` archives it as a
+        layer flake. A layer read from a workspace or flake input has it
+        injected; a standalone layer declares it (`source = ./.`). No
+        consumer enumerates sibling layers.
+      '';
+    };
+
     compose = lib.mkOption {
       type = lib.types.listOf lib.types.anything;
       default = [ ];

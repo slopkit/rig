@@ -14,8 +14,17 @@ let
           (builtins.readDir dir))
     else
       { };
+  # Give every assembled layer its own source directory. Layers never
+  # enumerate siblings; the workspace injects the dir each module came from
+  # (and a layer may override `source` itself).
+  withSource = dir: module:
+    if builtins.isFunction module
+    then { imports = [ module ]; source = lib.mkDefault dir; }
+    else module // { source = lib.mkDefault dir; };
   localLayers = readModules (root + "/layers");
-  localLayerModules = builtins.removeAttrs localLayers [ "base" ];
+  localLayerModules = lib.mapAttrs
+    (name: module: withSource (root + "/layers/${name}") module)
+    (builtins.removeAttrs localLayers [ "base" ]);
   localAgentDeclarations = readModules (root + "/agents");
   adaptAgent = module: moduleArgs:
     let declared = if builtins.isFunction module then module moduleArgs else module;
@@ -31,7 +40,7 @@ let
       if name == "base"
       then throw "flake input 'base' is reserved for rig.layers.base"
       else if input ? layer
-      then [ (lib.nameValuePair name input.layer) ]
+      then [ (lib.nameValuePair name (withSource input.outPath input.layer)) ]
       else throw "flake input '${name}' has no 'layer' output")
     inputNames);
   validateModules = modules:
@@ -42,10 +51,10 @@ let
       modules;
   duplicateNames = lib.filter (name: localLayerModules ? ${name} && inputLayers ? ${name})
     (lib.attrNames inputLayers);
-  baseModule =
-    if rig ? layers && rig.layers ? base then rig.layers.base
-    else if localLayers ? base then localLayers.base
-    else throw "rig.lib.workspace requires the bundled rig.layers.base module";
+  baseModule = withSource (root + "/layers/base")
+    (if rig ? layers && rig.layers ? base then rig.layers.base
+     else if localLayers ? base then localLayers.base
+     else throw "rig.lib.workspace requires the bundled rig.layers.base module");
   layerModules =
     if duplicateNames != [ ] then
       throw "layer '${lib.head duplicateNames}' is defined twice (layers/${lib.head duplicateNames} and flake input ${lib.head duplicateNames})"
