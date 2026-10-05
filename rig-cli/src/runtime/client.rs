@@ -67,8 +67,16 @@ impl RuntimeClient {
     }
 
     pub async fn list(&self) -> Result<Vec<RuntimeSession>, RigError> {
+        self.list_include(None).await
+    }
+
+    pub async fn list_include(
+        &self,
+        include: Option<&str>,
+    ) -> Result<Vec<RuntimeSession>, RigError> {
+        let path = format!("/v1/sessions{}", include_query(include));
         let response = self
-            .authed(reqwest::Method::GET, "/v1/sessions")
+            .authed(reqwest::Method::GET, &path)
             .send()
             .await
             .map_err(connect_error)?;
@@ -89,6 +97,23 @@ impl RuntimeClient {
             .await
             .map(|body| body.sessions)
             .map_err(|e| RigError::new(format!("invalid sessions response: {e}")))
+    }
+
+    pub async fn gc(&self) -> Result<serde_json::Value, RigError> {
+        let response = self
+            .authed(reqwest::Method::POST, "/v1/gc")
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!("gc failed: {status} {body}")));
+        }
+        response
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|e| RigError::new(format!("invalid gc response: {e}")))
     }
 
     pub async fn get_by_name(&self, name: &str) -> Result<RuntimeSession, RigError> {
@@ -276,10 +301,28 @@ impl RuntimeClient {
     }
 }
 
+pub fn include_query(include: Option<&str>) -> String {
+    match include {
+        Some(value) if !value.is_empty() => format!("?include={value}"),
+        _ => String::new(),
+    }
+}
+
 fn encode(value: &str) -> String {
     crate::core::url::encode_path_segment(value)
 }
 
 fn connect_error(e: reqwest::Error) -> RigError {
     RigError::with_hint(e.to_string(), "is the runtime up? run `rig runtime start`")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn include_query_params() {
+        assert_eq!(include_query(None), "");
+        assert_eq!(include_query(Some("all")), "?include=all");
+    }
 }

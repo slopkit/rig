@@ -39,6 +39,29 @@ pub fn dispatch(cmd: &RuntimeCmd, out: &Output) -> i32 {
         RuntimeCmd::Start { port, foreground } => start(out, *port, *foreground),
         RuntimeCmd::Restart => restart(out),
         RuntimeCmd::Stop => stop(out),
+        RuntimeCmd::Gc => gc(out),
+    }
+}
+
+fn gc(out: &Output) -> i32 {
+    let paths = Paths::from_env();
+    let endpoint = resolve(&paths);
+    let client = match RuntimeClient::new(endpoint) {
+        Ok(client) => client,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+    match block_on(client.gc()) {
+        Ok(report) => {
+            out.print_json(&report);
+            0
+        }
+        Err(err) => {
+            out.error(&err);
+            1
+        }
     }
 }
 

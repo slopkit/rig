@@ -85,7 +85,20 @@ fn record_runtime_connected(client: &RuntimeClient, backend: Option<&str>, start
 
 pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
     match cmd {
-        SessionCmd::List { runtime } => list(out, runtime.as_deref()),
+        SessionCmd::List {
+            archived,
+            all,
+            runtime,
+        } => {
+            let include = if *all {
+                Some("all")
+            } else if *archived {
+                Some("archived")
+            } else {
+                None
+            };
+            list(out, runtime.as_deref(), include)
+        }
         SessionCmd::Get { target, runtime } => get(out, target, runtime.as_deref()),
         SessionCmd::Suspend { target, runtime } => {
             action(out, target, runtime.as_deref(), "suspend")
@@ -305,12 +318,12 @@ pub fn format_session_started(
     .join("\n")
 }
 
-fn list(out: &Output, runtime: Option<&str>) -> i32 {
+fn list(out: &Output, runtime: Option<&str>, include: Option<&str>) -> i32 {
     let client = match client(out, runtime) {
         Ok(client) => client,
         Err(code) => return code,
     };
-    match block_on(client.list()) {
+    match block_on(client.list_include(include)) {
         Ok(sessions) => {
             if out.json {
                 out.print_json(&serde_json::json!({ "sessions": sessions }));

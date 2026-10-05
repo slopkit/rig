@@ -260,6 +260,10 @@ pub enum SessionCmd {
     /// List sessions.
     List {
         #[arg(long)]
+        archived: bool,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
         runtime: Option<String>,
     },
     /// Show one session.
@@ -309,6 +313,8 @@ pub enum RuntimeCmd {
     Switch { name: Option<String> },
     /// List saved runtimes.
     List,
+    /// Run garbage collection now.
+    Gc,
 }
 
 #[derive(Debug, Subcommand)]
