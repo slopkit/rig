@@ -27,32 +27,24 @@ pub fn due_actions(
     for record in records {
         match record.status {
             SessionStatus::Idle => {
-                let anchor = record
-                    .last_active_at
-                    .as_deref()
-                    .and_then(parse_time)
-                    .unwrap_or(now);
+                let anchor = anchor_at(record.last_active_at.as_deref(), record, now);
                 let timeout = record
                     .lifecycle
                     .as_ref()
                     .map(|l| l.idle_timeout_ms)
                     .unwrap_or(idle_default_ms);
-                if now - anchor >= Duration::milliseconds(timeout as i64) {
+                if now - anchor >= Duration::milliseconds(saturating_millis(timeout)) {
                     actions.push(LifecycleAction::Archive(record.id.clone()));
                 }
             }
             SessionStatus::Archived => {
-                let anchor = record
-                    .archived_at
-                    .as_deref()
-                    .and_then(parse_time)
-                    .unwrap_or(now);
+                let anchor = anchor_at(record.archived_at.as_deref(), record, now);
                 let after = record
                     .lifecycle
                     .as_ref()
                     .map(|l| l.recycle_after_ms)
                     .unwrap_or(recycle_default_ms);
-                if now - anchor >= Duration::milliseconds(after as i64) {
+                if now - anchor >= Duration::milliseconds(saturating_millis(after)) {
                     actions.push(LifecycleAction::Recycle(record.id.clone()));
                 }
             }
@@ -60,6 +52,22 @@ pub fn due_actions(
         }
     }
     actions
+}
+
+/// Age an unanchored session from its `created_at`, not from `now`: a legacy
+/// idle record with a missing or unparseable anchor must still age out. Only
+/// when `created_at` itself is unusable do we fall back to `now`.
+fn anchor_at(explicit: Option<&str>, record: &SessionRecord, now: DateTime<Utc>) -> DateTime<Utc> {
+    explicit
+        .and_then(parse_time)
+        .or_else(|| parse_time(&record.created_at))
+        .unwrap_or(now)
+}
+
+/// `u64` milliseconds as a bounded `i64`; values past `i64::MAX` clamp instead
+/// of wrapping negative.
+fn saturating_millis(ms: u64) -> i64 {
+    i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
 pub fn parse_time(value: &str) -> Option<DateTime<Utc>> {
@@ -112,6 +120,28 @@ mod tests {
         assert_eq!(
             due_actions(&records, now, 900000, 82800000),
             vec![LifecycleAction::Recycle("s1".into())]
+        );
+    }
+
+    #[test]
+    fn unanchored_idle_ages_from_created_at() {
+        let now = parse_time("2026-10-05T00:20:00.000Z").unwrap();
+        let mut record = record(SessionStatus::Idle, None, None);
+        record.created_at = "2026-10-05T00:00:00.000Z".into();
+        assert_eq!(
+            due_actions(&[record], now, 900000, 82800000),
+            vec![LifecycleAction::Archive("s1".into())]
+        );
+    }
+
+    #[test]
+    fn unparseable_anchor_ages_from_created_at() {
+        let now = parse_time("2026-10-05T00:20:00.000Z").unwrap();
+        let mut record = record(SessionStatus::Idle, Some("not-a-time"), None);
+        record.created_at = "2026-10-05T00:00:00.000Z".into();
+        assert_eq!(
+            due_actions(&[record], now, 900000, 82800000),
+            vec![LifecycleAction::Archive("s1".into())]
         );
     }
 

@@ -49,6 +49,9 @@ mod tests {
     use crate::session_fs::SessionFs;
     use crate::sessions::{LifecycleDefaults, SessionRegistry};
     use crate::store::SessionStore;
+    use rig_core::core::card::ArtifactCard;
+    use rig_core::core::image_ref::ImageKind;
+    use rig_core::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
     use std::sync::Arc;
 
     #[test]
@@ -164,7 +167,8 @@ mod tests {
             ))
             .unwrap();
 
-        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+        // Fake closure: a root's closure is the root itself.
+        let report = reg.gc_pass_with(Duration::ZERO, Duration::ZERO, |roots| Some(roots.clone()));
 
         assert!(
             kept.exists(),
@@ -172,6 +176,79 @@ mod tests {
         );
         assert!(!orphan.exists(), "an unreferenced store path must be removed");
         assert_eq!(report.store_paths, 1);
+    }
+
+    #[test]
+    fn gc_pass_retains_a_store_path_referenced_only_by_a_pulled_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let mut db = open_rig_db(dir.path()).unwrap();
+        let card = ArtifactCard {
+            kind: ImageKind::Agent,
+            name: "deepwriter".into(),
+            tag: "latest".into(),
+            repo: "https://repo.slopkit.dev".into(),
+            image: "https://repo.slopkit.dev/agents/deepwriter@latest".into(),
+            ..Default::default()
+        };
+        record_pulled_image(
+            &mut db,
+            &PulledImage {
+                image: card.image.clone(),
+                card,
+                store_path: Some("/nix/store/imgroot".into()),
+                materialize_store_path: Some("/nix/store/imghome".into()),
+            },
+        )
+        .unwrap();
+
+        let store_dir = dir.path().join("store/nix/store");
+        let kept = store_dir.join("imgroot");
+        let kept_home = store_dir.join("imghome");
+        let orphan = store_dir.join("orphanhash");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&kept_home).unwrap();
+        std::fs::create_dir_all(&orphan).unwrap();
+
+        // No session references any store path; the image index alone must keep
+        // its rows.
+        let report = reg.gc_pass_with(Duration::ZERO, Duration::ZERO, |roots| Some(roots.clone()));
+
+        assert!(kept.exists(), "an image-index store path must be retained");
+        assert!(
+            kept_home.exists(),
+            "an image-index materialize path must be retained"
+        );
+        assert!(!orphan.exists(), "an unreferenced store path must be removed");
+        assert_eq!(report.store_paths, 1);
+    }
+
+    #[test]
+    fn gc_pass_skips_store_gc_when_closure_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        let kept = store_dir.join("abc123");
+        let orphan = store_dir.join("orphanhash");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&orphan).unwrap();
+        store
+            .upsert(&record(
+                "s1",
+                SessionStatus::Stopped,
+                None,
+                Some(fs_for("", "/nix/store/abc123")),
+            ))
+            .unwrap();
+
+        let report = reg.gc_pass_with(Duration::ZERO, Duration::ZERO, |_| None);
+
+        assert!(
+            kept.exists() && orphan.exists(),
+            "store GC must fail closed and delete nothing when closure is unknown"
+        );
+        assert_eq!(report.store_paths, 0);
     }
 
     #[test]

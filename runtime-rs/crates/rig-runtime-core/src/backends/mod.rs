@@ -87,7 +87,45 @@ pub trait Backend: Send + Sync {
 
     /// Stop processes for archiving but leave the status for the caller to set
     /// (unlike `stop`, which marks the session `stopped`).
+    ///
+    /// The default **errors**: a backend that forgets to override this must not
+    /// let `archive_session` flip a record to `archived` while its processes
+    /// keep running. A backend with nothing to stop overrides it explicitly
+    /// (see [`crate::backends::nix::NixBackend`]).
     async fn park(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
-        Ok(())
+        Err(RigError::new(format!(
+            "backend '{}' cannot park sessions",
+            self.id()
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionSpec;
+
+    struct Stub;
+
+    #[async_trait]
+    impl Backend for Stub {
+        fn id(&self) -> &'static str {
+            "stub"
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::firecracker()
+        }
+
+        async fn create(&self, _spec: &SessionSpec) -> Result<SessionRecord, RigError> {
+            unreachable!("stub backend is only used to exercise trait defaults")
+        }
+    }
+
+    #[tokio::test]
+    async fn park_default_errors_so_a_backend_cannot_silently_archive() {
+        let mut record = SessionRecord::default();
+        let err = Stub.park(&mut record).await.unwrap_err();
+        assert_eq!(err.message, "backend 'stub' cannot park sessions");
     }
 }

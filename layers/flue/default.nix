@@ -52,6 +52,10 @@ in
 {
     description = "Node 26 + Flue runtime and the warm `flue-agent-server` session service.";
 
+    # Flue keeps no state under `$HOME`: the submission store lives in the
+    # external `FLUE_DB_MODULE` adapter (or none), and the service root is under
+    # `/lib`. No `lifecycle.keepPaths` entry.
+
     skills = [
       {
         name = "flue";

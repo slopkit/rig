@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rig_core::core::error::RigError;
+use rig_core::registry::local_images::{all_referenced_store_paths, open_rig_db};
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -396,6 +397,12 @@ impl SessionRegistry {
         if let Some(backend) = self.backends.get(record.backend.as_str()) {
             backend.resume(&mut record).await?;
         }
+        // Re-anchor the idle clock and clear the archive mark so a session woken
+        // by a trigger/prompt/resume is not immediately re-archived before its
+        // next turn settles. The HTTP, trigger, and prompt resume paths all
+        // share this method.
+        record.last_active_at = Some(now_rfc3339());
+        record.archived_at = None;
         self.db.upsert(&record)?;
         crate::analytics::resume_session(&record);
         Ok(record)
@@ -437,9 +444,17 @@ impl SessionRegistry {
         if fresh.status != SessionStatus::Idle {
             return Ok(false);
         }
-        if let Some(backend) = self.backends.get(fresh.backend.as_str()) {
-            backend.park(&mut fresh).await?;
-        }
+        // Fail closed: a backend that cannot park (the trait default errors)
+        // must not let the record flip to `archived` while processes keep
+        // running. `park` runs before any mutation, so an error leaves the
+        // record untouched.
+        let backend = self.backends.get(fresh.backend.as_str()).ok_or_else(|| {
+            RigError::new(format!(
+                "cannot park session {}: unknown backend '{}'",
+                fresh.id, fresh.backend
+            ))
+        })?;
+        backend.park(&mut fresh).await?;
         fresh.status = SessionStatus::Archived;
         fresh.archived_at = Some(now.to_string());
         self.db.upsert(&fresh)?;
@@ -476,17 +491,29 @@ impl SessionRegistry {
             self.lifecycle_defaults.idle_timeout_ms,
             self.lifecycle_defaults.recycle_after_ms,
         );
+        let now = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let mut report = crate::lifecycle::LifecycleReport::default();
         for action in actions {
+            // A single session that cannot transition (e.g. a backend with no
+            // `park`) must not abort the whole pass; log it and keep aging the
+            // rest. The record is left untouched on error.
             match action {
                 crate::lifecycle::LifecycleAction::Archive(id) => {
-                    if self.archive_session(&id, &now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).await? {
-                        report.archived += 1;
+                    match self.archive_session(&id, &now).await {
+                        Ok(true) => report.archived += 1,
+                        Ok(false) => {}
+                        Err(err) => {
+                            runtime_log(format!("lifecycle: archive {id} failed: {}", err.message))
+                        }
                     }
                 }
                 crate::lifecycle::LifecycleAction::Recycle(id) => {
-                    if self.recycle_session(&id, &now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).await? {
-                        report.recycled += 1;
+                    match self.recycle_session(&id, &now).await {
+                        Ok(true) => report.recycled += 1,
+                        Ok(false) => {}
+                        Err(err) => {
+                            runtime_log(format!("lifecycle: recycle {id} failed: {}", err.message))
+                        }
                     }
                 }
             }
@@ -497,11 +524,33 @@ impl SessionRegistry {
     /// Remove orphan session dirs, unreferenced workdirs, unreferenced store
     /// paths older than `grace`, and expired recycled state when `retention`
     /// is non-zero.
+    ///
+    /// Store GC queries the destination store for the closure of every
+    /// referenced root. When that closure cannot be computed (no store Nix DB,
+    /// nix unavailable) it is skipped entirely rather than risk deleting a live
+    /// root's dependency.
     pub fn gc_pass(
         &self,
         grace: std::time::Duration,
         retention: std::time::Duration,
     ) -> crate::gc::GcReport {
+        let dest_store_root = self.data_dir.join("store");
+        self.gc_pass_with(grace, retention, move |roots| {
+            closure_basenames(&dest_store_root, roots)
+        })
+    }
+
+    /// [`Self::gc_pass`] with the store-closure resolver injected, so tests can
+    /// exercise the reference set without a real Nix store.
+    pub(crate) fn gc_pass_with<F>(
+        &self,
+        grace: std::time::Duration,
+        retention: std::time::Duration,
+        closure_of: F,
+    ) -> crate::gc::GcReport
+    where
+        F: Fn(&HashSet<String>) -> Option<HashSet<String>>,
+    {
         use crate::gc::{list_dir, mtime, stale_entries, GcReport};
         let now = std::time::SystemTime::now();
         // Fail closed: without the record set every reference check below is
@@ -519,9 +568,13 @@ impl SessionRegistry {
         };
         let known: std::collections::HashSet<String> =
             records.iter().map(|r| r.id.clone()).collect();
-        let referenced_store: std::collections::HashSet<String> = records
+        // Session roots contribute their basename; the store closure below adds
+        // every dependency those roots need.
+        let referenced_store: HashSet<String> = records
             .iter()
-            .filter_map(|r| r.fs.as_ref().map(|fs| fs.root_store_path.clone()))
+            .filter_map(|r| r.fs.as_ref().map(|fs| store_basename(&fs.root_store_path)))
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
             .collect();
         let referenced_workdirs: std::collections::HashSet<String> = records
             .iter()
@@ -557,14 +610,25 @@ impl SessionRegistry {
         }
 
         let store_dir = self.data_dir.join("store/nix/store");
-        let store_entries: Vec<(String, std::time::SystemTime)> = list_dir(&store_dir)
-            .into_iter()
-            .filter(|(name, _)| !referenced_store.iter().any(|p| p.ends_with(name)))
-            .filter_map(|(name, path)| mtime(&path).map(|m| (name, m)))
-            .collect();
-        for name in stale_entries(&store_entries, now, grace) {
-            rig_core::registry::local_images::remove_store_path(&store_dir.join(&name));
-            report.store_paths += 1;
+        match self.referenced_store_keep(&referenced_store, &closure_of) {
+            Some(keep) => {
+                let store_entries: Vec<(String, std::time::SystemTime)> = list_dir(&store_dir)
+                    .into_iter()
+                    .filter(|(name, _)| !keep.contains(name))
+                    .filter_map(|(name, path)| mtime(&path).map(|m| (name, m)))
+                    .collect();
+                for name in stale_entries(&store_entries, now, grace) {
+                    // Count only successful removals, not attempts.
+                    if rig_core::registry::local_images::remove_store_path(&store_dir.join(&name)) {
+                        report.store_paths += 1;
+                    }
+                }
+            }
+            None => runtime_log(
+                "gc: store GC skipped: cannot compute the store closure of referenced roots; \
+                 keeping every store path (fail closed)"
+                    .to_string(),
+            ),
         }
 
         if !retention.is_zero() {
@@ -612,6 +676,37 @@ impl SessionRegistry {
             }
         }
         report
+    }
+
+    /// Store basenames to keep: session roots plus every store path the local
+    /// image index records, plus the closure of all of them. `None` when the
+    /// image index cannot be read or the closure cannot be computed — store GC
+    /// then fails closed and deletes nothing.
+    fn referenced_store_keep<F>(
+        &self,
+        session_roots: &HashSet<String>,
+        closure_of: &F,
+    ) -> Option<HashSet<String>>
+    where
+        F: Fn(&HashSet<String>) -> Option<HashSet<String>>,
+    {
+        let mut keep = session_roots.clone();
+        match image_store_references(&self.data_dir) {
+            Ok(paths) => keep.extend(
+                paths
+                    .iter()
+                    .map(|path| store_basename(path).to_string())
+                    .filter(|name| !name.is_empty()),
+            ),
+            Err(err) => {
+                runtime_log(format!(
+                    "gc: store GC skipped: cannot read the image index: {}",
+                    err.message
+                ));
+                return None;
+            }
+        }
+        closure_of(&keep)
     }
 
     fn preserve_state(&self, record: &SessionRecord) -> Result<(), RigError> {
@@ -966,6 +1061,65 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
     lc
 }
 
+/// Basename of a `/nix/store/<name>` or realized dest-store path, `""` when
+/// the path has no final component.
+fn store_basename(path: &str) -> &str {
+    Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+}
+
+/// Store paths the local pulled-image index references.
+fn image_store_references(data_dir: &Path) -> Result<Vec<String>, RigError> {
+    let db = open_rig_db(data_dir)?;
+    all_referenced_store_paths(&db)
+}
+
+/// Closure basenames of `roots` in the destination store rooted at
+/// `dest_store_root`. Returns `None` when the closure cannot be computed (no
+/// store Nix DB, nix unavailable, or the query fails) so the caller keeps every
+/// store path instead of deleting a live root's dependency.
+fn closure_basenames(dest_store_root: &Path, roots: &HashSet<String>) -> Option<HashSet<String>> {
+    if roots.is_empty() {
+        return Some(HashSet::new());
+    }
+    // `nix copy --to local?root=<dest>` creates the store's own Nix DB; without
+    // it we cannot know a root's dependencies.
+    if !dest_store_root.join("nix/var/nix/db/db.sqlite").exists() {
+        return None;
+    }
+    let nix = rig_core::nix::bin::resolve_nix().ok()?;
+    let mut argv = vec![
+        nix.to_string_lossy().into_owned(),
+        "--extra-experimental-features".to_string(),
+        "nix-command".to_string(),
+        "path-info".to_string(),
+        "--store".to_string(),
+        format!("local?root={}", dest_store_root.to_string_lossy()),
+        "--recursive".to_string(),
+    ];
+    for root in roots {
+        argv.push(format!("/nix/store/{root}"));
+    }
+    let output = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    Some(
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| store_basename(line).to_string())
+            .collect(),
+    )
+}
+
 /// Home-relative path for a keep entry, or `None` if it escapes `$HOME`.
 ///
 /// Strips a `~/` or leading `/` prefix, then rejects anything absolute or with
@@ -1216,6 +1370,76 @@ mod tests {
             .path()
             .join("sessions/s1/state/.local/share/x/f.txt")
             .exists());
+    }
+
+    #[tokio::test]
+    async fn archive_errors_without_transitioning_when_backend_cannot_park() {
+        let (dir, store) = store();
+        if let Some(mut record) = store.get("s1").unwrap() {
+            record.backend = "firecracker".into();
+            record.status = SessionStatus::Idle;
+            store.upsert(&record).unwrap();
+        }
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 1,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        let err = registry.archive_session("s1", "now").await.unwrap_err();
+        assert!(err.message.contains("cannot park"), "got: {}", err.message);
+        assert_eq!(
+            status(&store),
+            SessionStatus::Idle,
+            "a failed park must not leave a half-transitioned archived record"
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_reanchors_the_idle_clock_and_clears_archived_at() {
+        let (dir, store) = store();
+        let home = dir.path().join("sessions/s1/home");
+        std::fs::create_dir_all(&home).unwrap();
+        {
+            let mut record = store.get("s1").unwrap().unwrap();
+            record.status = SessionStatus::Archived;
+            record.archived_at = Some("2020-01-01T00:00:00.000Z".into());
+            record.last_active_at = Some("2020-01-01T00:00:00.000Z".into());
+            record.fs = Some(crate::session_fs::SessionFs {
+                home_dir: home.to_string_lossy().into_owned(),
+                workdir_host_path: format!("{}/../workdir", home.display()),
+                root_store_path: "/nix/store/x".into(),
+            });
+            record.lifecycle = Some(SessionLifecycle {
+                idle_timeout_ms: 60000,
+                recycle_after_ms: 1,
+                keep_paths: vec![],
+            });
+            store.upsert(&record).unwrap();
+        }
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 60000,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        let resumed = registry.resume("s1").await.unwrap();
+        assert_eq!(resumed.status, SessionStatus::Idle);
+        assert!(
+            resumed.archived_at.is_none(),
+            "resume clears the archive anchor"
+        );
+        assert!(resumed.last_active_at.is_some());
+        let report = registry.run_lifecycle_pass(chrono::Utc::now()).await.unwrap();
+        assert_eq!(report.archived, 0);
+        assert_eq!(report.recycled, 0);
+        assert_eq!(status(&store), SessionStatus::Idle);
     }
 
     #[test]

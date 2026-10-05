@@ -204,6 +204,25 @@ impl SessionRecord {
     }
 }
 
+/// Apply the `GET /v1/sessions?include=` filter. `archived`/`recycled` are
+/// hidden by default; `all` returns everything; `archived` returns everything
+/// but recycled; `recycled` returns only recycled. Unknown values behave like
+/// the default.
+pub fn filter_sessions_for_include(
+    sessions: Vec<SessionRecord>,
+    include: &str,
+) -> Vec<SessionRecord> {
+    sessions
+        .into_iter()
+        .filter(|s| match include {
+            "all" => true,
+            "archived" => s.status != SessionStatus::Recycled,
+            "recycled" => s.status == SessionStatus::Recycled,
+            _ => !matches!(s.status, SessionStatus::Archived | SessionStatus::Recycled),
+        })
+        .collect()
+}
+
 /// Spec passed to a backend to create a session.
 #[derive(Debug, Clone)]
 pub struct SessionSpec {
@@ -253,6 +272,35 @@ mod tests {
         assert!(SessionStatus::Idle.is_resumable());
         assert!(!SessionStatus::Recycled.is_resumable());
         assert!(!SessionStatus::Archived.is_live());
+    }
+
+    #[test]
+    fn include_filter_hides_archived_and_recycled_by_default() {
+        let record = |status: SessionStatus| SessionRecord {
+            status,
+            ..Default::default()
+        };
+        let all = vec![
+            record(SessionStatus::Idle),
+            record(SessionStatus::Archived),
+            record(SessionStatus::Recycled),
+        ];
+        let default = filter_sessions_for_include(all.clone(), "");
+        assert_eq!(
+            default.iter().map(|r| r.status).collect::<Vec<_>>(),
+            vec![SessionStatus::Idle]
+        );
+        let archived = filter_sessions_for_include(all.clone(), "archived");
+        assert_eq!(
+            archived.iter().map(|r| r.status).collect::<Vec<_>>(),
+            vec![SessionStatus::Idle, SessionStatus::Archived]
+        );
+        let recycled = filter_sessions_for_include(all.clone(), "recycled");
+        assert_eq!(
+            recycled.iter().map(|r| r.status).collect::<Vec<_>>(),
+            vec![SessionStatus::Recycled]
+        );
+        assert_eq!(filter_sessions_for_include(all, "all").len(), 3);
     }
 
     #[test]

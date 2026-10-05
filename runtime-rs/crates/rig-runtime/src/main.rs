@@ -36,7 +36,10 @@ pub(crate) struct AppState {
     pub(crate) transcript_dist: Option<PathBuf>,
     pub(crate) gc_grace_ms: u64,
     pub(crate) recycle_retention_ms: u64,
-    pub(crate) gc_max_concurrency: usize,
+    /// One bound shared by the reaper and the manual `POST /v1/gc` handler, so
+    /// scheduled and manual passes never run more than the configured number at
+    /// once.
+    pub(crate) gc_permits: Arc<tokio::sync::Semaphore>,
 }
 
 #[tokio::main]
@@ -90,6 +93,9 @@ async fn main() {
             let candidate = workspace_root.join("runtime/web-transcript/dist");
             candidate.exists().then_some(candidate)
         });
+    let gc_permits = Arc::new(tokio::sync::Semaphore::new(
+        config.gc_max_concurrency.max(1),
+    ));
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
@@ -98,15 +104,13 @@ async fn main() {
         transcript_dist,
         gc_grace_ms: config.gc_grace_ms,
         recycle_retention_ms: config.recycle_retention_ms,
-        gc_max_concurrency: config.gc_max_concurrency,
+        gc_permits: gc_permits.clone(),
     };
     let reaper = state.registry.clone();
     let tick = config.lifecycle_tick_ms;
     let gc_grace_ms = state.gc_grace_ms;
     let recycle_retention_ms = state.recycle_retention_ms;
-    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(
-        state.gc_max_concurrency.max(1),
-    ));
+    let permits = gc_permits;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(tick.max(1000)));
         loop {
@@ -286,10 +290,23 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn run_gc(State(state): State<AppState>) -> Response {
+    // Take the same permit the reaper uses so a manual pass cannot run
+    // alongside a scheduled one.
+    let permit = match state.gc_permits.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return internal(RigError::new("gc semaphore closed"));
+        }
+    };
     let registry = state.registry.clone();
     let grace = std::time::Duration::from_millis(state.gc_grace_ms);
     let retention = std::time::Duration::from_millis(state.recycle_retention_ms);
-    match tokio::task::spawn_blocking(move || registry.gc_pass(grace, retention)).await {
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        registry.gc_pass(grace, retention)
+    })
+    .await
+    {
         Ok(report) => Json(json!(report)).into_response(),
         Err(err) => internal(RigError::new(format!("gc task failed: {err}"))),
     }
@@ -380,15 +397,7 @@ async fn list_sessions(
     let include = params.get("include").map(String::as_str).unwrap_or("");
     match state.registry.list() {
         Ok(sessions) => {
-            let sessions: Vec<_> = sessions
-                .into_iter()
-                .filter(|s| match include {
-                    "all" => true,
-                    "archived" => s.status != SessionStatus::Recycled,
-                    "recycled" => s.status == SessionStatus::Recycled,
-                    _ => !matches!(s.status, SessionStatus::Archived | SessionStatus::Recycled),
-                })
-                .collect();
+            let sessions = rig_runtime_core::session::filter_sessions_for_include(sessions, include);
             Json(json!({ "sessions": sessions })).into_response()
         }
         Err(err) => internal(err),

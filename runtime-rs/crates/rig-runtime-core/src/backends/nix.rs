@@ -391,4 +391,26 @@ mod tests {
         assert!(resume_accepts(SessionStatus::Archived));
         assert!(!resume_accepts(SessionStatus::Recycled));
     }
+
+    #[tokio::test]
+    async fn park_stops_without_marking_stopped() {
+        let backend = NixBackend {
+            workspace_root: PathBuf::from("/tmp"),
+            data_dir: PathBuf::from("/tmp"),
+        };
+        let mut record = SessionRecord::new(
+            "park-test".into(),
+            None,
+            "a".into(),
+            "nix".into(),
+            "t".into(),
+        );
+        record.status = SessionStatus::Idle;
+        backend.park(&mut record).await.unwrap();
+        assert_eq!(
+            record.status,
+            SessionStatus::Idle,
+            "park leaves the status for the caller to set"
+        );
+    }
 }

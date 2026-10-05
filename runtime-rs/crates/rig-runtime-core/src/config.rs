@@ -68,8 +68,11 @@ impl RuntimeConfig {
                 82800000,
             )?,
             lifecycle_tick_ms: env_u64(&["RIG_LIFECYCLE_TICK_MS", "KIT_LIFECYCLE_TICK_MS"], 60000)?,
-            gc_max_concurrency: env_u64(&["RIG_GC_MAX_CONCURRENCY", "KIT_GC_MAX_CONCURRENCY"], 1)?
-                as usize,
+            gc_max_concurrency: usize::try_from(env_u64(
+                &["RIG_GC_MAX_CONCURRENCY", "KIT_GC_MAX_CONCURRENCY"],
+                1,
+            )?)
+            .unwrap_or(usize::MAX),
             gc_grace_ms: env_u64(&["RIG_GC_GRACE_MS", "KIT_GC_GRACE_MS"], 3600000)?,
             recycle_retention_ms: env_u64(
                 &["RIG_RECYCLE_RETENTION_MS", "KIT_RECYCLE_RETENTION_MS"],
