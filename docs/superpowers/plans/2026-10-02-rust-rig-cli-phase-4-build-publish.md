@@ -88,9 +88,9 @@
 
 **Files:** Create `rig-cli/src/registry/card_build.rs`; Test inline + a golden card test.
 
-**Interfaces:** `build_layer_card`, `build_agent_card`, `stamp_published_card`, `retarget_card` (mirror to `@latest`), `upsert_catalog_entry`, `empty_catalog` — ported from `card-build.ts`/`card.ts`, using `core::card` types.
+**Interfaces:** `build_layer_card`, `build_agent_card`, `stamp_published_card`, `upsert_catalog_entry`, `empty_catalog` — ported from `card-build.ts`/`card.ts`, using `core::card` types. Do not port a `@latest` retarget step. `build_agent_card` takes the tag it writes, and `retarget_card` survives as an unused helper behind `#![allow(dead_code)]`.
 
-- [ ] **Step 1: Failing tests** — a minimal agent card has the expected fields; `retarget_card` rewrites `tag`/`image`/`avatarUrl`/`pullCommand`/`flake.url`.
+- [ ] **Step 1: Failing tests** — a minimal agent card has the expected fields; the card built for a tag carries that tag in `tag`/`image`/`avatarUrl`/`pullCommand`/`flake.url`.
 - [ ] **Step 2: Run to verify failure.**
 - [ ] **Step 3: Implement**, porting detail aggregation (`detailFromLayer`, `layerRef`) and size fields (`sizeBytes`, `sizeMiB`, `homeSizeBytes`, `systems`).
 - [ ] **Step 4: Commit** — `feat(rig-cli): build business cards`.
@@ -118,7 +118,7 @@
 
 - [ ] **Step 1: Failing tests** — `parse_publish_args` errors (`publish --tag requires --all`, `publish requires an image or --all <repo>`); `format_publish_line` exact; `load_catalog` prefers HTTPS.
 - [ ] **Step 2: Run to verify failure.**
-- [ ] **Step 3: Implement** the flow: `eval_catalog`/`eval_agent` → publish layers then root/home → `same_published_store` skip → `nix copy` to cache → sync to S3 → sizes via narinfo → `build_agent_card`/`stamp_published_card` → `write_card_objects` (+ `@latest` mirror) → `upsert_catalog_entry` → `write_repo_home`. `--all` = layers then agents at `@latest`.
+- [ ] **Step 3: Implement** the flow: `eval_catalog`/`eval_agent` → publish layers then root/home → `same_published_store` skip → `nix copy` to cache → sync to S3 → sizes via narinfo → `build_agent_card`/`stamp_published_card` → `write_card_objects` → `upsert_catalog_entry` → `write_repo_home`. `write_card_objects` writes only the tag it was handed, never `@latest`. `--all` = layers then agents, writing every requested tag (`--tag`, default `latest`) and treating the first as the primary ref.
 - [ ] **Step 4: Commit** — `feat(rig-cli): rig publish and repo remove`.
 
 ---
