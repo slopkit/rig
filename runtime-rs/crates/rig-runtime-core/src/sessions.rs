@@ -494,6 +494,96 @@ impl SessionRegistry {
         Ok(report)
     }
 
+    /// Remove orphan session dirs, unreferenced workdirs, unreferenced store
+    /// paths older than `grace`, and expired recycled state when `retention`
+    /// is non-zero.
+    pub fn gc_pass(
+        &self,
+        grace: std::time::Duration,
+        retention: std::time::Duration,
+    ) -> crate::gc::GcReport {
+        use crate::gc::{list_dir, mtime, stale_entries, GcReport};
+        let now = std::time::SystemTime::now();
+        let records = self.db.list().unwrap_or_default();
+        let known: std::collections::HashSet<String> =
+            records.iter().map(|r| r.id.clone()).collect();
+        let referenced_store: std::collections::HashSet<String> = records
+            .iter()
+            .filter_map(|r| r.fs.as_ref().map(|fs| fs.root_store_path.clone()))
+            .collect();
+        let referenced_workdirs: std::collections::HashSet<String> = records
+            .iter()
+            .filter_map(|r| r.fs.as_ref().map(|fs| fs.workdir_host_path.clone()))
+            .collect();
+        let mut report = GcReport::default();
+
+        let sessions_dir = self.data_dir.join("sessions");
+        let session_entries: Vec<(String, std::time::SystemTime)> = list_dir(&sessions_dir)
+            .into_iter()
+            .filter(|(name, path)| path.is_dir() && !known.contains(name))
+            .filter_map(|(name, path)| mtime(&path).map(|m| (name, m)))
+            .collect();
+        for name in stale_entries(&session_entries, now, grace) {
+            if std::fs::remove_dir_all(sessions_dir.join(&name)).is_ok() {
+                report.sessions += 1;
+            }
+        }
+
+        let workdirs_dir = self.data_dir.join("workdirs");
+        let workdir_entries: Vec<(String, std::time::SystemTime)> = list_dir(&workdirs_dir)
+            .into_iter()
+            .filter(|(name, path)| {
+                let host = path.to_string_lossy().to_string();
+                path.is_dir() && !referenced_workdirs.contains(&host) && !known.contains(name)
+            })
+            .filter_map(|(name, path)| mtime(&path).map(|m| (name, m)))
+            .collect();
+        for name in stale_entries(&workdir_entries, now, grace) {
+            if std::fs::remove_dir_all(workdirs_dir.join(&name)).is_ok() {
+                report.workdirs += 1;
+            }
+        }
+
+        let store_dir = self.data_dir.join("store/nix/store");
+        let store_entries: Vec<(String, std::time::SystemTime)> = list_dir(&store_dir)
+            .into_iter()
+            .filter(|(name, _)| !referenced_store.iter().any(|p| p.ends_with(name)))
+            .filter_map(|(name, path)| mtime(&path).map(|m| (name, m)))
+            .collect();
+        for name in stale_entries(&store_entries, now, grace) {
+            rig_core::registry::local_images::remove_store_path(&store_dir.join(&name));
+            report.store_paths += 1;
+        }
+
+        if !retention.is_zero() {
+            let old: Vec<String> = records
+                .iter()
+                .filter(|r| r.status == SessionStatus::Recycled)
+                .filter(|r| {
+                    r.recycled_at
+                        .as_deref()
+                        .and_then(crate::lifecycle::parse_time)
+                        .map(|t| {
+                            let age = now.duration_since(
+                                std::time::SystemTime::UNIX_EPOCH
+                                    + std::time::Duration::from_millis(t.timestamp_millis().max(0) as u64),
+                            );
+                            age.map(|a| a >= retention).unwrap_or(false)
+                        })
+                        .unwrap_or(false)
+                })
+                .map(|r| r.id.clone())
+                .collect();
+            for id in old {
+                let state = sessions_dir.join(&id).join("state");
+                let _ = std::fs::remove_dir_all(&state);
+                let _ = self.db.delete(&id);
+                report.recycled += 1;
+            }
+        }
+        report
+    }
+
     fn preserve_state(&self, record: &SessionRecord) -> Result<(), RigError> {
         let Some(fs) = &record.fs else {
             return Ok(());

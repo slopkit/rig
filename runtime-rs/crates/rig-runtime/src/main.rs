@@ -11,6 +11,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use rig_core::core::error::RigError;
 use rig_runtime_core::{
     config::RuntimeConfig,
     schemas::parse_workdir_spec,
@@ -33,6 +34,9 @@ pub(crate) struct AppState {
     pub(crate) login_tickets: Arc<rig_runtime_core::web::LoginTicketStore>,
     pub(crate) data_dir: PathBuf,
     pub(crate) transcript_dist: Option<PathBuf>,
+    pub(crate) gc_grace_ms: u64,
+    pub(crate) recycle_retention_ms: u64,
+    pub(crate) gc_max_concurrency: usize,
 }
 
 #[tokio::main]
@@ -79,8 +83,30 @@ async fn main() {
     let recover = registry.clone();
     tokio::spawn(async move { recover.recover().await });
 
-    let reaper = registry.clone();
+    let transcript_dist = std::env::var("RIG_TRANSCRIPT_DIST")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            let candidate = workspace_root.join("runtime/web-transcript/dist");
+            candidate.exists().then_some(candidate)
+        });
+    let state = AppState {
+        token: Arc::new(config.token.clone()),
+        registry,
+        login_tickets: Arc::new(rig_runtime_core::web::LoginTicketStore::default()),
+        data_dir: config.data_dir.clone(),
+        transcript_dist,
+        gc_grace_ms: config.gc_grace_ms,
+        recycle_retention_ms: config.recycle_retention_ms,
+        gc_max_concurrency: config.gc_max_concurrency,
+    };
+    let reaper = state.registry.clone();
     let tick = config.lifecycle_tick_ms;
+    let gc_grace_ms = state.gc_grace_ms;
+    let recycle_retention_ms = state.recycle_retention_ms;
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(
+        state.gc_max_concurrency.max(1),
+    ));
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_millis(tick.max(1000)));
         loop {
@@ -96,23 +122,18 @@ async fn main() {
                 Ok(_) => {}
                 Err(err) => tracing::warn!("lifecycle pass failed: {}", err.message),
             }
+            let permit = permits.clone().acquire_owned().await;
+            let registry = reaper.clone();
+            let grace = std::time::Duration::from_millis(gc_grace_ms);
+            let retention = std::time::Duration::from_millis(recycle_retention_ms);
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = tokio::task::spawn_blocking(move || registry.gc_pass(grace, retention))
+                    .await;
+            });
         }
     });
 
-    let transcript_dist = std::env::var("RIG_TRANSCRIPT_DIST")
-        .ok()
-        .map(PathBuf::from)
-        .or_else(|| {
-            let candidate = workspace_root.join("runtime/web-transcript/dist");
-            candidate.exists().then_some(candidate)
-        });
-    let state = AppState {
-        token: Arc::new(config.token.clone()),
-        registry,
-        login_tickets: Arc::new(rig_runtime_core::web::LoginTicketStore::default()),
-        data_dir: config.data_dir.clone(),
-        transcript_dist,
-    };
     let shutdown_state = state.clone();
     let app = router(state);
 
@@ -230,6 +251,7 @@ fn router(state: AppState) -> Router {
         .route("/sessions/{id}/attach", get(attach_info))
         .route("/sessions/{id}/shell", get(shell_info))
         .route("/sessions/{id}/acp", post(acp_request))
+        .route("/gc", post(run_gc))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
@@ -261,6 +283,16 @@ fn router(state: AppState) -> Router {
 
 async fn healthz() -> impl IntoResponse {
     Json(json!({ "ok": true, "service": SERVICE, "version": RUNTIME_VERSION }))
+}
+
+async fn run_gc(State(state): State<AppState>) -> Response {
+    let registry = state.registry.clone();
+    let grace = std::time::Duration::from_millis(state.gc_grace_ms);
+    let retention = std::time::Duration::from_millis(state.recycle_retention_ms);
+    match tokio::task::spawn_blocking(move || registry.gc_pass(grace, retention)).await {
+        Ok(report) => Json(json!(report)).into_response(),
+        Err(err) => internal(RigError::new(format!("gc task failed: {err}"))),
+    }
 }
 
 async fn require_bearer(
