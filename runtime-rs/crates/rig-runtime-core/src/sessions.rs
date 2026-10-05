@@ -504,7 +504,19 @@ impl SessionRegistry {
     ) -> crate::gc::GcReport {
         use crate::gc::{list_dir, mtime, stale_entries, GcReport};
         let now = std::time::SystemTime::now();
-        let records = self.db.list().unwrap_or_default();
+        // Fail closed: without the record set every reference check below is
+        // empty and the pass would delete live session dirs, workdirs, and
+        // store paths. Abort without deleting anything if the DB cannot be read.
+        let records = match self.db.list() {
+            Ok(records) => records,
+            Err(err) => {
+                runtime_log(format!(
+                    "gc pass aborted: cannot read session records: {}",
+                    err.message
+                ));
+                return GcReport::default();
+            }
+        };
         let known: std::collections::HashSet<String> =
             records.iter().map(|r| r.id.clone()).collect();
         let referenced_store: std::collections::HashSet<String> = records
@@ -576,9 +588,27 @@ impl SessionRegistry {
                 .collect();
             for id in old {
                 let state = sessions_dir.join(&id).join("state");
-                let _ = std::fs::remove_dir_all(&state);
-                let _ = self.db.delete(&id);
-                report.recycled += 1;
+                match std::fs::remove_dir_all(&state) {
+                    Ok(()) => runtime_log(format!("gc: removed recycled state {}", state.display())),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => runtime_log(format!(
+                        "gc: failed to remove recycled state {}: {err}",
+                        state.display()
+                    )),
+                }
+                match self.db.delete(&id) {
+                    Ok(true) => {
+                        report.recycled += 1;
+                        runtime_log(format!("gc: deleted expired recycled session {id}"));
+                    }
+                    Ok(false) => runtime_log(format!(
+                        "gc: recycled session {id} already absent from the store"
+                    )),
+                    Err(err) => runtime_log(format!(
+                        "gc: failed to delete recycled session {id}: {}",
+                        err.message
+                    )),
+                }
             }
         }
         report
