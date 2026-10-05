@@ -43,8 +43,8 @@ Add `layers/worktrunk`:
 
 ## Delivery shape
 
-- **Size:** small.
-- **Shape:** one task (one MR).
+- **Size:** tiny (hours of work, a handful of files, one shippable change).
+- **Shape:** single-task — one `kit::task` MR. No epic, no milestone.
 - **Rationale:** the OpenCode metadata change exists only to make this layer's guard
   function on the OpenCode surface. Splitting the layer and the plugin change produces
   a guard that silently does nothing for OpenCode agents, so they ship together.
