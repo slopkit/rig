@@ -2,7 +2,7 @@
 //!
 //! Ports `rig/src/lib/publish.ts` and `rig/src/lib/repo-remove.ts`: evaluate the
 //! workspace, build session roots, copy NARs into a local `file://` binary cache,
-//! sync that cache to S3, write business cards (+ `@latest` mirror), and upsert
+//! sync that cache to S3, write each requested tag's business card, and upsert
 //! the repo catalog. Sizes come from the local cache's `narinfo` files.
 
 use std::collections::{BTreeSet, HashSet};
@@ -309,7 +309,8 @@ pub fn read_remote_card(
     }
 }
 
-/// True when the remote `@latest` card already has this system's closure.
+/// True when the remote card for the tag being published already has this
+/// system's closure.
 pub fn same_published_store(
     remote: Option<&ArtifactCard>,
     store_path: &str,
@@ -1858,7 +1859,8 @@ fn publish_image_with_client(
     })
 }
 
-/// Publish every catalog layer then agent at `@latest`.
+/// Publish every catalog layer then agent, writing every requested tag and
+/// treating the first as the primary ref.
 pub fn publish_all(
     root: &Path,
     repo: &str,
