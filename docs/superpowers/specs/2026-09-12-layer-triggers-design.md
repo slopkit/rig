@@ -173,7 +173,7 @@ POST /v1/agents/:agent/<route>
 
 GitLab/GitHub/Slack keep their native JSON body. Session/workdir ride on the query string so HMAC of the body stays valid.
 
-The `x-kit-session-env` header carries a JSON object of string values. The runtime seeds it into the session `env` at create, and removes it from the header map that handlers and prompt Mustache receive. A caller that holds a per-role PAT sends it there instead of asking the runtime to carry it in the shared environment. A missing, non-object, or non-string-valued header is ignored: the session is created with an empty env and no error. The seeded env reaches the harness and the session services; a `clone` workdir still authenticates from the runtime's shared `GITLAB_TOKEN`.
+The `x-kit-session-env` header carries a JSON object of string values. The runtime seeds it into the session `env` at create, and removes it from the header map that handlers and prompt Mustache receive. A caller that holds a per-role PAT sends it there instead of asking the runtime to carry it in the shared environment. A missing, non-object, or non-string-valued header is ignored: the session is created with an empty env and no error. The seeded env reaches the harness and the session services. A `clone` workdir takes its `GITLAB_TOKEN` from the secrets the composed layers declare in the materialized manifest chain, not from this header, so an agent whose workdir is cloned must have a layer declaring `GITLAB_TOKEN`.
 
 ### Dispatch
 
@@ -196,7 +196,7 @@ Prompt files still render with Mustache (`payload`, `headers`, `query`, `body`) 
 
 ### Handlers
 
-The runtime spawns `bun <handlerPath>` as a short-lived process. Stdin is JSON `{ headers, query, payload, body }`. Env is `PATH`, `HOME`, `TERM` plus the secretspec values for that agent — a handler does not inherit the runtime environment. cwd is the materialized agent root. Timeout 10s. Non-zero exit is logged and does not fail sibling triggers or change the 202.
+The runtime spawns `bun <handlerPath>` as a short-lived process. Stdin is JSON `{ headers, query, payload, body }`. Env is `PATH`, `HOME`, `TERM` plus the required secretspec values declared for that agent — a handler does not inherit the runtime environment. cwd is the materialized agent root. Timeout 10s. Non-zero exit is logged and does not fail sibling triggers or change the 202.
 
 A handler without `session` does not create a session (eyes can still react before any session exists). A handler that declares `session` upserts like a prompt trigger so Process logs have a target.
 
