@@ -12,6 +12,10 @@ in
 {
   description = "OpenCode harness: CLI, ACP session service, and generated vendor configuration.";
   packages = [ pkgs.opencode plugin ];
+  # Runtime session/history state (auth, sessions, message store) under
+  # `$HOME`, preserved across archive→recycle. Config and plugins under
+  # `~/.config` are re-materialized, not kept.
+  lifecycle.keepPaths = [ "~/.local/share/opencode" ];
   materializeGenerator = args:
     let generated = generate args;
     in generated // {

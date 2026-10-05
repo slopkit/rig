@@ -115,6 +115,7 @@ let
     inherit (l) description image;
     compose = map layerName l.compose;
     packages = map toString l.packages;
+    inherit (l) lifecycle;
     scripts = lib.mapAttrs (_: s: { inherit (s) exec; }) l.scripts;
     skills = map exportSkill l.skills;
     models = exportModels l.models;
@@ -366,6 +367,14 @@ rec {
         models = collectModels layersExport compose;
         disableNativeTools =
           collectDisableNativeTools layersExport compose cfg.disableNativeTools;
+        keepPaths = lib.unique (lib.concatMap
+          (n: layersExport.${n}.lifecycle.keepPaths)
+          compose
+          ++ cfg.lifecycle.keepPaths);
+        lifecycle = {
+          inherit (cfg.lifecycle) idleTimeoutMs recycleAfterMs;
+          inherit keepPaths;
+        };
         generatedLayers = lib.genAttrs compose
           (n:
             let
@@ -419,6 +428,7 @@ rec {
         name = cfg.name;
         description = cfg.description;
         avatar = cfg.avatar;
+        inherit lifecycle;
         inherit composeDeclared compose;
         layers = generatedLayers;
         inherit skills hooks models;

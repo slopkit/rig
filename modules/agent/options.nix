@@ -52,5 +52,23 @@ in
       default = { };
       description = "Agent-level service overlay. Merged onto collected layer services after compose (env union, later non-null command/ready/work win).";
     };
+
+    lifecycle = {
+      idleTimeoutMs = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 900000;
+        description = "Archive an idle session after this many milliseconds without a turn.";
+      };
+      recycleAfterMs = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 82800000;
+        description = "Recycle an archived session after this many milliseconds parked.";
+      };
+      keepPaths = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Home-relative files/dirs preserved on recycle, unioned with every layer's keepPaths.";
+      };
+    };
   };
 }

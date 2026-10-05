@@ -18,6 +18,8 @@ pub enum SessionStatus {
     Suspended,
     Stopped,
     Failed,
+    Archived,
+    Recycled,
 }
 
 impl SessionStatus {
@@ -29,6 +31,8 @@ impl SessionStatus {
             Self::Suspended => "suspended",
             Self::Stopped => "stopped",
             Self::Failed => "failed",
+            Self::Archived => "archived",
+            Self::Recycled => "recycled",
         }
     }
 
@@ -40,6 +44,8 @@ impl SessionStatus {
             "suspended" => Self::Suspended,
             "stopped" => Self::Stopped,
             "failed" => Self::Failed,
+            "archived" => Self::Archived,
+            "recycled" => Self::Recycled,
             _ => return None,
         })
     }
@@ -50,6 +56,12 @@ impl SessionStatus {
             self,
             Self::Creating | Self::Running | Self::Idle | Self::Suspended
         )
+    }
+
+    /// Statuses that may be woken to run another turn: idle in place, or
+    /// archived (resume restarts processes on the existing home).
+    pub fn is_resumable(self) -> bool {
+        matches!(self, Self::Idle | Self::Archived)
     }
 }
 
@@ -93,6 +105,17 @@ pub struct AppliedSandbox {
     pub gaps: Vec<String>,
 }
 
+/// Resolved lifecycle policy for one session, read from the agent
+/// `runtime.json` at create and frozen onto the record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLifecycle {
+    pub idle_timeout_ms: u64,
+    pub recycle_after_ms: u64,
+    #[serde(default)]
+    pub keep_paths: Vec<String>,
+}
+
 /// A session as returned by the API and persisted. Unknown fields round-trip
 /// through `extra`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -131,6 +154,15 @@ pub struct SessionRecord {
     /// idempotently instead of losing it (or double-running it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_turn: Option<PendingTurn>,
+    /// Last turn completion (or create) — the idle clock anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recycled_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<SessionLifecycle>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -170,6 +202,25 @@ impl SessionRecord {
     pub fn web_url(&self) -> String {
         format!("/sessions/{}", self.address())
     }
+}
+
+/// Apply the `GET /v1/sessions?include=` filter. `archived`/`recycled` are
+/// hidden by default; `all` returns everything; `archived` returns everything
+/// but recycled; `recycled` returns only recycled. Unknown values behave like
+/// the default.
+pub fn filter_sessions_for_include(
+    sessions: Vec<SessionRecord>,
+    include: &str,
+) -> Vec<SessionRecord> {
+    sessions
+        .into_iter()
+        .filter(|s| match include {
+            "all" => true,
+            "archived" => s.status != SessionStatus::Recycled,
+            "recycled" => s.status == SessionStatus::Recycled,
+            _ => !matches!(s.status, SessionStatus::Archived | SessionStatus::Recycled),
+        })
+        .collect()
 }
 
 /// Spec passed to a backend to create a session.
@@ -213,5 +264,63 @@ mod tests {
         let pending = back.pending_turn.unwrap();
         assert_eq!(pending.key, "turn-1");
         assert_eq!(pending.work.prompt.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn archived_is_resumable_and_recycled_is_not() {
+        assert!(SessionStatus::Archived.is_resumable());
+        assert!(SessionStatus::Idle.is_resumable());
+        assert!(!SessionStatus::Recycled.is_resumable());
+        assert!(!SessionStatus::Archived.is_live());
+    }
+
+    #[test]
+    fn include_filter_hides_archived_and_recycled_by_default() {
+        let record = |status: SessionStatus| SessionRecord {
+            status,
+            ..Default::default()
+        };
+        let all = vec![
+            record(SessionStatus::Idle),
+            record(SessionStatus::Archived),
+            record(SessionStatus::Recycled),
+        ];
+        let default = filter_sessions_for_include(all.clone(), "");
+        assert_eq!(
+            default.iter().map(|r| r.status).collect::<Vec<_>>(),
+            vec![SessionStatus::Idle]
+        );
+        let archived = filter_sessions_for_include(all.clone(), "archived");
+        assert_eq!(
+            archived.iter().map(|r| r.status).collect::<Vec<_>>(),
+            vec![SessionStatus::Idle, SessionStatus::Archived]
+        );
+        let recycled = filter_sessions_for_include(all.clone(), "recycled");
+        assert_eq!(
+            recycled.iter().map(|r| r.status).collect::<Vec<_>>(),
+            vec![SessionStatus::Recycled]
+        );
+        assert_eq!(filter_sessions_for_include(all, "all").len(), 3);
+    }
+
+    #[test]
+    fn lifecycle_fields_round_trip_camel_case() {
+        let record = SessionRecord {
+            id: "s1".into(),
+            last_active_at: Some("2026-10-05T00:00:00.000Z".into()),
+            archived_at: Some("2026-10-05T00:15:00.000Z".into()),
+            lifecycle: Some(SessionLifecycle {
+                idle_timeout_ms: 900000,
+                recycle_after_ms: 82800000,
+                keep_paths: vec!["~/.local/share/opencode".into()],
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["lastActiveAt"], "2026-10-05T00:00:00.000Z");
+        assert_eq!(json["lifecycle"]["idleTimeoutMs"], 900000);
+        assert_eq!(json["lifecycle"]["keepPaths"][0], "~/.local/share/opencode");
+        let back: SessionRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back.lifecycle.unwrap().keep_paths.len(), 1);
     }
 }

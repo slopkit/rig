@@ -337,17 +337,49 @@ pub fn realized_store_path(dest_store: &Path, store_path: &str) -> PathBuf {
 
 /// Nix dest-store paths are 0555; chmod then rm so `rig agent remove --force`
 /// can GC. A path that is not a directory (e.g. a store symlink) is removed as
-/// a file.
-pub fn remove_store_path(path: &Path) {
+/// a file. Returns true only when the path was actually removed, so GC counts
+/// successful deletions instead of attempts.
+pub fn remove_store_path(path: &Path) -> bool {
     if !path.exists() {
-        return;
+        return false;
     }
     if !path.is_dir() {
-        let _ = std::fs::remove_file(path);
-        return;
+        return std::fs::remove_file(path).is_ok();
     }
     chmod_tree_writable(path);
-    let _ = std::fs::remove_dir_all(path);
+    std::fs::remove_dir_all(path).is_ok()
+}
+
+/// Every store path referenced by the local image index: each image row's
+/// `store_path` / `materialize_store_path` plus every component
+/// `units.store_path`. Store GC keeps a path recorded here, so a pulled image
+/// stays resolvable without a re-pull.
+pub fn all_referenced_store_paths(db: &Connection) -> Result<Vec<String>, RigError> {
+    let mut out = Vec::new();
+    let mut image_stmt = db.prepare("SELECT store_path, materialize_store_path FROM images")?;
+    let image_rows = image_stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+        ))
+    })?;
+    for row in image_rows {
+        let (store_path, materialize) = row?;
+        if let Some(path) = store_path {
+            out.push(path);
+        }
+        if let Some(path) = materialize {
+            out.push(path);
+        }
+    }
+    drop(image_stmt);
+
+    let mut unit_stmt = db.prepare("SELECT store_path FROM units")?;
+    let unit_rows = unit_stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in unit_rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 #[cfg(unix)]
@@ -435,7 +467,9 @@ pub fn remove_local_agent(
 
     session_blocker(&image.name, &image.tag, &image.image, "agent", opts)?;
 
-    let default_rm = |path: &Path| remove_store_path(path);
+    let default_rm = |path: &Path| {
+        remove_store_path(path);
+    };
     let remove_path: &dyn Fn(&Path) = opts.remove_path.unwrap_or(&default_rm);
     let mut dropped = Vec::new();
     let mut kept = Vec::new();
@@ -483,7 +517,9 @@ pub fn remove_local_layer(
 
     session_blocker(&layer.name, &layer.tag, &layer.image, "layer", opts)?;
 
-    let default_rm = |path: &Path| remove_store_path(path);
+    let default_rm = |path: &Path| {
+        remove_store_path(path);
+    };
     let remove_path: &dyn Fn(&Path) = opts.remove_path.unwrap_or(&default_rm);
     let mut dropped = Vec::new();
     let mut kept = Vec::new();

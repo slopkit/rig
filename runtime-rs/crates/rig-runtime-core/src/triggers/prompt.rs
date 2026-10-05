@@ -176,6 +176,7 @@ fn live_status(status: SessionStatus) -> bool {
             | SessionStatus::Idle
             | SessionStatus::Creating
             | SessionStatus::Suspended
+            | SessionStatus::Archived
     )
 }
 
@@ -239,10 +240,7 @@ async fn settle_trigger_session(
     if session.status == SessionStatus::Creating {
         session = registry.when_settled(&session.id, 120_000).await;
     }
-    if matches!(
-        session.status,
-        SessionStatus::Idle | SessionStatus::Suspended
-    ) {
+    if session.status.is_resumable() || session.status == SessionStatus::Suspended {
         if let Ok(resumed) = registry.resume(&session.id).await {
             session = resumed;
         }
@@ -397,5 +395,19 @@ pub async fn deliver_trigger_prompts(
     ResolvedTriggerSession {
         status: 202,
         session: Some(session),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archived_is_live_for_triggers() {
+        assert!(live_status(SessionStatus::Archived));
+        assert!(!is_dead(&SessionRecord {
+            status: SessionStatus::Archived,
+            ..Default::default()
+        }));
     }
 }

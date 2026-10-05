@@ -127,10 +127,21 @@ let
     ]);
   };
 
+  # Harness modules (always applied, e.g. Claude) contribute their own runtime
+  # state dirs on top of the composed layers + agent.
+  harnessKeepPaths = lib.unique (
+    lib.concatMap (h: (h.lifecycle or { }).keepPaths or [ ]) appliedHarnesses
+  );
+
   runtimeJson = builtins.toJSON (
     { }
     // lib.optionalAttrs (packagesEnv != null) {
       path = "${packagesEnv}/bin";
+    }
+    // {
+      lifecycle = agent.lifecycle // {
+        keepPaths = lib.unique (agent.lifecycle.keepPaths ++ harnessKeepPaths);
+      };
     }
   );
 

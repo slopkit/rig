@@ -45,6 +45,23 @@
             test "${catalog.agents.deepwriter.services.opencode.work.kind}" = acp
             touch "$out"
           '';
+          bundled-agent-lifecycle = pkgs.runCommand "rig-bundled-agent-lifecycle"
+            {
+              agent = workspace.packages.${system}.agents-devops;
+              deepwriter = workspace.packages.${system}.agents-deepwriter;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              test -f "$agent/runtime.json"
+              jq -e '.lifecycle.idleTimeoutMs == 900000' "$agent/runtime.json" >/dev/null
+              jq -e '.lifecycle.recycleAfterMs == 82800000' "$agent/runtime.json" >/dev/null
+              jq -e '.lifecycle.keepPaths | type == "array"' "$agent/runtime.json" >/dev/null
+              # The claude harness contributes its conversation-state paths to
+              # every agent; the opencode layer contributes its data dir.
+              jq -e '.lifecycle.keepPaths | index(".claude/projects")' "$agent/runtime.json" >/dev/null
+              jq -e '.lifecycle.keepPaths | index("~/.local/share/opencode")' "$deepwriter/runtime.json" >/dev/null
+              touch "$out"
+            '';
           bundled-worktrunk-layer = pkgs.runCommand "rig-bundled-worktrunk-layer" { } ''
             test "${workspace.rig.layers.worktrunk.name}" = worktrunk
             test "${builtins.concatStringsSep "," workspace.rig.layers.worktrunk.compose}" = git

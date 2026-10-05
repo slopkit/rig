@@ -249,6 +249,12 @@
       '';
     };
 
+    lifecycle.keepPaths = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = "Home-relative state files/dirs this layer keeps across recycle (harness history, databases). Unioned across compose.";
+    };
+
     scripts = lib.mkOption {
       type = lib.types.attrsOf (lib.types.submodule ({ ... }: {
         options.exec = lib.mkOption {

@@ -43,4 +43,13 @@ in
   skillLinks = [
     ".claude/skills"
   ];
+  # Claude Code conversation state under `$HOME`, preserved across
+  # archive→recycle: per-project session transcripts, the prompt history, and
+  # the top-level config/marker file. Materialized skills and hooks are
+  # regenerated, so they are deliberately absent.
+  lifecycle.keepPaths = [
+    ".claude/projects"
+    ".claude/history.jsonl"
+    ".claude.json"
+  ];
 }
