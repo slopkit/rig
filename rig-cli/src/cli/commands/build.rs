@@ -109,7 +109,12 @@ fn build(
     match build_out_path(root, &root_installable) {
         Ok(store_path) => out.human(&format!("  session root → {store_path} via nix build")),
         Err(err) => {
-            emit_build(&evaluated.name, AnalyticsResult::Failure, Some(&err), started);
+            emit_build(
+                &evaluated.name,
+                AnalyticsResult::Failure,
+                Some(&err),
+                started,
+            );
             return Err(err);
         }
     }
