@@ -132,6 +132,20 @@
               agent.compose = [ layers.behavior layers.opencode layers.deepseek ];
             };
           };
+          worktrunkMat = engine.materializeAgent {
+            # The opencode layer's ACP service has a ready.tcp probe; skip init.
+            skipInit = true;
+            layerModules = {
+              base = fixture.base;
+              git = fixture.git;
+              worktrunk = import ../../layers/worktrunk/default.nix;
+              opencode = opencodeLayer;
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "worktrunk-smoke";
+              agent.compose = [ layers.worktrunk layers.opencode ];
+            };
+          };
           servicesMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -395,6 +409,7 @@
               jq -e '.provider.deepseek' "$mat/opencode.json" >/dev/null
               jq -e '.permission["*"] == "deny" and .permission.echo == "allow"' "$mat/opencode.json" >/dev/null
               grep -q 'tool.execute.before' "$mat/harness/opencode/opencode-kit-hooks.js"
+              grep -q 'input, output' "$mat/harness/opencode/opencode-kit-hooks.js"
               test -e "$mat/.config/opencode/skills"
               test -e "$mat/.agents/skills"
               test -f "$mat/.config/opencode/package.json"
@@ -408,6 +423,44 @@
               test -L "$mat/.opencode/node_modules"
               test -f "$mat/.config/opencode/node_modules/@opencode-ai/plugin/package.json"
               test -f "$mat/.opencode/node_modules/@opencode-ai/plugin/package.json"
+              touch "$out"
+            '';
+          worktrunk-layer = pkgs.runCommand "rig-worktrunk-layer"
+            { mat = worktrunkMat; nativeBuildInputs = [ pkgs.jq pkgs.bash ]; }
+            ''
+              test -f "$mat/skills/worktrunk/SKILL.md"
+              grep -q 'name: worktrunk' "$mat/skills/worktrunk/SKILL.md"
+              test -d "$mat/skills/worktrunk/reference"
+              ls "$mat"/skills/worktrunk/reference/*.md >/dev/null
+              test -f "$mat/.rig/worktrunk-git-guard.sh"
+              test -x "$mat/packages/bin/wt"
+              jq -e '.hooks.PreToolUse[0].hooks[0].command | contains("worktrunk-git-guard.sh")' "$mat/.claude/settings.json" >/dev/null
+              grep -q 'tool.execute.before' "$mat/harness/opencode/opencode-kit-hooks.js"
+              grep -q 'input, output' "$mat/harness/opencode/opencode-kit-hooks.js"
+              grep -q 'Manage worktrees with `wt`' "$mat/AGENTS.md"
+
+              guard="$mat/.rig/worktrunk-git-guard.sh"
+
+              rc=0
+              printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git worktree add -b x ../r.x"}}' \
+                | bash "$guard" >/dev/null 2>guard-block.err || rc=$?
+              test "$rc" = 2
+              grep -q 'wt switch' guard-block.err
+
+              rc=0
+              printf '%s' '{"tool_name":"Bash","tool_input":{"command":"git status"}}' \
+                | bash "$guard" >/dev/null 2>&1 || rc=$?
+              test "$rc" = 0
+
+              rc=0
+              KIT_HOOK_META='{"output":{"args":{"command":"git worktree remove ../r.x"}}}' \
+                bash "$guard" >/dev/null 2>&1 || rc=$?
+              test "$rc" = 2
+
+              rc=0
+              KIT_HOOK_META='{"output":{"args":{}}}' bash "$guard" >/dev/null 2>&1 || rc=$?
+              test "$rc" = 0
+
               touch "$out"
             '';
           services-behavior = pkgs.runCommand "rig-services-behavior"

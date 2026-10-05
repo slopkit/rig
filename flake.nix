@@ -45,6 +45,17 @@
             test "${catalog.agents.deepwriter.services.opencode.work.kind}" = acp
             touch "$out"
           '';
+          bundled-worktrunk-layer = pkgs.runCommand "rig-bundled-worktrunk-layer" { } ''
+            test "${workspace.rig.layers.worktrunk.name}" = worktrunk
+            test "${builtins.concatStringsSep "," workspace.rig.layers.worktrunk.compose}" = git
+            test "${toString (builtins.length workspace.rig.layers.worktrunk.packages)}" -gt 0
+            test "${toString (builtins.length workspace.rig.layers.worktrunk.skills)}" = 1
+            test "${(builtins.head workspace.rig.layers.worktrunk.skills).name}" = worktrunk
+            test "${(builtins.head workspace.rig.layers.worktrunk.skills).repo}" = max-sixty/worktrunk
+            test "${(builtins.head workspace.rig.layers.worktrunk.skills).rev}" = v0.74.0
+            test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
+            touch "$out"
+          '';
         };
     in {
       lib = engine.lib;

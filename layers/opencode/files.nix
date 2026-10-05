@@ -20,8 +20,13 @@ let
     async function runHook(command, meta) {
       const { spawn } = await import('node:child_process');
       return new Promise((resolve, reject) => {
-        const child = spawn(command, { shell: true, stdio: 'inherit', env: { ...process.env, KIT_HOOK_META: JSON.stringify(meta) } });
-        child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error('hook failed: ' + command))));
+        const child = spawn(command, { shell: true, stdio: ['inherit', 'inherit', 'pipe'], env: { ...process.env, KIT_HOOK_META: JSON.stringify(meta) } });
+        let stderr = '';
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+          process.stderr.write(chunk);
+        });
+        child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(stderr.trim() || ('hook failed: ' + command)))));
       });
     }
   '';
@@ -30,7 +35,7 @@ let
     if toolBefore == [ ] then "" else
     "  'tool.execute.before': async (input, output) => {\n"
     + lib.concatMapStrings
-      (h: "    await runHook(${builtins.toJSON h.command}, { hook: 'tool.before', layer: ${builtins.toJSON h.layer}, input });\n")
+      (h: "    await runHook(${builtins.toJSON h.command}, { hook: 'tool.before', layer: ${builtins.toJSON h.layer}, input, output });\n")
       toolBefore
     + "  },\n";
   toolAfterBlock =
