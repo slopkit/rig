@@ -31,7 +31,7 @@ OpenCode is also not a layer today. The CLI is a package on `deepseek`. `modules
 
 - Claude as a layer or session service.
 - Moving Flue’s `services.json` into `layers/flue` (same collect later).
-- `session/load` / restart of `opencode acp` after a crash.
+- `session/load` on OpenCode after a crash. The generic work-delivery restart does start `opencode acp` again, but it opens a new session (see **ACP client**).
 - Client `fs` / `terminal` ACP methods.
 - OpenCode TUI on `rig attach`.
 - Fancy Session-tab UI for `plan` / `usage_update`.
@@ -134,7 +134,9 @@ After TCP ready, during `startSessionServices` (not lazily on the first prompt):
 2. `session/new` with `cwd: "/home/agent/workdir"` and `mcpServers: []`. Layer MCP stays in `opencode.json`.
 3. Store the returned OpenCode `sessionId` in memory on the rig session.
 
-TCP ready timeout, `initialize` failure, or `session/new` failure fails session create. A `running` session always has an OpenCode `sessionId`. No `session/load` in v1. If the child dies, the next prompt fails; do not restart the process.
+TCP ready timeout, `initialize` failure, or `session/new` failure fails session create. A `running` session always has an OpenCode `sessionId`. No `session/load` in v1.
+
+Nothing watches the child. When `opencode acp` exits, its pid leaves the service set, so the next work delivery finds neither a session process nor an agent process and restarts MCP + services before it sends the turn. That reconnect runs `initialize` + `session/new` again, so the prompt lands in a new OpenCode session and the dead one's history is gone. A failed restart is logged (`session <id> runtime restart before work failed: …`) and the prompt fails. A session that still has MCP servers registered is left alone, and that turn gets no live ACP peer.
 
 The JSON-RPC client multiplexes one NDJSON stream: `session/update` notifications, inbound requests (`session/request_permission`), and the in-flight `session/prompt` result.
 
