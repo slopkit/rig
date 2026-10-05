@@ -18,17 +18,26 @@ use crate::backends::nix::NixBackend;
 use crate::backends::Backend;
 use crate::harness_runner::run_session_harness;
 use crate::log::runtime_log;
-use crate::session::{PendingTurn, SessionRecord, SessionSpec, SessionStatus, SessionWork};
+use crate::session::{
+    PendingTurn, SessionLifecycle, SessionRecord, SessionSpec, SessionStatus, SessionWork,
+};
 use crate::session_names::allocate_session_name;
 use crate::session_turn::enqueue_session_turn;
 use crate::store::SessionStore;
+
+/// Fallback lifecycle policy when the agent `runtime.json` declares none.
+#[derive(Debug, Clone, Copy)]
+pub struct LifecycleDefaults {
+    pub idle_timeout_ms: u64,
+    pub recycle_after_ms: u64,
+}
 
 pub struct SessionRegistry {
     backends: HashMap<&'static str, Box<dyn Backend>>,
     db: SessionStore,
     bridge: AcpBridge,
-    #[allow(dead_code)]
     data_dir: PathBuf,
+    lifecycle_defaults: LifecycleDefaults,
     create_locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// Serializes runtime start/stop for a session so a work turn never races a
     /// recovery/resume that is still bringing the service up.
@@ -36,7 +45,11 @@ pub struct SessionRegistry {
 }
 
 impl SessionRegistry {
-    pub fn new(data_dir: &Path, workspace_root: &Path) -> Result<Arc<Self>, RigError> {
+    pub fn new(
+        data_dir: &Path,
+        workspace_root: &Path,
+        lifecycle_defaults: LifecycleDefaults,
+    ) -> Result<Arc<Self>, RigError> {
         let db = SessionStore::open(data_dir)?;
         let mut backends: HashMap<&'static str, Box<dyn Backend>> = HashMap::new();
         backends.insert(
@@ -67,6 +80,7 @@ impl SessionRegistry {
             db,
             bridge: bridge.clone(),
             data_dir: data_dir.to_path_buf(),
+            lifecycle_defaults,
             create_locks: std::sync::Mutex::new(HashMap::new()),
             runtime_locks: std::sync::Mutex::new(HashMap::new()),
         }))
@@ -74,6 +88,10 @@ impl SessionRegistry {
 
     pub fn bridge(&self) -> &AcpBridge {
         &self.bridge
+    }
+
+    pub fn lifecycle_defaults(&self) -> LifecycleDefaults {
+        self.lifecycle_defaults
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {
@@ -218,7 +236,12 @@ impl SessionRegistry {
             return self.fail_create(&spec.id, format!("unknown backend '{}'", spec.backend));
         };
         match backend.create(&spec).await {
-            Ok(record) => {
+            Ok(mut record) => {
+                if let Some(fs) = &record.fs {
+                    let lc = read_lifecycle(Path::new(&fs.home_dir), self.lifecycle_defaults);
+                    record.lifecycle = Some(lc);
+                }
+                record.last_active_at = Some(now_rfc3339());
                 if let Err(err) = self.db.upsert(&record) {
                     runtime_log(format!("session {label} persist failed: {}", err.message));
                 }
@@ -402,6 +425,98 @@ impl SessionRegistry {
         crate::analytics::complete_session(&record);
         crate::session_logs::session_log_store().clear(&record.id);
         self.db.delete(&record.id)
+    }
+
+    /// Stop a due idle session's processes and park it as `archived`.
+    pub async fn archive_session(&self, id: &str, now: &str) -> Result<bool, RigError> {
+        let lock = self.runtime_lock(id);
+        let _guard = lock.lock().await;
+        let Some(mut fresh) = self.db.get(id)? else {
+            return Ok(false);
+        };
+        if fresh.status != SessionStatus::Idle {
+            return Ok(false);
+        }
+        if let Some(backend) = self.backends.get(fresh.backend.as_str()) {
+            backend.park(&mut fresh).await?;
+        }
+        fresh.status = SessionStatus::Archived;
+        fresh.archived_at = Some(now.to_string());
+        self.db.upsert(&fresh)?;
+        Ok(true)
+    }
+
+    /// Preserve declared state, remove home + workdir, mark `recycled`.
+    pub async fn recycle_session(&self, id: &str, now: &str) -> Result<bool, RigError> {
+        let lock = self.runtime_lock(id);
+        let _guard = lock.lock().await;
+        let Some(mut fresh) = self.db.get(id)? else {
+            return Ok(false);
+        };
+        if fresh.status != SessionStatus::Archived {
+            return Ok(false);
+        }
+        self.preserve_state(&fresh)?;
+        self.remove_session_dirs(&fresh);
+        fresh.status = SessionStatus::Recycled;
+        fresh.recycled_at = Some(now.to_string());
+        self.db.upsert(&fresh)?;
+        Ok(true)
+    }
+
+    fn preserve_state(&self, record: &SessionRecord) -> Result<(), RigError> {
+        let Some(fs) = &record.fs else {
+            return Ok(());
+        };
+        let home = Path::new(&fs.home_dir);
+        let Some(session_dir) = home.parent() else {
+            return Ok(());
+        };
+        let state_dir = session_dir.join("state");
+        let mut keep: Vec<String> = record
+            .lifecycle
+            .as_ref()
+            .map(|l| l.keep_paths.clone())
+            .unwrap_or_default();
+        keep.push("context.json".to_string());
+        for raw in keep {
+            let Some(rel) = normalize_keep(&raw) else {
+                continue;
+            };
+            let src = home.join(&rel);
+            if !src.exists() {
+                continue;
+            }
+            let dst = state_dir.join(&rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
+            }
+            copy_tree(&src, &dst)?;
+        }
+        Ok(())
+    }
+
+    fn remove_session_dirs(&self, record: &SessionRecord) {
+        let Some(fs) = &record.fs else {
+            return;
+        };
+        let home = Path::new(&fs.home_dir);
+        if let Some(session_dir) = home.parent() {
+            for name in ["home", "workdir", "root-path", "meta.json", "secretGuard.sock"] {
+                let path = session_dir.join(name);
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        if let Some(crate::schemas::WorkdirSpec::Persistent { name }) = &record.workdir {
+            if name == &record.id {
+                let _ = std::fs::remove_dir_all(self.data_dir.join("workdirs").join(name));
+            }
+        }
     }
 
     /// Resume running/idle/creating sessions on listen. Only the `nix` backend
@@ -591,6 +706,7 @@ async fn run_and_settle(
                 ..Default::default()
             });
             set_live_status(&status_db, &session_for_run.id, SessionStatus::Idle);
+            touch_last_active(&status_db, &session_for_run.id);
             result
         },
     )
@@ -667,6 +783,81 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
     })
 }
 
+/// Resolve a session's lifecycle policy from the materialized agent manifest,
+/// falling back to the runtime's configured defaults.
+pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecycle {
+    let mut lc = SessionLifecycle {
+        idle_timeout_ms: defaults.idle_timeout_ms,
+        recycle_after_ms: defaults.recycle_after_ms,
+        keep_paths: Vec::new(),
+    };
+    let Ok(text) = std::fs::read_to_string(home.join("runtime.json")) else {
+        return lc;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return lc;
+    };
+    let Some(lifecycle) = value.get("lifecycle") else {
+        return lc;
+    };
+    if let Some(n) = lifecycle.get("idleTimeoutMs").and_then(Value::as_u64) {
+        lc.idle_timeout_ms = n;
+    }
+    if let Some(n) = lifecycle.get("recycleAfterMs").and_then(Value::as_u64) {
+        lc.recycle_after_ms = n;
+    }
+    if let Some(arr) = lifecycle.get("keepPaths").and_then(Value::as_array) {
+        lc.keep_paths = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+    }
+    lc
+}
+
+/// Home-relative path for a keep entry, or `None` if it escapes `$HOME`.
+pub fn normalize_keep(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .strip_prefix("~/")
+        .unwrap_or_else(|| raw.strip_prefix('/').unwrap_or(raw));
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.split('/').any(|c| c == ".." || c == ".") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<(), RigError> {
+    if src.is_dir() {
+        std::fs::create_dir_all(dst)
+            .map_err(|e| RigError::new(format!("cannot create {}: {e}", dst.display())))?;
+        for entry in std::fs::read_dir(src)
+            .map_err(|e| RigError::new(format!("cannot read {}: {e}", src.display())))?
+            .flatten()
+        {
+            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    } else {
+        std::fs::copy(src, dst)
+            .map_err(|e| RigError::new(format!("cannot copy {}: {e}", src.display())))?;
+    }
+    Ok(())
+}
+
+fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn touch_last_active(db: &SessionStore, id: &str) {
+    if let Ok(Some(mut record)) = db.get(id) {
+        record.last_active_at = Some(now_rfc3339());
+        let _ = db.upsert(&record);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -683,6 +874,120 @@ mod tests {
 
     fn status(store: &SessionStore) -> SessionStatus {
         store.get("s1").unwrap().unwrap().status
+    }
+
+    fn archived_record(store: &SessionStore, home: &str, keep: Vec<String>) {
+        let mut record = store.get("s1").unwrap().unwrap();
+        record.status = SessionStatus::Archived;
+        record.fs = Some(crate::session_fs::SessionFs {
+            home_dir: home.to_string(),
+            workdir_host_path: format!("{home}/../workdir"),
+            root_store_path: "/nix/store/x".into(),
+        });
+        record.lifecycle = Some(SessionLifecycle {
+            idle_timeout_ms: 1,
+            recycle_after_ms: 1,
+            keep_paths: keep,
+        });
+        store.upsert(&record).unwrap();
+    }
+
+    #[test]
+    fn read_lifecycle_falls_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let lc = read_lifecycle(
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 5,
+                recycle_after_ms: 7,
+            },
+        );
+        assert_eq!(lc.idle_timeout_ms, 5);
+        assert_eq!(lc.recycle_after_ms, 7);
+        assert!(lc.keep_paths.is_empty());
+    }
+
+    #[test]
+    fn read_lifecycle_reads_runtime_json() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("runtime.json"),
+            r#"{"path":"/p","lifecycle":{"idleTimeoutMs":11,"recycleAfterMs":22,"keepPaths":["a","b"]}}"#,
+        )
+        .unwrap();
+        let lc = read_lifecycle(
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 5,
+                recycle_after_ms: 7,
+            },
+        );
+        assert_eq!(lc.idle_timeout_ms, 11);
+        assert_eq!(lc.recycle_after_ms, 22);
+        assert_eq!(lc.keep_paths, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn normalize_keep_rejects_parent_escape() {
+        assert_eq!(
+            normalize_keep("~/.local/share/x").as_deref(),
+            Some(".local/share/x")
+        );
+        assert_eq!(normalize_keep("/etc").as_deref(), Some("etc"));
+        assert!(normalize_keep("../etc").is_none());
+    }
+
+    #[tokio::test]
+    async fn archive_parks_idle_session_and_only_archive_is_recyclable() {
+        let (dir, store) = store();
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 1,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        assert!(registry.archive_session("s1", "now").await.unwrap());
+        let record = store.get("s1").unwrap().unwrap();
+        assert_eq!(record.status, SessionStatus::Archived);
+        assert_eq!(record.archived_at.as_deref(), Some("now"));
+        assert!(!registry.archive_session("s1", "later").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn recycle_session_preserves_kept_state_and_removes_home() {
+        let (dir, store) = store();
+        let home = dir.path().join("sessions/s1/home");
+        std::fs::create_dir_all(home.join(".local/share/x")).unwrap();
+        std::fs::write(home.join("context.json"), "{}").unwrap();
+        std::fs::write(home.join(".local/share/x/f.txt"), "hi").unwrap();
+        archived_record(
+            &store,
+            home.to_str().unwrap(),
+            vec!["~/.local/share/x".to_string()],
+        );
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 1,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        assert!(registry
+            .recycle_session("s1", "2026-10-05T00:00:00.000Z")
+            .await
+            .unwrap());
+        assert_eq!(status(&store), SessionStatus::Recycled);
+        assert!(!home.exists());
+        assert!(dir.path().join("sessions/s1/state/context.json").exists());
+        assert!(dir
+            .path()
+            .join("sessions/s1/state/.local/share/x/f.txt")
+            .exists());
     }
 
     #[test]

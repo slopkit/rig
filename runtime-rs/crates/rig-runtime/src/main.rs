@@ -56,7 +56,14 @@ async fn main() {
         exit_with(format!("{SERVICE}: {err}"));
     }
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let registry = match SessionRegistry::new(&config.data_dir, &workspace_root) {
+    let registry = match SessionRegistry::new(
+        &config.data_dir,
+        &workspace_root,
+        rig_runtime_core::sessions::LifecycleDefaults {
+            idle_timeout_ms: config.session_idle_timeout_ms,
+            recycle_after_ms: config.session_recycle_after_ms,
+        },
+    ) {
         Ok(registry) => registry,
         Err(err) => exit_with(format!("{SERVICE}: {err}")),
     };
