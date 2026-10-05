@@ -180,7 +180,11 @@ fn declared_secret_names(manifest: &Path) -> Result<Vec<String>, RigError> {
     spec.set_provider("env");
     let spec = spec.with_reason("rig session declared secrets");
     let report = spec.report().map_err(secretspec_util::format_error)?;
-    Ok(report.secrets.into_iter().map(|secret| secret.name).collect())
+    Ok(report
+        .secrets
+        .into_iter()
+        .map(|secret| secret.name)
+        .collect())
 }
 
 /// Resolve every secret the manifest chain declares (required or optional) from

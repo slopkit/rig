@@ -626,8 +626,7 @@ impl SessionRegistry {
             }
             None => runtime_log(
                 "gc: store GC skipped: cannot compute the store closure of referenced roots; \
-                 keeping every store path (fail closed)"
-                    .to_string(),
+                 keeping every store path (fail closed)",
             ),
         }
 
@@ -642,7 +641,9 @@ impl SessionRegistry {
                         .map(|t| {
                             let age = now.duration_since(
                                 std::time::SystemTime::UNIX_EPOCH
-                                    + std::time::Duration::from_millis(t.timestamp_millis().max(0) as u64),
+                                    + std::time::Duration::from_millis(
+                                        t.timestamp_millis().max(0) as u64
+                                    ),
                             );
                             age.map(|a| a >= retention).unwrap_or(false)
                         })
@@ -653,7 +654,9 @@ impl SessionRegistry {
             for id in old {
                 let state = sessions_dir.join(&id).join("state");
                 match std::fs::remove_dir_all(&state) {
-                    Ok(()) => runtime_log(format!("gc: removed recycled state {}", state.display())),
+                    Ok(()) => {
+                        runtime_log(format!("gc: removed recycled state {}", state.display()))
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(err) => runtime_log(format!(
                         "gc: failed to remove recycled state {}: {err}",
@@ -734,8 +737,9 @@ impl SessionRegistry {
             }
             let dst = state_dir.join(&rel);
             if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    RigError::new(format!("cannot create {}: {e}", parent.display()))
+                })?;
             }
             copy_tree(&src, &dst)?;
         }
@@ -748,7 +752,13 @@ impl SessionRegistry {
         };
         let home = Path::new(&fs.home_dir);
         if let Some(session_dir) = home.parent() {
-            for name in ["home", "workdir", "root-path", "meta.json", "secretGuard.sock"] {
+            for name in [
+                "home",
+                "workdir",
+                "root-path",
+                "meta.json",
+                "secretGuard.sock",
+            ] {
                 let path = session_dir.join(name);
                 if path.is_dir() {
                     let _ = std::fs::remove_dir_all(&path);
@@ -920,41 +930,36 @@ async fn run_and_settle(
     let work_for_run = work.clone();
     let key_for_run = key.clone();
     let status_db = db.clone();
-    let result = enqueue_session_turn(
-        &session,
-        Some(&work),
-        &bridge,
-        |on_update| async move {
-            // Flip to `running` only once the FIFO admits this turn, and back to
-            // `idle` when it finishes, so the web/API status reflects whether
-            // the agent is actually working. Doing this inside the queued work
-            // avoids a queued turn marking an idle session running while an
-            // earlier turn is the one still executing.
-            set_live_status(&status_db, &session_for_run.id, SessionStatus::Running);
-            let turn_key = if key_for_run.is_empty() {
-                None
-            } else {
-                Some(key_for_run.as_str())
-            };
-            let result = run_session_harness(
-                &session_for_run,
-                Some(&work_for_run),
-                Some(on_update),
-                turn_key,
-            )
-            .await
-            .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: err.message,
-                transient: true,
-                ..Default::default()
-            });
-            set_live_status(&status_db, &session_for_run.id, SessionStatus::Idle);
-            touch_last_active(&status_db, &session_for_run.id);
-            result
-        },
-    )
+    let result = enqueue_session_turn(&session, Some(&work), &bridge, |on_update| async move {
+        // Flip to `running` only once the FIFO admits this turn, and back to
+        // `idle` when it finishes, so the web/API status reflects whether
+        // the agent is actually working. Doing this inside the queued work
+        // avoids a queued turn marking an idle session running while an
+        // earlier turn is the one still executing.
+        set_live_status(&status_db, &session_for_run.id, SessionStatus::Running);
+        let turn_key = if key_for_run.is_empty() {
+            None
+        } else {
+            Some(key_for_run.as_str())
+        };
+        let result = run_session_harness(
+            &session_for_run,
+            Some(&work_for_run),
+            Some(on_update),
+            turn_key,
+        )
+        .await
+        .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
+            code: 1,
+            stop_reason: "error".into(),
+            output: err.message,
+            transient: true,
+            ..Default::default()
+        });
+        set_live_status(&status_db, &session_for_run.id, SessionStatus::Idle);
+        touch_last_active(&status_db, &session_for_run.id);
+        result
+    })
     .await;
     if let Some(receipt) = result.receipt.clone() {
         update_pending_receipt(&db, &session.id, receipt);
@@ -1132,7 +1137,10 @@ pub fn normalize_keep(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+    if trimmed
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
         return None;
     }
     let path = Path::new(trimmed);
@@ -1279,10 +1287,7 @@ mod tests {
     #[test]
     fn normalize_keep_rejects_host_root_and_escape_components() {
         for raw in ["//", "~//", "///", "/", "~/"] {
-            assert!(
-                normalize_keep(raw).is_none(),
-                "expected None for {raw:?}"
-            );
+            assert!(normalize_keep(raw).is_none(), "expected None for {raw:?}");
         }
         assert!(normalize_keep("a/../b").is_none());
         assert!(normalize_keep("./x").is_none());
@@ -1436,7 +1441,10 @@ mod tests {
             "resume clears the archive anchor"
         );
         assert!(resumed.last_active_at.is_some());
-        let report = registry.run_lifecycle_pass(chrono::Utc::now()).await.unwrap();
+        let report = registry
+            .run_lifecycle_pass(chrono::Utc::now())
+            .await
+            .unwrap();
         assert_eq!(report.archived, 0);
         assert_eq!(report.recycled, 0);
         assert_eq!(status(&store), SessionStatus::Idle);

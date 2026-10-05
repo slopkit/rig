@@ -115,6 +115,21 @@ impl RuntimeConfig {
     }
 }
 
+/// `$RIG_DATA_DIR`/`$KIT_DATA_DIR`, else `$XDG_DATA_HOME/rig`, else
+/// `~/.local/share/rig` — matching the TypeScript `kitDataDir()`.
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = env_first(&["RIG_DATA_DIR", "KIT_DATA_DIR"]) {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(xdg).join("rig");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".local/share/rig");
+    }
+    PathBuf::from(".local/share/rig")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,19 +144,4 @@ mod tests {
         assert_eq!(cfg.gc_grace_ms, 3600000);
         assert_eq!(cfg.recycle_retention_ms, 0);
     }
-}
-
-/// `$RIG_DATA_DIR`/`$KIT_DATA_DIR`, else `$XDG_DATA_HOME/rig`, else
-/// `~/.local/share/rig` — matching the TypeScript `kitDataDir()`.
-pub fn data_dir() -> PathBuf {
-    if let Some(dir) = env_first(&["RIG_DATA_DIR", "KIT_DATA_DIR"]) {
-        return PathBuf::from(dir);
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("rig");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".local/share/rig");
-    }
-    PathBuf::from(".local/share/rig")
 }

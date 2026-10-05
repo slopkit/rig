@@ -559,23 +559,21 @@ mod tests {
 
     #[test]
     fn http_work_replay_defaults_false_and_parses_true() {
-        let old: SessionService =
-            serde_json::from_value(serde_json::json!({
-                "command": ["serve"],
-                "work": {"kind": "http", "url": "http://127.0.0.1:3583/v1/prompt"}
-            }))
-            .unwrap();
+        let old: SessionService = serde_json::from_value(serde_json::json!({
+            "command": ["serve"],
+            "work": {"kind": "http", "url": "http://127.0.0.1:3583/v1/prompt"}
+        }))
+        .unwrap();
         assert!(matches!(
             old.work,
             Some(ServiceWork::Http { replay: false, .. })
         ));
 
-        let new: SessionService =
-            serde_json::from_value(serde_json::json!({
-                "command": ["serve"],
-                "work": {"kind": "http", "url": "http://127.0.0.1:3583/v1/prompt", "replay": true}
-            }))
-            .unwrap();
+        let new: SessionService = serde_json::from_value(serde_json::json!({
+            "command": ["serve"],
+            "work": {"kind": "http", "url": "http://127.0.0.1:3583/v1/prompt", "replay": true}
+        }))
+        .unwrap();
         assert!(matches!(
             new.work,
             Some(ServiceWork::Http { replay: true, .. })
@@ -584,12 +582,11 @@ mod tests {
 
     #[test]
     fn rebind_preserves_replay() {
-        let service: SessionService =
-            serde_json::from_value(serde_json::json!({
-                "command": ["serve"],
-                "work": {"kind": "http", "url": "http://127.0.0.1:3583/v1/prompt", "replay": true}
-            }))
-            .unwrap();
+        let service: SessionService = serde_json::from_value(serde_json::json!({
+            "command": ["serve"],
+            "work": {"kind": "http", "url": "http://127.0.0.1:3583/v1/prompt", "replay": true}
+        }))
+        .unwrap();
         let rebound = rebind_service(&service, 4000);
         match rebound.work {
             Some(ServiceWork::Http { url, replay }) => {

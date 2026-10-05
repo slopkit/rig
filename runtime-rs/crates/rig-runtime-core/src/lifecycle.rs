@@ -99,14 +99,22 @@ mod tests {
     #[test]
     fn idle_within_timeout_is_not_due() {
         let now = parse_time("2026-10-05T00:10:00.000Z").unwrap();
-        let records = vec![record(SessionStatus::Idle, Some("2026-10-05T00:00:00.000Z"), None)];
+        let records = vec![record(
+            SessionStatus::Idle,
+            Some("2026-10-05T00:00:00.000Z"),
+            None,
+        )];
         assert!(due_actions(&records, now, 900000, 82800000).is_empty());
     }
 
     #[test]
     fn idle_past_timeout_archives() {
         let now = parse_time("2026-10-05T00:16:00.000Z").unwrap();
-        let records = vec![record(SessionStatus::Idle, Some("2026-10-05T00:00:00.000Z"), None)];
+        let records = vec![record(
+            SessionStatus::Idle,
+            Some("2026-10-05T00:00:00.000Z"),
+            None,
+        )];
         assert_eq!(
             due_actions(&records, now, 900000, 82800000),
             vec![LifecycleAction::Archive("s1".into())]
@@ -116,7 +124,11 @@ mod tests {
     #[test]
     fn archived_past_recycle_after_recycles() {
         let now = parse_time("2026-10-06T00:00:00.000Z").unwrap();
-        let records = vec![record(SessionStatus::Archived, None, Some("2026-10-05T00:00:00.000Z"))];
+        let records = vec![record(
+            SessionStatus::Archived,
+            None,
+            Some("2026-10-05T00:00:00.000Z"),
+        )];
         assert_eq!(
             due_actions(&records, now, 900000, 82800000),
             vec![LifecycleAction::Recycle("s1".into())]
@@ -149,8 +161,16 @@ mod tests {
     fn running_and_recycled_are_ignored() {
         let now = parse_time("2026-10-06T00:00:00.000Z").unwrap();
         let records = vec![
-            record(SessionStatus::Running, Some("2020-01-01T00:00:00.000Z"), None),
-            record(SessionStatus::Recycled, None, Some("2020-01-01T00:00:00.000Z")),
+            record(
+                SessionStatus::Running,
+                Some("2020-01-01T00:00:00.000Z"),
+                None,
+            ),
+            record(
+                SessionStatus::Recycled,
+                None,
+                Some("2020-01-01T00:00:00.000Z"),
+            ),
         ];
         assert!(due_actions(&records, now, 900000, 82800000).is_empty());
     }

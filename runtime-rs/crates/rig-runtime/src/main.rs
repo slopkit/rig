@@ -132,8 +132,8 @@ async fn main() {
             let retention = std::time::Duration::from_millis(recycle_retention_ms);
             tokio::spawn(async move {
                 let _permit = permit;
-                let _ = tokio::task::spawn_blocking(move || registry.gc_pass(grace, retention))
-                    .await;
+                let _ =
+                    tokio::task::spawn_blocking(move || registry.gc_pass(grace, retention)).await;
             });
         }
     });
@@ -397,7 +397,8 @@ async fn list_sessions(
     let include = params.get("include").map(String::as_str).unwrap_or("");
     match state.registry.list() {
         Ok(sessions) => {
-            let sessions = rig_runtime_core::session::filter_sessions_for_include(sessions, include);
+            let sessions =
+                rig_runtime_core::session::filter_sessions_for_include(sessions, include);
             Json(json!({ "sessions": sessions })).into_response()
         }
         Err(err) => internal(err),

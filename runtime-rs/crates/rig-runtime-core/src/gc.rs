@@ -118,7 +118,10 @@ mod tests {
 
         let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
 
-        assert!(kept.exists(), "a session dir with a DB row must be retained");
+        assert!(
+            kept.exists(),
+            "a session dir with a DB row must be retained"
+        );
         assert!(!orphan.exists(), "an orphan session dir must be removed");
         assert_eq!(report.sessions, 1);
     }
@@ -174,7 +177,10 @@ mod tests {
             kept.exists(),
             "a store path referenced by a session must be retained"
         );
-        assert!(!orphan.exists(), "an unreferenced store path must be removed");
+        assert!(
+            !orphan.exists(),
+            "an unreferenced store path must be removed"
+        );
         assert_eq!(report.store_paths, 1);
     }
 
@@ -219,7 +225,10 @@ mod tests {
             kept_home.exists(),
             "an image-index materialize path must be retained"
         );
-        assert!(!orphan.exists(), "an unreferenced store path must be removed");
+        assert!(
+            !orphan.exists(),
+            "an unreferenced store path must be removed"
+        );
         assert_eq!(report.store_paths, 1);
     }
 

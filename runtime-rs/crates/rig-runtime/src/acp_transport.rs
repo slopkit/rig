@@ -29,7 +29,6 @@ pub fn acp_router(registry: Arc<SessionRegistry>, default_agent: Option<String>)
             // `Disabled` CORS rejects any origin, so accept any origin (the
             // endpoint is still cookie/bearer-authenticated).
             cors: CorsOptions::allow_any_origin(),
-            ..Default::default()
         });
     server.into_router()
 }

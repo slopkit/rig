@@ -256,10 +256,7 @@ mod tests {
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(json["pendingTurn"]["key"], "turn-1");
         assert_eq!(json["pendingTurn"]["work"]["prompt"], "hello");
-        assert_eq!(
-            json["pendingTurn"]["receipt"]["submissionId"],
-            "sub_ik_1"
-        );
+        assert_eq!(json["pendingTurn"]["receipt"]["submissionId"], "sub_ik_1");
         let back: SessionRecord = serde_json::from_value(json).unwrap();
         let pending = back.pending_turn.unwrap();
         assert_eq!(pending.key, "turn-1");

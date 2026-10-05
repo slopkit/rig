@@ -275,7 +275,6 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
     for (key, value) in &opts.env {
         setenv(key, value);
     }
-    drop(setenv);
     argv.extend(opts.extra_args.iter().cloned());
     argv.extend(overlay);
     argv.extend(command);

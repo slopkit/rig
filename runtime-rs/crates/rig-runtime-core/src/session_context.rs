@@ -29,9 +29,7 @@ fn lock_for(home: &Path) -> Arc<std::sync::Mutex<()>> {
 pub fn read_session_context(home: &Path) -> Value {
     let path = home.join(CONTEXT_FILE);
     match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            serde_json::from_str(&text).unwrap_or(Value::Object(serde_json::Map::new()))
-        }
+        Ok(text) => serde_json::from_str(&text).unwrap_or(Value::Object(serde_json::Map::new())),
         Err(_) => Value::Object(serde_json::Map::new()),
     }
 }
@@ -97,7 +95,10 @@ mod tests {
             &mut target,
             &json!({"a": 2, "nested": {"y": 3, "z": 4}, "arr": [9], "new": true}),
         );
-        assert_eq!(target, json!({"a": 2, "nested": {"x": 1, "y": 3, "z": 4}, "arr": [9], "new": true}));
+        assert_eq!(
+            target,
+            json!({"a": 2, "nested": {"x": 1, "y": 3, "z": 4}, "arr": [9], "new": true})
+        );
     }
 
     #[test]

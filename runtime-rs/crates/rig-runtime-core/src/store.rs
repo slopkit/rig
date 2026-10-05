@@ -140,7 +140,10 @@ impl SessionStore {
                 "DELETE FROM session_updates WHERE session_id = ?1",
                 params![id],
             );
-            let _ = conn.execute("DELETE FROM session_logs WHERE session_id = ?1", params![id]);
+            let _ = conn.execute(
+                "DELETE FROM session_logs WHERE session_id = ?1",
+                params![id],
+            );
         }
         Ok(changed > 0)
     }
@@ -270,8 +273,8 @@ impl SessionStore {
             .query_map([], |row| {
                 let session_id: String = row.get(0)?;
                 let json: String = row.get(1)?;
-                let frame = serde_json::from_str(&json).unwrap_or_else(|_| {
-                    crate::session_logs::LogFrame {
+                let frame =
+                    serde_json::from_str(&json).unwrap_or_else(|_| crate::session_logs::LogFrame {
                         stream: crate::session_logs::LogStream::Process,
                         channel: None,
                         category: None,
@@ -279,8 +282,7 @@ impl SessionStore {
                         at: String::new(),
                         kind: None,
                         tool: None,
-                    }
-                });
+                    });
                 Ok((session_id, frame))
             })
             .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;

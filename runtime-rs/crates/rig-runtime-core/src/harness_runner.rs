@@ -14,9 +14,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use crate::acp_work::UpdateCallback;
 use crate::bwrap::{bwrap_enter_args, BwrapOpts, GUEST_HOME};
 use crate::log::runtime_log;
-use crate::session_context::merge_session_context;
 use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
 use crate::session::SessionRecord;
+use crate::session_context::merge_session_context;
 use crate::session_logs::{
     session_log_store, LogAppend, LogCategory, ProcessChannel, SessionLogStore,
 };
@@ -581,7 +581,10 @@ pub fn session_work_is_resumable(session: &SessionRecord) -> bool {
     let Some(fs) = session.fs.as_ref() else {
         return false;
     };
-    if !matches!(read_harness_json(&fs.home_dir), Ok(HarnessJson::Service { .. })) {
+    if !matches!(
+        read_harness_json(&fs.home_dir),
+        Ok(HarnessJson::Service { .. })
+    ) {
         return false;
     }
     let Ok(Some(file)) = read_services_json(&fs.home_dir) else {
@@ -654,7 +657,8 @@ pub async fn run_session_harness(
                     "conversationId": conversation_id_from_context(Some(&context), &session.id),
                     "prompt": prompt,
                 });
-                if context.is_object() && !context.as_object().map(|m| m.is_empty()).unwrap_or(true) {
+                if context.is_object() && !context.as_object().map(|m| m.is_empty()).unwrap_or(true)
+                {
                     body["context"] = context.clone();
                 }
                 // A stable key makes a re-delivery after a restart an exact
