@@ -104,6 +104,8 @@ Start is serialized per session with work delivery. `SessionRegistry` keeps a ru
 
 Boot re-enqueues `work_json` only when `turn_state` is `in_flight`. Do not replay a completed Slack/ACP prompt.
 
+Replay resumes the pending prompt, not the harness conversation. The ACP work client connects with `initialize` + `session/new`, so a replayed turn runs in a new harness session and the previous history is gone. The runtime answers `session/load` only for clients that attach to a rig session (root `AGENTS.md`, Layer processes).
+
 Replay is one attempt. On error, finish the turn (`turn_state=idle`) and leave the session `running` if services are up. If the process dies mid-replay, `in_flight` stays and the next boot tries again.
 
 ## Shutdown
