@@ -1,6 +1,6 @@
 {
   "name": "slopkit-rig",
-  "version": "0.4.96",
+  "version": "0.4.97",
   "private": true,
   "workspaces": [
     "client"
