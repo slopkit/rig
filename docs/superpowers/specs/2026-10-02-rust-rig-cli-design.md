@@ -69,6 +69,7 @@ rig version | rig help [cmd] | rig completion <shell>
 
 # Authoring / catalog
 rig workspace new [dir]
+rig workspace update [--input NAME [--ref REF]] [--no-agents]
 rig layer new <name>
 rig agent new <name>
 rig layer list [--catalog|--pulled] [--json]
@@ -124,6 +125,11 @@ JSON shape: `{ "catalog": [...], "pulled": [...] }`.
 publishes to its registry/S3, an explicit filesystem path publishes a
 filesystem registry, and a named registry resolves through `rig.toml`. `--all`
 keeps the single bulk-build path. There is no separate `push` verb.
+
+**Tags are authoritative.** Single publish writes the ref's tag; `--all` writes
+every `--tag` (default `latest`) and uses the first as the primary ref. The
+unchanged check reads the published tag's `card.json`, and no publish implies
+`@latest`.
 
 **Cross-cutting conventions.** Global `--json`; global
 `--color=auto|always|never` (default auto, TTY-detected); human text on TTY and

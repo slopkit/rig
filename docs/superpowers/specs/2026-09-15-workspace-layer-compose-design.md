@@ -93,11 +93,14 @@ One workspace holds many layers and agents. `rig build notes` and `rig push …/
 rig new workspace [dir]
 rig new layer <name>
 rig new agent <name>
+rig workspace update [--input NAME [--ref REF]] [--no-agents]
 rig add git@latest
 rig inspect <name|path>
 ```
 
 Delete `rig stack`. Inspect prints the resolved layer list (and the rest of the metadata). No `--stack` flag.
+
+`rig workspace update` owns the lock mechanics a consumer repo would otherwise hand-roll in CI: the workspace root flake and every `agents/*/flake.nix` get `nix flake update`; `--input NAME` narrows to one input (`flake lock --update-input`), `--ref REF` pins it via `--override-input`, and a flake whose lock does not declare that input is skipped with a message. `--no-agents` updates only the root flake. A missing `flake.nix` is an error, not a scaffold.
 
 ### `rig inspect`
 
