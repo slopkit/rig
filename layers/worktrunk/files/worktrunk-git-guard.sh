@@ -5,7 +5,12 @@
 #   Claude Code — stdin JSON: `.tool_name == "Bash"`, `.tool_input.command`
 #   OpenCode    — $KIT_HOOK_META JSON: `.output.args.command`
 # stdin is read only when KIT_HOOK_META is unset, so an OpenCode hook (which
-# inherits the server's stdin) never blocks.
+# inherits the server's stdin) never blocks. OpenCode omits `output` when the
+# payload would overflow one env string (layers/opencode/files.nix), so a
+# missing command fails open.
+#
+# No `set -e` on purpose: OpenCode blocks the tool call on any non-zero exit,
+# so every parse or lookup failure here has to reach an explicit `exit 0`.
 #
 # The matcher is a string heuristic; anything it cannot parse fails open.
 set -uo pipefail
