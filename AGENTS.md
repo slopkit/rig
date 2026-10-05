@@ -154,6 +154,14 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 - The runtime persists sessions in `$RIG_DATA_DIR/rigdb.sqlite` and resumes running/idle/creating ones on listen.
 - CI **attaches** to named/id sessions. Webhook ingress **upserts** a session from the trigger `session` Mustache (Slack: workspace + channel, prefixed with the agent leaf), else the agent image name; create if missing, prompt if running/resumed, live NATO sibling if that name is dead, 409 only when `?session=` pins a stopped/failed session. They do not spawn ad-hoc runtimes outside the runtime.
 
+### Transcript stream
+
+A session turn **streams**: harness updates reach the ACP bridge while the agent works, not at turn end. That is what makes the Session tab and `/transcript` render a reply as it is written instead of in one block at the end.
+
+- `enqueue_session_turn` (`runtime-rs` `session_turn.rs`) builds `bridge_update_callback` and hands it to every `run_session_harness` call, so each update is pushed into the bridge during the run. The bridge appends it to the session log store (fan-out to the logs WebSocket) and persists it for replay after a restart.
+- `complete_session_turn` records the collected `updates` only when the harness did not stream them. Harnesses that pass no callback (the argv runner) rely on that path; a streamed ACP/HTTP turn pushes them live. A streamed turn that produced no updates still records `output`, so an ACP timeout or a closed peer reaches the transcript.
+- `streamed_updates` may be true only when a callback actually consumed the updates live. Say true with no callback and completion skips the collected copy, so the turn never appears. Say false after streaming and the collected copy duplicates the streamed one.
+
 ### Session filesystem (`nix` backend)
 
 On `session create`, the runtime prepares a per-session volume tree and records mounts on the session:
