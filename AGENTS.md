@@ -161,6 +161,11 @@ branch does not bump `VERSION`. A manual (web) pipeline has no push event, so Gi
 `changes` as true and an operator can force a full run. Add a new source directory to the anchor
 when changing it should trigger a build.
 
+Anything that `needs: deploy` takes the same gate. The push component's `wait` needs `deploy`,
+which that rule skips on docs-only changes, so the pipeline failed with `'wait' needs 'deploy' but
+'deploy' does not exist`. The root `wait` job extends `.push:wait`, repeats `deploy`'s gate plus a
+manual web pipeline, and marks the need optional (`needs: [{ job: deploy, optional: true }]`).
+
 ## Sessions
 
 - Sessions have a stable **id** and an optional unique **name**.
