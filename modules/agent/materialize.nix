@@ -132,6 +132,9 @@ let
     // lib.optionalAttrs (packagesEnv != null) {
       path = "${packagesEnv}/bin";
     }
+    // {
+      lifecycle = agent.lifecycle;
+    }
   );
 
   # Collect file contributions in compose order.
