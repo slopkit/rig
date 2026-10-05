@@ -96,6 +96,8 @@ Extract one helper (same secrets/env as create). Use it from create, from `POST 
 
 `resume` starts processes when the in-memory PID map is empty (always true after a redeploy). After a local recycle, best-effort `stop` then `start` so we do not double-spawn.
 
+Start is serialized per session with work delivery. `SessionRegistry` keeps a runtime lock that `resume`, recovery, and `ensure_session_runtime` all take; `enqueue_turn` and `run_turn_and_wait` call the latter before delivering a turn, so a webhook that lands while recovery is still binding service ports waits instead of POSTing to a port taken from a rewritten `services.json`. `ensure_started` accepts any live status and restarts only when no session process and no agent process are registered. `start_session_services` writes the rebound `services.json` after every service listens, and rolls back the processes it started if that write fails.
+
 ## Replay
 
 `turn_state` is `in_flight` while a turn has been accepted and has not finished, including create’s initial `work.prompt` (set when the session becomes `running`, before enqueue). `enqueueSessionTurn` sets `in_flight` at start and `idle` when the turn finishes.

@@ -248,7 +248,7 @@ Workspace and agent trees must not be merged into `$HOME/node_modules`.
 | Session create | Start services; ready probe; then optional first work |
 | Prompt / ACP | HTTP work to service; keep FIFO |
 | `harness.json` | Service mode for flue; keep `run` for other harnesses |
-| Health / failure | If Flue service exits non-zero, mark session failed (or restart policy—plan chooses; v1 = fail the prompt and log) |
+| Health / failure | If Flue service exits non-zero, mark session failed (or restart policy—plan chooses; v1 = log, and restart the service on the next work delivery when no session process is registered) |
 | Version | Bump `runtime/package.json` when the runtime contract changes |
 
 Relay / Agency webhook dispatch unchanged: still create/prompt named sessions.
@@ -280,8 +280,11 @@ Relay / Agency webhook dispatch unchanged: still create/prompt named sessions.
 - Listen: layers emit `127.0.0.1:3583` via `FLUE_LISTEN` as a **template**. Bwrap
   does not unshare net, so concurrent sessions would collide on a fixed port —
   the runtime allocates a free loopback port per session, rewrites `FLUE_LISTEN`,
-  `ready.tcp` and `work.url`, and persists the bound `services.json` on the
-  session home before it starts the service. Host→loopback fetch still reaches it.
+  `ready.tcp` and `work.url`, and starts the service; it writes the rebound
+  `services.json` to the session home only once every service is listening, so a
+  concurrent reader never resolves a port before something binds it (started
+  processes are rolled back if that write fails). Host→loopback fetch still
+  reaches it.
 - Secrets: `services.json` cannot carry them (Nix builds it). The runtime merges
   `agencySessionSecrets(agent)` **under** `service.env`, so layer-declared
   `FLUE_*` and the bound listen address always win.
@@ -291,4 +294,6 @@ Relay / Agency webhook dispatch unchanged: still create/prompt named sessions.
   inherit a service contract they cannot start.
 - Server shape: Flue `start()` sidecar + Node HTTP (not Vite/Hono deploy) for v1.
 - MCP stays on `mcp.json` in parallel with `services.json` (not merged this change).
-- Crash between prompts: fail the prompt and log (no auto-restart).
+- Crash between prompts: the next work delivery restarts MCP + services under
+  the per-session runtime lock (nix `Backend::ensure_started`) and then sends the
+  turn; a restart that fails is logged and the prompt fails. No watchdog.
