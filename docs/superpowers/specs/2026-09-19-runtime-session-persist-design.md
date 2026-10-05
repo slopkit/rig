@@ -64,12 +64,12 @@ Load every row into `SessionStore` **before** routes accept traffic. Then start 
 | Persisted status | On boot |
 |---|---|
 | `creating` | Retry create. Reuse `$HOME` if `fs` is already on the record. |
-| `running` / `idle` | Park the record as `idle`, then start MCP + session services in that home. A successful start persists `running`. |
+| `running` / `idle` | Park the record as `idle`, then start MCP + session services in that home. A successful start persists `idle`: processes are up, no turn in flight. |
 | `suspended` / `stopped` / `failed` | List only. Do not start. |
 
 A session dir with no row is ignored.
 
-nix `resume` accepts only `idle` / `suspended`, and a restarted runtime has no processes to reattach, so boot parks a persisted `running` record as `idle` before calling it. Without that parking, `resume` fails with `cannot resume session in status running`, no processes come back, and the session stays dead until someone recreates it.
+nix `resume` accepts only `idle` / `suspended`, and a restarted runtime has no processes to reattach, so boot parks a persisted `running` record as `idle` before calling it. Without that parking, `resume` fails with `cannot resume session in status running`, no processes come back, and the session stays dead until someone recreates it. A successful `resume` also persists `idle`, since starting processes does not start a turn.
 
 ## Recover latch
 
@@ -83,7 +83,7 @@ Persist after each create stage, not only at the end:
 
 1. `beginCreate` → `creating`, no `fs`.
 2. After `prepareSessionFs` → still `creating`, `record_json` now has `fs`.
-3. After MCP + services start → `running` (or `failed`).
+3. After MCP + services start → `idle` (or `failed`). A create request that carries `work.prompt` queues that turn; the queued turn brackets `running` … `idle` (see Turn status).
 
 Retry:
 
@@ -100,6 +100,16 @@ Extract one helper (same secrets/env as create). Use it from create, from `POST 
 
 Start is serialized per session with work delivery. `SessionRegistry` keeps a runtime lock that `resume`, recovery, and `ensure_session_runtime` all take; `enqueue_turn` and `run_turn_and_wait` call the latter before delivering a turn, so a webhook that lands while recovery is still binding service ports waits instead of POSTing to a port taken from a rewritten `services.json`. `ensure_started` accepts any live status and restarts only when no session process and no agent process are registered. `start_session_services` writes the rebound `services.json` after every service listens, and rolls back the processes it started if that write fails.
 
+## Turn status
+
+`create` and `resume` leave a session `idle`: processes up, no turn in flight. `run_and_settle` brackets each queued turn with `set_live_status(Running)` and, when the harness returns, `set_live_status(Idle)`. The bracket lives inside the queued work, not at delivery, so a turn waiting in the FIFO cannot report the session as running while an earlier turn is the one executing.
+
+`set_live_status` writes only while the record is `creating`, `running`, or `idle`, and only when the new status differs. A turn that settles after a client stopped or suspended the session leaves that status alone, so a late settle never resurrects a session as running. A failed read or write is ignored; the turn's own result is what the caller sees.
+
+`ensure_started` still marks a restarted session `running`, and the turn it is about to admit settles it back to `idle`, so the status is correct once that turn finishes.
+
+The web session detail page polls `GET /v1/sessions/:id` every 5 s while the page token is valid and repaints `#session-status-chip` from the response, so a status change shows without a manual reload. The poll also toggles the chip's `chip-creating` class.
+
 ## Replay
 
 *The TypeScript runtime set `turn_state` to `in_flight` while a turn had been accepted and not finished, including create's initial `work.prompt` (set when the session became `running`, before enqueue), and boot re-enqueued `work_json` only then. The Rust runtime does not read either column; HTTP work replay below replaces that mechanism.*
@@ -110,7 +120,7 @@ Before delivering such a turn, the runtime writes `pendingTurn` (`key`, `work`, 
 
 Replay resumes the pending prompt, not the harness conversation. The ACP work client connects with `initialize` + `session/new`, so a replayed turn runs in a new harness session and the previous history is gone. The runtime answers `session/load` only for clients that attach to a rig session (root `AGENTS.md`, Layer processes). ACP work is never persisted as pending: with no `session/load` a replay would run the prompt again.
 
-Replay is one attempt. A settled turn clears `pendingTurn` and leaves the session `running` if services are up, including a turn the service answered `ok: false`. A turn that dies with the process keeps its `pendingTurn`, and the next boot or work delivery tries again.
+Replay is one attempt. A settled turn clears `pendingTurn` and leaves the session `idle` if services are up, including a turn the service answered `ok: false`. A turn that dies with the process keeps its `pendingTurn`, and the next boot or work delivery tries again.
 
 ## Shutdown
 
@@ -134,4 +144,6 @@ Use a temp `RIG_DATA_DIR`. Cover:
 - start failure → `failed`
 - prompt waits on the latch
 - nix `resume` starts processes
-- recover a row persisted as `running`: processes come back and the status settles as `running`
+- recover a row persisted as `running`: processes come back and the status settles as `idle`
+- a turn sets `running` and settles the session back to `idle`
+- a settling turn leaves a `stopped` session stopped
