@@ -341,9 +341,24 @@ async fn create_session(
     (StatusCode::CREATED, Json(record)).into_response()
 }
 
-async fn list_sessions(State(state): State<AppState>) -> Response {
+async fn list_sessions(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let include = params.get("include").map(String::as_str).unwrap_or("");
     match state.registry.list() {
-        Ok(sessions) => Json(json!({ "sessions": sessions })).into_response(),
+        Ok(sessions) => {
+            let sessions: Vec<_> = sessions
+                .into_iter()
+                .filter(|s| match include {
+                    "all" => true,
+                    "archived" => s.status != SessionStatus::Recycled,
+                    "recycled" => s.status == SessionStatus::Recycled,
+                    _ => !matches!(s.status, SessionStatus::Archived | SessionStatus::Recycled),
+                })
+                .collect();
+            Json(json!({ "sessions": sessions })).into_response()
+        }
         Err(err) => internal(err),
     }
 }
@@ -450,7 +465,10 @@ async fn acp_request(
         Err(err) => return internal(err),
     };
     if request.get("method").and_then(|m| m.as_str()) == Some("session/prompt")
-        && !matches!(session.status, SessionStatus::Running | SessionStatus::Idle)
+        && !matches!(
+            session.status,
+            SessionStatus::Running | SessionStatus::Idle | SessionStatus::Archived
+        )
     {
         return (
             StatusCode::CONFLICT,

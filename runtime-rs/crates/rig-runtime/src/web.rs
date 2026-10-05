@@ -111,17 +111,23 @@ fn token_ok(state: &AppState, headers: &HeaderMap) -> bool {
     token_state(state, headers) == "valid"
 }
 
-async fn summary(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let show_archived = params
+        .get("archived")
+        .is_some_and(|v| v.as_str() == "1" || v.as_str() == "true");
     let sessions: Vec<SessionRecord> = state
         .registry
         .list()
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| {
-            matches!(
-                s.status,
-                SessionStatus::Running | SessionStatus::Idle | SessionStatus::Creating
-            )
+        .filter(|s| match s.status {
+            SessionStatus::Running | SessionStatus::Idle | SessionStatus::Creating => true,
+            SessionStatus::Archived => show_archived,
+            _ => false,
         })
         .collect();
     let views: Vec<SessionSummaryView> = sessions.iter().map(summary_view).collect();
@@ -130,6 +136,7 @@ async fn summary(State(state): State<AppState>, headers: HeaderMap) -> Response 
         &views,
         token_state(&state, &headers),
         &agents,
+        show_archived,
     ))
     .into_response()
 }
@@ -576,12 +583,18 @@ fn render_summary_page(
     sessions: &[SessionSummaryView],
     token_state: &str,
     agents: &[StartAgentOption],
+    show_archived: bool,
 ) -> String {
     let body = if sessions.is_empty() {
         r#"<p class="empty">No agents running</p>"#.to_string()
     } else {
         let rows: String = sessions.iter().map(session_row).collect();
         format!(r#"<ul class="catalog-list">{rows}</ul>"#)
+    };
+    let archived_link = if show_archived {
+        r#"<a class="chip" href="/">Hide archived</a>"#.to_string()
+    } else {
+        r#"<a class="chip" href="/?archived=1">Show archived</a>"#.to_string()
     };
     format!(
         r##"{head}
@@ -591,6 +604,7 @@ fn render_summary_page(
     <div class="hero">
       <h1 class="hero-title">Sessions on this host</h1>
       <p class="hero-lede">Creating, running, and idle agents on this runtime.</p>
+      {archived_link}
     </div>
     <div class="stats-row">
       <vk-stat title="Agents" value="{count}" variant="outlined"></vk-stat>
@@ -610,6 +624,7 @@ fn render_summary_page(
         count = sessions.len(),
         version = esc(RUNTIME_VERSION),
         start_form = start_form(token_state, agents),
+        archived_link = archived_link,
         settings = settings_panel(token_state),
         scripts = page_scripts(&start_agent_script()),
     )
