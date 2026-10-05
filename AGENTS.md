@@ -138,7 +138,20 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 
 `GET /healthz` and `rig runtime status` report `{ ok, service, version }` — **not** a capabilities list. Rig starts or recycles a background runtime when that `version` does not match this checkout (root `VERSION` → `RIG_RUNTIME_VERSION`, baked by `rig-cli/build.rs` and `runtime-rs/crates/rig-runtime-core/build.rs`). A mismatch prints `rig: background runtime version … ≠ … — restarting it`.
 
-**When the runtime HTTP/API/attach contract changes, bump the shared release version (root `VERSION`).** A push to the default branch does this automatically: `set-version` runs `scripts/bump-version.ts patch`, `commit-version` pushes `chore(release): <version> [skip ci]`, and the pipeline publishes the runtime binaries to the generic package `rig-runtime/<version>`. That is how already-running background processes get replaced. Do not reintroduce capability negotiation.
+**When the runtime HTTP/API/attach contract changes, bump the shared release version (root `VERSION`).** A default-branch push that changes code does this automatically (see [CI build triggers](#ci-build-triggers)): `set-version` runs `scripts/bump-version.ts patch`, `commit-version` pushes `chore(release): <version> [skip ci]`, and the pipeline publishes the runtime binaries to the generic package `rig-runtime/<version>`. That is how already-running background processes get replaced. Do not reintroduce capability negotiation.
+
+## CI build triggers
+
+Build, publish, and deploy jobs run only when one of the paths in the `.rig-code-paths` anchor
+changes. That list covers the CLI, runtime, layers, modules, agent images, the lockfiles, and
+`.gitlab-ci.yml` itself. A change that touches only `docs/`, `hub/`, `.slopkit/`, or Markdown
+skips those jobs, so a docs MR builds no binaries and deploys nothing. `publish-npm` uses its own
+narrower list (`client/**`, `package.json`, `bun.lock`, `.npmrc`, `.gitlab-ci.yml`).
+
+`set-version` and `commit-version` sit behind the same anchor, so a docs-only push to the default
+branch does not bump `VERSION`. A manual (web) pipeline has no push event, so GitLab evaluates
+`changes` as true and an operator can force a full run. Add a new source directory to the anchor
+when changing it should trigger a build.
 
 ## Sessions
 
