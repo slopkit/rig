@@ -285,8 +285,6 @@ pub async fn start_session_services(
             }
         }
     }
-    write_services_json(&fs.home_dir, &bound)?;
-
     pids()
         .lock()
         .expect("service pids")
@@ -296,16 +294,28 @@ pub async fn start_session_services(
     let mut started: Vec<u32> = Vec::new();
     let result = start_each(session, &bound, opts, &logs, &mut started).await;
     if let Err(err) = result {
-        if let Some(client) = get_acp_work(&session.id) {
-            client.close();
-        }
-        unregister_acp_work(&session.id);
-        stop_pids(&started);
-        pids().lock().expect("service pids").remove(&session.id);
-        stdins().lock().expect("service stdins").remove(&session.id);
+        rollback_services(&session.id, &started);
+        return Err(err);
+    }
+    // Publish the rebound ports only once every service is listening, so a
+    // concurrent reader never resolves a port before something binds it.
+    if let Err(err) = write_services_json(&fs.home_dir, &bound) {
+        rollback_services(&session.id, &started);
         return Err(err);
     }
     Ok(())
+}
+
+/// Tear down services started by a failed `start_session_services`, so a retry
+/// begins from a clean slate instead of leaving orphan processes registered.
+fn rollback_services(session_id: &str, started: &[u32]) {
+    if let Some(client) = get_acp_work(session_id) {
+        client.close();
+    }
+    unregister_acp_work(session_id);
+    stop_pids(started);
+    pids().lock().expect("service pids").remove(session_id);
+    stdins().lock().expect("service stdins").remove(session_id);
 }
 
 async fn start_each(

@@ -29,6 +29,9 @@ pub struct SessionRegistry {
     #[allow(dead_code)]
     data_dir: PathBuf,
     create_locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Serializes runtime start/stop for a session so a work turn never races a
+    /// recovery/resume that is still bringing the service up.
+    runtime_locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
 }
 
 impl SessionRegistry {
@@ -64,6 +67,7 @@ impl SessionRegistry {
             bridge: bridge.clone(),
             data_dir: data_dir.to_path_buf(),
             create_locks: std::sync::Mutex::new(HashMap::new()),
+            runtime_locks: std::sync::Mutex::new(HashMap::new()),
         }))
     }
 
@@ -165,6 +169,38 @@ impl SessionRegistry {
             .clone()
     }
 
+    fn runtime_lock(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
+        self.runtime_locks
+            .lock()
+            .expect("runtime locks")
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    /// Ensure the session's runtime (MCP + services) is up before delivering
+    /// work. A redeploy or crash leaves the record `Running` with no processes;
+    /// without this the work POST hits a dead loopback port. Serialized with
+    /// `resume`/recovery through the per-session runtime lock so a turn cannot
+    /// read a half-started service's port.
+    async fn ensure_session_runtime(&self, record: &mut SessionRecord) {
+        let Some(backend) = self.backends.get(record.backend.as_str()) else {
+            return;
+        };
+        let lock = self.runtime_lock(&record.id);
+        let _guard = lock.lock().await;
+        let before = record.status;
+        if let Err(err) = backend.ensure_started(record).await {
+            runtime_log(format!(
+                "session {} runtime restart before work failed: {}",
+                record.id, err.message
+            ));
+        }
+        if record.status != before {
+            let _ = self.db.upsert(record);
+        }
+    }
+
     /// Begin and run a create, returning the settled record.
     pub async fn create(&self, spec: &mut SessionSpec) -> Result<SessionRecord, RigError> {
         self.begin_create(spec)?;
@@ -255,6 +291,8 @@ impl SessionRegistry {
             prompt: Some(prompt),
             context: None,
         };
+        let mut session = session;
+        self.ensure_session_runtime(&mut session).await;
         let bridge = self.bridge.clone();
         let session_for_run = session.clone();
         let work_for_run = work.clone();
@@ -276,7 +314,10 @@ impl SessionRegistry {
         .await
     }
 
-    pub async fn enqueue_turn(&self, record: SessionRecord, work: SessionWork) {
+    pub async fn enqueue_turn(&self, mut record: SessionRecord, work: SessionWork) {
+        // Bring the service up if a redeploy/crash killed it, so the turn does
+        // not POST to a dead loopback port.
+        self.ensure_session_runtime(&mut record).await;
         let bridge = self.bridge.clone();
         let session = record.clone();
         tokio::spawn(async move {
@@ -337,6 +378,8 @@ impl SessionRegistry {
         let mut record = self
             .resolve(id_or_name)?
             .ok_or_else(|| RigError::new(format!("session '{id_or_name}' not found")))?;
+        let lock = self.runtime_lock(&record.id);
+        let _guard = lock.lock().await;
         if let Some(backend) = self.backends.get(record.backend.as_str()) {
             backend.resume(&mut record).await?;
         }
@@ -421,6 +464,11 @@ impl SessionRegistry {
         if let Some(backend) = self.backends.get("nix") {
             record.status = SessionStatus::Idle;
             let mut running = record.clone();
+            // Hold the runtime lock for the whole start so a webhook delivered
+            // during recovery waits for the service instead of POSTing to a
+            // port that is not listening yet.
+            let lock = self.runtime_lock(&running.id);
+            let _guard = lock.lock().await;
             if let Err(err) = backend.resume(&mut running).await {
                 runtime_log(format!(
                     "session {} recovery failed: {}",

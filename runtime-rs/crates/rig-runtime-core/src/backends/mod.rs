@@ -73,6 +73,14 @@ pub trait Backend: Send + Sync {
         )))
     }
 
+    /// Start the session's runtime (MCP + services) if it is not already
+    /// running. Unlike [`Backend::resume`], this accepts any live status and
+    /// never stops a running session — it only fills the gap left when a
+    /// restart or crash killed the processes. Called before delivering work.
+    async fn ensure_started(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
+        Ok(())
+    }
+
     async fn stop(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
         Ok(())
     }
