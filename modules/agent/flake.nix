@@ -132,6 +132,20 @@
               agent.compose = [ layers.behavior layers.opencode layers.deepseek ];
             };
           };
+          worktrunkMat = engine.materializeAgent {
+            # The opencode layer's ACP service has a ready.tcp probe; skip init.
+            skipInit = true;
+            layerModules = {
+              base = fixture.base;
+              git = fixture.git;
+              worktrunk = import ../../layers/worktrunk/default.nix;
+              opencode = opencodeLayer;
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "worktrunk-smoke";
+              agent.compose = [ layers.worktrunk layers.opencode ];
+            };
+          };
           servicesMat = engine.materializeAgent {
             layerModules = {
               base = fixture.base;
@@ -395,6 +409,7 @@
               jq -e '.provider.deepseek' "$mat/opencode.json" >/dev/null
               jq -e '.permission["*"] == "deny" and .permission.echo == "allow"' "$mat/opencode.json" >/dev/null
               grep -q 'tool.execute.before' "$mat/harness/opencode/opencode-kit-hooks.js"
+              grep -q 'layer: "behavior", input, output' "$mat/harness/opencode/opencode-kit-hooks.js"
               test -e "$mat/.config/opencode/skills"
               test -e "$mat/.agents/skills"
               test -f "$mat/.config/opencode/package.json"
@@ -408,6 +423,65 @@
               test -L "$mat/.opencode/node_modules"
               test -f "$mat/.config/opencode/node_modules/@opencode-ai/plugin/package.json"
               test -f "$mat/.opencode/node_modules/@opencode-ai/plugin/package.json"
+              touch "$out"
+            '';
+          worktrunk-layer = pkgs.runCommand "rig-worktrunk-layer"
+            { mat = worktrunkMat; nativeBuildInputs = [ pkgs.jq pkgs.bash pkgs.nodejs ]; }
+            ''
+              test -f "$mat/skills/worktrunk/SKILL.md"
+              grep -q 'name: worktrunk' "$mat/skills/worktrunk/SKILL.md"
+              test -d "$mat/skills/worktrunk/reference"
+              ls "$mat"/skills/worktrunk/reference/*.md >/dev/null
+              test -f "$mat/.rig/worktrunk-git-guard.sh"
+              test -x "$mat/packages/bin/wt"
+              jq -e '.hooks.PreToolUse[0].hooks[0].command | contains("worktrunk-git-guard.sh")' "$mat/.claude/settings.json" >/dev/null
+              grep -q 'tool.execute.before' "$mat/harness/opencode/opencode-kit-hooks.js"
+              grep -q 'layer: "worktrunk", input, output' "$mat/harness/opencode/opencode-kit-hooks.js"
+              grep -q 'Manage worktrees with `wt`' "$mat/AGENTS.md"
+
+              guard="$mat/.rig/worktrunk-git-guard.sh"
+
+              # run_guard <claude|meta> <payload> [stderr-file]: prints the exit code.
+              run_guard() {
+                local rc=0
+                if [ "$1" = meta ]; then
+                  KIT_HOOK_META="$2" bash "$guard" </dev/null >/dev/null 2>"''${3:-/dev/null}" || rc=$?
+                else
+                  printf '%s' "$2" | bash "$guard" >/dev/null 2>"''${3:-/dev/null}" || rc=$?
+                fi
+                printf '%s' "$rc"
+              }
+
+              test "$(run_guard claude '{"tool_name":"Bash","tool_input":{"command":"git worktree add -b x ../r.x"}}' guard-block.err)" = 2
+              grep -q 'wt switch' guard-block.err
+              test "$(run_guard claude '{"tool_name":"Bash","tool_input":{"command":"git status"}}')" = 0
+              test "$(run_guard meta '{"output":{"args":{"command":"git worktree remove ../r.x"}}}')" = 2
+              test "$(run_guard meta '{"output":{"args":{}}}')" = 0
+
+              cat > plugin-hook-check.mjs <<'MJS'
+              const mod = await import("./plugin-hooks.mjs");
+              const before = mod.default.hooks["tool.execute.before"];
+
+              let blocked = "";
+              try {
+                await before({ tool: "bash" }, { args: { command: "git worktree add -b x ../r.x" } });
+              } catch (error) {
+                blocked = String(error.message);
+              }
+              if (!/wt switch/.test(blocked)) {
+                console.error("guard did not block through the plugin: " + blocked);
+                process.exit(1);
+              }
+
+              // An oversized arg must still run the hook: the payload is bounded
+              // instead of failing the spawn with E2BIG.
+              await before({ tool: "bash" }, { args: { command: "git status " + "x".repeat(200000) } });
+              console.log("plugin tool.before ok");
+              MJS
+
+              cp "$mat/harness/opencode/opencode-kit-hooks.js" plugin-hooks.mjs
+              HOME="$mat" node plugin-hook-check.mjs
+
               touch "$out"
             '';
           services-behavior = pkgs.runCommand "rig-services-behavior"

@@ -17,11 +17,33 @@ let
   };
 
   runHookFn = ''
+    // execve rejects one env string over MAX_ARG_STRLEN (128 KiB), and a tool
+    // arg can be that big (write content, a heredoc command), so bound the
+    // payload: drop `output` first, then everything but the hook identity.
+    // Hooks must treat a missing field as "no detail available".
+    const MAX_META_BYTES = 64 * 1024;
+
+    function encodeMeta(meta) {
+      const encoded = JSON.stringify(meta);
+      if (encoded === undefined || Buffer.byteLength(encoded) <= MAX_META_BYTES) return encoded;
+      const rest = { ...meta };
+      delete rest.output;
+      const trimmed = JSON.stringify({ ...rest, output: null, outputOmitted: true });
+      if (Buffer.byteLength(trimmed) <= MAX_META_BYTES) return trimmed;
+      return JSON.stringify({ hook: meta.hook, layer: meta.layer, metaOmitted: true });
+    }
+
     async function runHook(command, meta) {
       const { spawn } = await import('node:child_process');
       return new Promise((resolve, reject) => {
-        const child = spawn(command, { shell: true, stdio: 'inherit', env: { ...process.env, KIT_HOOK_META: JSON.stringify(meta) } });
-        child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error('hook failed: ' + command))));
+        const child = spawn(command, { shell: true, stdio: ['inherit', 'inherit', 'pipe'], env: { ...process.env, KIT_HOOK_META: encodeMeta(meta) } });
+        let stderr = "";
+        child.on('error', reject);
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+          process.stderr.write(chunk);
+        });
+        child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(stderr.trim() || ('hook failed: ' + command)))));
       });
     }
   '';
@@ -30,7 +52,7 @@ let
     if toolBefore == [ ] then "" else
     "  'tool.execute.before': async (input, output) => {\n"
     + lib.concatMapStrings
-      (h: "    await runHook(${builtins.toJSON h.command}, { hook: 'tool.before', layer: ${builtins.toJSON h.layer}, input });\n")
+      (h: "    await runHook(${builtins.toJSON h.command}, { hook: 'tool.before', layer: ${builtins.toJSON h.layer}, input, output });\n")
       toolBefore
     + "  },\n";
   toolAfterBlock =
