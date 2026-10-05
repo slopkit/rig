@@ -19,9 +19,7 @@ use rig_core::registry::pull::{
 };
 
 use crate::backends::{Backend, Capabilities};
-use crate::harness_runner::{
-    agency_mr_env_from_context, agency_session_secrets, agency_session_secrets_for_home,
-};
+use crate::harness_runner::{agency_mr_env_from_context, session_secrets_for_root};
 use crate::log::runtime_log;
 use crate::sandbox::apply_sandbox_policy;
 use crate::schemas::WorkdirSpec;
@@ -165,8 +163,8 @@ impl NixBackend {
 
     async fn start_runtime(&self, session: &SessionRecord) -> Result<(), RigError> {
         let secrets = match session.fs.as_ref() {
-            Some(fs) => agency_session_secrets_for_home(&session.agent, &fs.home_dir),
-            None => agency_session_secrets(&session.agent),
+            Some(fs) => session_secrets_for_root(Path::new(&fs.home_dir)),
+            None => Vec::new(),
         };
         let mut process_env: BTreeMap<String, String> = secrets.iter().cloned().collect();
         for (key, value) in &session.env {
@@ -254,7 +252,10 @@ impl Backend for NixBackend {
                 outputs.materialize, outputs.root
             ),
         );
-        let secrets = agency_session_secrets(&spec.agent);
+        // The clone credential comes from the layer-declared secrets, resolved
+        // from the runtime env via the materialized manifest — the runtime
+        // names no agent-specific secret.
+        let secrets = session_secrets_for_root(Path::new(&outputs.materialize));
         let clone_token = secrets
             .iter()
             .find(|(key, _)| key == "GITLAB_TOKEN")

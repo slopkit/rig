@@ -24,19 +24,6 @@ use crate::session_services::{
     get_acp_work, primary_work_service, read_services_json, ServiceWork,
 };
 
-pub const AGENCY_SECRET_KEYS: [&str; 10] = [
-    "GITLAB_TOKEN",
-    "FLUE_DATABASE_URL",
-    "DEEPSEEK_API_KEY",
-    "GITLAB_HOST",
-    "KIT_MEMORY_GROUP",
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "FLUE_MODEL",
-    "SLACK_SIGNING_SECRET",
-    "SLACK_BOT_TOKEN",
-];
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "lowercase")]
 pub enum HarnessJson {
@@ -140,40 +127,6 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-/// Role from a bare agent name or image ref.
-pub fn role_from_agent_name(agent: &str) -> String {
-    let base = agent.rsplit('/').next().unwrap_or(agent);
-    let name = base.split('@').next().unwrap_or(base);
-    let name = name.split(':').next().unwrap_or(name);
-    match name.strip_prefix("agency-") {
-        Some(rest) => rest.to_string(),
-        None => name.to_string(),
-    }
-}
-
-/// Shared runtime secrets for an Agency session (the whitelisted process env).
-///
-/// Per-role PATs are deliberately absent: the kit-relay supplies each role's
-/// `GITLAB_TOKEN` in the session env (`SessionSpec.env`), so the credential
-/// lives on the session rather than in the shared Rig runtime.
-pub fn agency_session_secrets(_agent: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for key in AGENCY_SECRET_KEYS {
-        if let Ok(value) = std::env::var(key) {
-            if !value.is_empty() {
-                out.push((key.to_string(), value));
-            }
-        }
-    }
-    if !out.iter().any(|(key, _)| key == "GITLAB_HOST") {
-        out.push((
-            "GITLAB_HOST".to_string(),
-            "gitlab.techtailors.net".to_string(),
-        ));
-    }
-    out
-}
-
 fn set_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
     match pairs.iter_mut().find(|(k, _)| k == key) {
         Some(entry) => entry.1 = value.to_string(),
@@ -181,40 +134,19 @@ fn set_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
     }
 }
 
-/// Merge layer secrets under a base env, base pairs winning on overlap.
-pub fn merge_session_secret_pairs(
-    layer_values: &std::collections::BTreeMap<String, String>,
-    base: &[(String, String)],
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for (key, value) in layer_values {
-        if !value.is_empty() {
-            set_pair(&mut out, key, value);
-        }
-    }
-    for (key, value) in base {
-        set_pair(&mut out, key, value);
-    }
-    out
-}
-
-/// Merge resolved layer secrets with the agency env, role token taking precedence.
-pub fn merge_agency_session_secrets(
-    agent: &str,
-    layer_values: &std::collections::BTreeMap<String, String>,
-) -> Vec<(String, String)> {
-    merge_session_secret_pairs(layer_values, &agency_session_secrets(agent))
-}
-
-/// Resolve every secretspec value declared by the agent's layer chain and merge it.
-pub fn agency_session_secrets_for_home(agent: &str, home_dir: &str) -> Vec<(String, String)> {
-    let home = std::path::Path::new(home_dir);
-    let manifest = home.join("secretspec.toml");
-    let mut layer_values = std::collections::BTreeMap::new();
-    if let Ok(secrets) = rig_core::session::secrets::load_secrets_from_manifest(&manifest, home) {
-        layer_values = secrets.values;
-    }
-    merge_agency_session_secrets(agent, &layer_values)
+/// Secrets the agent's own layers declare, resolved from the manifest at the
+/// root they were materialized into (`<root>/secretspec.toml`). The layer names
+/// every secret; the runtime names none, so this is agent/harness-agnostic.
+pub fn session_secrets_for_root(root: &Path) -> Vec<(String, String)> {
+    let manifest = root.join("secretspec.toml");
+    rig_core::session::secrets::load_declared_secret_values(&manifest, root)
+        .map(|values| {
+            values
+                .into_iter()
+                .filter(|(_, value)| !value.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// CI-shaped MR vars for Agency tools, from the session `context`.
@@ -752,7 +684,7 @@ pub async fn run_session_harness(
         fs.workdir_host_path,
         fs.root_store_path
     ));
-    let secrets = agency_session_secrets_for_home(&session.agent, &fs.home_dir);
+    let secrets = session_secrets_for_root(Path::new(&fs.home_dir));
     let mr_env = agency_mr_env_from_context(&context);
     let mut env: Vec<(String, String)> = secrets.clone();
     for (key, value) in &session.env {
@@ -872,35 +804,11 @@ mod tests {
     }
 
     #[test]
-    fn role_and_secrets() {
-        assert_eq!(
-            role_from_agent_name("repo/agency-scaffolder:latest"),
-            "scaffolder"
-        );
-        assert_eq!(role_from_agent_name("deepwriter@latest"), "deepwriter");
-    }
-
-    #[test]
-    fn layer_secrets_reach_env_and_role_token_wins() {
-        use std::collections::BTreeMap;
-        let mut layer = BTreeMap::new();
-        layer.insert("BRAVE_API_KEY".to_string(), "brave-key".to_string());
-        layer.insert("GITLAB_TOKEN".to_string(), "layer-token".to_string());
-        let base = vec![
-            ("GITLAB_TOKEN".to_string(), "role-token".to_string()),
-            (
-                "GITLAB_HOST".to_string(),
-                "gitlab.techtailors.net".to_string(),
-            ),
-        ];
-        let out = merge_session_secret_pairs(&layer, &base);
-        let get = |k: &str| out.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
-        assert_eq!(get("BRAVE_API_KEY").as_deref(), Some("brave-key"));
-        assert_eq!(get("GITLAB_TOKEN").as_deref(), Some("role-token"));
-        assert_eq!(
-            get("GITLAB_HOST").as_deref(),
-            Some("gitlab.techtailors.net")
-        );
+    fn session_secrets_are_empty_without_a_manifest() {
+        let dir = std::env::temp_dir().join(format!("rig-secrets-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(session_secrets_for_root(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

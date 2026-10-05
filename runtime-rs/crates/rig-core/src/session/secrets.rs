@@ -171,6 +171,33 @@ fn required_secret_names(manifest: &Path) -> Result<Vec<String>, RigError> {
         .collect())
 }
 
+/// Every secret name declared by the manifest chain, required and optional, via
+/// the secretspec crate's value-free report. This is what lets the runtime
+/// forward a layer's declared secrets without naming any of them itself.
+fn declared_secret_names(manifest: &Path) -> Result<Vec<String>, RigError> {
+    let mut spec = Secrets::load_from(manifest).map_err(secretspec_util::format_error)?;
+    spec.set_profile("development");
+    spec.set_provider("env");
+    let spec = spec.with_reason("rig session declared secrets");
+    let report = spec.report().map_err(secretspec_util::format_error)?;
+    Ok(report.secrets.into_iter().map(|secret| secret.name).collect())
+}
+
+/// Resolve every secret the manifest chain declares (required or optional) from
+/// the `env`/dotenv providers, skipping any no provider supplies. The layer is
+/// the source of truth for which host variables reach a session; the runtime
+/// owns no allowlist.
+pub fn load_declared_secret_values(
+    manifest: &Path,
+    root: &Path,
+) -> Result<BTreeMap<String, String>, RigError> {
+    if !manifest.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let names = declared_secret_names(manifest)?;
+    resolve_manifest(root, manifest, &names, "rig session declared secrets")
+}
+
 /// Resolve an `extends` entry relative to the manifest that declares it.
 /// Mirrors `resolveExtendPath` in `session-secrets.ts`.
 fn resolve_extend_path(from_manifest: &Path, rel: &str) -> PathBuf {
@@ -579,6 +606,42 @@ ABSENT = { description = "absent", required = true }
         let values = resolve_manifest(&dir, &manifest, &names, "test").unwrap();
         assert_eq!(values.get("PRESENT").map(String::as_str), Some("yes"));
         assert!(!values.contains_key("ABSENT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn declared_values_resolve_optional_and_skip_missing() {
+        let dir = std::env::temp_dir().join(format!("rig-declared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("secretspec.toml"),
+            r#"[project]
+name = "agent-demo"
+revision = "1.0"
+
+[providers]
+env = "env://"
+
+[defaults]
+providers = ["dotenv", "env"]
+
+[profiles.default]
+OPTIONAL = { description = "optional", required = false }
+MISSING = { description = "missing", required = false }
+
+[profiles.development]
+OPTIONAL = { description = "optional", required = false }
+MISSING = { description = "missing", required = false }
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(".env"), "OPTIONAL=present\n").unwrap();
+
+        let values = load_declared_secret_values(&dir.join("secretspec.toml"), &dir).unwrap();
+        assert_eq!(values.get("OPTIONAL").map(String::as_str), Some("present"));
+        assert!(!values.contains_key("MISSING"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
