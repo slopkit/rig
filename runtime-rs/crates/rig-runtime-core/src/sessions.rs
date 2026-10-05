@@ -817,6 +817,10 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
 }
 
 /// Home-relative path for a keep entry, or `None` if it escapes `$HOME`.
+///
+/// Strips a `~/` or leading `/` prefix, then rejects anything absolute or with
+/// an empty, `.`, or `..` component so a `//`-style entry can never resolve to
+/// the host root.
 pub fn normalize_keep(raw: &str) -> Option<String> {
     let trimmed = raw
         .strip_prefix("~/")
@@ -824,14 +828,45 @@ pub fn normalize_keep(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.split('/').any(|c| c == ".." || c == ".") {
+    if trimmed.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        return None;
+    }
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::CurDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
         return None;
     }
     Some(trimmed.to_string())
 }
 
+/// Copy `src` to `dst` without following symlinks: a link is recreated as a
+/// link, so a kept path cannot smuggle host files in or recurse forever.
 fn copy_tree(src: &Path, dst: &Path) -> Result<(), RigError> {
-    if src.is_dir() {
+    let meta = std::fs::symlink_metadata(src)
+        .map_err(|e| RigError::new(format!("cannot stat {}: {e}", src.display())))?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        let target = std::fs::read_link(src)
+            .map_err(|e| RigError::new(format!("cannot read link {}: {e}", src.display())))?;
+        let _ = std::fs::remove_file(dst);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, dst)
+            .map_err(|e| RigError::new(format!("cannot link {}: {e}", dst.display())))?;
+        #[cfg(not(unix))]
+        {
+            let _ = target;
+        }
+    } else if file_type.is_dir() {
         std::fs::create_dir_all(dst)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", dst.display())))?;
         for entry in std::fs::read_dir(src)
@@ -935,6 +970,49 @@ mod tests {
         );
         assert_eq!(normalize_keep("/etc").as_deref(), Some("etc"));
         assert!(normalize_keep("../etc").is_none());
+    }
+
+    #[test]
+    fn normalize_keep_rejects_host_root_and_escape_components() {
+        for raw in ["//", "~//", "///", "/", "~/"] {
+            assert!(
+                normalize_keep(raw).is_none(),
+                "expected None for {raw:?}"
+            );
+        }
+        assert!(normalize_keep("a/../b").is_none());
+        assert!(normalize_keep("./x").is_none());
+        assert!(normalize_keep("a//b").is_none());
+    }
+
+    #[test]
+    fn copy_tree_does_not_follow_symlinks_or_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "SECRET").unwrap();
+        std::fs::write(src.join("regular.txt"), "ok").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), src.join("link")).unwrap();
+
+        copy_tree(&src, &dst).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dst.join("regular.txt")).unwrap(),
+            "ok"
+        );
+        #[cfg(unix)]
+        {
+            let meta = std::fs::symlink_metadata(dst.join("link")).unwrap();
+            assert!(meta.file_type().is_symlink());
+            assert_eq!(
+                std::fs::read_link(dst.join("link")).unwrap(),
+                dir.path().join("secret.txt")
+            );
+        }
+        // The outside secret is not copied in as a regular file.
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 2);
     }
 
     #[tokio::test]
