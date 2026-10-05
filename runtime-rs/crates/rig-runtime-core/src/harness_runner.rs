@@ -149,48 +149,55 @@ pub fn session_secrets_for_root(root: &Path) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// CI-shaped MR vars for Agency tools, from the session `context`.
-pub fn agency_mr_env_from_context(context: &Value) -> Vec<(String, String)> {
-    let Some(rec) = context.as_object() else {
-        return Vec::new();
+/// The agent's declared context→env map from its materialized `runtime.json`
+/// (`contextEnv`: env name → dotted `context.json` path).
+fn context_env_map(home_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(home_dir.join("runtime.json")) else {
+        return std::collections::BTreeMap::new();
     };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return std::collections::BTreeMap::new();
+    };
+    value
+        .get("contextEnv")
+        .and_then(Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(name, path)| {
+                    path.as_str().map(|path| (name.clone(), path.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Env vars the agent's layers declare from the session context. The layer
+/// names every key and path; the runtime knows no `CI_*` or context key.
+pub fn context_env_from_context(home_dir: &Path, context: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if let Some(project_id) = rec.get("projectId") {
-        if let Some(text) = project_id.as_str() {
-            if !text.is_empty() {
-                out.push(("CI_PROJECT_ID".into(), text.to_string()));
-            }
-        } else if let Some(number) = project_id.as_i64() {
-            out.push(("CI_PROJECT_ID".into(), number.to_string()));
-        }
-    }
-    if let Some(mr) = rec.get("mrIid") {
-        if let Some(number) = mr.as_i64() {
-            out.push(("CI_MERGE_REQUEST_IID".into(), number.to_string()));
-        } else if let Some(text) = mr.as_str() {
-            if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) {
-                out.push(("CI_MERGE_REQUEST_IID".into(), text.to_string()));
-            }
-        }
-    }
-    if let Some(path) = rec.get("projectPath").and_then(Value::as_str) {
-        let path = path.trim();
-        if !path.is_empty() {
-            out.push(("CI_PROJECT_PATH".into(), path.to_string()));
-            if let Some(slash) = path.rfind('/') {
-                if slash > 0 {
-                    out.push(("CI_PROJECT_NAMESPACE".into(), path[..slash].to_string()));
-                }
-            }
-        }
-    }
-    if let Some(namespace) = rec.get("namespace").and_then(Value::as_str) {
-        let namespace = namespace.trim();
-        if !namespace.is_empty() {
-            set_pair(&mut out, "CI_PROJECT_NAMESPACE", namespace);
+    for (name, path) in context_env_map(home_dir) {
+        let Some(value) = dotted_value(context, &path) else {
+            continue;
+        };
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            _ => continue,
+        };
+        if !text.is_empty() {
+            out.push((name, text));
         }
     }
     out
+}
+
+fn dotted_value<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = value;
+    for segment in path.split('.') {
+        current = current.get(segment)?;
+    }
+    Some(current)
 }
 
 /// A `./`-prefixed entry resolves against the session home.
@@ -685,25 +692,26 @@ pub async fn run_session_harness(
         fs.root_store_path
     ));
     let secrets = session_secrets_for_root(Path::new(&fs.home_dir));
-    let mr_env = agency_mr_env_from_context(&context);
+    let context_env = context_env_from_context(Path::new(&fs.home_dir), &context);
     let mut env: Vec<(String, String)> = secrets.clone();
     for (key, value) in &session.env {
         set_pair(&mut env, key, value);
     }
-    for (key, value) in mr_env {
+    for (key, value) in context_env {
         set_pair(&mut env, &key, &value);
     }
     let gitlab_host = env
         .iter()
         .find(|(key, _)| key == "GITLAB_HOST")
-        .map(|(_, value)| value.clone())
-        .unwrap_or_else(|| "gitlab.techtailors.net".to_string());
+        .map(|(_, value)| value.clone());
     set_pair(&mut env, "CI_PROJECT_DIR", "/home/agent/workdir");
-    set_pair(
-        &mut env,
-        "CI_API_V4_URL",
-        &format!("https://{gitlab_host}/api/v4"),
-    );
+    if let Some(gitlab_host) = gitlab_host {
+        set_pair(
+            &mut env,
+            "CI_API_V4_URL",
+            &format!("https://{gitlab_host}/api/v4"),
+        );
+    }
     let process_id = harness_process_id(&HarnessJson::Run { run: run.clone() }, &command);
     let guard = apply_secret_guard(&ApplySecretGuardOpts {
         session_id: session.id.clone(),
@@ -812,13 +820,23 @@ mod tests {
     }
 
     #[test]
-    fn mr_env_from_context() {
-        let context = serde_json::json!({"projectId": 7, "mrIid": 42, "projectPath": "g/p"});
-        let env = agency_mr_env_from_context(&context);
+    fn context_env_uses_the_declared_map_only() {
+        let dir = std::env::temp_dir().join(format!("rig-ctx-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("runtime.json"),
+            r#"{"contextEnv":{"CI_PROJECT_ID":"projectId","CI_PROJECT_PATH":"projectPath","OPTIONAL":"meta.flag"}}"#,
+        )
+        .unwrap();
+        let context =
+            serde_json::json!({"projectId": 7, "projectPath": "g/p", "meta": {"flag": true}});
+        let env = context_env_from_context(&dir, &context);
         let get = |key: &str| env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(get("CI_PROJECT_ID"), Some("7".to_string()));
-        assert_eq!(get("CI_MERGE_REQUEST_IID"), Some("42".to_string()));
         assert_eq!(get("CI_PROJECT_PATH"), Some("g/p".to_string()));
-        assert_eq!(get("CI_PROJECT_NAMESPACE"), Some("g".to_string()));
+        assert_eq!(get("OPTIONAL"), Some("true".to_string()));
+        // Undeclared context keys never become env.
+        assert_eq!(get("CI_MERGE_REQUEST_IID"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

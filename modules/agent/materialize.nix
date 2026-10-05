@@ -143,6 +143,9 @@ let
         keepPaths = lib.unique (agent.lifecycle.keepPaths ++ harnessKeepPaths);
       };
     }
+    // {
+      contextEnv = agent.contextEnv;
+    }
   );
 
   # Collect file contributions in compose order.

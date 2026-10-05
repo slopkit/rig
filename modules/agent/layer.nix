@@ -15,6 +15,16 @@
       description = "Canonical published image (host/name:tag), if any.";
     };
 
+    contextEnv = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = ''
+        Env vars set from the session `context.json`: env name → dotted JSON
+        path (e.g. `CI_PROJECT_ID = "projectId"`). The runtime owns no key
+        names; the layer that needs them declares them.
+      '';
+    };
+
     source = lib.mkOption {
       type = lib.types.nullOr (lib.types.either lib.types.path lib.types.str);
       default = null;

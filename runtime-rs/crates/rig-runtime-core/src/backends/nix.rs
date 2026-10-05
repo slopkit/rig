@@ -19,7 +19,7 @@ use rig_core::registry::pull::{
 };
 
 use crate::backends::{Backend, Capabilities};
-use crate::harness_runner::{agency_mr_env_from_context, session_secrets_for_root};
+use crate::harness_runner::{context_env_from_context, session_secrets_for_root};
 use crate::log::runtime_log;
 use crate::sandbox::apply_sandbox_policy;
 use crate::schemas::WorkdirSpec;
@@ -176,8 +176,10 @@ impl NixBackend {
         for (key, value) in &session.env {
             service_env.insert(key.clone(), value.clone());
         }
-        if let Some(context) = session.work.as_ref().and_then(|w| w.context.as_ref()) {
-            for (key, value) in agency_mr_env_from_context(context) {
+        if let Some(fs) = session.fs.as_ref() {
+            let home = Path::new(&fs.home_dir);
+            let context = crate::session_context::read_session_context(home);
+            for (key, value) in context_env_from_context(home, &context) {
                 service_env.insert(key, value);
             }
         }
@@ -185,12 +187,13 @@ impl NixBackend {
         let gitlab_host = secrets
             .iter()
             .find(|(key, _)| key == "GITLAB_HOST")
-            .map(|(_, value)| value.clone())
-            .unwrap_or_else(|| "gitlab.techtailors.net".into());
-        service_env.insert(
-            "CI_API_V4_URL".into(),
-            format!("https://{gitlab_host}/api/v4"),
-        );
+            .map(|(_, value)| value.clone());
+        if let Some(gitlab_host) = gitlab_host {
+            service_env.insert(
+                "CI_API_V4_URL".into(),
+                format!("https://{gitlab_host}/api/v4"),
+            );
+        }
 
         let processes = start_session_processes(session, &process_env);
         let services = start_session_services(

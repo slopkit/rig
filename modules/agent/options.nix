@@ -53,6 +53,12 @@ in
       description = "Agent-level service overlay. Merged onto collected layer services after compose (env union, later non-null command/ready/work win).";
     };
 
+    contextEnv = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      description = "Agent-level overlay of context→env mappings. Merged over the layer mappings (later wins).";
+    };
+
     lifecycle = {
       idleTimeoutMs = lib.mkOption {
         type = lib.types.ints.positive;

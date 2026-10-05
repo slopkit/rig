@@ -112,7 +112,7 @@ let
 
   exportLayer = layerDirs: n: l: {
     name = n;
-    inherit (l) description image;
+    inherit (l) description image contextEnv;
     compose = map layerName l.compose;
     packages = map toString l.packages;
     inherit (l) lifecycle;
@@ -175,6 +175,12 @@ let
 
   inherit (import ./collect.nix { inherit lib; })
     collectHooks collectModels collectTools collectDisableNativeTools;
+
+  # Session-context→env mappings across the compose then the agent overlay.
+  # Later compose entries win on the same env name; the agent overlay wins last.
+  collectContextEnv = layersExport: compose: agentContextEnv:
+    (lib.foldl' (acc: n: acc // layersExport.${n}.contextEnv) { } compose)
+    // agentContextEnv;
 
   # Collect trigger providers across the compose. Later compose entries win on
   # `id`. Fail if two enabled providers emit the same route path for one agent.
@@ -433,6 +439,7 @@ rec {
         layers = generatedLayers;
         inherit skills hooks models;
         inherit tools services;
+        contextEnv = collectContextEnv layersExport compose cfg.contextEnv;
         inherit disableNativeTools;
         inherit triggerProviders triggers;
         harnesses = harnessLib.names;
