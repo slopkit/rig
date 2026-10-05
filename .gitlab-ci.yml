@@ -476,6 +476,19 @@ deploy:
     name: production
     url: https://rig-runtime.slopkit.dev
 
+# The push component's `wait` needs `deploy`, but `deploy` is skipped on
+# docs-only changes. Gate `wait` on the same paths and make the need optional,
+# so a docs-only pipeline does not reference a job that was not created.
+wait:
+  extends: .push:wait
+  needs:
+    - job: deploy
+      optional: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *rig_code_changes
+
 deploy_review:
   extends: .push:review
   # Reuse the runtime built for this MR; the Dockerfile copies dist/.
