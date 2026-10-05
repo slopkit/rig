@@ -28,6 +28,17 @@ use serde_json::{json, Value};
 
 use crate::AppState;
 
+/// Header carrying per-session env as a JSON object of string values.
+const SESSION_ENV_HEADER: &str = "x-kit-session-env";
+
+fn session_env_from_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
+    headers
+        .get(SESSION_ENV_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(raw).ok())
+        .unwrap_or_default()
+}
+
 pub async fn webhook(
     State(state): State<AppState>,
     Path((agent, route)): Path<(String, String)>,
@@ -139,7 +150,8 @@ pub async fn webhook(
     });
     let resolved = if needs_session {
         let template = session_template_of(&triggers);
-        let target = prompt_session_target(&agent, &render_ctx, template.as_deref());
+        let mut target = prompt_session_target(&agent, &render_ctx, template.as_deref());
+        target.env = session_env_from_headers(&headers);
         Some(
             rig_runtime_core::triggers::prompt::resolve_trigger_session(
                 &state.registry,
@@ -244,6 +256,11 @@ async fn resolve_agent_home(state: &AppState, agent: &str) -> Result<String, ()>
 fn lower_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for (name, value) in headers {
+        // The session-env header is a secret and is consumed only to seed the
+        // session record; do not expose it to triggers, handlers, or templates.
+        if name.as_str().eq_ignore_ascii_case(SESSION_ENV_HEADER) {
+            continue;
+        }
         if let Ok(value) = value.to_str() {
             out.insert(name.as_str().to_ascii_lowercase(), value.to_string());
         }
@@ -276,4 +293,40 @@ fn query_object(query: &[(String, String)]) -> Value {
         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
         .collect();
     Value::Object(map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn parses_session_env_object() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            SESSION_ENV_HEADER,
+            HeaderValue::from_static(r#"{"GITLAB_TOKEN":"pat","BRAVE_API_KEY":"b"}"#),
+        );
+        let env = session_env_from_headers(&headers);
+        assert_eq!(env.get("GITLAB_TOKEN").map(String::as_str), Some("pat"));
+        assert_eq!(env.get("BRAVE_API_KEY").map(String::as_str), Some("b"));
+    }
+
+    #[test]
+    fn ignores_missing_or_invalid_session_env() {
+        assert!(session_env_from_headers(&HeaderMap::new()).is_empty());
+        let mut headers = HeaderMap::new();
+        headers.insert(SESSION_ENV_HEADER, HeaderValue::from_static("not json"));
+        assert!(session_env_from_headers(&headers).is_empty());
+    }
+
+    #[test]
+    fn strips_session_env_from_render_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(SESSION_ENV_HEADER, HeaderValue::from_static("{}"));
+        headers.insert("x-gitlab-token", HeaderValue::from_static("t"));
+        let lowered = lower_headers(&headers);
+        assert!(!lowered.contains_key(SESSION_ENV_HEADER));
+        assert_eq!(lowered.get("x-gitlab-token").map(String::as_str), Some("t"));
+    }
 }

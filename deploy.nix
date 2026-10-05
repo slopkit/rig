@@ -27,11 +27,9 @@ in
     } // (if preview then {} else {
       GITLAB_TOKEN = variables.GITLAB_GROUP_ACCESS_TOKEN or
         variables.GITLAB_TOKEN;
-      KIT_TOKEN_SCAFFOLDER = variables.KIT_TOKEN_SCAFFOLDER;
-      KIT_TOKEN_PLANNER = variables.KIT_TOKEN_PLANNER;
-      KIT_TOKEN_DEVELOPER = variables.KIT_TOKEN_DEVELOPER;
-      KIT_TOKEN_REVIEWER = variables.KIT_TOKEN_REVIEWER;
-      KIT_TOKEN_TESTER = variables.KIT_TOKEN_TESTER;
+      # Per-role PATs are NOT set here. The kit-relay passes each role's
+      # `KIT_TOKEN_<ROLE>` in the trigger request's session env so the agent
+      # session, not the shared runtime, holds the credential.
       # In-cluster Postgres (db-operator → postgresql.postgresql.svc).
       # Group FLUE_DATABASE_URL stays @127.0.0.1 for discworld kubectl-postgres-tunnel.
       FLUE_DATABASE_URL =

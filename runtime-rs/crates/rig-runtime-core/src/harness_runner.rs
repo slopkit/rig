@@ -145,20 +145,18 @@ pub fn role_from_agent_name(agent: &str) -> String {
     }
 }
 
-/// Map `KIT_TOKEN_<ROLE>` onto `GITLAB_TOKEN` for Agency sessions.
-pub fn agency_session_secrets(agent: &str) -> Vec<(String, String)> {
+/// Shared runtime secrets for an Agency session (the whitelisted process env).
+///
+/// Per-role PATs are deliberately absent: the kit-relay supplies each role's
+/// `GITLAB_TOKEN` in the session env (`SessionSpec.env`), so the credential
+/// lives on the session rather than in the shared Rig runtime.
+pub fn agency_session_secrets(_agent: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     for key in AGENCY_SECRET_KEYS {
         if let Ok(value) = std::env::var(key) {
             if !value.is_empty() {
                 out.push((key.to_string(), value));
             }
-        }
-    }
-    let role = role_from_agent_name(agent).to_uppercase();
-    if let Ok(token) = std::env::var(format!("KIT_TOKEN_{role}")) {
-        if !token.is_empty() {
-            set_pair(&mut out, "GITLAB_TOKEN", &token);
         }
     }
     if !out.iter().any(|(key, _)| key == "GITLAB_HOST") {

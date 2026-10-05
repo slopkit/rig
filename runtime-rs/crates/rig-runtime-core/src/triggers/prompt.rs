@@ -55,6 +55,9 @@ pub struct PromptSessionTarget {
     pub session_name: String,
     pub workdir: Option<WorkdirSpec>,
     pub pinned: bool,
+    /// Per-session env supplied by the trigger request (e.g. the role PAT).
+    /// Applied only at create; the persisted record carries it afterwards.
+    pub env: std::collections::BTreeMap<String, String>,
 }
 
 pub fn default_session_name(agent: &str) -> String {
@@ -100,6 +103,7 @@ pub fn prompt_session_target(
             .unwrap_or_else(|| canonical_trigger_session_name(agent, ctx, template)),
         workdir: workdir_from_query(&ctx.query),
         pinned: requested.is_some(),
+        env: std::collections::BTreeMap::new(),
     }
 }
 
@@ -266,7 +270,7 @@ async fn create_trigger_session(
         backend: "nix".to_string(),
         work: None,
         workdir: target.workdir.clone(),
-        env: Default::default(),
+        env: target.env.clone(),
     };
     match registry.create(&mut spec).await {
         Ok(session) if session.status == SessionStatus::Failed => {
