@@ -62,6 +62,14 @@ and flake inputs into one catalog. Local examples and remote repos use the same 
 See [`docs/adr/2026-08-30-flake-architecture-adr.md`](./docs/adr/2026-08-30-flake-architecture-adr.md).
 Compose via `nix build <agent-flake>#default -o .agent` — not impure `--argstr root`.
 
+**A layer carries its own source directory.** The `layer` module has a `source`
+option. `rig.lib.workspace` injects the directory each assembled layer came from
+(`layers/<name>`, a flake input's `outPath`, or `layers/base`) as a default, and
+a standalone layer sets `source = ./.`. `lib.eval` exports it as the catalog
+entry's `dir`, which `rig publish` archives as that layer's flake. A consumer
+composing kit layers therefore passes `layerModules` and never enumerates sibling
+layer directories; `layerDirs` stays as a fallback for a module with no `source`.
+
 **Root devenv (ADR):** repo-root devenv / direnv is **monorepo DX only** — no agent
 layers, no devenv `profiles`. Agent toolchains live in session roots
 (`rig build` → `rig shell` / `rig attach`). See

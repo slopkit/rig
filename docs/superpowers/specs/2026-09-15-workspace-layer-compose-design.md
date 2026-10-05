@@ -81,6 +81,8 @@ No sample `notes` layer or agent. `slopkit/rig-workspace` matches this.
 - `./layers/<name>/default.nix` → `layers.<name>`.
 - `./agents/<name>/default.nix` → agent `name`.
 
+Each assembled layer also carries its own source directory. The workspace injects `source` as a default with the directory the module came from (`layers/<name>`, a flake input's `outPath`, or `layers/base`), and a layer may set `source` itself (`source = ./.` in a standalone layer flake). `rig.lib.eval` exports it as the catalog entry's `dir`, so `rig publish` archives that directory and a consumer passing `layerModules` alone never enumerates sibling layers. `layerDirs` remains as a fallback for a module that carries no `source`.
+
 It exports `packages.agents-<name>` and `packages.agents-<name>-root` per agent, plus `rig.catalog`. `rig build` evals the root. Detection of a workspace is “flake calls `rig.lib.workspace`”, not “both `agents/` and `layers/` exist”.
 
 One workspace holds many layers and agents. `rig build notes` and `rig push …/agents/notes@latest` still take **one** name.
