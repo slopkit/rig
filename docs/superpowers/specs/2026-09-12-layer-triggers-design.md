@@ -173,6 +173,8 @@ POST /v1/agents/:agent/<route>
 
 GitLab/GitHub/Slack keep their native JSON body. Session/workdir ride on the query string so HMAC of the body stays valid.
 
+The `x-kit-session-env` header carries a JSON object of string values. The runtime seeds it into the session `env` at create, and removes it from the header map that handlers and prompt Mustache receive. A caller that holds a per-role PAT sends it there instead of asking the runtime to carry it in the shared environment.
+
 ### Dispatch
 
 1. Resolve the pulled agent. Missing image → 404.
@@ -188,7 +190,7 @@ GitLab/GitHub/Slack keep their native JSON body. Session/workdir ride on the que
 
 ### Session upsert
 
-Session name, live-vs-dead lookup, and create-when-needed: [trigger session identity](./2026-09-13-trigger-session-identity-design.md). Slack uses workspace + channel, not the agent image name.
+Session name, live-vs-dead lookup, and create-when-needed: [trigger session identity](./2026-09-13-trigger-session-identity-design.md). Slack uses workspace + channel, not the agent image name. The session `env` applies at create only; after that the persisted record carries it, and a live session keeps the env it was created with.
 
 Prompt files still render with Mustache (`payload`, `headers`, `query`, `body`) after the session is resolved. Missing paths are empty. Sections (`#` / `^`) are supported. HTML escaping is off. Delivery is `runSessionHarness` / ACP `session/prompt`, queued when a prompt is already in flight. The trigger also merges the webhook `payload` into the session context, so tools read the triggering event from `context.json`. Only a non-empty JSON object contributes; anything else leaves the context untouched.
 
@@ -257,7 +259,7 @@ Do not add `website/` or a resources page in `slopkit/rig`.
 ## Tests
 
 - Engine flake check: fixture agent with a provider + layer trigger + `agent.triggers` materializes `triggers.json` / `trigger-providers.json` and prompt/handler files. Unknown kind fails eval. Duplicate provider routes fail eval.
-- Runtime: HMAC GitHub-style and Slack `v0:` message; GitLab token header; match miss → 204; dedup → 204; `respond` 200; missing agent → 404; handler spawn with stdin JSON; prompt Mustache then `runSessionHarness`; queue when prompt in flight; webhook path is not Bearer-gated.
+- Runtime: HMAC GitHub-style and Slack `v0:` message; GitLab token header; match miss → 204; dedup → 204; `respond` 200; missing agent → 404; handler spawn with stdin JSON; prompt Mustache then `runSessionHarness`; queue when prompt in flight; webhook path is not Bearer-gated; `x-kit-session-env` parsed into the created session and absent from the render headers.
 - Nix-eval export includes collected triggers.
 
 ## Version
