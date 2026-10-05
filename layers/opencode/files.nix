@@ -21,7 +21,7 @@ let
       const { spawn } = await import('node:child_process');
       return new Promise((resolve, reject) => {
         const child = spawn(command, { shell: true, stdio: ['inherit', 'inherit', 'pipe'], env: { ...process.env, KIT_HOOK_META: JSON.stringify(meta) } });
-        let stderr = '';
+        let stderr = "";
         child.stderr.on('data', (chunk) => {
           stderr += chunk.toString();
           process.stderr.write(chunk);
