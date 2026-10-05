@@ -14,7 +14,7 @@ use crate::core::error::RigError;
 use crate::core::nix_system::{host_nix_system, parse_nix_system};
 use crate::core::output::Output;
 use crate::core::root::require_kit_root;
-use crate::nix::build::materialize;
+use crate::nix::build::{build_out_path, flake_installable, materialize};
 use crate::nix::eval::eval_agent;
 
 /// Run `rig agent build`. Returns the process exit code.
@@ -98,6 +98,21 @@ fn build(
         mat.skills.len(),
         mat.mcp_servers.len()
     ));
+
+    // The session root is what the runtime binds at `/`; build it too so a
+    // plain `rig agent build` validates the whole image (the CI dry-run).
+    let root_installable = flake_installable(
+        root.to_string_lossy().as_ref(),
+        &format!("agents-{}-root", evaluated.name),
+        system,
+    );
+    match build_out_path(root, &root_installable) {
+        Ok(store_path) => out.human(&format!("  session root → {store_path} via nix build")),
+        Err(err) => {
+            emit_build(&evaluated.name, AnalyticsResult::Failure, Some(&err), started);
+            return Err(err);
+        }
+    }
 
     if let Some(harness) = harness {
         check_harness(harness, &mat.out_dir, out)?;

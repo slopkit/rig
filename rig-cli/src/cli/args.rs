@@ -162,6 +162,18 @@ pub enum WorkspaceCmd {
         #[arg(value_name = "DIR")]
         dir: Option<String>,
     },
+    /// Update the workspace and every `agents/*` flake input.
+    Update {
+        /// Input to update; all inputs when omitted.
+        #[arg(long)]
+        input: Option<String>,
+        /// Pin `--input` to this flake ref.
+        #[arg(long = "ref")]
+        reference: Option<String>,
+        /// Only update the workspace root flake, not `agents/*`.
+        #[arg(long)]
+        no_agents: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -342,6 +354,8 @@ pub struct PublishArgs {
     /// Publish every catalog layer then agent. `REF` is the repository.
     #[arg(long)]
     pub all: bool,
+    /// Tags to write with `--all`; a tag never implies `@latest`. Repeat to
+    /// write several tags (including `latest`). Default: `latest`.
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,
     #[arg(long)]

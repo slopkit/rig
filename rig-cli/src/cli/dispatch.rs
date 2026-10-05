@@ -68,6 +68,22 @@ pub fn run() -> i32 {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
                 new::run_workspace(&cwd, dir.as_deref(), &out)
             }
+            WorkspaceCmd::Update {
+                input,
+                reference,
+                no_agents,
+            } => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                crate::cli::commands::workspace::run(
+                    &cwd,
+                    &crate::cli::commands::workspace::UpdateOpts {
+                        input: input.as_deref(),
+                        reference: reference.as_deref(),
+                        no_agents,
+                    },
+                    &out,
+                )
+            }
         },
         Some(Command::Config { cmd }) => crate::cli::commands::config::dispatch(&cmd, &out),
         Some(Command::Secrets { cmd }) => match cmd {

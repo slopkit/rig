@@ -29,8 +29,8 @@ use crate::nix::cache::{copy_to_cache, default_cache_dir};
 use crate::nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, empty_catalog, layer_ref,
-    now_iso8601, object_prefix, retarget_card, stamp_published_card, upsert_catalog_entry,
-    website_url, AgentCardOptions, LayerCardOptions,
+    now_iso8601, object_prefix, stamp_published_card, upsert_catalog_entry, website_url,
+    AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
 use crate::registry::catalog::{list_agents, list_layers};
@@ -157,15 +157,22 @@ pub fn parse_publish_args(
     })
 }
 
-/// One URL per catalog layer/agent at `@latest`.
-pub fn catalog_publish_images(repo: &str, layers: &[String], agents: &[String]) -> Vec<String> {
+/// One URL per catalog layer/agent at the primary tag. The primary tag is the
+/// first requested tag, so `--tag v1` probes and publishes `@v1` — it never
+/// implies `@latest`.
+pub fn catalog_publish_images(
+    repo: &str,
+    layers: &[String],
+    agents: &[String],
+    tag: &str,
+) -> Vec<String> {
     let base = repo.trim_end_matches('/');
     let mut images = Vec::new();
     for layer in layers {
-        images.push(format!("{base}/layers/{layer}@latest"));
+        images.push(format!("{base}/layers/{layer}@{tag}"));
     }
     for agent in agents {
-        images.push(format!("{base}/agents/{agent}@latest"));
+        images.push(format!("{base}/agents/{agent}@{tag}"));
     }
     images
 }
@@ -371,14 +378,14 @@ fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Res
     block_on(client.put(key, text.as_bytes(), content_type))
 }
 
-/// Write `card.json`, the HTML page, and the avatar, mirroring non-`latest`
-/// tags to `@latest`.
+/// Write `card.json`, the HTML page, and the avatar for one tag. Tags are
+/// authoritative: publishing `@v1` never writes `@latest` — pass `--tag latest`
+/// (or a ref tagged `latest`) to move the moving tag.
 fn write_card_objects(
     client: &S3Client,
     root: &Path,
     image_ref: &ImageRef,
     card: &ArtifactCard,
-    mirror_latest: bool,
 ) -> Result<(), RigError> {
     let prefix = object_prefix(image_ref);
     let html = render_artifact_card(card);
@@ -394,32 +401,6 @@ fn write_card_objects(
     let avatar = avatar_file(root, &image_ref.name);
     let key = format!("{prefix}/{}", avatar.file);
     block_on(client.put(&key, &avatar.bytes, avatar.content_type))?;
-
-    if mirror_latest && image_ref.tag != "latest" {
-        let latest_ref = ImageRef {
-            tag: "latest".to_string(),
-            ..image_ref.clone()
-        };
-        let latest_card = retarget_card(card, "latest");
-        let latest_html = render_artifact_card(&latest_card);
-        let latest_json = serde_json::to_string_pretty(&latest_card)
-            .map_err(|e| RigError::new(format!("cannot encode card.json: {e}")))?;
-        let latest_prefix = object_prefix(&latest_ref);
-        put_text(
-            client,
-            &format!("{latest_prefix}/card.json"),
-            &latest_json,
-            "application/json",
-        )?;
-        put_text(
-            client,
-            &latest_prefix,
-            &latest_html,
-            "text/html; charset=utf-8",
-        )?;
-        let avatar_key = format!("{latest_prefix}/{}", avatar.file);
-        block_on(client.put(&avatar_key, &avatar.bytes, avatar.content_type))?;
-    }
     Ok(())
 }
 
@@ -1419,10 +1400,6 @@ fn publish_layer_image(
         name: name.to_string(),
         tag: tag.to_string(),
     };
-    let latest_ref = ImageRef {
-        tag: "latest".to_string(),
-        ..reference.clone()
-    };
     let versions = versions_for(catalog, ImageKind::Layer, name);
 
     let mut store_path = String::new();
@@ -1439,9 +1416,9 @@ fn publish_layer_image(
         )?;
     }
 
-    let remote_latest = read_remote_card(client, &latest_ref)?;
-    if same_published_store(remote_latest.as_ref(), &store_path, system, None)
-        && remote_latest
+    let remote_prev = read_remote_card(client, &reference)?;
+    if same_published_store(remote_prev.as_ref(), &store_path, system, None)
+        && remote_prev
             .as_ref()
             .and_then(|card| card.flake.as_ref())
             .is_some()
@@ -1455,10 +1432,10 @@ fn publish_layer_image(
             }
         ));
         return Ok(PublishedLayer {
-            reference: latest_ref,
+            reference: reference.clone(),
             store_path,
             uploaded: 0,
-            card: remote_latest.expect("checked is_some"),
+            card: remote_prev.expect("checked is_some"),
             unchanged: true,
         });
     }
@@ -1489,9 +1466,8 @@ fn publish_layer_image(
                 .filter(|version| !tags.contains(&version.tag)),
         )
         .collect();
-    let mirror_latest = !tags.iter().any(|tag| tag == "latest");
     let mut card: Option<ArtifactCard> = None;
-    for (index, tag) in tags.iter().enumerate() {
+    for (_index, tag) in tags.iter().enumerate() {
         let tag_ref = ImageRef {
             tag: tag.clone(),
             ..reference.clone()
@@ -1519,18 +1495,12 @@ fn publish_layer_image(
             built,
             system,
             layer_closure(&store_path, size_bytes),
-            remote_latest.as_ref(),
+            remote_prev.as_ref(),
         );
         log(&format!("layer {name}: writing card @{tag}"));
         let archive_key = format!("{}/{}", object_prefix(&tag_ref), archive.file_name);
         block_on(client.put(&archive_key, &archive.bytes, "application/gzip"))?;
-        let is_last = index + 1 == tags.len();
-        let mirror_this = mirror_latest && is_last && tag != "latest";
-        if mirror_this {
-            let latest_key = format!("{}/{}", object_prefix(&latest_ref), archive.file_name);
-            block_on(client.put(&latest_key, &archive.bytes, "application/gzip"))?;
-        }
-        write_card_objects(client, root, &tag_ref, &stamped, mirror_this)?;
+        write_card_objects(client, root, &tag_ref, &stamped)?;
         card = Some(stamped);
     }
     let card = card.expect("at least one tag");
@@ -1696,13 +1666,9 @@ fn publish_image_with_client(
         Ok::<(String, String), RigError>((store_path, materialize_path))
     })?;
 
-    let latest_ref = ImageRef {
-        tag: "latest".to_string(),
-        ..reference.clone()
-    };
-    let remote_latest = read_remote_card(client, &latest_ref)?;
+    let remote_prev = read_remote_card(client, &reference)?;
     if same_published_store(
-        remote_latest.as_ref(),
+        remote_prev.as_ref(),
         &store_path,
         system,
         Some(&materialize_path),
@@ -1725,8 +1691,8 @@ fn publish_image_with_client(
             write_repo_home(client, root, &catalog)?;
         }
         return Ok(PublishResult {
-            image: format_image_ref(&latest_ref),
-            website: website_url(&latest_ref),
+            image: format_image_ref(&reference),
+            website: website_url(&reference),
             store_path,
             cache_url: substituter,
             uploaded,
@@ -1788,7 +1754,6 @@ fn publish_image_with_client(
                 .filter(|version| !tags_to_write.contains(&version.tag)),
         )
         .collect();
-    let mirror_latest = !tags_to_write.iter().any(|tag| tag == "latest");
     let primary_tag = if tags_to_write.iter().any(|tag| tag == "latest") {
         "latest".to_string()
     } else {
@@ -1799,7 +1764,7 @@ fn publish_image_with_client(
     };
 
     let mut card: Option<ArtifactCard> = None;
-    for (index, tag) in tags_to_write.iter().enumerate() {
+    for (_index, tag) in tags_to_write.iter().enumerate() {
         let layer_refs = layer_results
             .iter()
             .map(|published| {
@@ -1859,14 +1824,13 @@ fn publish_image_with_client(
             home_size_bytes: Some(home_size_bytes),
             layers: Some(layers_map),
         };
-        let stamped = stamp_published_card(built, system, closure, remote_latest.as_ref());
+        let stamped = stamp_published_card(built, system, closure, remote_prev.as_ref());
         log(&format!("writing card @{tag}"));
         let tag_ref = ImageRef {
             tag: tag.clone(),
             ..reference.clone()
         };
-        let mirror_this = mirror_latest && index + 1 == tags_to_write.len();
-        write_card_objects(client, root, &tag_ref, &stamped, mirror_this)?;
+        write_card_objects(client, root, &tag_ref, &stamped)?;
         card = Some(stamped);
     }
     let card = card.expect("at least one tag");
@@ -1910,7 +1874,11 @@ pub fn publish_all(
         .map(|agent| agent.name)
         .collect();
     let publish_tags = normalize_publish_tags(tags);
-    let images = catalog_publish_images(repo, &layers, &agents);
+    let primary = publish_tags
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "latest".to_string());
+    let images = catalog_publish_images(repo, &layers, &agents, &primary);
     let mut results = Vec::new();
     for image in images {
         results.push(publish_image(
@@ -2245,16 +2213,17 @@ mod tests {
     }
 
     #[test]
-    fn catalog_images_use_latest() {
+    fn catalog_images_use_the_primary_tag() {
         assert_eq!(
             catalog_publish_images(
                 "https://repo.slopkit.dev/",
                 &["base".to_string()],
-                &["devops".to_string()]
+                &["devops".to_string()],
+                "v1"
             ),
             vec![
-                "https://repo.slopkit.dev/layers/base@latest".to_string(),
-                "https://repo.slopkit.dev/agents/devops@latest".to_string(),
+                "https://repo.slopkit.dev/layers/base@v1".to_string(),
+                "https://repo.slopkit.dev/agents/devops@v1".to_string(),
             ]
         );
     }
