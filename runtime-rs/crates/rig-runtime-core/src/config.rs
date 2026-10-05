@@ -12,6 +12,21 @@ pub struct RuntimeConfig {
     pub tls_key: Option<PathBuf>,
     pub plain: bool,
     pub data_dir: PathBuf,
+    pub session_idle_timeout_ms: u64,
+    pub session_recycle_after_ms: u64,
+    pub lifecycle_tick_ms: u64,
+    pub gc_max_concurrency: usize,
+    pub gc_grace_ms: u64,
+    pub recycle_retention_ms: u64,
+}
+
+fn env_u64(names: &[&str], default: u64) -> Result<u64, String> {
+    match env_first(names) {
+        Some(v) => v
+            .parse::<u64>()
+            .map_err(|e| format!("invalid {}: {e}", names[0])),
+        None => Ok(default),
+    }
 }
 
 impl RuntimeConfig {
@@ -41,7 +56,44 @@ impl RuntimeConfig {
             tls_key,
             plain,
             data_dir,
+            session_idle_timeout_ms: env_u64(
+                &["RIG_SESSION_IDLE_TIMEOUT_MS", "KIT_SESSION_IDLE_TIMEOUT_MS"],
+                900000,
+            )?,
+            session_recycle_after_ms: env_u64(
+                &[
+                    "RIG_SESSION_RECYCLE_AFTER_MS",
+                    "KIT_SESSION_RECYCLE_AFTER_MS",
+                ],
+                82800000,
+            )?,
+            lifecycle_tick_ms: env_u64(&["RIG_LIFECYCLE_TICK_MS", "KIT_LIFECYCLE_TICK_MS"], 60000)?,
+            gc_max_concurrency: env_u64(&["RIG_GC_MAX_CONCURRENCY", "KIT_GC_MAX_CONCURRENCY"], 1)?
+                as usize,
+            gc_grace_ms: env_u64(&["RIG_GC_GRACE_MS", "KIT_GC_GRACE_MS"], 3600000)?,
+            recycle_retention_ms: env_u64(
+                &["RIG_RECYCLE_RETENTION_MS", "KIT_RECYCLE_RETENTION_MS"],
+                0,
+            )?,
         })
+    }
+
+    #[cfg(test)]
+    pub fn defaults_for_test() -> Self {
+        Self {
+            token: "t".into(),
+            port: 7443,
+            tls_cert: None,
+            tls_key: None,
+            plain: true,
+            data_dir: PathBuf::from("/tmp"),
+            session_idle_timeout_ms: 900000,
+            session_recycle_after_ms: 82800000,
+            lifecycle_tick_ms: 60000,
+            gc_max_concurrency: 1,
+            gc_grace_ms: 3600000,
+            recycle_retention_ms: 0,
+        }
     }
 
     /// TLS is mandatory unless `RIG_RUNTIME_PLAIN` is set. Returns an error
@@ -57,6 +109,22 @@ impl RuntimeConfig {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lifecycle_defaults() {
+        let cfg = RuntimeConfig::defaults_for_test();
+        assert_eq!(cfg.session_idle_timeout_ms, 900000);
+        assert_eq!(cfg.session_recycle_after_ms, 82800000);
+        assert_eq!(cfg.lifecycle_tick_ms, 60000);
+        assert_eq!(cfg.gc_max_concurrency, 1);
+        assert_eq!(cfg.gc_grace_ms, 3600000);
+        assert_eq!(cfg.recycle_retention_ms, 0);
     }
 }
 
