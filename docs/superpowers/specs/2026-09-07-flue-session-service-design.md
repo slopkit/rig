@@ -128,7 +128,7 @@ Content-Type: application/json
 }
 ```
 
-`prompt` is required. `context` is the session context object (the merged
+`prompt` is required unless the request carries `submissionId`. `context` is the session context object (the merged
 `context.json`); the service passes it to Flue as `initialData`. `conversationId`
 is the session context's `conversationId` when set, otherwise the session id.
 
@@ -142,8 +142,14 @@ on such a request.
 The service answers with a `receipt` naming the submission:
 
 ```json
-{ "submissionId": "sub_<key>", "uid": "<incarnation>" }
+{ "submissionId": "sub_ik_<32 hex>", "uid": "<incarnation>" }
 ```
+
+A submission admitted under an `idempotencyKey` gets a deterministic id: `sub_ik_`
+plus 32 hex characters derived from the agent, the instance, and the key. That
+prefix marks a caller-keyed admission, which is what lets a re-delivery adopt the
+admitted submission instead of admitting a second one. Without a key the id is
+server-minted as `sub_<ulid>`.
 
 An `Accept: application/x-ndjson` request streams `{"receipt": …}` before awaiting
 settlement, so the runtime can persist the receipt and re-attach if the connection
@@ -158,7 +164,7 @@ Response:
   "output": "<assistant text or structured summary>",
   "code": 0,
   "updates": [],
-  "receipt": { "submissionId": "sub_<key>" }
+  "receipt": { "submissionId": "sub_ik_<32 hex>" }
 }
 ```
 
