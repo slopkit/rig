@@ -339,6 +339,17 @@ impl Backend for NixBackend {
         Ok(())
     }
 
+    async fn ensure_started(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+        if record.fs.is_none() {
+            return Ok(());
+        }
+        if !session_has_processes(&record.id) && !session_has_agent_process(&record.id) {
+            self.start_runtime(record).await?;
+            record.status = SessionStatus::Running;
+        }
+        Ok(())
+    }
+
     async fn stop(&self, record: &mut SessionRecord) -> Result<(), RigError> {
         stop_session_processes(record);
         stop_session_services(record).await;
