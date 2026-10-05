@@ -464,6 +464,36 @@ impl SessionRegistry {
         Ok(true)
     }
 
+    /// One reaper pass: archive then recycle everything due at `now`.
+    pub async fn run_lifecycle_pass(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::lifecycle::LifecycleReport, RigError> {
+        let records = self.db.list()?;
+        let actions = crate::lifecycle::due_actions(
+            &records,
+            now,
+            self.lifecycle_defaults.idle_timeout_ms,
+            self.lifecycle_defaults.recycle_after_ms,
+        );
+        let mut report = crate::lifecycle::LifecycleReport::default();
+        for action in actions {
+            match action {
+                crate::lifecycle::LifecycleAction::Archive(id) => {
+                    if self.archive_session(&id, &now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).await? {
+                        report.archived += 1;
+                    }
+                }
+                crate::lifecycle::LifecycleAction::Recycle(id) => {
+                    if self.recycle_session(&id, &now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)).await? {
+                        report.recycled += 1;
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
     fn preserve_state(&self, record: &SessionRecord) -> Result<(), RigError> {
         let Some(fs) = &record.fs else {
             return Ok(());

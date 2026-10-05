@@ -79,6 +79,26 @@ async fn main() {
     let recover = registry.clone();
     tokio::spawn(async move { recover.recover().await });
 
+    let reaper = registry.clone();
+    let tick = config.lifecycle_tick_ms;
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(tick.max(1000)));
+        loop {
+            interval.tick().await;
+            match reaper.run_lifecycle_pass(chrono::Utc::now()).await {
+                Ok(report) if report.archived > 0 || report.recycled > 0 => {
+                    tracing::info!(
+                        "lifecycle pass: archived={} recycled={}",
+                        report.archived,
+                        report.recycled
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!("lifecycle pass failed: {}", err.message),
+            }
+        }
+    });
+
     let transcript_dist = std::env::var("RIG_TRANSCRIPT_DIST")
         .ok()
         .map(PathBuf::from)

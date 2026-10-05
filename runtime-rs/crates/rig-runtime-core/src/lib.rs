@@ -9,6 +9,7 @@ pub mod backends;
 pub mod bwrap;
 pub mod config;
 pub mod harness_runner;
+pub mod lifecycle;
 pub mod log;
 pub mod sandbox;
 pub mod schemas;
