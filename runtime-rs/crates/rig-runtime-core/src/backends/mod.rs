@@ -84,4 +84,10 @@ pub trait Backend: Send + Sync {
     async fn stop(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
         Ok(())
     }
+
+    /// Stop processes for archiving but leave the status for the caller to set
+    /// (unlike `stop`, which marks the session `stopped`).
+    async fn park(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
+        Ok(())
+    }
 }

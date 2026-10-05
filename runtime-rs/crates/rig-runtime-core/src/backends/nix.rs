@@ -324,10 +324,7 @@ impl Backend for NixBackend {
     }
 
     async fn resume(&self, record: &mut SessionRecord) -> Result<(), RigError> {
-        if !matches!(
-            record.status,
-            SessionStatus::Idle | SessionStatus::Suspended
-        ) {
+        if !resume_accepts(record.status) {
             return Err(RigError::new(format!(
                 "cannot resume session in status {}",
                 record.status.as_str()
@@ -361,6 +358,20 @@ impl Backend for NixBackend {
         record.status = SessionStatus::Stopped;
         Ok(())
     }
+
+    async fn park(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+        stop_session_processes(record);
+        stop_session_services(record).await;
+        stop_secret_guard_socket(&record.id);
+        Ok(())
+    }
+}
+
+fn resume_accepts(status: SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Idle | SessionStatus::Suspended | SessionStatus::Archived
+    )
 }
 
 fn workdir_kind(workdir: &WorkdirSpec) -> &'static str {
@@ -368,5 +379,16 @@ fn workdir_kind(workdir: &WorkdirSpec) -> &'static str {
         WorkdirSpec::Host { .. } => "host",
         WorkdirSpec::Clone { .. } => "clone",
         WorkdirSpec::Persistent { .. } => "persistent",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_accepts_archived() {
+        assert!(resume_accepts(SessionStatus::Archived));
+        assert!(!resume_accepts(SessionStatus::Recycled));
     }
 }
