@@ -86,12 +86,24 @@ async fn main() {
         data_dir: config.data_dir.clone(),
         transcript_dist,
     };
+    let shutdown_state = state.clone();
     let app = router(state);
 
+    let grace = shutdown_grace();
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let result = if config.plain {
         match tokio::net::TcpListener::bind(addr).await {
-            Ok(listener) => axum::serve(listener, app).await.map_err(|e| e.to_string()),
+            Ok(listener) => {
+                let state = shutdown_state.clone();
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        wait_for_signal().await;
+                        tracing::info!("shutdown signal received; draining sessions");
+                        state.registry.shutdown(grace).await;
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+            }
             Err(err) => Err(err.to_string()),
         }
     } else {
@@ -100,6 +112,8 @@ async fn main() {
             config.tls_cert.as_deref(),
             config.tls_key.as_deref(),
             app,
+            shutdown_state,
+            grace,
         )
         .await
     };
@@ -108,11 +122,48 @@ async fn main() {
     }
 }
 
+/// Drain window for session services on SIGTERM. Keep it below the k8s
+/// `terminationGracePeriodSeconds` (30s default) so the runtime exits before
+/// the SIGKILL.
+fn shutdown_grace() -> std::time::Duration {
+    let ms = std::env::var("RIG_SHUTDOWN_GRACE_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(25_000);
+    std::time::Duration::from_millis(ms)
+}
+
+async fn wait_for_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut term = match signal(SignalKind::terminate()) {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::warn!("cannot watch SIGTERM: {err}");
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 async fn serve_tls(
     addr: SocketAddr,
     cert: Option<&std::path::Path>,
     key: Option<&std::path::Path>,
     app: Router,
+    state: AppState,
+    grace: std::time::Duration,
 ) -> Result<(), String> {
     let (cert, key) = match (cert, key) {
         (Some(cert), Some(key)) => (cert, key),
@@ -121,7 +172,16 @@ async fn serve_tls(
     let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
         .await
         .map_err(|e| format!("cannot load TLS cert/key: {e}"))?;
+    let handle = axum_server::Handle::new();
+    let shutdown_handle = handle.clone();
+    tokio::spawn(async move {
+        wait_for_signal().await;
+        tracing::info!("shutdown signal received; draining sessions");
+        state.registry.shutdown(grace).await;
+        shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
+    });
     axum_server::bind_rustls(addr, tls)
+        .handle(handle)
         .serve(app.into_make_service())
         .await
         .map_err(|e| e.to_string())
@@ -400,6 +460,7 @@ async fn acp_request(
                                     &session,
                                     Some(&work),
                                     Some(on_update),
+                                    None,
                                 )
                                 .await
                                 .unwrap_or_else(|err| {
@@ -407,6 +468,7 @@ async fn acp_request(
                                         code: 1,
                                         stop_reason: "error".into(),
                                         output: err.message,
+                                        transient: true,
                                         ..Default::default()
                                     }
                                 })

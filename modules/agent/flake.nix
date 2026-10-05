@@ -187,7 +187,11 @@
                   CI_PROJECT_DIR = "/home/agent/workdir";
                 };
                 ready = { tcp = "127.0.0.1:3583"; timeoutMs = 60000; };
-                work = { kind = "http"; url = "http://127.0.0.1:3583/v1/prompt"; };
+                work = {
+                  kind = "http";
+                  url = "http://127.0.0.1:3583/v1/prompt";
+                  replay = true;
+                };
               };
             };
             agentModule = { layers, ... }: {
@@ -503,7 +507,7 @@
               jq -e '.services.flue.env.FLUE_LISTEN == "127.0.0.1:3583"' "$mat/services.json" >/dev/null
               jq -e '.services.flue.env.CI_PROJECT_DIR == "/home/agent/workdir"' "$mat/services.json" >/dev/null
               jq -e '.services.flue.env.FLUE_AGENT_MODULE == "/lib/agents/demo.ts"' "$mat/services.json" >/dev/null
-              jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt"}' "$mat/services.json" >/dev/null
+              jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt","replay":true}' "$mat/services.json" >/dev/null
               jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
               touch "$out"
             '';

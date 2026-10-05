@@ -66,6 +66,22 @@ pub struct SessionWork {
     pub context: Option<Value>,
 }
 
+/// An in-flight work service turn the runtime replays idempotently after a
+/// restart. The idempotency key makes a re-delivery an exact replay, and the
+/// service derives the same submission id from it, so `read()` re-attaches to
+/// the original submission instead of dispatching a duplicate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingTurn {
+    /// Stable idempotency key for this turn; replayed verbatim on resume.
+    pub key: String,
+    /// The exact work replayed on resume (same prompt + context).
+    pub work: SessionWork,
+    /// Opaque receipt the work service streamed early, when seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Value>,
+}
+
 /// Applied sandbox policy summary attached to a session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +127,10 @@ pub struct SessionRecord {
     pub sandbox: Option<AppliedSandbox>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fs: Option<SessionFs>,
+    /// Set while a work-service turn is in flight, so a restart can replay it
+    /// idempotently instead of losing it (or double-running it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_turn: Option<PendingTurn>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -162,4 +182,36 @@ pub struct SessionSpec {
     pub work: Option<SessionWork>,
     pub workdir: Option<WorkdirSpec>,
     pub env: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_turn_round_trips_camel_case() {
+        let record = SessionRecord {
+            id: "s1".into(),
+            pending_turn: Some(PendingTurn {
+                key: "turn-1".into(),
+                work: SessionWork {
+                    prompt: Some("hello".into()),
+                    context: Some(serde_json::json!({"conversationId": "c1"})),
+                },
+                receipt: Some(serde_json::json!({"submissionId": "sub_ik_1"})),
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["pendingTurn"]["key"], "turn-1");
+        assert_eq!(json["pendingTurn"]["work"]["prompt"], "hello");
+        assert_eq!(
+            json["pendingTurn"]["receipt"]["submissionId"],
+            "sub_ik_1"
+        );
+        let back: SessionRecord = serde_json::from_value(json).unwrap();
+        let pending = back.pending_turn.unwrap();
+        assert_eq!(pending.key, "turn-1");
+        assert_eq!(pending.work.prompt.as_deref(), Some("hello"));
+    }
 }

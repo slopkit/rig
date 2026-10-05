@@ -205,7 +205,9 @@ let
         // lib.optionalAttrs (s.ready != null) { ready = s.ready; }
         // lib.optionalAttrs (s.work != null) {
           work =
-            if s.work.kind == "http" then { kind = "http"; url = s.work.url; }
+            if s.work.kind == "http" then
+              { kind = "http"; url = s.work.url; }
+              // lib.optionalAttrs (s.work.replay or false) { replay = true; }
             else { kind = "acp"; };
         }
       )

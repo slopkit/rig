@@ -124,7 +124,7 @@ let
       ready = s.ready;
       work = if s.work == null then null else {
         inherit (s.work) kind url;
-      };
+      } // lib.optionalAttrs (s.work.replay or false) { replay = true; };
     }) l.services;
     skillLinks = l.skillLinks;
     secrets = lib.mapAttrs

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rig_core::core::error::RigError;
+use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::acp::AcpBridge;
@@ -17,7 +18,7 @@ use crate::backends::nix::NixBackend;
 use crate::backends::Backend;
 use crate::harness_runner::run_session_harness;
 use crate::log::runtime_log;
-use crate::session::{SessionRecord, SessionSpec, SessionStatus, SessionWork};
+use crate::session::{PendingTurn, SessionRecord, SessionSpec, SessionStatus, SessionWork};
 use crate::session_names::allocate_session_name;
 use crate::session_turn::enqueue_session_turn;
 use crate::store::SessionStore;
@@ -293,73 +294,62 @@ impl SessionRegistry {
         };
         let mut session = session;
         self.ensure_session_runtime(&mut session).await;
-        let bridge = self.bridge.clone();
-        let session_for_run = session.clone();
-        let work_for_run = work.clone();
-        crate::session_turn::enqueue_session_turn(
-            &session,
-            Some(&work),
-            &bridge,
-            |on_update| async move {
-                run_session_harness(&session_for_run, Some(&work_for_run), Some(on_update))
-                    .await
-                    .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
-                        code: 1,
-                        stop_reason: "error".into(),
-                        output: err.message,
-                        ..Default::default()
-                    })
-            },
-        )
-        .await
+        // Drain an orphaned in-flight turn first so the conversation keeps its
+        // admitted order and the old outcome is recorded.
+        let _ = self.resume_pending_turn(&session).await;
+        let resumable = crate::harness_runner::session_work_is_resumable(&session);
+        let key = if resumable {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            String::new()
+        };
+        if resumable {
+            session.pending_turn = Some(PendingTurn {
+                key: key.clone(),
+                work: work.clone(),
+                receipt: None,
+            });
+            let _ = self.db.upsert(&session);
+        }
+        run_and_settle(self.db.clone(), self.bridge.clone(), session, work, key).await
     }
 
     pub async fn enqueue_turn(&self, mut record: SessionRecord, work: SessionWork) {
         // Bring the service up if a redeploy/crash killed it, so the turn does
         // not POST to a dead loopback port.
         self.ensure_session_runtime(&mut record).await;
-        let bridge = self.bridge.clone();
-        let session = record.clone();
-        tokio::spawn(async move {
-            let work_for_run = work.clone();
-            let session_for_run = session.clone();
-            let started = std::time::Instant::now();
-            let result = enqueue_session_turn(
-                &session,
-                Some(&work),
-                &bridge,
-                |on_update| async move {
-                    run_session_harness(&session_for_run, Some(&work_for_run), Some(on_update))
-                        .await
-                        .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
-                            code: 1,
-                            stop_reason: "error".into(),
-                            output: err.message,
-                            ..Default::default()
-                        })
-                },
+        // Drain-and-run in the background: replaying an orphaned turn can take
+        // as long as a turn, and the trigger that delivered this work should
+        // not wait on it.
+        tokio::spawn(enqueue_with_drain(
+            self.db.clone(),
+            self.bridge.clone(),
+            record.id.clone(),
+            work,
+        ));
+    }
+
+    /// Replay a turn a restart interrupted, using its persisted idempotency
+    /// key, so the work service attaches to the original submission instead of
+    /// running a duplicate. No-op when nothing is pending.
+    pub async fn resume_pending_turn(
+        &self,
+        record: &SessionRecord,
+    ) -> Option<crate::harness_runner::HarnessRunResult> {
+        // Read the persisted record: a recovery task may have already replayed
+        // and cleared the turn since this in-memory copy was taken.
+        let fresh = self.db.get(&record.id).ok().flatten()?;
+        let pending = fresh.pending_turn.clone()?;
+        Some(
+            run_and_settle(
+                self.db.clone(),
+                self.bridge.clone(),
+                fresh,
+                pending.work,
+                pending.key,
             )
-            .await;
-            let duration_ms = started.elapsed().as_millis() as i64;
-            crate::analytics::record_turn(
-                &session,
-                crate::analytics::TurnStats {
-                    prompt_count: work.prompt.is_some() as i64,
-                    response_count: (!result.output.is_empty() || result.updates.is_some()) as i64,
-                    prompt_to_first_response_duration_ms: duration_ms.max(1),
-                    response_duration_ms: duration_ms.max(1),
-                    result: if result.stop_reason == "error" {
-                        rig_core::analytics::event::AnalyticsResult::Failure
-                    } else {
-                        rig_core::analytics::event::AnalyticsResult::Success
-                    },
-                },
-            );
-            runtime_log(format!(
-                "session {} turn done stop={} code={}",
-                session.id, result.stop_reason, result.code
-            ));
-        });
+            .await,
+        )
     }
 
     pub async fn suspend(&self, id_or_name: &str) -> Result<SessionRecord, RigError> {
@@ -476,7 +466,166 @@ impl SessionRegistry {
                 ));
             } else {
                 let _ = self.db.upsert(&running);
+                // A redeploy that killed the runtime mid-turn left the turn
+                // pending. Replay it idempotently once the service is back so
+                // the work service attaches instead of losing the turn.
+                if let Some(pending) = running.pending_turn.clone() {
+                    tokio::spawn(run_and_settle(
+                        self.db.clone(),
+                        self.bridge.clone(),
+                        running,
+                        pending.work,
+                        pending.key,
+                    ));
+                }
             }
+        }
+    }
+
+    /// Graceful shutdown: SIGTERM every session's services and MCP servers,
+    /// give them up to `grace` to exit (a Flue service drains its accepted work
+    /// at the turn boundary), then SIGKILL whatever is left.
+    pub async fn shutdown(&self, grace: std::time::Duration) {
+        let sessions = self.db.list().unwrap_or_default();
+        let mut pids: Vec<u32> = crate::session_services::tracked_pids();
+        pids.extend(crate::session_processes::tracked_pids());
+        for session in sessions.iter().filter(|s| s.status.is_live()) {
+            crate::session_processes::stop_session_processes(session);
+            crate::session_services::stop_session_services(session).await;
+        }
+        let deadline = std::time::Instant::now() + grace;
+        loop {
+            pids.retain(|pid| crate::session_processes::pid_alive(*pid));
+            if pids.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        for pid in pids {
+            runtime_log(format!("shutdown: SIGKILL session pid {pid}"));
+            crate::session_processes::sigkill(pid);
+        }
+    }
+}
+
+/// Drain an orphaned pending turn, then persist and run `work` as the new
+/// pending turn. Re-reads the session from the store so it sees the latest
+/// pending state even when the caller passed a stale copy.
+async fn enqueue_with_drain(
+    db: SessionStore,
+    bridge: AcpBridge,
+    session_id: String,
+    work: SessionWork,
+) {
+    if let Ok(Some(fresh)) = db.get(&session_id) {
+        if let Some(pending) = fresh.pending_turn.clone() {
+            run_and_settle(db.clone(), bridge.clone(), fresh, pending.work, pending.key).await;
+        }
+    }
+    let Ok(Some(mut fresh)) = db.get(&session_id) else {
+        return;
+    };
+    // Only an HTTP work service can replay idempotently; ACP has no resume, so
+    // its turn carries no key and is never persisted as pending.
+    let resumable = crate::harness_runner::session_work_is_resumable(&fresh);
+    let key = if resumable {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        String::new()
+    };
+    if resumable {
+        fresh.pending_turn = Some(PendingTurn {
+            key: key.clone(),
+            work: work.clone(),
+            receipt: None,
+        });
+        let _ = db.upsert(&fresh);
+    }
+    run_and_settle(db, bridge, fresh, work, key).await;
+}
+
+/// Run one work-service turn through the per-session FIFO, stream updates into
+/// the ACP bridge, then settle: record analytics and clear the persisted
+/// pending turn — unless the harness was interrupted, in which case it stays
+/// pending for a replay on the next work delivery or restart.
+async fn run_and_settle(
+    db: SessionStore,
+    bridge: AcpBridge,
+    session: SessionRecord,
+    work: SessionWork,
+    key: String,
+) -> crate::harness_runner::HarnessRunResult {
+    let started = std::time::Instant::now();
+    let session_for_run = session.clone();
+    let work_for_run = work.clone();
+    let key_for_run = key.clone();
+    let result = enqueue_session_turn(
+        &session,
+        Some(&work),
+        &bridge,
+        |on_update| async move {
+            let turn_key = if key_for_run.is_empty() {
+                None
+            } else {
+                Some(key_for_run.as_str())
+            };
+            run_session_harness(
+                &session_for_run,
+                Some(&work_for_run),
+                Some(on_update),
+                turn_key,
+            )
+            .await
+            .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
+                code: 1,
+                stop_reason: "error".into(),
+                output: err.message,
+                transient: true,
+                ..Default::default()
+            })
+        },
+    )
+    .await;
+    if let Some(receipt) = result.receipt.clone() {
+        update_pending_receipt(&db, &session.id, receipt);
+    }
+    if !key.is_empty() && !result.transient {
+        clear_pending_turn(&db, &session.id);
+    }
+    let duration_ms = started.elapsed().as_millis() as i64;
+    crate::analytics::record_turn(
+        &session,
+        crate::analytics::TurnStats {
+            prompt_count: work.prompt.is_some() as i64,
+            response_count: (!result.output.is_empty() || result.updates.is_some()) as i64,
+            prompt_to_first_response_duration_ms: duration_ms.max(1),
+            response_duration_ms: duration_ms.max(1),
+            result: if result.stop_reason == "error" {
+                rig_core::analytics::event::AnalyticsResult::Failure
+            } else {
+                rig_core::analytics::event::AnalyticsResult::Success
+            },
+        },
+    );
+    runtime_log(format!(
+        "session {} turn done stop={} code={} transient={}",
+        session.id, result.stop_reason, result.code, result.transient
+    ));
+    result
+}
+
+fn clear_pending_turn(db: &SessionStore, id: &str) {
+    if let Ok(Some(mut record)) = db.get(id) {
+        record.pending_turn = None;
+        let _ = db.upsert(&record);
+    }
+}
+
+fn update_pending_receipt(db: &SessionStore, id: &str, receipt: Value) {
+    if let Ok(Some(mut record)) = db.get(id) {
+        if let Some(pending) = record.pending_turn.as_mut() {
+            pending.receipt = Some(receipt);
+            let _ = db.upsert(&record);
         }
     }
 }

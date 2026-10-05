@@ -26,7 +26,14 @@ use crate::session_logs::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ServiceWork {
-    Http { url: String },
+    Http {
+        url: String,
+        /// The service accepts a caller `idempotencyKey` and re-attaches to an
+        /// already-admitted submission (`read`), so the runtime may persist and
+        /// replay an interrupted turn. Absent in older images: no replay.
+        #[serde(default)]
+        replay: bool,
+    },
     Acp,
 }
 
@@ -58,6 +65,16 @@ pub struct ServicesFile {
 fn pids() -> &'static Mutex<HashMap<String, HashSet<u32>>> {
     static PIDS: OnceLock<Mutex<HashMap<String, HashSet<u32>>>> = OnceLock::new();
     PIDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Every tracked service pid across sessions, for a graceful shutdown drain.
+pub fn tracked_pids() -> Vec<u32> {
+    pids()
+        .lock()
+        .expect("service pids")
+        .values()
+        .flat_map(|set| set.iter().copied())
+        .collect()
 }
 
 fn stdins() -> &'static Mutex<HashMap<String, Arc<AsyncMutex<ChildStdin>>>> {
@@ -140,7 +157,7 @@ pub fn service_address(service: &SessionService) -> Option<String> {
     if let Some(ready) = &service.ready {
         return Some(ready.tcp.clone());
     }
-    if let Some(ServiceWork::Http { url }) = &service.work {
+    if let Some(ServiceWork::Http { url, .. }) = &service.work {
         if let Ok(parsed) = url::Url::parse(url) {
             let port = parsed.port().map(|p| p.to_string()).unwrap_or_else(|| {
                 (if parsed.scheme() == "https" {
@@ -194,9 +211,10 @@ pub fn rebind_service(service: &SessionService, port: u16) -> SessionService {
             timeout_ms: ready.timeout_ms,
         });
     }
-    if let Some(ServiceWork::Http { url }) = &service.work {
+    if let Some(ServiceWork::Http { url, replay }) = &service.work {
         out.work = Some(ServiceWork::Http {
             url: with_port(url, port),
+            replay: *replay,
         });
     }
     out
@@ -532,5 +550,53 @@ pub async fn stop_session_services(session: &SessionRecord) {
 fn stop_pids(pids: &[u32]) {
     for pid in pids {
         crate::session_processes::terminate(*pid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_work_replay_defaults_false_and_parses_true() {
+        let old: SessionService =
+            serde_json::from_value(serde_json::json!({
+                "command": ["serve"],
+                "work": {"kind": "http", "url": "http://127.0.0.1:3583/v1/prompt"}
+            }))
+            .unwrap();
+        assert!(matches!(
+            old.work,
+            Some(ServiceWork::Http { replay: false, .. })
+        ));
+
+        let new: SessionService =
+            serde_json::from_value(serde_json::json!({
+                "command": ["serve"],
+                "work": {"kind": "http", "url": "http://127.0.0.1:3583/v1/prompt", "replay": true}
+            }))
+            .unwrap();
+        assert!(matches!(
+            new.work,
+            Some(ServiceWork::Http { replay: true, .. })
+        ));
+    }
+
+    #[test]
+    fn rebind_preserves_replay() {
+        let service: SessionService =
+            serde_json::from_value(serde_json::json!({
+                "command": ["serve"],
+                "work": {"kind": "http", "url": "http://127.0.0.1:3583/v1/prompt", "replay": true}
+            }))
+            .unwrap();
+        let rebound = rebind_service(&service, 4000);
+        match rebound.work {
+            Some(ServiceWork::Http { url, replay }) => {
+                assert!(replay);
+                assert!(url.contains(":4000"));
+            }
+            other => panic!("expected http work, got {other:?}"),
+        }
     }
 }

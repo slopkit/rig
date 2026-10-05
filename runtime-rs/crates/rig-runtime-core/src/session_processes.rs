@@ -162,3 +162,41 @@ pub(crate) fn terminate(pid: u32) {
         let _ = pid;
     }
 }
+
+/// Every tracked MCP pid across sessions, for a graceful shutdown drain.
+pub fn tracked_pids() -> Vec<u32> {
+    pids()
+        .lock()
+        .expect("session pids")
+        .values()
+        .flat_map(|set| set.iter().copied())
+        .collect()
+}
+
+/// Whether a pid still exists. `EPERM` means it exists but is not ours.
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    unsafe {
+        if libc::kill(pid as libc::pid_t, 0) == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// SIGKILL, for pids that ignored the SIGTERM drain.
+pub(crate) fn sigkill(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}

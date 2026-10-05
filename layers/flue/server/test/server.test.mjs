@@ -106,6 +106,35 @@ test("serves healthz and answers prompts with the work protocol", async (t) => {
 
   const missing = await fetch(`http://${listen}/nope`);
   assert.equal(missing.status, 404);
+
+  // Stable idempotency key => the same durable submission, so a runtime
+  // re-delivery after a restart replays instead of running a duplicate.
+  const first = await prompt({
+    conversationId: "smoke-key",
+    prompt: "ping",
+    idempotencyKey: "turn-1",
+  });
+  assert.ok(first.body.receipt?.submissionId, "response carries a receipt");
+  const replay = await prompt({
+    conversationId: "smoke-key",
+    prompt: "ping",
+    idempotencyKey: "turn-1",
+  });
+  assert.equal(replay.body.receipt.submissionId, first.body.receipt.submissionId);
+
+  const other = await prompt({
+    conversationId: "smoke-key",
+    prompt: "ping",
+    idempotencyKey: "turn-2",
+  });
+  assert.notEqual(other.body.receipt.submissionId, first.body.receipt.submissionId);
+
+  // Attach by submission id, with no prompt, re-reads the same submission.
+  const attached = await prompt({
+    conversationId: "smoke-key",
+    submissionId: first.body.receipt.submissionId,
+  });
+  assert.equal(attached.body.receipt.submissionId, first.body.receipt.submissionId);
 });
 
 async function prompt(payload) {

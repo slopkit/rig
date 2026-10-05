@@ -75,6 +75,9 @@ in
       work = {
         kind = "http";
         url = "http://127.0.0.1:3583/v1/prompt";
+        # New flue-agent-server accepts `idempotencyKey` and re-attaches to an
+        # admitted submission, so the runtime can replay an interrupted turn.
+        replay = true;
       };
     };
 

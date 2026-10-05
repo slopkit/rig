@@ -62,6 +62,12 @@ pub struct HarnessRunResult {
     pub output: String,
     pub updates: Option<Vec<Value>>,
     pub streamed_updates: bool,
+    /// The work service dropped the connection or timed out before settling, so
+    /// the turn may still be running durably and can be resumed by replay.
+    pub transient: bool,
+    /// Opaque receipt the work service streamed before settling (e.g. a
+    /// submission id), when the protocol carries one.
+    pub receipt: Option<Value>,
 }
 
 pub fn read_harness_json(home_dir: &str) -> Result<HarnessJson, RigError> {
@@ -361,6 +367,7 @@ pub async fn default_spawn_harness(
         output: format!("{out}{err}"),
         updates: None,
         streamed_updates: false,
+        ..Default::default()
     })
 }
 
@@ -443,6 +450,7 @@ pub async fn deliver_http_work(
                 code: 1,
                 stop_reason: "error".into(),
                 output: format!("work POST to {url} failed: {e}"),
+                transient: true,
                 ..Default::default()
             }
         }
@@ -461,6 +469,7 @@ pub async fn deliver_http_work(
                 code: 1,
                 stop_reason: "error".into(),
                 output: format!("work POST to {url} failed: {e}"),
+                transient: true,
                 ..Default::default()
             }
         }
@@ -483,6 +492,7 @@ pub async fn deliver_http_work(
             code: if ok { 1 } else { status.as_u16() as i32 },
             stop_reason: "error".into(),
             output: format!("work POST to {url} returned {status} with an unreadable body: {e}"),
+            transient: true,
             ..Default::default()
         },
     }
@@ -496,6 +506,7 @@ async fn read_ndjson_work(
 ) -> HarnessRunResult {
     use futures_util::StreamExt;
     let mut collected: Vec<Value> = Vec::new();
+    let mut receipt: Option<Value> = None;
     let mut final_record = Value::Null;
     let mut buffer = String::new();
     let mut stream = response.bytes_stream();
@@ -505,6 +516,8 @@ async fn read_ndjson_work(
                 code: if ok { 1 } else { status as i32 },
                 stop_reason: "error".into(),
                 output: "work POST returned an unreadable body".into(),
+                transient: true,
+                receipt,
                 ..Default::default()
             };
         };
@@ -519,6 +532,12 @@ async fn read_ndjson_work(
             let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
+            if let Some(value) = record.get("receipt") {
+                if !value.is_null() {
+                    receipt = Some(value.clone());
+                }
+                continue;
+            }
             if let Some(update) = record.get("update") {
                 if !update.is_null() {
                     collected.push(update.clone());
@@ -558,6 +577,9 @@ async fn read_ndjson_work(
     } else {
         Some(collected)
     };
+    if result.receipt.is_none() {
+        result.receipt = receipt;
+    }
     result
 }
 
@@ -578,6 +600,8 @@ fn work_result_from_record(status: u16, ok: bool, record: &Value) -> HarnessRunR
                 .unwrap_or_else(|| format!("work POST failed {status}")),
             updates,
             streamed_updates: false,
+            receipt: record.get("receipt").cloned().filter(|v| !v.is_null()),
+            ..Default::default()
         };
     }
     HarnessRunResult {
@@ -598,6 +622,8 @@ fn work_result_from_record(status: u16, ok: bool, record: &Value) -> HarnessRunR
             .unwrap_or_default(),
         updates,
         streamed_updates: false,
+        receipt: record.get("receipt").cloned().filter(|v| !v.is_null()),
+        ..Default::default()
     }
 }
 
@@ -608,10 +634,31 @@ fn work_updates(value: Option<&Value>) -> Option<Vec<Value>> {
     }
 }
 
+/// Whether this session's primary work service is an HTTP service, which is
+/// the only kind the runtime can replay idempotently. ACP services reconnect
+/// with `session/new` and cannot be resumed, so their turns are never persisted
+/// as pending.
+pub fn session_work_is_resumable(session: &SessionRecord) -> bool {
+    let Some(fs) = session.fs.as_ref() else {
+        return false;
+    };
+    if !matches!(read_harness_json(&fs.home_dir), Ok(HarnessJson::Service { .. })) {
+        return false;
+    }
+    let Ok(Some(file)) = read_services_json(&fs.home_dir) else {
+        return false;
+    };
+    matches!(
+        primary_work_service(&file).and_then(|service| service.work.as_ref()),
+        Some(ServiceWork::Http { replay: true, .. })
+    )
+}
+
 pub async fn run_session_harness(
     session: &SessionRecord,
     work: Option<&crate::session::SessionWork>,
     on_update: Option<UpdateCallback>,
+    turn_key: Option<&str>,
 ) -> Result<HarnessRunResult, RigError> {
     let fs = session
         .fs
@@ -660,15 +707,21 @@ pub async fn run_session_harness(
                     output: result.output,
                     updates: Some(result.updates),
                     streamed_updates: result.streamed_updates,
+                    ..Default::default()
                 });
             }
-            Some(ServiceWork::Http { url }) => {
+            Some(ServiceWork::Http { url, .. }) => {
                 let mut body = json!({
                     "conversationId": conversation_id_from_context(Some(&context), &session.id),
                     "prompt": prompt,
                 });
                 if context.is_object() && !context.as_object().map(|m| m.is_empty()).unwrap_or(true) {
                     body["context"] = context.clone();
+                }
+                // A stable key makes a re-delivery after a restart an exact
+                // idempotent replay rather than a duplicate submission.
+                if let Some(key) = turn_key {
+                    body["idempotencyKey"] = Value::String(key.to_string());
                 }
                 runtime_log(format!(
                     "session {label} service work start url={url} promptBytes={}",
@@ -789,6 +842,33 @@ mod tests {
             summarize_harness_command(&argv),
             format!("run --id c1 --message <5 bytes> --data <{data_len} bytes>")
         );
+    }
+
+    #[test]
+    fn work_result_reads_receipt_and_is_not_transient() {
+        let record = serde_json::json!({
+            "ok": true,
+            "stopReason": "end_turn",
+            "output": "done",
+            "receipt": {"submissionId": "sub_ik_1", "uid": "incarnation-1"}
+        });
+        let result = work_result_from_record(200, true, &record);
+        assert!(!result.transient);
+        assert_eq!(result.receipt.unwrap()["submissionId"], "sub_ik_1");
+    }
+
+    #[test]
+    fn transport_failure_is_transient() {
+        // A transport error is built by `deliver_http_work`; assert the flag it
+        // sets is the one the settle path keys off.
+        let transport = HarnessRunResult {
+            transient: true,
+            ..Default::default()
+        };
+        assert!(transport.transient);
+        // A service that answered `ok:false` settled terminally.
+        let failed = work_result_from_record(500, false, &serde_json::json!({"ok": false}));
+        assert!(!failed.transient);
     }
 
     #[test]

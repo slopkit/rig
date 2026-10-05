@@ -78,9 +78,9 @@ async function handle(request, response) {
     return;
   }
   const body = await readJson(request);
-  // Event-only work carries `context` with an empty prompt, so only the type
-  // is checked here.
-  if (typeof body.prompt !== "string") {
+  // Event-only work carries `context` with an empty prompt, so only the type is
+  // checked here. An attach request (`submissionId`) replays no prompt.
+  if (!body.submissionId && typeof body.prompt !== "string") {
     throw new Error("prompt must be a string");
   }
   const agent = init(agents[0], {
@@ -88,14 +88,30 @@ async function handle(request, response) {
   });
   const chunks = [];
   const stream = requestAcceptsNdjson(request);
+  let receipt;
   try {
     if (stream) {
       startNdjson(response, 200);
     }
-    const receipt = await agent.dispatch({
-      message: body.prompt,
-      ...(body.context === undefined ? {} : { initialData: body.context }),
-    });
+    // `submissionId` re-attaches to an already-admitted submission; otherwise
+    // admit one. A stable `idempotencyKey` makes a runtime re-delivery after a
+    // restart an exact replay rather than a duplicate submission, so `read`
+    // attaches to the work that was already accepted.
+    receipt = body.submissionId
+      ? {
+          submissionId: body.submissionId,
+          ...(body.uid ? { uid: body.uid } : {}),
+        }
+      : await agent.dispatch({
+          message: body.prompt,
+          ...(body.context === undefined ? {} : { initialData: body.context }),
+          ...(body.idempotencyKey ? { idempotencyKey: body.idempotencyKey } : {}),
+        });
+    // Stream the receipt before awaiting settlement so the runtime can persist
+    // it and re-attach if the connection drops.
+    if (stream) {
+      writeNdjson(response, { receipt });
+    }
     const reply = await agent.read(receipt, {
       onEvent(chunk) {
         chunks.push(chunk);
@@ -109,6 +125,7 @@ async function handle(request, response) {
       stopReason: "end_turn",
       output: reply.text,
       code: 0,
+      ...(receipt ? { receipt } : {}),
     };
     if (stream) {
       writeNdjson(response, result);
@@ -127,6 +144,7 @@ async function handle(request, response) {
       stopReason: "error",
       output,
       code: 1,
+      ...(receipt ? { receipt } : {}),
     };
     if (stream && response.headersSent) {
       writeNdjson(response, result);
