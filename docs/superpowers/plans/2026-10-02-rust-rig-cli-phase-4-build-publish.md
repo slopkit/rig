@@ -24,7 +24,7 @@
   - `flakeInstallable(root, attr, system)`: native → `.#<attr>`; cross → `.#cross.<system>.<attr>`.
 - **S3 object keys:** `${bucketPrefix}/cache/...`; `objectPrefix = <bucketPrefix/>agents|layers/<name>@<tag>`; card objects `${prefix}/card.json`, `${prefix}`, `${prefix}/avatar.{png,svg}`, `${prefix}/flake.tar.gz`; repo `${bucketPrefix}/catalog.json`, `${bucketPrefix}/index.html`.
 - **`loadCatalog` must fetch anonymous HTTPS `catalog.json` before S3.**
-- **Tag mirroring:** publishing a non-`latest` tag mirrors card/html/avatar/flake to `@latest`.
+- **~~Tag mirroring~~ — superseded:** this plan originally mirrored a non-`latest` tag to `@latest`. The shipped contract is the reverse — a requested tag is authoritative, no publish implies `@latest`, and `--tag latest` moves the moving tag. The `@latest` mirroring in Tasks 4 and 6 (`retarget_card`, `write_card_objects`, `--all` "at `@latest`") is historical. See [`AGENTS.md`](../../../AGENTS.md#registry-addressing) and the [Rust rig CLI spec](../specs/2026-10-02-rust-rig-cli-design.md).
 - **Restore on failure:** `rig layer add` restores `flake.nix`/`flake.lock` if `nix flake update` fails.
 - **No S3 SDK**: implement SigV4 with `hmac`/`sha2` and `reqwest`; every write sets `acl: public-read` and the TS content type.
 - `#![allow(dead_code)]` stays. This plan continues on branch `rig-rust-rewrite` (Phase 2 complete at `d8394fb`).
