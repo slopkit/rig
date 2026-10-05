@@ -51,6 +51,8 @@ Write the row on every settled mutation: `beginCreate`, create success/fail, sta
 
 On load, columns win for `id`, `name`, `agent`, `backend`, `status`, `created_at`, `error`, `work_json`, and `turn_state`. `record_json` supplies the rest (`fs`, sandbox, urls, avatar, workdir).
 
+*The Rust runtime writes `turn_state` as `idle` on every upsert and never reads `work_json`; both columns stay so a `rigdb.sqlite` written by the TypeScript runtime still opens. Replay state lives in `record_json` as `pendingTurn` (see Replay).*
+
 Delete removes the row after stop.
 
 If the file cannot be opened, refuse to listen.
@@ -100,17 +102,21 @@ Start is serialized per session with work delivery. `SessionRegistry` keeps a ru
 
 ## Replay
 
-`turn_state` is `in_flight` while a turn has been accepted and has not finished, including create’s initial `work.prompt` (set when the session becomes `running`, before enqueue). `enqueueSessionTurn` sets `in_flight` at start and `idle` when the turn finishes.
+*The TypeScript runtime set `turn_state` to `in_flight` while a turn had been accepted and not finished, including create's initial `work.prompt` (set when the session became `running`, before enqueue), and boot re-enqueued `work_json` only then. The Rust runtime does not read either column; HTTP work replay below replaces that mechanism.*
 
-Boot re-enqueues `work_json` only when `turn_state` is `in_flight`. Do not replay a completed Slack/ACP prompt.
+Only an HTTP work turn the service opts into is replayable. `work.replay = true` in `services.json` means the service accepts a caller `idempotencyKey` and re-attaches to an already-admitted submission. The `flue` layer sets it; `modules/agent/service.nix` defaults it false and materialize omits the field when false, so a new runtime running an older agent image keeps the no-replay behavior: no key, no `pendingTurn`, no replay.
 
-Replay resumes the pending prompt, not the harness conversation. The ACP work client connects with `initialize` + `session/new`, so a replayed turn runs in a new harness session and the previous history is gone. The runtime answers `session/load` only for clients that attach to a rig session (root `AGENTS.md`, Layer processes).
+Before delivering such a turn, the runtime writes `pendingTurn` (`key`, `work`, optional `receipt`) to the session record, sends the key as `idempotencyKey`, and stores the receipt the service streams early. `run_and_settle` clears `pendingTurn` when the turn settles and keeps it when the transport dropped or timed out (`transient`), because the service may still be running the work. `resume_pending_turn` replays it from boot recovery and before the next work delivery for that session, with the same key. Flue derives the same submission id from the key, so its `read()` attaches to the admitted submission instead of admitting a duplicate. A redeploy mid-turn therefore costs a re-attach, not a second run.
 
-Replay is one attempt. On error, finish the turn (`turn_state=idle`) and leave the session `running` if services are up. If the process dies mid-replay, `in_flight` stays and the next boot tries again.
+Replay resumes the pending prompt, not the harness conversation. The ACP work client connects with `initialize` + `session/new`, so a replayed turn runs in a new harness session and the previous history is gone. The runtime answers `session/load` only for clients that attach to a rig session (root `AGENTS.md`, Layer processes). ACP work is never persisted as pending: with no `session/load` a replay would run the prompt again.
+
+Replay is one attempt. A settled turn clears `pendingTurn` and leaves the session `running` if services are up, including a turn the service answered `ok: false`. A turn that dies with the process keeps its `pendingTurn`, and the next boot or work delivery tries again.
 
 ## Shutdown
 
-Do not `stop()` live sessions on SIGTERM. That would persist them as `stopped` and they would not come back. Writes are already sync; exit. The next process resumes from SQLite.
+Do not `stop()` live sessions on SIGTERM. That would persist them as `stopped` and they would not come back. Writes are already sync; exit. The next process resumes from SQLite and replays a `pendingTurn`.
+
+SIGTERM/SIGINT does drain processes. The runtime SIGTERMs every tracked session service and MCP server, waits `RIG_SHUTDOWN_GRACE_MS` (default `25000`; keep it under the k8s `terminationGracePeriodSeconds`) for them to exit, then SIGKILLs what is left. A Flue service finishes its accepted work at the turn boundary, so a rollout lands between turns instead of killing one. Status is untouched, so the sessions come back as they were.
 
 ## Errors
 

@@ -122,13 +122,32 @@ Content-Type: application/json
 {
   "conversationId": "<session id or caller id>",
   "prompt": "<prompt text>",
-  "context": { }
+  "context": { },
+  "idempotencyKey": "<runtime turn key>",
+  "submissionId": "<attach to this submission>"
 }
 ```
 
 `prompt` is required. `context` is the session context object (the merged
 `context.json`); the service passes it to Flue as `initialData`. `conversationId`
 is the session context's `conversationId` when set, otherwise the session id.
+
+`idempotencyKey` is optional and comes from the runtime: one key per turn, reused
+verbatim when the runtime replays the turn after a restart. Flue admits the work
+under that key, so a second POST with the same key attaches to the admitted
+submission instead of admitting a duplicate. `submissionId` is the other half of
+that: it attaches to a submission already admitted, and `prompt` is not required
+on such a request.
+
+The service answers with a `receipt` naming the submission:
+
+```json
+{ "submissionId": "sub_<key>", "uid": "<incarnation>" }
+```
+
+An `Accept: application/x-ndjson` request streams `{"receipt": …}` before awaiting
+settlement, so the runtime can persist the receipt and re-attach if the connection
+drops; the final record carries `receipt` too, as does a plain JSON response.
 
 Response:
 
@@ -138,12 +157,16 @@ Response:
   "stopReason": "end_turn",
   "output": "<assistant text or structured summary>",
   "code": 0,
-  "updates": []
+  "updates": [],
+  "receipt": { "submissionId": "sub_<key>" }
 }
 ```
 
 On failure: non-2xx or `{ ok: false, code, output }` → ACP/runtime maps to
-`stopReason: "error"`.
+`stopReason: "error"`, and the runtime settles the turn (it does not replay a
+service that answered). A dropped connection or timeout reads as transient
+instead, so the runtime keeps the pending turn and replays it with the same
+`idempotencyKey`.
 
 **Why not unix socket in v1:** HTTP is enough for loopback, easier readiness
 probes and curl debugging inside `rig shell`. Socket can be added later as
