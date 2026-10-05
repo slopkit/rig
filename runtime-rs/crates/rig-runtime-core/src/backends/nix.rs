@@ -294,7 +294,9 @@ impl Backend for NixBackend {
             "nix".to_string(),
             chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         );
-        record.status = SessionStatus::Running;
+        // Processes are up but no turn is in flight: warm, so `idle` until work
+        // arrives (the turn brackets `running` … `idle` itself).
+        record.status = SessionStatus::Idle;
         record.work = spec.work.clone();
         record.env = spec.env.clone();
         record.workdir = Some(workdir);
@@ -335,7 +337,8 @@ impl Backend for NixBackend {
             stop_session_services(record).await;
             self.start_runtime(record).await?;
         }
-        record.status = SessionStatus::Running;
+        // Resumed warm but idle: the next turn brackets `running` … `idle`.
+        record.status = SessionStatus::Idle;
         Ok(())
     }
 

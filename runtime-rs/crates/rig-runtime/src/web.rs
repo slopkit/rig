@@ -830,7 +830,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
       <img class="avatar avatar-sm" src="{avatar}" alt="" />
       <p class="session-id">{name}</p>
       <p class="session-meta">
-        <span class="{chip}">{status}</span>
+        <span id="session-status-chip" class="{chip}">{status}</span>
         <span>id {id}</span>
         <span>uptime {uptime}</span>
         <span class="image-ref">{image_html}</span>
@@ -877,7 +877,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         transcript_href = esc(&transcript_href),
         auth_hint = esc(auth_hint),
         settings = settings_panel(token_state),
-        scripts = page_scripts(&process_script(view)),
+        scripts = page_scripts(&process_script(view, valid)),
         chat = chat_script(view, valid),
     )
 }
@@ -924,12 +924,15 @@ fn start_agent_script() -> String {
     START_AGENT_SCRIPT.to_string()
 }
 
-fn process_script(view: &SessionDetailView) -> String {
+fn process_script(view: &SessionDetailView, valid: bool) -> String {
     let ws = serde_json::to_string(&view.logs_ws_path).unwrap_or_else(|_| "\"\"".into());
+    let session_id = serde_json::to_string(&view.id).unwrap_or_else(|_| "\"\"".into());
     let categories = serde_json::to_string(&LOG_CATEGORIES).unwrap_or_else(|_| "[]".into());
     PROCESS_SCRIPT
         .replace("__CATEGORIES__", &categories)
         .replace("__LOGS_WS__", &ws)
+        .replace("__SESSION_ID__", &session_id)
+        .replace("__VALID__", if valid { "true" } else { "false" })
         .replace("__HB__", &LOGS_WS_HEARTBEAT_MS.to_string())
         .replace("__STALE__", &LOGS_WS_STALE_MS.to_string())
         .replace("__RECONNECT__", &LOGS_WS_RECONNECT_MS.to_string())
@@ -1287,6 +1290,25 @@ const PROCESS_SCRIPT: &str = r##"
           appendProcess(msg);
         }
       };
+    }
+    const statusChip = document.getElementById("session-status-chip");
+    const sessionId = __SESSION_ID__;
+    if (__VALID__ && statusChip && sessionId) {
+      const paintStatus = (status) => {
+        if (!status) return;
+        statusChip.textContent = status;
+        statusChip.classList.toggle("chip-creating", status === "creating");
+      };
+      const pollStatus = async () => {
+        try {
+          const res = await fetch("/v1/sessions/" + encodeURIComponent(sessionId), { headers: { Accept: "application/json" } });
+          if (!res.ok) return;
+          const data = await res.json();
+          paintStatus(data && data.status);
+        } catch {}
+      };
+      pollStatus();
+      setInterval(pollStatus, 5000);
     }
     connect();
 "##;

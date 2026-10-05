@@ -559,17 +559,24 @@ async fn run_and_settle(
     let session_for_run = session.clone();
     let work_for_run = work.clone();
     let key_for_run = key.clone();
+    let status_db = db.clone();
     let result = enqueue_session_turn(
         &session,
         Some(&work),
         &bridge,
         |on_update| async move {
+            // Flip to `running` only once the FIFO admits this turn, and back to
+            // `idle` when it finishes, so the web/API status reflects whether
+            // the agent is actually working. Doing this inside the queued work
+            // avoids a queued turn marking an idle session running while an
+            // earlier turn is the one still executing.
+            set_live_status(&status_db, &session_for_run.id, SessionStatus::Running);
             let turn_key = if key_for_run.is_empty() {
                 None
             } else {
                 Some(key_for_run.as_str())
             };
-            run_session_harness(
+            let result = run_session_harness(
                 &session_for_run,
                 Some(&work_for_run),
                 Some(on_update),
@@ -582,7 +589,9 @@ async fn run_and_settle(
                 output: err.message,
                 transient: true,
                 ..Default::default()
-            })
+            });
+            set_live_status(&status_db, &session_for_run.id, SessionStatus::Idle);
+            result
         },
     )
     .await;
@@ -614,6 +623,22 @@ async fn run_and_settle(
     result
 }
 
+/// Update a live session's status, ignoring sessions that have since left a
+/// live state (stopped, failed, suspended) so a settling turn never resurrects
+/// a session a client stopped.
+fn set_live_status(db: &SessionStore, id: &str, status: SessionStatus) {
+    if let Ok(Some(mut record)) = db.get(id) {
+        let live = matches!(
+            record.status,
+            SessionStatus::Creating | SessionStatus::Running | SessionStatus::Idle
+        );
+        if live && record.status != status {
+            record.status = status;
+            let _ = db.upsert(&record);
+        }
+    }
+}
+
 fn clear_pending_turn(db: &SessionStore, id: &str) {
     if let Ok(Some(mut record)) = db.get(id) {
         record.pending_turn = None;
@@ -640,4 +665,43 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         workdir: record.workdir.clone(),
         env: record.env.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, SessionStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let mut record =
+            SessionRecord::new("s1".into(), None, "a".into(), "nix".into(), "t".into());
+        record.status = SessionStatus::Idle;
+        store.upsert(&record).unwrap();
+        (dir, store)
+    }
+
+    fn status(store: &SessionStore) -> SessionStatus {
+        store.get("s1").unwrap().unwrap().status
+    }
+
+    #[test]
+    fn set_live_status_brackets_a_turn() {
+        let (_dir, store) = store();
+        set_live_status(&store, "s1", SessionStatus::Running);
+        assert_eq!(status(&store), SessionStatus::Running);
+        set_live_status(&store, "s1", SessionStatus::Idle);
+        assert_eq!(status(&store), SessionStatus::Idle);
+    }
+
+    #[test]
+    fn set_live_status_does_not_resurrect_terminal_sessions() {
+        let (_dir, store) = store();
+        if let Some(mut record) = store.get("s1").unwrap() {
+            record.status = SessionStatus::Stopped;
+            store.upsert(&record).unwrap();
+        }
+        set_live_status(&store, "s1", SessionStatus::Running);
+        assert_eq!(status(&store), SessionStatus::Stopped);
+    }
 }
