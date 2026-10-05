@@ -1467,7 +1467,7 @@ fn publish_layer_image(
         )
         .collect();
     let mut card: Option<ArtifactCard> = None;
-    for (_index, tag) in tags.iter().enumerate() {
+    for tag in tags.iter() {
         let tag_ref = ImageRef {
             tag: tag.clone(),
             ..reference.clone()
@@ -1666,7 +1666,7 @@ fn publish_image_with_client(
         Ok::<(String, String), RigError>((store_path, materialize_path))
     })?;
 
-    let remote_prev = read_remote_card(client, &reference)?;
+    let remote_prev = read_remote_card(client, reference)?;
     if same_published_store(
         remote_prev.as_ref(),
         &store_path,
@@ -1691,8 +1691,8 @@ fn publish_image_with_client(
             write_repo_home(client, root, &catalog)?;
         }
         return Ok(PublishResult {
-            image: format_image_ref(&reference),
-            website: website_url(&reference),
+            image: format_image_ref(reference),
+            website: website_url(reference),
             store_path,
             cache_url: substituter,
             uploaded,
@@ -1764,7 +1764,7 @@ fn publish_image_with_client(
     };
 
     let mut card: Option<ArtifactCard> = None;
-    for (_index, tag) in tags_to_write.iter().enumerate() {
+    for tag in tags_to_write.iter() {
         let layer_refs = layer_results
             .iter()
             .map(|published| {
