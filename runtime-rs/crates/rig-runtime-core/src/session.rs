@@ -132,7 +132,10 @@ pub struct SessionRecord {
     pub progress: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<SessionWork>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    /// Per-session env may carry credentials (role PATs). Never serialized —
+    /// that would expose them over `/v1/sessions`. `store::upsert` persists it
+    /// out of band so resume/replay still has the create-time env.
+    #[serde(skip_serializing)]
     pub env: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
@@ -261,6 +264,25 @@ mod tests {
         let pending = back.pending_turn.unwrap();
         assert_eq!(pending.key, "turn-1");
         assert_eq!(pending.work.prompt.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn env_is_never_serialized_but_still_deserializes() {
+        let mut record = SessionRecord {
+            id: "s1".into(),
+            ..Default::default()
+        };
+        record
+            .env
+            .insert("GITLAB_TOKEN".into(), "glpat-secret".into());
+        let json = serde_json::to_value(&record).unwrap();
+        assert!(json.get("env").is_none(), "env must not be serialized");
+
+        let back: SessionRecord = serde_json::from_value(
+            serde_json::json!({ "env": { "GITLAB_TOKEN": "glpat-secret" } }),
+        )
+        .unwrap();
+        assert_eq!(back.env["GITLAB_TOKEN"], "glpat-secret");
     }
 
     #[test]

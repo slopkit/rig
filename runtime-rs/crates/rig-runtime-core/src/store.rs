@@ -76,7 +76,21 @@ impl SessionStore {
     }
 
     pub fn upsert(&self, record: &SessionRecord) -> Result<(), RigError> {
-        let extra = serde_json::to_string(record)
+        // `SessionRecord::env` is `skip_serializing` so per-session credentials
+        // never appear in API responses. Persist it here, out of band, so
+        // resume/replay keeps the create-time env.
+        let mut value = serde_json::to_value(record)
+            .map_err(|e| RigError::new(format!("cannot encode session record: {e}")))?;
+        if !record.env.is_empty() {
+            if let serde_json::Value::Object(map) = &mut value {
+                map.insert(
+                    "env".to_string(),
+                    serde_json::to_value(&record.env)
+                        .map_err(|e| RigError::new(format!("cannot encode session env: {e}")))?,
+                );
+            }
+        }
+        let extra = serde_json::to_string(&value)
             .map_err(|e| RigError::new(format!("cannot encode session record: {e}")))?;
         self.lock()
             .execute(
@@ -339,12 +353,17 @@ mod tests {
         );
         record.status = SessionStatus::Running;
         record.extra.insert("customField".into(), "kept".into());
+        record
+            .env
+            .insert("GITLAB_TOKEN".into(), "glpat-secret".into());
         store.upsert(&record).unwrap();
 
         let got = store.get("id-1").unwrap().unwrap();
         assert_eq!(got.name.as_deref(), Some("review-mr-42"));
         assert_eq!(got.status, SessionStatus::Running);
         assert_eq!(got.extra["customField"], serde_json::json!("kept"));
+        // Env round-trips through the store even though it is not serialized.
+        assert_eq!(got.env["GITLAB_TOKEN"], "glpat-secret");
         assert!(store.get_by_name("review-mr-42").unwrap().is_some());
         assert_eq!(store.list().unwrap().len(), 1);
 
