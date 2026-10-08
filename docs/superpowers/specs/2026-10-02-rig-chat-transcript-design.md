@@ -93,3 +93,50 @@ all come from one configurable host.
 
 `SLOPKIT_UI_BASE` is a runtime environment variable, not a `rig` config key; the deploy
 manifests do not set it, so both the relay and a local runtime use the default.
+
+## As built (3cb99fa)
+
+The session page now tells the chat element which session it is showing, so the element reads
+the session data routes for itself. The commit names its Context, Files, Git, and Diff tabs as
+the readers. Those tabs belong to the element, which is outside this repo.
+
+- `SessionDetailView` gains `agent: String`, filled from `session.agent` in `detail_view`
+  ([`web.rs`](../../../runtime-rs/crates/rig-runtime/src/web.rs)). `chat_script` serializes it
+  into a new `__AGENT__` placeholder beside `__SESSION_ID__` (both via
+  `serde_json::to_string`, `""` when serialization fails), and `CHAT_SCRIPT` calls the element
+  with it before it connects the ACP source:
+
+  ```js
+  chat.setSession({ baseUrl: location.origin, sessionId, agent });
+  ```
+
+  The call sits in the `valid` branch. When the credential is not valid, the page marks the
+  element `disabled` and never calls `setSession`, so no read happens without a credential.
+- `baseUrl` is the page's own origin, so the element's requests are same-origin and the
+  `rig-runtime-token` cookie authenticates them. `session_data_auth` in
+  [`main.rs`](../../../runtime-rs/crates/rig-runtime/src/main.rs) accepts that cookie through
+  `authorized` for `GET /v1/sessions/{id}/context`, `/git/status`, and `/git/diff`. The
+  wildcard CORS on those routes (see the
+  [token-scoped session data routes](./2026-10-08-flue-hooks-and-session-tokens-design.md)) is
+  for a direct-mode embed on another origin and plays no part here.
+- `SLOPKIT_UI_BASE` still resolves the element bundle and its `setSession` contract (see
+  [As built (3534d24)](#as-built-3534d24)). This repo supplies `baseUrl`, `sessionId`, and
+  `agent`. Whether the element sends credentials on those same-origin fetches is that bundle's
+  behavior. A same-origin `fetch` carries cookies by default, but nothing here asserts it.
+- No test covers the substitution. The three tests in `web.rs`
+  (`kit_base_defaults_and_normalizes`, `kit_base_rejects_unsafe_values`,
+  `document_head_carries_the_base`) are all about the UI base, and nothing asserts `__AGENT__`
+  or the `setSession` call.
+- Unverified, and worth a look: `create_session` takes `agent` from the request body verbatim,
+  and `serde_json` escapes quotes and backslashes but not `<` or `/`, so an agent ref containing
+  `</script>` would close the inline module script. Reaching it needs a create request or a
+  trigger config, either of which already carries credentials.
+
+### Docs still to update
+
+[`AGENTS.md`](../../../AGENTS.md) is an agent instruction file, so this change did not touch
+it. Its Sessions paragraph was already stale before this commit and stays so. It calls the
+Session tab a same-origin `/transcript` iframe with the AI Elements renderer, where the tab is
+the `<slopkit-chat>` element and `/transcript` survives as the fallback link. It also does not
+say that the page passes the session id and agent to the element, or that the element reads the
+context and git routes itself.

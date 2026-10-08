@@ -403,6 +403,8 @@ outside the global bearer layer and authorizes each request in `session_data_aut
   credential. A wildcard origin cannot reach another tenant's data because every request
   still needs the per-session token. The rule above that `/v1/acp` CORS behavior does not
   change still holds for that endpoint.
+- The runtime's own session page reads the same routes, same-origin with the cookie and no CORS.
+  See [As built (3cb99fa)](./2026-10-02-rig-chat-transcript-design.md#as-built-3cb99fa).
 
 ### Context redaction
 
