@@ -256,10 +256,16 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
     argv.push("/tmp".to_string());
     match &opts.nix_store {
         Some(m) => {
-            for value in ["/dev", "/proc", "/nix"] {
+            for value in ["/dev", "/proc"] {
                 argv.push("--dir".to_string());
                 argv.push(value.to_string());
             }
+            // `/nix` must be writable: the session root carries `/nix/store` as
+            // a read-only directory, so a plain `--dir /nix` leaves the parent
+            // read-only and bwrap cannot create `/nix/var/nix` (EROFS). A tmpfs
+            // gives the overlay mount point and the state dir a writable parent.
+            argv.push("--tmpfs".to_string());
+            argv.push("/nix".to_string());
             // Writable per-session store: overlay the shared store (lower) with
             // a session-private upper so `nix` builds/substitutes copy-up.
             argv.push("--overlay-src".to_string());
@@ -483,6 +489,47 @@ mod tests {
             &argv[i - 1..i + 2],
             ["--ro-bind", "/data/store/nix/store", "/nix/store"]
         );
+    }
+
+    #[test]
+    fn writable_store_overlay_needs_a_writable_nix_parent() {
+        let opts = BwrapOpts {
+            nix_store: Some(NixStoreMount {
+                lower: "/data/store/nix/store".into(),
+                upper: "/data/sessions/s1/nix/upper".into(),
+                work: "/data/sessions/s1/nix/work".into(),
+                state: "/data/sessions/s1/nix/state".into(),
+                nix_bin: None,
+            }),
+            ..session()
+        };
+        let argv = build_argv("/custom/bin/bwrap", false, &opts);
+        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        // `/nix` is a tmpfs, not a plain `--dir`: the session root carries
+        // `/nix/store` read-only, so `--dir /nix` would make `/nix/var/nix`
+        // uncreatable (EROFS on bwrap 0.11+).
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", "/nix"]));
+        assert!(!args.windows(2).any(|w| w == ["--dir", "/nix"]));
+        assert!(args.windows(7).any(|w| {
+            w == [
+                "--tmpfs",
+                "/nix",
+                "--overlay-src",
+                "/data/store/nix/store",
+                "--overlay",
+                "/data/sessions/s1/nix/upper",
+                "/data/sessions/s1/nix/work",
+            ]
+        }));
+        assert!(args.windows(5).any(|w| {
+            w == [
+                "--dir",
+                "/nix/var/nix",
+                "--bind",
+                "/data/sessions/s1/nix/state",
+                "/nix/var/nix",
+            ]
+        }));
     }
 
     #[test]
