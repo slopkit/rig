@@ -1,7 +1,7 @@
 # Flue hooks and session tokens (rig)
 
 - Date: 2026-10-08
-- Status: ready-for-agent
+- Status: accepted (implemented in de97915)
 - Sibling specs: gawk `2026-10-08-agent-mode`, roast `2026-10-08-direct-agent-sessions`
 - Background: `gawk/docs/research/2026-10-08-browser-session-auth-patterns.md`
 
@@ -135,3 +135,76 @@ subscriber produces, the HTTP token lifecycle, and the WebSocket authorization o
   needed, it belongs in the agent module, not the harness.
 - This work is independent of the other two tracks at the code level and only couples to
   them at integration.
+
+## As built (de97915)
+
+Verified against the tree rather than the design text where the two differ.
+
+### Flue hooks
+
+- [`modules/harness/flue.nix`](../../../modules/harness/flue.nix) filters the composed
+  hooks to `tool.after`, `session.start`, `session.idle`, `prompt.submit` and writes
+  `{ hook, layer, command }` entries into the agent root's `harness.json` under `hooks`.
+  `tool.before` is dropped, and the module comment says why. Nothing is faked.
+- [`layers/flue/server/src/portable-hooks.mjs`](../../../layers/flue/server/src/portable-hooks.mjs)
+  installs one subscriber on the `@flue/runtime` observation stream and maps Flue events
+  onto the ids: `agent_start` → `session.start`, `submission_queued` → `prompt.submit`,
+  `idle` → `session.idle`, a terminal `tool` event → `tool.after`.
+- `tool.after` metadata follows the OpenCode shape: `KIT_HOOK_META` carries `hook`,
+  `layer`, `input.tool`, `output.args` (the tool call's normalized args, stashed at
+  `tool_start`) and `output.exitCode`. The exit code comes from
+  `result.details.exitCode`, because Flue's shell tool does not mark a non-zero exit as a
+  tool error. The 64 KiB cap matches the OpenCode plugin: over it the payload loses
+  `output` (`outputOmitted`), then everything but `hook` and `layer` (`metaOmitted`).
+- A hook that fails to start or exits non-zero logs one line on the service stderr. It
+  never fails the turn.
+
+### Session tokens
+
+- The store keeps its name from the design:
+  [`SessionTokenStore`](../../../runtime-rs/crates/rig-runtime-core/src/web.rs) holds
+  reusable session tokens and the one-time login tickets in one map, so expiry and
+  revocation live in one place. A ticket is removed on redemption whether or not it had
+  expired, and it is never valid as a session token.
+- `POST /v1/sessions/{id}/token`, bearer-authenticated, returns `201` with
+  `{ token, sessionId, scopes, expiresAt }`. The body is optional: `{ scopes, ttlMs }`.
+  Defaults are scope `acp` and 5 minutes; `ttlMs` clamps to between 1 second and 1 hour. An
+  unknown session is a 404.
+- `POST /v1/login-tickets` still mints the one-time 15-minute ticket the CLI puts in a
+  session link.
+- Tokens are revoked when a session stops or is deleted, and the lifecycle reaper drops
+  the tokens of sessions it reaps. Login tickets survive all three.
+
+### ACP token auth
+
+- `/v1/acp` accepts a session token with the global bearer token and the
+  `rig-runtime-token` cookie
+  ([`rig-runtime/src/acp_transport.rs`](../../../runtime-rs/crates/rig-runtime/src/acp_transport.rs)).
+  Three handshake channels, in the order the code checks them:
+  - `Sec-WebSocket-Protocol: rig.acp.token.<token>` (preferred).
+  - `rig.acp.first-message`, then `_meta.sessionToken` on the `initialize` request. Until
+    that message arrives the connection may not make a session call.
+  - The `access_token` or `token` query parameter, as the fallback for clients that cannot
+    send a subprotocol.
+- The token must carry the `acp` scope. When one wins, the handshake is served by a router
+  whose agent is bound to that one session: it may `session/load` and prompt that session,
+  and `session/new` or another session id is an error. An offered token that fails
+  validation is treated as no credential at all.
+- Bearer and cookie keep global scope and unchanged behavior. The HTTP POST path on
+  `/v1/acp` stays global-only, and CORS behavior did not change.
+- As built, `/v1/acp` is the only transport that validates session tokens. The store is
+  transport-agnostic, so another transport can accept the same token without a second
+  credential store.
+
+### Docs still to update
+
+[`AGENTS.md`](../../../AGENTS.md) is an agent instruction file, so this change did not
+touch it. Two places there are now out of date:
+
+- the hooks section (line ~357): the surface table needs a Flue row, with `tool.after` and
+  the session events supported and `tool.before` not, plus the `KIT_HOOK_META` shape and
+  the exit-code rule;
+- the harness table (line ~313) says Flue generates only service files, and
+  `Auth & transport` / `Sessions` do not mention `POST /v1/sessions/{id}/token` or
+  session-token ACP auth. The Doc index there also has no entry for this spec.
+
