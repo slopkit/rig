@@ -153,7 +153,8 @@ server-minted as `sub_<ulid>`.
 
 An `Accept: application/x-ndjson` request streams `{"receipt": …}` before awaiting
 settlement, so the runtime can persist the receipt and re-attach if the connection
-drops; the final record carries `receipt` too, as does a plain JSON response.
+drops; the final record carries `receipt` too, as does a plain JSON response. Which line
+is which is decided by the line's own keys (bda8d0f, see As built).
 
 Response:
 
@@ -326,3 +327,32 @@ Relay / Agency webhook dispatch unchanged: still create/prompt named sessions.
 - Crash between prompts: the next work delivery restarts MCP + services under
   the per-session runtime lock (nix `Backend::ensure_started`) and then sends the
   turn; a restart that fails is logged and the prompt fails. No watchdog.
+
+---
+
+## As built (bda8d0f)
+
+The runtime picks the frame apart with `classify_ndjson_record`
+([`harness_runner.rs`](../../../runtime-rs/crates/rig-runtime-core/src/harness_runner.rs)),
+in this order:
+
+- A non-null `update` is a streamed ACP update.
+- A record carrying any of `ok`, `stopReason`, `output`, `code` is the settlement, even
+  when it also carries `receipt`.
+- A record with none of those keys and a non-null `receipt` is the early receipt.
+- `{"update": null}` and `{"receipt": null}` carry nothing and are ignored.
+
+Anything else is the settlement as well.
+
+Before bda8d0f the receipt test came first, so any line with a `receipt` key was stored as
+the receipt and dropped. The service spreads its receipt into the settlement line
+([`layers/flue/server/src/server.mjs`](../../../layers/flue/server/src/server.mjs)), so
+every Flue turn lost its result: `final_record` stayed `Null`, the run read back
+`ok: true` / `code: 0` with an empty output, and a turn that failed showed the `(empty)`
+placeholder
+([`acp.rs`](../../../runtime-rs/crates/rig-runtime-core/src/acp.rs)) instead of the
+service's message, for example `[flue] The agent requires a model`.
+`ndjson_classifies_result_with_receipt_as_the_result` pins the three frames.
+
+The receipt the runtime persists on `pendingTurn` is unchanged: the settlement's own
+`receipt` wins, and the early line is the fallback.
