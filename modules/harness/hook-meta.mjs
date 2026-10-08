@@ -1,9 +1,10 @@
-// Shared `KIT_HOOK_META` encoding for every harness that runs portable hooks.
+// Shared `KIT_HOOK_META` encoding for the JS harness surfaces that run portable
+// hooks (the OpenCode plugin and the Flue warm service). Claude Code reads its
+// hook payload from stdin instead, so it does not use this module.
 //
-// One source of truth for the hook payload contract: the OpenCode plugin
-// (`layers/opencode/files.nix` materializes this file next to the generated
-// plugin) and the Flue warm service (`portable-hooks.mjs`) both import it, so
-// the 64 KiB bound and the drop order never drift.
+// One source of truth: `layers/opencode/files.nix` materializes this file next
+// to the generated plugin, and the flue layer installs it alongside the warm
+// service, so the 64 KiB bound and the drop order never drift.
 //
 // execve rejects one env string over MAX_ARG_STRLEN (128 KiB), and a tool arg
 // can be that big (write content, a heredoc command), so bound the payload:

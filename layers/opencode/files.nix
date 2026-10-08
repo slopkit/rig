@@ -169,11 +169,10 @@ in
   files = {
     "opencode.json" = opencodeJson + "\n";
     "harness/opencode/opencode-kit-hooks.js" = plugin;
-    # Shared KIT_HOOK_META encoding, imported by the generated plugin and by the
-    # Flue warm service. The contract lives in the flue layer's sources so both
-    # runtimes ship the identical file.
+    # Shared KIT_HOOK_META encoding from the harness package, imported by the
+    # generated plugin. The Flue service installs the same file alongside it.
     "harness/opencode/hook-meta.mjs" =
-      builtins.readFile ../../layers/flue/server/src/hook-meta.mjs;
+      builtins.readFile ../../modules/harness/hook-meta.mjs;
   } // lib.optionalAttrs (kitToolsPlugin != null) {
     ".opencode/plugins/kit-tools.ts" = kitToolsPlugin;
   };

@@ -554,22 +554,22 @@
             { inherit flueServer; }
             ''
               test -x "$flueServer/bin/flue-agent-server"
-              test -f "$flueServer/lib/flue-agent-server/server.mjs"
+              test -f "$flueServer/lib/layers/flue/server/src/server.mjs"
               # The hook subscriber and the shared meta contract ship together.
-              grep -q 'installPortableHooks' "$flueServer/lib/flue-agent-server/server.mjs"
-              test -f "$flueServer/lib/flue-agent-server/portable-hooks.mjs"
-              grep -q 'createHookHandler' "$flueServer/lib/flue-agent-server/portable-hooks.mjs"
-              test -f "$flueServer/lib/flue-agent-server/hook-meta.mjs"
+              grep -q 'installPortableHooks' "$flueServer/lib/layers/flue/server/src/server.mjs"
+              test -f "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
+              grep -q 'createHookHandler' "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
+              test -f "$flueServer/lib/modules/harness/hook-meta.mjs"
               touch "$out"
             '';
           flue-hooks-unit = pkgs.runCommand "rig-flue-hooks-unit"
             { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
             ''
-              mkdir -p server/src server/test
-              cp ${../../layers/flue/server/src/portable-hooks.mjs} server/src/portable-hooks.mjs
-              cp ${../../layers/flue/server/src/hook-meta.mjs} server/src/hook-meta.mjs
-              cp ${../../layers/flue/server/test/portable-hooks.test.mjs} server/test/portable-hooks.test.mjs
-              node --test server/test/portable-hooks.test.mjs
+              mkdir -p layers/flue/server/src layers/flue/server/test modules/harness
+              cp ${../../layers/flue/server/src/portable-hooks.mjs} layers/flue/server/src/portable-hooks.mjs
+              cp ${../../layers/flue/server/test/portable-hooks.test.mjs} layers/flue/server/test/portable-hooks.test.mjs
+              cp ${../../modules/harness/hook-meta.mjs} modules/harness/hook-meta.mjs
+              node --test layers/flue/server/test/portable-hooks.test.mjs
               touch "$out"
             '';
           triggers-behavior = pkgs.runCommand "rig-triggers-behavior"

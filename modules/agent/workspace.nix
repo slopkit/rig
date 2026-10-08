@@ -20,7 +20,9 @@ let
   withSource = dir: module:
     if builtins.isFunction module
     then { imports = [ module ]; source = lib.mkDefault dir; }
-    else module // { source = lib.mkDefault dir; };
+    else if builtins.isAttrs module
+    then module // { source = lib.mkDefault dir; }
+    else throw "layer must be a Nix module (got ${builtins.typeOf module})";
   localLayers = readModules (root + "/layers");
   localLayerModules = lib.mapAttrs
     (name: module: withSource (root + "/layers/${name}") module)

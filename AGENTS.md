@@ -310,7 +310,7 @@ Each harness is a Nix module in [`modules/harness/`](./modules/harness/) that re
 
 | Harness/module | Skill install | Generated from |
 |---|---|---|
-| **claude, flue** | `.claude/skills` / service files | Claude hooks → `.claude/settings.json`; Flue → session service |
+| **claude, flue** | `.claude/skills` / service files | Claude hooks → `.claude/settings.json`; Flue → session service + `harness.json` (portable hooks) |
 | **`layers/opencode`** | `.config/opencode/skills`, `.agents/skills` | models → `opencode.json`; hooks → OpenCode plugin; collected tools → `.opencode/tools/`; service → `services.opencode` |
 
 Materialize applies the Claude and Flue harness modules, plus the stacked OpenCode layer when present. OpenCode is not a harness module. `packages.opencode` is an alias of `default`. `rig build --harness opencode|claude` still checks that harness’s files exist; it does not build a different derivation.
@@ -363,8 +363,9 @@ A hook is a shell command. It receives the pending event as JSON and blocks the 
 |---|---|---|---|
 | Claude Code | `PreToolUse` (`*` matcher) | event JSON on stdin (`.tool_name`, `.tool_input`) | exit `2` blocks the call and returns stderr to the model |
 | OpenCode plugin | `tool.execute.before` / `tool.after` | `$KIT_HOOK_META` = `{ hook, layer, input, output }`; Bash command at `.output.args.command` | any non-zero exit blocks; the plugin rejects with the hook's captured stderr |
+| Flue service | `agent_start` → `session.start`, `submission_queued` → `prompt.submit`, `idle` → `session.idle`, terminal `tool` → `tool.after` | `$KIT_HOOK_META` = `{ hook, layer, event }` (session events), `{ hook, layer, input }` (`prompt.submit`), or `{ hook, layer, input, output }` (`tool.after`, shell exit code at `.output.exitCode`) | non-blocking; `tool.before` is **unsupported** for Flue (no harness-level pre-tool hook) |
 
-`prompt.submit` (`chat.message`) and `permission.ask` carry `{ hook, layer, input }` with no `output`; session events carry `event`. An OpenCode hook inherits the server's stdin, so read stdin only when `KIT_HOOK_META` is unset (`layers/worktrunk/files/worktrunk-git-guard.sh`). `KIT_HOOK_META` is capped at 64 KiB because a single exec env string cannot exceed `MAX_ARG_STRLEN` and a tool argument can: past the cap the plugin drops `output` (`outputOmitted: true`), then everything but `hook` and `layer` (`metaOmitted: true`). Treat a missing field as "no detail available" and fail open, never block on it.
+`prompt.submit` (`chat.message`) and `permission.ask` carry `{ hook, layer, input }` with no `output`; session events carry `event`. The Flue service subscribes to the `@flue/runtime` observation stream before `start()` (`layers/flue/server/src/portable-hooks.mjs`) and reads its `hooks` from `$HOME/harness.json`. Because Flue's shell tool does not flag a non-zero exit as a tool error, `tool.after` reads success from the exit code, not `isError`; `tool.before` cannot block and is skipped, not faked. The JS surfaces share `KIT_HOOK_META`'s 64 KiB bound and drop order through [`modules/harness/hook-meta.mjs`](./modules/harness/hook-meta.mjs); the Claude surface uses stdin JSON instead. An OpenCode hook inherits the server's stdin, so read stdin only when `KIT_HOOK_META` is unset (`layers/worktrunk/files/worktrunk-git-guard.sh`). `KIT_HOOK_META` is capped at 64 KiB because a single exec env string cannot exceed `MAX_ARG_STRLEN` and a tool argument can: past the cap the encoder drops `output` (`outputOmitted: true`), then everything but `hook` and `layer` (`metaOmitted: true`). Treat a missing field as "no detail available" and fail open, never block on it.
 
 ### Capabilities
 

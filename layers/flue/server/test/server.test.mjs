@@ -2,7 +2,7 @@
 //
 // Run against a built session root (the flake check) or the checkout:
 //   FLUE_AGENT_SERVER_BIN=$root/bin/flue-agent-server \
-//   FLUE_AGENT_SERVER_SRC=$root/lib/flue-agent-server \
+//   FLUE_AGENT_SERVER_SRC=$root/lib/layers/flue/server/src \
 //   FLUE_AGENT_SERVER_MODULES=$root/lib/node_modules node --test test/
 //
 // `FLUE_AGENT_SERVER_MODULES` is the `node_modules` an agent package resolves

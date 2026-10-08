@@ -32,12 +32,19 @@ let
 
     installPhase = ''
       runHook preInstall
-      mkdir -p "$out/lib/node_modules" "$out/lib/flue-agent-server" "$out/bin"
+      # The service sits under `lib/layers/flue/server/src` and the shared hook
+      # contract under `lib/modules/harness` so the service's relative import of
+      # the shared module (`../../../../modules/harness/hook-meta.mjs`) resolves
+      # the same way it does in the repo checkout. `lib/node_modules` stays put,
+      # so `@flue/*` still resolves through the Node walk.
+      mkdir -p "$out/lib/node_modules" "$out/lib/layers/flue/server/src" \
+        "$out/lib/modules/harness" "$out/bin"
       cp -a node_modules/. "$out/lib/node_modules/"
-      cp -a src/. "$out/lib/flue-agent-server/"
+      cp -a src/. "$out/lib/layers/flue/server/src/"
+      cp ${../../modules/harness/hook-meta.mjs} "$out/lib/modules/harness/hook-meta.mjs"
       cat > "$out/bin/flue-agent-server" <<EOF
       #!${pkgs.runtimeShell}
-      exec ${nodejs}/bin/node "$out/lib/flue-agent-server/server.mjs" "\$@"
+      exec ${nodejs}/bin/node "$out/lib/layers/flue/server/src/server.mjs" "\$@"
       EOF
       chmod +x "$out/bin/flue-agent-server"
       runHook postInstall
