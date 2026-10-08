@@ -38,6 +38,11 @@ in `materialize.nix` and more vendor files in layers.
 |---|---|---|
 | `opencode` | `.config/opencode/skills`, `.agents/skills`; `opencode.json` `"skills": ["~/skills"]` | models → provider/model; hooks → `harness/opencode/opencode-kit-hooks.js` + `plugin` |
 | `claude` | `.claude/skills` | hooks → `.claude/settings.json` (`PreToolUse`, …) |
+| `flue` (added 2026-10-08) | `.flue/skills` | hooks → `harness.json` `hooks` (`session.start`, `prompt.submit`, `session.idle`, `tool.after`; `tool.before` unsupported, not faked) |
+
+The `flue` module stays inert unless the agent composes the `flue` layer. Its
+hook ids and `KIT_HOOK_META` payload as built:
+[Flue hooks and session tokens](./2026-10-08-flue-hooks-and-session-tokens-design.md).
 
 Further adapters (Cursor, Windsurf, Pi, Codex) stay on the roadmap — add a
 module, do not extend `materialize.nix` with per-tool conditionals.

@@ -2,7 +2,7 @@
 
 **Status:** Accepted
 **Date:** 2026-10-02
-**Related:** [OpenCode ACP session service](./2026-09-13-opencode-acp-session-service-design.md), [agent streaming protocols](../research/2026-08-30-agent-streaming-protocols.md), runtime [`AGENTS.md`](../../../AGENTS.md)
+**Related:** [OpenCode ACP session service](./2026-09-13-opencode-acp-session-service-design.md), [agent streaming protocols](../research/2026-08-30-agent-streaming-protocols.md), [Flue hooks and session tokens](./2026-10-08-flue-hooks-and-session-tokens-design.md), runtime [`AGENTS.md`](../../../AGENTS.md)
 
 ## Problem
 
@@ -41,6 +41,14 @@ subscribe(sessionId: string, listener: (update: unknown) => void): () => void;
 ### Shared upgrade auth
 
 `authorizeSessionUpgrade` moves to `runtime/src/handlers/session-upgrade-auth.ts` (token via bearer header, `?access_token=`/`?token=`, or cookie; session lookup). The logs WS handler uses the same helper; its old `authorizeLogsUpgrade` name is retired.
+
+**Update (2026-10-08):** the Bun runtime these paths belong to is gone; the Rust
+runtime serves `/v1/acp`. Its WebSocket handshake also accepts a session token from
+`POST /v1/sessions/{id}/token` — `Sec-WebSocket-Protocol`, then
+`rig.acp.first-message` + `initialize._meta.sessionToken`, then the `access_token` /
+`token` query parameter — and binds the connection to exactly one session. Bearer and
+cookie keep global scope. Details:
+[Flue hooks and session tokens](./2026-10-08-flue-hooks-and-session-tokens-design.md).
 
 ### WS handler
 

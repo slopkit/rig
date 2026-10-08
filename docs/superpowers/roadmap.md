@@ -39,8 +39,11 @@ Do **not** build the Next.js (or other) app until this item is promoted off the 
 
 v1 materializes **every supported harness** via `modules/harness/` (OpenCode + Claude Code): native skills, portable hooks, portable models. Research: `research/2026-08-30-harness-hooks.md`. Spec: `specs/2026-09-01-native-skills-harness-modules-design.md`.
 
+As of 2026-10-08 Flue honors portable hooks too (`session.start`, `prompt.submit`, `session.idle`, `tool.after`; `tool.before` stays deferred below): [`specs/2026-10-08-flue-hooks-and-session-tokens-design.md`](./specs/2026-10-08-flue-hooks-and-session-tokens-design.md).
+
 Still deferred (add a harness module; do not special-case in `materialize.nix`):
 
+- [ ] Flue `tool.before` — a blocking pre-tool hook needs an agent-module sandbox tool wrapper
 - [ ] Cursor hooks + skills
 - [ ] VS Code agent hooks
 - [ ] Windsurf Cascade
