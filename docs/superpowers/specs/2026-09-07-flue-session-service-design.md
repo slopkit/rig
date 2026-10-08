@@ -381,3 +381,45 @@ Flue harness module ignored `models.default`, so an agent module had to hardcode
 
 Agent modules still call `useModel(...)` once, because Flue requires that call. Only the
 value is configuration-driven now.
+
+---
+
+## As built (806702d)
+
+`models.default` alone was not enough. Pi keeps its own catalog per provider id, and that
+catalog can name different model ids than the layer declares. Pi's DeepSeek catalog has
+`deepseek-v4-flash` and `deepseek-v4-pro`, while [`layers/deepseek/default.nix`](../../../layers/deepseek/default.nix)
+declares `deepseek-chat` and `deepseek-reasoner`, so `useModel("deepseek/deepseek-chat")`
+failed with `Unknown model ID`.
+
+- [`modules/harness/flue.nix`](../../../modules/harness/flue.nix) writes `harness.json`
+  `providers` from the composed `models.providers` when that map is not empty, next to
+  `model` and `hooks`.
+- [`providers.mjs`](../../../layers/flue/server/src/providers.mjs) is new.
+  `loadProviderConfigs(home)` reads the map out of that home's `harness.json` and returns
+  `{}` for a missing file, unparsable JSON, or a `providers` value that is not an object.
+  `registerProviders()` calls `deps.setProvider()` for each entry
+  `providerFromConfig()` can build.
+- `providerFromConfig()` handles `kind = "openai-compatible"` only, and returns
+  `undefined` for any other kind or an empty model list. Auth comes from `apiKeyEnv`
+  (`envApiKeyAuth("<name> API key", [ENV])`), the layer's `baseURL` is passed through, and
+  `openAICompletionsApi()` supplies the streaming API. The build functions receive Pi's
+  primitives as `deps`, so the unit test runs without `@earendil-works/pi-ai` installed.
+- [`server.mjs`](../../../layers/flue/server/src/server.mjs) calls `registerProviders()`
+  before `installPortableHooks()` and `start()`, so no agent prompt runs against an
+  unregistered id.
+- A provider is registered only when a composed layer declares one. An agent on a Pi
+  built-in (agency, for example) is unaffected. Later compose entries win on the same id,
+  and a registration overrides a built-in of that id.
+
+A layer declares model ids and display names, nothing else. Pi normally reads reasoning
+support, input modalities, cost, context window, and token limits from its catalog, so
+these providers carry placeholders (`reasoning: false`, `input: ["text"]`, all costs `0`,
+`contextWindow: 0`, `maxTokens: 0`). Requests still resolve and run.
+
+Checks: `flue-service-env` asserts the `harness.json` `providers` for its test agent
+(`.providers.deepseek.kind`, `.apiKeyEnv`, `.models["deepseek-chat"].name`),
+`flue-agent-server` greps `registerProviders` in the built `server.mjs` and asserts
+`providers.mjs` shipped, and the new `flue-providers-unit` check runs
+`layers/flue/server/test/providers.test.mjs` under `node --test` (read the map, tolerate no
+file, build a provider, skip other kinds and empty model lists).

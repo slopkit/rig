@@ -23,7 +23,10 @@ in `materialize.nix` and more vendor files in layers.
    **not** ship harness JSON. The harness module that consumes the agent maps
    `models.default` into its own config, so the agent module does not hardcode a
    model. Flue writes `harness.json` `model` and its service exposes that value as
-   `FLUE_MODEL` ([as built](./2026-09-07-flue-session-service-design.md#as-built-9e1c2e8)).
+   `FLUE_MODEL`, and it writes `harness.json` `providers` so the service can register a
+   layer's provider and model ids with Pi
+   ([as built](./2026-09-07-flue-session-service-design.md#as-built-9e1c2e8),
+   [providers](./2026-09-07-flue-session-service-design.md#as-built-806702d)).
 
 3. **Each harness is a module** under `modules/harness/`. A harness receives
    the composed agent (`skills`, `hooks`, `models`) and returns:
@@ -41,7 +44,7 @@ in `materialize.nix` and more vendor files in layers.
 |---|---|---|
 | `opencode` | `.config/opencode/skills`, `.agents/skills`; `opencode.json` `"skills": ["~/skills"]` | models → provider/model; hooks → `harness/opencode/opencode-kit-hooks.js` + `plugin` |
 | `claude` | `.claude/skills` | hooks → `.claude/settings.json` (`PreToolUse`, …) |
-| `flue` (added 2026-10-08) | `.flue/skills` | `models.default` → `harness.json` `model`, served as `FLUE_MODEL`; hooks → `harness.json` `hooks` (`session.start`, `prompt.submit`, `session.idle`, `tool.after`; `tool.before` unsupported, not faked) |
+| `flue` (added 2026-10-08) | `.flue/skills` | `models.default` → `harness.json` `model`, served as `FLUE_MODEL`; `models.providers` → `harness.json` `providers`, registered with Pi by the service; hooks → `harness.json` `hooks` (`session.start`, `prompt.submit`, `session.idle`, `tool.after`; `tool.before` unsupported, not faked) |
 
 The `flue` module stays inert unless the agent composes the `flue` layer. Its
 hook ids and `KIT_HOOK_META` payload as built:
