@@ -24,9 +24,11 @@ is `nix copy`.
 2. **Publish** runs `nix copy --to file://…` for each layer that has
    packages, the agent root, and the materialize derivation, then uploads
    that cache dir to `$repo/cache/` (`nix-cache-info`, `*.narinfo`,
-   `nar/*.nar.xz`). Existing objects are skipped. Same store path ⇒ one
-   object. Package-less layers publish a card only. (A skip that keeps a
-   half-written cache alive is fixed in 7490c12. See As built.)
+   `nar/*.nar.xz`). NARs are skipped when the object is already there;
+   `*.narinfo` and `nix-cache-info` are re-uploaded on every publish that
+   syncs, so a stale narinfo cannot outlive the repair (7490c12 fixes the
+   local cache, 1147ac05 the upload. See As built.) Same store path ⇒ one
+   object. Package-less layers publish a card only.
 3. **Card** (`card.json`) carries `storePath` when the image is a session
    root, optional `materializeStorePath`, and `cacheUrl`. The HTML card
    does not list store paths or a path table.
@@ -75,3 +77,28 @@ narinfo plus its NAR.
 `prune_drops_dangling_narinfo_and_keeps_complete` and
 `prune_walks_references_to_a_dangling_dependency` (a complete root narinfo survives while
 its dangling dependency's goes).
+
+## As built (1147ac05)
+
+Upload replaces metadata even when the key exists
+([`rig-cli/src/registry/publish.rs`](../../../rig-cli/src/registry/publish.rs)).
+
+`sync_binary_cache_to_s3` walks the local cache dir and skipped every file whose key was
+already present remotely. A remote narinfo whose `URL:` NAR never landed (an earlier zstd
+upload, say) therefore stayed stale forever, and a pull that reached it could not realize
+the path. The prune in 7490c12 cannot repair that alone: it deletes the narinfo locally so
+the next `nix copy` rewrites it, and the upload then skipped the very key that needed
+replacing. Together the two make the remote cache self-heal.
+
+`cache_file_overwrites(rel)` is true for `*.narinfo` and `nix-cache-info`, and the loop's
+HEAD probe now runs only for the files it rejects. Metadata is PUT on every publish;
+`nar/*.nar.xz` still skips when present, so content objects keep their dedup. Keys and
+content types are unchanged (`<cache_object_prefix(repo)>/<rel>`, `text/plain` for the two
+metadata names).
+
+One bound: both publish paths return early when `same_published_store` matches the tag's
+remote card, before any cache sync, so this repairs on a publish that syncs, not on an
+unchanged republish.
+
+`cache_metadata_is_always_overwritten` covers the predicate (narinfo and nix-cache-info
+overwrite; `.nar.xz` and `.nar.zst` skip).
