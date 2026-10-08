@@ -27,6 +27,9 @@ struct Inner {
     history: HashMap<String, Vec<AcpUpdate>>,
     subscribers: HashMap<String, broadcast::Sender<Value>>,
     work_replayed: HashSet<String>,
+    /// The turn currently running for a session, used to stamp `_meta.turnId`
+    /// on every update it produces.
+    active_turns: HashMap<String, String>,
     logs: SessionLogStore,
     store: Option<crate::store::SessionStore>,
 }
@@ -44,6 +47,7 @@ impl AcpBridge {
                 history: HashMap::new(),
                 subscribers: HashMap::new(),
                 work_replayed: HashSet::new(),
+                active_turns: HashMap::new(),
                 logs,
                 store: None,
             })),
@@ -70,13 +74,20 @@ impl AcpBridge {
     }
 
     pub fn push_update(&self, session_id: &str, update: Value) {
-        let item = AcpUpdate {
-            session_id: session_id.to_string(),
-            update: update.clone(),
-            at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        };
-        let (sender, logs, store) = {
+        let mut update = update;
+        // Stamp the active turn so clients can associate every update with the
+        // prompt that produced it. `_meta` is an ACP-reserved field, so an
+        // existing `turnId` (e.g. replayed from the harness) is preserved.
+        let (sender, logs, store, item) = {
             let mut inner = self.inner.lock().expect("acp bridge");
+            if let Some(turn_id) = inner.active_turns.get(session_id).cloned() {
+                stamp_turn(&mut update, &turn_id);
+            }
+            let item = AcpUpdate {
+                session_id: session_id.to_string(),
+                update,
+                at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            };
             inner
                 .pending
                 .entry(session_id.to_string())
@@ -91,6 +102,7 @@ impl AcpBridge {
                 inner.subscribers.get(session_id).cloned(),
                 inner.logs.clone(),
                 inner.store.clone(),
+                item,
             )
         };
         // Persist the transcript update outside the bridge lock.
@@ -98,7 +110,7 @@ impl AcpBridge {
             let _ = store.append_session_update(session_id, &item.at, &item.update);
         }
         // Log outside the bridge lock.
-        let part = session_part_from_acp(&update);
+        let part = session_part_from_acp(&item.update);
         logs.append(
             session_id,
             LogAppend {
@@ -112,8 +124,42 @@ impl AcpBridge {
             },
         );
         if let Some(sender) = sender {
-            let _ = sender.send(update);
+            let _ = sender.send(item.update);
         }
+    }
+
+    /// Mark the turn currently running for `session_id`. `push_update` stamps
+    /// every subsequent update with its id until [`Self::clear_active_turn`].
+    pub fn set_active_turn(&self, session_id: &str, turn_id: Option<&str>) {
+        let mut inner = self.inner.lock().expect("acp bridge");
+        match turn_id {
+            Some(turn_id) => {
+                inner
+                    .active_turns
+                    .insert(session_id.to_string(), turn_id.to_string());
+            }
+            None => {
+                inner.active_turns.remove(session_id);
+            }
+        }
+    }
+
+    pub fn clear_active_turn(&self, session_id: &str) {
+        self.inner
+            .lock()
+            .expect("acp bridge")
+            .active_turns
+            .remove(session_id);
+    }
+
+    /// The turn currently running for `session_id`, if any.
+    pub fn active_turn(&self, session_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .expect("acp bridge")
+            .active_turns
+            .get(session_id)
+            .cloned()
     }
 
     pub fn drain_updates(&self, session_id: &str) -> Vec<AcpUpdate> {
@@ -173,6 +219,27 @@ pub fn session_update_notification(session_id: &str, update: &Value) -> Value {
         "method": "session/update",
         "params": {"sessionId": session_id, "update": update},
     })
+}
+
+/// Merge `_meta.turnId` into an update, preserving any other `_meta` keys.
+pub fn stamp_turn(update: &mut Value, turn_id: &str) {
+    let Value::Object(map) = update else {
+        return;
+    };
+    let meta = map
+        .entry("_meta".to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Value::Object(meta) = meta {
+        meta.insert("turnId".to_string(), Value::String(turn_id.to_string()));
+    }
+}
+
+/// The `_meta.turnId` an update carries, if any.
+pub fn update_turn_id(update: &Value) -> Option<&str> {
+    update
+        .get("_meta")
+        .and_then(|meta| meta.get("turnId"))
+        .and_then(Value::as_str)
 }
 
 /// Record a user prompt as the first update of a turn.
@@ -405,6 +472,32 @@ mod tests {
         assert_eq!(bridge.drain_updates("s1").len(), 1);
         assert_eq!(bridge.drain_updates("s1").len(), 0);
         assert_eq!(logs.backlog("s1", Some(LogStream::Session)).len(), 1);
+    }
+
+    #[test]
+    fn active_turn_stamps_every_update() {
+        let logs = SessionLogStore::new(1024);
+        let bridge = AcpBridge::new(logs);
+        bridge.set_active_turn("s1", Some("turn-1"));
+        assert_eq!(bridge.active_turn("s1").as_deref(), Some("turn-1"));
+        bridge.push_update("s1", json!({"sessionUpdate": "agent_message_chunk"}));
+        bridge.push_update("s1", json!({"sessionUpdate": "agent_thought_chunk"}));
+        bridge.clear_active_turn("s1");
+        bridge.push_update("s1", json!({"sessionUpdate": "agent_message_chunk"}));
+
+        let history = bridge.transcript("s1");
+        assert_eq!(update_turn_id(&history[0].update), Some("turn-1"));
+        assert_eq!(update_turn_id(&history[1].update), Some("turn-1"));
+        assert_eq!(update_turn_id(&history[2].update), None);
+        assert!(bridge.active_turn("s1").is_none());
+    }
+
+    #[test]
+    fn stamp_turn_preserves_existing_meta() {
+        let mut update = json!({"sessionUpdate": "plan", "_meta": {"error": true}});
+        stamp_turn(&mut update, "t1");
+        assert_eq!(update["_meta"]["error"], json!(true));
+        assert_eq!(update["_meta"]["turnId"], json!("t1"));
     }
 
     #[test]

@@ -85,6 +85,25 @@ impl AcpWorkClient {
         });
     }
 
+    /// Ask the harness to stop the active turn (`session/cancel`). Fire and
+    /// forget: the runtime drops the waiting prompt future separately, so this
+    /// only tells the agent to stop working. A no-op after `close`.
+    pub fn cancel(&self) {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let session_id = this.session_id();
+            this.write_line(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {"sessionId": session_id}
+            }))
+            .await;
+        });
+    }
+
     async fn write_line(&self, message: &Value) {
         if self.inner.closed.load(Ordering::SeqCst) {
             return;

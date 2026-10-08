@@ -316,6 +316,17 @@ impl SessionRegistry {
         session: SessionRecord,
         prompt: String,
     ) -> crate::harness_runner::HarnessRunResult {
+        self.run_turn_and_wait_with_turn(session, prompt, None).await
+    }
+
+    /// As [`Self::run_turn_and_wait`], but stamps `turn_id` into
+    /// `_meta.turnId` on every update the turn emits.
+    pub async fn run_turn_and_wait_with_turn(
+        &self,
+        session: SessionRecord,
+        prompt: String,
+        turn_id: Option<&str>,
+    ) -> crate::harness_runner::HarnessRunResult {
         let work = SessionWork {
             prompt: Some(prompt),
             context: None,
@@ -371,7 +382,15 @@ impl SessionRegistry {
             });
             let _ = self.db.upsert(&session);
         }
-        run_and_settle(self.db.clone(), self.bridge.clone(), session, work, key).await
+        run_and_settle(
+            self.db.clone(),
+            self.bridge.clone(),
+            session,
+            work,
+            key,
+            turn_id.map(str::to_string),
+        )
+        .await
     }
 
     pub async fn enqueue_turn(&self, mut record: SessionRecord, work: SessionWork) {
@@ -407,6 +426,7 @@ impl SessionRegistry {
                 fresh,
                 pending.work,
                 pending.key,
+                None,
             )
             .await,
         )
@@ -882,6 +902,7 @@ impl SessionRegistry {
                         running,
                         pending.work,
                         pending.key,
+                        None,
                     ));
                 }
             }
@@ -925,7 +946,15 @@ async fn enqueue_with_drain(
 ) {
     if let Ok(Some(fresh)) = db.get(&session_id) {
         if let Some(pending) = fresh.pending_turn.clone() {
-            run_and_settle(db.clone(), bridge.clone(), fresh, pending.work, pending.key).await;
+            run_and_settle(
+                db.clone(),
+                bridge.clone(),
+                fresh,
+                pending.work,
+                pending.key,
+                None,
+            )
+            .await;
         }
     }
     let Ok(Some(mut fresh)) = db.get(&session_id) else {
@@ -947,7 +976,7 @@ async fn enqueue_with_drain(
         });
         let _ = db.upsert(&fresh);
     }
-    run_and_settle(db, bridge, fresh, work, key).await;
+    run_and_settle(db, bridge, fresh, work, key, None).await;
 }
 
 /// Run one work-service turn through the per-session FIFO, stream updates into
@@ -960,13 +989,14 @@ async fn run_and_settle(
     session: SessionRecord,
     work: SessionWork,
     key: String,
+    turn_id: Option<String>,
 ) -> crate::harness_runner::HarnessRunResult {
     let started = std::time::Instant::now();
     let session_for_run = session.clone();
     let work_for_run = work.clone();
     let key_for_run = key.clone();
     let status_db = db.clone();
-    let result = enqueue_session_turn(&session, Some(&work), &bridge, |on_update| async move {
+    let result = enqueue_session_turn(&session, Some(&work), &bridge, turn_id.as_deref(), |on_update| async move {
         // Flip to `running` only once the FIFO admits this turn, and back to
         // `idle` when it finishes, so the web/API status reflects whether
         // the agent is actually working. Doing this inside the queued work

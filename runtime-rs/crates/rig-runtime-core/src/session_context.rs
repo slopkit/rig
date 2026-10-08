@@ -83,6 +83,35 @@ pub fn deep_merge(target: &mut Value, patch: &Value) {
     }
 }
 
+/// Whether a context key names a secret, so its value must not leave the host.
+fn key_is_secret(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    ["token", "secret", "password", "passwd", "api_key", "apikey", "private_key"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+/// Deep-copy `context` with secret-looking values replaced by a marker, keeping
+/// the key so the client still sees *which* values were withheld.
+pub fn redact_secrets(context: &Value) -> Value {
+    match context {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| {
+                    let redacted = if key_is_secret(key) {
+                        Value::String("[redacted]".to_string())
+                    } else {
+                        redact_secrets(value)
+                    };
+                    (key.clone(), redacted)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact_secrets).collect()),
+        other => other.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +142,24 @@ mod tests {
             json!({"projectId": "7", "mrIid": 42, "role": "planner", "nested": {"a": 1}})
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn redact_secrets_keeps_keys_and_recurses() {
+        let value = json!({
+            "projectId": 7,
+            "gitlabToken": "glpat-secret",
+            "nested": {"api_key": "k", "safe": "ok"},
+            "list": [{"password": "p"}, "plain"]
+        });
+        assert_eq!(
+            redact_secrets(&value),
+            json!({
+                "projectId": 7,
+                "gitlabToken": "[redacted]",
+                "nested": {"api_key": "[redacted]", "safe": "ok"},
+                "list": [{"password": "[redacted]"}, "plain"]
+            })
+        );
     }
 }

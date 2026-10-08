@@ -106,6 +106,14 @@ pub fn unregister_acp_work(session_id: &str) {
     acp_works().lock().expect("acp work").remove(session_id);
 }
 
+/// Ask the session's ACP harness to stop its active turn, when one is
+/// connected. No-op otherwise.
+pub fn cancel_acp_work(session_id: &str) {
+    if let Some(client) = get_acp_work(session_id) {
+        client.cancel();
+    }
+}
+
 pub fn session_has_agent_process(session_id: &str) -> bool {
     pids()
         .lock()

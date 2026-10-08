@@ -18,6 +18,7 @@ pub mod secret_guard;
 pub mod session;
 pub mod session_context;
 pub mod session_fs;
+pub mod session_git;
 pub mod session_logs;
 pub mod session_names;
 pub mod session_part;

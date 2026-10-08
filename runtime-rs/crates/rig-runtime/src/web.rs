@@ -30,6 +30,33 @@ const LOGS_WS_HEARTBEAT_MS: u32 = 30_000;
 const LOGS_WS_STALE_MS: u32 = 75_000;
 const LOGS_WS_RECONNECT_MS: u32 = 2_000;
 
+/// Default public SlopKit UI base, trailing-slashed so callers concatenate.
+pub const DEFAULT_KIT_BASE: &str = "https://ui.slopkit.dev/";
+
+/// Resolve the SlopKit UI base from the environment (`SLOPKIT_UI_BASE`), falling
+/// back to the public default. The value is normalized to a trailing slash and
+/// restricted to an absolute `http(s)` URL or a root-relative path so an
+/// operator cannot inject markup through it.
+pub fn kit_base() -> String {
+    kit_base_from(std::env::var("SLOPKIT_UI_BASE").ok().as_deref())
+}
+
+pub fn kit_base_from(raw: Option<&str>) -> String {
+    let candidate = raw.map(str::trim).filter(|value| !value.is_empty());
+    let Some(candidate) = candidate else {
+        return DEFAULT_KIT_BASE.to_string();
+    };
+    let safe = candidate.starts_with("http://")
+        || candidate.starts_with("https://")
+        || (candidate.starts_with('/') && !candidate.starts_with("//"));
+    if !safe {
+        return DEFAULT_KIT_BASE.to_string();
+    }
+    let mut base = candidate.trim_end_matches('/').to_string();
+    base.push('/');
+    base
+}
+
 pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/", get(summary))
@@ -542,19 +569,24 @@ fn document_head(title: &str, refresh: bool, extra_css: &str) -> String {
     } else {
         ""
     };
+    let base = kit_base();
+    let base_attr = esc(&base);
+    let base_js = serde_json::to_string(&base).unwrap_or_else(|_| "\"/\"".to_string());
     format!(
         r##"<!DOCTYPE html>
-<html lang="en" data-vk-theme="dark">
+<html lang="en" data-vk-theme="dark" data-kit-base="{base_attr}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="slopkit-ui-base" content="{base_attr}" />
   {refresh_meta}
   <title>{title}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Geist+Mono:wght@400..600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="https://ui.slopkit.dev/slopkit-ui.css" />
-  <script type="importmap">{{"imports":{{"@slopkit/":"https://ui.slopkit.dev/","@slopkit/chat":"https://ui.slopkit.dev/chat/elements.js","@slopkit/chat/transport":"https://ui.slopkit.dev/chat/transport.js"}}}}</script>
+  <link rel="stylesheet" href="{base_attr}slopkit-ui.css" />
+  <script>globalThis.__SLOPKIT_UI_BASE__ = {base_js};</script>
+  <script type="importmap">{{"imports":{{"@slopkit/":"{base}","@slopkit/chat":"{base}chat/elements.js","@slopkit/chat/transport":"{base}chat/transport.js"}}}}</script>
   <style>{css}{extra}</style>
 </head>"##,
         title = esc(title),
@@ -1149,8 +1181,8 @@ const START_AGENT_SCRIPT: &str = r##"
 "##;
 
 const CHAT_SCRIPT: &str = r##"<script type="module" id="chat-script">
-  import "https://ui.slopkit.dev/chat/elements.js";
-  import { acpChat } from "https://ui.slopkit.dev/chat/transport.js";
+  import "@slopkit/chat";
+  import { acpChat } from "@slopkit/chat/transport";
   const chat = document.getElementById("pane-session");
   const sessionId = __SESSION_ID__;
   const valid = __VALID__;
@@ -1330,3 +1362,40 @@ const PROCESS_SCRIPT: &str = r##"
     }
     connect();
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kit_base_defaults_and_normalizes() {
+        assert_eq!(kit_base_from(None), DEFAULT_KIT_BASE);
+        assert_eq!(kit_base_from(Some("   ")), DEFAULT_KIT_BASE);
+        assert_eq!(
+            kit_base_from(Some("http://localhost:5173")),
+            "http://localhost:5173/"
+        );
+        assert_eq!(
+            kit_base_from(Some("http://localhost:5173/")),
+            "http://localhost:5173/"
+        );
+        assert_eq!(kit_base_from(Some("/assets/ui")), "/assets/ui/");
+    }
+
+    #[test]
+    fn kit_base_rejects_unsafe_values() {
+        for raw in ["javascript:alert(1)", "//evil.example/", "not a url", "<script>"] {
+            assert_eq!(kit_base_from(Some(raw)), DEFAULT_KIT_BASE, "{raw}");
+        }
+    }
+
+    #[test]
+    fn document_head_carries_the_base() {
+        // The head embeds the resolved base in the importmap + kit hooks.
+        let base = kit_base();
+        let head = document_head("t", false, "");
+        assert!(head.contains(&format!("data-kit-base=\"{base}\"")));
+        assert!(head.contains(&format!("\"@slopkit/\":\"{base}\"")));
+        assert!(head.contains(&format!("globalThis.__SLOPKIT_UI_BASE__ = \"{base}\"")));
+    }
+}

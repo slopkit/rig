@@ -299,6 +299,7 @@ fn router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/v1/agents/{agent}/{*route}", post(webhooks::webhook))
         .nest("/v1", api)
+        .merge(session_data_routes(state.clone()))
         .merge(web)
         .with_state(state)
         .merge(acp)
@@ -440,6 +441,211 @@ async fn get_by_name(State(state): State<AppState>, Path(name): Path<String>) ->
     }
 }
 
+/// `GET /v1/sessions/{id}/context` — the merged session context plus the
+/// agent/backend/status/workdir/base metadata. Secret-looking context values are
+/// redacted; no secret value ever leaves the host.
+async fn session_context_route(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let session = match state.registry.resolve(&id) {
+        Ok(Some(session)) => session,
+        Ok(None) => return not_found("session", &id),
+        Err(err) => return internal(err),
+    };
+    let Some(fs) = session.fs.as_ref() else {
+        return (
+            StatusCode::CONFLICT,
+            format!("session {} has no filesystem\n", session.id),
+        )
+            .into_response();
+    };
+    let context = rig_runtime_core::session_context::read_session_context(std::path::Path::new(
+        &fs.home_dir,
+    ));
+    Json(json!({
+        "sessionId": session.id,
+        "agent": session.agent,
+        "backend": session.backend,
+        "status": session.status.as_str(),
+        "workdir": fs.workdir_host_path,
+        "base": fs.root_store_path,
+        "context": rig_runtime_core::session_context::redact_secrets(&context),
+    }))
+    .into_response()
+}
+
+/// `GET /v1/sessions/{id}/git/status` — porcelain status over the workdir.
+async fn session_git_status_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(workdir) = session_workdir(&state, &id) else {
+        return not_found("session", &id);
+    };
+    match tokio::task::spawn_blocking(move || {
+        rig_runtime_core::session_git::git_status(&workdir)
+    })
+    .await
+    {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(err)) => internal(err),
+        Err(err) => internal(RigError::new(format!("git status task failed: {err}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct GitDiffQuery {
+    path: Option<String>,
+}
+
+/// `GET /v1/sessions/{id}/git/diff?path=` — working tree vs `HEAD`, untracked
+/// files listed.
+async fn session_git_diff_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<GitDiffQuery>,
+) -> Response {
+    let Some(workdir) = session_workdir(&state, &id) else {
+        return not_found("session", &id);
+    };
+    let path = query.path.filter(|path| !path.trim().is_empty());
+    match tokio::task::spawn_blocking(move || {
+        rig_runtime_core::session_git::git_diff(&workdir, path.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(diff)) => Json(diff).into_response(),
+        Ok(Err(err)) => internal(err),
+        Err(err) => internal(RigError::new(format!("git diff task failed: {err}"))),
+    }
+}
+
+fn session_workdir(state: &AppState, id: &str) -> Option<PathBuf> {
+    state
+        .registry
+        .resolve(id)
+        .ok()
+        .flatten()
+        .and_then(|session| session.fs)
+        .map(|fs| PathBuf::from(fs.workdir_host_path))
+}
+
+/// Bearer token from the `Authorization` header or the `access_token`/`token`
+/// query fallback. Returns the raw value; validation happens at the call site.
+fn extract_session_token<'a>(headers: &'a HeaderMap, query: &'a str) -> Option<&'a str> {
+    if let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(bearer) = value.strip_prefix("Bearer ") {
+            return Some(bearer.trim());
+        }
+    }
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "access_token" || key == "token" {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Auth for the session data routes: either the global bearer/cookie, or a
+/// session-scoped token that carries `context`, `git`, or `acp` and matches the
+/// requested session.
+async fn session_data_auth(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if authorized(&state.token, request.headers()) {
+        return next.run(request).await;
+    }
+    let id = request
+        .uri()
+        .path()
+        .strip_prefix("/v1/sessions/")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("")
+        .to_string();
+    if id.is_empty() {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    let raw = extract_session_token(request.headers(), request.uri().query().unwrap_or(""));
+    let Some(scoped) = raw.and_then(|token| state.session_tokens.validate_session_token(token))
+    else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    };
+    if scoped.session_id != id
+        || !(scoped.has_scope("context")
+            || scoped.has_scope("git")
+            || scoped.has_scope(acp_transport::ACP_SCOPE))
+    {
+        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    next.run(request).await
+}
+
+/// The token-scoped session data routes: mounted outside the global bearer
+/// layer and authorized per request by [`session_data_auth`].
+fn session_data_routes(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route(
+            "/v1/sessions/{id}/context",
+            get(session_context_route),
+        )
+        .route(
+            "/v1/sessions/{id}/git/status",
+            get(session_git_status_route),
+        )
+        .route(
+            "/v1/sessions/{id}/git/diff",
+            get(session_git_diff_route),
+        )
+        .route_layer(middleware::from_fn_with_state(state, session_data_auth))
+        // The direct-mode embed runs on another origin and fetches these
+        // routes with a session token straight from the browser, so answer the
+        // preflight before auth and stamp the allow headers on every response.
+        .layer(middleware::from_fn(cors_any_origin))
+}
+
+/// Permissive CORS for the token-scoped session data routes.
+///
+/// These routes are authenticated by a per-session bearer token, so a wildcard
+/// origin cannot leak another tenant's data. The chat element lives on a host
+/// page (e.g. `localhost:8081`) and reads the runtime (e.g. `127.0.0.1:7443`)
+/// cross-origin; without this the browser blocks the `Authorization` preflight.
+async fn cors_any_origin(request: axum::extract::Request, next: Next) -> Response {
+    use axum::http::Method;
+    if request.method() == Method::OPTIONS {
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        apply_cors_headers(response.headers_mut());
+        return response;
+    }
+    let mut response = next.run(request).await;
+    apply_cors_headers(response.headers_mut());
+    response
+}
+
+fn apply_cors_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        axum::http::HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        axum::http::HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        axum::http::HeaderValue::from_static("authorization, content-type"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        axum::http::HeaderValue::from_static("86400"),
+    );
+}
+
 async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     let resolved = state.registry.resolve(&id).ok().flatten();
     match state.registry.delete(&id).await {
@@ -515,7 +721,13 @@ async fn mint_session_token(
     let scopes = body
         .scopes
         .filter(|scopes| !scopes.is_empty())
-        .unwrap_or_else(|| vec![acp_transport::ACP_SCOPE.to_string()]);
+        .unwrap_or_else(|| {
+            vec![
+                acp_transport::ACP_SCOPE.to_string(),
+                "context".to_string(),
+                "git".to_string(),
+            ]
+        });
     let ttl_ms = body
         .ttl_ms
         .unwrap_or(rig_runtime_core::web::SessionTokenStore::DEFAULT_SESSION_TTL_MS)
@@ -644,6 +856,7 @@ async fn acp_request(
                         &session,
                         Some(&work),
                         &bridge,
+                        None,
                         |on_update| {
                             let session = session.clone();
                             let work = work.clone();
@@ -766,6 +979,219 @@ mod tests {
         builder.body(Body::from(body.to_string())).expect("request")
     }
 
+    fn get(uri: &str, bearer: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if let Some(bearer) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        builder.body(Body::empty()).expect("request")
+    }
+
+    /// Seed a session and attach a filesystem (home + workdir) directly to the
+    /// store, so the data routes have something to read without a backend.
+    fn seed_session_with_fs(
+        state: &AppState,
+        data_dir: &std::path::Path,
+        home: &std::path::Path,
+        workdir: &std::path::Path,
+    ) -> String {
+        let mut spec = SessionSpec {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: None,
+            agent: "echo".to_string(),
+            backend: "nix".to_string(),
+            work: None,
+            workdir: None,
+            env: Default::default(),
+        };
+        let id = state.registry.begin_create(&mut spec).expect("create").id;
+        let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
+        let mut record = store.get(&id).expect("get").expect("record");
+        record.status = SessionStatus::Idle;
+        record.fs = Some(rig_runtime_core::session_fs::SessionFs {
+            home_dir: home.to_string_lossy().into_owned(),
+            workdir_host_path: workdir.to_string_lossy().into_owned(),
+            root_store_path: "/nix/store/does-not-exist".to_string(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+        });
+        store.upsert(&record).expect("upsert");
+        id
+    }
+
+    fn git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok()
+    }
+
+    fn init_repo(dir: &std::path::Path) {
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(dir.join("tracked.txt"), "one\n").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["commit", "-qm", "init"]);
+    }
+
+    #[tokio::test]
+    async fn context_route_is_token_scoped_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("context.json"),
+            r#"{"projectId":7,"gitlabToken":"glpat-secret"}"#,
+        )
+        .unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        // No credential is rejected.
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/context"), None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // The global bearer sees the context, with secrets redacted.
+        let (status, body) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/context"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["sessionId"], id);
+        assert_eq!(body["context"]["projectId"], json!(7));
+        assert_eq!(body["context"]["gitlabToken"], json!("[redacted]"));
+
+        // A token without a data scope is rejected.
+        let read = state
+            .session_tokens
+            .mint_session_token(&id, vec!["read".into()], 60_000);
+        let (status, _) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/context?access_token={}", read.token),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // A context-scoped token for this session is accepted.
+        let scoped = state
+            .session_tokens
+            .mint_session_token(&id, vec!["context".into()], 60_000);
+        let (status, _) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/context?access_token={}", scoped.token),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn session_data_route_rejects_a_cross_session_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+        let other = state
+            .session_tokens
+            .mint_session_token("someone-else", vec!["context".into()], 60_000);
+        let (status, _) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/context?access_token={}", other.token),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn git_routes_read_the_workdir() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        init_repo(&workdir);
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        let (status, body) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/git/status"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["clean"], json!(true));
+
+        std::fs::write(workdir.join("new.txt"), "x\n").unwrap();
+        let (status, body) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/git/status"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["clean"], json!(false));
+        assert!(body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == json!("new.txt")));
+
+        let (status, body) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/git/diff"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["untracked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "new.txt"));
+    }
+
     #[tokio::test]
     async fn mint_endpoints_require_bearer_auth() {
         let dir = tempfile::tempdir().unwrap();
@@ -814,7 +1240,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(body["sessionId"].as_str(), Some(id.as_str()));
-        assert_eq!(body["scopes"], json!(["acp"]));
+        assert_eq!(body["scopes"], json!(["acp", "context", "git"]));
         let token = body["token"].as_str().expect("token");
         let minted = state
             .session_tokens

@@ -12,14 +12,18 @@
 //! the `Sec-WebSocket-Protocol` handshake (preferred), the URL query (fallback),
 //! or the first ACP message (`initialize._meta.sessionToken`).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, CancelNotification, InitializeRequest, InitializeResponse,
-    LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
+    AgentCapabilities, AgentNotification, CancelNotification, ExtNotification, InitializeRequest,
+    InitializeResponse, LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest,
+    NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionNotification,
+    SessionUpdate, StopReason,
 };
-use agent_client_protocol::{on_receive_request, Agent, ConnectTo};
+use agent_client_protocol::{
+    on_receive_request, Agent, Client, ConnectTo, ConnectionTo, RequestCancellation, Responder,
+};
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use axum::{
     extract::{Request, State},
@@ -28,9 +32,15 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
-use rig_runtime_core::session::SessionSpec;
+use rig_runtime_core::acp::update_turn_id;
+use rig_runtime_core::harness_runner::HarnessRunResult;
+use rig_runtime_core::session::{SessionRecord, SessionSpec};
+use rig_runtime_core::session_context::{read_session_context, redact_secrets};
+use rig_runtime_core::session_git;
 use rig_runtime_core::sessions::SessionRegistry;
 use rig_runtime_core::web::SessionTokenStore;
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, watch};
 use tower::ServiceExt;
 
 use crate::AppState;
@@ -269,6 +279,10 @@ fn build_agent(
     let prompt_registry = registry.clone();
     let prompt_scope = scope.clone();
     let cancel_scope = scope.clone();
+    let cancels = TurnRegistry::default();
+    let prompt_cancels = cancels.clone();
+    let cancel_cancels = cancels.clone();
+    let cancel_bridge = registry.bridge().clone();
 
     Agent
         .builder()
@@ -352,18 +366,24 @@ fn build_agent(
                 check_session(&load_scope, &req.session_id)?;
                 let registry = load_registry.clone();
                 let id = req.session_id.to_string();
-                if registry.get(&id).ok().flatten().is_none() {
+                let Some(session) = registry.get(&id).ok().flatten() else {
                     return Err(agent_client_protocol::Error::invalid_params()
                         .data(format!("unknown session {id}")));
-                }
+                };
                 for update in registry.bridge().transcript(&id) {
-                    if let Ok(typed) = serde_json::from_value::<SessionUpdate>(update.update) {
-                        let _ = cx.send_notification(SessionNotification::new(
-                            req.session_id.clone(),
-                            typed,
-                        ));
+                    if let Ok(typed) = serde_json::from_value::<SessionUpdate>(update.update.clone())
+                    {
+                        let mut notification =
+                            SessionNotification::new(req.session_id.clone(), typed);
+                        if let Some(turn_id) = update_turn_id(&update.update) {
+                            notification = notification.meta(turn_meta(turn_id));
+                        }
+                        let _ = cx.send_notification(notification);
                     }
                 }
+                // Push the session data tabs (Context/Files/Git/Diff) their
+                // initial state when the transcript attaches.
+                send_rig_notifications(&cx, &session);
                 responder.respond(LoadSessionResponse::new())
             },
             on_receive_request!(),
@@ -378,27 +398,28 @@ fn build_agent(
                         .data(format!("unknown session {id}")));
                 };
                 let prompt = prompt_text(&req);
-                // Clear stale pending updates so only this turn's are streamed.
-                let _ = registry.bridge().drain_updates(&id);
-                let result = registry.run_turn_and_wait(session, prompt).await;
-                // Stream the turn's updates as `session/update` notifications so
-                // the transcript client renders them live (not only on reload).
-                for update in registry.bridge().drain_updates(&id) {
-                    if let Ok(typed) = serde_json::from_value::<SessionUpdate>(update.update) {
-                        let _ = cx.send_notification(SessionNotification::new(
-                            req.session_id.clone(),
-                            typed,
-                        ));
-                    }
-                }
-                // A failed turn is an error, not a refusal: surface it so the
-                // client can mark the turn failed instead of reading a normal
-                // (often empty) reply. The error-marked transcript chunk was
-                // streamed above and carries the detail.
-                if result.stop_reason == "error" {
-                    return Err(agent_client_protocol::Error::internal_error().data(result.output));
-                }
-                responder.respond(PromptResponse::new(StopReason::EndTurn))
+                let turn_id = uuid::Uuid::new_v4().to_string();
+                let cancellation = responder.cancellation();
+                let cancels = prompt_cancels.clone();
+                let cx_task = cx.clone();
+                // Run the turn off the dispatch loop so a second prompt is read
+                // immediately and queues behind this one (the per-session FIFO
+                // in `harness_runner`), instead of blocking the reader.
+                cx.spawn(async move {
+                    run_prompt_turn(
+                        registry,
+                        cancels,
+                        cx_task,
+                        id,
+                        session,
+                        prompt,
+                        turn_id,
+                        responder,
+                        cancellation,
+                    )
+                    .await
+                })?;
+                Ok(())
             },
             on_receive_request!(),
         )
@@ -406,7 +427,14 @@ fn build_agent(
             async move |notif: CancelNotification, _cx| {
                 // A scoped connection may only cancel its own session; a
                 // cross-session cancel is dropped rather than surfaced.
-                let _ = check_session(&cancel_scope, &notif.session_id);
+                if check_session(&cancel_scope, &notif.session_id).is_ok() {
+                    let session_id = notif.session_id.to_string();
+                    if let Some(turn_id) = cancel_bridge.active_turn(&session_id) {
+                        // Only the active turn is cancelled; queued prompts keep
+                        // their place and still run.
+                        cancel_cancels.cancel(&turn_id);
+                    }
+                }
                 Ok::<(), agent_client_protocol::Error>(())
             },
             agent_client_protocol::on_receive_notification!(),
@@ -424,6 +452,206 @@ fn prompt_text(req: &PromptRequest) -> String {
         }
     }
     out
+}
+
+/// Live cancel signals for in-flight prompt turns, keyed by turn id so
+/// `session/cancel` reaches the active turn without touching queued prompts.
+#[derive(Clone, Default)]
+struct TurnRegistry {
+    inner: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+}
+
+impl TurnRegistry {
+    fn register(&self, turn_id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.inner
+            .lock()
+            .expect("turn registry")
+            .insert(turn_id.to_string(), tx);
+        rx
+    }
+
+    fn cancel(&self, turn_id: &str) -> bool {
+        self.inner
+            .lock()
+            .expect("turn registry")
+            .get(turn_id)
+            .map(|tx| tx.send(true).is_ok())
+            .unwrap_or(false)
+    }
+
+    fn clear(&self, turn_id: &str) {
+        self.inner.lock().expect("turn registry").remove(turn_id);
+    }
+}
+
+fn turn_meta(turn_id: &str) -> Meta {
+    let mut meta = Meta::new();
+    meta.insert("turnId".to_string(), Value::String(turn_id.to_string()));
+    meta
+}
+
+fn stop_reason(name: &str) -> StopReason {
+    match name {
+        "cancelled" => StopReason::Cancelled,
+        "refusal" => StopReason::Refusal,
+        _ => StopReason::EndTurn,
+    }
+}
+
+fn send_ext(cx: &ConnectionTo<Client>, method: &str, params: Value) {
+    if let Ok(raw) = serde_json::value::to_raw_value(&params) {
+        let notification =
+            AgentNotification::ExtNotification(ExtNotification::new(method, raw.into()));
+        let _ = cx.send_notification(notification);
+    }
+}
+
+/// Push the session context / git status / file diff as `_rig/*` extension
+/// notifications so the chat's Context/Files/Git/Diff tabs update.
+fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &SessionRecord) {
+    let Some(fs) = session.fs.as_ref() else {
+        return;
+    };
+    let home = std::path::Path::new(&fs.home_dir);
+    let context = read_session_context(home);
+    send_ext(
+        cx,
+        "_rig/session_context",
+        json!({
+            "sessionId": session.id,
+            "agent": session.agent,
+            "backend": session.backend,
+            "status": session.status.as_str(),
+            "workdir": fs.workdir_host_path,
+            "base": fs.root_store_path,
+            "context": redact_secrets(&context),
+        }),
+    );
+    let workdir = std::path::Path::new(&fs.workdir_host_path);
+    if let Ok(status) = session_git::git_status(workdir) {
+        send_ext(
+            cx,
+            "_rig/git_status",
+            json!({"sessionId": session.id, "status": status}),
+        );
+    }
+    if let Ok(diff) = session_git::git_diff(workdir, None) {
+        send_ext(
+            cx,
+            "_rig/file_diff",
+            json!({"sessionId": session.id, "diff": diff}),
+        );
+    }
+}
+
+/// Run one ACP prompt turn off the dispatch loop: stream its updates live,
+/// honour `session/cancel` (abort the active turn) and `$/cancel_request` (drop
+/// a queued prompt), then respond with `_meta.turnId`.
+#[allow(clippy::too_many_arguments)]
+async fn run_prompt_turn(
+    registry: Arc<SessionRegistry>,
+    cancels: TurnRegistry,
+    cx: ConnectionTo<Client>,
+    session_id: String,
+    session: SessionRecord,
+    prompt: String,
+    turn_id: String,
+    responder: Responder<PromptResponse>,
+    cancellation: RequestCancellation,
+) -> Result<(), agent_client_protocol::Error> {
+    let bridge = registry.bridge().clone();
+    // Subscribe before the turn is admitted so no update is missed.
+    let mut updates = bridge.subscribe(&session_id);
+    // Drop any stale queued updates; this turn's arrive through the live
+    // subscription above.
+    let _ = bridge.drain_updates(&session_id);
+    let mut cancel_rx = cancels.register(&turn_id);
+    let mut updates_open = true;
+    let mut cancel_open = true;
+
+    let send_update = |update: Value| {
+        if update_turn_id(&update) != Some(turn_id.as_str()) {
+            return;
+        }
+        if let Ok(typed) = serde_json::from_value::<SessionUpdate>(update) {
+            let _ = cx.send_notification(
+                SessionNotification::new(session_id.clone(), typed).meta(turn_meta(&turn_id)),
+            );
+        }
+    };
+
+    let mut turn = Box::pin(registry.run_turn_and_wait_with_turn(
+        session,
+        prompt,
+        Some(&turn_id),
+    ));
+    let mut cancelled = Box::pin(cancellation.cancelled());
+
+    enum Outcome {
+        Done(HarnessRunResult),
+        Cancelled,
+    }
+    let outcome = loop {
+        tokio::select! {
+            result = &mut turn => break Outcome::Done(result),
+            res = cancel_rx.changed(), if cancel_open => {
+                match res {
+                    Ok(()) => {
+                        if *cancel_rx.borrow() {
+                            break Outcome::Cancelled;
+                        }
+                    }
+                    Err(_) => cancel_open = false,
+                }
+            }
+            _ = &mut cancelled => break Outcome::Cancelled,
+            maybe = updates.recv(), if updates_open => {
+                match maybe {
+                    Ok(update) => send_update(update),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => updates_open = false,
+                }
+            }
+        }
+    };
+
+    // Dropping the turn future releases the per-session FIFO for the next
+    // queued prompt.
+    let was_active = bridge.active_turn(&session_id).as_deref() == Some(turn_id.as_str());
+    drop(turn);
+    cancels.clear(&turn_id);
+    if matches!(outcome, Outcome::Cancelled) && was_active {
+        rig_runtime_core::session_services::cancel_acp_work(&session_id);
+        bridge.clear_active_turn(&session_id);
+    }
+
+    // Drain updates that landed between the last select and the turn settling.
+    while updates_open {
+        match updates.try_recv() {
+            Ok(update) => send_update(update),
+            Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+            Err(_) => updates_open = false,
+        }
+    }
+    // Keep the queued-update buffer from growing across a session's turns.
+    let _ = bridge.drain_updates(&session_id);
+
+    if let Ok(Some(fresh)) = registry.get(&session_id) {
+        send_rig_notifications(&cx, &fresh);
+    }
+
+    match outcome {
+        Outcome::Done(result) if result.stop_reason == "error" => responder
+            .respond_with_result(Err(agent_client_protocol::Error::internal_error()
+                .data(result.output))),
+        Outcome::Done(result) => responder.respond_with_result(Ok(
+            PromptResponse::new(stop_reason(&result.stop_reason)).meta(turn_meta(&turn_id)),
+        )),
+        Outcome::Cancelled => responder.respond_with_result(Ok(
+            PromptResponse::new(StopReason::Cancelled).meta(turn_meta(&turn_id)),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -574,5 +802,20 @@ mod tests {
 
         let unbound: SharedScope = Arc::new(Mutex::new(AcpScope::FirstMessage));
         assert!(check_session(&unbound, &SessionId::from("s1".to_string())).is_err());
+    }
+
+    #[tokio::test]
+    async fn turn_registry_cancels_only_the_targeted_turn() {
+        let registry = TurnRegistry::default();
+        let mut first = registry.register("turn-1");
+        let second = registry.register("turn-2");
+        assert!(!*first.borrow());
+        assert!(registry.cancel("turn-1"));
+        first.changed().await.expect("changed");
+        assert!(*first.borrow());
+        // The other turn is untouched: a queued prompt must keep running.
+        assert!(!*second.borrow());
+        registry.clear("turn-1");
+        assert!(!registry.cancel("turn-1"));
     }
 }
