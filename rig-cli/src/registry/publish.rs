@@ -626,6 +626,13 @@ fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RigError> {
     Ok(())
 }
 
+/// Metadata files are tiny and must win over a stale remote copy: a narinfo
+/// that points at a missing NAR is exactly the break this repairs, and skipping
+/// it because the key already exists would preserve the break forever.
+fn cache_file_overwrites(rel: &str) -> bool {
+    rel.ends_with(".narinfo") || rel == "nix-cache-info"
+}
+
 /// Upload every file in a local binary cache once. Content-addressed files that
 /// already exist remotely are skipped.
 pub fn sync_binary_cache_to_s3(
@@ -652,7 +659,7 @@ pub fn sync_binary_cache_to_s3(
             .to_string_lossy()
             .replace('\\', "/");
         let key = format!("{prefix}/{rel}");
-        if block_on(client.head(&key))? {
+        if !cache_file_overwrites(&rel) && block_on(client.head(&key))? {
             skipped += 1;
             continue;
         }
@@ -2103,6 +2110,14 @@ mod tests {
     use crate::core::card::{CardSystemClosure, RepoCatalogEntry};
     use crate::nix::eval::{Trigger, TriggerProvider};
     use crate::registry::pull::{RegistryDecl, RegistryLayers};
+
+    #[test]
+    fn cache_metadata_is_always_overwritten() {
+        assert!(cache_file_overwrites("abc.narinfo"));
+        assert!(cache_file_overwrites("nix-cache-info"));
+        assert!(!cache_file_overwrites("nar/abc.nar.xz"));
+        assert!(!cache_file_overwrites("nar/abc.nar.zst"));
+    }
 
     fn cfg_with_layer_registry(registry: &str, base_url: &str) -> KitConfig {
         let mut registries = std::collections::BTreeMap::new();
