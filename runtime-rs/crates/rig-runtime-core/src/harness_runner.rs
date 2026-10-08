@@ -437,6 +437,45 @@ pub async fn deliver_http_work(
     }
 }
 
+/// One NDJSON frame from a work service.
+enum NdjsonRecord {
+    /// A streamed ACP update.
+    Update(Value),
+    /// The early receipt the service emits before the turn settles.
+    Receipt(Value),
+    /// The final settlement record.
+    Result(Value),
+    /// A frame with nothing to record.
+    Ignore,
+}
+
+/// Classify one NDJSON frame. The flue service echoes the receipt on its final
+/// settlement record, so a record's result keys (`ok`/`stopReason`/`output`/
+/// `code`) must win over a bare `receipt` line; otherwise the whole turn is
+/// dropped and the transcript reads `(empty)`.
+fn classify_ndjson_record(record: &Value) -> NdjsonRecord {
+    if let Some(update) = record.get("update") {
+        return if update.is_null() {
+            NdjsonRecord::Ignore
+        } else {
+            NdjsonRecord::Update(update.clone())
+        };
+    }
+    let is_result = ["ok", "stopReason", "output", "code"]
+        .iter()
+        .any(|key| record.get(*key).is_some());
+    if !is_result {
+        if let Some(value) = record.get("receipt") {
+            return if value.is_null() {
+                NdjsonRecord::Ignore
+            } else {
+                NdjsonRecord::Receipt(value.clone())
+            };
+        }
+    }
+    NdjsonRecord::Result(record.clone())
+}
+
 async fn read_ndjson_work(
     response: reqwest::Response,
     status: u16,
@@ -471,29 +510,26 @@ async fn read_ndjson_work(
             let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
                 continue;
             };
-            if let Some(value) = record.get("receipt") {
-                if !value.is_null() {
-                    receipt = Some(value.clone());
-                }
-                continue;
-            }
-            if let Some(update) = record.get("update") {
-                if !update.is_null() {
-                    collected.push(update.clone());
-                    if let Some(callback) = &on_update {
-                        callback(update);
-                    }
-                }
-                continue;
-            }
-            final_record = record.clone();
-            if let Some(extras) = work_updates(record.get("updates")) {
-                for update in extras {
-                    collected.push(update.clone());
+            match classify_ndjson_record(&record) {
+                NdjsonRecord::Update(update) => {
                     if let Some(callback) = &on_update {
                         callback(&update);
                     }
+                    collected.push(update);
                 }
+                NdjsonRecord::Receipt(value) => receipt = Some(value),
+                NdjsonRecord::Result(record) => {
+                    final_record = record.clone();
+                    if let Some(extras) = work_updates(record.get("updates")) {
+                        for update in extras {
+                            collected.push(update.clone());
+                            if let Some(callback) = &on_update {
+                                callback(&update);
+                            }
+                        }
+                    }
+                }
+                NdjsonRecord::Ignore => {}
             }
         }
     }
@@ -814,6 +850,39 @@ mod tests {
         // A service that answered `ok:false` settled terminally.
         let failed = work_result_from_record(500, false, &serde_json::json!({"ok": false}));
         assert!(!failed.transient);
+    }
+
+    #[test]
+    fn ndjson_classifies_result_with_receipt_as_the_result() {
+        // The flue service echoes the receipt on the settlement line; if that
+        // reads as a bare receipt, `read_ndjson_work` drops the whole turn.
+        let settlement = serde_json::json!({
+            "ok": false,
+            "stopReason": "error",
+            "output": "[flue] The agent requires a model.",
+            "code": 1,
+            "receipt": {"submissionId": "sub_1"}
+        });
+        match classify_ndjson_record(&settlement) {
+            NdjsonRecord::Result(record) => {
+                assert_eq!(record["output"], "[flue] The agent requires a model.")
+            }
+            _ => panic!("a settlement that carries a receipt must be the result"),
+        }
+        // A bare receipt is the early line.
+        match classify_ndjson_record(&serde_json::json!({"receipt": {"submissionId": "sub_1"}})) {
+            NdjsonRecord::Receipt(value) => assert_eq!(value["submissionId"], "sub_1"),
+            _ => panic!("a bare receipt must classify as a receipt"),
+        }
+        // A streamed update is neither.
+        match classify_ndjson_record(
+            &serde_json::json!({"update": {"sessionUpdate": "agent_message_chunk"}}),
+        ) {
+            NdjsonRecord::Update(update) => {
+                assert_eq!(update["sessionUpdate"], "agent_message_chunk")
+            }
+            _ => panic!("an update frame must classify as an update"),
+        }
     }
 
     #[test]
