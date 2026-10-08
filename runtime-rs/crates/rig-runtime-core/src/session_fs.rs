@@ -387,7 +387,11 @@ pub struct PrepareInput {
 fn ensure_store_nix(root_store_path: &str) -> Option<String> {
     let nix = std::fs::canonicalize(rig_core::nix::bin::resolve_nix().ok()?).ok()?;
     let s = nix.to_string_lossy();
-    let name = s.strip_prefix("/nix/store/")?.split('/').next()?.to_string();
+    let name = s
+        .strip_prefix("/nix/store/")?
+        .split('/')
+        .next()?
+        .to_string();
     let store_dir = nix_store_source(root_store_path);
     let root = Path::new(&store_dir).parent()?.parent()?;
     let pkg = format!("/nix/store/{name}");
