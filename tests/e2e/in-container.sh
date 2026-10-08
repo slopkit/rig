@@ -155,6 +155,7 @@ import base64, json, os, socket, ssl, struct, sys
 host, port, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 value = sys.argv[4] if len(sys.argv) > 4 else ""
 other = sys.argv[5] if len(sys.argv) > 5 else ""
+show_proto = len(sys.argv) > 6 and sys.argv[6] == "proto"
 
 
 def send_text(sock, text):
@@ -224,8 +225,16 @@ except OSError:
     print("000")
     sys.exit(0)
 status = data.split("\r\n", 1)[0].split(" ")[1] if data else "000"
+proto = ""
+for header_line in data.split("\r\n")[1:]:
+    if not header_line:
+        break
+    name, _, val = header_line.partition(":")
+    if name.strip().lower() == "sec-websocket-protocol":
+        proto = val.strip()
+        break
 if not other or status != "101":
-    print(status)
+    print(f"{status} proto={proto}" if show_proto else status)
     sock.close()
     sys.exit(0)
 # Handshake authenticated; now exercise an in-band call against `other`.
@@ -251,6 +260,16 @@ ws_status() { python3 /tmp/rig-ws-check.py 127.0.0.1 "$PORT" "$1" "$2"; }
 code="$(ws_status token "$TOKEN")"
 [ "$code" = "101" ] || fail "session-token ACP WS handshake returned $code, want 101"
 ok "session token opens the ACP WebSocket"
+
+# A browser aborts a WebSocket handshake unless the server selects one of the
+# offered subprotocols, so the ACP server must echo the one it authenticated
+# with.
+proto="$(python3 /tmp/rig-ws-check.py 127.0.0.1 "$PORT" token "$TOKEN" "" proto)"
+must_contain "$proto" "proto=rig.acp.token.$TOKEN" \
+  "session-token handshake echoes the selected subprotocol"
+proto="$(python3 /tmp/rig-ws-check.py 127.0.0.1 "$PORT" first "" "" proto)"
+must_contain "$proto" "proto=rig.acp.first-message" \
+  "first-message handshake echoes the selected subprotocol"
 
 code="$(ws_status none "")"
 [ "$code" = "401" ] || fail "credential-less ACP WS handshake returned $code, want 401"

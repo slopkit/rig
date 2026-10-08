@@ -23,7 +23,7 @@ use agent_client_protocol::{on_receive_request, Agent, ConnectTo};
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Router,
@@ -111,8 +111,13 @@ fn build_router(
 /// and non-upgrade requests (including `OPTIONS`) still require the global
 /// credential exactly as `require_bearer` did.
 pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    // The WebSocket subprotocol also carries the session token. A browser fails
+    // the handshake unless the server echoes the protocol it selected, so keep
+    // the offered one and set it on the `101` response (see
+    // `select_subprotocol`).
+    let protocol = negotiated_subprotocol(request.headers());
     if crate::authorized(&state.token, request.headers()) {
-        return next.run(request).await;
+        return select_subprotocol(next.run(request).await, protocol.as_deref());
     }
     let Some(scope) = ws_scope(
         &state.session_tokens,
@@ -128,12 +133,45 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
         scope,
     );
     match router.oneshot(request).await {
-        Ok(response) => response,
+        Ok(response) => select_subprotocol(response, protocol.as_deref()),
         Err(err) => {
             tracing::error!("acp scoped router failed: {err}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error\n").into_response()
         }
     }
+}
+
+/// The subprotocol we authenticated with, if the client offered one of the two
+/// this endpoint defines. The ACP HTTP server never negotiates a subprotocol, so
+/// the `101` it returns would otherwise omit `Sec-WebSocket-Protocol` and a
+/// browser would abort the handshake with close code 1006.
+fn negotiated_subprotocol(headers: &HeaderMap) -> Option<String> {
+    let protocols = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|value| value.to_str().ok())?;
+    for protocol in protocols.split(',') {
+        let protocol = protocol.trim();
+        if protocol.starts_with(WS_TOKEN_PROTOCOL_PREFIX) || protocol == WS_FIRST_MESSAGE_PROTOCOL {
+            return Some(protocol.to_string());
+        }
+    }
+    None
+}
+
+/// Echo the selected subprotocol on an accepted upgrade. A non-upgrade response
+/// is returned untouched.
+fn select_subprotocol(mut response: Response, protocol: Option<&str>) -> Response {
+    if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+        return response;
+    }
+    if let Some(protocol) = protocol {
+        if let Ok(value) = HeaderValue::from_str(protocol) {
+            response
+                .headers_mut()
+                .insert(header::SEC_WEBSOCKET_PROTOCOL, value);
+        }
+    }
+    response
 }
 
 /// A session token (subprotocol or query) or the first-message marker, or
@@ -449,6 +487,59 @@ mod tests {
             ws_scope(&store, &headers, ""),
             Some(AcpScope::FirstMessage)
         ));
+    }
+
+    #[test]
+    fn negotiated_subprotocol_selects_the_offered_protocol() {
+        let mut headers = upgrade_headers();
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("rig.acp.token.abc"),
+        );
+        assert_eq!(
+            negotiated_subprotocol(&headers).as_deref(),
+            Some("rig.acp.token.abc")
+        );
+
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("rig.acp.first-message"),
+        );
+        assert_eq!(
+            negotiated_subprotocol(&headers).as_deref(),
+            Some("rig.acp.first-message")
+        );
+
+        assert!(negotiated_subprotocol(&HeaderMap::new()).is_none());
+        let mut unrelated = upgrade_headers();
+        unrelated.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("chat, superchat"),
+        );
+        assert!(negotiated_subprotocol(&unrelated).is_none());
+    }
+
+    #[test]
+    fn select_subprotocol_echoes_only_on_an_accepted_upgrade() {
+        let mut accepted = Response::new(axum::body::Body::empty());
+        *accepted.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        let accepted = select_subprotocol(accepted, Some("rig.acp.first-message"));
+        assert_eq!(
+            accepted
+                .headers()
+                .get(header::SEC_WEBSOCKET_PROTOCOL)
+                .unwrap(),
+            "rig.acp.first-message"
+        );
+
+        let rejected = select_subprotocol(
+            (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response(),
+            Some("rig.acp.first-message"),
+        );
+        assert!(rejected
+            .headers()
+            .get(header::SEC_WEBSOCKET_PROTOCOL)
+            .is_none());
     }
 
     #[test]
