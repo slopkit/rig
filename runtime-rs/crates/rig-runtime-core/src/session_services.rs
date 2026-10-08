@@ -370,6 +370,7 @@ async fn start_each(
             unshare_pid: true,
             die_with_parent: true,
             extra_args: guard.extra_args,
+            nix_store: fs.nix_store_mount(),
         })?;
         let ready_note = service
             .ready

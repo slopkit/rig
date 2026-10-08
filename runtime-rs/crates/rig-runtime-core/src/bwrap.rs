@@ -177,6 +177,23 @@ pub fn format_bwrap_spawn_hint(stderr: &str) -> String {
         .to_string()
 }
 
+/// Writable per-session Nix store: an overlay of the shared store (lower) with
+/// a session-private upper/work, the session store DB state bound at
+/// `/nix/var/nix`, and the `nix` bin dir to prepend to `PATH`.
+#[derive(Debug, Clone, Default)]
+pub struct NixStoreMount {
+    /// Shared store directory used as the overlay lower (`…/nix/store`).
+    pub lower: String,
+    /// Per-session overlay upper (host path).
+    pub upper: String,
+    /// Per-session overlay work dir (host path, same filesystem as `upper`).
+    pub work: String,
+    /// Per-session state dir, bound at `/nix/var/nix`.
+    pub state: String,
+    /// Extra PATH entry holding the runtime-provided `nix` (`/nix/store/…/bin`).
+    pub nix_bin: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BwrapOpts {
     pub root_store_path: String,
@@ -190,6 +207,8 @@ pub struct BwrapOpts {
     pub die_with_parent: bool,
     /// Extra bwrap args inserted before the command (secretGuard socket bind).
     pub extra_args: Vec<String>,
+    /// When set, `/nix/store` is a writable per-session overlay.
+    pub nix_store: Option<NixStoreMount>,
 }
 
 /// Full `bwrap ...` argv for entering a session root.
@@ -235,11 +254,35 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
     }
     argv.push("--tmpfs".to_string());
     argv.push("/tmp".to_string());
-    for value in ["/dev", "/proc", "/nix", "/nix/store"] {
-        argv.push("--dir".to_string());
-        argv.push(value.to_string());
+    match &opts.nix_store {
+        Some(m) => {
+            for value in ["/dev", "/proc", "/nix"] {
+                argv.push("--dir".to_string());
+                argv.push(value.to_string());
+            }
+            // Writable per-session store: overlay the shared store (lower) with
+            // a session-private upper so `nix` builds/substitutes copy-up.
+            argv.push("--overlay-src".to_string());
+            argv.push(m.lower.clone());
+            argv.push("--overlay".to_string());
+            argv.push(m.upper.clone());
+            argv.push(m.work.clone());
+            argv.push("/nix/store".to_string());
+            // Writable store state (DB seeded from the shared store).
+            argv.push("--dir".to_string());
+            argv.push("/nix/var/nix".to_string());
+            argv.push("--bind".to_string());
+            argv.push(m.state.clone());
+            argv.push("/nix/var/nix".to_string());
+        }
+        None => {
+            for value in ["/dev", "/proc", "/nix", "/nix/store"] {
+                argv.push("--dir".to_string());
+                argv.push(value.to_string());
+            }
+            argv.extend(nix_store_bind(&opts.root_store_path));
+        }
     }
-    argv.extend(nix_store_bind(&opts.root_store_path));
     argv.push("--bind".to_string());
     argv.push(opts.home_dir.clone());
     argv.push(GUEST_HOME.to_string());
@@ -260,7 +303,12 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
         argv.push(value.to_string());
     };
     setenv("HOME", GUEST_HOME);
-    setenv("PATH", "/bin:/usr/bin");
+    let mut path = "/bin:/usr/bin".to_string();
+    if let Some(bin) = opts.nix_store.as_ref().and_then(|m| m.nix_bin.as_deref()) {
+        path.push(':');
+        path.push_str(bin);
+    }
+    setenv("PATH", &path);
     setenv("TMPDIR", "/tmp");
     setenv("XDG_CACHE_HOME", &format!("{GUEST_HOME}/.cache"));
     setenv("XDG_STATE_HOME", &format!("{GUEST_HOME}/.local/state"));
