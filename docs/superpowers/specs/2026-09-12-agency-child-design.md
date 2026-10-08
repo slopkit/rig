@@ -1,7 +1,7 @@
 # Agency child and Cursor skill
 
 Date: 2026-09-12
-Status: draft
+Status: accepted (implemented in de97915; preview `GITLAB_TOKEN` scope corrected in 7490c12)
 Related: [`2026-09-07-flue-session-service-design.md`](./2026-09-07-flue-session-service-design.md),
 Agency `AGENTS.md` (GitLab `slopkit/agency`)
 
@@ -128,9 +128,10 @@ fleet.
 - Its own **5Gi** PVC and empty `/data`.
 - A `RIG_RUNTIME_TOKEN` generated in the review job.
 - Model keys (`DEEPSEEK_API_KEY`) so a harness can start.
-- No GitLab or Flue secrets. `GET /` stays public. Session create against the
-  preview URL uses the preview token (`rig runtime login` / session create
+- No Flue secrets. `GET /` stays public. Session create against the preview
+  URL uses the preview token (`rig runtime login` / session create
   on `https://slopkit-rig-rev-<slug>.slopkit.dev`).
+- `GITLAB_TOKEN` moved onto preview later (7490c12, see As built below).
 
 A pulled agent can run on preview. `agency-*` role images that comment as
 kit-developer are out of scope for preview.
@@ -145,7 +146,8 @@ No new Nix composition checks. This is child wiring plus a Cursor skill.
 - `.slopkit/config.ts` has `previewEnvironments: true`.
 - The skill states the three-way ask and the dispatch path.
 - Review job dotenv has `PUSH_ENVIRONMENT_URL`. Preview deploy uses 5Gi plus
-  a generated token and omits prod Flue/GitLab tokens.
+  a generated token and omits prod Flue tokens. `GITLAB_TOKEN` arrives on
+  preview later (7490c12).
 - Manual once: register the GitLab webhook; confirm `kit:ensure-agent-members`
   can run. Do not add a live webhook call to unit tests.
 
@@ -158,3 +160,35 @@ No new Nix composition checks. This is child wiring plus a Cursor skill.
 | Preview `deploy.nix` / CI review jobs | this repo (Push lifecycle) |
 | Role agents, `mr_set_status`, staged split | Agency (`slopkit/agency`) |
 | Named sessions `agency-*-*` | production Rig + kit-relay |
+
+## As built (7490c12)
+
+Preview now carries `GITLAB_TOKEN`. That softens the isolation rule above, deliberately and
+with a scope.
+
+[`deploy.nix`](../../../deploy.nix) moved `GITLAB_TOKEN` out of the production-only branch,
+so both environments take `variables.GITLAB_GROUP_ACCESS_TOKEN or variables.GITLAB_TOKEN`.
+The reason is the gawk agent-mode review app: it pushes its dashboard repo from a session
+running on the preview runtime.
+
+The token only reaches a session because a layer asks for it. The runtime resolves no
+secret name of its own; it reads the materialized SecretSpec manifest and resolves what
+composed layers declare. The gawk layer lists `GITLAB_TOKEN`, and this repo's own
+[`layers/gitlab`](../../../layers/gitlab/default.nix) does the same (`required = true`), so
+the value has to exist in the runtime env for the scope to resolve. Set it only on
+production and a preview session sees nothing to resolve, and the push fails.
+
+What preview still does not get: `FLUE_DATABASE_URL` and `DATABASE_URL` stay
+production-only, preview keeps its own 5Gi PVC and empty `/data`, its `RIG_RUNTIME_TOKEN`
+comes from the review job, and the per-role `KIT_TOKEN_<ROLE>` PATs still arrive per
+session from the trigger's `x-kit-session-env` header rather than from the runtime. So a
+preview session can push to the GitLab group as the token's user and still cannot read the
+Flue database or the role PATs.
+
+One consequence worth stating plainly: the review app runs with a group token, so anything
+running there can write to the group. It is a one-day, `slopkit-rig-rev-<slug>` app, not a
+general-purpose environment for third-party agents.
+
+`deploy_review` fires on `merge_request_event`, so `GITLAB_GROUP_ACCESS_TOKEN` has to be
+visible to merge-request pipelines. A protected variable resolves empty there, the preview
+session gets no token, and the push fails again for a different reason.

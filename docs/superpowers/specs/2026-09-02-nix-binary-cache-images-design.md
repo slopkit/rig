@@ -25,7 +25,8 @@ is `nix copy`.
    packages, the agent root, and the materialize derivation, then uploads
    that cache dir to `$repo/cache/` (`nix-cache-info`, `*.narinfo`,
    `nar/*.nar.xz`). Existing objects are skipped. Same store path ⇒ one
-   object. Package-less layers publish a card only.
+   object. Package-less layers publish a card only. (A skip that keeps a
+   half-written cache alive is fixed in 7490c12. See As built.)
 3. **Card** (`card.json`) carries `storePath` when the image is a session
    root, optional `materializeStorePath`, and `cacheUrl`. The HTML card
    does not list store paths or a path table.
@@ -49,3 +50,28 @@ Signing is off for this cut (`require-sigs = false`). Add a cache key later.
   existing public-read upload).
 - GC of `/data/store` (add roots later).
 - Replacing flake pull/locks for *compose* — this is the runtime image path.
+
+## As built (7490c12)
+
+The publish cache repairs itself after a lost NAR
+([`runtime-rs/crates/rig-core/src/nix/cache.rs`](../../../runtime-rs/crates/rig-core/src/nix/cache.rs)).
+
+`copy_to_cache` skips `nix copy` when every requested path is already in the local cache
+(`$RIG_NIX_CACHE_DIR`, else `$XDG_CACHE_HOME/rig/nix-cache`), and that check does cover a
+missing NAR. The gap was a dangling narinfo for a *reference*: the closure check fails, so
+we call `nix copy`, but `nix copy --to` reads the present narinfo, decides the path is
+already there, and never walks into the dependency. The broken narinfo then goes to
+`$repo/cache/` with the rest of the directory and every later publish skips it again.
+
+`copy_to_cache` now prunes before copying. `prune_dangling_hash` reads each requested
+path's `References:` and recurses (memoized on a `BTreeSet`, so a shared dependency is
+visited once), then deletes any narinfo whose `URL:` file, `nar/*.nar.xz`, does not exist.
+It uses the same 32-character hash prefix as the narinfo name that `file_cache_has_hash`
+already walks, so the two agree on what "in the cache" means. The following `nix copy`
+rewrites the pruned entries from the local store, and the upload carries the repaired
+narinfo plus its NAR.
+
+`copy_from_cache` is unchanged. Two unit tests cover the prune:
+`prune_drops_dangling_narinfo_and_keeps_complete` and
+`prune_walks_references_to_a_dangling_dependency` (a complete root narinfo survives while
+its dangling dependency's goes).
