@@ -356,3 +356,28 @@ service's message, for example `[flue] The agent requires a model`.
 
 The receipt the runtime persists on `pendingTurn` is unchanged: the settlement's own
 `receipt` wins, and the early line is the fallback.
+
+---
+
+## As built (9e1c2e8)
+
+The composed default model reaches a Flue agent as configuration. Before this commit the
+Flue harness module ignored `models.default`, so an agent module had to hardcode
+`useModel(...)`, and a composition without one failed `[flue] The agent requires a model`.
+
+- [`modules/harness/flue.nix`](../../../modules/harness/flue.nix) writes `model` into
+  `harness.json` when the composed `models.default` is set, next to `mode` and
+  `privileged`. A composition with no default leaves the key out.
+- [`portable-hooks.mjs`](../../../layers/flue/server/src/portable-hooks.mjs) gains
+  `loadModel(home)`: it returns `harness.json` `model` when that value is a non-empty
+  string, and `undefined` for a missing key, a missing file, or unparsable JSON.
+- [`server.mjs`](../../../layers/flue/server/src/server.mjs) calls `loadModel()` before it
+  imports the agent module, and sets `FLUE_MODEL` only when the environment has no
+  `FLUE_MODEL` yet. A layer or session env value therefore wins over `models.default`.
+- The `flue-service-env` check asserts `.model == "deepseek/deepseek-chat"` in the
+  materialized `harness.json` (its test agent sets `flue.models.default`), and the
+  `flue-hooks` check greps `loadModel` out of the built `server.mjs`. `flue-hooks-unit`
+  runs `portable-hooks.test.mjs`, which covers a set model, another key, and no file.
+
+Agent modules still call `useModel(...)` once, because Flue requires that call. Only the
+value is configuration-driven now.
