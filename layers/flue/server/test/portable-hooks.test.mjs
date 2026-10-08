@@ -102,15 +102,31 @@ test("session.start, prompt.submit, and session.idle map to hooks", () => {
       { hook: "session.idle", layer: "base", command: "s-idle" },
       { hook: "tool.before", layer: "base", command: "never" },
     ],
-    run: (command) => fired.push(command),
+    run: (command, meta) => fired.push({ command, meta }),
   });
 
-  handle({ type: "agent_start" });
+  handle({ type: "agent_start", harness: "flue" });
+  handle({ type: "agent_start", harness: "flue" }); // once per process
   handle({ type: "submission_queued", submissionId: "s1" });
+  handle({ type: "submission_queued", submissionId: "s1" }); // replay dedup
+  handle({ type: "submission_queued", submissionId: "s2" });
   handle({ type: "idle" });
   handle({ type: "log", level: "info", message: "ignored" });
 
-  assert.deepEqual(fired, ["s-start", "s-prompt", "s-idle"]);
+  assert.deepEqual(
+    fired.map((entry) => entry.command),
+    ["s-start", "s-prompt", "s-prompt", "s-idle"],
+  );
+  const start = fired.find((entry) => entry.command === "s-start").meta;
+  assert.equal(start.hook, "session.start");
+  assert.equal(start.layer, "base");
+  assert.equal(start.event.type, "agent_start");
+  const prompt = fired.find((entry) => entry.command === "s-prompt").meta;
+  assert.equal(prompt.hook, "prompt.submit");
+  assert.equal(prompt.input.submissionId, "s1");
+  assert.equal(prompt.event, undefined);
+  const idle = fired.find((entry) => entry.command === "s-idle").meta;
+  assert.equal(idle.event.type, "idle");
 });
 
 test("encodeMeta bounds an oversized payload before dropping detail", () => {

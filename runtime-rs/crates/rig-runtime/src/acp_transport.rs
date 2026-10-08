@@ -23,7 +23,7 @@ use agent_client_protocol::{on_receive_request, Agent, ConnectTo};
 use agent_client_protocol_http::{AcpHttpServer, CorsOptions, ServerOptions};
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Router,
@@ -101,11 +101,10 @@ fn build_router(
 /// cookie keep the exact behavior they had; on top of them, a WebSocket
 /// handshake may present a session token. When a session token wins, we serve
 /// the handshake from a router whose agent is bound to that one session, so the
-/// token cannot reach anything else. The HTTP (POST) path stays global-only.
+/// token cannot reach anything else. The HTTP (POST) path stays global-only,
+/// and non-upgrade requests (including `OPTIONS`) still require the global
+/// credential exactly as `require_bearer` did.
 pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
-    if request.method() == Method::OPTIONS {
-        return next.run(request).await;
-    }
     if crate::authorized(&state.token, request.headers()) {
         return next.run(request).await;
     }

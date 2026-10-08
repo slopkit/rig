@@ -559,6 +559,15 @@
               grep -q 'createHookHandler' "$flueServer/lib/flue-agent-server/portable-hooks.mjs"
               touch "$out"
             '';
+          flue-hooks-unit = pkgs.runCommand "rig-flue-hooks-unit"
+            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+            ''
+              mkdir -p server/src server/test
+              cp ${../../layers/flue/server/src/portable-hooks.mjs} server/src/portable-hooks.mjs
+              cp ${../../layers/flue/server/test/portable-hooks.test.mjs} server/test/portable-hooks.test.mjs
+              node --test server/test/portable-hooks.test.mjs
+              touch "$out"
+            '';
           triggers-behavior = pkgs.runCommand "rig-triggers-behavior"
             {
               mat = triggerMat;

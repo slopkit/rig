@@ -27,12 +27,6 @@ import { join } from "node:path";
 // "no detail available".
 const MAX_META_BYTES = 64 * 1024;
 
-const HOOK_EVENTS = {
-  agent_start: "session.start",
-  submission_queued: "prompt.submit",
-  idle: "session.idle",
-};
-
 /** Read the portable hook list materialize wrote next to the agent files. */
 export function loadHooks(home = process.env.HOME || "/home/agent") {
   try {
@@ -80,9 +74,16 @@ export function encodeMeta(meta) {
 /**
  * Build the observation handler. `run(command, meta)` is injected so tests can
  * observe hook execution without spawning processes.
+ *
+ * `session.start` fires once per process (the warm service is one session); the
+ * other events carry `event` (session hooks) or `input` (prompt.submit) to match
+ * the documented portable-hook shape. `prompt.submit` is de-duplicated by
+ * `submissionId` because Flue re-emits `submission_queued` on replay.
  */
 export function createHookHandler({ hooks, run }) {
   const toolCalls = new Map();
+  const seenSubmissions = new Set();
+  let started = false;
   const runHooks = (hookId, meta) => {
     for (const hook of hooks) {
       if (hook.hook !== hookId) continue;
@@ -121,8 +122,25 @@ export function createHookHandler({ hooks, run }) {
       });
       return;
     }
-    const hookId = HOOK_EVENTS[observation.type];
-    if (hookId) runHooks(hookId, { hook: hookId, input: {} });
+    if (observation.type === "agent_start") {
+      if (started) return;
+      started = true;
+      runHooks("session.start", { hook: "session.start", event: observation });
+      return;
+    }
+    if (observation.type === "idle") {
+      runHooks("session.idle", { hook: "session.idle", event: observation });
+      return;
+    }
+    if (observation.type === "submission_queued") {
+      const id =
+        typeof observation.submissionId === "string"
+          ? observation.submissionId
+          : undefined;
+      if (id !== undefined && seenSubmissions.has(id)) return;
+      if (id !== undefined) seenSubmissions.add(id);
+      runHooks("prompt.submit", { hook: "prompt.submit", input: observation });
+    }
   };
 }
 
