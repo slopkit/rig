@@ -86,9 +86,17 @@ pub fn deep_merge(target: &mut Value, patch: &Value) {
 /// Whether a context key names a secret, so its value must not leave the host.
 fn key_is_secret(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    ["token", "secret", "password", "passwd", "api_key", "apikey", "private_key"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "private_key",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Deep-copy `context` with secret-looking values replaced by a marker, keeping

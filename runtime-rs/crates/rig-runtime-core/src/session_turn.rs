@@ -122,20 +122,26 @@ mod tests {
                     prompt: Some(turn.to_string()),
                     context: None,
                 };
-                enqueue_session_turn(&session, Some(&work), &bridge, Some(turn), |on_update| async move {
-                    order.lock().expect("order").push(turn.to_string());
-                    on_update(&json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": turn}
-                    }));
-                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    HarnessRunResult {
-                        code: 0,
-                        stop_reason: "end_turn".into(),
-                        output: turn.to_string(),
-                        ..Default::default()
-                    }
-                })
+                enqueue_session_turn(
+                    &session,
+                    Some(&work),
+                    &bridge,
+                    Some(turn),
+                    |on_update| async move {
+                        order.lock().expect("order").push(turn.to_string());
+                        on_update(&json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": turn}
+                        }));
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        HarnessRunResult {
+                            code: 0,
+                            stop_reason: "end_turn".into(),
+                            output: turn.to_string(),
+                            ..Default::default()
+                        }
+                    },
+                )
                 .await
             }
         };

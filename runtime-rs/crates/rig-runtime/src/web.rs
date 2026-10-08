@@ -1384,7 +1384,12 @@ mod tests {
 
     #[test]
     fn kit_base_rejects_unsafe_values() {
-        for raw in ["javascript:alert(1)", "//evil.example/", "not a url", "<script>"] {
+        for raw in [
+            "javascript:alert(1)",
+            "//evil.example/",
+            "not a url",
+            "<script>",
+        ] {
             assert_eq!(kit_base_from(Some(raw)), DEFAULT_KIT_BASE, "{raw}");
         }
     }

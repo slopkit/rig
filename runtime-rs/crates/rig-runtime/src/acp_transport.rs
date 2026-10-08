@@ -371,7 +371,8 @@ fn build_agent(
                         .data(format!("unknown session {id}")));
                 };
                 for update in registry.bridge().transcript(&id) {
-                    if let Ok(typed) = serde_json::from_value::<SessionUpdate>(update.update.clone())
+                    if let Ok(typed) =
+                        serde_json::from_value::<SessionUpdate>(update.update.clone())
                     {
                         let mut notification =
                             SessionNotification::new(req.session_id.clone(), typed);
@@ -581,11 +582,7 @@ async fn run_prompt_turn(
         }
     };
 
-    let mut turn = Box::pin(registry.run_turn_and_wait_with_turn(
-        session,
-        prompt,
-        Some(&turn_id),
-    ));
+    let mut turn = Box::pin(registry.run_turn_and_wait_with_turn(session, prompt, Some(&turn_id)));
     let mut cancelled = Box::pin(cancellation.cancelled());
 
     enum Outcome {
@@ -642,15 +639,17 @@ async fn run_prompt_turn(
     }
 
     match outcome {
-        Outcome::Done(result) if result.stop_reason == "error" => responder
-            .respond_with_result(Err(agent_client_protocol::Error::internal_error()
-                .data(result.output))),
-        Outcome::Done(result) => responder.respond_with_result(Ok(
-            PromptResponse::new(stop_reason(&result.stop_reason)).meta(turn_meta(&turn_id)),
-        )),
-        Outcome::Cancelled => responder.respond_with_result(Ok(
-            PromptResponse::new(StopReason::Cancelled).meta(turn_meta(&turn_id)),
-        )),
+        Outcome::Done(result) if result.stop_reason == "error" => responder.respond_with_result(
+            Err(agent_client_protocol::Error::internal_error().data(result.output)),
+        ),
+        Outcome::Done(result) => responder
+            .respond_with_result(Ok(
+                PromptResponse::new(stop_reason(&result.stop_reason)).meta(turn_meta(&turn_id))
+            )),
+        Outcome::Cancelled => responder
+            .respond_with_result(Ok(
+                PromptResponse::new(StopReason::Cancelled).meta(turn_meta(&turn_id))
+            )),
     }
 }
 

@@ -457,9 +457,8 @@ async fn session_context_route(State(state): State<AppState>, Path(id): Path<Str
         )
             .into_response();
     };
-    let context = rig_runtime_core::session_context::read_session_context(std::path::Path::new(
-        &fs.home_dir,
-    ));
+    let context =
+        rig_runtime_core::session_context::read_session_context(std::path::Path::new(&fs.home_dir));
     Json(json!({
         "sessionId": session.id,
         "agent": session.agent,
@@ -480,10 +479,8 @@ async fn session_git_status_route(
     let Some(workdir) = session_workdir(&state, &id) else {
         return not_found("session", &id);
     };
-    match tokio::task::spawn_blocking(move || {
-        rig_runtime_core::session_git::git_status(&workdir)
-    })
-    .await
+    match tokio::task::spawn_blocking(move || rig_runtime_core::session_git::git_status(&workdir))
+        .await
     {
         Ok(Ok(status)) => Json(status).into_response(),
         Ok(Err(err)) => internal(err),
@@ -590,18 +587,12 @@ async fn session_data_auth(
 /// layer and authorized per request by [`session_data_auth`].
 fn session_data_routes(state: AppState) -> Router<AppState> {
     Router::new()
-        .route(
-            "/v1/sessions/{id}/context",
-            get(session_context_route),
-        )
+        .route("/v1/sessions/{id}/context", get(session_context_route))
         .route(
             "/v1/sessions/{id}/git/status",
             get(session_git_status_route),
         )
-        .route(
-            "/v1/sessions/{id}/git/diff",
-            get(session_git_diff_route),
-        )
+        .route("/v1/sessions/{id}/git/diff", get(session_git_diff_route))
         .route_layer(middleware::from_fn_with_state(state, session_data_auth))
         // The direct-mode embed runs on another origin and fetches these
         // routes with a session token straight from the browser, so answer the
@@ -1123,9 +1114,10 @@ mod tests {
         let workdir = dir.path().join("workdir");
         std::fs::create_dir_all(&workdir).unwrap();
         let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
-        let other = state
-            .session_tokens
-            .mint_session_token("someone-else", vec!["context".into()], 60_000);
+        let other =
+            state
+                .session_tokens
+                .mint_session_token("someone-else", vec!["context".into()], 60_000);
         let (status, _) = call(
             state.clone(),
             get(

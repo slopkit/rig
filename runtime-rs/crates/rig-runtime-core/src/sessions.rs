@@ -316,7 +316,8 @@ impl SessionRegistry {
         session: SessionRecord,
         prompt: String,
     ) -> crate::harness_runner::HarnessRunResult {
-        self.run_turn_and_wait_with_turn(session, prompt, None).await
+        self.run_turn_and_wait_with_turn(session, prompt, None)
+            .await
     }
 
     /// As [`Self::run_turn_and_wait`], but stamps `turn_id` into
@@ -996,36 +997,42 @@ async fn run_and_settle(
     let work_for_run = work.clone();
     let key_for_run = key.clone();
     let status_db = db.clone();
-    let result = enqueue_session_turn(&session, Some(&work), &bridge, turn_id.as_deref(), |on_update| async move {
-        // Flip to `running` only once the FIFO admits this turn, and back to
-        // `idle` when it finishes, so the web/API status reflects whether
-        // the agent is actually working. Doing this inside the queued work
-        // avoids a queued turn marking an idle session running while an
-        // earlier turn is the one still executing.
-        set_live_status(&status_db, &session_for_run.id, SessionStatus::Running);
-        let turn_key = if key_for_run.is_empty() {
-            None
-        } else {
-            Some(key_for_run.as_str())
-        };
-        let result = run_session_harness(
-            &session_for_run,
-            Some(&work_for_run),
-            Some(on_update),
-            turn_key,
-        )
-        .await
-        .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
-            code: 1,
-            stop_reason: "error".into(),
-            output: err.message,
-            transient: true,
-            ..Default::default()
-        });
-        set_live_status(&status_db, &session_for_run.id, SessionStatus::Idle);
-        touch_last_active(&status_db, &session_for_run.id);
-        result
-    })
+    let result = enqueue_session_turn(
+        &session,
+        Some(&work),
+        &bridge,
+        turn_id.as_deref(),
+        |on_update| async move {
+            // Flip to `running` only once the FIFO admits this turn, and back to
+            // `idle` when it finishes, so the web/API status reflects whether
+            // the agent is actually working. Doing this inside the queued work
+            // avoids a queued turn marking an idle session running while an
+            // earlier turn is the one still executing.
+            set_live_status(&status_db, &session_for_run.id, SessionStatus::Running);
+            let turn_key = if key_for_run.is_empty() {
+                None
+            } else {
+                Some(key_for_run.as_str())
+            };
+            let result = run_session_harness(
+                &session_for_run,
+                Some(&work_for_run),
+                Some(on_update),
+                turn_key,
+            )
+            .await
+            .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
+                code: 1,
+                stop_reason: "error".into(),
+                output: err.message,
+                transient: true,
+                ..Default::default()
+            });
+            set_live_status(&status_db, &session_for_run.id, SessionStatus::Idle);
+            touch_last_active(&status_db, &session_for_run.id);
+            result
+        },
+    )
     .await;
     if let Some(receipt) = result.receipt.clone() {
         update_pending_receipt(&db, &session.id, receipt);
