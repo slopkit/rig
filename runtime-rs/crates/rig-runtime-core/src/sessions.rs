@@ -1230,6 +1230,10 @@ mod tests {
             home_dir: home.to_string(),
             workdir_host_path: format!("{home}/../workdir"),
             root_store_path: "/nix/store/x".into(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
         });
         record.lifecycle = Some(SessionLifecycle {
             idle_timeout_ms: 1,
@@ -1417,6 +1421,10 @@ mod tests {
                 home_dir: home.to_string_lossy().into_owned(),
                 workdir_host_path: format!("{}/../workdir", home.display()),
                 root_store_path: "/nix/store/x".into(),
+                nix_upper: None,
+                nix_work: None,
+                nix_state: None,
+                nix_bin: None,
             });
             record.lifecycle = Some(SessionLifecycle {
                 idle_timeout_ms: 60000,

@@ -733,6 +733,7 @@ pub async fn run_session_harness(
         clear_env: Some(true),
         env: guard.env,
         extra_args: guard.extra_args,
+        nix_store: fs.nix_store_mount(),
         ..Default::default()
     })?;
     let spawned =

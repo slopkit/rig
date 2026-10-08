@@ -97,6 +97,10 @@ mod tests {
             home_dir: String::new(),
             workdir_host_path: workdir.to_string(),
             root_store_path: root_store_path.to_string(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
         }
     }
 

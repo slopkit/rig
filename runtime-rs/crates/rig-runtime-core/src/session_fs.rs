@@ -45,6 +45,31 @@ pub struct SessionFs {
     pub home_dir: String,
     pub workdir_host_path: String,
     pub root_store_path: String,
+    /// Per-session overlay upper for `/nix/store` (host path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nix_upper: Option<String>,
+    /// Per-session overlay work dir (host path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nix_work: Option<String>,
+    /// Per-session state dir bound at `/nix/var/nix` (host path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nix_state: Option<String>,
+    /// `/nix/store/…/bin` holding the runtime-provided `nix`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nix_bin: Option<String>,
+}
+
+impl SessionFs {
+    /// Build the writable per-session Nix store mount, if it was prepared.
+    pub fn nix_store_mount(&self) -> Option<crate::bwrap::NixStoreMount> {
+        Some(crate::bwrap::NixStoreMount {
+            lower: nix_store_source(&self.root_store_path),
+            upper: self.nix_upper.clone()?,
+            work: self.nix_work.clone()?,
+            state: self.nix_state.clone()?,
+            nix_bin: self.nix_bin.clone(),
+        })
+    }
 }
 
 /// Map a `/nix/store/…` path onto the dest store that holds this session root.
@@ -357,6 +382,34 @@ pub struct PrepareInput {
     pub gitlab_host: Option<String>,
 }
 
+/// Realize the runtime's `nix` into the shared store and return its
+/// `/nix/store/…/bin` dir. `None` on nix-portable or when the copy fails.
+fn ensure_store_nix(root_store_path: &str) -> Option<String> {
+    let nix = std::fs::canonicalize(rig_core::nix::bin::resolve_nix().ok()?).ok()?;
+    let s = nix.to_string_lossy();
+    let name = s.strip_prefix("/nix/store/")?.split('/').next()?.to_string();
+    let store_dir = nix_store_source(root_store_path);
+    let root = Path::new(&store_dir).parent()?.parent()?;
+    let pkg = format!("/nix/store/{name}");
+    if !Path::new(&store_dir).join(&name).exists() {
+        let status = Command::new(&nix)
+            .args([
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "copy",
+                "--to",
+                &format!("local?root={}", root.display()),
+                &pkg,
+            ])
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+    }
+    Some(format!("/nix/store/{name}/bin"))
+}
+
 pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<SessionFs, RigError> {
     let layout = SessionFsLayout::new(data_dir, &input.session_id);
     std::fs::create_dir_all(&layout.session_dir).map_err(|e| {
@@ -386,10 +439,40 @@ pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<Sessi
     std::fs::write(&layout.root_path_file, &input.root_store_path)
         .map_err(|e| RigError::new(format!("cannot write root-path: {e}")))?;
 
+    // Per-session writable Nix store: overlay over the shared store plus a
+    // seeded per-session DB. On any failure the session falls back to the
+    // read-only shared-store bind (`nix_store_mount` returns `None`).
+    let nix_dir = layout.session_dir.join("nix");
+    let nix_upper = nix_dir.join("upper");
+    let nix_work = nix_dir.join("work");
+    let nix_state = nix_dir.join("state");
+    let nix_dirs_ok = std::fs::create_dir_all(&nix_upper).is_ok()
+        && std::fs::create_dir_all(&nix_work).is_ok()
+        && std::fs::create_dir_all(&nix_state).is_ok();
+    let (mut nix_upper_s, mut nix_work_s, mut nix_state_s) = (None, None, None);
+    if nix_dirs_ok {
+        // Seed the session store DB from the shared store's DB (a snapshot).
+        let shared_store = nix_store_source(&input.root_store_path);
+        if let Some(shared_nix) = Path::new(&shared_store).parent() {
+            let shared_db = shared_nix.join("var/nix/db");
+            let dest_db = nix_state.join("db");
+            if shared_db.exists() && !dest_db.exists() {
+                let _ = copy_dir_contents(&shared_db, &dest_db);
+            }
+        }
+        nix_upper_s = Some(nix_upper.to_string_lossy().into_owned());
+        nix_work_s = Some(nix_work.to_string_lossy().into_owned());
+        nix_state_s = Some(nix_state.to_string_lossy().into_owned());
+    }
+
     let fs = SessionFs {
         home_dir: layout.home_dir.to_string_lossy().into_owned(),
         workdir_host_path,
         root_store_path: input.root_store_path.clone(),
+        nix_upper: nix_upper_s,
+        nix_work: nix_work_s,
+        nix_state: nix_state_s,
+        nix_bin: ensure_store_nix(&input.root_store_path),
     };
 
     let meta = serde_json::json!({
