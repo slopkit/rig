@@ -376,7 +376,7 @@ Flue harness module ignored `models.default`, so an agent module had to hardcode
   `FLUE_MODEL` yet. A layer or session env value therefore wins over `models.default`.
 - The `flue-service-env` check asserts `.model == "deepseek/deepseek-chat"` in the
   materialized `harness.json` (its test agent sets `flue.models.default`), and the
-  `flue-hooks` check greps `loadModel` out of the built `server.mjs`. `flue-hooks-unit`
+  `flue-agent-server` check greps `loadModel` out of the built `server.mjs`. `flue-hooks-unit`
   runs `portable-hooks.test.mjs`, which covers a set model, another key, and no file.
 
 Agent modules still call `useModel(...)` once, because Flue requires that call. Only the
