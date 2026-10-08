@@ -35,6 +35,10 @@ let
     # `FLUE_MODEL`: the service reads this and agent modules resolve it, so a
     # layer sets the model instead of the agent module hardcoding one.
     // lib.optionalAttrs (models.default != null) { model = models.default; }
+    # Composed layer providers (`models.providers`). The service registers the
+    # `openai-compatible` ones with Flue's Pi registry, so a layer's model ids
+    # (e.g. `deepseek-chat`) resolve without a matching built-in catalog entry.
+    // lib.optionalAttrs (models.providers != { }) { providers = models.providers; }
     // lib.optionalAttrs (portableHooks != [ ]) { hooks = portableHooks; }
   ) + "\n";
 in

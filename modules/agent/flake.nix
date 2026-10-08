@@ -191,6 +191,14 @@
               # (the flue layer maps `models.default`; the server exposes it as
               # `FLUE_MODEL`).
               flue.models.default = "deepseek/deepseek-chat";
+              # Composed providers reach the service as `harness.json.providers`.
+              flue.models.providers.deepseek = {
+                name = "DeepSeek";
+                kind = "openai-compatible";
+                baseURL = "https://api.deepseek.com/v1";
+                apiKeyEnv = "DEEPSEEK_API_KEY";
+                models.deepseek-chat = { name = "DeepSeek Chat"; };
+              };
               flue.services.flue = {
                 command = [ "flue-agent-server" ];
                 env = {
@@ -544,6 +552,9 @@
               jq -e '.contextEnv == {"CI_PROJECT_ID":"projectId"}' "$mat/runtime.json" >/dev/null
               jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
               jq -e '.model == "deepseek/deepseek-chat"' "$mat/harness.json" >/dev/null
+              jq -e '.providers.deepseek.kind == "openai-compatible"' "$mat/harness.json" >/dev/null
+              jq -e '.providers.deepseek.apiKeyEnv == "DEEPSEEK_API_KEY"' "$mat/harness.json" >/dev/null
+              jq -e '.providers.deepseek.models["deepseek-chat"].name == "DeepSeek Chat"' "$mat/harness.json" >/dev/null
               touch "$out"
             '';
           flue-hooks = pkgs.runCommand "rig-flue-hooks"
@@ -564,8 +575,11 @@
               grep -q 'installPortableHooks' "$flueServer/lib/layers/flue/server/src/server.mjs"
               test -f "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
               grep -q 'createHookHandler' "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
-              # The service resolves the composed model into `FLUE_MODEL`.
+              # The service resolves the composed model into `FLUE_MODEL` and
+              # registers the composed providers with Pi.
               grep -q 'loadModel' "$flueServer/lib/layers/flue/server/src/server.mjs"
+              grep -q 'registerProviders' "$flueServer/lib/layers/flue/server/src/server.mjs"
+              test -f "$flueServer/lib/layers/flue/server/src/providers.mjs"
               test -f "$flueServer/lib/modules/harness/hook-meta.mjs"
               touch "$out"
             '';
@@ -577,6 +591,15 @@
               cp ${../../layers/flue/server/test/portable-hooks.test.mjs} layers/flue/server/test/portable-hooks.test.mjs
               cp ${../../modules/harness/hook-meta.mjs} modules/harness/hook-meta.mjs
               node --test layers/flue/server/test/portable-hooks.test.mjs
+              touch "$out"
+            '';
+          flue-providers-unit = pkgs.runCommand "rig-flue-providers-unit"
+            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+            ''
+              mkdir -p layers/flue/server/src layers/flue/server/test
+              cp ${../../layers/flue/server/src/providers.mjs} layers/flue/server/src/providers.mjs
+              cp ${../../layers/flue/server/test/providers.test.mjs} layers/flue/server/test/providers.test.mjs
+              node --test layers/flue/server/test/providers.test.mjs
               touch "$out"
             '';
           triggers-behavior = pkgs.runCommand "rig-triggers-behavior"

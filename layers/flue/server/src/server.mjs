@@ -8,11 +8,14 @@
 import http from "node:http";
 import { register } from "node:module";
 import { pathToFileURL } from "node:url";
-import { init, observe } from "@flue/runtime";
+import { init, observe, setProvider } from "@flue/runtime";
 import { start } from "@flue/runtime/node";
+import { createProvider, envApiKeyAuth } from "@earendil-works/pi-ai";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { acpUpdateFromChunk, acpUpdatesFromChunks } from "./acp-updates.mjs";
 import { describeError } from "./describe-error.mjs";
 import { installPortableHooks, loadModel } from "./portable-hooks.mjs";
+import { loadProviderConfigs, registerProviders } from "./providers.mjs";
 
 const DEFAULT_LISTEN = "127.0.0.1:3583";
 const DEFAULT_AGENT_MODULE_ROOTS = "/lib/node_modules";
@@ -54,6 +57,15 @@ if (agents.length === 0) fail(`no exported agents in ${agentModulePath}`);
 const db = process.env.FLUE_DB_MODULE
   ? await importAdapter(process.env.FLUE_DB_MODULE)
   : undefined;
+
+// Register the composed layer providers (`models.providers`) with Flue's Pi
+// registry, so a layer's model ids resolve. Must run before any agent prompts.
+registerProviders(loadProviderConfigs(), {
+  setProvider,
+  createProvider,
+  envApiKeyAuth,
+  openAICompletionsApi,
+});
 
 // Portable layer hooks run off the runtime's observation stream. Subscribe
 // before start() so no early event is missed.
