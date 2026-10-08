@@ -391,12 +391,14 @@ fn build_agent(
                         ));
                     }
                 }
-                let stop = if result.stop_reason == "error" {
-                    StopReason::Refusal
-                } else {
-                    StopReason::EndTurn
-                };
-                responder.respond(PromptResponse::new(stop))
+                // A failed turn is an error, not a refusal: surface it so the
+                // client can mark the turn failed instead of reading a normal
+                // (often empty) reply. The error-marked transcript chunk was
+                // streamed above and carries the detail.
+                if result.stop_reason == "error" {
+                    return Err(agent_client_protocol::Error::internal_error().data(result.output));
+                }
+                responder.respond(PromptResponse::new(StopReason::EndTurn))
             },
             on_receive_request!(),
         )

@@ -68,6 +68,7 @@ where
                 &result.output,
                 result.updates.as_deref(),
                 result.streamed_updates,
+                result.stop_reason == "error",
             );
             result
         }

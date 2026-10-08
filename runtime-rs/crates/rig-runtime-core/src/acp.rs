@@ -190,41 +190,56 @@ pub fn complete_session_turn(
     output: &str,
     updates: Option<&[Value]>,
     streamed_updates: bool,
+    is_error: bool,
 ) {
     // When the harness streamed its updates live (`on_update` already pushed
     // them into the bridge), pushing them again here would duplicate the turn
     // in the transcript. Only record collected updates for harnesses that did
     // not stream (e.g. argv runs, where `output` is the only copy). A streamed
     // turn that produced no updates (e.g. an ACP timeout) still carries its
-    // failure in `output`, so fall back to recording that.
+    // failure in `output`, so fall back to recording that. A failed turn always
+    // records an error-marked chunk so the transcript shows the failure.
     let has_updates = updates.map(|items| !items.is_empty()).unwrap_or(false);
-    if !streamed_updates || !has_updates {
-        push_work_updates(bridge, session_id, output, updates);
+    if !streamed_updates || !has_updates || is_error {
+        push_work_updates(bridge, session_id, output, updates, is_error);
     }
     bridge.mark_replayed(session_id);
 }
+
+/// A transcript chunk the client can render as an error. `_meta.error` is the
+/// marker; the content text is the detail.
+pub const ERROR_META_KEY: &str = "error";
 
 fn push_work_updates(
     bridge: &AcpBridge,
     session_id: &str,
     output: &str,
     updates: Option<&[Value]>,
+    is_error: bool,
 ) {
+    let had_updates = updates.map(|items| !items.is_empty()).unwrap_or(false);
     if let Some(updates) = updates {
-        if !updates.is_empty() {
-            for update in updates {
-                bridge.push_update(session_id, update.clone());
-            }
-            return;
+        for update in updates {
+            bridge.push_update(session_id, update.clone());
         }
     }
-    bridge.push_update(
-        session_id,
-        json!({
-            "sessionUpdate": "agent_message_chunk",
-            "content": {"type": "text", "text": if output.is_empty() { "(empty)" } else { output }},
-        }),
-    );
+    // With updates already recorded, only a failed turn adds an error chunk.
+    if had_updates && !is_error {
+        return;
+    }
+    let text = if output.is_empty() {
+        "(empty)".to_string()
+    } else {
+        output.to_string()
+    };
+    let mut chunk = json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": text},
+    });
+    if is_error {
+        chunk["_meta"] = json!({ ERROR_META_KEY: true });
+    }
+    bridge.push_update(session_id, chunk);
 }
 
 pub fn record_session_turn(
@@ -235,7 +250,7 @@ pub fn record_session_turn(
     updates: Option<&[Value]>,
 ) {
     begin_session_turn(bridge, session_id, prompt);
-    complete_session_turn(bridge, session_id, output, updates, false);
+    complete_session_turn(bridge, session_id, output, updates, false, false);
 }
 
 fn prompt_text(params: &Value) -> Option<String> {
@@ -403,6 +418,7 @@ mod tests {
             "hi",
             Some(std::slice::from_ref(&update)),
             false,
+            false,
         );
         assert_eq!(logs.backlog("s1", Some(LogStream::Session)).len(), 1);
     }
@@ -420,6 +436,7 @@ mod tests {
             "hi",
             Some(std::slice::from_ref(&update)),
             true,
+            false,
         );
         assert_eq!(logs.backlog("s1", Some(LogStream::Session)).len(), 1);
     }
@@ -428,10 +445,29 @@ mod tests {
     fn complete_turn_records_error_output_when_streamed_without_updates() {
         let logs = SessionLogStore::new(1024);
         let bridge = AcpBridge::new(logs.clone());
-        complete_session_turn(&bridge, "s1", "acp work timeout", Some(&[]), true);
-        let backlog = logs.backlog("s1", Some(LogStream::Session));
-        assert_eq!(backlog.len(), 1);
-        assert!(backlog[0].text.contains("acp work timeout"));
+        complete_session_turn(&bridge, "s1", "acp work timeout", Some(&[]), true, true);
+        let history = bridge.transcript("s1");
+        assert_eq!(history.len(), 1);
+        assert!(history[0].update["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("acp work timeout"));
+        assert_eq!(history[0].update["_meta"][ERROR_META_KEY], json!(true));
+    }
+
+    #[test]
+    fn complete_turn_marks_a_failed_chunk_as_an_error() {
+        let logs = SessionLogStore::new(1024);
+        let bridge = AcpBridge::new(logs.clone());
+        complete_session_turn(&bridge, "s1", "boom", None, false, true);
+        let history = bridge.transcript("s1");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].update["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(history[0].update["_meta"][ERROR_META_KEY], json!(true));
+        assert!(history[0].update["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("boom"));
     }
 
     #[test]
