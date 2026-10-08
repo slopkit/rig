@@ -69,7 +69,7 @@ async fn redeem_login_ticket(
     let Some(ticket) = ticket else {
         return next.run(request).await;
     };
-    if !state.login_tickets.redeem(&ticket) {
+    if !state.session_tokens.redeem_login_ticket(&ticket) {
         return (StatusCode::UNAUTHORIZED, "invalid login ticket\n").into_response();
     }
     let path = request.uri().path();
@@ -287,7 +287,10 @@ async fn stop(
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     match state.registry.stop(&name).await {
-        Ok(_) => Redirect::to("/").into_response(),
+        Ok(session) => {
+            state.session_tokens.revoke_session(&session.id);
+            Redirect::to("/").into_response()
+        }
         Err(err) => (StatusCode::NOT_FOUND, format!("{}\n", err.message)).into_response(),
     }
 }

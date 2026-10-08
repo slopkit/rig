@@ -68,6 +68,10 @@
           };
           opencodeLayer = import ../../layers/opencode/default.nix;
           deepseekLayer = import ../../layers/deepseek/default.nix;
+          flueLayerPkgs = (import ../../layers/flue/default.nix { inherit lib pkgs; }).packages;
+          flueServer = builtins.head (builtins.filter
+            (p: (p.pname or "") == "flue-agent-server")
+            flueLayerPkgs);
           behaviorLayer = {
             hooks = [{ id = "tool.before"; command = "echo before"; }];
             tools.echo = {
@@ -201,6 +205,26 @@
               agent.name = "flue-env-smoke";
               agent.compose = [ layers.flue ];
               agent.services.flue.env.FLUE_AGENT_MODULE = "/lib/agents/demo.ts";
+            };
+          };
+          # Portable hooks on a flue composition: supported ids reach
+          # harness.json, unsupported ids (permission.ask, tool.before) are
+          # skipped without failing the build.
+          flueHooksMat = engine.materializeAgent {
+            skipInit = true;
+            layerModules = {
+              base = fixture.base;
+              behavior.hooks = [
+                { id = "tool.after"; command = "echo after"; }
+                { id = "session.start"; command = "echo start"; }
+                { id = "permission.ask"; command = "echo denied"; }
+                { id = "tool.before"; command = "echo before"; }
+              ];
+              flue = { };
+            };
+            agentModule = { layers, ... }: {
+              agent.name = "flue-hooks-smoke";
+              agent.compose = [ layers.behavior layers.flue ];
             };
           };
           triggerLayer = {
@@ -513,6 +537,26 @@
               jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt","replay":true}' "$mat/services.json" >/dev/null
               jq -e '.contextEnv == {"CI_PROJECT_ID":"projectId"}' "$mat/runtime.json" >/dev/null
               jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
+              touch "$out"
+            '';
+          flue-hooks = pkgs.runCommand "rig-flue-hooks"
+            { mat = flueHooksMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              jq -e '.hooks | length == 2' "$mat/harness.json" >/dev/null
+              jq -e '.hooks[] | select(.hook=="tool.after") | .layer == "behavior" and .command == "echo after"' "$mat/harness.json" >/dev/null
+              jq -e '.hooks[] | select(.hook=="session.start") | .command == "echo start"' "$mat/harness.json" >/dev/null
+              jq -e '[.hooks[].hook] | index("permission.ask") == null and index("tool.before") == null' "$mat/harness.json" >/dev/null
+              touch "$out"
+            '';
+          flue-agent-server = pkgs.runCommand "check-flue-agent-server"
+            { inherit flueServer; }
+            ''
+              test -x "$flueServer/bin/flue-agent-server"
+              test -f "$flueServer/lib/flue-agent-server/server.mjs"
+              # The hook subscriber ships with the service sources.
+              grep -q 'installPortableHooks' "$flueServer/lib/flue-agent-server/server.mjs"
+              test -f "$flueServer/lib/flue-agent-server/portable-hooks.mjs"
+              grep -q 'createHookHandler' "$flueServer/lib/flue-agent-server/portable-hooks.mjs"
               touch "$out"
             '';
           triggers-behavior = pkgs.runCommand "rig-triggers-behavior"

@@ -1,6 +1,6 @@
 # Flue harness — warm service contract. The flue *layer* owns services.flue;
 # composing layers/agents set FLUE_AGENT_MODULE (and optional FLUE_DB_MODULE)
-# via services.flue.env. This module only writes harness.json + skill links.
+# via services.flue.env. This module writes harness.json + skill links.
 { lib }:
 { agent, skills, hooks, models }:
 let
@@ -8,10 +8,31 @@ let
   # stay inert unless the agent actually composes the flue layer.
   enabled = lib.elem "flue" agent.compose;
 
-  harnessJson = builtins.toJSON {
-    mode = "service";
-    privileged = lib.elem "harness:flue" (agent.secretGuard.privileged or [ ]);
-  } + "\n";
+  # Portable hook ids the warm flue-agent-server can honor. `tool.before`
+  # cannot block at the harness level with the current Flue API (a blocking
+  # pre-tool hook needs an agent-module sandbox tool wrapper), so it is
+  # deliberately unsupported and skipped rather than faked.
+  supportedHooks = [
+    "tool.after"
+    "session.start"
+    "session.idle"
+    "prompt.submit"
+  ];
+  portableHooks = map
+    (h: {
+      hook = h.id;
+      layer = h.layer;
+      command = h.command;
+    })
+    (lib.filter (h: lib.elem h.id supportedHooks) hooks);
+
+  harnessJson = builtins.toJSON (
+    {
+      mode = "service";
+      privileged = lib.elem "harness:flue" (agent.secretGuard.privileged or [ ]);
+    }
+    // lib.optionalAttrs (portableHooks != [ ]) { hooks = portableHooks; }
+  ) + "\n";
 in
 {
   name = "flue";

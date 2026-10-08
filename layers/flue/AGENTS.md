@@ -12,3 +12,24 @@ stack this layer ship their role modules only; they must not vendor `@flue`.
 `FLUE_AGENT_MODULE` names the agent module to serve, `FLUE_DB_MODULE` an
 optional persistence adapter module. Tool cwd stays `CI_PROJECT_DIR`
 (`/home/agent/workdir`) — the service's own module root is under `/lib`.
+
+## Portable hooks
+
+Materialize writes supported `layer.hooks` into `$HOME/harness.json`. The warm
+service (`src/portable-hooks.mjs`) subscribes to the `@flue/runtime` observation
+stream before `start()` and runs them with the OpenCode-shaped
+`KIT_HOOK_META` (`hook`, `layer`, tool name, normalized args, exit code):
+
+| Portable hook | Flue event |
+|---|---|
+| `session.start` | `agent_start` |
+| `prompt.submit` | `submission_queued` |
+| `session.idle` | `idle` |
+| `tool.after` | terminal `tool` |
+
+Because the built-in shell tool does not flag a non-zero exit as a tool error,
+`tool.after` reads the exit code from `result.details.exitCode` rather than
+`isError`. `tool.before` is **not supported**: the current Flue API has no
+harness-level blocking pre-tool hook, so a blocking guard belongs in an
+agent-module sandbox tool wrapper, not the harness. It is skipped, not faked.
+

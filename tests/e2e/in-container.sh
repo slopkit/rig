@@ -35,12 +35,17 @@ PORT="${RIG_E2E_PORT:-18080}"
 SOURCE="${RIG_E2E_SOURCE:-install}"
 INSTALL_URL="${RIG_E2E_INSTALL_URL:-https://rig.slopkit.dev/install.sh}"
 
+# Pin the runtime credential so the script can mint a session token and check
+# bearer auth directly.
+export RIG_RUNTIME_TOKEN="${RIG_RUNTIME_TOKEN:-dev}"
+export KIT_RUNTIME_TOKEN="$RIG_RUNTIME_TOKEN"
+
 say "install base tools"
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-  curl git ca-certificates xz-utils gzip tar procps >/dev/null
+  curl git ca-certificates xz-utils gzip tar procps python3-minimal >/dev/null
 rm -rf /var/lib/apt/lists/*
-ok "curl git ca-certificates"
+ok "curl git ca-certificates python3"
 
 say "install rig"
 if [ "$SOURCE" = "bin" ]; then
@@ -129,16 +134,79 @@ must_contain "$SUMMARY" "Sessions on this host" "summary page renders"
 
 say "web: session detail via login ticket"
 LOGIN_URL="$(printf '%s\n' "$CREATE" | grep -oE "https?://[^[:space:]]*/sessions/[^[:space:]]+login=[^[:space:]]+" | head -n1 || true)"
-if [ -n "$LOGIN_URL" ]; then
-  curl -fsS -k -c /tmp/rig-e2e-cookies -b /tmp/rig-e2e-cookies -L "$LOGIN_URL" -o /tmp/rig-e2e-detail.html
-  must_contain "$(cat /tmp/rig-e2e-detail.html)" "session-chrome" "detail page renders after login"
-  # Replay of the one-time ticket must be rejected.
-  code="$(curl -sk -o /dev/null -w '%{http_code}' "$LOGIN_URL")"
-  [ "$code" = "401" ] || fail "replayed login ticket returned $code, want 401"
-  ok "login ticket is one-time (replay 401)"
-else
-  echo "  (no login link in create output — skipping detail page check)"
-fi
+[ -n "$LOGIN_URL" ] || fail "session create printed no login link: $CREATE"
+curl -fsS -k -c /tmp/rig-e2e-cookies -b /tmp/rig-e2e-cookies -L "$LOGIN_URL" -o /tmp/rig-e2e-detail.html
+must_contain "$(cat /tmp/rig-e2e-detail.html)" "session-chrome" "detail page renders after login"
+# Replay of the one-time ticket must be rejected.
+code="$(curl -sk -o /dev/null -w '%{http_code}' "$LOGIN_URL")"
+[ "$code" = "401" ] || fail "replayed login ticket returned $code, want 401"
+ok "login ticket is one-time (replay 401)"
+
+say "session token: mint + ACP WebSocket auth"
+TOKEN_JSON="$(curl -fsS -k -X POST -H "Authorization: Bearer $RIG_RUNTIME_TOKEN" \
+  "https://127.0.0.1:${PORT}/v1/sessions/${SESSION}/token")"
+TOKEN="$(printf '%s' "$TOKEN_JSON" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+[ -n "$TOKEN" ] || fail "session token mint returned no token: $TOKEN_JSON"
+ok "minted a session token"
+
+cat > /tmp/rig-ws-check.py <<'PY'
+import base64, os, socket, ssl, sys
+
+host, port, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+value = sys.argv[4] if len(sys.argv) > 4 else ""
+ctx = ssl._create_unverified_context()
+sock = ctx.wrap_socket(
+    socket.create_connection((host, port), timeout=5), server_hostname=host
+)
+sock.settimeout(5)
+key = base64.b64encode(os.urandom(16)).decode("ascii")
+lines = [
+    "GET /v1/acp HTTP/1.1",
+    f"Host: {host}:{port}",
+    "Upgrade: websocket",
+    "Connection: Upgrade",
+    "Sec-WebSocket-Version: 13",
+    f"Sec-WebSocket-Key: {key}",
+]
+if mode == "token":
+    lines.append(f"Sec-WebSocket-Protocol: rig.acp.token.{value}")
+elif mode == "first":
+    lines.append("Sec-WebSocket-Protocol: rig.acp.first-message")
+elif mode == "bearer":
+    lines.append(f"Authorization: Bearer {value}")
+sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+try:
+    data = sock.recv(4096).decode("latin1")
+except OSError:
+    print("000")
+    sys.exit(0)
+sock.close()
+print(data.split("\r\n", 1)[0].split(" ")[1] if data else "000")
+PY
+
+ws_status() { python3 /tmp/rig-ws-check.py 127.0.0.1 "$PORT" "$1" "$2"; }
+
+code="$(ws_status token "$TOKEN")"
+[ "$code" = "101" ] || fail "session-token ACP WS handshake returned $code, want 101"
+ok "session token opens the ACP WebSocket"
+
+code="$(ws_status none "")"
+[ "$code" = "401" ] || fail "credential-less ACP WS handshake returned $code, want 401"
+ok "ACP WebSocket rejects a credential-less handshake"
+
+code="$(ws_status bearer "$RIG_RUNTIME_TOKEN")"
+[ "$code" = "101" ] || fail "bearer ACP WS handshake returned $code, want 101"
+ok "global bearer still opens the ACP WebSocket"
+
+EXPIRED_JSON="$(curl -fsS -k -X POST -H "Authorization: Bearer $RIG_RUNTIME_TOKEN" \
+  -H 'content-type: application/json' -d '{"ttlMs":1000}' \
+  "https://127.0.0.1:${PORT}/v1/sessions/${SESSION}/token")"
+EXPIRED="$(printf '%s' "$EXPIRED_JSON" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+[ -n "$EXPIRED" ] || fail "expired-token mint returned no token: $EXPIRED_JSON"
+sleep 2
+code="$(ws_status token "$EXPIRED")"
+[ "$code" = "401" ] || fail "expired session-token handshake returned $code, want 401"
+ok "expired session token is rejected"
 
 say "stop runtime"
 rig runtime stop || true

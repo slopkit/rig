@@ -31,7 +31,8 @@ mod ws;
 pub(crate) struct AppState {
     pub(crate) token: Arc<String>,
     pub(crate) registry: Arc<SessionRegistry>,
-    pub(crate) login_tickets: Arc<rig_runtime_core::web::LoginTicketStore>,
+    pub(crate) session_tokens: Arc<rig_runtime_core::web::SessionTokenStore>,
+    pub(crate) default_agent: Option<String>,
     pub(crate) data_dir: PathBuf,
     pub(crate) transcript_dist: Option<PathBuf>,
     pub(crate) gc_grace_ms: u64,
@@ -99,7 +100,8 @@ async fn main() {
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
-        login_tickets: Arc::new(rig_runtime_core::web::LoginTicketStore::default()),
+        session_tokens: Arc::new(rig_runtime_core::web::SessionTokenStore::default()),
+        default_agent: std::env::var("RIG_DEFAULT_AGENT").ok(),
         data_dir: config.data_dir.clone(),
         transcript_dist,
         gc_grace_ms: config.gc_grace_ms,
@@ -107,6 +109,7 @@ async fn main() {
         gc_permits: gc_permits.clone(),
     };
     let reaper = state.registry.clone();
+    let reaper_tokens = state.session_tokens.clone();
     let tick = config.lifecycle_tick_ms;
     let gc_grace_ms = state.gc_grace_ms;
     let recycle_retention_ms = state.recycle_retention_ms;
@@ -126,6 +129,18 @@ async fn main() {
                 Ok(_) => {}
                 Err(err) => tracing::warn!("lifecycle pass failed: {}", err.message),
             }
+            // A session that ended (or vanished) must not leave live tokens
+            // behind. Archived sessions stay resumable, so their tokens survive.
+            let live: std::collections::HashSet<String> = reaper
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|session| {
+                    session.status.is_live() || matches!(session.status, SessionStatus::Archived)
+                })
+                .map(|session| session.id)
+                .collect();
+            reaper_tokens.retain_sessions(|id| live.contains(id));
             let permit = permits.clone().acquire_owned().await;
             let registry = reaper.clone();
             let grace = std::time::Duration::from_millis(gc_grace_ms);
@@ -255,6 +270,8 @@ fn router(state: AppState) -> Router {
         .route("/sessions/{id}/attach", get(attach_info))
         .route("/sessions/{id}/shell", get(shell_info))
         .route("/sessions/{id}/acp", post(acp_request))
+        .route("/sessions/{id}/token", post(mint_session_token))
+        .route("/login-tickets", post(mint_login_ticket))
         .route("/gc", post(run_gc))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -270,11 +287,12 @@ fn router(state: AppState) -> Router {
     let web = web::routes(state.clone());
     let acp = acp_transport::acp_router(
         state.registry.clone(),
-        std::env::var("RIG_DEFAULT_AGENT").ok(),
+        state.default_agent.clone(),
+        state.session_tokens.clone(),
     )
     .layer(middleware::from_fn_with_state(
         state.clone(),
-        require_bearer,
+        acp_transport::acp_auth,
     ));
     Router::new()
         .route("/healthz", get(healthz))
@@ -422,8 +440,14 @@ async fn get_by_name(State(state): State<AppState>, Path(name): Path<String>) ->
 }
 
 async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let resolved = state.registry.resolve(&id).ok().flatten();
     match state.registry.delete(&id).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(true) => {
+            if let Some(session) = resolved {
+                state.session_tokens.revoke_session(&session.id);
+            }
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(false) => not_found("session", &id),
         Err(err) => internal(err),
     }
@@ -445,9 +469,82 @@ async fn resume_session(State(state): State<AppState>, Path(id): Path<String>) -
 
 async fn stop_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     match state.registry.stop(&id).await {
-        Ok(record) => Json(record).into_response(),
+        Ok(record) => {
+            // A stopped session is over: its tokens must not outlive it.
+            state.session_tokens.revoke_session(&record.id);
+            Json(record).into_response()
+        }
         Err(err) => bad_request_or_not_found(err),
     }
+}
+
+/// Request body for minting a session token. Both fields are optional; the
+/// scopes default to the ACP transport scope and the TTL to the recommended
+/// five minutes (clamped to one hour).
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MintTokenBody {
+    scopes: Option<Vec<String>>,
+    ttl_ms: Option<i64>,
+}
+
+/// `POST /v1/sessions/{id}/token` — bearer-authenticated mint of a short-lived,
+/// session-scoped opaque token. The token is reusable until it expires and can
+/// authorize any transport; revoking the session drops it.
+async fn mint_session_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let body: MintTokenBody = if body.is_empty() {
+        MintTokenBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, "invalid JSON body\n").into_response();
+            }
+        }
+    };
+    let session = match state.registry.resolve(&id) {
+        Ok(Some(session)) => session,
+        Ok(None) => return not_found("session", &id),
+        Err(err) => return internal(err),
+    };
+    let scopes = body
+        .scopes
+        .filter(|scopes| !scopes.is_empty())
+        .unwrap_or_else(|| vec![acp_transport::ACP_SCOPE.to_string()]);
+    let ttl_ms = body
+        .ttl_ms
+        .unwrap_or(rig_runtime_core::web::SessionTokenStore::DEFAULT_SESSION_TTL_MS)
+        .clamp(
+            1_000,
+            rig_runtime_core::web::SessionTokenStore::MAX_SESSION_TTL_MS,
+        );
+    let (token, minted) = state
+        .session_tokens
+        .mint_session_token(&session.id, scopes, ttl_ms);
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "token": token,
+            "sessionId": minted.session_id,
+            "scopes": minted.scopes,
+            "expiresAt": minted.expires_at,
+        })),
+    )
+        .into_response()
+}
+
+/// `POST /v1/login-tickets` — bearer-authenticated mint of a strictly one-time
+/// login ticket for the built-in web UI. The CLI puts it in a session link.
+async fn mint_login_ticket(State(state): State<AppState>) -> Response {
+    (
+        StatusCode::CREATED,
+        Json(json!({ "token": state.session_tokens.issue_login_ticket() })),
+    )
+        .into_response()
 }
 
 fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<String>) -> Response {
@@ -594,4 +691,171 @@ fn bad_request_or_not_found(err: rig_core::core::error::RigError) -> Response {
 fn internal(err: rig_core::core::error::RigError) -> Response {
     tracing::error!("{err}");
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}\n")).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use rig_runtime_core::sessions::LifecycleDefaults;
+    use tower::ServiceExt;
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        let registry = SessionRegistry::new(
+            dir,
+            dir,
+            LifecycleDefaults {
+                idle_timeout_ms: 0,
+                recycle_after_ms: 0,
+            },
+        )
+        .expect("registry");
+        AppState {
+            token: Arc::new("global-token".to_string()),
+            registry,
+            session_tokens: Arc::new(rig_runtime_core::web::SessionTokenStore::default()),
+            default_agent: None,
+            data_dir: dir.to_path_buf(),
+            transcript_dist: None,
+            gc_grace_ms: 0,
+            recycle_retention_ms: 0,
+            gc_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+
+    fn seed_session(state: &AppState) -> String {
+        let mut spec = SessionSpec {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: None,
+            agent: "repo.slopkit.dev/deepwriter@latest".to_string(),
+            backend: "nix".to_string(),
+            work: None,
+            workdir: None,
+            env: Default::default(),
+        };
+        state.registry.begin_create(&mut spec).expect("create").id
+    }
+
+    async fn call(state: AppState, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let response = router(state).oneshot(request).await.expect("router");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    fn post(uri: &str, bearer: Option<&str>, body: &str) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(bearer) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        builder.body(Body::from(body.to_string())).expect("request")
+    }
+
+    #[tokio::test]
+    async fn mint_endpoints_require_bearer_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session(&state);
+
+        let (status, _) = call(state.clone(), post("/v1/login-tickets", None, "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            state.clone(),
+            post(&format!("/v1/sessions/{id}/token"), None, ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_ticket_is_one_time_at_the_http_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call(
+            state.clone(),
+            post("/v1/login-tickets", Some("global-token"), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let token = body["token"].as_str().expect("token").to_string();
+        assert!(state.session_tokens.redeem_login_ticket(&token));
+        assert!(!state.session_tokens.redeem_login_ticket(&token));
+    }
+
+    #[tokio::test]
+    async fn mint_returns_a_token_scoped_to_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session(&state);
+
+        let (status, body) = call(
+            state.clone(),
+            post(
+                &format!("/v1/sessions/{id}/token"),
+                Some("global-token"),
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["sessionId"].as_str(), Some(id.as_str()));
+        assert_eq!(body["scopes"], json!(["acp"]));
+        let token = body["token"].as_str().expect("token");
+        let minted = state
+            .session_tokens
+            .validate_session_token(token)
+            .expect("valid token");
+        assert_eq!(minted.session_id, id);
+        assert!(minted.has_scope("acp"));
+
+        // Revoking the session drops it.
+        assert_eq!(state.session_tokens.revoke_session(&id), 1);
+        assert!(state.session_tokens.validate_session_token(token).is_none());
+    }
+
+    #[tokio::test]
+    async fn mint_rejects_an_unknown_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call(
+            state,
+            post(
+                "/v1/sessions/does-not-exist/token",
+                Some("global-token"),
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mint_honors_requested_ttl_and_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session(&state);
+        let (status, body) = call(
+            state.clone(),
+            post(
+                &format!("/v1/sessions/{id}/token"),
+                Some("global-token"),
+                r#"{"scopes":["read"],"ttlMs":3600000}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["scopes"], json!(["read"]));
+        let token = body["token"].as_str().expect("token");
+        let minted = state.session_tokens.validate_session_token(token).unwrap();
+        assert!(!minted.has_scope("acp"));
+        // The requested hour is within the cap.
+        assert!(minted.expires_at > chrono::Utc::now().timestamp_millis() + 3_000_000);
+    }
 }

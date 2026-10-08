@@ -1,5 +1,6 @@
-//! Web helpers for the hosted UI: login tickets, token cookie, sizes, uptime,
-//! start-agent options, avatars, and per-session memory.
+//! Web helpers for the hosted UI: session tokens + one-time login tickets,
+//! token cookie, sizes, uptime, start-agent options, avatars, and per-session
+//! memory.
 //!
 //! Ported from `runtime/src/web/*.ts` and `rig/src/lib/avatar.ts`.
 
@@ -10,40 +11,127 @@ use rig_core::registry::local_images::open_rig_db;
 
 pub const TOKEN_COOKIE: &str = "rig-runtime-token";
 
-/// One-time tickets that the CLI prints on session links.
-pub struct LoginTicketStore {
-    tickets: std::sync::Mutex<HashMap<String, i64>>,
-    ttl_ms: i64,
+/// A session-scoped bearer capability: reusable until it expires. The runtime
+/// hands one to a browser (or any caller) so it can reach exactly one session
+/// without the global runtime token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionToken {
+    pub session_id: String,
+    pub scopes: Vec<String>,
+    /// Expiry in Unix milliseconds.
+    pub expires_at: i64,
 }
 
-impl LoginTicketStore {
-    pub fn new(ttl_ms: i64) -> Self {
+impl SessionToken {
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
+
+    pub fn is_expired(&self, now_ms: i64) -> bool {
+        now_ms >= self.expires_at
+    }
+}
+
+enum TokenEntry {
+    /// Strictly one-time admission (the built-in UI's login link).
+    LoginTicket { expires_at: i64 },
+    /// Reusable until `expires_at`.
+    Session(SessionToken),
+}
+
+/// One store for every short-lived credential the runtime issues: reusable
+/// session tokens and strictly one-time login tickets. Keeping them together
+/// means there is one place to reason about expiry and revocation.
+pub struct SessionTokenStore {
+    entries: std::sync::Mutex<HashMap<String, TokenEntry>>,
+    login_ttl_ms: i64,
+}
+
+impl SessionTokenStore {
+    /// Recommended default lifetime for a session token (5 minutes).
+    pub const DEFAULT_SESSION_TTL_MS: i64 = 5 * 60 * 1000;
+    /// Upper bound callers may request for a session token (1 hour).
+    pub const MAX_SESSION_TTL_MS: i64 = 60 * 60 * 1000;
+
+    pub fn new(login_ttl_ms: i64) -> Self {
         Self {
-            tickets: std::sync::Mutex::new(HashMap::new()),
-            ttl_ms,
+            entries: std::sync::Mutex::new(HashMap::new()),
+            login_ttl_ms,
         }
     }
 
-    pub fn issue(&self) -> String {
-        let token = random_base64url(32);
-        let expires = now_ms() + self.ttl_ms;
-        self.tickets
+    /// Issue a strictly one-time login ticket (the CLI prints it on a link).
+    pub fn issue_login_ticket(&self) -> String {
+        let token = random_token();
+        let expires_at = now_ms() + self.login_ttl_ms;
+        self.entries
             .lock()
-            .expect("login tickets")
-            .insert(token.clone(), expires);
+            .expect("session tokens")
+            .insert(token.clone(), TokenEntry::LoginTicket { expires_at });
         token
     }
 
-    pub fn redeem(&self, token: &str) -> bool {
-        let expires = self.tickets.lock().expect("login tickets").remove(token);
-        match expires {
-            Some(expires) => now_ms() < expires,
-            None => false,
+    /// Redeem a login ticket. Consumes it whether or not it had expired.
+    pub fn redeem_login_ticket(&self, token: &str) -> bool {
+        let entry = self.entries.lock().expect("session tokens").remove(token);
+        matches!(entry, Some(TokenEntry::LoginTicket { expires_at }) if now_ms() < expires_at)
+    }
+
+    /// Mint a reusable, session-scoped token. `ttl_ms` is not clamped here so
+    /// tests can mint an already-expired token; the HTTP layer clamps.
+    pub fn mint_session_token(
+        &self,
+        session_id: &str,
+        scopes: Vec<String>,
+        ttl_ms: i64,
+    ) -> (String, SessionToken) {
+        let token = random_token();
+        let entry = SessionToken {
+            session_id: session_id.to_string(),
+            scopes,
+            expires_at: now_ms() + ttl_ms,
+        };
+        self.entries
+            .lock()
+            .expect("session tokens")
+            .insert(token.clone(), TokenEntry::Session(entry.clone()));
+        (token, entry)
+    }
+
+    /// Look up a live session token. Login tickets and expired tokens are
+    /// rejected (and an expired entry is pruned).
+    pub fn validate_session_token(&self, token: &str) -> Option<SessionToken> {
+        let mut entries = self.entries.lock().expect("session tokens");
+        match entries.get(token) {
+            Some(TokenEntry::Session(entry)) if !entry.is_expired(now_ms()) => Some(entry.clone()),
+            Some(TokenEntry::Session(_)) => {
+                entries.remove(token);
+                None
+            }
+            _ => None,
         }
+    }
+
+    /// Drop every session token bound to `session_id`. Returns how many were
+    /// removed. Login tickets are untouched.
+    pub fn revoke_session(&self, session_id: &str) -> usize {
+        self.retain_sessions(|id| id != session_id)
+    }
+
+    /// Drop session tokens whose session is not in `keep` (used when a session
+    /// ends via the lifecycle reaper). Returns how many were removed.
+    pub fn retain_sessions(&self, keep: impl Fn(&str) -> bool) -> usize {
+        let mut entries = self.entries.lock().expect("session tokens");
+        let before = entries.len();
+        entries.retain(|_, entry| match entry {
+            TokenEntry::Session(t) => keep(&t.session_id),
+            TokenEntry::LoginTicket { .. } => true,
+        });
+        before - entries.len()
     }
 }
 
-impl Default for LoginTicketStore {
+impl Default for SessionTokenStore {
     fn default() -> Self {
         Self::new(15 * 60 * 1000)
     }
@@ -56,42 +144,14 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-fn random_base64url(len: usize) -> String {
-    let bytes: Vec<u8> = (0..len)
-        .map(|_| {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0);
-            let mix = nanos
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(std::process::id() as u64);
-            (mix >> 33) as u8
-        })
-        .collect();
-    base64url(&bytes)
-}
-
-fn base64url(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(n & 63) as usize] as char);
-        }
-    }
-    out
+/// Opaque bearer token. UUID v4 draws 122 bits from the OS CSPRNG; two of them
+/// give 244 bits, far beyond what a short-lived credential needs.
+fn random_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 /// Read a named cookie from a Cookie header.
@@ -383,11 +443,66 @@ mod tests {
 
     #[test]
     fn login_tickets_are_one_time() {
-        let store = LoginTicketStore::default();
-        let ticket = store.issue();
-        assert!(store.redeem(&ticket));
-        assert!(!store.redeem(&ticket));
-        assert!(!store.redeem("nope"));
+        let store = SessionTokenStore::default();
+        let ticket = store.issue_login_ticket();
+        assert!(store.redeem_login_ticket(&ticket));
+        assert!(!store.redeem_login_ticket(&ticket));
+        assert!(!store.redeem_login_ticket("nope"));
+    }
+
+    #[test]
+    fn session_tokens_are_reusable_until_expiry() {
+        let store = SessionTokenStore::default();
+        let (token, minted) = store.mint_session_token("s1", vec!["acp".into()], 60_000);
+        assert_eq!(minted.session_id, "s1");
+        assert!(minted.has_scope("acp"));
+        // Reusable: two validations succeed.
+        assert_eq!(
+            store.validate_session_token(&token).unwrap().session_id,
+            "s1"
+        );
+        assert_eq!(
+            store.validate_session_token(&token).unwrap().session_id,
+            "s1"
+        );
+        assert!(store.validate_session_token("nope").is_none());
+    }
+
+    #[test]
+    fn expired_session_tokens_are_rejected() {
+        let store = SessionTokenStore::default();
+        let (token, _) = store.mint_session_token("s1", vec!["acp".into()], -1);
+        assert!(store.validate_session_token(&token).is_none());
+    }
+
+    #[test]
+    fn login_tickets_are_not_session_tokens() {
+        let store = SessionTokenStore::default();
+        let ticket = store.issue_login_ticket();
+        assert!(store.validate_session_token(&ticket).is_none());
+        assert!(store.revoke_session("s1") == 0);
+    }
+
+    #[test]
+    fn revoke_session_drops_only_that_sessions_tokens() {
+        let store = SessionTokenStore::default();
+        let (a, _) = store.mint_session_token("a", vec!["acp".into()], 60_000);
+        let (a2, _) = store.mint_session_token("a", vec!["acp".into()], 60_000);
+        let (b, _) = store.mint_session_token("b", vec!["acp".into()], 60_000);
+        assert_eq!(store.revoke_session("a"), 2);
+        assert!(store.validate_session_token(&a).is_none());
+        assert!(store.validate_session_token(&a2).is_none());
+        assert!(store.validate_session_token(&b).is_some());
+    }
+
+    #[test]
+    fn retain_sessions_prunes_ended_sessions() {
+        let store = SessionTokenStore::default();
+        let (a, _) = store.mint_session_token("a", vec!["acp".into()], 60_000);
+        let (b, _) = store.mint_session_token("b", vec!["acp".into()], 60_000);
+        assert_eq!(store.retain_sessions(|id| id == "a"), 1);
+        assert!(store.validate_session_token(&a).is_some());
+        assert!(store.validate_session_token(&b).is_none());
     }
 
     #[test]

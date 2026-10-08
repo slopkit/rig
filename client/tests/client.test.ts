@@ -177,4 +177,47 @@ describe("RuntimeClient", () => {
       expect((e as RuntimeHttpError).status).toBe(500);
     }
   });
+
+  test("mintSessionToken posts scopes and parses the scoped token", async () => {
+    const { fetch: fetchFn, calls } = mockFetch(() => ({
+      status: 201,
+      body: {
+        token: "opaque-token",
+        sessionId: "s1",
+        scopes: ["acp"],
+        expiresAt: 42,
+      },
+    }));
+    const minted = await client(fetchFn).mintSessionToken("s1", {
+      scopes: ["acp"],
+      ttlMs: 60_000,
+    });
+    expect(minted).toEqual({
+      token: "opaque-token",
+      sessionId: "s1",
+      scopes: ["acp"],
+      expiresAt: 42,
+    });
+    expect(calls[0]).toMatchObject({
+      url: "https://runtime.example/v1/sessions/s1/token",
+      method: "POST",
+      auth: "Bearer secret",
+      body: { scopes: ["acp"], ttlMs: 60_000 },
+    });
+  });
+
+  test("createLoginTicket returns the one-time token, or undefined on failure", async () => {
+    const { fetch: fetchFn, calls } = mockFetch(() => ({
+      status: 201,
+      body: { token: "ticket-one" },
+    }));
+    expect(await client(fetchFn).createLoginTicket()).toBe("ticket-one");
+    expect(calls[0]).toMatchObject({
+      url: "https://runtime.example/v1/login-tickets",
+      method: "POST",
+    });
+
+    const { fetch: failing } = mockFetch(() => ({ status: 404 }));
+    expect(await client(failing).createLoginTicket()).toBeUndefined();
+  });
 });

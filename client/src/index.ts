@@ -30,6 +30,18 @@ export type AcpPromptResult = {
   text: string;
 };
 
+export type MintSessionTokenInput = {
+  scopes?: string[];
+  ttlMs?: number;
+};
+
+export type SessionToken = {
+  token: string;
+  sessionId: string;
+  scopes: string[];
+  expiresAt: number;
+};
+
 export class RuntimeHttpError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -163,5 +175,37 @@ export class RuntimeClient {
         `delete session ${idOrName} failed: ${res.status} ${await res.text()}`,
       );
     }
+  }
+
+  /**
+   * Mint a short-lived, session-scoped bearer token. A caller hands one to a
+   * browser so it can open `/v1/acp` for exactly this session without ever
+   * seeing the global runtime token.
+   */
+  async mintSessionToken(
+    idOrName: string,
+    input: MintSessionTokenInput = {},
+  ): Promise<SessionToken> {
+    const res = await this.request(
+      `/v1/sessions/${encodeURIComponent(idOrName)}/token`,
+      { method: "POST", body: JSON.stringify(input) },
+    );
+    if (!res.ok) {
+      throw new RuntimeHttpError(
+        res.status,
+        `mint session token failed: ${res.status} ${await res.text()}`,
+      );
+    }
+    return (await res.json()) as SessionToken;
+  }
+
+  /** Mint a strictly one-time login ticket for the built-in web UI. */
+  async createLoginTicket(): Promise<string | undefined> {
+    const res = await this.request("/v1/login-tickets", { method: "POST" });
+    if (!res.ok) return undefined;
+    const body = (await res.json()) as { token?: unknown };
+    return typeof body.token === "string" && body.token.length > 0
+      ? body.token
+      : undefined;
   }
 }

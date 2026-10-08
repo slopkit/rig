@@ -8,10 +8,11 @@
 import http from "node:http";
 import { register } from "node:module";
 import { pathToFileURL } from "node:url";
-import { init } from "@flue/runtime";
+import { init, observe } from "@flue/runtime";
 import { start } from "@flue/runtime/node";
 import { acpUpdateFromChunk, acpUpdatesFromChunks } from "./acp-updates.mjs";
 import { describeError } from "./describe-error.mjs";
+import { installPortableHooks } from "./portable-hooks.mjs";
 
 const DEFAULT_LISTEN = "127.0.0.1:3583";
 const DEFAULT_AGENT_MODULE_ROOTS = "/lib/node_modules";
@@ -45,6 +46,10 @@ if (agents.length === 0) fail(`no exported agents in ${agentModulePath}`);
 const db = process.env.FLUE_DB_MODULE
   ? await importAdapter(process.env.FLUE_DB_MODULE)
   : undefined;
+
+// Portable layer hooks run off the runtime's observation stream. Subscribe
+// before start() so no early event is missed.
+installPortableHooks(observe);
 
 const flue = await start({ agents, ...(db ? { db } : {}) });
 
