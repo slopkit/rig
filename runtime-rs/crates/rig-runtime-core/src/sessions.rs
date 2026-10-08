@@ -26,6 +26,10 @@ use crate::session_names::allocate_session_name;
 use crate::session_turn::enqueue_session_turn;
 use crate::store::SessionStore;
 
+/// How long an inline turn waits for a session that is still `creating` to
+/// settle before giving up. Kept below the agent chat's readiness timeout.
+const CREATE_SETTLE_TIMEOUT_MS: u64 = 120_000;
+
 /// Fallback lifecycle policy when the agent `runtime.json` declares none.
 #[derive(Debug, Clone, Copy)]
 pub struct LifecycleDefaults {
@@ -317,6 +321,38 @@ impl SessionRegistry {
             context: None,
         };
         let mut session = session;
+        // `POST /v1/sessions` returns before the create finishes, so a prompt
+        // can arrive while the session is still `creating` and has no
+        // filesystem yet. Wait for it to settle; a failed create reports its
+        // error rather than the misleading "has no filesystem".
+        if session.status == SessionStatus::Creating {
+            session = self
+                .when_settled(&session.id, CREATE_SETTLE_TIMEOUT_MS)
+                .await;
+            match session.status {
+                SessionStatus::Failed => {
+                    return crate::harness_runner::HarnessRunResult {
+                        code: 1,
+                        stop_reason: "error".into(),
+                        output: session
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "session creation failed".to_string()),
+                        ..Default::default()
+                    };
+                }
+                SessionStatus::Creating => {
+                    return crate::harness_runner::HarnessRunResult {
+                        code: 1,
+                        stop_reason: "error".into(),
+                        output: "session is still starting; try again in a moment".to_string(),
+                        transient: true,
+                        ..Default::default()
+                    };
+                }
+                _ => {}
+            }
+        }
         self.ensure_session_runtime(&mut session).await;
         // Drain an orphaned in-flight turn first so the conversation keeps its
         // admitted order and the old outcome is recorded.
