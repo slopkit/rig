@@ -34,8 +34,11 @@ is `nix copy`.
    does not list store paths or a path table.
 4. **Pull / runtime** runs
    `nix copy --from $cacheUrl --to local?root=$RIG_DATA_DIR/store --option require-sigs false $storePath`.
-   The shared store is `$RIG_DATA_DIR/store/nix/store`. bwrap binds that
-   directory to `/nix/store` and the agent root path to `/`.
+   The shared store is `$RIG_DATA_DIR/store/nix/store`; the agent root path
+   arrives as `/`. A session whose store dirs were prepared gets that store as
+   the lower layer of a writable `/nix/store` overlay instead of a read-only
+   bind (27c12d7, see As built). The store dir of a session that could not
+   prepare the overlay is still bound read-only.
 5. **No old-image fallback.** Agent cards without `storePath` fail.
    Republish. Layer cards may omit `storePath` when the layer has no
    packages.
@@ -102,3 +105,32 @@ unchanged republish.
 
 `cache_metadata_is_always_overwritten` covers the predicate (narinfo and nix-cache-info
 overwrite; `.nar.xz` and `.nar.zst` skip).
+
+## As built (27c12d7)
+
+A session gets a writable `/nix/store` so project tooling can build
+([`rig-runtime-core/src/bwrap.rs`](../../../runtime-rs/crates/rig-runtime-core/src/bwrap.rs),
+[`rig-runtime-core/src/session_fs.rs`](../../../runtime-rs/crates/rig-runtime-core/src/session_fs.rs)).
+
+The read-only bind above is now the fallback. `SessionFs::nix_store_mount()` returns `None`
+unless the session has all three of `nix_upper`, `nix_work` and `nix_state`, so a session
+whose store dirs could not be created keeps the old mount.
+
+- `prepare_session_fs` creates `$RIG_DATA_DIR/sessions/<id>/nix/{upper,work,state}`, so the
+  overlay travels with the session directory and a restart finds it in place.
+- bwrap emits `--overlay-src <lower>` and `--overlay <upper> <work> /nix/store` instead of
+  `--ro-bind`. The lower layer is `nix_store_source(root_store_path)`, the store that holds
+  the session root, so a path already realized there resolves without a copy-up.
+- Store state is per session. bwrap emits `--dir /nix/var/nix` and `--bind <state>
+  /nix/var/nix`, and `prepare_session_fs` seeds the session's `state/db` from the shared
+  store's `var/nix/db` when it does not exist yet, so the session's Nix knows the paths the
+  shared store already holds and no two sessions write one DB.
+- `ensure_store_nix` puts `nix` on `PATH`. When the runtime's own `nix` store path is
+  missing from the session store, it copies it there with
+  `nix copy --to local?root=<store parent>` and returns its `bin` dir, which bwrap appends
+  to `PATH` (`/bin:/usr/bin:<dir>`). A nix-portable runtime, or a failed copy, returns
+  `None`: the overlay still mounts and the session simply has no `nix` command.
+
+The shared store keeps the dedup role from the decision above. A build inside a session
+writes to that session's upper layer, so it adds no path to the shared store and none to
+another session.
