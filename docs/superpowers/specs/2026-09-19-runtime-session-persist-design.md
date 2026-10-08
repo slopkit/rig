@@ -73,7 +73,7 @@ nix `resume` accepts only `idle` / `suspended`, and a restarted runtime has no p
 
 ## Recover latch
 
-Each session in `creating` | `running` | `idle` has a recover promise. Attach, shell, prompt, resume, stop, and delete wait on it. List and get return the persisted status immediately — do not flip to `creating` during recover.
+Each session in `creating` | `running` | `idle` has a recover promise. Attach, shell, prompt, resume, stop, and delete wait on it. List and get return the persisted status immediately — do not flip to `creating` during recover. A prompt that lands while a *create* is still running is a separate wait; see Create in flight.
 
 Stop/delete during recover: wait, then stop or delete as today.
 
@@ -91,6 +91,23 @@ Retry:
 - `fs` present → do not rematerialize or re-clone. Start MCP + services on the existing home.
 
 A row whose `$HOME` is gone: `creating` retries full create; `running` / `idle` become `failed`.
+
+## Create in flight
+
+`POST /v1/sessions` persists a `creating` row and returns it; the caller spawns `run_create` in the background. A client can therefore open the chat and send `session/prompt` before that create lands, while the record still has no `fs`.
+
+The inline path waits for the create to settle first (0b2e7f2). `run_turn_and_wait` — `session/prompt` on `/v1/acp` and on the ACP WebSocket — sees `status == Creating` and calls `when_settled(&session.id, CREATE_SETTLE_TIMEOUT_MS)`. `when_settled` polls the store every 100 ms until the record leaves `creating` or 120 s elapse, and returns the record either way.
+
+| Settled as | Turn result |
+|---|---|
+| `failed` | `code: 1`, `stop_reason: "error"`, output = the record's create error, else `session creation failed` |
+| still `creating` at 120 s | `code: 1`, `stop_reason: "error"`, output = `session is still starting; try again in a moment`, `transient: true` |
+
+The ACP transport answers any `stop_reason: "error"` with a JSON-RPC internal error whose `data` is that output, so a chat marks the turn failed instead of rendering an empty reply. Nothing on this path reads `transient`; the queued path is what uses it to keep `pendingTurn`.
+
+Before this, the turn fell through to `ensure_session_runtime` and failed with `session <id> has no filesystem` — the symptom, not the cause.
+
+Queued delivery is unchanged. `settle_trigger_session` already waited on `when_settled` (120 s) before it enqueued. The web form prompt (`POST /sessions/{name}/prompt`) still calls `enqueue_turn` straight away, so a create in flight there is not covered by this wait.
 
 ## Nix start
 

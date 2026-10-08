@@ -47,7 +47,10 @@ runtime serves `/v1/acp`. Its WebSocket handshake also accepts a session token f
 `POST /v1/sessions/{id}/token` — `Sec-WebSocket-Protocol`, then
 `rig.acp.first-message` + `initialize._meta.sessionToken`, then the `access_token` /
 `token` query parameter — and binds the connection to exactly one session. Bearer and
-cookie keep global scope. Details:
+cookie keep global scope. The `session/prompt` readiness guard moved into the core
+registry as well: `run_turn_and_wait` waits out a `creating` create before it runs the
+turn ([session persist](./2026-09-19-runtime-session-persist-design.md#create-in-flight)).
+Details:
 [Flue hooks and session tokens](./2026-10-08-flue-hooks-and-session-tokens-design.md).
 
 ### WS handler
