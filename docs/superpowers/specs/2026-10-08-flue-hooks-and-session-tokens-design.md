@@ -1,7 +1,7 @@
 # Flue hooks and session tokens (rig)
 
 - Date: 2026-10-08
-- Status: accepted (implemented in de97915, corrected in 8cd4945, e8384b9, 8614635)
+- Status: accepted (implemented in de97915, corrected in 8cd4945, e8384b9, 8614635, 7bdeab7)
 - Sibling specs: gawk `2026-10-08-agent-mode`, roast `2026-10-08-direct-agent-sessions`
 - Background: `gawk/docs/research/2026-10-08-browser-session-auth-patterns.md`
 
@@ -190,6 +190,9 @@ Verified against the tree rather than the design text where the two differ.
   whose agent is bound to that one session: it may `session/load` and prompt that session,
   and `session/new` or another session id is an error. An offered token that fails
   validation is treated as no credential at all.
+- The `101` echoes the subprotocol it authenticated with. A standards-compliant client
+  aborts a handshake whose response selects nothing it offered, so the subprotocol
+  channels above need the echo to work in a browser (added in `7bdeab7`; see As built).
 - Bearer and cookie keep global scope and unchanged behavior. The HTTP POST path on
   `/v1/acp` stays global-only, and CORS behavior did not change.
 - As built, `/v1/acp` is the only transport that validates session tokens. The store is
@@ -312,3 +315,44 @@ table and the `harness.json` note in the harness table are current, and the poin
 index has no entry for this spec, `Sessions` and `Auth & transport` never mention
 `POST /v1/sessions/{id}/token` or session-token ACP auth, and the login-ticket paragraph
 (line ~403) still presents `POST /v1/login-tickets` as the way to mint the link.
+
+## As built (7bdeab7)
+
+The `/v1/acp` `101` now echoes the subprotocol the handshake authenticated with. The
+server had accepted those sockets all along; the abort came from the client.
+
+The endpoint read the token out of `Sec-WebSocket-Protocol: rig.acp.token.<token>` and the
+`rig.acp.first-message` marker, then handed the request to the
+`agent-client-protocol-http` upgrade handler, which negotiates no subprotocol and returns
+a `101` without `Sec-WebSocket-Protocol`. A browser (and any standards-compliant client)
+aborts a handshake whose response selects nothing it offered, so the dashboard chat closed
+with 1006 even though the session existed and the token was valid. Only the
+`?access_token=` fallback connected
+([`rig-runtime/src/acp_transport.rs`](../../../rig-runtime/src/acp_transport.rs)).
+
+- `negotiated_subprotocol(headers)` returns the first offered entry that is
+  `rig.acp.token.<token>` or `rig.acp.first-message`, and `None` otherwise. An unrelated
+  offer list (`chat, superchat`) selects nothing, as before.
+- `select_subprotocol(response, protocol)` inserts that value only on a `101`. A `401`
+  from a rejected handshake keeps no protocol header, so a failed upgrade stays a plain
+  rejection.
+- `acp_auth` captures the offer once, before it branches, and applies the helper on both
+  acceptance paths: the global bearer/cookie path (`next.run`) and the scoped path
+  (`router.oneshot`, which serves both a session token and the first-message marker).
+  Non-upgrade requests, `OPTIONS` included, still pass through untouched.
+- The echoed value is the offered protocol verbatim, so it carries the token string back
+  in the response header. That is the subprotocol contract, not a new leak: the client
+  sent that token, and it expires with the session token TTL.
+- Rust unit tests cover the selection (`negotiated_subprotocol_selects_the_offered_protocol`,
+  including the no-header and unrelated-offer cases) and the echo
+  (`select_subprotocol_echoes_only_on_an_accepted_upgrade`, which asserts a `401` gains no
+  header).
+- [`tests/e2e/in-container.sh`](../../../tests/e2e/in-container.sh) gained a `proto` mode
+  for its WebSocket probe: it parses `Sec-WebSocket-Protocol` out of the response headers
+  and prints it next to the status. Two assertions then check that a session-token
+  handshake echoes `rig.acp.token.<token>` and a first-message handshake echoes
+  `rig.acp.first-message`. The credential-less `401` check is unchanged.
+
+Unchanged: the token channels and their order, the `acp` scope requirement, the one-session
+binding, the query fallback, and the global bearer/cookie scope. The HTTP POST path on
+`/v1/acp` is not a handshake and is unaffected.
