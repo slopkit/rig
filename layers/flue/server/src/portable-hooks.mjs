@@ -42,6 +42,23 @@ export function loadHooks(home = process.env.HOME || "/home/agent") {
   }
 }
 
+/**
+ * The composed default model materialize wrote next to the agent files
+ * (`models.default`, portable across harnesses). The service exposes it as
+ * `FLUE_MODEL` so an agent module resolves the model from config instead of
+ * hardcoding one. A layer with no default leaves it unset.
+ */
+export function loadModel(home = process.env.HOME || "/home/agent") {
+  try {
+    const parsed = JSON.parse(readFileSync(join(home, "harness.json"), "utf8"));
+    return typeof parsed.model === "string" && parsed.model.trim()
+      ? parsed.model.trim()
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Normalize Flue tool args to the OpenCode `output.args` object shape. */
 export function normalizeArgs(args) {
   if (typeof args === "string") return { command: args };

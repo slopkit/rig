@@ -3,7 +3,7 @@
 // The module has no @flue imports on purpose, so these run against the
 // checkout with plain `node --test`.
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,9 +12,21 @@ import {
   createHookHandler,
   encodeMeta,
   exitCodeOf,
+  loadModel,
   normalizeArgs,
   spawnHook,
 } from "../src/portable-hooks.mjs";
+
+test("loadModel reads the composed default model from harness.json", () => {
+  const home = mkdtempSync(join(tmpdir(), "flue-model-"));
+  writeFileSync(join(home, "harness.json"), JSON.stringify({ model: "deepseek/deepseek-chat" }));
+  assert.equal(loadModel(home), "deepseek/deepseek-chat");
+
+  // No model key, or no file at all, leaves it unset.
+  writeFileSync(join(home, "harness.json"), JSON.stringify({ mode: "service" }));
+  assert.equal(loadModel(home), undefined);
+  assert.equal(loadModel(join(home, "missing")), undefined);
+});
 
 test("normalizes string and object tool args", () => {
   assert.deepEqual(normalizeArgs("git push"), { command: "git push" });

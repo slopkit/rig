@@ -31,6 +31,10 @@ let
       mode = "service";
       privileged = lib.elem "harness:flue" (agent.secretGuard.privileged or [ ]);
     }
+    # The composed default model (`models.default`) reaches the agent as
+    # `FLUE_MODEL`: the service reads this and agent modules resolve it, so a
+    # layer sets the model instead of the agent module hardcoding one.
+    // lib.optionalAttrs (models.default != null) { model = models.default; }
     // lib.optionalAttrs (portableHooks != [ ]) { hooks = portableHooks; }
   ) + "\n";
 in

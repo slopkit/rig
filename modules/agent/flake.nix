@@ -187,6 +187,10 @@
               flue.contextEnv = {
                 CI_PROJECT_ID = "projectId";
               };
+              # The composed default model reaches Flue as `harness.json.model`
+              # (the flue layer maps `models.default`; the server exposes it as
+              # `FLUE_MODEL`).
+              flue.models.default = "deepseek/deepseek-chat";
               flue.services.flue = {
                 command = [ "flue-agent-server" ];
                 env = {
@@ -539,6 +543,7 @@
               jq -e '.services.flue.work == {"kind":"http","url":"http://127.0.0.1:3583/v1/prompt","replay":true}' "$mat/services.json" >/dev/null
               jq -e '.contextEnv == {"CI_PROJECT_ID":"projectId"}' "$mat/runtime.json" >/dev/null
               jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
+              jq -e '.model == "deepseek/deepseek-chat"' "$mat/harness.json" >/dev/null
               touch "$out"
             '';
           flue-hooks = pkgs.runCommand "rig-flue-hooks"
@@ -559,6 +564,8 @@
               grep -q 'installPortableHooks' "$flueServer/lib/layers/flue/server/src/server.mjs"
               test -f "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
               grep -q 'createHookHandler' "$flueServer/lib/layers/flue/server/src/portable-hooks.mjs"
+              # The service resolves the composed model into `FLUE_MODEL`.
+              grep -q 'loadModel' "$flueServer/lib/layers/flue/server/src/server.mjs"
               test -f "$flueServer/lib/modules/harness/hook-meta.mjs"
               touch "$out"
             '';

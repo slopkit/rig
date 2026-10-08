@@ -12,7 +12,7 @@ import { init, observe } from "@flue/runtime";
 import { start } from "@flue/runtime/node";
 import { acpUpdateFromChunk, acpUpdatesFromChunks } from "./acp-updates.mjs";
 import { describeError } from "./describe-error.mjs";
-import { installPortableHooks } from "./portable-hooks.mjs";
+import { installPortableHooks, loadModel } from "./portable-hooks.mjs";
 
 const DEFAULT_LISTEN = "127.0.0.1:3583";
 const DEFAULT_AGENT_MODULE_ROOTS = "/lib/node_modules";
@@ -26,6 +26,14 @@ if (!host || !Number.isInteger(port)) {
 
 const agentModulePath = process.env.FLUE_AGENT_MODULE;
 if (!agentModulePath) fail("FLUE_AGENT_MODULE is required");
+
+// Expose the composed default model (harness.json `model`, written from the
+// agent's `models.default`) as `FLUE_MODEL` before the agent module loads, so
+// agents resolve the model from config. A session's own env wins.
+const configuredModel = loadModel();
+if (configuredModel && !process.env.FLUE_MODEL) {
+  process.env.FLUE_MODEL = configuredModel;
+}
 
 register("./hooks.mjs", {
   parentURL: import.meta.url,
