@@ -124,7 +124,8 @@ whose store dirs could not be created keeps the old mount.
 - Store state is per session. bwrap emits `--dir /nix/var/nix` and `--bind <state>
   /nix/var/nix`, and `prepare_session_fs` seeds the session's `state/db` from the shared
   store's `var/nix/db` when it does not exist yet, so the session's Nix knows the paths the
-  shared store already holds and no two sessions write one DB.
+  shared store already holds and no two sessions write one DB. That `--dir` needs a
+  writable `/nix` parent (b4956c5, see As built).
 - `ensure_store_nix` puts `nix` on `PATH`. When the runtime's own `nix` store path is
   missing from the session store, it copies it there with
   `nix copy --to local?root=<store parent>` and returns its `bin` dir, which bwrap appends
@@ -134,3 +135,29 @@ whose store dirs could not be created keeps the old mount.
 The shared store keeps the dedup role from the decision above. A build inside a session
 writes to that session's upper layer, so it adds no path to the shared store and none to
 another session.
+
+## As built (b4956c5)
+
+The overlay branch mounts `/nix` as a tmpfs instead of creating it with `--dir`, so the
+overlay mount point and the state dir have a writable parent
+([`rig-runtime-core/src/bwrap.rs`](../../../runtime-rs/crates/rig-runtime-core/src/bwrap.rs)).
+
+The session root arrives as `--ro-bind <root> /` and already carries `/nix/store` as a
+read-only directory. `--dir /nix` creates that directory inside the read-only root, so
+`/nix` itself stayed read-only and the next `--dir /nix/var/nix` failed:
+
+    bwrap: Can't mkdir parents for /nix/var/nix: Read-only file system
+
+Every session with a service then failed to start with `service '<name>' exited with code
+1`, create left no filesystem, and chat could not run. The gawk Flue agent was the case
+that surfaced it. bwrap 0.8 failed earlier, at `--overlay-src`; the relay image ships
+bubblewrap 0.11, which reaches the EROFS.
+
+- The overlay branch emits `--dir /dev`, `--dir /proc`, `--tmpfs /nix`, then
+  `--overlay-src <lower>` and `--overlay <upper> <work> /nix/store`, then
+  `--dir /nix/var/nix` and `--bind <state> /nix/var/nix`. The overlay still supplies the
+  store, the bind still supplies the state, and only the parent changed.
+- The fallback branch (`nix_store: None`) is unchanged: it still emits `--dir` for `/nix`
+  and `/nix/store` and ro-binds the shared store there.
+- `writable_store_overlay_needs_a_writable_nix_parent` asserts `--tmpfs /nix` is present,
+  `--dir /nix` is absent, and the overlay and state argv sequences appear in order.
