@@ -1,7 +1,7 @@
 # Flue hooks and session tokens (rig)
 
 - Date: 2026-10-08
-- Status: accepted (implemented in de97915, corrected in 8cd4945)
+- Status: accepted (implemented in de97915, corrected in 8cd4945, e8384b9, 8614635)
 - Sibling specs: gawk `2026-10-08-agent-mode`, roast `2026-10-08-direct-agent-sessions`
 - Background: `gawk/docs/research/2026-10-08-browser-session-auth-patterns.md`
 
@@ -236,15 +236,16 @@ fire, and to the ACP preflight gate; no new surface.
 Refactor on top of the two sections above. Calls and payloads are unchanged; the cap now
 lives in one file, and the login link is on its way out.
 
-- The `KIT_HOOK_META` encoding moved into
-  [`layers/flue/server/src/hook-meta.mjs`](../../../layers/flue/server/src/hook-meta.mjs).
-  The OpenCode layer materializes that file to `harness/opencode/hook-meta.mjs`, the
-  generated plugin imports it, and the Flue service imports it from
-  `portable-hooks.mjs`. The 64 KiB bound and the drop order (`output`, then
-  `outputOmitted`, then `metaOmitted`) have one source of truth again rather than a copy
-  per harness. `materialize-opencode` asserts the file exists, and `flue-hooks-unit`
-  copies it next to the portable-hooks test so the import resolves under `nix flake
-  check`.
+- The `KIT_HOOK_META` encoding moved into one shared file, at the time
+  `layers/flue/server/src/hook-meta.mjs` and now
+  [`modules/harness/hook-meta.mjs`](../../../modules/harness/hook-meta.mjs) (see
+  8614635 below). The OpenCode layer materializes that file to
+  `harness/opencode/hook-meta.mjs`, the generated plugin imports it, and the Flue
+  service imports it from `portable-hooks.mjs`. The 64 KiB bound and the drop order
+  (`output`, then `outputOmitted`, then `metaOmitted`) have one source of truth again
+  rather than a copy per harness. `materialize-opencode` asserts the file exists, and
+  `flue-hooks-unit` copies it next to the portable-hooks test so the import resolves
+  under `nix flake check`.
 - `POST /v1/login-tickets` is deprecated for removal, and so is
   `RuntimeClient.createLoginTicket`. The client method also changed shape: a failed mint
   throws `RuntimeHttpError` instead of returning `undefined`, and an empty token in a
@@ -269,3 +270,45 @@ touch it. Its hook paragraph (line ~367) still describes the cap and drop order
 correctly, but it does not say the encoding now comes from the shared Flue-layer module.
 Its login-ticket note (line ~402) still presents `POST /v1/login-tickets` as the current
 way to mint the link. Both need a human edit.
+
+## As built (8614635)
+
+Follow-up on the shared hook contract: the file moved out of a layer's sources, and the
+`workspace-errors` check is green again. Hook ids, payloads, and token behavior are
+unchanged.
+
+- The shared encoder now lives at
+  [`modules/harness/hook-meta.mjs`](../../../modules/harness/hook-meta.mjs), so no layer
+  owns the contract. The Flue layer ships a copy in its own tree, the OpenCode layer
+  materializes it to `harness/opencode/hook-meta.mjs`, and the file's own comment records
+  that Claude reads its payload from stdin and does not use it.
+- The Flue layer installs the service under `lib/layers/flue/server/src` and the module
+  under `lib/modules/harness`
+  ([`layers/flue/default.nix`](../../../layers/flue/default.nix)), so the
+  `../../../../modules/harness/hook-meta.mjs` import in
+  [`portable-hooks.mjs`](../../../layers/flue/server/src/portable-hooks.mjs) resolves to
+  the same relative path in the checkout and in the built store. `lib/node_modules` stays
+  where it was, so `@flue/*` still resolves through the normal Node walk, and
+  `bin/flue-agent-server` execs `$out/lib/layers/flue/server/src/server.mjs`.
+  [`layers/opencode/files.nix`](../../../layers/opencode/files.nix) reads the file from
+  the new home.
+- [`modules/agent/flake.nix`](../../../modules/agent/flake.nix) follows the layout:
+  `flue-server` asserts the service, the hook subscriber, and the shared module at their
+  new paths, and `flue-hooks-unit` copies the test and both sources into
+  `layers/flue/server/src` and `modules/harness` before running `node --test`. The header
+  of [`layers/flue/server/test/server.test.mjs`](../../../layers/flue/server/test/server.test.mjs)
+  now shows `FLUE_AGENT_SERVER_SRC=$root/lib/layers/flue/server/src`.
+- `withSource` in [`modules/agent/workspace.nix`](../../../modules/agent/workspace.nix)
+  throws `layer must be a Nix module (got <type>)` for a value that is neither a function
+  nor an attrset. The `workspace-errors` check passes `invalid = { layer = 1; }` and
+  asserts `builtins.tryEval` reports failure; the `//` type error it hit before was not
+  catchable, which kept `nix flake check` red.
+
+### Docs still to update
+
+This commit edited [`AGENTS.md`](../../../AGENTS.md) itself, so the Flue row in the hooks
+table and the `harness.json` note in the harness table are current, and the pointer to
+`modules/harness/hook-meta.mjs` is right. Still missing there, for a human edit: the Doc
+index has no entry for this spec, `Sessions` and `Auth & transport` never mention
+`POST /v1/sessions/{id}/token` or session-token ACP auth, and the login-ticket paragraph
+(line ~403) still presents `POST /v1/login-tickets` as the way to mint the link.
