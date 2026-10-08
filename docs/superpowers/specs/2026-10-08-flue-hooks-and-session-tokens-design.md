@@ -1,7 +1,7 @@
 # Flue hooks and session tokens (rig)
 
 - Date: 2026-10-08
-- Status: accepted (implemented in de97915)
+- Status: accepted (implemented in de97915, corrected in 8cd4945)
 - Sibling specs: gawk `2026-10-08-agent-mode`, roast `2026-10-08-direct-agent-sessions`
 - Background: `gawk/docs/research/2026-10-08-browser-session-auth-patterns.md`
 
@@ -208,3 +208,25 @@ touch it. Two places there are now out of date:
   `Auth & transport` / `Sessions` do not mention `POST /v1/sessions/{id}/token` or
   session-token ACP auth. The Doc index there also has no entry for this spec.
 
+## As built (8cd4945)
+
+Follow-up on the Flue hook work above. These are corrections to when and how the hooks
+fire, and to the ACP preflight gate; no new surface.
+
+- The session hooks now match the portable payload contract that
+  [`AGENTS.md`](../../../AGENTS.md) documents: `session.start` and `session.idle` carry
+  `event` (the Flue observation) and `prompt.submit` carries `input`. `de97915` sent
+  `{ hook, input: {} }` for all three. `tool.after` is unchanged.
+- `session.start` fires once per `flue-agent-server` process. A second `agent_start`
+  observation is ignored, because the warm service is one session.
+- `prompt.submit` fires once per `submissionId`: Flue re-emits `submission_queued` on
+  replay, and the subscriber drops the repeat. An observation with no `submissionId` is
+  not de-duplicated.
+- `flue-hooks-unit` in [`modules/agent/flake.nix`](../../../modules/agent/flake.nix) runs
+  [`layers/flue/server/test/portable-hooks.test.mjs`](../../../layers/flue/server/test/portable-hooks.test.mjs)
+  with `node --test`, so the event mapping and the payload assertions run under
+  `bun run test:nix` (`nix flake check`) instead of only by hand.
+- `/v1/acp` no longer special-cases `OPTIONS`. Every non-upgrade request, `OPTIONS`
+  included, requires the global credential again, which is what `require_bearer` did
+  before `de97915` and what "CORS behavior did not change" above means. The WebSocket
+  session-token path is untouched.
