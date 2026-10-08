@@ -171,7 +171,7 @@ Verified against the tree rather than the design text where the two differ.
   Defaults are scope `acp` and 5 minutes; `ttlMs` clamps to between 1 second and 1 hour. An
   unknown session is a 404.
 - `POST /v1/login-tickets` still mints the one-time 15-minute ticket the CLI puts in a
-  session link.
+  session link. Deprecated for removal as of `e8384b9` (see below).
 - Tokens are revoked when a session stops or is deleted, and the lifecycle reaper drops
   the tokens of sessions it reaps. Login tickets survive all three.
 
@@ -230,3 +230,42 @@ fire, and to the ACP preflight gate; no new surface.
   included, requires the global credential again, which is what `require_bearer` did
   before `de97915` and what "CORS behavior did not change" above means. The WebSocket
   session-token path is untouched.
+
+## As built (e8384b9)
+
+Refactor on top of the two sections above. Calls and payloads are unchanged; the cap now
+lives in one file, and the login link is on its way out.
+
+- The `KIT_HOOK_META` encoding moved into
+  [`layers/flue/server/src/hook-meta.mjs`](../../../layers/flue/server/src/hook-meta.mjs).
+  The OpenCode layer materializes that file to `harness/opencode/hook-meta.mjs`, the
+  generated plugin imports it, and the Flue service imports it from
+  `portable-hooks.mjs`. The 64 KiB bound and the drop order (`output`, then
+  `outputOmitted`, then `metaOmitted`) have one source of truth again rather than a copy
+  per harness. `materialize-opencode` asserts the file exists, and `flue-hooks-unit`
+  copies it next to the portable-hooks test so the import resolves under `nix flake
+  check`.
+- `POST /v1/login-tickets` is deprecated for removal, and so is
+  `RuntimeClient.createLoginTicket`. The client method also changed shape: a failed mint
+  throws `RuntimeHttpError` instead of returning `undefined`, and an empty token in a
+  `201` throws rather than reading as "no ticket". Its only callers are `rig session
+  create`, which prints the link as `?login=<ticket>`, and the hosted web UI, which
+  redeems it into the `rig-runtime-token` cookie. Both are the follow-up work that
+  retires the endpoint.
+- `SessionTokenStore::mint_session_token` returns a `MintedSessionToken` (the opaque
+  token plus the record it was stored under) instead of a `(String, SessionToken)`
+  pair, and `AcpScope` gained `is_first_message`. Internal only, no wire change.
+- [`tests/e2e/in-container.sh`](../../../tests/e2e/in-container.sh) now covers two
+  session-token rejections that only the Rust unit tests asserted before: a token with
+  no `acp` scope fails the WebSocket handshake with 401, and a token scoped to one
+  session gets an in-band error when it calls `session/load` for another. The check
+  script speaks enough of the protocol to send `initialize` then `session/load` and read
+  the reply.
+
+### Docs still to update
+
+[`AGENTS.md`](../../../AGENTS.md) is an agent instruction file and this change did not
+touch it. Its hook paragraph (line ~367) still describes the cap and drop order
+correctly, but it does not say the encoding now comes from the shared Flue-layer module.
+Its login-ticket note (line ~402) still presents `POST /v1/login-tickets` as the current
+way to mint the link. Both need a human edit.
