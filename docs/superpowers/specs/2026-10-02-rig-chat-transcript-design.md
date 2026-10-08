@@ -67,3 +67,29 @@ element). Bump `runtime/package.json` `version` and the root monorepo version pe
 
 - Should the fallback link be a small "Plain transcript" affordance in the
   session toolbar, or a hidden route only? Default: a small link.
+
+## As built (3534d24)
+
+The runtime no longer hardcodes `https://ui.slopkit.dev/`. Every page served by
+[`web.rs`](../../../runtime-rs/crates/rig-runtime/src/web.rs) resolves the SlopKit UI base
+at render time from the environment, so the chat bundle, the stylesheet, and the UI scripts
+all come from one configurable host.
+
+- `kit_base()` reads `SLOPKIT_UI_BASE` and falls back to `https://ui.slopkit.dev/`
+  (`DEFAULT_KIT_BASE`). `kit_base_from` normalizes the value to a trailing slash and accepts
+  only an absolute `http(s)` URL or a root-relative path (`/assets/ui`). Anything else
+  (`javascript:…`, `//evil.example/`, prose, markup) falls back to the default, so an
+  operator cannot inject markup through the variable.
+- The base reaches the page four ways: `data-kit-base` on `<html>`,
+  `<meta name="slopkit-ui-base">`, `globalThis.__SLOPKIT_UI_BASE__`, and the import map.
+- That import map maps `@slopkit/` to the base, `@slopkit/chat` to
+  `chat/elements.js`, and `@slopkit/chat/transport` to `chat/transport.js`. The chat
+  script therefore imports `@slopkit/chat` and `@slopkit/chat/transport` instead of two
+  full URLs, and the stylesheet link and the `@slopkit/vk-all.js` import resolve through
+  the same base. So the decision above holds ("elements.js" and "transport.js" from the
+  UI bundle), but by way of one import map entry rather than an explicit URL per file.
+- Tests: `kit_base_defaults_and_normalizes`, `kit_base_rejects_unsafe_values`, and the head
+  test that asserts `data-kit-base` and the global are present in the served document.
+
+`SLOPKIT_UI_BASE` is a runtime environment variable, not a `rig` config key; the deploy
+manifests do not set it, so both the relay and a local runtime use the default.

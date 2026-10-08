@@ -73,3 +73,90 @@ Details:
 ## Contract and versioning
 
 New endpoint; new field on an internal type. Bump `runtime/package.json` `version` (and the root monorepo version) per [`AGENTS.md`](../../../AGENTS.md). No backward-compatibility shims.
+
+## As built (3534d24)
+
+Prompt turns no longer run on the dispatch loop. `on_receive_request!(PromptRequest)` used
+to await `run_turn_and_wait` before returning, so a connection could not read its next
+prompt until the turn ended, and the session's pending updates were drained to whichever
+client asked last, with no way to tell two turns apart. Turns now queue, carry an id, and
+can be cancelled.
+
+### Turns
+
+- The handler mints a turn id (`uuid::Uuid::new_v4`) and calls
+  `cx.spawn(run_prompt_turn(...))`, so the JSON-RPC reader accepts the next prompt
+  immediately. Ordering is the per-session FIFO in `enqueue_session_work` (a per-session
+  tokio mutex held across the harness run), not the transport:
+  `concurrent_turns_run_fifo_and_stamp_their_own_turn` asserts the order `t1`, `t2` for two
+  prompts issued at once.
+- `enqueue_session_turn` gained `Option<&str> turn_id` and marks it on the bridge
+  (`AcpBridge::set_active_turn`) for the span of the turn body. While it is set,
+  `push_update` merges `_meta.turnId` into every update the turn produces
+  (`stamp_turn`, which leaves other `_meta` keys alone), and the bridge clears it when the
+  turn settles. `active_turn` reads it back.
+- `run_prompt_turn` subscribes to the bridge before the turn is admitted, so no update is
+  missed, and drops updates whose `_meta.turnId` is not its own. Two clients prompting the
+  same session therefore each see only their own turn. After the turn settles it drains
+  what arrived in the gap and answers.
+- The prompt response carries the same `_meta.turnId` (`PromptResponse::…meta(turn_meta)`),
+  with `StopReason` mapped from the harness `stop_reason`: `cancelled`, `refusal`,
+  otherwise `end_turn`. A turn that failed is still a JSON-RPC error whose `data` is the
+  harness output.
+- `session/load` replay keeps the stored `_meta.turnId` on the replayed notifications, and
+  the `_rig/*` notifications below go out after the transcript.
+
+### Cancellation
+
+- `session/cancel` reads the session's active turn from a `TurnRegistry` (turn id to
+  `watch::Sender<bool>`, one registry per connection) and signals only that turn, so
+  prompts queued behind it keep their place and still run. The scoped-connection check is
+  unchanged: a cross-session cancel is dropped.
+- `$/cancel_request`, the ACP cancellation notification for a request in flight, is
+  observed through `responder.cancellation()` in the same `select!`. Dropping the turn
+  future releases the FIFO slot, so a prompt that had not started is removed and a running
+  turn stops waiting.
+- When the cancelled turn was the active one, the runtime also sends `session/cancel` to
+  the session's ACP harness (`cancel_acp_work` in
+  [`session_services.rs`](../../../runtime-rs/crates/rig-runtime-core/src/session_services.rs))
+  and clears the active turn. Either way the client gets
+  `PromptResponse` with `StopReason::Cancelled` and `_meta.turnId`.
+- Tests: `turn_registry_cancels_only_the_targeted_turn` (the other turn's watch is
+  untouched, a cleared turn cannot be cancelled), `active_turn_stamps_every_update`,
+  `stamp_turn_preserves_existing_meta`.
+
+### `_rig/*` extension notifications
+
+`run_prompt_turn` sends three ACP extension notifications after each turn, and `session/load`
+sends them when the transcript attaches. They carry the session data the chat's
+Context/Files/Git/Diff tabs render, so those tabs update without polling.
+
+| Method | Payload |
+|---|---|
+| `_rig/session_context` | `sessionId`, `agent`, `backend`, `status`, `workdir`, `base`, `context` (secret values redacted) |
+| `_rig/git_status` | `sessionId`, `status` (`branch`, `clean`, `entries`) |
+| `_rig/file_diff` | `sessionId`, `diff` (`base`, `path`, `diff`, `untracked`) |
+
+A session with no filesystem sends none of them, and the two git methods are skipped when
+the workdir is not a repository (`git_status` / `git_diff` return an error, which is
+dropped). The same three payloads are available as token-scoped HTTP reads; see
+[session tokens](./2026-10-08-flue-hooks-and-session-tokens-design.md#as-built-3534d24).
+
+### Also in this commit
+
+- [`layers/echo`](../../../layers/echo) and `agents/echo` are a scripted ACP harness: on
+  `session/prompt` they emit a list of `session/update` notifications and answer
+  `end_turn`, with no LLM and no secrets. The prompt text is a compact JSON script
+  (`{"chunks": [...]}`) when it parses as one, otherwise a built-in script. The layer
+  materializes `harness/echo/acp.py` and declares `services.echo` with `work.kind = "acp"`.
+  It exists for local UI work on the turn, cancel, and transcript paths.
+- The web UI resolves its SlopKit UI base from `SLOPKIT_UI_BASE` instead of a hardcoded
+  host; see
+  [the transcript spec](./2026-10-02-rig-chat-transcript-design.md#as-built-3534d24).
+
+### Docs still to update
+
+[`AGENTS.md`](../../../AGENTS.md) is an agent instruction file, so this change did not
+touch it. Its Sessions and transcript paragraphs say nothing about `_meta.turnId`, the
+per-turn update filter, `session/cancel` versus `$/cancel_request`, the `_rig/*`
+notifications, or the `echo` image that exercises them by hand.

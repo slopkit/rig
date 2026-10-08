@@ -195,9 +195,10 @@ Verified against the tree rather than the design text where the two differ.
   channels above need the echo to work in a browser (added in `7bdeab7`; see As built).
 - Bearer and cookie keep global scope and unchanged behavior. The HTTP POST path on
   `/v1/acp` stays global-only, and CORS behavior did not change.
-- As built, `/v1/acp` is the only transport that validates session tokens. The store is
-  transport-agnostic, so another transport can accept the same token without a second
-  credential store.
+- As built in `de97915`, `/v1/acp` is the only transport that validated session tokens. The
+  store is transport-agnostic, so another transport can accept the same token without a
+  second credential store (two HTTP routes do; see
+  [As built (3534d24)](#as-built-3534d24)).
 
 ### Docs still to update
 
@@ -356,3 +357,88 @@ with 1006 even though the session existed and the token was valid. Only the
 Unchanged: the token channels and their order, the `acp` scope requirement, the one-session
 binding, the query fallback, and the global bearer/cookie scope. The HTTP POST path on
 `/v1/acp` is not a handshake and is unaffected.
+
+## As built (3534d24)
+
+Session tokens grew two scopes, and the runtime now exposes three session data reads that
+accept them over HTTP.
+
+### Token scopes
+
+- `POST /v1/sessions/{id}/token` now defaults to `["acp", "context", "git"]` instead of
+  `["acp"]`. An explicit `scopes` array still wins, the TTL rules are unchanged, and the
+  store itself did not change. `mint_endpoints_require_bearer_auth` asserts the new default
+  list.
+
+### Token-scoped session data routes
+
+`session_data_routes` in
+[`main.rs`](../../../runtime-rs/crates/rig-runtime/src/main.rs) mounts three GET routes
+outside the global bearer layer and authorizes each request in `session_data_auth`:
+
+| Route | Returns |
+|---|---|
+| `GET /v1/sessions/{id}/context` | `sessionId`, `agent`, `backend`, `status`, `workdir`, `base`, `context` |
+| `GET /v1/sessions/{id}/git/status` | `branch`, `clean`, `entries[{status, path}]` |
+| `GET /v1/sessions/{id}/git/diff?path=` | `base` (`HEAD`), `path`, `diff`, `untracked[]` |
+
+- A request passes with the global bearer token or the `rig-runtime-token` cookie
+  (`authorized`), or with a session token read from `Authorization: Bearer` or the
+  `access_token` / `token` query. A session token must name the session in the path and
+  carry `context`, `git`, or the `acp` scope; anything else is `401`. `context` and `git`
+  are additive scopes, not a restriction: an `acp`-scoped chat token can read them.
+- Authorization is per request, not per connection, so a leaked token reaches exactly one
+  session's reads. `context_route_is_token_scoped_and_redacts_secrets` covers
+  no credential, the global bearer, an unrelated scope, and a `context`-scoped token.
+  `session_data_route_rejects_a_cross_session_token` covers a token minted for another
+  session.
+- An unknown session is `404`. `GET /context` answers `409` for a session with no
+  filesystem, and the git routes answer `404` for it (`session_workdir` returns `None`).
+  A git command that fails, for example a workdir that is not a repository, is a `500`
+  whose body is the git error, stderr included.
+- CORS is deliberately permissive on these three routes: `Access-Control-Allow-Origin: *`,
+  methods `GET, POST, OPTIONS`, headers `authorization, content-type`, max age 86400, and
+  `OPTIONS` answered `204` before auth. The direct-mode embed runs on another origin and
+  sends the token in an `Authorization` header, so the preflight has to succeed without a
+  credential. A wildcard origin cannot reach another tenant's data because every request
+  still needs the per-session token. The rule above that `/v1/acp` CORS behavior does not
+  change still holds for that endpoint.
+
+### Context redaction
+
+`read_session_context` reads `$HOME/context.json` as before. `redact_secrets` then replaces
+the value of any key whose lowercase name contains `token`, `secret`, `password`, `passwd`,
+`api_key`, `apikey`, or `private_key` with `[redacted]`, recursing through objects and
+arrays and keeping the key so a client can still see which values were withheld. The
+context route and `_rig/session_context` both serialize the redacted object, so no secret
+value leaves the host through either path. Covered by
+`redact_secrets_keeps_keys_and_recurses`, plus the route test asserting
+`gitlabToken` reads `[redacted]`.
+
+### Git reads
+
+[`session_git.rs`](../../../runtime-rs/crates/rig-runtime-core/src/session_git.rs) is read
+only: it never commits or writes. Every command runs `git -C <workdir>` with an explicit
+argument list and no shell, so a session path cannot inject flags.
+
+- `git_status` parses `status --porcelain=v1 --untracked-files=all`. A rename keeps the
+  destination path, surrounding quotes are trimmed, and `branch` is `None` for a detached
+  or unborn `HEAD`.
+- `git_diff` is the working tree against `HEAD` (`--no-color`), falling back to the index
+  diff when there is no commit yet, so the endpoint still answers in a fresh repository.
+  The untracked list comes from `ls-files --others --exclude-standard`. `?path=` filters
+  the diff and the untracked list; an empty or whitespace-only value is treated as absent.
+- Tests: `parses_porcelain_codes_and_renames`, `status_and_diff_roundtrip_in_a_temp_repo`,
+  and `git_routes_read_the_workdir` in `main.rs` (clean to dirty to untracked through the
+  HTTP routes).
+
+Both routes run the git work on `spawn_blocking`, so a slow repository does not hold the
+async runtime.
+
+### Docs still to update
+
+[`AGENTS.md`](../../../AGENTS.md) is an agent instruction file, so this change did not
+touch it. Its Sessions and Auth & transport paragraphs still describe only the mint
+endpoint and the ACP handshake: they do not name `GET /v1/sessions/{id}/context`,
+`/git/status`, `/git/diff`, the `context` and `git` scopes, the wildcard CORS on those
+routes, or context redaction.
