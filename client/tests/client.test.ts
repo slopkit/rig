@@ -206,7 +206,7 @@ describe("RuntimeClient", () => {
     });
   });
 
-  test("createLoginTicket returns the one-time token, or undefined on failure", async () => {
+  test("createLoginTicket returns the one-time token and throws on failure", async () => {
     const { fetch: fetchFn, calls } = mockFetch(() => ({
       status: 201,
       body: { token: "ticket-one" },
@@ -218,6 +218,8 @@ describe("RuntimeClient", () => {
     });
 
     const { fetch: failing } = mockFetch(() => ({ status: 404 }));
-    expect(await client(failing).createLoginTicket()).toBeUndefined();
+    await expect(client(failing).createLoginTicket()).rejects.toBeInstanceOf(
+      RuntimeHttpError,
+    );
   });
 });

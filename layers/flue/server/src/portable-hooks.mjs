@@ -21,11 +21,9 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-// execve rejects one env string over MAX_ARG_STRLEN (128 KiB), so bound the
-// payload the same way the OpenCode plugin does: drop `output` first, then
-// everything but the hook identity. Hooks must treat a missing field as
-// "no detail available".
-const MAX_META_BYTES = 64 * 1024;
+import { encodeMeta } from "./hook-meta.mjs";
+
+export { encodeMeta };
 
 /** Read the portable hook list materialize wrote next to the agent files. */
 export function loadHooks(home = process.env.HOME || "/home/agent") {
@@ -57,18 +55,6 @@ export function exitCodeOf(observation) {
   const code = result?.details?.exitCode ?? result?.exitCode;
   if (typeof code === "number") return code;
   return observation?.isError ? 1 : 0;
-}
-
-export function encodeMeta(meta) {
-  const encoded = JSON.stringify(meta);
-  if (encoded === undefined || Buffer.byteLength(encoded) <= MAX_META_BYTES) {
-    return encoded;
-  }
-  const rest = { ...meta };
-  delete rest.output;
-  const trimmed = JSON.stringify({ ...rest, output: null, outputOmitted: true });
-  if (Buffer.byteLength(trimmed) <= MAX_META_BYTES) return trimmed;
-  return JSON.stringify({ hook: meta.hook, layer: meta.layer, metaOmitted: true });
 }
 
 /**

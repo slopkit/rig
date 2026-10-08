@@ -199,13 +199,26 @@ export class RuntimeClient {
     return (await res.json()) as SessionToken;
   }
 
-  /** Mint a strictly one-time login ticket for the built-in web UI. */
-  async createLoginTicket(): Promise<string | undefined> {
+  /**
+   * Mint a strictly one-time login ticket for the built-in web UI.
+   *
+   * @deprecated For removal. This serves only the legacy one-time login link
+   * (`rig session create` prints it, the hosted UI redeems it into a cookie).
+   * Prefer {@link RuntimeClient.mintSessionToken}; remove this when the CLI and
+   * hosted UI stop using the login link.
+   */
+  async createLoginTicket(): Promise<string> {
     const res = await this.request("/v1/login-tickets", { method: "POST" });
-    if (!res.ok) return undefined;
+    if (!res.ok) {
+      throw new RuntimeHttpError(
+        res.status,
+        `create login ticket failed: ${res.status} ${await res.text()}`,
+      );
+    }
     const body = (await res.json()) as { token?: unknown };
-    return typeof body.token === "string" && body.token.length > 0
-      ? body.token
-      : undefined;
+    if (typeof body.token !== "string" || body.token.length === 0) {
+      throw new Error("create login ticket returned no token");
+    }
+    return body.token;
   }
 }

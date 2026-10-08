@@ -32,6 +32,15 @@ impl SessionToken {
     }
 }
 
+/// A freshly minted token plus the record it was stored under. Returning one
+/// value keeps the opaque secret and its scope/expiry from travelling as a
+/// loose pair.
+#[derive(Debug, Clone)]
+pub struct MintedSessionToken {
+    pub token: String,
+    pub session: SessionToken,
+}
+
 enum TokenEntry {
     /// Strictly one-time admission (the built-in UI's login link).
     LoginTicket { expires_at: i64 },
@@ -84,9 +93,9 @@ impl SessionTokenStore {
         session_id: &str,
         scopes: Vec<String>,
         ttl_ms: i64,
-    ) -> (String, SessionToken) {
+    ) -> MintedSessionToken {
         let token = random_token();
-        let entry = SessionToken {
+        let session = SessionToken {
             session_id: session_id.to_string(),
             scopes,
             expires_at: now_ms() + ttl_ms,
@@ -94,8 +103,8 @@ impl SessionTokenStore {
         self.entries
             .lock()
             .expect("session tokens")
-            .insert(token.clone(), TokenEntry::Session(entry.clone()));
-        (token, entry)
+            .insert(token.clone(), TokenEntry::Session(session.clone()));
+        MintedSessionToken { token, session }
     }
 
     /// Look up a live session token. Login tickets and expired tokens are
@@ -453,16 +462,22 @@ mod tests {
     #[test]
     fn session_tokens_are_reusable_until_expiry() {
         let store = SessionTokenStore::default();
-        let (token, minted) = store.mint_session_token("s1", vec!["acp".into()], 60_000);
-        assert_eq!(minted.session_id, "s1");
-        assert!(minted.has_scope("acp"));
+        let minted = store.mint_session_token("s1", vec!["acp".into()], 60_000);
+        assert_eq!(minted.session.session_id, "s1");
+        assert!(minted.session.has_scope("acp"));
         // Reusable: two validations succeed.
         assert_eq!(
-            store.validate_session_token(&token).unwrap().session_id,
+            store
+                .validate_session_token(&minted.token)
+                .unwrap()
+                .session_id,
             "s1"
         );
         assert_eq!(
-            store.validate_session_token(&token).unwrap().session_id,
+            store
+                .validate_session_token(&minted.token)
+                .unwrap()
+                .session_id,
             "s1"
         );
         assert!(store.validate_session_token("nope").is_none());
@@ -471,8 +486,8 @@ mod tests {
     #[test]
     fn expired_session_tokens_are_rejected() {
         let store = SessionTokenStore::default();
-        let (token, _) = store.mint_session_token("s1", vec!["acp".into()], -1);
-        assert!(store.validate_session_token(&token).is_none());
+        let minted = store.mint_session_token("s1", vec!["acp".into()], -1);
+        assert!(store.validate_session_token(&minted.token).is_none());
     }
 
     #[test]
@@ -486,23 +501,23 @@ mod tests {
     #[test]
     fn revoke_session_drops_only_that_sessions_tokens() {
         let store = SessionTokenStore::default();
-        let (a, _) = store.mint_session_token("a", vec!["acp".into()], 60_000);
-        let (a2, _) = store.mint_session_token("a", vec!["acp".into()], 60_000);
-        let (b, _) = store.mint_session_token("b", vec!["acp".into()], 60_000);
+        let a = store.mint_session_token("a", vec!["acp".into()], 60_000);
+        let a2 = store.mint_session_token("a", vec!["acp".into()], 60_000);
+        let b = store.mint_session_token("b", vec!["acp".into()], 60_000);
         assert_eq!(store.revoke_session("a"), 2);
-        assert!(store.validate_session_token(&a).is_none());
-        assert!(store.validate_session_token(&a2).is_none());
-        assert!(store.validate_session_token(&b).is_some());
+        assert!(store.validate_session_token(&a.token).is_none());
+        assert!(store.validate_session_token(&a2.token).is_none());
+        assert!(store.validate_session_token(&b.token).is_some());
     }
 
     #[test]
     fn retain_sessions_prunes_ended_sessions() {
         let store = SessionTokenStore::default();
-        let (a, _) = store.mint_session_token("a", vec!["acp".into()], 60_000);
-        let (b, _) = store.mint_session_token("b", vec!["acp".into()], 60_000);
+        let a = store.mint_session_token("a", vec!["acp".into()], 60_000);
+        let b = store.mint_session_token("b", vec!["acp".into()], 60_000);
         assert_eq!(store.retain_sessions(|id| id == "a"), 1);
-        assert!(store.validate_session_token(&a).is_some());
-        assert!(store.validate_session_token(&b).is_none());
+        assert!(store.validate_session_token(&a.token).is_some());
+        assert!(store.validate_session_token(&b.token).is_none());
     }
 
     #[test]

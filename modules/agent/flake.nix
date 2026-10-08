@@ -435,6 +435,7 @@
             ''
               test -f "$mat/opencode.json"
               test -f "$mat/harness/opencode/opencode-kit-hooks.js"
+              test -f "$mat/harness/opencode/hook-meta.mjs"
               test -f "$mat/.opencode/tools/echo.ts"
               test -f "$mat/.opencode/plugins/kit-tools.ts"
               jq -e '.provider.deepseek' "$mat/opencode.json" >/dev/null
@@ -511,6 +512,7 @@
               MJS
 
               cp "$mat/harness/opencode/opencode-kit-hooks.js" plugin-hooks.mjs
+              cp "$mat/harness/opencode/hook-meta.mjs" hook-meta.mjs
               HOME="$mat" node plugin-hook-check.mjs
 
               touch "$out"
@@ -553,10 +555,11 @@
             ''
               test -x "$flueServer/bin/flue-agent-server"
               test -f "$flueServer/lib/flue-agent-server/server.mjs"
-              # The hook subscriber ships with the service sources.
+              # The hook subscriber and the shared meta contract ship together.
               grep -q 'installPortableHooks' "$flueServer/lib/flue-agent-server/server.mjs"
               test -f "$flueServer/lib/flue-agent-server/portable-hooks.mjs"
               grep -q 'createHookHandler' "$flueServer/lib/flue-agent-server/portable-hooks.mjs"
+              test -f "$flueServer/lib/flue-agent-server/hook-meta.mjs"
               touch "$out"
             '';
           flue-hooks-unit = pkgs.runCommand "rig-flue-hooks-unit"
@@ -564,6 +567,7 @@
             ''
               mkdir -p server/src server/test
               cp ${../../layers/flue/server/src/portable-hooks.mjs} server/src/portable-hooks.mjs
+              cp ${../../layers/flue/server/src/hook-meta.mjs} server/src/hook-meta.mjs
               cp ${../../layers/flue/server/test/portable-hooks.test.mjs} server/test/portable-hooks.test.mjs
               node --test server/test/portable-hooks.test.mjs
               touch "$out"

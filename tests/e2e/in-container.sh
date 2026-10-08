@@ -150,15 +150,58 @@ TOKEN="$(printf '%s' "$TOKEN_JSON" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
 ok "minted a session token"
 
 cat > /tmp/rig-ws-check.py <<'PY'
-import base64, os, socket, ssl, sys
+import base64, json, os, socket, ssl, struct, sys
 
 host, port, mode = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 value = sys.argv[4] if len(sys.argv) > 4 else ""
+other = sys.argv[5] if len(sys.argv) > 5 else ""
+
+
+def send_text(sock, text):
+    payload = text.encode()
+    mask = os.urandom(4)
+    header = bytearray([0x81])
+    n = len(payload)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header += struct.pack(">H", n)
+    else:
+        header.append(0x80 | 127)
+        header += struct.pack(">Q", n)
+    header += mask
+    sock.sendall(bytes(header) + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+
+def recv_text(sock):
+    hdr = sock.recv(2)
+    if len(hdr) < 2:
+        return None
+    b1 = hdr[1]
+    length = b1 & 0x7F
+    if length == 126:
+        length = struct.unpack(">H", sock.recv(2))[0]
+    elif length == 127:
+        length = struct.unpack(">Q", sock.recv(8))[0]
+    masked = b1 & 0x80
+    mask = sock.recv(4) if masked else b""
+    data = b""
+    while len(data) < length:
+        chunk = sock.recv(length - len(data))
+        if not chunk:
+            break
+        data += chunk
+    if masked:
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+    return data.decode("utf-8", "replace")
+
+
 ctx = ssl._create_unverified_context()
 sock = ctx.wrap_socket(
     socket.create_connection((host, port), timeout=5), server_hostname=host
 )
-sock.settimeout(5)
+sock.settimeout(8)
 key = base64.b64encode(os.urandom(16)).decode("ascii")
 lines = [
     "GET /v1/acp HTTP/1.1",
@@ -180,8 +223,27 @@ try:
 except OSError:
     print("000")
     sys.exit(0)
+status = data.split("\r\n", 1)[0].split(" ")[1] if data else "000"
+if not other or status != "101":
+    print(status)
+    sock.close()
+    sys.exit(0)
+# Handshake authenticated; now exercise an in-band call against `other`.
+send_text(sock, json.dumps({
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {"protocolVersion": 1, "clientInfo": {"name": "e2e", "version": "0"}},
+}))
+recv_text(sock)
+send_text(sock, json.dumps({
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "session/load",
+    "params": {"sessionId": other, "cwd": "/home/agent/workdir", "mcpServers": []},
+}))
+print("load:" + (recv_text(sock) or ""))
 sock.close()
-print(data.split("\r\n", 1)[0].split(" ")[1] if data else "000")
 PY
 
 ws_status() { python3 /tmp/rig-ws-check.py 127.0.0.1 "$PORT" "$1" "$2"; }
@@ -197,6 +259,20 @@ ok "ACP WebSocket rejects a credential-less handshake"
 code="$(ws_status bearer "$RIG_RUNTIME_TOKEN")"
 [ "$code" = "101" ] || fail "bearer ACP WS handshake returned $code, want 101"
 ok "global bearer still opens the ACP WebSocket"
+
+# A token without the acp scope must not open the handshake.
+NOSCOPE_JSON="$(curl -fsS -k -X POST -H "Authorization: Bearer $RIG_RUNTIME_TOKEN" \
+  -H 'content-type: application/json' -d '{"scopes":["read"]}' \
+  "https://127.0.0.1:${PORT}/v1/sessions/${SESSION}/token")"
+NOSCOPE="$(printf '%s' "$NOSCOPE_JSON" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+[ -n "$NOSCOPE" ] || fail "no-scope token mint returned no token: $NOSCOPE_JSON"
+code="$(ws_status token "$NOSCOPE")"
+[ "$code" = "401" ] || fail "no-scope session-token handshake returned $code, want 401"
+ok "session token without the acp scope is rejected"
+
+# A token scoped to this session cannot load another session in-band.
+CROSS="$(python3 /tmp/rig-ws-check.py 127.0.0.1 "$PORT" token "$TOKEN" "other-session")"
+must_contain "$CROSS" "scoped to" "token for another session is rejected in-band"
 
 EXPIRED_JSON="$(curl -fsS -k -X POST -H "Authorization: Bearer $RIG_RUNTIME_TOKEN" \
   -H 'content-type: application/json' -d '{"ttlMs":1000}' \

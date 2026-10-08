@@ -259,6 +259,7 @@ fn exit_with(message: String) -> ! {
     std::process::exit(1)
 }
 
+#[allow(deprecated)] // routes the deprecated login-ticket mint for the legacy UI link
 fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/sessions", post(create_session).get(list_sessions))
@@ -522,16 +523,16 @@ async fn mint_session_token(
             1_000,
             rig_runtime_core::web::SessionTokenStore::MAX_SESSION_TTL_MS,
         );
-    let (token, minted) = state
+    let minted = state
         .session_tokens
         .mint_session_token(&session.id, scopes, ttl_ms);
     (
         StatusCode::CREATED,
         Json(json!({
-            "token": token,
-            "sessionId": minted.session_id,
-            "scopes": minted.scopes,
-            "expiresAt": minted.expires_at,
+            "token": minted.token,
+            "sessionId": minted.session.session_id,
+            "scopes": minted.session.scopes,
+            "expiresAt": minted.session.expires_at,
         })),
     )
         .into_response()
@@ -539,6 +540,13 @@ async fn mint_session_token(
 
 /// `POST /v1/login-tickets` — bearer-authenticated mint of a strictly one-time
 /// login ticket for the built-in web UI. The CLI puts it in a session link.
+///
+/// Deprecated for removal. It exists only for the legacy one-time login flow:
+/// the `rig` CLI (`rig session create` → `RuntimeClient::create_login_ticket`)
+/// prints it as `?login=<ticket>`, and the hosted web UI redeems it into the
+/// `rig-runtime-token` cookie. Remove this endpoint (and the client method) when
+/// those callers move to session tokens.
+#[deprecated(note = "legacy one-time login link; use a session token instead")]
 async fn mint_login_ticket(State(state): State<AppState>) -> Response {
     (
         StatusCode::CREATED,

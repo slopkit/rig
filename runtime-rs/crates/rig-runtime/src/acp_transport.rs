@@ -57,6 +57,12 @@ pub enum AcpScope {
     Session(String),
 }
 
+impl AcpScope {
+    fn is_first_message(&self) -> bool {
+        matches!(self, AcpScope::FirstMessage)
+    }
+}
+
 type SharedScope = Arc<Mutex<AcpScope>>;
 
 /// Build the `/v1/acp` router (no auth layer; the caller wraps it with
@@ -231,10 +237,10 @@ fn build_agent(
         .name("rig-runtime")
         .on_receive_request(
             async move |req: InitializeRequest, responder, _cx| {
-                let first_message = matches!(
-                    &*initialize_scope.lock().expect("acp scope"),
-                    AcpScope::FirstMessage
-                );
+                let first_message = initialize_scope
+                    .lock()
+                    .expect("acp scope")
+                    .is_first_message();
                 if first_message {
                     let token = req
                         .meta
@@ -404,11 +410,11 @@ mod tests {
     #[test]
     fn subprotocol_token_binds_one_session() {
         let store = SessionTokenStore::default();
-        let (token, _) = store.mint_session_token("s1", vec![ACP_SCOPE.into()], 60_000);
+        let minted = store.mint_session_token("s1", vec![ACP_SCOPE.into()], 60_000);
         let mut headers = upgrade_headers();
         headers.insert(
             header::SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_str(&format!("{WS_TOKEN_PROTOCOL_PREFIX}{token}")).unwrap(),
+            HeaderValue::from_str(&format!("{WS_TOKEN_PROTOCOL_PREFIX}{}", minted.token)).unwrap(),
         );
         match ws_scope(&store, &headers, "") {
             Some(AcpScope::Session(id)) => assert_eq!(id, "s1"),
@@ -419,9 +425,13 @@ mod tests {
     #[test]
     fn query_token_is_the_fallback() {
         let store = SessionTokenStore::default();
-        let (token, _) = store.mint_session_token("s2", vec![ACP_SCOPE.into()], 60_000);
+        let minted = store.mint_session_token("s2", vec![ACP_SCOPE.into()], 60_000);
         let headers = upgrade_headers();
-        match ws_scope(&store, &headers, &format!("foo=1&access_token={token}")) {
+        match ws_scope(
+            &store,
+            &headers,
+            &format!("foo=1&access_token={}", minted.token),
+        ) {
             Some(AcpScope::Session(id)) => assert_eq!(id, "s2"),
             other => panic!("expected a session scope, got {other:?}"),
         }
@@ -444,13 +454,14 @@ mod tests {
     #[test]
     fn expired_tokens_and_missing_scope_are_rejected() {
         let store = SessionTokenStore::default();
-        let (expired, _) = store.mint_session_token("s1", vec![ACP_SCOPE.into()], -1);
-        let (no_scope, _) = store.mint_session_token("s1", vec!["read".into()], 60_000);
+        let expired = store.mint_session_token("s1", vec![ACP_SCOPE.into()], -1);
+        let no_scope = store.mint_session_token("s1", vec!["read".into()], 60_000);
         let mut headers = upgrade_headers();
-        for token in [expired, no_scope] {
+        for minted in [expired, no_scope] {
             headers.insert(
                 header::SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_str(&format!("{WS_TOKEN_PROTOCOL_PREFIX}{token}")).unwrap(),
+                HeaderValue::from_str(&format!("{WS_TOKEN_PROTOCOL_PREFIX}{}", minted.token))
+                    .unwrap(),
             );
             assert!(
                 ws_scope(&store, &headers, "").is_none(),
