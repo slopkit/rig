@@ -24,9 +24,12 @@ in
       GITLAB_WEBHOOK_TOKEN = variables.GITLAB_WEBHOOK_TOKEN or
         variables.KIT_WEBHOOK_TOKEN or "";
       SECRETSPEC_PROVIDER = "env";
-    } // (if preview then {} else {
+      # Sessions resolve this from the layer-declared SecretSpec scope (the
+      # `gawk` layer needs it to push the dashboard repo). Set it on preview
+      # too so the gawk agent-mode review app can push.
       GITLAB_TOKEN = variables.GITLAB_GROUP_ACCESS_TOKEN or
         variables.GITLAB_TOKEN;
+    } // (if preview then {} else {
       # Per-role PATs are NOT set here. The kit-relay passes each role's
       # `KIT_TOKEN_<ROLE>` in the trigger request's session env so the agent
       # session, not the shared runtime, holds the credential.

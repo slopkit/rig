@@ -143,9 +143,41 @@ pub fn copy_to_cache(cache_dir: &Path, store_paths: &[String]) -> Result<(), Rig
     {
         return Ok(());
     }
+    // A dangling narinfo (present, but its NAR was never written/uploaded)
+    // makes `nix copy --to` treat the path as already present and skip it, so
+    // the cache can never self-heal. Drop the incomplete narinfo(s) in each
+    // path's closure first so `nix copy` rewrites them from the local store.
+    let mut seen = BTreeSet::new();
+    for path in store_paths {
+        prune_dangling_hash(cache_dir, &store_path_hash(path), &mut seen);
+    }
     let nix = resolve_nix()?;
     let argv = copy_to_cache_argv(&nix, cache_dir, store_paths);
     run_nix(&argv, "nix copy")
+}
+
+/// Remove narinfos whose NAR file is absent, walking `References:` so a broken
+/// dependency is repaired too, not just the requested path.
+fn prune_dangling_hash(cache_dir: &Path, hash: &str, seen: &mut BTreeSet<String>) {
+    if !seen.insert(hash.to_string()) {
+        return;
+    }
+    let narinfo = cache_dir.join(format!("{hash}.narinfo"));
+    let Ok(text) = std::fs::read_to_string(&narinfo) else {
+        return;
+    };
+    if let Some(references) = narinfo_value(&text, "References:") {
+        for reference in references.split_whitespace() {
+            prune_dangling_hash(cache_dir, reference, seen);
+        }
+    }
+    let dangling = match narinfo_value(&text, "URL:") {
+        Some(url) => !cache_dir.join(&url).exists(),
+        None => true,
+    };
+    if dangling {
+        let _ = std::fs::remove_file(&narinfo);
+    }
 }
 
 /// Realize `store_paths` into `<dest_store_root>/nix/store`, skipping present
@@ -423,5 +455,57 @@ mod tests {
             tmp.path(),
             &format!("/nix/store/{root_hash}-root")
         ));
+    }
+
+    #[test]
+    fn prune_drops_dangling_narinfo_and_keeps_complete() {
+        let tmp = TempDir::new("prune");
+        let dangling = "0123456789abcdef0123456789abcdef";
+        let complete = "fedcba9876543210fedcba9876543210";
+        fs::write(
+            tmp.path().join(format!("{dangling}.narinfo")),
+            "URL: nar/missing.nar.xz\n",
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("nar")).unwrap();
+        fs::write(
+            tmp.path().join(format!("{complete}.narinfo")),
+            "URL: nar/present.nar.xz\n",
+        )
+        .unwrap();
+        fs::write(tmp.path().join("nar/present.nar.xz"), b"x").unwrap();
+
+        let mut seen = BTreeSet::new();
+        prune_dangling_hash(tmp.path(), dangling, &mut seen);
+        prune_dangling_hash(tmp.path(), complete, &mut seen);
+
+        assert!(!tmp.path().join(format!("{dangling}.narinfo")).exists());
+        assert!(tmp.path().join(format!("{complete}.narinfo")).exists());
+    }
+
+    #[test]
+    fn prune_walks_references_to_a_dangling_dependency() {
+        let tmp = TempDir::new("prune-refs");
+        let root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let dep = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        // Root itself is complete, but its dependency's NAR is missing.
+        fs::write(
+            tmp.path().join(format!("{root}.narinfo")),
+            format!("URL: nar/root.nar.xz\nReferences: {dep}\n"),
+        )
+        .unwrap();
+        fs::create_dir_all(tmp.path().join("nar")).unwrap();
+        fs::write(tmp.path().join("nar/root.nar.xz"), b"x").unwrap();
+        fs::write(
+            tmp.path().join(format!("{dep}.narinfo")),
+            "URL: nar/dep.nar.xz\n",
+        )
+        .unwrap();
+
+        let mut seen = BTreeSet::new();
+        prune_dangling_hash(tmp.path(), root, &mut seen);
+
+        assert!(tmp.path().join(format!("{root}.narinfo")).exists());
+        assert!(!tmp.path().join(format!("{dep}.narinfo")).exists());
     }
 }
