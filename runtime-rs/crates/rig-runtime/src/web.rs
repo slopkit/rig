@@ -545,6 +545,7 @@ struct SessionDetailView {
     name: String,
     id: String,
     status: String,
+    agent: String,
     progress: Option<String>,
     image_html: String,
     uptime: String,
@@ -556,6 +557,7 @@ fn detail_view(session: &SessionRecord) -> SessionDetailView {
         name: session.address().to_string(),
         id: session.id.clone(),
         status: session.status.as_str().to_string(),
+        agent: session.agent.clone(),
         progress: session.progress.clone(),
         image_html: image_html(&session.agent),
         uptime: format_uptime_now(&session.created_at),
@@ -964,9 +966,11 @@ fn encode_query(value: &str) -> String {
 
 fn chat_script(view: &SessionDetailView, valid: bool) -> String {
     let session_id = serde_json::to_string(&view.id).unwrap_or_else(|_| "\"\"".into());
+    let agent = serde_json::to_string(&view.agent).unwrap_or_else(|_| "\"\"".into());
     let valid = if valid { "true" } else { "false" };
     CHAT_SCRIPT
         .replace("__SESSION_ID__", &session_id)
+        .replace("__AGENT__", &agent)
         .replace("__VALID__", valid)
 }
 
@@ -1185,9 +1189,13 @@ const CHAT_SCRIPT: &str = r##"<script type="module" id="chat-script">
   import { acpChat } from "@slopkit/chat/transport";
   const chat = document.getElementById("pane-session");
   const sessionId = __SESSION_ID__;
+  const agent = __AGENT__;
   const valid = __VALID__;
   if (chat && !valid) chat.setAttribute("disabled", "");
   if (chat && valid) {
+    // Same-origin page: the session data routes authenticate by cookie, so the
+    // element can fetch context/git itself and fill its own tabs.
+    chat.setSession({ baseUrl: location.origin, sessionId, agent });
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const acp = acpChat({ url: proto + "//" + location.host + "/v1/acp", sessionId });
     chat.connect(acp.source);
