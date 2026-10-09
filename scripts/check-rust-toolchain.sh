@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
 # Fail when the pinned Rust nightly date drifts between the places that pick a
-# compiler, or when a build script leaves a remote flake unpinned.
+# compiler, when a remote flake is unpinned or pinned to a different rev, or when
+# the pinned rust-overlay rev is older than the pinned date.
 #
 # Nightly is published every day, so a pin has to be a date, and Nix, YAML and
 # TOML cannot read the date out of one shared file. It is repeated instead, and
@@ -16,8 +17,21 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-# Every place that names the compiler. A half-pinned tree — one date moved, the
-# rest left behind — is exactly what this list exists to catch.
+# The revs every file below has to carry, and the day each was cut. Bumping one
+# means bumping every file at once, which is the point: rust-overlay publishes
+# one manifest per nightly (`manifests/nightly/<year>/<date>.nix`), so a rev cut
+# before the pinned date cannot resolve it, and that failure shows up as a
+# missing attribute in the middle of an unrelated build. The ordering check below
+# is what catches a date moved past the rev.
+overlay_rev="4ca2963243427cb86bd6b4d9ca6010db0162a619" # 2026-10-09
+overlay_cut="2026-10-09"
+nixpkgs_rev="d2f67949798825fe853f7c5d0492b8bf016d3f88" # 2026-08-29
+
+overlay_ref="github:oxalica/rust-overlay/$overlay_rev"
+nixpkgs_ref="github:NixOS/nixpkgs/$nixpkgs_rev"
+
+# Every place that names the compiler. A half-pinned tree, one date moved and the
+# rest left behind, is exactly what this list exists to catch.
 places=(
   rust-toolchain.toml
   rig-cli/rust-toolchain.toml
@@ -29,13 +43,16 @@ places=(
   layers/rust/default.nix
 )
 
-# Files whose remote flake references must carry a rev. A branch name re-resolves
-# on every run, so the toolchain and the cross linker can move under a build.
+# Files whose remote flake references must be one of the two revs above. A branch
+# name re-resolves on every run, so the toolchain and the cross linker can move
+# under a build; a stale rev elsewhere leaves the toolchains disagreeing, which is
+# what the date check is meant to prevent.
 flake_files=(
   .gitlab-ci.yml
   scripts/build-rig-musl.sh
   scripts/build-runtime-musl.sh
   scripts/build-rig-darwin.sh
+  scripts/measure-rust-toolchains.sh
 )
 
 status=0
@@ -105,16 +122,38 @@ for file in "${flake_files[@]}"; do
     continue
   fi
 
+  refs=()
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
     ref="${line#*\"}"
     ref="${ref%\"}"
-    if [[ ! "$ref" =~ /[0-9a-f]{40}$ ]]; then
-      printf 'FAIL %s: remote flake is not pinned to a rev: %s\n' "$file" "$ref" >&2
+    refs+=("$ref")
+    if [[ "$ref" != "$overlay_ref" && "$ref" != "$nixpkgs_ref" ]]; then
+      printf 'FAIL %s: remote flake must be %s or %s, got: %s\n' \
+        "$file" "$overlay_ref" "$nixpkgs_ref" "$ref" >&2
       status=1
     fi
   done < <(grep -o 'builtins\.getFlake "github:[^"]*"' "$file" || true)
+
+  found_overlay=0
+  for ref in "${refs[@]}"; do
+    if [[ "$ref" == "$overlay_ref" ]]; then
+      found_overlay=1
+      break
+    fi
+  done
+  if (( ! found_overlay )); then
+    printf 'FAIL %s: does not pin rust-overlay to %s\n' "$file" "$overlay_rev" >&2
+    status=1
+  fi
 done
+
+# rust-overlay has to be at least as new as the date it is asked for.
+if [[ -n "$canonical" && "$overlay_cut" < "${canonical#nightly-}" ]]; then
+  printf 'FAIL rust-overlay is cut %s, before the pinned %s: bump overlay_rev and overlay_cut\n' \
+    "$overlay_cut" "$canonical" >&2
+  status=1
+fi
 
 # The guard has to be wired into CI, or it only runs when someone remembers.
 if ! grep -q 'scripts/check-rust-toolchain.sh' .gitlab-ci.yml; then
@@ -132,4 +171,5 @@ for row in "${rows[@]}"; do
   printf '  %-32s %s\n' "${row%%|*}" "${row##*|}"
 done
 printf 'rev-pinned remote flakes: %s\n' "${flake_files[*]}"
+printf '  rust-overlay %s (cut %s), nixpkgs %s\n' "$overlay_rev" "$overlay_cut" "$nixpkgs_rev"
 printf 'rust toolchain drift: OK\n'

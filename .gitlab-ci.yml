@@ -337,22 +337,47 @@ rust-toolchain-drift:
 # Manual: measure the SPEC protocol for stable and for the pinned nightly on
 # this one runner, and read the medians off the log. Play it from the MR and
 # paste the table into docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md.
-# Set REPS (default 3) when playing it and give it room to finish.
+# One job, one runner: both toolchains see the same host and the same load. Set
+# REPS when playing it (default 3) and give it room to finish.
 rust-toolchain-compare:
   stage: package
   tags:
     - nix
   needs: []
-  timeout: 3h
+  timeout: 5h
+  variables:
+    REPS: "3"
   script:
-    - bash scripts/measure-rust-toolchains.sh --toolchain current-stable > measure-stable.tsv
-    - bash scripts/measure-rust-toolchains.sh --toolchain nightly > measure-nightly.tsv
-    - bash scripts/measure-rust-toolchains.sh --summarize measure-stable.tsv measure-nightly.tsv
+    - bash scripts/measure-rust-toolchains.sh --toolchain current-stable --rows all > measure-stable.tsv
+    - bash scripts/measure-rust-toolchains.sh --toolchain nightly --rows all > measure-nightly.tsv
+    - |
+      set -euo pipefail
+      # The cross rows for the old toolchain: the scripts that shipped stable
+      # cross binaries are the pre-change ones, so run them from the merge base.
+      base="${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}"
+      if [ -z "$base" ] && git rev-parse --verify --quiet origin/main >/dev/null; then
+        base="$(git merge-base HEAD origin/main)"
+      fi
+      if [ -z "$base" ]; then
+        echo "no merge base in this clone; leaving the pre-change cross rows empty"
+        : > measure-prechange-cross.tsv
+      else
+        git worktree add --detach /tmp/pre-change "$base"
+        bash scripts/measure-rust-toolchains.sh --cross-only --scripts-dir /tmp/pre-change \
+          --label current-stable > measure-prechange-cross.tsv
+      fi
+    - |
+      set -euo pipefail
+      # The pinned cargo may rewrite a lockfile; that belongs in the report.
+      git status --porcelain -- '*/Cargo.lock'
+      git diff --stat -- '*/Cargo.lock'
+    - bash scripts/measure-rust-toolchains.sh --summarize measure-stable.tsv measure-nightly.tsv measure-prechange-cross.tsv
   artifacts:
     when: always
     paths:
       - measure-stable.tsv
       - measure-nightly.tsv
+      - measure-prechange-cross.tsv
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes

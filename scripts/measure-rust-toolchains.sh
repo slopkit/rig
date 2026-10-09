@@ -21,7 +21,8 @@
 # stays warm in both. `--rows all` adds the three cross builds CI ships, run
 # through scripts/build-*.sh, and prints the binary metrics. Those only run for
 # `--toolchain nightly`: the scripts are pinned to that date, so the previous
-# toolchain's cross numbers come from the pre-change commit.
+# toolchain's cross numbers come from the pre-change commit, measured with
+# `--cross-only --scripts-dir <pre-change worktree>`.
 #
 # Output is TSV on stdout — label, row, rep, seconds — so it tee's into a file.
 # Everything else (cargo progress, the host header, metrics) goes to stderr.
@@ -30,9 +31,9 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 script="$root/scripts/$(basename "${BASH_SOURCE[0]}")"
 
-# The same two rev-pinned flakes scripts/build-*.sh use.
-overlay_ref="github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619"
-nixpkgs_ref="github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88"
+# The flake refs live in the nix expression below, as literals, because
+# scripts/check-rust-toolchain.sh greps them out of every file that runs nix and
+# fails when one of them is bumped out of step with scripts/build-*.sh.
 
 usage() {
   cat <<'EOF'
@@ -40,13 +41,17 @@ Measure a Rust toolchain against the SPEC compile-time protocol.
 
 Usage:
   bash scripts/measure-rust-toolchains.sh --toolchain current-stable|nightly [--rows host|all] [--reps N] [--label NAME]
+  bash scripts/measure-rust-toolchains.sh --cross-only --scripts-dir DIR --label NAME
   bash scripts/measure-rust-toolchains.sh --summarize FILE.tsv [FILE.tsv ...]
 
-  --toolchain   compiler to measure: current-stable or nightly (required)
-  --rows        host (default), or all to add the three cross builds
-  --reps        runs per row (default 3, or $REPS)
-  --label       TSV label; defaults to current-stable or the pinned date
-  --summarize   print n, median, min and max per label/row from TSV files
+  --toolchain    compiler to measure: current-stable or nightly (required)
+  --rows         host (default), or all for host plus the three cross builds
+  --cross-only   run only the three cross builds, using the scripts in
+                 --scripts-dir and whatever toolchain those scripts pick
+  --scripts-dir  tree holding scripts/build-*.sh (default: this repo)
+  --reps         runs per row (default 3, or $REPS)
+  --label        TSV label; defaults to current-stable or the pinned date
+  --summarize    print n, median, min and max per label/row from TSV files
 EOF
 }
 
@@ -65,9 +70,10 @@ pinned_nightly() {
 
 # Touch every .rs file under a workspace so the recorded run recompiles the
 # workspace crates while the dependency cache stays warm. Cargo compares mtimes,
-# and git does not care about them.
+# and git does not care about them. Skip `target/`: generated sources there are
+# not the workspace, and touching them churns thousands of files.
 touch_sources() {
-  find "$1" -name '*.rs' -exec touch {} +
+  find "$1" -name '*.rs' -not -path '*/target/*' -exec touch {} +
 }
 
 emit() { # emit <row> <rep> <ms>
@@ -103,8 +109,8 @@ measure_row() { # measure_row <cold|warm> <row> <workdir> <command...>
 }
 
 host_header() {
-  printf 'toolchain: %s\n' "$(rustc -V)"
-  printf 'cargo:     %s\n' "$(cargo -V)"
+  printf 'toolchain: %s\n' "$(rustc -V 2>/dev/null || printf 'not on PATH')"
+  printf 'cargo:     %s\n' "$(cargo -V 2>/dev/null || printf 'not on PATH')"
   printf 'host:      %s\n' "$(uname -a)"
   printf 'cpus:      %s\n' "$(nproc 2>/dev/null || printf 'unknown')"
   printf 'runner:    %s\n' "${CI_RUNNER_DESCRIPTION:-local}"
@@ -131,16 +137,17 @@ measure_host_rows() {
 }
 
 measure_cross_rows() {
-  local out="$root/dist/measure"
+  local scripts_dir="$1"
+  local out="$scripts_dir/dist/measure"
   mkdir -p "$out"
-  measure_row warm "cross rig-cli musl x86_64" "$root/rig-cli" \
-    bash "$root/scripts/build-rig-musl.sh" x86_64-unknown-linux-musl "$out/rig-linux-x64"
-  measure_row warm "cross runtime musl x86_64" "$root/runtime-rs" \
-    bash "$root/scripts/build-runtime-musl.sh" x86_64-unknown-linux-musl "$out/rig-runtime-linux-x64"
-  measure_row warm "cross rig-cli darwin arm64" "$root/rig-cli" \
-    bash "$root/scripts/build-rig-darwin.sh" aarch64-apple-darwin "$out/rig-darwin-arm64"
+  measure_row warm "cross rig-cli musl x86_64" "$scripts_dir/rig-cli" \
+    bash "$scripts_dir/scripts/build-rig-musl.sh" x86_64-unknown-linux-musl "$out/rig-linux-x64"
+  measure_row warm "cross runtime musl x86_64" "$scripts_dir/runtime-rs" \
+    bash "$scripts_dir/scripts/build-runtime-musl.sh" x86_64-unknown-linux-musl "$out/rig-runtime-linux-x64"
+  measure_row warm "cross rig-cli darwin arm64" "$scripts_dir/rig-cli" \
+    bash "$scripts_dir/scripts/build-rig-darwin.sh" aarch64-apple-darwin "$out/rig-darwin-arm64"
   # Binary size and boot time for the freshly built CLI (stderr, not a TSV row).
-  bash "$root/scripts/rig-cli-metrics.sh" "$out/rig-linux-x64" 1>&2
+  bash "$scripts_dir/scripts/rig-cli-metrics.sh" "$out/rig-linux-x64" 1>&2
 }
 
 summarize_rows() {
@@ -195,8 +202,8 @@ summarize_rows() {
 }
 
 main() {
-  local toolchain="" rows="host" label="" nightly_date=""
-  local in_shell=0 do_summarize=0
+  local toolchain="" rows="host" label="" nightly_date="" scripts_dir="$root"
+  local in_shell=0 do_summarize=0 cross_only=0
   local -a files=()
   reps="${REPS:-3}"
 
@@ -208,6 +215,14 @@ main() {
         ;;
       --rows)
         rows="${2:-}"
+        shift 2
+        ;;
+      --cross-only)
+        cross_only=1
+        shift
+        ;;
+      --scripts-dir)
+        scripts_dir="${2:-}"
         shift 2
         ;;
       --label)
@@ -242,6 +257,27 @@ main() {
 
   if (( do_summarize )); then
     summarize_rows "${files[@]}"
+    return 0
+  fi
+
+  case "$reps" in
+    '' | *[!0-9]*)
+      printf 'error: --reps must be a number, got: %s\n' "$reps" >&2
+      return 2
+      ;;
+  esac
+
+  # Cross-only rows run the build scripts straight, using whatever toolchain the
+  # scripts in --scripts-dir pick (the pinned nightly here, stable before the
+  # pin). No nix shell of our own: the scripts open one each.
+  if (( cross_only )); then
+    if [[ ! -d "$scripts_dir" ]]; then
+      printf 'error: --scripts-dir is not a directory: %s\n' "$scripts_dir" >&2
+      return 2
+    fi
+    label="${label:-$scripts_dir}"
+    host_header 1>&2
+    measure_cross_rows "$scripts_dir"
     return 0
   fi
 
@@ -288,12 +324,12 @@ main() {
     else
       rust_attr='pkgs.rust-bin.stable.latest.default'
     fi
-    exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr "
+    exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
       let
-        overlay = import (builtins.getFlake \"$overlay_ref\");
-        pkgs = import (builtins.getFlake \"$nixpkgs_ref\") { overlays = [ overlay ]; };
-      in [ $rust_attr pkgs.gcc ]
-    " -c bash "$script" --in-shell --label "$label" --rows "$rows" --reps "$reps"
+        overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
+        pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
+      in [ '"$rust_attr"' pkgs.gcc pkgs.hyperfine ]
+    ' -c bash "$script" --in-shell --label "$label" --rows "$rows" --reps "$reps"
   fi
 
   host_header 1>&2
@@ -301,10 +337,11 @@ main() {
 
   if [[ "$rows" == all ]]; then
     if [[ "$toolchain" == nightly ]]; then
-      measure_cross_rows
+      measure_cross_rows "$root"
     else
       printf 'note: skipped the cross rows; scripts/build-*.sh pin %s.\n' "$(pinned_nightly)" 1>&2
-      printf 'note: measure current-stable cross rows from the pre-change commit.\n' 1>&2
+      printf 'note: measure current-stable cross rows from the pre-change commit:\n' 1>&2
+      printf 'note:   bash scripts/measure-rust-toolchains.sh --cross-only --scripts-dir <worktree> --label current-stable\n' 1>&2
     fi
   fi
 
