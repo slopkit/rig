@@ -84,6 +84,69 @@ pub fn git_status(workdir: &Path) -> Result<GitStatus, RigError> {
     })
 }
 
+/// Cap on the repository file list returned to the session view, so a large
+/// tree cannot bloat the response.
+pub const MAX_SESSION_PATHS: usize = 20_000;
+
+/// Repository-relative files in the workdir: tracked files plus untracked,
+/// non-ignored files, honoring `.gitignore`. Falls back to a directory walk
+/// (skipping `.git`) when the workdir is not inside a git repository. Sorted,
+/// de-duplicated, and bounded by [`MAX_SESSION_PATHS`].
+pub fn workdir_files(workdir: &Path, limit: usize) -> Vec<String> {
+    if let Ok(output) = Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .output()
+    {
+        if output.status.success() {
+            let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect();
+            files.sort();
+            files.dedup();
+            files.truncate(limit);
+            return files;
+        }
+    }
+    let mut files = Vec::new();
+    walk_files(workdir, workdir, limit, &mut files);
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn walk_files(root: &Path, dir: &Path, limit: usize, out: &mut Vec<String>) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= limit {
+            return;
+        }
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            walk_files(root, &path, limit, out);
+        } else if meta.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
+}
+
 /// Untracked, non-ignored files, optionally restricted to `path`.
 pub fn git_untracked(workdir: &Path, path: Option<&str>) -> Result<Vec<String>, RigError> {
     let mut args = vec!["ls-files", "--others", "--exclude-standard"];
@@ -183,5 +246,47 @@ mod tests {
         assert!(text.contains("-one") && text.contains("+two"));
         let untracked = diff["untracked"].as_array().unwrap();
         assert!(untracked.iter().any(|v| v == "untracked.txt"));
+    }
+
+    #[test]
+    fn workdir_files_lists_tracked_and_untracked_but_not_ignored() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(path.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(path.join("tracked.txt"), "one\n").unwrap();
+        git(&["add", ".gitignore", "tracked.txt"]);
+        std::fs::create_dir_all(path.join("sub")).unwrap();
+        std::fs::write(path.join("sub/untracked.txt"), "new\n").unwrap();
+        std::fs::write(path.join("ignored.txt"), "nope\n").unwrap();
+
+        let files = workdir_files(path, MAX_SESSION_PATHS);
+        assert!(files.iter().any(|f| f == "tracked.txt"));
+        assert!(files.iter().any(|f| f == "sub/untracked.txt"));
+        assert!(!files.iter().any(|f| f == "ignored.txt"));
+        assert!(!files.iter().any(|f| f.starts_with(".git/")));
+    }
+
+    #[test]
+    fn workdir_files_walks_a_non_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("nested")).unwrap();
+        std::fs::write(dir.path().join("nested/b.txt"), "b\n").unwrap();
+
+        let files = workdir_files(dir.path(), MAX_SESSION_PATHS);
+        assert_eq!(files, vec!["a.txt".to_string(), "nested/b.txt".to_string()]);
     }
 }

@@ -471,6 +471,31 @@ async fn session_context_route(State(state): State<AppState>, Path(id): Path<Str
     .into_response()
 }
 
+/// `GET /v1/sessions/{id}/files` — the workdir file tree, loaded on demand.
+///
+/// This is deliberately not part of the context payload: a large repository
+/// would bloat every session load and every turn. The chat fetches it once,
+/// when the Files pane is opened. The list is capped at
+/// [`rig_runtime_core::session_git::MAX_SESSION_PATHS`] and `truncated` reports
+/// whether the cap was hit.
+async fn session_files_route(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Some(workdir) = session_workdir(&state, &id) else {
+        return not_found("session", &id);
+    };
+    let limit = rig_runtime_core::session_git::MAX_SESSION_PATHS;
+    match tokio::task::spawn_blocking(move || {
+        rig_runtime_core::session_git::workdir_files(&workdir, limit)
+    })
+    .await
+    {
+        Ok(files) => {
+            let truncated = files.len() >= limit;
+            Json(json!({ "files": files, "truncated": truncated })).into_response()
+        }
+        Err(err) => internal(RigError::new(format!("file listing task failed: {err}"))),
+    }
+}
+
 /// `GET /v1/sessions/{id}/git/status` — porcelain status over the workdir.
 async fn session_git_status_route(
     State(state): State<AppState>,
@@ -588,6 +613,7 @@ async fn session_data_auth(
 fn session_data_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/sessions/{id}/context", get(session_context_route))
+        .route("/v1/sessions/{id}/files", get(session_files_route))
         .route(
             "/v1/sessions/{id}/git/status",
             get(session_git_status_route),
@@ -1182,6 +1208,46 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "new.txt"));
+    }
+
+    #[tokio::test]
+    async fn files_route_lists_the_workdir() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        init_repo(&workdir);
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        let (status, body) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/files"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let files = body["files"].as_array().unwrap();
+        assert!(files.iter().any(|f| f == "tracked.txt"));
+        assert!(files
+            .iter()
+            .all(|f| !f.as_str().unwrap_or("").starts_with(".git/")));
+
+        std::fs::write(workdir.join("later.txt"), "x\n").unwrap();
+        let (status, body) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/files"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "later.txt"));
     }
 
     #[tokio::test]
