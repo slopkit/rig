@@ -1,0 +1,14 @@
+# One Rust nightly for the whole tree. Both workspaces (`rig-cli/` and
+# `runtime-rs/`) resolve this file by walking up from the workspace, so the same
+# compiler builds the CLI and the runtime.
+#
+# Nightly is published every day, so "nightly" is not a version: the pin is the
+# date. Nix and YAML cannot read this file, so the same date is repeated in
+# .gitlab-ci.yml, scripts/build-rig-musl.sh, scripts/build-runtime-musl.sh,
+# scripts/build-rig-darwin.sh, devenv.nix and layers/rust/default.nix.
+# scripts/check-rust-toolchain.sh fails when those disagree; CI runs it.
+#
+# See docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md.
+[toolchain]
+channel = "nightly-2026-10-08"
+components = ["clippy", "rustfmt"]

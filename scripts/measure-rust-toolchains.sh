@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+#
+# Measure the compile-time protocol in .slopkit/specs/toolchain-upgrade/SPEC.md
+# for one Rust toolchain, and summarize several runs side by side. The protocol
+# wants the same host for both toolchains, so run both here, one after the other:
+#
+#   scripts/measure-rust-toolchains.sh --toolchain current-stable > /tmp/stable.tsv
+#   scripts/measure-rust-toolchains.sh --toolchain nightly        > /tmp/nightly.tsv
+#   scripts/measure-rust-toolchains.sh --summarize /tmp/stable.tsv /tmp/nightly.tsv
+#
+# `--toolchain nightly` reads the date out of rust-toolchain.toml, so a
+# measurement cannot be labelled with a date the repo does not pin.
+# `--toolchain current-stable` measures the pre-change toolchain (rust-overlay
+# `stable.latest`), and both runs take the same rev-pinned flakes as
+# scripts/build-*.sh, so only the compiler differs between the two.
+#
+# Rows, per workspace: a cold and a warm `cargo build --release`, `cargo clippy
+# --all-targets -- -D warnings`, and `cargo test --no-run` (the SPEC stops at the
+# point tests start). Cold means a fresh empty CARGO_TARGET_DIR, warm means a
+# primed one whose workspace sources are touched before each run; CARGO_HOME
+# stays warm in both. `--rows all` adds the three cross builds CI ships, run
+# through scripts/build-*.sh, and prints the binary metrics. Those only run for
+# `--toolchain nightly`: the scripts are pinned to that date, so the previous
+# toolchain's cross numbers come from the pre-change commit.
+#
+# Output is TSV on stdout — label, row, rep, seconds — so it tee's into a file.
+# Everything else (cargo progress, the host header, metrics) goes to stderr.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+script="$root/scripts/$(basename "${BASH_SOURCE[0]}")"
+
+# The same two rev-pinned flakes scripts/build-*.sh use.
+overlay_ref="github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619"
+nixpkgs_ref="github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88"
+
+usage() {
+  cat <<'EOF'
+Measure a Rust toolchain against the SPEC compile-time protocol.
+
+Usage:
+  scripts/measure-rust-toolchains.sh --toolchain current-stable|nightly [--rows host|all] [--reps N] [--label NAME]
+  scripts/measure-rust-toolchains.sh --summarize FILE.tsv [FILE.tsv ...]
+
+  --toolchain   compiler to measure: current-stable or nightly (required)
+  --rows        host (default), or all to add the three cross builds
+  --reps        runs per row (default 3, or $REPS)
+  --label       TSV label; defaults to current-stable or the pinned date
+  --summarize   print n, median, min and max per label/row from TSV files
+EOF
+}
+
+now_ms() {
+  local ms
+  ms="$(date +%s%3N 2>/dev/null || true)"
+  case "$ms" in
+    '' | *[!0-9]*) printf '%s000' "$(date +%s)" ;;
+    *) printf '%s' "$ms" ;;
+  esac
+}
+
+pinned_nightly() {
+  grep -oE 'nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}' "$root/rust-toolchain.toml" | head -n1
+}
+
+# Touch every .rs file under a workspace so the recorded run recompiles the
+# workspace crates while the dependency cache stays warm. Cargo compares mtimes,
+# and git does not care about them.
+touch_sources() {
+  find "$1" -name '*.rs' -exec touch {} +
+}
+
+emit() { # emit <row> <rep> <ms>
+  printf '%s\t%s\t%s\t%d.%03d\n' "$label" "$1" "$2" "$(( $3 / 1000 ))" "$(( $3 % 1000 ))"
+}
+
+measure_row() { # measure_row <cold|warm> <row> <workdir> <command...>
+  local mode="$1" row="$2" workdir="$3"
+  shift 3
+  local dir rep start end
+  dir="$(mktemp -d)"
+  export CARGO_TARGET_DIR="$dir"
+
+  # A warm row records the rebuild, not the first compile: prime it unmeasured.
+  if [[ "$mode" == warm ]]; then
+    "$@" 1>&2
+  fi
+
+  for (( rep = 1; rep <= reps; rep++ )); do
+    if [[ "$mode" == cold ]]; then
+      rm -rf "$dir"
+      mkdir -p "$dir"
+    fi
+    touch_sources "$workdir"
+    start="$(now_ms)"
+    "$@" 1>&2
+    end="$(now_ms)"
+    emit "$row" "$rep" "$(( end - start ))"
+  done
+}
+
+host_header() {
+  printf 'toolchain: %s\n' "$(rustc -V)"
+  printf 'cargo:     %s\n' "$(cargo -V)"
+  printf 'host:      %s\n' "$(uname -a)"
+  printf 'cpus:      %s\n' "$(nproc 2>/dev/null || printf 'unknown')"
+  printf 'runner:    %s\n' "${CI_RUNNER_DESCRIPTION:-local}"
+  printf 'tags:      %s\n' "${CI_RUNNER_TAGS:-none}"
+  printf 'label:     %s\n' "$label"
+  printf 'reps:      %s\n' "$reps"
+  printf 'rows:      %s\n' "$rows"
+}
+
+measure_host_rows() {
+  local ws manifest workspace_dir
+  for ws in rig-cli runtime-rs; do
+    manifest="$root/$ws/Cargo.toml"
+    workspace_dir="$root/$ws"
+    measure_row cold "build $ws release cold" "$workspace_dir" \
+      cargo build --manifest-path "$manifest" --release
+    measure_row warm "build $ws release warm" "$workspace_dir" \
+      cargo build --manifest-path "$manifest" --release
+    measure_row warm "clippy $ws" "$workspace_dir" \
+      cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
+    measure_row warm "test $ws" "$workspace_dir" \
+      cargo test --manifest-path "$manifest" --no-run
+  done
+}
+
+measure_cross_rows() {
+  local out="$root/dist/measure"
+  mkdir -p "$out"
+  measure_row warm "cross rig-cli musl x86_64" "$root/rig-cli" \
+    bash "$root/scripts/build-rig-musl.sh" x86_64-unknown-linux-musl "$out/rig-linux-x64"
+  measure_row warm "cross runtime musl x86_64" "$root/runtime-rs" \
+    bash "$root/scripts/build-runtime-musl.sh" x86_64-unknown-linux-musl "$out/rig-runtime-linux-x64"
+  measure_row warm "cross rig-cli darwin arm64" "$root/rig-cli" \
+    bash "$root/scripts/build-rig-darwin.sh" aarch64-apple-darwin "$out/rig-darwin-arm64"
+  # Binary size and boot time for the freshly built CLI (stderr, not a TSV row).
+  bash "$root/scripts/rig-cli-metrics.sh" "$out/rig-linux-x64" 1>&2
+}
+
+summarize_rows() {
+  local -a lines=() keys=() vals=() sorted=()
+  local file line key k seen
+
+  for file in "$@"; do
+    if [[ ! -f "$file" ]]; then
+      printf 'summarize: no such file: %s\n' "$file" >&2
+      exit 1
+    fi
+    local label row rep secs
+    while IFS=$'\t' read -r label row rep secs; do
+      [[ -n "${secs:-}" ]] || continue
+      lines+=("$label|$row|$secs")
+    done < "$file"
+  done
+
+  if (( ${#lines[@]} == 0 )); then
+    printf 'summarize: no rows found\n' >&2
+    exit 1
+  fi
+
+  # Unique label/row keys, in the order they first appeared.
+  for line in "${lines[@]}"; do
+    key="${line%|*}"
+    seen=0
+    for k in "${keys[@]}"; do
+      if [[ "$k" == "$key" ]]; then
+        seen=1
+        break
+      fi
+    done
+    (( seen )) || keys+=("$key")
+  done
+
+  printf '%-24s %-28s %2s %10s %10s %10s\n' label row n median min max
+  for key in "${keys[@]}"; do
+    vals=()
+    for line in "${lines[@]}"; do
+      [[ "${line%|*}" == "$key" ]] || continue
+      vals+=("${line##*|}")
+    done
+    mapfile -t sorted < <(printf '%s\n' "${vals[@]}" | sort -n)
+    local n="${#sorted[@]}"
+    # Lower middle for an even count; the SPEC asks for a median and a spread,
+    # and three runs is the shape it describes.
+    printf '%-24s %-28s %2d %10s %10s %10s\n' \
+      "${key%%|*}" "${key##*|}" "$n" \
+      "${sorted[$(( (n - 1) / 2 ))]}" "${sorted[0]}" "${sorted[$(( n - 1 ))]}"
+  done
+}
+
+main() {
+  local toolchain="" rows="host" label="" nightly_date=""
+  local in_shell=0 do_summarize=0
+  local -a files=()
+  reps="${REPS:-3}"
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --toolchain)
+        toolchain="${2:-}"
+        shift 2
+        ;;
+      --rows)
+        rows="${2:-}"
+        shift 2
+        ;;
+      --label)
+        label="${2:-}"
+        shift 2
+        ;;
+      --reps)
+        reps="${2:-}"
+        shift 2
+        ;;
+      --in-shell)
+        in_shell=1
+        shift
+        ;;
+      --summarize)
+        do_summarize=1
+        shift
+        files=("$@")
+        break
+        ;;
+      -h | --help)
+        usage
+        return 0
+        ;;
+      *)
+        printf 'unknown argument: %s\n\n' "$1" >&2
+        usage >&2
+        return 2
+        ;;
+    esac
+  done
+
+  if (( do_summarize )); then
+    summarize_rows "${files[@]}"
+    return 0
+  fi
+
+  case "$toolchain" in
+    nightly)
+      nightly_date="$(pinned_nightly)"
+      if [[ -z "$nightly_date" ]]; then
+        printf 'error: rust-toolchain.toml pins no nightly-<date>\n' >&2
+        return 2
+      fi
+      label="${label:-$nightly_date}"
+      ;;
+    current-stable)
+      label="${label:-current-stable}"
+      ;;
+    *)
+      printf 'error: --toolchain must be current-stable or nightly\n\n' >&2
+      usage >&2
+      return 2
+      ;;
+  esac
+
+  case "$rows" in
+    host | all) ;;
+    *)
+      printf 'error: --rows must be host or all\n' >&2
+      return 2
+      ;;
+  esac
+
+  case "$reps" in
+    '' | *[!0-9]*)
+      printf 'error: --reps must be a number, got: %s\n' "$reps" >&2
+      return 2
+      ;;
+  esac
+
+  # Re-enter inside the toolchain's nix shell, the same way the release scripts
+  # do, unless we are already there.
+  if (( ! in_shell )); then
+    local rust_attr
+    if [[ "$toolchain" == nightly ]]; then
+      rust_attr="pkgs.rust-bin.nightly.\"${nightly_date#nightly-}\".default"
+    else
+      rust_attr='pkgs.rust-bin.stable.latest.default'
+    fi
+    exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr "
+      let
+        overlay = import (builtins.getFlake \"$overlay_ref\");
+        pkgs = import (builtins.getFlake \"$nixpkgs_ref\") { overlays = [ overlay ]; };
+      in [ $rust_attr pkgs.gcc ]
+    " -c bash "$script" --in-shell --label "$label" --rows "$rows" --reps "$reps"
+  fi
+
+  host_header 1>&2
+  measure_host_rows
+
+  if [[ "$rows" == all ]]; then
+    if [[ "$toolchain" == nightly ]]; then
+      measure_cross_rows
+    else
+      printf 'note: skipped the cross rows; scripts/build-*.sh pin %s.\n' "$(pinned_nightly)" 1>&2
+      printf 'note: measure current-stable cross rows from the pre-change commit.\n' 1>&2
+    fi
+  fi
+
+  printf 'summary: %s --summarize <files...>\n' "$script" 1>&2
+}
+
+main "$@"

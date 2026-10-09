@@ -1,5 +1,12 @@
 { pkgs, lib, ... }:
 let
+  # One pinned Rust nightly for the CLI and runtime builds. devenv cannot read
+  # the repo-root rust-toolchain.toml, so the date and the flake revs are
+  # repeated here — the same ones .gitlab-ci.yml and scripts/build-*.sh use.
+  # scripts/check-rust-toolchain.sh fails when the dates drift.
+  rustOverlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
+  rust = (pkgs.extend rustOverlay).rust-bin.nightly."2026-10-08".default;
+
   # Pin to the Bun this repo is developed against (Cloud Agent / local: 1.4.0).
   # devenv-nixpkgs rolling still ships 1.3.13; override the official release zips.
   bunVersion = "1.4.0";
@@ -41,8 +48,7 @@ in
     pkgs.e2fsprogs
     pkgs.openssh
     pkgs.curl
-    pkgs.cargo
-    pkgs.rustc
+    rust
   ];
 
   languages.javascript.bun.enable = true;
