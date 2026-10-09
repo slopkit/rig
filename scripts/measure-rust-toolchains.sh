@@ -22,8 +22,7 @@
 # through scripts/build-*.sh, and prints the binary metrics. Those only run for
 # `--toolchain nightly`: the scripts are pinned to that date, so the previous
 # toolchain's cross numbers come from the pre-change commit, measured with
-# `--cross-only --scripts-dir <pre-change worktree>`.
-#
+# `--cross-only --scripts-dir <pre-change worktree>`.#
 # Output is TSV on stdout — label, row, rep, seconds — so it tee's into a file.
 # Everything else (cargo progress, the host header, metrics) goes to stderr.
 set -euo pipefail
@@ -52,6 +51,9 @@ Usage:
   --reps         runs per row (default 3, or $REPS)
   --label        TSV label; defaults to current-stable or the pinned date
   --summarize    print n, median, min and max per label/row from TSV files
+
+Cross rows run once each by default ($CROSS_REPS): a toolchain download plus a
+full dependency build per run, and the spread is not the compiler's.
 EOF
 }
 
@@ -140,11 +142,14 @@ measure_cross_rows() {
   local scripts_dir="$1"
   local out="$scripts_dir/dist/measure"
   mkdir -p "$out"
-  measure_row warm "cross rig-cli musl x86_64" "$scripts_dir/rig-cli" \
+  # Cold rows: the scripts use a persistent target cache, so a fresh one is the
+  # number that compares across toolchains, and a cross build plus its toolchain
+  # download is expensive enough that the job runs one pass per row.
+  measure_row cold "cross rig-cli musl x86_64" "$scripts_dir/rig-cli" \
     bash "$scripts_dir/scripts/build-rig-musl.sh" x86_64-unknown-linux-musl "$out/rig-linux-x64"
-  measure_row warm "cross runtime musl x86_64" "$scripts_dir/runtime-rs" \
+  measure_row cold "cross runtime musl x86_64" "$scripts_dir/runtime-rs" \
     bash "$scripts_dir/scripts/build-runtime-musl.sh" x86_64-unknown-linux-musl "$out/rig-runtime-linux-x64"
-  measure_row warm "cross rig-cli darwin arm64" "$scripts_dir/rig-cli" \
+  measure_row cold "cross rig-cli darwin arm64" "$scripts_dir/rig-cli" \
     bash "$scripts_dir/scripts/build-rig-darwin.sh" aarch64-apple-darwin "$out/rig-darwin-arm64"
   # Binary size and boot time for the freshly built CLI (stderr, not a TSV row).
   bash "$scripts_dir/scripts/rig-cli-metrics.sh" "$out/rig-linux-x64" 1>&2
@@ -205,7 +210,11 @@ main() {
   local toolchain="" rows="host" label="" nightly_date="" scripts_dir="$root"
   local in_shell=0 do_summarize=0 cross_only=0
   local -a files=()
+  # Host rows default to three runs, the shape the SPEC asks for. Cross rows are
+  # one cold run each: a toolchain download plus a full dependency build per run,
+  # and three of those buy a spread the compiler does not drive.
   reps="${REPS:-3}"
+  cross_reps="${CROSS_REPS:-1}"
 
   while (( $# > 0 )); do
     case "$1" in
@@ -276,6 +285,7 @@ main() {
       return 2
     fi
     label="${label:-$scripts_dir}"
+    reps="$cross_reps"
     host_header 1>&2
     measure_cross_rows "$scripts_dir"
     return 0
