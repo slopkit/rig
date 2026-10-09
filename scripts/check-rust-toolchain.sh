@@ -8,7 +8,7 @@
 # this script is the guard. CI runs it as the `rust-toolchain-drift` job, before
 # anything is compiled:
 #
-#   scripts/check-rust-toolchain.sh
+#   bash scripts/check-rust-toolchain.sh
 #
 # See docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md.
 set -euo pipefail

@@ -61,9 +61,9 @@ The protocol is in `.slopkit/specs/toolchain-upgrade/SPEC.md`.
 `scripts/measure-rust-toolchains.sh` runs it:
 
 ```sh
-scripts/measure-rust-toolchains.sh --toolchain current-stable > /tmp/stable.tsv
-scripts/measure-rust-toolchains.sh --toolchain nightly        > /tmp/nightly.tsv
-scripts/measure-rust-toolchains.sh --summarize /tmp/stable.tsv /tmp/nightly.tsv
+bash scripts/measure-rust-toolchains.sh --toolchain current-stable > /tmp/stable.tsv
+bash scripts/measure-rust-toolchains.sh --toolchain nightly        > /tmp/nightly.tsv
+bash scripts/measure-rust-toolchains.sh --summarize /tmp/stable.tsv /tmp/nightly.tsv
 ```
 
 Both runs take the same rev-pinned flakes, so only the compiler differs between

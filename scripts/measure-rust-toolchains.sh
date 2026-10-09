@@ -39,8 +39,8 @@ usage() {
 Measure a Rust toolchain against the SPEC compile-time protocol.
 
 Usage:
-  scripts/measure-rust-toolchains.sh --toolchain current-stable|nightly [--rows host|all] [--reps N] [--label NAME]
-  scripts/measure-rust-toolchains.sh --summarize FILE.tsv [FILE.tsv ...]
+  bash scripts/measure-rust-toolchains.sh --toolchain current-stable|nightly [--rows host|all] [--reps N] [--label NAME]
+  bash scripts/measure-rust-toolchains.sh --summarize FILE.tsv [FILE.tsv ...]
 
   --toolchain   compiler to measure: current-stable or nightly (required)
   --rows        host (default), or all to add the three cross builds
@@ -97,6 +97,9 @@ measure_row() { # measure_row <cold|warm> <row> <workdir> <command...>
     end="$(now_ms)"
     emit "$row" "$rep" "$(( end - start ))"
   done
+
+  # The target dirs are throwaway; a cold build of this tree is gigabytes.
+  rm -rf "$dir"
 }
 
 host_header() {
@@ -305,7 +308,7 @@ main() {
     fi
   fi
 
-  printf 'summary: %s --summarize <files...>\n' "$script" 1>&2
+  printf 'summary: bash %s --summarize <files...>\n' "$script" 1>&2
 }
 
 main "$@"
