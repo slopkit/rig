@@ -373,12 +373,13 @@ accept them over HTTP.
 ### Token-scoped session data routes
 
 `session_data_routes` in
-[`main.rs`](../../../runtime-rs/crates/rig-runtime/src/main.rs) mounts three GET routes
+[`main.rs`](../../../runtime-rs/crates/rig-runtime/src/main.rs) mounts four GET routes
 outside the global bearer layer and authorizes each request in `session_data_auth`:
 
 | Route | Returns |
 |---|---|
 | `GET /v1/sessions/{id}/context` | `sessionId`, `agent`, `backend`, `status`, `workdir`, `base`, `context` |
+| `GET /v1/sessions/{id}/files` | `files[]` (tracked + untracked, `.gitignore` honoured), `truncated` |
 | `GET /v1/sessions/{id}/git/status` | `branch`, `clean`, `entries[{status, path}]` |
 | `GET /v1/sessions/{id}/git/diff?path=` | `base` (`HEAD`), `path`, `diff`, `untracked[]` |
 
@@ -396,7 +397,12 @@ outside the global bearer layer and authorizes each request in `session_data_aut
   filesystem, and the git routes answer `404` for it (`session_workdir` returns `None`).
   A git command that fails, for example a workdir that is not a repository, is a `500`
   whose body is the git error, stderr included.
-- CORS is deliberately permissive on these three routes: `Access-Control-Allow-Origin: *`,
+- `GET /files` runs `git ls-files --cached --others --exclude-standard` (a directory walk
+  when the workdir is not a repository) and is clamped to `MAX_SESSION_PATHS` (20k), with
+  `truncated` reporting the clamp. It is deliberately not part of `_rig/session_context`:
+  the Files pane fetches it on demand, so a large tree never bloats the session load or the
+  per-turn notifications.
+- CORS is deliberately permissive on these routes: `Access-Control-Allow-Origin: *`,
   methods `GET, POST, OPTIONS`, headers `authorization, content-type`, max age 86400, and
   `OPTIONS` answered `204` before auth. The direct-mode embed runs on another origin and
   sends the token in an `Authorization` header, so the preflight has to succeed without a
