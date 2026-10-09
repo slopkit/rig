@@ -339,7 +339,7 @@ main() {
         overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
         pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
       in [ '"$rust_attr"' pkgs.gcc pkgs.hyperfine ]
-    ' -c bash "$script" --in-shell --label "$label" --rows "$rows" --reps "$reps"
+    ' -c bash "$script" --in-shell --toolchain "$toolchain" --label "$label" --rows "$rows" --reps "$reps"
   fi
 
   host_header 1>&2
