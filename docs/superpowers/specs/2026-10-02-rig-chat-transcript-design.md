@@ -115,7 +115,8 @@ the readers. Those tabs belong to the element, which is outside this repo.
 - `baseUrl` is the page's own origin, so the element's requests are same-origin and the
   `rig-runtime-token` cookie authenticates them. `session_data_auth` in
   [`main.rs`](../../../runtime-rs/crates/rig-runtime/src/main.rs) accepts that cookie through
-  `authorized` for `GET /v1/sessions/{id}/context`, `/git/status`, and `/git/diff`. The
+  `authorized` on every token-scoped session data route (`/context`, `/files`, `/git/status`,
+  `/git/diff`). The
   wildcard CORS on those routes (see the
   [token-scoped session data routes](./2026-10-08-flue-hooks-and-session-tokens-design.md)) is
   for a direct-mode embed on another origin and plays no part here.

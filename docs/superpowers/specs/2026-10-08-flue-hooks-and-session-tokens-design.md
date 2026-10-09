@@ -360,8 +360,8 @@ binding, the query fallback, and the global bearer/cookie scope. The HTTP POST p
 
 ## As built (3534d24)
 
-Session tokens grew two scopes, and the runtime now exposes three session data reads that
-accept them over HTTP.
+Session tokens grew two scopes, and the runtime exposes session data reads that accept them
+over HTTP: three at `3534d24`, plus the file listing added in `4a82b87`.
 
 ### Token scopes
 
@@ -379,7 +379,7 @@ outside the global bearer layer and authorizes each request in `session_data_aut
 | Route | Returns |
 |---|---|
 | `GET /v1/sessions/{id}/context` | `sessionId`, `agent`, `backend`, `status`, `workdir`, `base`, `context` |
-| `GET /v1/sessions/{id}/files` | `files[]` (tracked + untracked, `.gitignore` honoured), `truncated` |
+| `GET /v1/sessions/{id}/files` | `files[]` (tracked + untracked; `.gitignore` honoured in a repository), `truncated` |
 | `GET /v1/sessions/{id}/git/status` | `branch`, `clean`, `entries[{status, path}]` |
 | `GET /v1/sessions/{id}/git/diff?path=` | `base` (`HEAD`), `path`, `diff`, `untracked[]` |
 
@@ -397,11 +397,20 @@ outside the global bearer layer and authorizes each request in `session_data_aut
   filesystem, and the git routes answer `404` for it (`session_workdir` returns `None`).
   A git command that fails, for example a workdir that is not a repository, is a `500`
   whose body is the git error, stderr included.
-- `GET /files` runs `git ls-files --cached --others --exclude-standard` (a directory walk
-  when the workdir is not a repository) and is clamped to `MAX_SESSION_PATHS` (20k), with
-  `truncated` reporting the clamp. It is deliberately not part of `_rig/session_context`:
-  the Files pane fetches it on demand, so a large tree never bloats the session load or the
-  per-turn notifications.
+- `GET /files` runs `git ls-files --cached --others --exclude-standard` in
+  [`session_git.rs`](../../../runtime-rs/crates/rig-runtime-core/src/session_git.rs), sorts
+  and de-duplicates the result, and falls back to a directory walk, skipping `.git`, when the
+  workdir is not a repository. So `.gitignore` applies only in the git path. The list is
+  clamped to `MAX_SESSION_PATHS` (20k), and `truncated` is `files.len() >= 20_000`, which
+  means a tree of exactly 20k files also reads as truncated. A session with no filesystem is
+  a `404` from `session_workdir`, like the git routes. The route is deliberately not part of
+  `_rig/session_context`: the Files pane fetches it on demand, so a large tree never bloats
+  the session load or the per-turn notifications.
+- Tests for the file route: `files_route_lists_the_workdir` in `main.rs` (a tracked file is
+  listed, no `.git/` path, and a file written after seeding appears on the next read),
+  `workdir_files_lists_tracked_and_untracked_but_not_ignored` and
+  `workdir_files_walks_a_non_repository` in `session_git.rs`. Nothing asserts `truncated` or
+  the cap. The listing runs on `spawn_blocking`, like the git routes.
 - CORS is deliberately permissive on these routes: `Access-Control-Allow-Origin: *`,
   methods `GET, POST, OPTIONS`, headers `authorization, content-type`, max age 86400, and
   `OPTIONS` answered `204` before auth. The direct-mode embed runs on another origin and
@@ -448,5 +457,5 @@ async runtime.
 [`AGENTS.md`](../../../AGENTS.md) is an agent instruction file, so this change did not
 touch it. Its Sessions and Auth & transport paragraphs still describe only the mint
 endpoint and the ACP handshake: they do not name `GET /v1/sessions/{id}/context`,
-`/git/status`, `/git/diff`, the `context` and `git` scopes, the wildcard CORS on those
+`/files`, `/git/status`, `/git/diff`, the `context` and `git` scopes, the wildcard CORS on those
 routes, or context redaction.
