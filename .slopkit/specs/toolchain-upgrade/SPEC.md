@@ -1,105 +1,71 @@
-# SPEC — Toolchain upgrade for rig runtime and CLI, with measured compile times
+# Toolchain upgrade for rig runtime and CLI, with measured compile times
 
-Status: draft (2026-10-09)
+Status: draft, 2026-10-09
 
-## Brief (verbatim)
+## Brief as typed
 
-> Please upgrade rust toolchain for rig runtime and CLI. Compare compile times and post results.
+> Please upgrade rust toolchain for rig runtime and CLI. Compare conpile times and post results.
 
-## Reality check before sizing
+## What this repo actually builds with
 
-There is no Rust toolchain in this repo:
+There is no Rust here. No `Cargo.toml`, no `rust-toolchain.toml`, no `cargo` in `.gitlab-ci.yml` or `Dockerfile`. `rig/` and `runtime/` are Bun and TypeScript. The only Rust-derived thing we touch is the prebuilt `secretspec` NAPI addon, which `patches/secretspec@0.20.0.patch` routes to the published platform packages. We do not compile it.
 
-- No `Cargo.toml`, no `rust-toolchain.toml`, no `cargo` in CI or `Dockerfile`.
-- `rig/` and `runtime/` are Bun + TypeScript. `client/` and `runtime/web-transcript` build with Bun too.
-- The only Rust-derived artifact is the prebuilt `secretspec` NAPI addon, which we consume through `patches/secretspec@0.20.0.patch` — we do not build it.
+Bun builds both. It is pinned in five places:
 
-The toolchain that actually builds rig runtime and the CLI is **Bun**, pinned to
-**1.4.0** in three places and loosely in a fourth:
-
-| Where | Pin |
+| File | Pin |
 |---|---|
-| `.gitlab-ci.yml` `.install_bun` reuse check | `bun --version` must equal `1.4.0` |
-| `.gitlab-ci.yml` installer call | `bash -s bun-v1.4.0` |
+| `.gitlab-ci.yml` `.install_bun` | reuse check greps `'1.4.0'`; installer runs `bash -s bun-v1.4.0` |
 | `Dockerfile` | `ARG BUN_VERSION=1.4.0` |
-| `package.json` | `"engines": { "bun": ">=1.4.0" }` |
+| `devenv.nix` | `bunVersion = "1.4.0"`, plus one `fetchurl` hash per system (darwin arm64, linux arm64, linux x64 baseline) |
+| `package.json` | `engines.bun: ">=1.4.0"` |
+| `README.md` | "Bun 1.4.0 (pinned in devenv.nix)" |
 
-**Assumption (question 1 below):** "rust" is a slip for the Bun toolchain, and the
-work is: move that pin forward, single-source it, and measure compile/build times
-before and after. If "rust" points at a component in another repo, or at this
-MR's branch subject (`feat/secret-guard`), say so — the subject of this spec
-changes and none of the below applies.
+That is the toolchain a bump has to move. If "rust" points at another repository, or if this MR was meant to carry the secretGuard spec (the branch is `feat/secret-guard`), say so and I will rewrite this file.
 
-## Problem
+## Why it is worth doing
 
-The Bun pin is duplicated across CI and the runtime image, so a version bump is
-error-prone and can silently drift (CI patchelf-prepares one version, the image
-bakes another). Nothing records what a version bump costs: `bun install`,
-`bun test`, the transcript build, and the four-target `bun build --compile` of
-`rig` are the slow steps in every pipeline, and we have no baseline to compare a
-candidate version against.
+The pin is copied five ways. CI can patchelf-prepare one Bun while the image bakes another and nothing complains. And we have no baseline, so nobody knows what a bump costs in `bun install`, `bun test`, the transcript build, or the four-target `bun build --compile` for `rig`.
 
-## Goals
+## Work
 
-1. One source of truth for the Bun version, used by the CI `before_script`, the
-   installer call, and the `Dockerfile`.
-2. Pin moved to the chosen version, with CI green end to end.
-3. Before/after numbers, same runner class, for:
-   - `bun install --frozen-lockfile --os '*' --cpu '*'`
+1. Collapse the CI literals. The three `1.4.0` strings in `.install_bun` become one `BUN_VERSION` variable. `devenv.nix` keeps its own copy, since Nix cannot read a CI variable; the README line says which version it is, and a small test asserts the four files agree so the next bump cannot drift.
+2. Bump to the chosen version across the five sites, including the three `devenv.nix` zip hashes (`nix-prefetch-url` per system).
+3. Keep CI green: tests, `test:nix`, transcript build, and `publish-cli` with its FHS interpreter check and its "compiled rig can still load the secretspec addon" check.
+4. Measure before and after, same host, same runner tag:
+   - `bun install --frozen-lockfile --os '*' --cpu '*'`, cold and warm `node_modules` as separate rows
    - `bun test rig/tests runtime/tests client/tests`
    - `bun run build:transcript`
    - `bun run compile:rig` (all four targets)
    - host `bun build --compile --bytecode --format=esm ./rig/src/index.ts`
-4. Results posted on the MR, with the raw commands and the runner tag.
+   Median of at least three runs each, wall-clock seconds, commands quoted verbatim.
+5. Post the results, with a keep or revert verdict.
 
-## Non-goals
+Two Bun versions run side by side without fighting: install each into its own `BUN_INSTALL` directory and call `$BUN_INSTALL/bin/bun` directly. Do not measure inside a job that also runs nix eval; runner load swamps the difference.
 
-- Any Rust work: there is nothing here to upgrade (see reality check).
-- Changing portable-binary targets, the FHS interpreter rewrite, or the patchelf
-  story beyond what the version bump itself requires.
-- Benchmarking compiled-binary runtime performance, except for startup numbers
-  that come free with the existing `"$hostbin" help` check.
-- Republishing registries, bumping `runtime/package.json` (no supervisor contract
-  change is expected from a Bun bump).
+## Not in scope
 
-## Acceptance criteria
+- Rust. Nothing to upgrade here.
+- Changing the published binary targets, the FHS interpreter rewrite, or the patchelf step beyond what the bump needs.
+- Compiled-binary startup benchmarks, beyond what the existing `"$hostbin" help` check already runs.
+- Republishing registries or bumping `runtime/package.json`. A Bun bump should not touch the supervisor contract.
 
-- [ ] Version appears once in CI (a `BUN_VERSION` variable) and once in the
-      `Dockerfile`; the `.install_bun` reuse check compares against it instead of
-      the literal `1.4.0`; `package.json` `engines.bun` matches.
-- [ ] `publish-cli`'s existing assertions still pass on the new version: the
-      Linux binary interpreter is FHS, and the compiled `rig publish` reaches
-      argument parsing without the secretspec addon error.
-- [ ] Test jobs (`test`, `test:nix`, client and transcript builds) green.
-- [ ] A results note is committed (see question 3) with, for each command and
-      each version: median of ≥3 runs, machine/runner tag, date, Bun version.
-- [ ] MR comment with the delta table and a one-line verdict: keep the bump or
-      revert the pin.
-- [ ] If any measurement regresses by ≥20%, or any compile-output shape check
-      changes, the verdict is revert (or a documented follow-up) rather than a
-      silent bump.
+## Done means
 
-## Measurement rules
-
-Comparisons are only meaningful on the same runner class (`tags: nix`) with a
-warm `~/.bun` and a warm `node_modules` for the reused-run case, so state that
-per row. `bun install` runs cold (`rm -rf node_modules`) and warm; they are
-different rows. Report wall-clock seconds, not impressions.
+- `BUN_VERSION` exists once per file family, the reuse check compares that variable instead of the literal, and the drift test passes.
+- CI green on the MR, `publish-cli` assertions included.
+- Comparison table committed with raw commands, median numbers, both versions, host, and date.
+- MR comment with the delta and a verdict: keep or revert.
+- A regression of 20% or more on any command, or any changed binary shape check, gets a revert or a named follow-up instead of a silent bump.
 
 ## Delivery shape
 
 - Size: tiny
 - Shape: single-task
-- Rationale: two pin files plus a measurement run and a short report; no
-  subsystem or contract work, so no epic.
+- Rationale: five pin locations, one measurement run, one short report. No epic.
 
 ## Open questions
 
-1. **Rust or Bun?** This repo has no Rust toolchain. Confirm the Bun reading, or
-   name the repo/component that really has the Rust toolchain.
-2. **Target version:** latest stable at the time of work, or a specific version
-   you already picked?
-3. **Where do the numbers land?** MR comment only, or also a note at
-   `docs/superpowers/research/2026-10-09-bun-toolchain-compile-times.md`?
-4. **Scope:** both the runtime image (`Dockerfile`) and CI, or the CLI/CI path
-   only?
+1. Bun or Rust? I found no Rust toolchain in this repo, no Rust branch here, and no project under `slopkit/` that builds rig runtime and CLI in Rust. Confirm Bun, or name the repo and component.
+2. Which version? Latest stable when the work starts, or one you already picked?
+3. Where do the numbers land? MR comment only, or also a note under `docs/superpowers/research/`?
+4. Scope: runtime image (`Dockerfile`) and CI both, or CLI and CI only?
