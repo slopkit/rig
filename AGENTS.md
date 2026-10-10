@@ -151,10 +151,18 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 ## CI build triggers
 
 Build, publish, and deploy jobs run only when one of the paths in the `.rig-code-paths` anchor
-changes. That list covers the CLI, runtime, layers, modules, agent images, the lockfiles, and
-`.gitlab-ci.yml` itself. A change that touches only `docs/`, `hub/`, `.slopkit/`, or Markdown
-skips those jobs, so a docs MR builds no binaries and deploys nothing. `publish-npm` uses its own
-narrower list (`client/**`, `package.json`, `bun.lock`, `.npmrc`, `.gitlab-ci.yml`).
+changes. That list covers the CLI, runtime, layers, modules, agent images, the lockfiles, the
+pinned `rust-toolchain.toml`, and `.gitlab-ci.yml` itself. A change that touches only `docs/`,
+`hub/`, `.slopkit/`, or Markdown skips those jobs, so a docs MR builds no binaries and deploys
+nothing. `publish-npm` uses its own narrower list (`client/**`, `package.json`, `bun.lock`,
+`.npmrc`, `.gitlab-ci.yml`).
+
+Rust has one compiler. Every path that picks one uses the nightly date in the root
+`rust-toolchain.toml`, and `rust-toolchain-drift` (`scripts/check-rust-toolchain.sh`) fails when
+CI, the three release scripts, `devenv.nix`, or `layers/rust` disagree, when a remote flake loses
+its rev, or when the pinned rust-overlay rev predates the pinned date. A new compiler path goes
+into that script's list. See
+[`docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md`](./docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md).
 
 `set-version` and `commit-version` sit behind the same anchor, so a docs-only push to the default
 branch does not bump `VERSION`. A manual (web) pipeline has no push event, so GitLab evaluates

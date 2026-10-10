@@ -47,6 +47,7 @@ variables:
         - rig-cli/**/*
         - runtime/**/*
         - runtime-rs/**/*
+        - rust-toolchain.toml
         - scripts/**/*
         - tests/**/*
         - .cargo/**/*
@@ -275,8 +276,12 @@ publish-cli:
 # Native Rust checks for the rig CLI plus its path dependencies. The release
 # binaries are built (and measured) by the `build-cli-*` / `build-runtime-*`
 # jobs; this job only compiles for tests/lints.
-# Rust toolchain on the NixOS runner: use nix-provided cargo/rustc/clippy/rustfmt
-# (the rustup `sh` installer's `rustup-init` cannot run on NixOS — stub-ld).
+# Rust toolchain on the NixOS runner: rust-overlay's prebuilt nightly, pinned by
+# date and by flake rev (nixpkgs ships stable only, and the rustup `sh`
+# installer's `rustup-init` cannot run on NixOS — stub-ld). One date covers this
+# job, `rust-toolchain.toml`, scripts/build-*.sh, devenv.nix and layers/rust;
+# `rust-toolchain-drift` below fails when they disagree. The job prints the
+# versions it used, which is the per-path "after" row of the MR table.
 test:
   stage: package
   tags:
@@ -288,11 +293,17 @@ test:
       # Persistent host cargo caches: re-runs reuse compiled deps.
       export CARGO_HOME="$HOME/.cache/rig-cargo/home"
       export CARGO_TARGET_DIR="$HOME/.cache/rig-cargo/host"
-      nix --extra-experimental-features 'nix-command flakes' shell \
-        nixpkgs#cargo nixpkgs#rustc nixpkgs#clippy nixpkgs#rustfmt nixpkgs#gcc \
-        -c bash -c '
+      nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
+        let
+          overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
+          pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
+        in [ pkgs.rust-bin.nightly."2026-10-08".default pkgs.gcc ]
+      ' -c bash -c '
           set -euo pipefail
-          cargo --version
+          rustc -V
+          cargo -V
+          cargo clippy -V
+          cargo fmt --version
           for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml; do
             echo "quality: $manifest"
             cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
@@ -300,6 +311,23 @@ test:
             cargo test --manifest-path "$manifest"
           done
         '
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
+    - if: $CI_COMMIT_BRANCH
+      changes: *rig_code_changes
+
+# The one nightly date has to hold in eight places (see
+# scripts/check-rust-toolchain.sh), and every remote flake in a build script has
+# to carry a rev. Cheap, no nix, no cargo: it runs before anything compiles so a
+# drift shows up as its own red job.
+rust-toolchain-drift:
+  stage: package
+  tags:
+    - nix
+  needs: []
+  script:
+    - bash scripts/check-rust-toolchain.sh
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes

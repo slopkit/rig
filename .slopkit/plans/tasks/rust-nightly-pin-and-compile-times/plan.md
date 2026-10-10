@@ -61,3 +61,4 @@ Do **not** add `#![feature(...)]` anywhere. The toolchain moves; the language le
 
 - Spec defaults, unless a human overrides in the MR: newest green nightly; report as an MR comment plus a note under `docs/superpowers/research/`; MSRV and edition left alone.
 - Do not upgrade the toolchain in `rig-cli/rust-toolchain.toml` alone — a half-pinned tree is exactly what the drift check exists to catch.
+- The first plan MR for this task (!29, branch `plan/rust-nightly-pin-and-compile-times`) was merged by mistake before any work started, so it carried only this file and nothing else. That merge changed no source; the implementation lands in the MR that carries this file. Treat `main` as untouched by it.

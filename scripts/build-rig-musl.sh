@@ -4,9 +4,11 @@
 #
 # The host rustc from nixpkgs has no musl std, so this uses a nix-provided Rust
 # toolchain built with the musl targets (rust-overlay) plus the matching musl
-# cross linker, and a host `cc` for build scripts. `RIG_RUNTIME_DOWNLOAD_URL`,
-# when set, is baked into the binary by `rig-cli/build.rs` so an MR build pulls
-# the runtime from the same pipeline.
+# cross linker, and a host `cc` for build scripts. The nightlies come from the
+# one date in rust-toolchain.toml, and both flake references are rev-pinned so
+# nothing re-resolves mid-build (scripts/check-rust-toolchain.sh checks both).
+# `RIG_RUNTIME_DOWNLOAD_URL`, when set, is baked into the binary by
+# `rig-cli/build.rs` so an MR build pulls the runtime from the same pipeline.
 #
 # Usage: [RIG_RUNTIME_DOWNLOAD_URL=…] scripts/build-rig-musl.sh [target] [out]
 set -euo pipefail
@@ -43,9 +45,9 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rig-cargo/$target}"
 
 exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
 let
-  overlay = import (builtins.getFlake "github:oxalica/rust-overlay");
-  pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/nixos-unstable") { overlays = [ overlay ]; };
-  rust = pkgs.rust-bin.stable.latest.default.override {
+  overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
+  pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
+  rust = pkgs.rust-bin.nightly."2026-10-08".default.override {
     targets = [ "x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl" ];
   };
 in [
