@@ -1,14 +1,15 @@
 # Session chat window: the runtime's half
 
-Status: draft (kit::spec). Scope: the five chat-window complaints from the MR
+Status: draft (kit::spec). Scope: the six chat-window complaints from the MR
 brief. Reading both repos settled the ownership: the element (`slopkit/ui`) owns
-the fixes. The runtime streams and replays correctly, so what is left here is the
-contract tests plus a decision to make. A paste-ready spec for `slopkit/ui` sits
-at the end of this file.
+the chat's own fixes, and this repo owns the runtime web pages that host it. The
+runtime streams and replays correctly, so what is left here is a mobile pass on
+the runtime web pages plus contract tests. A paste-ready spec for `slopkit/ui`
+sits at the end of this file.
 
 ## Problem
 
-Five complaints about the session page chat window:
+Six complaints about the session page chat window:
 
 1. user messages do not show up after reload — every prompt is gone, not only
    the last one
@@ -19,6 +20,8 @@ Five complaints about the session page chat window:
 5. thinking text does not stream — it waits until the whole round is done, and
    it is unclear whether message text behaves the same. Both should appear as
    they are produced, so a slow turn looks alive
+6. the chat window has to work on mobile, and the mobile runtime screen is
+   broken
 
 The chat window is not this repo's code. `web.rs` renders
 `<slopkit-chat id="pane-session">`, `CHAT_SCRIPT` calls
@@ -72,13 +75,36 @@ runtime points at that host; it never serves or bundles those files.
   - A producer that emits a thought as one chunk at the end of its reasoning
     (OpenCode's ACP, or a provider that returns reasoning in a block) is outside
     both repos, and no relay change can split it.
+- **Mobile.** Two halves. The chat element's own narrow-viewport behaviour is
+  `slopkit/ui`'s (it owns the minimap and the composer), but the runtime web
+  pages that host it have concrete narrow-screen defects in `web.rs`:
+  - `body.session-page` is `height: 100vh; overflow: hidden`. A phone's visible
+    viewport is shorter than `100vh` while the URL bar shows, and the page cannot
+    scroll, so the bottom of the chat (the composer) is cut off.
+  - `.catalog-row` (sessions list) is `grid-template-columns: auto 1fr` below
+    768px while carrying three children (avatar, body, aside), so `.catalog-aside`
+    with the status chip and the Logs/Stop buttons wraps under the avatar and is
+    crammed into its width. The three-column rule only applies at 768px and up.
+  - `.stream-status` is `white-space: nowrap` inside the wrapping session chrome,
+    so a long hint pushes the row wide instead of wrapping.
+  - The session chrome carries the breadcrumb, avatar, name, id, uptime, image
+    ref, tabs, transcript link, and status line; on a phone it takes most of the
+    screen before the chat starts.
+  - Tap targets: `.tab-btn`, `.process-chip`, and `.logs-btn` are sized for a
+    pointer (0.7rem to 0.8rem text with 0.15rem to 0.28rem padding), below a
+    comfortable touch size.
 
 ## Solution
 
-Ship the five fixes in `slopkit/ui`, drafted below as a paste-ready spec. Here,
-pin the runtime side (replay and live fan-out) with tests, capture where a slow
-turn's delay actually sits, and stop.
+Ship the chat's own six fixes in `slopkit/ui`, drafted below as a paste-ready
+spec. Here, fix the runtime web pages for narrow screens, pin the runtime side
+(replay and live fan-out) with tests, capture where a slow turn's delay actually
+sits, and stop.
 
+- The mobile pass on `web.rs`: viewport-true height for the session page (with a
+  fallback), a list row whose action buttons get their own full-width row on
+  small screens, wrapping status text, a compact session chrome that keeps the
+  chat first, and touch-sized controls. Desktop rendering stays as it is today.
 - The replay contract test: `session/load` on a session with two prompts
   delivers one `user_message_chunk` per prompt, in order, each before the
   assistant chunks of its own turn and carrying that turn's `_meta.turnId`; the
@@ -100,15 +126,33 @@ turn's delay actually sits, and stop.
 
 ## Delivery shape
 
-- Size: tiny
+- Size: small
 - Shape: single-task — one `kit::task` MR
-- Rationale: two contract tests plus a wire capture, and code only if the argv
-  harness path turns out to be the buffer. If the human prefers, this spec is
-  withdrawn instead and the work lives wholly in `slopkit/ui`; that is the next
-  decision, not a second task.
+- Rationale: one CSS pass over the runtime pages plus the page tests that pin
+  it, with the two contract tests riding along because they live in the same
+  crate and cost little. If the human prefers, the contract tests drop out and
+  this task is mobile only; if the whole runtime half is unwanted, the spec is
+  withdrawn instead and the work lives wholly in `slopkit/ui`.
 
 ## Acceptance
 
+- At 390px wide, the session page fits the visible viewport: the chat's
+  composer sits above the bottom edge, the page does not scroll horizontally,
+  and the Process tab and its chips stay usable.
+- The session page's height rule uses viewport-true units (dvh) with a vh
+  fallback, and the chat pane keeps `height: 100%` of the stage.
+- The session chrome drops to a compact form below the phone breakpoint: name,
+  status chip, tabs, and the transcript link remain; the breadcrumb, raw id,
+  uptime, and image ref do not show, and the status line wraps instead of
+  forcing width.
+- On the sessions list at 390px, each row keeps the avatar and body in one row
+  and gives the status chip plus Logs/Stop their own full-width row with
+  start-aligned actions.
+- Interactive controls used on these pages (`tab-btn`, `process-chip`,
+  `logs-btn`, `start-btn`) meet a comfortable touch height (2rem or more) below
+  the phone breakpoint.
+- Page tests assert the served CSS and markup for each rule above; the visual
+  check is 390×844 plus 360×640.
 - Driving the runtime, a session with two prompts replays on a fresh
   `session/load` as one `user_message_chunk` per prompt in order, each before the
   assistant chunks of its own turn, with the turn's `_meta.turnId`. A fresh
@@ -125,14 +169,29 @@ turn's delay actually sits, and stop.
   updates while it runs rather than only on exit, and a test covers it.
 - `cargo test --manifest-path runtime-rs/Cargo.toml`, `cargo clippy`, and
   `cargo fmt --check` pass.
-- The MR records that the five fixes are `slopkit/ui` work, with the element
-  spec linked.
+- The MR records that the chat's own fixes are `slopkit/ui` work, with the
+  element spec linked.
 
 ## Implementation notes
 
-- The assertions hang off the existing stamping path: `stamp_turn` merges into
-  `_meta` rather than replacing it, so a stored user chunk keeps its `turnId` and
-  `restore` replays it unchanged.
+- Mobile, in `web.rs`:
+  - `DETAIL_CSS`: `body.session-page` takes `height: 100dvh` with a `100vh`
+    fallback, keeping `overflow: hidden` and the stage's `min-height: 0` so the
+    chat pane still fills it. Add a `max-width: 640px` block: compact
+    `.session-chrome` padding, hide `.session-chrome vk-breadcrumb`,
+    `.session-meta` extras and `.image-ref` in that block, let `.stream-status`
+    wrap (`white-space: normal`), and give `.tab-btn` and `.process-chip` a
+    touch-sized min-height.
+  - `CSS`: `.catalog-row` below 768px puts `.catalog-aside` on its own row
+    (`grid-column: 1 / -1`), `.aside-actions` start-aligned, and `.page-shell`
+    uses tighter padding. Add the same touch-height rule for `.logs-btn` and
+    `.start-btn`.
+  - Keep desktop rules untouched; all of this lives behind `max-width` queries.
+- Page tests in `web.rs` assert each new rule and the compact-chrome markup, the
+  same way the existing tests assert the kit base and the category chips.
+- The assertions for the transcript half hang off the existing stamping path:
+  `stamp_turn` merges into `_meta` rather than replacing it, so a stored user
+  chunk keeps its `turnId` and `restore` replays it unchanged.
 - Use a test that drives `/v1/acp` (`session/prompt` twice, then `session/load`)
   rather than reading bridge internals, so the assertion covers the wire shape
   the element consumes.
@@ -146,11 +205,17 @@ turn's delay actually sits, and stop.
   must keep stdin/stdout line buffering intact and keep `streamed_updates`
   honest, because `complete_session_turn` skips its collected copy when the
   harness streamed.
-- No `web.rs` change, no page markup change, no Process tab change, no
-  `?replay` query on the ACP transport. `session/load` is the contract.
+- No page markup change beyond the compact-chrome rules, no Process tab change,
+  no `?replay` query on the ACP transport. `session/load` is the contract.
 
 ## Testing
 
+- Page tests: the session page CSS carries the dvh rule, the compact-chrome
+  media block, the touch heights, and the wrapping status; the sessions list CSS
+  gives `.catalog-aside` its own row below 768px.
+- A visual pass at 390×844 and 360×640 on the session page, the sessions list,
+  and the start form: chat composer visible, no horizontal scroll, buttons
+  tappable. Recorded in the MR, not automated.
 - Replay, over the wire: two `session/prompt` requests, then a fresh
   `session/load` on a second connection, asserting the notification order and
   the `_meta.turnId` of each user chunk. A second case restores the bridge from
@@ -164,13 +229,16 @@ turn's delay actually sits, and stop.
 
 ## Out of scope
 
-- All five fixes themselves: minimap scrolling, the autoscroll lock, the user
-  bubble on replay, error rendering, and the live text/thinking rendering in the
-  element. That is `slopkit/ui`.
+- The chat element's own fixes: minimap scrolling, the autoscroll lock, the user
+  bubble on replay, error rendering, live text/thinking rendering, and the
+  element's narrow-viewport layout. That is `slopkit/ui`.
 - Making a producer stream. If `opencode acp` or a model provider emits a
   thought as one block, that is theirs; the runtime relays what it is given.
-- The Process tab, attach/shell, triggers, the plain-transcript app, and its
-  renderer.
+- The Process tab's behavior, attach/shell, triggers, the plain-transcript app,
+  and its renderer.
+- A phone-first redesign of the runtime pages: this pass makes them usable at
+  phone widths, it does not rework the desktop layout or the navbar (which comes
+  from the UI bundle).
 - A hand-edited runtime version bump: the default-branch `set-version` job owns
   it.
 
@@ -192,7 +260,7 @@ as embedded by the SlopKit Rig session page.
 
 ## Problem
 
-Five defects on the Rig session page chat window, all in this package:
+Six defects on the Rig session page chat window, all in this package:
 
 1. Every prompt disappears after reload. `src/v2/session.ts` `applyUpdate`
    returns early on `user_message_chunk` (the rule that keeps the live local
@@ -216,6 +284,10 @@ Five defects on the Rig session page chat window, all in this package:
    under test and to make an empty running turn visibly busy. Rig relays every
    chunk it gets; a producer that emits a whole thought at the end is outside
    this repo, so the UI must not add a second wait of its own.
+6. The chat window is cramped on phones. The page gives it a full-height stage,
+   so the element owns everything inside: the minimap, the transcript, and the
+   composer. Confirm and fix the narrow-viewport behaviour rather than assuming
+   the desktop layout scales down.
 
 ## Delivery shape
 
@@ -223,8 +295,8 @@ Five defects on the Rig session page chat window, all in this package:
 - Shape: epic+tasks
 - Rationale: the transcript model (replayed user text, error entries, live
   chunks while a turn runs) and the viewport behaviour (minimap scrubbing,
-  autoscroll lock) are two independent ships; each is demonstrable on its own.
-  Split into two tasks when the epic merges.
+  autoscroll lock, phone layout) are two independent ships; each is demonstrable
+  on its own. Split into two tasks when the epic merges.
 
 ## Acceptance
 
@@ -247,6 +319,11 @@ Five defects on the Rig session page chat window, all in this package:
 - A chunk carrying `_meta.error` renders as an error block, distinct from a
   bubble, with its text and an accessible label. A normal assistant chunk is
   unchanged.
+- At a 390px viewport the element fits its stage without horizontal scrolling,
+  the composer stays visible and reachable, the minimap either shrinks to a
+  narrow rail or hides below the phone breakpoint, and controls used on a phone
+  (prompt marks, the lock, toolbar buttons) are at least 44px on their short
+  side. A test covers the narrow-viewport layout.
 - `npm test` (vitest) and `npm run typecheck` pass in `packages/chat`.
 
 ## Implementation notes
@@ -272,6 +349,12 @@ Five defects on the Rig session page chat window, all in this package:
 - Live chunks: keep applying updates per chunk. Do not batch updates, and do not
   defer entries until `finish()`; the busy affordance for an empty running turn
   is a separate small element state, not a reason to hold text back.
+- Phone layout: the element fills a fixed-height stage, so use `100%` heights
+  and internal scrolling, not viewport units. Hide or shrink the minimap below
+  the phone breakpoint (a rail that keeps the lock reachable) rather than letting
+  it squeeze the transcript, and keep the composer pinned to the bottom of the
+  host. Check the breakpoints in `responsive.test.tsx` and reuse the existing
+  `--vk-breakpoint-*` tokens instead of hardcoding a width.
 - Backwards compatibility is not required per repo policy: change the entry
   union and its tests rather than adding a parallel path.
 
@@ -284,12 +367,15 @@ Five defects on the Rig session page chat window, all in this package:
   text with no prompt result; click and drag move the transcript; the lock
   scrolls on append and stops when unlocked; the error entry renders with its
   label.
+- `tests/responsive.test.tsx` (or a sibling): at a 390px viewport the element
+  renders without horizontal overflow, the composer is visible, and the minimap
+  is hidden or a rail.
 - `npm test` and `npm run typecheck` stay green.
 
 ## Out of scope
 
-- The runtime and the Rig session page: the runtime replays the transcript and
-  relays each streamed chunk correctly, and passes `sessionId`, `agent`, and
+- The runtime, the Rig session page, and its chrome: Rig replays the transcript
+  and relays each streamed chunk correctly, and passes `sessionId`, `agent`, and
   `baseUrl`.
 - Making the producer stream: if `opencode acp` or a model provider emits a
   thought as one block, that is theirs.
