@@ -32,7 +32,7 @@ use axum::{
     response::{IntoResponse, Response},
     Router,
 };
-use rig_runtime_core::acp::update_turn_id;
+use rig_runtime_core::acp::{update_turn_id, AcpUpdate};
 use rig_runtime_core::harness_runner::HarnessRunResult;
 use rig_runtime_core::session::{SessionRecord, SessionSpec};
 use rig_runtime_core::session_context::{read_session_context, redact_secrets};
@@ -370,17 +370,10 @@ fn build_agent(
                     return Err(agent_client_protocol::Error::invalid_params()
                         .data(format!("unknown session {id}")));
                 };
-                for update in registry.bridge().transcript(&id) {
-                    if let Ok(typed) =
-                        serde_json::from_value::<SessionUpdate>(update.update.clone())
-                    {
-                        let mut notification =
-                            SessionNotification::new(req.session_id.clone(), typed);
-                        if let Some(turn_id) = update_turn_id(&update.update) {
-                            notification = notification.meta(turn_meta(turn_id));
-                        }
-                        let _ = cx.send_notification(notification);
-                    }
+                for notification in
+                    transcript_notifications(&req.session_id, &registry.bridge().transcript(&id))
+                {
+                    let _ = cx.send_notification(notification);
                 }
                 // Push the session data tabs (Context/Files/Git/Diff) their
                 // initial state when the transcript attaches.
@@ -484,6 +477,30 @@ impl TurnRegistry {
     fn clear(&self, turn_id: &str) {
         self.inner.lock().expect("turn registry").remove(turn_id);
     }
+}
+
+/// Map stored transcript updates onto the `session/update` notifications a
+/// fresh `session/load` replays.
+///
+/// Stored order is kept, an update that will not parse as a `SessionUpdate` is
+/// skipped, and the stored `_meta.turnId` is merged onto the notification (the
+/// update itself already carries it, because `push_update` stamped it while the
+/// turn ran).
+fn transcript_notifications(
+    session_id: &SessionId,
+    updates: &[AcpUpdate],
+) -> Vec<SessionNotification> {
+    updates
+        .iter()
+        .filter_map(|update| {
+            let typed = serde_json::from_value::<SessionUpdate>(update.update.clone()).ok()?;
+            let mut notification = SessionNotification::new(session_id.clone(), typed);
+            if let Some(turn_id) = update_turn_id(&update.update) {
+                notification = notification.meta(turn_meta(turn_id));
+            }
+            Some(notification)
+        })
+        .collect()
 }
 
 fn turn_meta(turn_id: &str) -> Meta {
@@ -656,7 +673,163 @@ async fn run_prompt_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::JsonRpcMessage;
     use axum::http::header::HeaderValue;
+    use rig_runtime_core::acp::AcpBridge;
+    use rig_runtime_core::session::SessionWork;
+    use rig_runtime_core::session_logs::SessionLogStore;
+    use rig_runtime_core::session_turn::enqueue_session_turn;
+    use rig_runtime_core::store::SessionStore;
+
+    /// Run two prompts through the real turn machinery, the way the prompt
+    /// handler does, each one streaming its chunks as it produces them.
+    async fn run_two_prompts(bridge: &AcpBridge) {
+        let session = SessionRecord::new(
+            "s1".into(),
+            None,
+            "deepwriter".into(),
+            "nix".into(),
+            "t".into(),
+        );
+        for (turn_id, prompt) in [("t1", "first"), ("t2", "second")] {
+            let work = SessionWork {
+                prompt: Some(prompt.to_string()),
+                context: None,
+            };
+            enqueue_session_turn(
+                &session,
+                Some(&work),
+                bridge,
+                Some(turn_id),
+                move |on_update| async move {
+                    let thought = serde_json::json!({
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": format!("thinking {prompt}")},
+                    });
+                    let answer = serde_json::json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": format!("answer {prompt}")},
+                    });
+                    on_update(&thought);
+                    on_update(&answer);
+                    HarnessRunResult {
+                        code: 0,
+                        stop_reason: "end_turn".into(),
+                        output: format!("answer {prompt}"),
+                        updates: Some(vec![thought, answer]),
+                        streamed_updates: true,
+                        ..Default::default()
+                    }
+                },
+            )
+            .await;
+        }
+    }
+
+    /// The notifications as they ride the wire: method + params, no internals.
+    fn wire_frames(notifications: &[SessionNotification]) -> Vec<Value> {
+        notifications
+            .iter()
+            .map(|notification| {
+                let message = notification
+                    .to_untyped_message()
+                    .expect("a notification encodes as a JSON-RPC message");
+                serde_json::to_value(message).expect("the message encodes as JSON")
+            })
+            .collect()
+    }
+
+    fn replayed_frames(bridge: &AcpBridge) -> Vec<Value> {
+        wire_frames(&transcript_notifications(
+            &SessionId::from("s1"),
+            &bridge.transcript("s1"),
+        ))
+    }
+
+    fn frame_stream(frame: &Value) -> Option<&str> {
+        frame["params"]["update"]["sessionUpdate"].as_str()
+    }
+
+    fn frame_text(frame: &Value) -> Option<&str> {
+        frame["params"]["update"]["content"]["text"].as_str()
+    }
+
+    fn frame_update_turn(frame: &Value) -> Option<&str> {
+        frame["params"]["update"]["_meta"]["turnId"].as_str()
+    }
+
+    #[tokio::test]
+    async fn load_replays_one_user_chunk_per_prompt_in_order() {
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        run_two_prompts(&bridge).await;
+
+        let frames = replayed_frames(&bridge);
+        for frame in &frames {
+            assert_eq!(frame["method"].as_str(), Some("session/update"), "{frame}");
+            assert_eq!(frame["params"]["sessionId"].as_str(), Some("s1"), "{frame}");
+        }
+        let updates: Vec<(&str, &str)> = frames
+            .iter()
+            .map(|frame| {
+                (
+                    frame_stream(frame).expect("a session update kind"),
+                    frame_text(frame).expect("chunk text"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            vec![
+                ("user_message_chunk", "first"),
+                ("agent_thought_chunk", "thinking first"),
+                ("agent_message_chunk", "answer first"),
+                ("user_message_chunk", "second"),
+                ("agent_thought_chunk", "thinking second"),
+                ("agent_message_chunk", "answer second"),
+            ],
+            "{frames:?}"
+        );
+        // Every frame of a turn carries that turn's id, on the notification
+        // and on the update the element reads.
+        let turns: Vec<Option<&str>> = frames.iter().map(frame_update_turn).collect();
+        assert_eq!(
+            turns,
+            vec![
+                Some("t1"),
+                Some("t1"),
+                Some("t1"),
+                Some("t2"),
+                Some("t2"),
+                Some("t2")
+            ]
+        );
+        for frame in &frames {
+            assert_eq!(
+                frame["params"]["_meta"]["turnId"], frame["params"]["update"]["_meta"]["turnId"],
+                "{frame}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn load_replays_the_same_sequence_from_the_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SessionStore::open(dir.path()).expect("store");
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.set_store(store.clone());
+        run_two_prompts(&bridge).await;
+        let live = replayed_frames(&bridge);
+
+        // The recovery loop `SessionRegistry::new` runs, into a fresh bridge.
+        let restored = AcpBridge::new(SessionLogStore::new(1024));
+        for (session_id, at, update) in store.load_all_session_updates().expect("stored transcript")
+        {
+            restored.restore(&session_id, at, update);
+        }
+        let replayed = replayed_frames(&restored);
+        assert_eq!(replayed, live);
+        assert_eq!(replayed.len(), 6, "{replayed:?}");
+    }
 
     fn upgrade_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();

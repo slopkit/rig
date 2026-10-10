@@ -883,8 +883,8 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
       <p class="session-id">{name}</p>
       <p class="session-meta">
         <span id="session-status-chip" class="{chip}">{status}</span>
-        <span>id {id}</span>
-        <span>uptime {uptime}</span>
+        <span class="session-raw-id">id {id}</span>
+        <span class="session-uptime">uptime {uptime}</span>
         <span class="image-ref">{image_html}</span>
       </p>
       <div class="tabs" role="tablist">
@@ -1095,10 +1095,17 @@ a:hover { text-decoration: underline; }
 .chip-creating { border-color: color-mix(in srgb, #fbbf24 40%, var(--surface-border)); background: color-mix(in srgb, #fbbf24 10%, transparent); color: #fbbf24; }
 .empty { margin: 0; padding: 1.5rem 1.2rem; border-radius: 1rem; border: 1px dashed var(--surface-border); color: var(--text-muted); }
 .site-footer { margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid var(--surface-divider); color: var(--text-muted); font-size: 0.875rem; }
+@media (max-width: 767px) {
+  .page-shell { padding: 1.1rem 0.9rem 3rem; }
+  .catalog-aside { grid-column: 1 / -1; align-items: flex-start; }
+  .aside-actions { justify-content: flex-start; }
+  .logs-btn, .stop-btn, .start-btn { min-height: 2rem; display: inline-flex; align-items: center; justify-content: center; }
+}
 "##;
 
 const DETAIL_CSS: &str = r##"
-body.session-page { display: flex; flex-direction: column; height: 100vh; min-height: 100vh; overflow: hidden; background: var(--page-bg); }
+html { height: 100%; min-height: 0; }
+body.session-page { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; background: var(--page-bg); }
 .session-chrome { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem 0.85rem; padding: 0.4rem 1rem; border-bottom: 1px solid var(--surface-border); background: var(--surface); }
 .session-chrome vk-breadcrumb { min-width: 0; }
 .session-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem 0.75rem; min-width: 0; flex: 1; }
@@ -1122,6 +1129,13 @@ body.session-page { display: flex; flex-direction: column; height: 100vh; min-he
 .log-line-err { color: #fca5a5; }
 .stream-status { margin: 0; font-size: 0.75rem; color: var(--text-muted); white-space: nowrap; }
 .plain-transcript { font-size: 0.75rem; color: var(--text-muted); }
+@media (max-width: 640px) {
+  .session-chrome { padding: 0.3rem 0.6rem; gap: 0.3rem 0.6rem; }
+  .session-chrome vk-breadcrumb { display: none; }
+  .session-raw-id, .session-uptime, .session-meta .image-ref { display: none; }
+  .stream-status { white-space: normal; overflow-wrap: anywhere; }
+  .tab-btn, .process-chip { min-height: 2rem; display: inline-flex; align-items: center; }
+}
 "##;
 
 const START_AGENT_SCRIPT: &str = r##"
@@ -1410,5 +1424,178 @@ mod tests {
         assert!(head.contains(&format!("data-kit-base=\"{base}\"")));
         assert!(head.contains(&format!("\"@slopkit/\":\"{base}\"")));
         assert!(head.contains(&format!("globalThis.__SLOPKIT_UI_BASE__ = \"{base}\"")));
+    }
+
+    /// The declarations of one CSS rule, without the surrounding braces.
+    fn rule_body<'a>(css: &'a str, selector: &str) -> &'a str {
+        let Some(start) = css.find(selector) else {
+            panic!("no {selector} rule");
+        };
+        let rest = &css[start..];
+        let open = rest.find('{').expect("rule opens") + 1;
+        let close = rest[open..].find('}').expect("rule closes");
+        &rest[open..open + close]
+    }
+
+    /// The body of one `@media (query) { … }` block. The block's closing brace
+    /// sits on its own line, which is what makes the body sliceable.
+    fn media_block<'a>(css: &'a str, query: &str) -> &'a str {
+        let opener = format!("@media ({query}) {{");
+        let Some(start) = css.find(&opener) else {
+            panic!("no {opener} block");
+        };
+        let body = &css[start + opener.len()..];
+        let Some(end) = body.find("\n}") else {
+            panic!("unterminated {opener} block");
+        };
+        &body[..end]
+    }
+
+    fn session_detail_fixture() -> SessionDetailView {
+        SessionDetailView {
+            name: "review-mr-42".to_string(),
+            id: "0f5b2c1a-0000-4000-8000-abcdefabcdef".to_string(),
+            status: "idle".to_string(),
+            agent: "repo.slopkit.dev/deepwriter@latest".to_string(),
+            progress: None,
+            image_html: "repo.slopkit.dev/deepwriter@latest".to_string(),
+            uptime: "2m 3s".to_string(),
+            logs_ws_path: "/v1/sessions/0f5b2c1a-0000-4000-8000-abcdefabcdef/logs/ws".to_string(),
+        }
+    }
+
+    #[test]
+    fn session_page_height_is_viewport_true_with_a_fallback() {
+        let body = rule_body(DETAIL_CSS, "body.session-page {");
+        let vh = body.find("height: 100vh").expect("vh fallback");
+        let dvh = body.find("height: 100dvh").expect("dvh height");
+        assert!(vh < dvh, "the vh fallback must come first: {body}");
+        assert!(body.contains("min-height: 0"), "{body}");
+        assert!(body.contains("overflow: hidden"), "{body}");
+
+        let html = rule_body(DETAIL_CSS, "html {");
+        assert!(html.contains("min-height: 0"), "{html}");
+
+        // The base rule would leave the document taller than a phone's visible
+        // viewport, so the detail page's own `html` rule has to land after it.
+        let page = render_detail_page(&session_detail_fixture(), "valid");
+        let base = page
+            .find("html, body { margin: 0; min-height: 100vh; }")
+            .expect("base html/body rule");
+        let override_rule = page
+            .find("html { height: 100%; min-height: 0; }")
+            .expect("detail html rule");
+        assert!(
+            base < override_rule,
+            "the detail html rule must win on order"
+        );
+    }
+
+    #[test]
+    fn session_page_compact_chrome_below_the_phone_breakpoint() {
+        let block = media_block(DETAIL_CSS, "max-width: 640px");
+        assert!(
+            block.contains(".session-chrome { padding: 0.3rem 0.6rem; gap: 0.3rem 0.6rem; }"),
+            "{block}"
+        );
+        assert!(
+            block.contains(".session-chrome vk-breadcrumb { display: none; }"),
+            "{block}"
+        );
+        assert!(
+            block.contains(
+                ".session-raw-id, .session-uptime, .session-meta .image-ref { display: none; }"
+            ),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn session_page_status_wraps_and_controls_meet_touch_height() {
+        let block = media_block(DETAIL_CSS, "max-width: 640px");
+        assert!(
+            block.contains(".stream-status { white-space: normal; overflow-wrap: anywhere; }"),
+            "{block}"
+        );
+        assert!(
+            block.contains(
+                ".tab-btn, .process-chip { min-height: 2rem; display: inline-flex; align-items: center; }"
+            ),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn chat_pane_fills_the_stage() {
+        assert!(
+            DETAIL_CSS.contains(
+                ".session-stage > slopkit-chat.log-pane { min-height: 0; height: 100%; }"
+            ),
+            "the chat pane must fill the stage"
+        );
+    }
+
+    #[test]
+    fn catalog_aside_gets_its_own_row_below_the_tablet_breakpoint() {
+        let block = media_block(CSS, "max-width: 767px");
+        assert!(
+            block.contains(".page-shell { padding: 1.1rem 0.9rem 3rem; }"),
+            "{block}"
+        );
+        assert!(
+            block.contains(".catalog-aside { grid-column: 1 / -1; align-items: flex-start; }"),
+            "{block}"
+        );
+        assert!(
+            block.contains(".aside-actions { justify-content: flex-start; }"),
+            "{block}"
+        );
+        assert!(
+            CSS.contains(
+                "@media (min-width: 768px) { .catalog-row { grid-template-columns: auto 1fr auto; align-items: center; } }"
+            ),
+            "desktop keeps the three-column row"
+        );
+    }
+
+    #[test]
+    fn catalog_and_start_controls_meet_touch_height() {
+        let block = media_block(CSS, "max-width: 767px");
+        assert!(
+            block.contains(".logs-btn, .stop-btn, .start-btn { min-height: 2rem;"),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn served_session_page_has_the_compact_chrome_hooks() {
+        let page = render_detail_page(&session_detail_fixture(), "valid");
+        for needle in [
+            "<body class=\"session-page\">",
+            "<span id=\"session-status-chip\" class=\"chip\">idle</span>",
+            "<span class=\"session-raw-id\">id ",
+            "<span class=\"session-uptime\">uptime ",
+            "<span class=\"image-ref\">",
+            "<button type=\"button\" class=\"tab-btn\" role=\"tab\" data-tab=\"session\"",
+            "<button type=\"button\" class=\"tab-btn\" role=\"tab\" data-tab=\"process\"",
+            "class=\"plain-transcript\"",
+            "<slopkit-chat",
+            "<p class=\"stream-status\" id=\"stream-status\">Streaming live.</p>",
+            "height: 100dvh",
+        ] {
+            assert!(page.contains(needle), "the served page is missing {needle}");
+        }
+        // The raw id, uptime and image ref stay inside the status row whose
+        // rules hide them, so the compact block hits the right spans.
+        let meta_start = page.find("<p class=\"session-meta\">").expect("meta row");
+        let meta_end = meta_start + page[meta_start..].find("</p>").expect("meta row ends");
+        let meta = &page[meta_start..meta_end];
+        for needle in [
+            "class=\"session-raw-id\"",
+            "class=\"session-uptime\"",
+            "class=\"image-ref\"",
+        ] {
+            assert!(meta.contains(needle), "the status row is missing {needle}");
+        }
     }
 }
