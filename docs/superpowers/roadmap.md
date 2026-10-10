@@ -93,6 +93,7 @@ There is **no** stock kubelet “Firecracker module.” Integration options (pic
 - [ ] **Audit log** — append-only session/tool/access audit (roadmap; not v1).
 - [x] Webhook ingress as installable layers — see [`specs/2026-09-12-layer-triggers-design.md`](./specs/2026-09-12-layer-triggers-design.md).
 - [ ] **TTY ↔ web harness fallback** — if only web is up, TTY attach shows URL; if only TTY is up, web UI shows web shell.
+- [ ] **Writable session store follow-ups** — bwrap ≥ 0.11 capability check, overlay upper quota/GC, Attic promotion of upstream-signed paths, overlay for the `rig shell` PTY and trigger-handler probe. See [`specs/2026-10-08-writable-session-nix-store-design.md`](./specs/2026-10-08-writable-session-nix-store-design.md).
 
 ## Protocols & clients
 
