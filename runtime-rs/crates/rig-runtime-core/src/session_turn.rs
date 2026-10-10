@@ -118,9 +118,13 @@ mod tests {
                 if index == last && hold_ms > 0 {
                     std::thread::sleep(Duration::from_millis(hold_ms));
                 }
-                let size = format!("{:x}\r\n", update.len());
+                // `read_ndjson_work` splits on `\n` and keeps the unfinished
+                // tail, so a record only gets classified once the body ends it.
+                // Chunk framing strips its own CRLF, so the newline is ours.
+                let body = format!("{update}\n");
+                let size = format!("{:x}\r\n", body.len());
                 let _ = socket.write_all(size.as_bytes());
-                let _ = socket.write_all(update.as_bytes());
+                let _ = socket.write_all(body.as_bytes());
                 let _ = socket.write_all(b"\r\n");
                 let _ = socket.flush();
             }
@@ -165,7 +169,7 @@ mod tests {
             "t".into(),
         );
         let mut rx = bridge.subscribe("s-live");
-        let turn = {
+        let mut turn = {
             let bridge = bridge.clone();
             let session = session.clone();
             let url = format!("http://127.0.0.1:{port}/v1/prompt");
@@ -203,6 +207,9 @@ mod tests {
         // order the assertion, instead of a wall-clock total.
         let frame = tokio::time::timeout(Duration::from_secs(2), async {
             tokio::select! {
+                // Poll the frame first: with both branches ready the default
+                // random order would turn the assertion into a coin flip.
+                biased;
                 update = next_live_frame(&mut rx) => update,
                 result = &mut turn => {
                     panic!("the turn settled before the streamed frame arrived: {result:?}")
