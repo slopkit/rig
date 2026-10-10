@@ -1527,6 +1527,8 @@ mod tests {
 
     #[test]
     fn chat_pane_fills_the_stage() {
+        let stage = rule_body(DETAIL_CSS, ".session-stage {");
+        assert!(stage.contains("flex: 1; min-height: 0"), "{stage}");
         assert!(
             DETAIL_CSS.contains(
                 ".session-stage > slopkit-chat.log-pane { min-height: 0; height: 100%; }"

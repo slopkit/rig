@@ -130,6 +130,17 @@ mod tests {
         port
     }
 
+    /// The frame the stub work service streamed, skipping the turn's own user
+    /// chunk.
+    async fn next_live_frame(rx: &mut tokio::sync::broadcast::Receiver<Value>) -> Value {
+        loop {
+            let update = rx.recv().await.expect("a live frame");
+            if update["content"]["text"] == json!("live") {
+                return update;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn live_frame_reaches_the_subscriber_before_the_turn_settles() {
         let port = stub_ndjson_service(
@@ -188,12 +199,13 @@ mod tests {
         };
 
         // The user chunk is recorded first; wait for the frame the stub streamed
-        // while the settlement is still 500ms away.
+        // while the settlement is still 500ms away. Racing the two makes the
+        // order the assertion, instead of a wall-clock total.
         let frame = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let update = rx.recv().await.expect("a live frame");
-                if update["content"]["text"] == json!("live") {
-                    break update;
+            tokio::select! {
+                update = next_live_frame(&mut rx) => update,
+                result = &mut turn => {
+                    panic!("the turn settled before the streamed frame arrived: {result:?}")
                 }
             }
         })
