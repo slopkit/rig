@@ -110,6 +110,14 @@ Keep the rewrite until portable builds run on a non-Nix host (Ubuntu CI or conta
 - [ ] Remove `rewriteLinuxInterpreterToFhs` from `rig` and the analytics collector once CI proves the ELF already requests the FHS loader.
 - [ ] Keep the NixOS `install.sh` wrap; that host still has no `/lib64/ld-linux`.
 
+## Build & toolchain
+
+Rust has one compiler. `nightly-2026-10-08` builds `rig-cli/` and `runtime-rs/` from CI, the three `scripts/build-*.sh`, `devenv.nix`, and `layers/rust`. The date sits in `rust-toolchain.toml` and `rig-cli/rust-toolchain.toml`, and the `rust-toolchain-drift` job runs `scripts/check-rust-toolchain.sh`, which fails when the eight pins disagree, when a pin goes missing, or when a remote flake reference loses its rev. Pin rationale, protocol, and numbers: [`research/2026-10-09-rust-nightly-toolchain-pin.md`](./research/2026-10-09-rust-nightly-toolchain-pin.md).
+
+- [ ] **Decide nightly against stable.** The measurements argue for stable. The runtime regressed 46% on a cold release build, 53% warm, 176% on clippy, 109% compiling tests, and 35% on its musl cross build. The CLI won one row, 22% cold, and lost 56% warm and 65% on clippy. The musl CLI binary came out 0.4% larger (14,600,912 bytes against 14,543,432). No crate uses a nightly-only feature yet, so the pin buys a newer compiler and pays for it in CI time.
+- [ ] Re-run the protocol on a later nightly before moving either way. One date is not a trend: `bash scripts/measure-rust-toolchains.sh --toolchain nightly`, then `--summarize` against a stable run. A revert also widens the drift check, which matches a `nightly-<date>` token today and would have to compare version strings instead. The rev-pinned flakes and the job wiring stay as they are.
+- [ ] Record boot time for both toolchains. The cross rows carried no `hyperfine`, so `scripts/rig-cli-metrics.sh` printed nothing.
+
 ## Authoring UX
 
 - [ ] Thin TOML/YAML layer frontend that compiles to Nix modules.
