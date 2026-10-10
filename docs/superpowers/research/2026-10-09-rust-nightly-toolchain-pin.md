@@ -4,18 +4,22 @@
 release scripts, devenv and `layers/rust`. The date and the numbers it produced
 belong in the same change, so the measurement lives here too.
 
+Measured on 2026-10-09, same host and same job for both toolchains. Verdict:
+[back to stable](#verdict).
+
 ## The pin
 
 `nightly-2026-10-08`: rustc 1.101.0-nightly (1d81eb4ad 2026-10-07), cargo
-0.102.0-nightly (f3865b2a4 2026-09-29).
+1.101.0-nightly (f3865b2a4 2026-09-29). The dist manifest names the same cargo
+`0.102.0-nightly`; the `cargo -V` strings from the run are in the header table
+below.
 
 Nightly is a daily build, so "nightly" is not a version and the pin has to be a
 date. 2026-10-08 and 2026-10-09 are both fully published (rustc, cargo, clippy,
 rustfmt and rust-std for all four targets we cross-build). I pinned the previous
 day on purpose: a nightly that has had a day to land in mirrors is the one an
-hour-old `nix flake` resolution is least likely to miss. If 2026-10-09 measures
-green, move the date in the eight places below; the drift check is the only
-thing that has to agree.
+hour-old `nix flake` resolution is least likely to miss. Nothing in the numbers
+argues for moving to 2026-10-09; the verdict is on the whole idea, not the date.
 
 ## Where the compiler comes from
 
@@ -46,14 +50,16 @@ an input through every consumer workspace.
 ## Drift check
 
 `scripts/check-rust-toolchain.sh` reads the date from the eight places above and
-fails when they disagree, when a place loses its pin, or when a
-`builtins.getFlake` reference in a build script or the CI job has no rev. CI runs
-it as the `rust-toolchain-drift` job on every MR that touches build paths, before
+fails when they disagree, when a place loses its pin, when a `builtins.getFlake`
+reference is not one of the two pinned revs, when a guarded file stops carrying
+the rust-overlay rev, or when that rev was cut before the pinned date. CI runs it
+as the `rust-toolchain-drift` job on every MR that touches build paths, before
 anything compiles. It checks `.gitlab-ci.yml` for its own invocation, so removing
 the wiring fails the job too.
 
 Checked locally: the baseline passes, and a date edited out of line, a deleted
-pin and a de-pinned flake ref each fail with the offending file named.
+pin, a stale flake rev and a rev cut before the date each fail with the offending
+file named.
 
 ## Compile-time comparison
 
@@ -69,56 +75,115 @@ bash scripts/measure-rust-toolchains.sh --summarize /tmp/stable.tsv /tmp/nightly
 Both runs take the same rev-pinned flakes, so only the compiler differs between
 them. Per workspace the rows are a cold and a warm `cargo build --release`,
 `cargo clippy --all-targets -- -D warnings` and `cargo test --no-run` (the SPEC
-stops at the point tests start), `REPS` times each (default 3), and the summary
-prints the count, median, min and max. `--rows all` adds the three cross builds
-run through `scripts/build-*.sh` plus the binary size and boot numbers from
-`scripts/rig-cli-metrics.sh`. Cross rows only run for the nightly toolchain,
-because the scripts are pinned to it; the previous compiler's cross numbers come
-from the pre-change commit.
+stops at the point tests start), three runs each by default. Cold means an empty
+`CARGO_TARGET_DIR`, warm means a primed one whose workspace sources are touched
+before each run; `CARGO_HOME` stays warm in both.
 
-CI runs the same two commands as the manual `rust-toolchain-compare` job, so both
-toolchains are measured on one runner with one load. Play it from the MR and
-paste the result here.
+The run below also measured the three cross builds CI ships. Their rows are one
+cold run each, because a cross row is a toolchain download plus a full dependency
+build and three of those would have added about two hours for a spread the
+compiler does not drive. The previous toolchain's cross rows came from a worktree
+at the merge base, where `scripts/build-*.sh` still shipped `stable.latest`:
+
+```sh
+git worktree add --detach /tmp/pre-change "$(git merge-base HEAD origin/main)"
+bash scripts/measure-rust-toolchains.sh --cross-only --scripts-dir /tmp/pre-change --label current-stable
+```
+
+The temporary `rust-toolchain-compare` CI job that drove all of this was removed
+after the run. The script is the interface; anyone re-running it should put the
+job back for the duration.
 
 ### Results
 
-Not measured yet. The change was written in a sandbox with no rustc, no C
-compiler and no nix, so nothing could be compiled, formatted or timed there.
-Fill this in from `rust-toolchain-compare` (or the commands above on one
-machine), then say keep, move or go back to stable. On a project this size
-anything under about 20% is noise, and that is worth writing down rather than
-reporting as a win.
+One job, one runner, both toolchains back to back, 4 h 20 min of runner time.
+Seconds, medians with the spread in brackets; three runs per host row, one per
+cross row.
 
-| Row | current stable | nightly-2026-10-08 |
+Host: `agentix`, Linux 6.18.53 (NixOS), x86_64, 8 CPUs. Runner
+`Nix Runner (agentix, instance)`, tags `nix`, `k8s`.
+
+| Toolchain | `rustc -V` | `cargo -V` |
 |---|---|---|
-| build rig-cli release cold | | |
-| build rig-cli release warm | | |
-| build runtime-rs release cold | | |
-| build runtime-rs release warm | | |
-| clippy rig-cli | | |
-| clippy runtime-rs | | |
-| test rig-cli | | |
-| test runtime-rs | | |
-| cross rig-cli musl x86_64 | n/a, scripts pinned to nightly | |
-| cross runtime musl x86_64 | n/a | |
-| cross rig-cli darwin arm64 | n/a | |
+| current stable | `1.99.0 (b940084d7 2026-09-28)` | `1.99.0 (5f94df478 2026-08-27)` |
+| nightly-2026-10-08 | `1.101.0-nightly (1d81eb4ad 2026-10-07)` | `1.101.0-nightly (f3865b2a4 2026-09-29)` |
 
-Also worth recording: `Cargo.lock` changes, the `rig-linux-x64` size, and the
-boot numbers from `scripts/rig-cli-metrics.sh`. A nightly that builds faster and
-ships a larger or slower binary is not a win, and with `opt-level = "z"` plus
-thin LTO the size is the number most likely to move.
+| Row | current stable | nightly-2026-10-08 | change |
+|---|---|---|---|
+| build rig-cli release cold | 397.02 [251.87, 533.61] | 308.32 [288.04, 341.86] | -22% |
+| build rig-cli release warm | 66.96 [66.84, 73.55] | 104.45 [99.14, 117.32] | +56% |
+| clippy rig-cli | 4.70 [4.52, 5.41] | 7.77 [7.68, 9.14] | +65% |
+| test rig-cli | 17.96 [15.24, 18.42] | 17.50 [16.54, 17.69] | -3%, noise |
+| build runtime-rs release cold | 646.20 [475.09, 662.17] | 942.60 [703.93, 1022.87] | +46% |
+| build runtime-rs release warm | 83.36 [67.82, 94.52] | 127.45 [109.97, 138.17] | +53% |
+| clippy runtime-rs | 9.97 [9.43, 10.10] | 27.52 [25.94, 27.54] | +176% |
+| test runtime-rs | 36.36 [33.82, 39.88] | 76.02 [68.38, 91.96] | +109% |
+| cross rig-cli musl x86_64 | 642.42 | 415.87 | -35% |
+| cross runtime musl x86_64 | 691.73 | 930.50 | +35% |
+| cross rig-cli darwin arm64 | 425.91 | 420.83 | -1%, noise |
 
-Host: to be stated with the runner tag and both toolchain versions, from the
-stderr header the script prints. Do not compare a laptop against a shared runner.
+The CLI is mixed and the runtime is not: every runtime row regressed well past
+the 20% noise floor, and the runtime is the workspace CI rebuilds and ships most
+often. The one clear nightly win is the CLI's cold release build, and the musl
+cross build of the same binary. The cold rows also have the widest spread on both
+toolchains, so read the medians, not the extremes.
 
-Verdict: pending.
+Binary, the `rig-linux-x64` musl CLI from the same runs: 14,543,432 bytes on
+stable, 14,600,912 on the nightly, 57,480 bytes larger (+0.4%). With
+`opt-level = "z"` and thin LTO that is the number most likely to move, and it
+moved in the wrong direction.
+
+`Cargo.lock`: the pinned cargo rewrote neither lockfile. `git status --porcelain
+-- '*/Cargo.lock'` and `git diff --stat` printed nothing after the run.
+
+Boot numbers: not measured. `scripts/rig-cli-metrics.sh` ran inside the cross
+rows, whose shells carry `gcc` and no `hyperfine`, so it reported "hyperfine not
+found" twice. To fill that in, build the musl CLI and run it from a shell that
+has hyperfine:
+
+```sh
+bash scripts/build-rig-musl.sh x86_64-unknown-linux-musl dist/measure/rig-linux-x64
+nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#hyperfine \
+  -c bash scripts/rig-cli-metrics.sh dist/measure/rig-linux-x64
+```
+
+## Verdict
+
+Back to stable, unless the project wants nightly for a reason the numbers cannot
+see.
+
+The pin itself is worth keeping: one date, one drift check, one rev per flake,
+and a half-pinned tree now fails CI instead of surprising someone in a release
+build. What the numbers do not support is this nightly's compile time. The
+runtime regresses 46% cold, 53% warm, 109% on test compilation and 176% on
+clippy, and its musl cross build is 35% slower. The CLI wins one row (-22% cold,
+-35% on the musl cross) and loses warm builds (+56%) and clippy (+65%). Four
+runtime rows against one CLI row, plus a 0.4% larger binary, is not a trade worth
+making for a compiler we do not otherwise need.
+
+Two caveats. The nightlies are development compilers and the cycle moves daily,
+so this is one date, not a trend; 2026-10-09 or a later date may behave
+differently, and re-running the protocol on one is cheap now. And the cross rows
+have one run each, so their spread is unmeasured.
+
+If the decision is to go back to stable, the follow-up is small but not zero: the
+drift check matches a `nightly-<date>` token, so a stable pin (a version string
+in the toolchain file, `stable.latest` in the Nix paths) means widening the check
+to compare version strings. The pinned flakes and the job wiring stay as they
+are.
 
 ## What is verified and what is not
 
-Verified: the drift check (baseline and three tamper cases), `bash -n` on every
-script, the summarizer, and the argument handling of the measurement script.
+Verified on the runner: the numbers above, and the `test` job green with the
+pinned nightly on both manifests. That job printed `rustc 1.101.0-nightly
+(1d81eb4ad 2026-10-07)`, `clippy 0.1.101 (1d81eb4ad9)` and `rustfmt
+1.11.0-nightly`, ran `cargo clippy --all-targets -- -D warnings` and `cargo fmt
+--check` clean, and passed both test suites, so nightly rustfmt wanted no reflow
+and the newer clippy wanted no allowances.
 
-Not verified here, first checked by the `test` job: clippy under `-D warnings`,
-`cargo fmt --check` against nightly rustfmt, and both test suites with the new
-compiler. If nightly rustfmt wants to reflow anything, the `test` job prints the
-diff, and that reformat belongs in this MR.
+Verified locally: the drift check (baseline plus four tamper cases), `bash -n` on
+every script and on the CI job's shell blocks, the summarizer, and the argument
+handling of the measurement script.
+
+Not measured: boot time, and the spread of the cross rows. Both are noted above
+with the command or the reason.
