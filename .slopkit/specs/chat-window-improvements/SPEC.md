@@ -2,14 +2,16 @@
 
 Status: draft (kit::spec). Scope: the four chat-window complaints from the MR
 brief, split by owner. This repo owns the transcript the chat replays on reload
-and the error marker it can render. The element's own UI (minimap, scroll lock,
-bubbles) is `slopkit/ui` work and a companion change there.
+and the error signal on the frames it emits. The element's own UI (minimap,
+scroll lock, bubbles, replay rendering) is a companion epic in `slopkit/ui`,
+drafted at the end of this file.
 
 ## Problem
 
 Four complaints about the session page chat window:
 
-1. user messages do not show up after reload
+1. user messages do not show up after reload — every prompt is gone, not only
+   the last one
 2. the minimap should work as a scrollbar — clicking it scrolls the window
 3. the window should scroll to the bottom on each new message, with a small
    lock/unlock button at the bottom of the minimap
@@ -25,54 +27,72 @@ hands it data:
   and `chat.connect(acpChat({ url: "/v1/acp", sessionId }).source)`.
 - The element and its stylesheet come from `SLOPKIT_UI_BASE` (default
   `https://ui.slopkit.dev/`). The runtime points at that host; it does not serve
-  or bundle those files. The minimap, the scroll container, and the bubbles are
-  inside the element's shadow DOM, so no change here can touch them.
+  or bundle those files. The minimap, the scroll container, the bubbles and the
+  rendering of replayed history all sit inside the element's shadow DOM, so no
+  change here can reach them.
 
-Two things do cross the boundary, and those are ours.
+Two signals cross the boundary, and those are ours.
 
 **Reload history.** The element loads history with ACP `session/load`, which
 replays `AcpBridge::transcript` (`acp_transport.rs`). `begin_session_turn` records
 the prompt as `user_message_chunk` before the harness runs
 (`rig-runtime-core/src/session_turn.rs`), persistence is
 `append_session_update`, and boot recovery restores history from the store
-(`sessions.rs`). A prompt missing after reload therefore means either that record
-and replay is incomplete, or the element drops replayed `user_message_chunk` on
-the floor.
+(`sessions.rs`). Inspection says the record and the replay are complete, which
+points at the element dropping replayed `user_message_chunk`; that has not been
+proven against a live reload. Every prompt missing, rather than a race on the
+last one, is consistent with the element rendering only agent chunks during
+replay.
 
 **Error marking.** A failed turn already produces a chunk with `_meta.error`
 (`ERROR_META_KEY` in `rig-runtime-core/src/acp.rs`), and the element sees that on
 the ACP stream. The rig-owned log frames do not carry it:
 `session_part_from_acp` maps an error chunk to an ordinary `Assistant` part, and
-`LogFrame` has no error field. Anything rendering log frames — the plain
-transcript, the Session-stream WebSocket — shows a failure as a normal reply,
-which is exactly complaint 4 for those surfaces.
-
-Complaints 2 and 3 are pure element behaviour. Complaint 4 has an element half
-(how an error is drawn) and a runtime half (whether the error survives into the
-frames the other surfaces render).
+`LogFrame` has no error field, so a surface that renders log frames cannot tell a
+failure from a normal reply. Which surfaces read log frames, rather than the ACP
+stream, is part of the research below.
 
 ## Solution
 
-Cover the runtime half with tests that pin the contract, and fix what they show.
+Settle where the reload loss happens, pin the runtime contract with tests, and
+make the error signal usable on every surface the runtime emits.
 
-- **Reload replay.** One `user_message_chunk` per prompt, in insertion order,
-  each before the assistant chunks of its own turn and carrying that turn's
-  `_meta.turnId`. The same sequence after a runtime restart, replayed from the
-  SQLite store. If a prompt is missing in the record or the replay, fix it here;
-  do not add a second replay path, because `session/load` is the contract.
-- **Error flag on the log path.** `SessionPart` and `LogFrame` gain an error
-  flag, set from the same `_meta.error` key the ACP chunk uses, so every frame
-  the runtime emits can be told apart from a normal reply. The ACP chunk shape
-  stays as it is: the element already reads `_meta.error`.
+- **Reload.** Reproduce a reload against a live runtime and capture what
+  `session/load` actually sends for a session with several prompts. If the
+  replay drops or reorders user chunks, fix it here. If it is complete, the fix
+  belongs to the element and this repo's deliverable is the regression tests
+  that pin the contract plus the captured evidence.
+- **Errors.** Keep `_meta.error` as the marker the ACP stream carries. Decide
+  from the research whether anything consuming log frames needs the same signal,
+  and add it only where a consumer exists.
+- Do not add a second replay path. `session/load` is the contract.
 
 ## Delivery shape
 
 - Size: tiny
 - Shape: single-task — one `kit::task` MR
-- Rationale: two fields and the tests that pin them, in one crate tree. The
-  four complaints share one feature (what the chat window can know), so they are
-  spec'd together; the element work ships separately in `slopkit/ui` and is not
-  a task here.
+- Rationale: a diagnosis against a live runtime, one field if a log-frame
+  consumer needs it, and the tests that pin the replay. The element work is a
+  separate epic in `slopkit/ui`, drafted below and not a task here.
+
+## Companion epic (draft for `slopkit/ui`)
+
+This repo's tooling can only open MRs in this project, so the epic below must be
+filed in `slopkit/ui` by hand (or by running the same scaffolding there). Paste
+target: title "Chat window interactions", body on the four element-side items.
+
+- **Minimap as a scrollbar.** Clicking the minimap scrolls the chat to that
+  position; dragging follows the pointer. The minimap reflects the viewport
+  position.
+- **Autoscroll with a lock.** New messages scroll the chat to the bottom while
+  the lock is engaged, and the lock button sits at the bottom of the minimap.
+  Disengaging it leaves the viewport where the reader put it. The lock survives
+  in the element's own state; the page passes it nothing new.
+- **Replayed user prompts render.** History replayed by ACP `session/load`
+  renders user messages in order, matching a live turn. Every prompt was missing
+  after reload on the session page.
+- **Errors are not bubbles.** A chunk marked `_meta.error` renders as an error
+  block, visually distinct from a chat bubble, with the failure text readable.
 
 ## User stories
 
@@ -84,74 +104,72 @@ Cover the runtime half with tests that pin the contract, and fix what they show.
 
 ## Acceptance
 
-- Two prompts on one session replay, on a fresh `session/load`, as one
-  `user_message_chunk` per prompt in order, each preceding the assistant chunks
-  of its own turn, with the turn's `_meta.turnId`. Restarting the runtime (new
-  bridge, history restored from the store) produces the same sequence.
-- A failed turn produces one error-marked chunk on the ACP stream and a log
-  frame with the error flag, live and on replay. A normal assistant chunk
-  carries neither.
+- Driving a live runtime, a session with two prompts replays on a fresh
+  `session/load` as one `user_message_chunk` per prompt in order, each before the
+  assistant chunks of its own turn and carrying that turn's `_meta.turnId`.
+  Restarting the runtime (new bridge, history restored from the store) produces
+  the same sequence. This is a test, not a manual check.
+- The MR records the verdict on the browser-side loss, with the captured
+  `session/load` payload and the element's rendering as evidence, and the fix
+  lands in the owning repo.
+- A failed turn produces one error-marked chunk on the ACP stream and, if a
+  log-frame consumer needs it, an error flag on its frame. A normal assistant
+  chunk carries neither. The test names the consumer that reads the flag.
 - `cargo test --manifest-path runtime-rs/Cargo.toml`, `cargo clippy`, and
   `cargo fmt --check` pass, page tests included.
 
 ## Implementation notes
 
-- `SessionPart` (`rig-runtime-core/src/session_part.rs`) gains `error: bool`,
-  skipped when false; `LogFrame` (`session_logs.rs`) gains
-  `error: Option<bool>`, skipped when absent. `session_part_from_acp` reads
-  `_meta.error` (the ACP update's reserved key, not a new field). Frames already
-  serialise whole on `/v1/sessions/:id/logs/ws`, so the field needs no protocol
-  work beyond the struct.
+- Replay assertions hang off the existing stamping path: `stamp_turn` merges
+  into `_meta` rather than replacing it, so an existing `_meta.error` survives,
+  and both live and replayed updates carry the same `turnId`.
+- If a log-frame consumer needs the error signal: `SessionPart`
+  (`rig-runtime-core/src/session_part.rs`) gains `error: bool`, skipped when
+  false; `LogFrame` (`session_logs.rs`) gains `error: Option<bool>`, skipped when
+  absent; `session_part_from_acp` reads `_meta.error`. Frames already serialise
+  whole on `/v1/sessions/:id/logs/ws`, so the field needs no protocol work beyond
+  the structs.
 - Do not add a `SessionPartKind::Error`. An error chunk is still assistant text;
   the flag is what separates it from a bubble.
 - The Process tab, its four category chips, and process frames stay as they are.
-  The Session stream and the plain transcript are the log-frame consumers.
 - `web.rs` keeps loading the element from `SLOPKIT_UI_BASE` and keeps the page
   shell unchanged. No shadow-DOM piercing, no rig-side CSS for the minimap, no
-  lock state in the page: those belong to the element.
-- The turn stamping path is load-bearing for the reload assertions:
-  `stamp_turn` merges into `_meta` rather than replacing it, so an existing
-  `_meta.error` survives.
+  lock state in the page.
+- Read the debug runtime from this checkout to reproduce the reload
+  (`rig runtime` against the built runtime), and use a session with at least two
+  prompts so an ordering bug cannot hide behind a single turn.
 
 ## Testing
 
 Test the recorded and replayed sequence, not internal helpers.
 
-- `rig-runtime-core`: enqueue two turns on one session and assert the transcript
-  order and per-turn ids; restore a fresh bridge from a store written by the same
-  turns and assert the same sequence.
-- `rig-runtime`: over `/v1/acp`, `session/prompt` then a second connection's
-  `session/load`, assert the client sees user-then-assistant notifications.
-- `session_part_from_acp` and log frames: an `_meta.error` chunk yields a part
-  and frame with the flag set; a plain `agent_message_chunk` does not.
-- Existing `web.rs` page tests stay green; no new page markup is required.
+- `rig-runtime`: over `/v1/acp`, `session/prompt` twice, then a second
+  connection's `session/load`, and assert the client sees user-then-assistant
+  notifications per turn, in order.
+- `rig-runtime-core`: restore a fresh bridge from a store written by those turns
+  and assert the same sequence, which is the restart case.
+- If the error flag is added: an `_meta.error` chunk yields a part and frame with
+  the flag set; a plain `agent_message_chunk` does not.
+- Existing `web.rs` page tests stay green; no page markup changes.
 
 ## Out of scope
 
-- The minimap-as-scrollbar, click-to-scroll, autoscroll on new messages, the
-  lock/unlock button, and the bubble-versus-error styling. That is
-  `<slopkit-chat>` in `slopkit/ui`, served from `ui.slopkit.dev`.
+- The minimap, click-to-scroll, autoscroll, the lock/unlock button, and the
+  bubble-versus-error styling. That is `<slopkit-chat>` in `slopkit/ui`.
 - Any runtime-side styling hook or attribute for the element beyond what it
   already receives (`sessionId`, `agent`, `baseUrl`, the ACP connection).
 - The Process tab, attach/shell, triggers, and the plain transcript's own
-  renderer beyond the error flag it now receives.
+  renderer.
 - A hand-edited runtime version bump: the default-branch `set-version` job owns
   it.
 
 ## Open questions
 
-1. Ownership split. Complaints 2 and 3 are element-only and complaint 4 is
-   mostly element rendering. Confirm this MR still carries the runtime half
-   (reload replay plus the error flag), with the element work filed in
-   `slopkit/ui`. If the element source is coming into this repo instead, the
-   size changes to large and this draft is rewritten.
-2. Reload cause. Record and replay look complete on inspection, so the loss is
-   probably in the element's rendering of replayed `user_message_chunk`. Is a
-   regression test here still wanted as the contract pin, or should item 1 move
-   wholly to `slopkit/ui`?
-3. Which session showed the missing user message? An id or name lets the stored
-   transcript be checked before any code changes. Does it lose every prompt or
-   only the last one?
-4. Errors. Is `_meta.error` enough for the element to mark a failure, or does it
-   need a status word from the runtime (for example a `stopReason` on the
-   prompt response) to label the error?
+1. Who reads Session log frames today? If nothing outside the plain transcript
+   does, the error flag is a contract-only field and the task should say so
+   rather than guess a consumer. The element reads `_meta.error` on the ACP
+   stream, so the epic above needs no change here.
+2. Is the element's chat fed only by the ACP stream, or does it also render
+   Session log frames for the same conversation? That answer decides whether the
+   error signal needs one form or two, and the runtime half should not ship a
+   duplicate marker nobody reads.
