@@ -345,11 +345,15 @@ mod tests {
             LayerInfo {
                 name: "base".into(),
                 description: "Base layer".into(),
+                compose: Vec::new(),
+                publish: true,
                 path: "/ws/layers/base".into(),
             },
             LayerInfo {
                 name: "shell".into(),
                 description: "Shell".into(),
+                compose: vec!["base".into()],
+                publish: true,
                 path: "/ws/layers/shell".into(),
             },
         ];
@@ -364,6 +368,7 @@ mod tests {
         let agents = vec![AgentInfo {
             name: "deepwriter".into(),
             compose: vec!["base".into(), "opencode".into()],
+            publish: true,
             path: "/ws/agents/deepwriter".into(),
         }];
         assert_eq!(

@@ -476,7 +476,9 @@ publish-images:
   # compiles the CLI from source in this job.
   needs:
     - build-linux-x64
-  # Chromium layer root is a ~1h Nix build; the rest of --all follows.
+  # A layer or agent with `publish = false` is left out of `--all`, together
+  # with everything that composes it, so this job never builds Chromium (an
+  # hour-long source build that needs more disk than the runner has).
   timeout: 4h
   script:
     - |

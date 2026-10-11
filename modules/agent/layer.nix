@@ -15,6 +15,20 @@
       description = "Canonical published image (host/name:tag), if any.";
     };
 
+    publish = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Include this layer in catalog-wide publishing (`rig publish --all`).
+        Set false for a layer the pipeline's machines cannot build. `--all`
+        then leaves the layer out and leaves out every agent that composes it,
+        because an agent root merges its layers' packages and would build this
+        one anyway. A layer that composes it still publishes: a layer root
+        carries only its own packages. `rig publish <ref>` still works by name
+        for any of them.
+      '';
+    };
+
     contextEnv = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };

@@ -16,6 +16,11 @@ use crate::nix::eval::eval_catalog;
 pub struct LayerInfo {
     pub name: String,
     pub description: String,
+    /// Layers this one composes, by catalog name.
+    pub compose: Vec<String>,
+    /// `agent.layers.<name>.publish`: false keeps the layer out of
+    /// catalog-wide publishing.
+    pub publish: bool,
     pub path: PathBuf,
 }
 
@@ -24,6 +29,8 @@ pub struct LayerInfo {
 pub struct AgentInfo {
     pub name: String,
     pub compose: Vec<String>,
+    /// `agent.publish`: false keeps the agent out of catalog-wide publishing.
+    pub publish: bool,
     pub path: PathBuf,
 }
 
@@ -37,6 +44,8 @@ pub fn list_layers(root: &Path) -> Result<Vec<LayerInfo>, RigError> {
             path: root.join("layers").join(&name),
             name,
             description: layer.description,
+            compose: layer.compose,
+            publish: layer.publish,
         })
         .collect();
     layers.sort_by(|a, b| a.name.cmp(&b.name));
@@ -53,6 +62,7 @@ pub fn list_agents(root: &Path) -> Result<Vec<AgentInfo>, RigError> {
             path: root.join("agents").join(&name),
             name,
             compose: agent.compose,
+            publish: agent.publish,
         })
         .collect();
     agents.sort_by(|a, b| a.name.cmp(&b.name));

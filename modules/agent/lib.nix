@@ -112,7 +112,7 @@ let
 
   exportLayer = layerDirs: n: l: {
     name = n;
-    inherit (l) description image contextEnv;
+    inherit (l) description image contextEnv publish;
     compose = map layerName l.compose;
     packages = map toString l.packages;
     inherit (l) lifecycle;
@@ -434,6 +434,7 @@ rec {
         name = cfg.name;
         description = cfg.description;
         avatar = cfg.avatar;
+        publish = cfg.publish;
         inherit lifecycle;
         inherit composeDeclared compose;
         layers = generatedLayers;

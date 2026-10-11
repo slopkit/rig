@@ -78,7 +78,14 @@ layers, no devenv `profiles`. Agent toolchains live in session roots
 **S3 image repos:** `rig publish s3://bucket[/prefix]/{agents|layers}/name@tag` or
 `rig push repo.slopkit.dev/<name>:latest` (optional path; otherwise cwd is searched for
 agent/layer config) uploads a **Nix binary cache** at `$repo/cache/` plus business
-cards and a repo home page. HTTPS image refs **are** the card URLs
+cards and a repo home page. `rig publish --all <repo>` covers the whole catalog,
+minus a layer or agent that sets `publish = false`, and minus every agent that
+composes such a layer, because an agent root merges its layers' packages and
+would build the opted-out one anyway. A layer root carries only that layer's own
+packages, so a layer built on an opted-out layer still publishes. The `chromium`
+layer opts out: it builds from source for about an hour and needs more disk than
+the CI runner has, so it is published by name from a machine that can hold the
+build. HTTPS image refs **are** the card URLs
 (`https://host/agents/<name>@<tag>`). Cards, `card.json`, and avatars live under
 that `@` key — there is no `/name/tag/` path. `s3://…/agents/name@tag` stays the
 S3 identity; its public website URL is the same `@` object. `card.json` has

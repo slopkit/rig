@@ -33,6 +33,16 @@
             test "${toString (builtins.length workspace.rig.layers.git.packages)}" -gt 0
             touch "$out"
           '';
+          # `rig publish --all` skips the chromium layer (an hour-long source
+          # build that needs more disk than the CI runner has) and the agents
+          # that compose it. The flag has to survive the catalog export, hence
+          # this check.
+          bundled-layer-publish-opt-out = pkgs.runCommand "rig-bundled-layer-publish-opt-out" { } ''
+            test "${toString catalog.layers.chromium.publish}" = 0
+            test "${toString catalog.layers.base.publish}" = 1
+            test "${toString catalog.agents.deepwriter.publish}" = 1
+            touch "$out"
+          '';
           bundled-layer-root = pkgs.runCommand "rig-bundled-layer-root" {
             root = workspace.packages.${system}.layers-shell-root;
           } ''
