@@ -143,7 +143,7 @@ pub struct Models {
 }
 
 /// Catalog metadata for one layer (the `.#rig.catalog.layers.<name>` shape).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LayerMeta {
     pub name: String,
@@ -167,6 +167,41 @@ pub struct LayerMeta {
     pub triggers: BTreeMap<String, Trigger>,
     /// `agent.layers.<name>.triggerProvider`, when the layer declares one.
     pub trigger_provider: Option<TriggerProvider>,
+    /// `agent.layers.<name>.publish`: false keeps the layer out of
+    /// `rig publish --all`, and takes every agent that composes it with it.
+    #[serde(default = "default_true")]
+    pub publish: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+// Not derived: `publish` defaults to true, so a catalog written before the
+// field existed still publishes.
+impl Default for LayerMeta {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            image: None,
+            dir: String::new(),
+            depends: Vec::new(),
+            compose: Vec::new(),
+            skills: Vec::new(),
+            mcp: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            sandbox: Sandbox::default(),
+            files: Vec::new(),
+            hooks: Vec::new(),
+            packages: Vec::new(),
+            scripts: BTreeMap::new(),
+            models: Models::default(),
+            triggers: BTreeMap::new(),
+            trigger_provider: None,
+            publish: true,
+        }
+    }
 }
 
 impl LayerMeta {
@@ -180,7 +215,7 @@ impl LayerMeta {
 }
 
 /// Catalog metadata for one agent (the `.#rig.catalog.agents.<name>` shape).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AgentMeta {
     pub name: String,
@@ -191,6 +226,27 @@ pub struct AgentMeta {
     pub skills: Vec<Skill>,
     pub harnesses: Vec<String>,
     pub layers: BTreeMap<String, LayerMeta>,
+    /// `agent.publish`: false keeps the agent out of `rig publish --all`.
+    #[serde(default = "default_true")]
+    pub publish: bool,
+}
+
+// Not derived: `publish` defaults to true, so a catalog written before the
+// field existed still publishes.
+impl Default for AgentMeta {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
+            avatar: None,
+            compose_declared: Vec::new(),
+            compose: Vec::new(),
+            skills: Vec::new(),
+            harnesses: Vec::new(),
+            layers: BTreeMap::new(),
+            publish: true,
+        }
+    }
 }
 
 /// The workspace catalog: layers and agents by name.

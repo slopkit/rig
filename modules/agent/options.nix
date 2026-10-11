@@ -29,6 +29,17 @@ in
       description = "Ordered layer modules composing this agent.";
     };
 
+    publish = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Include this agent in catalog-wide publishing (`rig publish --all`).
+        Set false for an agent the pipeline's machines cannot build, usually
+        because it composes a layer that set `agent.layers.<name>.publish =
+        false`. `rig publish <agent>@<tag>` still publishes it by name.
+      '';
+    };
+
     dir = lib.mkOption {
       type = lib.types.str;
       default = ".agent";

@@ -33,7 +33,7 @@ use crate::registry::card_build::{
     AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
-use crate::registry::catalog::{list_agents, list_layers};
+use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
 use crate::registry::pull::{
     flake_metadata, parse_layer_ref, write_flake_ref, FlakeRefRecord, KitConfig,
 };
@@ -1868,26 +1868,34 @@ fn publish_image_with_client(
 
 /// Publish every catalog layer then agent, writing every requested tag and
 /// treating the first as the primary ref.
+///
+/// Entries that opt out of catalog-wide publishing are skipped, and so is every
+/// agent that composes one: an agent root merges its composed layers' packages,
+/// so publishing such an agent would build the opted-out layer anyway.
+/// `rig publish <ref>` by name still works for any of them.
 pub fn publish_all(
     root: &Path,
     repo: &str,
     tags: &[String],
     opts: PublishOpts,
 ) -> Result<Vec<PublishResult>, RigError> {
-    let layers: Vec<String> = list_layers(root)?
-        .into_iter()
-        .map(|layer| layer.name)
-        .collect();
-    let agents: Vec<String> = list_agents(root)?
-        .into_iter()
-        .map(|agent| agent.name)
-        .collect();
+    let layers = list_layers(root)?;
+    let agents = list_agents(root)?;
+    let selection = bulk_publish_selection(&layers, &agents);
+    for skipped in &selection.skipped {
+        log(&format!(
+            "skip {} {}: {}",
+            skipped.kind.as_str(),
+            skipped.name,
+            skipped.reason
+        ));
+    }
     let publish_tags = normalize_publish_tags(tags);
     let primary = publish_tags
         .first()
         .cloned()
         .unwrap_or_else(|| "latest".to_string());
-    let images = catalog_publish_images(repo, &layers, &agents, &primary);
+    let images = catalog_publish_images(repo, &selection.layers, &selection.agents, &primary);
     let mut results = Vec::new();
     for image in images {
         results.push(publish_image(
@@ -1900,6 +1908,94 @@ pub fn publish_all(
         )?);
     }
     Ok(results)
+}
+
+/// What a catalog-wide publish covers, and what it left out.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BulkPublishSelection {
+    /// Layer names to publish, in catalog order.
+    pub layers: Vec<String>,
+    /// Agent names to publish, in catalog order.
+    pub agents: Vec<String>,
+    /// Entries left out, in catalog order (layers first).
+    pub skipped: Vec<BulkPublishSkip>,
+}
+
+/// One catalog entry left out of a catalog-wide publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkPublishSkip {
+    pub kind: ImageKind,
+    pub name: String,
+    pub reason: String,
+}
+
+/// Which catalog entries `rig publish --all` covers.
+///
+/// A layer with `publish = false` is skipped, as is every agent whose compose
+/// reaches it. A layer that composes an opted-out layer still publishes: its
+/// root carries only its own `packages` (`modules/agent/session-root.nix`),
+/// while an agent root merges the composed layers' packages, which is why the
+/// agents follow the layer out.
+pub fn bulk_publish_selection(layers: &[LayerInfo], agents: &[AgentInfo]) -> BulkPublishSelection {
+    let mut selection = BulkPublishSelection::default();
+    let mut skipped_layers: Vec<String> = Vec::new();
+    for layer in layers {
+        if layer.publish {
+            selection.layers.push(layer.name.clone());
+        } else {
+            skipped_layers.push(layer.name.clone());
+            selection.skipped.push(BulkPublishSkip {
+                kind: ImageKind::Layer,
+                name: layer.name.clone(),
+                reason: "publish = false".to_string(),
+            });
+        }
+    }
+    for agent in agents {
+        let inherited: Vec<String> = agent
+            .compose
+            .iter()
+            .filter(|dep| pulls_skipped_layer(dep.as_str(), layers, &skipped_layers))
+            .cloned()
+            .collect();
+        if !agent.publish {
+            selection.skipped.push(BulkPublishSkip {
+                kind: ImageKind::Agent,
+                name: agent.name.clone(),
+                reason: "publish = false".to_string(),
+            });
+        } else if !inherited.is_empty() {
+            selection.skipped.push(BulkPublishSkip {
+                kind: ImageKind::Agent,
+                name: agent.name.clone(),
+                reason: format!("composes {}", inherited.join(", ")),
+            });
+        } else {
+            selection.agents.push(agent.name.clone());
+        }
+    }
+    selection
+}
+
+/// Whether composing `name` pulls a skipped layer's packages into the root
+/// being published: true when `name` is skipped, or composes one directly or
+/// through another layer.
+fn pulls_skipped_layer(name: &str, layers: &[LayerInfo], skipped: &[String]) -> bool {
+    let mut pending = vec![name];
+    let mut seen: Vec<&str> = Vec::new();
+    while let Some(current) = pending.pop() {
+        if skipped.iter().any(|skip| skip.as_str() == current) {
+            return true;
+        }
+        if seen.contains(&current) {
+            continue;
+        }
+        seen.push(current);
+        if let Some(layer) = layers.iter().find(|layer| layer.name == current) {
+            pending.extend(layer.compose.iter().map(String::as_str));
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2110,6 +2206,111 @@ mod tests {
     use crate::core::card::{CardSystemClosure, RepoCatalogEntry};
     use crate::nix::eval::{Trigger, TriggerProvider};
     use crate::registry::pull::{RegistryDecl, RegistryLayers};
+
+    fn layer(name: &str, compose: &[&str], publish: bool) -> LayerInfo {
+        LayerInfo {
+            name: name.to_string(),
+            description: String::new(),
+            compose: compose.iter().map(|dep| dep.to_string()).collect(),
+            publish,
+            path: std::path::PathBuf::from(format!("layers/{name}")),
+        }
+    }
+
+    fn agent(name: &str, compose: &[&str], publish: bool) -> AgentInfo {
+        AgentInfo {
+            name: name.to_string(),
+            compose: compose.iter().map(|dep| dep.to_string()).collect(),
+            publish,
+            path: std::path::PathBuf::from(format!("agents/{name}")),
+        }
+    }
+
+    fn skipped_names(selection: &BulkPublishSelection) -> Vec<String> {
+        selection
+            .skipped
+            .iter()
+            .map(|skip| format!("{}:{}", skip.kind.as_str(), skip.name))
+            .collect()
+    }
+
+    #[test]
+    fn bulk_publish_covers_everything_by_default() {
+        let layers = vec![layer("base", &[], true), layer("git", &["base"], true)];
+        let agents = vec![agent("devops", &["base", "git"], true)];
+        let selection = bulk_publish_selection(&layers, &agents);
+        assert_eq!(selection.layers, vec!["base", "git"]);
+        assert_eq!(selection.agents, vec!["devops"]);
+        assert!(selection.skipped.is_empty());
+    }
+
+    #[test]
+    fn bulk_publish_leaves_out_an_opted_out_layer_and_the_agents_that_need_it() {
+        let layers = vec![
+            layer("agent-browser", &["chromium"], true),
+            layer("base", &[], true),
+            layer("chromium", &[], false),
+            layer("on-browser", &["agent-browser"], true),
+        ];
+        let agents = vec![
+            agent("deepwriter", &["base"], true),
+            agent("wito", &["base", "agent-browser", "chromium"], true),
+        ];
+        let selection = bulk_publish_selection(&layers, &agents);
+        // A layer root carries only that layer's own packages, so a layer that
+        // composes the opted-out one still publishes.
+        assert_eq!(
+            selection.layers,
+            vec!["agent-browser", "base", "on-browser"]
+        );
+        assert_eq!(selection.agents, vec!["deepwriter"]);
+        assert_eq!(
+            skipped_names(&selection),
+            vec!["layer:chromium", "agent:wito"]
+        );
+        let reasons: Vec<&str> = selection
+            .skipped
+            .iter()
+            .map(|skip| skip.reason.as_str())
+            .collect();
+        assert_eq!(
+            reasons,
+            vec!["publish = false", "composes agent-browser, chromium"]
+        );
+    }
+
+    #[test]
+    fn bulk_publish_follows_a_layer_chain_to_the_agent() {
+        // The agent's resolved compose list may name only the intermediate
+        // layer; the walk still finds the opted-out one behind it.
+        let layers = vec![
+            layer("base", &[], true),
+            layer("browser", &["chromium"], true),
+            layer("chromium", &[], false),
+        ];
+        let agents = vec![agent("wito", &["base", "browser"], true)];
+        let selection = bulk_publish_selection(&layers, &agents);
+        assert_eq!(selection.layers, vec!["base", "browser"]);
+        assert!(selection.agents.is_empty());
+        assert_eq!(
+            skipped_names(&selection),
+            vec!["layer:chromium", "agent:wito"]
+        );
+        assert_eq!(selection.skipped[1].reason, "composes browser");
+    }
+
+    #[test]
+    fn bulk_publish_honours_an_opted_out_agent() {
+        let layers = vec![layer("base", &[], true)];
+        let agents = vec![
+            agent("quiet", &["base"], false),
+            agent("loud", &["base"], true),
+        ];
+        let selection = bulk_publish_selection(&layers, &agents);
+        assert_eq!(selection.layers, vec!["base"]);
+        assert_eq!(selection.agents, vec!["loud"]);
+        assert_eq!(skipped_names(&selection), vec!["agent:quiet"]);
+    }
 
     #[test]
     fn cache_metadata_is_always_overwritten() {
