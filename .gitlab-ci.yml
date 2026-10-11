@@ -471,7 +471,6 @@ publish-npm:
 publish-images:
   tags:
     - nix
-    - discworld
   stage: package
   # Reuse the portable release CLI from build-linux-x64; publishing never
   # compiles the CLI from source in this job.
