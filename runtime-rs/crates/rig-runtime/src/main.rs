@@ -1418,7 +1418,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("operator"), "the catalog row is on the page");
         assert!(html.contains("pulls on first start"));
-        assert!(html.contains("not-pulled"));
+        // The catalog row's hint is what the combobox renders as list text.
+        assert!(html.contains("@latest · pulls on first start"));
     }
 
     /// A repository the runtime cannot reach must not take the page down.

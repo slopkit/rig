@@ -159,11 +159,14 @@ async fn summary(
         })
         .collect();
     let views: Vec<SessionSummaryView> = sessions.iter().map(summary_view).collect();
+    // Awaited, not `block_on`: this handler already runs on a tokio worker, and
+    // driving a second runtime from inside one panics the request.
     let catalog_agents = state
         .catalog
-        .refresh(state.repositories.as_slice(), |repo, err| {
+        .refresh_async(state.repositories.as_slice(), |repo, err| {
             runtime_log(format!("catalog fetch failed for {repo}: {}", err.message));
-        });
+        })
+        .await;
     let agents = list_start_agent_options(&state.data_dir, &catalog_agents);
     Html(render_summary_page(
         &views,
@@ -672,19 +675,8 @@ fn render_summary_page(
         start_form = start_form(token_state, agents),
         archived_link = archived_link,
         settings = settings_panel(token_state),
-        scripts = page_scripts(&start_agent_script(&agent_classes(agents))),
+        scripts = page_scripts(&start_agent_script()),
     )
-}
-
-/// The DOM state of each option row, in the same order as the options the form
-/// embeds: `pulled` when the image is already local, `not-pulled` when starting
-/// it will pull first. The script reads this before the options scroll into
-/// view, then writes it onto the rows the combobox renders.
-fn agent_classes(agents: &[StartAgentOption]) -> Vec<String> {
-    agents
-        .iter()
-        .map(|agent| agent_row_class(agent).to_string())
-        .collect()
 }
 
 fn session_row(session: &SessionSummaryView) -> String {
@@ -798,11 +790,6 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
         .collect();
     let agent_options_json =
         serde_json::to_string(&agent_options).unwrap_or_else(|_| "[]".to_string());
-    let pulled_class: Vec<&str> = agents
-        .iter()
-        .map(|agent| if agent.pulled { "pulled" } else { "not-pulled" })
-        .collect();
-    let pulled_json = serde_json::to_string(&pulled_class).unwrap_or_else(|_| "[]".to_string());
     let face = match agents.first() {
         Some(first) => format!(
             "src=\"{}\" initials=\"{}\"",
@@ -821,7 +808,6 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
             <input type="hidden" id="start-agent" name="agent" required{disabled} />
             <vk-combobox
               id="start-agent-combo"
-              class="agent-combo"
               placeholder="Filter or paste an image"
               options='{options}'
               {disabled_trim}
@@ -836,7 +822,6 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
             </div>
           </div>
           <script type="application/json" id="start-agent-options">{agent_options}</script>
-          <script type="application/json" id="start-agent-pulled">{pulled_json}</script>
         </div>
         <label for="start-prompt">Prompt
           <textarea id="start-prompt" name="prompt" rows="3" placeholder="Optional first message"{disabled}></textarea>
@@ -848,28 +833,19 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
         disabled_trim = disabled.trim(),
         options = esc(&options_json),
         agent_options = agent_options_json.replace('<', "\\u003c"),
-        pulled_json = pulled_json.replace('<', "\\u003c"),
         face = face,
     )
 }
 
 /// The hint a combobox row shows: the tag, plus the pull marker when starting
-/// this option will fetch the image first.
+/// this option will fetch the image first. This is the list surface of the
+/// "will pull on start" marker — the combobox renders `hint` as its row text, so
+/// the marker needs no reach into the element's shadow root.
 fn agent_hint(agent: &StartAgentOption) -> String {
     if agent.pulled {
         format!("@{}", agent.tag)
     } else {
         format!("@{} · pulls on first start", agent.tag)
-    }
-}
-
-/// Class of an option row: `pulled` gets a row that is ready now, `not-pulled`
-/// one the runtime fetches on start.
-fn agent_row_class(agent: &StartAgentOption) -> &'static str {
-    if agent.pulled {
-        "pulled"
-    } else {
-        "not-pulled"
     }
 }
 
@@ -1044,13 +1020,12 @@ fn chat_script(view: &SessionDetailView, valid: bool) -> String {
         .replace("__VALID__", valid)
 }
 
-fn start_agent_script(classes: &[String]) -> String {
-    let classes_json = serde_json::to_string(classes).unwrap_or_else(|_| "[]".to_string());
-    format!(
-        "    const agentRowClasses = JSON.parse('{}');\n{}",
-        classes_json.replace('\\', "\\\\").replace('\'', "\\'"),
-        START_AGENT_SCRIPT
-    )
+/// The picker script. The "will pull on first start" marker reaches the user on
+/// two surfaces, both inside this form rather than inside the combobox's shadow
+/// root: the option `hint` the combobox renders as list text, and the face note
+/// the `paintAgent` path fills for the selected row.
+fn start_agent_script() -> String {
+    START_AGENT_SCRIPT.to_string()
 }
 
 fn process_script(view: &SessionDetailView, valid: bool) -> String {
@@ -1160,8 +1135,6 @@ a:hover { text-decoration: underline; }
 .agent-picker-name { font-size: 0.95rem; font-weight: 650; color: var(--text); letter-spacing: -0.02em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-picker-note { font-size: 0.72rem; color: var(--text-muted); }
 .agent-picker-note[hidden] { display: none; }
-.agent-combo [role="option"].not-pulled, .agent-combo li.not-pulled { opacity: 0.85; }
-.agent-combo [role="option"].not-pulled::after, .agent-combo li.not-pulled::after { content: " · pulls on first start"; color: var(--text-muted); font-size: 0.72rem; }
 .start-btn { appearance: none; font: inherit; font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--rig-primary) 35%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 10%, transparent); color: var(--rig-primary); cursor: pointer; align-self: end; }
 .start-btn:disabled { cursor: not-allowed; opacity: 0.4; }
 .token-status { margin: 0 0 0.75rem; font-size: 0.9rem; color: var(--text-muted); }
@@ -1227,20 +1200,6 @@ const START_AGENT_SCRIPT: &str = r##"
     const agentTag = document.getElementById("start-agent-tag");
     const agentOptions = JSON.parse(document.getElementById("start-agent-options")?.textContent || "[]");
     const agentNote = document.getElementById("start-agent-note");
-    // Row state comes from the server: a catalog-only agent is pulled on the
-    // first start. The rows themselves are rendered by the combobox, so the
-    // class goes on whatever option nodes exist rather than into its internals.
-    function markAgentRows() {
-      const nodes = agentCombo?.querySelectorAll("[role=option], li, [data-value]") || [];
-      nodes.forEach((node, index) => {
-        const state = agentRowClasses[index] || "pulled";
-        node.classList.toggle("not-pulled", state === "not-pulled");
-        node.classList.toggle("pulled", state !== "not-pulled");
-        node.setAttribute("data-pulled", state === "not-pulled" ? "false" : "true");
-      });
-    }
-    markAgentRows();
-    new MutationObserver(markAgentRows).observe(agentCombo || document.body, { childList: true, subtree: true });
     function parseAgentRef(image) {
       try {
         const path = new URL(image).pathname.split("/").pop() || image;
@@ -1774,14 +1733,23 @@ mod tests {
             start_agent_fixture("operator", "latest", false),
         ];
         let page = render_summary_page(&[], "valid", &agents, false);
-        // The face badge and the row classes are the two halves of the marker.
+        // The marker reaches the user on two surfaces, both in this form:
+        // the option hint the combobox renders as list text, and the face note
+        // for the selected row. Neither reaches into the combobox's shadow root.
+        let options = embedded_options(&page);
+        assert_eq!(options[0]["hint"], "@latest");
+        assert_eq!(options[1]["hint"], "@latest · pulls on first start");
+
+        let rows = embedded_agent_options(&page);
+        assert_eq!(rows[0]["pulled"], true);
+        assert_eq!(rows[1]["pulled"], false);
+
         assert!(page.contains("id=\"start-agent-note\""));
-        assert!(page.contains("\"pulls on first start\""));
-        assert!(page.contains("<script type=\"application/json\" id=\"start-agent-pulled\">"));
-        let marker = "<script type=\"application/json\" id=\"start-agent-pulled\">";
-        let start = page.find(marker).expect("pulled classes script") + marker.len();
-        let end = start + page[start..].find("</script>").expect("script ends");
-        assert_eq!(page[start..end], "[\"pulled\",\"not-pulled\"]");
+        assert!(page.contains("agentNote.textContent = pending ? \"pulls on first start\" : \"\""));
+        // Nothing claims a DOM class the page never applies: the combobox's
+        // options live behind a shadow root, so a light-DOM query finds none.
+        assert!(!page.contains("not-pulled"));
+        assert!(!page.contains("agentRowClasses"));
     }
 
     #[test]

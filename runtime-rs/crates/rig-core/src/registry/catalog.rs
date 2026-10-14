@@ -78,6 +78,10 @@ pub fn empty_catalog(repo: &str) -> RepoCatalog {
 
 /// Fetch `<repo>/catalog.json` anonymously. A 404 or an empty body is an empty
 /// catalog, not an error: the caller's local list then stands alone.
+///
+/// Sync entry point for callers that own a thread (`rig-cli`). An async caller
+/// must use [`load_catalog_async`] instead: this one drives the shared runtime
+/// with `block_on`, which panics inside a tokio runtime.
 pub fn load_catalog(repo: &str) -> Result<RepoCatalog, RigError> {
     match load_public_catalog_text(repo)? {
         Some(raw) => parse_catalog(repo, &raw),
@@ -95,6 +99,20 @@ pub fn load_public_catalog_text(repo: &str) -> Result<Option<String>, RigError> 
         crate::core::async_rt::block_on(fetch_public_text(&client, &url))?
             .filter(|raw| !raw.is_empty()),
     )
+}
+
+/// Async [`load_catalog`] for callers already on a tokio worker (the runtime's
+/// HTTP handlers). Awaits the request instead of driving a second runtime.
+pub async fn load_catalog_async(repo: &str) -> Result<RepoCatalog, RigError> {
+    let url = catalog_url(repo);
+    let client = crate::core::http::redirecting_client(Duration::from_secs(30))?;
+    match fetch_public_text(&client, &url)
+        .await?
+        .filter(|raw| !raw.is_empty())
+    {
+        Some(raw) => parse_catalog(repo, &raw),
+        None => Ok(empty_catalog(repo)),
+    }
 }
 
 /// Agent entries of a catalog, in catalog order. Layers are never listed: the
@@ -139,10 +157,35 @@ impl CatalogCache {
         self.ttl
     }
 
+    /// The cached agent list for `repo` when the entry is still inside the TTL.
+    /// Never holds the lock past this call.
+    fn fresh_agents(&self, repo: &str, now: Instant) -> Option<Vec<RepoCatalogEntry>> {
+        let entries = self.entries.lock().expect("catalog cache");
+        entries.get(repo).and_then(|entry| {
+            (now.saturating_duration_since(entry.fetched_at) < self.ttl)
+                .then(|| entry.agents.clone())
+        })
+    }
+
+    /// Record a repo's agents (an empty list for a failure) at `now`.
+    fn store_agents(&self, repo: &str, now: Instant, agents: &[RepoCatalogEntry]) {
+        self.entries.lock().expect("catalog cache").insert(
+            repo.to_string(),
+            CacheEntry {
+                fetched_at: now,
+                agents: agents.to_vec(),
+            },
+        );
+    }
+
     /// Agents from every repository, reusing entries younger than the TTL.
     /// `now` is the caller's clock, so a test advances the window without
     /// sleeping. A repo that fails to fetch contributes an empty list (and one
     /// `on_error` line per window); the returned list is never partial-failing.
+    ///
+    /// Sync entry point: it drives the fetch with `block_on`, so an async caller
+    /// (the runtime's HTTP handlers) must use [`Self::refresh_at_async`], which
+    /// would otherwise panic with "Cannot start a runtime from within a runtime".
     pub fn refresh_at(
         &self,
         repos: &[String],
@@ -150,17 +193,8 @@ impl CatalogCache {
         mut on_error: impl FnMut(&str, &RigError),
     ) -> Vec<RepoCatalogEntry> {
         let mut out = Vec::new();
-        // The lock is never held across a fetch: two concurrent page loads can
-        // duplicate one request, which is cheaper than serializing them.
         for repo in repos {
-            let cached = {
-                let entries = self.entries.lock().expect("catalog cache");
-                entries.get(repo).and_then(|entry| {
-                    (now.saturating_duration_since(entry.fetched_at) < self.ttl)
-                        .then(|| entry.agents.clone())
-                })
-            };
-            if let Some(agents) = cached {
+            if let Some(agents) = self.fresh_agents(repo, now) {
                 out.extend(agents);
                 continue;
             }
@@ -171,13 +205,34 @@ impl CatalogCache {
                     Vec::new()
                 }
             };
-            self.entries.lock().expect("catalog cache").insert(
-                repo.clone(),
-                CacheEntry {
-                    fetched_at: now,
-                    agents: agents.clone(),
-                },
-            );
+            self.store_agents(repo, now, &agents);
+            out.extend(agents);
+        }
+        out
+    }
+
+    /// Async [`Self::refresh_at`]: awaits each fetch instead of driving a second
+    /// runtime. Used by axum handlers, which already run on a tokio worker.
+    pub async fn refresh_at_async(
+        &self,
+        repos: &[String],
+        now: Instant,
+        mut on_error: impl FnMut(&str, &RigError),
+    ) -> Vec<RepoCatalogEntry> {
+        let mut out = Vec::new();
+        for repo in repos {
+            if let Some(agents) = self.fresh_agents(repo, now) {
+                out.extend(agents);
+                continue;
+            }
+            let agents = match load_catalog_async(repo).await {
+                Ok(catalog) => agent_entries(&catalog),
+                Err(err) => {
+                    on_error(repo, &err);
+                    Vec::new()
+                }
+            };
+            self.store_agents(repo, now, &agents);
             out.extend(agents);
         }
         out
@@ -190,6 +245,15 @@ impl CatalogCache {
         on_error: impl FnMut(&str, &RigError),
     ) -> Vec<RepoCatalogEntry> {
         self.refresh_at(repos, Instant::now(), on_error)
+    }
+
+    /// [`Self::refresh_at_async`] on the wall clock.
+    pub async fn refresh_async(
+        &self,
+        repos: &[String],
+        on_error: impl FnMut(&str, &RigError),
+    ) -> Vec<RepoCatalogEntry> {
+        self.refresh_at_async(repos, Instant::now(), on_error).await
     }
 }
 
@@ -348,5 +412,81 @@ mod tests {
             |_: &str, _: &RigError| {},
         );
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    // --- the async path the runtime handlers use ---
+    //
+    // `#[tokio::test]` runs these on a tokio worker, which is the whole point:
+    // if the async refresh ever reached for `block_on`, tokio would panic with
+    // "Cannot start a runtime from within a runtime" and these fail rather than
+    // the production homepage.
+
+    #[tokio::test]
+    async fn the_async_load_parses_a_repository() {
+        let (url, _hits) = stub_server("200 OK", catalog_json(&[("operator", "latest")]));
+        let catalog = load_catalog_async(&url).await.unwrap();
+        let agents = agent_entries(&catalog);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].name, "operator");
+    }
+
+    #[tokio::test]
+    async fn the_async_load_treats_a_404_as_empty() {
+        let (url, _hits) = stub_server("404 Not Found", "nope".to_string());
+        let catalog = load_catalog_async(&url).await.unwrap();
+        assert!(catalog.agents.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_async_refresh_honours_the_ttl_like_the_sync_one() {
+        let (url, hits) = stub_server("200 OK", catalog_json(&[("a", "latest")]));
+        let cache = CatalogCache::new(Duration::from_secs(300));
+        let repos = vec![url];
+        let start = Instant::now();
+        for offset in [0u64, 10, 120] {
+            let agents = cache
+                .refresh_at_async(
+                    &repos,
+                    start + Duration::from_secs(offset),
+                    |_: &str, _: &RigError| {},
+                )
+                .await;
+            assert_eq!(agents.len(), 1);
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "one request inside the window"
+        );
+        let agents = cache
+            .refresh_at_async(
+                &repos,
+                start + Duration::from_secs(301),
+                |_: &str, _: &RigError| {},
+            )
+            .await;
+        assert_eq!(agents.len(), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "refetch past the TTL");
+    }
+
+    #[tokio::test]
+    async fn the_async_refresh_reports_a_failure_without_failing_the_page() {
+        let (url, hits) = stub_server("500 Internal Server Error", "boom".to_string());
+        let cache = CatalogCache::new(Duration::from_secs(300));
+        let repos = vec![url];
+        let mut lines: Vec<String> = Vec::new();
+        let agents = cache
+            .refresh_at_async(&repos, Instant::now(), |repo, err| {
+                lines.push(format!("{repo}: {}", err.message));
+            })
+            .await;
+        assert!(agents.is_empty(), "a dead repo contributes no rows");
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("500"));
+        // The failure is cached, so a second load inside the window does not retry.
+        let _ = cache
+            .refresh_at_async(&repos, Instant::now(), |_: &str, _: &RigError| {})
+            .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }
