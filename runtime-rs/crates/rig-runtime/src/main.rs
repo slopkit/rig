@@ -32,6 +32,9 @@ pub(crate) struct AppState {
     pub(crate) token: Arc<String>,
     pub(crate) registry: Arc<SessionRegistry>,
     pub(crate) session_tokens: Arc<rig_runtime_core::web::SessionTokenStore>,
+    /// One shared, short-TTL catalog cache: the Start session form lists what
+    /// the configured repositories publish without fetching per page load.
+    pub(crate) catalog: Arc<rig_core::registry::catalog::CatalogCache>,
     pub(crate) default_agent: Option<String>,
     pub(crate) data_dir: PathBuf,
     pub(crate) transcript_dist: Option<PathBuf>,
@@ -101,6 +104,7 @@ async fn main() {
         token: Arc::new(config.token.clone()),
         registry,
         session_tokens: Arc::new(rig_runtime_core::web::SessionTokenStore::default()),
+        catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         default_agent: std::env::var("RIG_DEFAULT_AGENT").ok(),
         data_dir: config.data_dir.clone(),
         transcript_dist,
@@ -953,6 +957,7 @@ mod tests {
             token: Arc::new("global-token".to_string()),
             registry,
             session_tokens: Arc::new(rig_runtime_core::web::SessionTokenStore::default()),
+            catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
             default_agent: None,
             data_dir: dir.to_path_buf(),
             transcript_dist: None,
@@ -1349,5 +1354,125 @@ mod tests {
         assert!(!minted.has_scope("acp"));
         // The requested hour is within the cap.
         assert!(minted.expires_at > chrono::Utc::now().timestamp_millis() + 3_000_000);
+    }
+
+    async fn call_raw(state: AppState, request: Request<Body>) -> (StatusCode, String) {
+        let response = router(state).oneshot(request).await.expect("router");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn form_request(uri: &str, body: &str, token: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, "");
+        if let Some(token) = token {
+            builder = builder.header(
+                header::COOKIE,
+                format!("{}={token}", rig_runtime_core::web::TOKEN_COOKIE),
+            );
+        }
+        builder
+            .body(Body::from(body.to_string()))
+            .expect("form request")
+    }
+
+    /// The page lists what the configured repositories publish alongside the
+    /// local images, and the marker is on the catalog-only row.
+    #[tokio::test]
+    async fn the_homepage_lists_catalog_only_agents() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator@latest","avatarUrl":""}],"layers":[]}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub repo");
+        let port = listener.local_addr().expect("stub address").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { return };
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            format!("repositories = [\"http://127.0.0.1:{port}\"]\n"),
+        )
+        .unwrap();
+        std::env::set_var("RIG_USER_CONFIG", &config);
+        let state = test_state(dir.path());
+        let (status, html) = call_raw(state, get("/", None)).await;
+        std::env::remove_var("RIG_USER_CONFIG");
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("operator"), "the catalog row is on the page");
+        assert!(html.contains("pulls on first start"));
+        assert!(html.contains("not-pulled"));
+    }
+
+    /// A repository the runtime cannot reach must not take the page down.
+    #[tokio::test]
+    async fn an_unreachable_repository_still_serves_the_homepage() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        // Port 1 has nothing listening on it in the test container.
+        std::fs::write(&config, "repositories = [\"http://127.0.0.1:1\"]\n").unwrap();
+        std::env::set_var("RIG_USER_CONFIG", &config);
+        let state = test_state(dir.path());
+        let (status, html) = call_raw(state, get("/", None)).await;
+        std::env::remove_var("RIG_USER_CONFIG");
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Start a session"));
+    }
+
+    /// The picker stays free-text: a ref in no catalog is still accepted and
+    /// creates a session, which then settles as `failed` because nothing serves
+    /// it — the point is that it is submitted, not rejected.
+    #[tokio::test]
+    async fn a_pasted_ref_outside_every_catalog_still_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call_raw(
+            state.clone(),
+            form_request(
+                "/sessions",
+                "agent=https%3A%2F%2Fnowhere.invalid%2Fagents%2Fghost%40latest&prompt=",
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let created = state
+            .registry
+            .list()
+            .expect("list")
+            .into_iter()
+            .find(|record| record.agent.contains("ghost@latest"))
+            .expect("the pasted ref was accepted");
+        assert_eq!(created.agent, "https://nowhere.invalid/agents/ghost@latest");
+    }
+
+    /// An unauthenticated form post is still refused.
+    #[tokio::test]
+    async fn the_start_form_requires_the_token_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call_raw(
+            state,
+            form_request("/sessions", "agent=ghost%40latest&prompt=", None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

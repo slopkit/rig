@@ -1550,4 +1550,75 @@ mod tests {
         set_live_status(&store, "s1", SessionStatus::Running);
         assert_eq!(status(&store), SessionStatus::Stopped);
     }
+
+    /// One HTTP server on a std thread answering every request with `status` and
+    /// `body`. Returns its base URL.
+    fn stub_repo(status: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub repo");
+        let port = listener.local_addr().expect("stub address").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { return };
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// A catalog-only agent whose repository has no `card.json` must settle as
+    /// `failed` with the pull error, not hang in `creating` and not panic.
+    #[tokio::test]
+    async fn a_create_against_a_404_repository_settles_as_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = stub_repo("404 Not Found", "nope");
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, format!("repositories = [\"{repo}\"]\n")).unwrap();
+        // `load_user_repositories` reads the process env; set it for the resolve
+        // call the create makes and restore it afterwards.
+        std::env::set_var("RIG_USER_CONFIG", &cfg);
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 1,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        let mut spec = SessionSpec {
+            id: "1a1a1a1a-0000-4000-8000-000000000000".to_string(),
+            name: Some("stub-repo-failure".to_string()),
+            agent: format!("{repo}/agents/ghost@latest"),
+            backend: "nix".to_string(),
+            work: None,
+            workdir: None,
+            env: Default::default(),
+        };
+        registry.begin_create(&mut spec).unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            registry.run_create(spec.clone()),
+        )
+        .await;
+        std::env::remove_var("RIG_USER_CONFIG");
+        let settled = result.expect("a failed pull must settle, not hang");
+        assert_eq!(settled.status, SessionStatus::Failed);
+        let error = settled.error.expect("the pull error is recorded");
+        assert!(
+            error.contains("could not pull"),
+            "error should be the pull error, got: {error}"
+        );
+        let persisted = registry.get(&spec.id).unwrap().expect("persisted");
+        assert_eq!(persisted.status, SessionStatus::Failed);
+        assert!(persisted.error.is_some());
+    }
 }
