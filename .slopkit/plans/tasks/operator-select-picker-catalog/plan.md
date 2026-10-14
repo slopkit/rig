@@ -105,6 +105,23 @@ So the steps below name real symbols, not guesses:
 - A pasted ref that is in no catalog still creates a session.
 - `bun run test:nix` and the runtime test suite pass; no `VERSION` hand-bump (the default-branch pipeline does it).
 
+### Coverage notes (what is not tested, and why)
+
+So nobody reads more into a green run than it earns:
+
+- **The successful pull is covered up to the point nix is needed.**
+  `a_catalog_ref_create_realizes_and_records_the_image` (in `backends/nix.rs`) serves a card for
+  `operator@latest` from a stub repository, pre-realizes its store path so `copy_from_cache`
+  skips `nix copy`, and asserts `resolve_image_outputs` resolves the root and writes the row to
+  `images` that the picker reads back. What it cannot cover is the `nix copy` itself and "session
+  starts normally" — those need a real published image, bwrap and MCP processes, none of which
+  exist in this container. The pull mechanics are pre-existing and unchanged by this task.
+- **Everything below was verified without compiling.** The dev container has no C compiler, so
+  `ring` and bundled `libsqlite3-sys` cannot link: `cargo test`, `cargo clippy` and
+  `bun run test:nix` have not run for this branch. Formatting is pinned-nightly `rustfmt`, and
+  each file passes a standalone `rustc --emit=metadata` syntax check. CI's `test` job is the
+  first real compile.
+
 ## Done when
 
 - Every Acceptance bullet holds, with a test naming the behavior (table below).
