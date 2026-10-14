@@ -225,8 +225,11 @@ pub struct S3CatalogFetch<'a> {
 
 impl CatalogFetch for S3CatalogFetch<'_> {
     fn fetch_public(&self, repo: &str) -> Result<Option<String>, RigError> {
-        // The one anonymous-HTTPS fetch both loaders use: `rig-core` owns the
+        // The anonymous-HTTPS leg both loaders share: `rig-core` owns the
         // request and the parse, `rig-cli` adds the authenticated S3 fallback.
+        // Return the call directly: wrapping it in `Ok(..?)` re-wraps a value
+        // that is already this exact `Result`, which clippy rejects as
+        // `needless_question_mark` under `-D warnings`.
         rig_core::registry::catalog::load_public_catalog_text(repo)
     }
 
