@@ -374,11 +374,10 @@ pub struct StartAgentOption {
     /// True when a row in the local `images` table backs this option; false when
     /// only a repository catalog offers it, so starting it pulls first.
     pub pulled: bool,
-}
-
-/// Pulled agents from the shared `images` table, latest first.
-pub fn list_start_agents(data_dir: &Path) -> Vec<StartAgentOption> {
-    list_start_agent_options(data_dir, &[])
+    /// True when `avatar_src` came from an artifact card (local or catalog)
+    /// rather than the derived `/avatars/<name>.svg` placeholder. A cached row
+    /// then never gives up a real avatar to a catalog placeholder.
+    pub avatar_from_card: bool,
 }
 
 /// `(name, tag, image, pulled_at, avatar_url, description)`.
@@ -471,6 +470,9 @@ fn option_from_row(row: AgentRow) -> StartAgentOption {
     let avatar_src = agent_avatar_src(&name, &image, avatar.as_deref());
     StartAgentOption {
         avatar_src,
+        // An avatar off the card's `avatarUrl` is the local truth; a derived
+        // `/avatars/<name>.svg` is the placeholder a catalog may replace.
+        avatar_from_card: avatar.is_some(),
         name,
         tag,
         image,
@@ -488,6 +490,7 @@ fn option_from_catalog(entry: &RepoCatalogEntry) -> StartAgentOption {
     );
     StartAgentOption {
         avatar_src,
+        avatar_from_card: !entry.avatar_url.is_empty(),
         name: entry.name.clone(),
         tag: entry.latest.clone(),
         image,
@@ -510,14 +513,13 @@ fn catalog_image_ref(entry: &RepoCatalogEntry) -> String {
 /// ref, tag and `pulled` verdict — it is what actually starts — and only takes
 /// the catalog's avatar when its own card carried none.
 fn fill_from_catalog(existing: &mut StartAgentOption, entry: &RepoCatalogEntry) {
-    if existing.avatar_src == agent_avatar_src(&existing.name, &existing.image, None)
-        && !entry.avatar_url.is_empty()
-    {
+    if !existing.avatar_from_card && !entry.avatar_url.is_empty() {
         existing.avatar_src = agent_avatar_src(
             &existing.name,
             &existing.image,
             Some(entry.avatar_url.as_str()),
         );
+        existing.avatar_from_card = true;
     }
     if existing.description.is_empty() {
         existing.description = entry.description.clone();
@@ -841,6 +843,70 @@ mod tests {
         assert!(options[0].pulled);
         assert_eq!(options[0].avatar_src, "https://cdn.example/deepwriter.png");
         assert_eq!(options[0].description, "local description");
+    }
+
+    #[test]
+    fn a_relative_card_avatar_is_not_replaced_by_a_catalog_one() {
+        let dir = TempDir::new("relative-avatar");
+        record_agent(
+            dir.path(),
+            "deepwriter",
+            "latest",
+            "2026-01-01T00:00:00Z",
+            "/avatars/deepwriter.svg",
+            "",
+        );
+        let options = list_start_agent_options(
+            dir.path(),
+            &[catalog_entry(
+                ImageKind::Agent,
+                "deepwriter",
+                "latest",
+                "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.png",
+                "",
+            )],
+        );
+        assert_eq!(options.len(), 1);
+        // The card named this avatar, so the catalog's is not an upgrade.
+        assert_eq!(options[0].avatar_src, "/avatars/deepwriter.svg");
+        assert!(options[0].avatar_from_card);
+    }
+
+    #[test]
+    fn a_catalog_row_keeps_its_own_avatar() {
+        let dir = TempDir::new("catalog-avatar");
+        let options = list_start_agent_options(
+            dir.path(),
+            &[catalog_entry(
+                ImageKind::Agent,
+                "operator",
+                "latest",
+                "https://repo.slopkit.dev/agents/operator@latest/avatar.png",
+                "",
+            )],
+        );
+        assert_eq!(
+            options[0].avatar_src,
+            "https://repo.slopkit.dev/agents/operator@latest/avatar.png"
+        );
+        assert!(options[0].avatar_from_card);
+    }
+
+    #[test]
+    fn a_row_without_any_avatar_falls_back_to_the_generated_one() {
+        let dir = TempDir::new("no-avatar");
+        let options = list_start_agent_options(
+            dir.path(),
+            &[catalog_entry(
+                ImageKind::Agent,
+                "operator",
+                "latest",
+                "",
+                "",
+            )],
+        );
+        assert_eq!(options[0].avatar_src, "/avatars/operator.svg");
+        assert!(!options[0].avatar_from_card);
     }
 
     #[test]

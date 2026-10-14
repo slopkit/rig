@@ -12,6 +12,7 @@ use axum::{
     Router,
 };
 use rig_core::core::error::RigError;
+use rig_core::registry::pull::load_user_repositories;
 use rig_runtime_core::{
     config::RuntimeConfig,
     schemas::parse_workdir_spec,
@@ -35,6 +36,10 @@ pub(crate) struct AppState {
     /// One shared, short-TTL catalog cache: the Start session form lists what
     /// the configured repositories publish without fetching per page load.
     pub(crate) catalog: Arc<rig_core::registry::catalog::CatalogCache>,
+    /// The repository list the catalog cache reads. Production resolves it once
+    /// from the user-global config (`load_user_repositories`); tests point it at
+    /// a stub server without touching the process environment.
+    pub(crate) repositories: Arc<Vec<String>>,
     pub(crate) default_agent: Option<String>,
     pub(crate) data_dir: PathBuf,
     pub(crate) transcript_dist: Option<PathBuf>,
@@ -105,6 +110,7 @@ async fn main() {
         registry,
         session_tokens: Arc::new(rig_runtime_core::web::SessionTokenStore::default()),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
+        repositories: Arc::new(load_user_repositories()),
         default_agent: std::env::var("RIG_DEFAULT_AGENT").ok(),
         data_dir: config.data_dir.clone(),
         transcript_dist,
@@ -958,6 +964,7 @@ mod tests {
             registry,
             session_tokens: Arc::new(rig_runtime_core::web::SessionTokenStore::default()),
             catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
+            repositories: Arc::new(Vec::new()),
             default_agent: None,
             data_dir: dir.to_path_buf(),
             transcript_dist: None,
@@ -1405,16 +1412,9 @@ mod tests {
             }
         });
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.toml");
-        std::fs::write(
-            &config,
-            format!("repositories = [\"http://127.0.0.1:{port}\"]\n"),
-        )
-        .unwrap();
-        std::env::set_var("RIG_USER_CONFIG", &config);
-        let state = test_state(dir.path());
+        let mut state = test_state(dir.path());
+        state.repositories = Arc::new(vec![format!("http://127.0.0.1:{port}")]);
         let (status, html) = call_raw(state, get("/", None)).await;
-        std::env::remove_var("RIG_USER_CONFIG");
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("operator"), "the catalog row is on the page");
         assert!(html.contains("pulls on first start"));
@@ -1425,13 +1425,10 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_repository_still_serves_the_homepage() {
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config.toml");
+        let mut state = test_state(dir.path());
         // Port 1 has nothing listening on it in the test container.
-        std::fs::write(&config, "repositories = [\"http://127.0.0.1:1\"]\n").unwrap();
-        std::env::set_var("RIG_USER_CONFIG", &config);
-        let state = test_state(dir.path());
+        state.repositories = Arc::new(vec!["http://127.0.0.1:1".to_string()]);
         let (status, html) = call_raw(state, get("/", None)).await;
-        std::env::remove_var("RIG_USER_CONFIG");
         assert_eq!(status, StatusCode::OK);
         assert!(html.contains("Start a session"));
     }

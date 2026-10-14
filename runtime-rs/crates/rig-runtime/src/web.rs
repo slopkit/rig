@@ -16,7 +16,6 @@ use axum::{
     Router,
 };
 use rig_core::core::image_ref::{is_session_image_ref, parse_image_ref, ImageKind};
-use rig_core::registry::pull::load_user_repositories;
 use rig_runtime_core::log::runtime_log;
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
 use rig_runtime_core::version::RUNTIME_VERSION;
@@ -162,7 +161,7 @@ async fn summary(
     let views: Vec<SessionSummaryView> = sessions.iter().map(summary_view).collect();
     let catalog_agents = state
         .catalog
-        .refresh(&load_user_repositories(), |repo, err| {
+        .refresh(state.repositories.as_slice(), |repo, err| {
             runtime_log(format!("catalog fetch failed for {repo}: {}", err.message));
         });
     let agents = list_start_agent_options(&state.data_dir, &catalog_agents);
@@ -1574,6 +1573,7 @@ mod tests {
             avatar_src: format!("/avatars/{name}.svg"),
             description: String::new(),
             pulled,
+            avatar_from_card: false,
         }
     }
 
