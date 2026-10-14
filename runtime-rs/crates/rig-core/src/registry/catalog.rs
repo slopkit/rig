@@ -83,7 +83,16 @@ pub fn empty_catalog(repo: &str) -> RepoCatalog {
 /// must use [`load_catalog_async`] instead: this one drives the shared runtime
 /// with `block_on`, which panics inside a tokio runtime.
 pub fn load_catalog(repo: &str) -> Result<RepoCatalog, RigError> {
-    match load_public_catalog_text(repo)? {
+    let client = catalog_client()?;
+    load_catalog_with(repo, &client)
+}
+
+/// [`load_catalog`] on a caller-supplied client, so a refresh over several
+/// repositories reuses one TLS pool instead of building a client per repo.
+pub fn load_catalog_with(repo: &str, client: &reqwest::Client) -> Result<RepoCatalog, RigError> {
+    let url = catalog_url(repo);
+    let body: Option<String> = crate::core::async_rt::block_on(fetch_public_text(client, &url))?;
+    match body.filter(|raw| !raw.is_empty()) {
         Some(raw) => parse_catalog(repo, &raw),
         None => Ok(empty_catalog(repo)),
     }
@@ -94,25 +103,36 @@ pub fn load_catalog(repo: &str) -> Result<RepoCatalog, RigError> {
 /// authenticated S3, so both loaders fetch and parse through one path.
 pub fn load_public_catalog_text(repo: &str) -> Result<Option<String>, RigError> {
     let url = catalog_url(repo);
-    let client = crate::core::http::redirecting_client(Duration::from_secs(30))?;
-    Ok(
-        crate::core::async_rt::block_on(fetch_public_text(&client, &url))?
-            .filter(|raw| !raw.is_empty()),
-    )
+    let client = catalog_client()?;
+    let body: Option<String> = crate::core::async_rt::block_on(fetch_public_text(&client, &url))?;
+    Ok(body.filter(|raw| !raw.is_empty()))
 }
 
 /// Async [`load_catalog`] for callers already on a tokio worker (the runtime's
 /// HTTP handlers). Awaits the request instead of driving a second runtime.
 pub async fn load_catalog_async(repo: &str) -> Result<RepoCatalog, RigError> {
+    let client = catalog_client()?;
+    load_catalog_async_with(repo, &client).await
+}
+
+/// [`load_catalog_async`] on a caller-supplied client, so a refresh over several
+/// repositories reuses one TLS pool instead of building a client per repo.
+pub async fn load_catalog_async_with(
+    repo: &str,
+    client: &reqwest::Client,
+) -> Result<RepoCatalog, RigError> {
     let url = catalog_url(repo);
-    let client = crate::core::http::redirecting_client(Duration::from_secs(30))?;
-    match fetch_public_text(&client, &url)
-        .await?
-        .filter(|raw| !raw.is_empty())
-    {
+    let body: Option<String> = fetch_public_text(client, &url).await?;
+    match body.filter(|raw| !raw.is_empty()) {
         Some(raw) => parse_catalog(repo, &raw),
         None => Ok(empty_catalog(repo)),
     }
+}
+
+/// One HTTPS client for a catalog read: a bounded redirect chain and a whole
+/// request deadline, the same policy the card fetcher uses.
+pub fn catalog_client() -> Result<reqwest::Client, RigError> {
+    crate::core::http::redirecting_client(Duration::from_secs(30))
 }
 
 /// Agent entries of a catalog, in catalog order. Layers are never listed: the
@@ -193,12 +213,29 @@ impl CatalogCache {
         mut on_error: impl FnMut(&str, &RigError),
     ) -> Vec<RepoCatalogEntry> {
         let mut out = Vec::new();
+        let mut stale: Vec<&String> = Vec::new();
         for repo in repos {
-            if let Some(agents) = self.fresh_agents(repo, now) {
-                out.extend(agents);
-                continue;
+            match self.fresh_agents(repo, now) {
+                Some(agents) => out.extend(agents),
+                None => stale.push(repo),
             }
-            let agents = match load_catalog(repo) {
+        }
+        if stale.is_empty() {
+            return out;
+        }
+        // One client for every repo that needs a fetch, mirroring the async path.
+        let client = match catalog_client() {
+            Ok(client) => client,
+            Err(err) => {
+                for repo in stale {
+                    on_error(repo, &err);
+                    self.store_agents(repo, now, &[]);
+                }
+                return out;
+            }
+        };
+        for repo in stale {
+            let agents = match load_catalog_with(repo, &client) {
                 Ok(catalog) => agent_entries(&catalog),
                 Err(err) => {
                     on_error(repo, &err);
@@ -219,13 +256,31 @@ impl CatalogCache {
         now: Instant,
         mut on_error: impl FnMut(&str, &RigError),
     ) -> Vec<RepoCatalogEntry> {
+        // Resolve the fresh entries first, then build one client only if some
+        // repo actually needs a fetch. A warm page costs no client at all.
         let mut out = Vec::new();
+        let mut stale: Vec<&String> = Vec::new();
         for repo in repos {
-            if let Some(agents) = self.fresh_agents(repo, now) {
-                out.extend(agents);
-                continue;
+            match self.fresh_agents(repo, now) {
+                Some(agents) => out.extend(agents),
+                None => stale.push(repo),
             }
-            let agents = match load_catalog_async(repo).await {
+        }
+        if stale.is_empty() {
+            return out;
+        }
+        let client = match catalog_client() {
+            Ok(client) => client,
+            Err(err) => {
+                for repo in stale {
+                    on_error(repo, &err);
+                    self.store_agents(repo, now, &[]);
+                }
+                return out;
+            }
+        };
+        for repo in stale {
+            let agents = match load_catalog_async_with(repo, &client).await {
                 Ok(catalog) => agent_entries(&catalog),
                 Err(err) => {
                     on_error(repo, &err);
@@ -488,5 +543,85 @@ mod tests {
             .refresh_at_async(&repos, Instant::now(), |_: &str, _: &RigError| {})
             .await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn the_async_refresh_fetches_every_repo_exactly_once_per_window() {
+        let (first, first_hits) = stub_server("200 OK", catalog_json(&[("alpha", "latest")]));
+        let (second, second_hits) = stub_server("200 OK", catalog_json(&[("beta", "latest")]));
+        let cache = CatalogCache::new(Duration::from_secs(300));
+        let repos = vec![first, second];
+        let start = Instant::now();
+
+        let agents = cache
+            .refresh_at_async(&repos, start, |_: &str, _: &RigError| {})
+            .await;
+        let mut names: Vec<&str> = agents.iter().map(|entry| entry.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["alpha", "beta"]);
+
+        // A second load inside the window is served entirely from the cache.
+        let warm = cache
+            .refresh_at_async(
+                &repos,
+                start + Duration::from_secs(60),
+                |_: &str, _: &RigError| {},
+            )
+            .await;
+        assert_eq!(warm.len(), 2);
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+
+        // Past the TTL both are refetched.
+        let _ = cache
+            .refresh_at_async(
+                &repos,
+                start + Duration::from_secs(301),
+                |_: &str, _: &RigError| {},
+            )
+            .await;
+        assert_eq!(first_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_warm_async_refresh_returns_rows_without_touching_the_network() {
+        let (url, hits) = stub_server("200 OK", catalog_json(&[("alpha", "latest")]));
+        let cache = CatalogCache::new(Duration::from_secs(300));
+        let repos = vec![url];
+        let start = Instant::now();
+        let _ = cache
+            .refresh_at_async(&repos, start, |_: &str, _: &RigError| {})
+            .await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // No client is built for a fully warm cache, so nothing can be requested.
+        let warm = cache
+            .refresh_at_async(
+                &repos,
+                start + Duration::from_secs(10),
+                |_: &str, _: &RigError| {},
+            )
+            .await;
+        assert_eq!(warm.len(), 1);
+        assert_eq!(warm[0].name, "alpha");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_sync_refresh_fetches_every_repo_exactly_once_per_window() {
+        let (first, first_hits) = stub_server("200 OK", catalog_json(&[("alpha", "latest")]));
+        let (second, second_hits) = stub_server("200 OK", catalog_json(&[("beta", "latest")]));
+        let cache = CatalogCache::new(Duration::from_secs(300));
+        let repos = vec![first, second];
+        let start = Instant::now();
+        let agents = cache.refresh_at(&repos, start, |_: &str, _: &RigError| {});
+        assert_eq!(agents.len(), 2);
+        let _ = cache.refresh_at(
+            &repos,
+            start + Duration::from_secs(60),
+            |_: &str, _: &RigError| {},
+        );
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 1);
     }
 }
