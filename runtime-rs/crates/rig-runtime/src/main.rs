@@ -1376,8 +1376,11 @@ mod tests {
         let mut builder = Request::builder()
             .method("POST")
             .uri(uri)
-            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-            .header(header::COOKIE, "");
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        // `Request::builder().header(..)` appends, so setting an empty cookie
+        // first and the token second would leave two `Cookie` headers and
+        // `headers.get` would return the empty one — a 401 that looks like an
+        // auth failure but is a test bug.
         if let Some(token) = token {
             builder = builder.header(
                 header::COOKIE,
