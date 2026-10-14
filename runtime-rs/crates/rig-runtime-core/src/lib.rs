@@ -30,3 +30,45 @@ pub mod store;
 pub mod triggers;
 pub mod version;
 pub mod web;
+
+/// Test-only support shared across this crate's modules.
+///
+/// `NixBackend::resolve_image_outputs` resolves repositories through
+/// `load_user_repositories()`, which reads the process-global `RIG_USER_CONFIG`.
+/// That is the only seam the backend exposes, and `#[test]` functions in one
+/// crate share a process and run in parallel, so any test that points it at a
+/// stub repository must hold this lock for the whole span in which it is set.
+/// Two tests doing so concurrently would each see the other's repository.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::ffi::OsString;
+
+    /// Serializes tests that mutate `RIG_USER_CONFIG`. Pair with [`EnvVarGuard`].
+    pub(crate) fn repo_config_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Sets `RIG_USER_CONFIG` to `path` and restores the previous value on drop,
+    /// so a panicking test cannot leave the variable pointing at its stub repo.
+    pub(crate) struct EnvVarGuard {
+        previous: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        pub(crate) fn set_config(path: &std::path::Path) -> Self {
+            let previous = std::env::var_os("RIG_USER_CONFIG");
+            std::env::set_var("RIG_USER_CONFIG", path);
+            Self { previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("RIG_USER_CONFIG", value),
+                None => std::env::remove_var("RIG_USER_CONFIG"),
+            }
+        }
+    }
+}

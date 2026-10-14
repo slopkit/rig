@@ -416,4 +416,94 @@ mod tests {
             "park leaves the status for the caller to set"
         );
     }
+
+    /// One HTTP server answering every request with `body`, counting hits.
+    fn stub_repo(body: String) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub repo");
+        let port = listener.local_addr().expect("stub address").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { return };
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request);
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), hits)
+    }
+
+    /// The catalog-only agent's happy path, minus the pull mechanics: a
+    /// repository serves a card whose store path is already realized in the dest
+    /// store, so `copy_from_cache` skips `nix copy` and no nix binary is needed.
+    /// Proves create resolves the image and records it in `images`, which is what
+    /// makes the option appear from the local DB on the next page load.
+    ///
+    /// Plain `#[test]`, not `#[tokio::test]`: `resolve_image_outputs` drives its
+    /// own `async_rt::block_on`, and calling that from inside a tokio worker
+    /// panics with "Cannot start a runtime from within a runtime".
+    #[test]
+    fn a_catalog_ref_create_realizes_and_records_the_image() {
+        use crate::test_support::{repo_config_lock, EnvVarGuard};
+        use rig_core::core::nix_system::host_nix_system;
+        use rig_core::registry::local_images::open_rig_db;
+        let _lock = repo_config_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let system = host_nix_system().expect("host system");
+        let store_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-operator";
+        // Pull selects the host entry out of `systems`, so the card must carry
+        // one; a bare top-level `storePath` is rejected as "no <host> closure".
+        let (repo, _hits) = stub_repo(format!(
+            r#"{{"kind":"agent","name":"operator","tag":"latest","description":"d","storePath":"{store_path}","system":"{system}","systems":{{"{system}":{{"storePath":"{store_path}","sizeBytes":1}}}},"sizeBytes":1,"pulls":1,"versions":[],"publishedAt":"2026-01-01T00:00:00.000Z","pullCommand":"rig pull operator"}}"#
+        ));
+        let dest_store = dir.path().join("store");
+        // Pre-realize the store path the card names, so `copy_from_cache` finds
+        // it present and never shells out to nix.
+        let realized = dest_store
+            .join("nix")
+            .join("store")
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-operator");
+        std::fs::create_dir_all(&realized).unwrap();
+        std::fs::write(realized.join("marker"), b"x").unwrap();
+
+        let backend = NixBackend {
+            workspace_root: dir.path().to_path_buf(),
+            data_dir: dir.path().to_path_buf(),
+        };
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, format!("repositories = [\"{repo}\"]\n")).unwrap();
+        let _env = EnvVarGuard::set_config(&cfg);
+
+        let reference = format!("{repo}/agents/operator@latest");
+        let outputs = backend
+            .resolve_image_outputs(&reference)
+            .expect("a reachable repo with a realized store path resolves");
+        assert_eq!(
+            outputs.root,
+            realized.to_string_lossy(),
+            "root points at the realized store path"
+        );
+
+        // The create recorded the image, which is what the picker reads back.
+        let db = open_rig_db(dir.path()).unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM images WHERE name = 'operator' AND kind = 'agent'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "the pulled agent is recorded once");
+    }
 }

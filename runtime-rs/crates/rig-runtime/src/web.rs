@@ -16,10 +16,11 @@ use axum::{
     Router,
 };
 use rig_core::core::image_ref::{is_session_image_ref, parse_image_ref, ImageKind};
+use rig_runtime_core::log::runtime_log;
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
 use rig_runtime_core::version::RUNTIME_VERSION;
 use rig_runtime_core::web::{
-    directory_size_bytes, format_size, format_uptime_now, list_start_agents, read_cookie,
+    directory_size_bytes, format_size, format_uptime_now, list_start_agent_options, read_cookie,
     session_rss_bytes, svg_avatar, token_cookie_header, StartAgentOption, TOKEN_COOKIE,
 };
 
@@ -158,7 +159,15 @@ async fn summary(
         })
         .collect();
     let views: Vec<SessionSummaryView> = sessions.iter().map(summary_view).collect();
-    let agents = list_start_agents(&state.data_dir);
+    // Awaited, not `block_on`: this handler already runs on a tokio worker, and
+    // driving a second runtime from inside one panics the request.
+    let catalog_agents = state
+        .catalog
+        .refresh_async(state.repositories.as_slice(), |repo, err| {
+            runtime_log(format!("catalog fetch failed for {repo}: {}", err.message));
+        })
+        .await;
+    let agents = list_start_agent_options(&state.data_dir, &catalog_agents);
     Html(render_summary_page(
         &views,
         token_state(&state, &headers),
@@ -550,6 +559,8 @@ struct SessionDetailView {
     image_html: String,
     uptime: String,
     logs_ws_path: String,
+    /// Why a create or turn settled as `failed`. Only rendered for `failed`.
+    error: Option<String>,
 }
 
 fn detail_view(session: &SessionRecord) -> SessionDetailView {
@@ -562,6 +573,7 @@ fn detail_view(session: &SessionRecord) -> SessionDetailView {
         image_html: image_html(&session.agent),
         uptime: format_uptime_now(&session.created_at),
         logs_ws_path: format!("/v1/sessions/{}/logs/ws", session.id),
+        error: session.error.clone(),
     }
 }
 
@@ -757,7 +769,7 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
             serde_json::json!({
                 "value": agent.image,
                 "label": agent.name,
-                "hint": format!("@{}", agent.tag),
+                "hint": agent_hint(agent),
                 "initials": agent_initials(&agent.name),
             })
         })
@@ -771,6 +783,8 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
                 "tag": agent.tag,
                 "image": agent.image,
                 "avatarSrc": agent.avatar_src,
+                "description": agent.description,
+                "pulled": agent.pulled,
             })
         })
         .collect();
@@ -803,6 +817,7 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
               <span class="agent-picker-copy">
                 <span class="agent-picker-name" id="start-agent-name"></span>
                 <vk-badge id="start-agent-tag" variant="outline"></vk-badge>
+                <span class="agent-picker-note" id="start-agent-note"></span>
               </span>
             </div>
           </div>
@@ -820,6 +835,18 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
         agent_options = agent_options_json.replace('<', "\\u003c"),
         face = face,
     )
+}
+
+/// The hint a combobox row shows: the tag, plus the pull marker when starting
+/// this option will fetch the image first. This is the list surface of the
+/// "will pull on start" marker — the combobox renders `hint` as its row text, so
+/// the marker needs no reach into the element's shadow root.
+fn agent_hint(agent: &StartAgentOption) -> String {
+    if agent.pulled {
+        format!("@{}", agent.tag)
+    } else {
+        format!("@{} · pulls on first start", agent.tag)
+    }
 }
 
 fn stop_form(session: &SessionSummaryView) -> String {
@@ -872,6 +899,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n    ");
     let transcript_href = transcript_fallback_href(view);
+    let failure = failure_line(view);
     format!(
         r##"{head}
 <body class="session-page">
@@ -887,6 +915,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         <span class="session-uptime">uptime {uptime}</span>
         <span class="image-ref">{image_html}</span>
       </p>
+      {failure}
       <div class="tabs" role="tablist">
         <button type="button" class="tab-btn" role="tab" data-tab="session" aria-selected="true">Session</button>
         <button type="button" class="tab-btn" role="tab" data-tab="process" aria-selected="false">Process</button>
@@ -928,6 +957,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         image_html = view.image_html,
         transcript_href = esc(&transcript_href),
         auth_hint = esc(auth_hint),
+        failure = failure,
         settings = settings_panel(token_state),
         scripts = page_scripts(&process_script(view, valid)),
         chat = chat_script(view, valid),
@@ -936,6 +966,22 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
 
 fn avatar_from(view: &SessionDetailView) -> String {
     format!("/avatars/{}.svg", esc(&view.name))
+}
+
+/// The reason a session failed, shown on the session page. A session that is
+/// not `failed` renders nothing, so a stale error from an earlier attempt never
+/// sticks to a healthy session.
+fn failure_line(view: &SessionDetailView) -> String {
+    if view.status != "failed" {
+        return String::new();
+    }
+    let Some(error) = view.error.as_ref().filter(|error| !error.trim().is_empty()) else {
+        return String::new();
+    };
+    format!(
+        "<p class=\"session-error\" id=\"session-error\">{}</p>",
+        esc(error)
+    )
 }
 
 fn transcript_fallback_href(view: &SessionDetailView) -> String {
@@ -974,6 +1020,16 @@ fn chat_script(view: &SessionDetailView, valid: bool) -> String {
         .replace("__VALID__", valid)
 }
 
+/// The picker script. The "will pull on first start" marker reaches the user on
+/// two surfaces, both inside this form rather than inside the combobox's shadow
+/// root: the option `hint` the combobox renders as list text, and the face note
+/// the `paintAgent` path fills for the selected row.
+///
+/// The combobox renders its option rows behind a shadow root — the
+/// `vk-combobox::part(wrapper)` rule below and the `shadowRoot.querySelector`
+/// call in this script both depend on that — so a light-DOM query for the rows
+/// finds none. Marking them from here is not possible; the marker has to ride on
+/// data the combobox is handed.
 fn start_agent_script() -> String {
     START_AGENT_SCRIPT.to_string()
 }
@@ -1083,6 +1139,8 @@ a:hover { text-decoration: underline; }
 .agent-picker vk-combobox[open] ~ .agent-picker-face { display: none; }
 .agent-picker-copy { display: flex; flex-direction: column; gap: 0.15rem; min-width: 0; }
 .agent-picker-name { font-size: 0.95rem; font-weight: 650; color: var(--text); letter-spacing: -0.02em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-picker-note { font-size: 0.72rem; color: var(--text-muted); }
+.agent-picker-note[hidden] { display: none; }
 .start-btn { appearance: none; font: inherit; font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--rig-primary) 35%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 10%, transparent); color: var(--rig-primary); cursor: pointer; align-self: end; }
 .start-btn:disabled { cursor: not-allowed; opacity: 0.4; }
 .token-status { margin: 0 0 0.75rem; font-size: 0.9rem; color: var(--text-muted); }
@@ -1093,6 +1151,7 @@ a:hover { text-decoration: underline; }
 .avatar-sm { width: 1.75rem; height: 1.75rem; border-radius: 0.45rem; }
 .chip { display: inline-flex; align-items: center; padding: 6px 10px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--rig-primary) 22%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 6%, transparent); font-size: 13px; font-weight: 600; color: var(--rig-primary); }
 .chip-creating { border-color: color-mix(in srgb, #fbbf24 40%, var(--surface-border)); background: color-mix(in srgb, #fbbf24 10%, transparent); color: #fbbf24; }
+.session-error { flex-basis: 100%; margin: 0.35rem 0 0; padding: 0.45rem 0.6rem; border-radius: 0.5rem; border: 1px solid color-mix(in srgb, #f87171 35%, var(--surface-border)); background: color-mix(in srgb, #f87171 10%, transparent); color: #fca5a5; font-family: "Geist Mono", ui-monospace, monospace; font-size: 0.78rem; white-space: pre-wrap; word-break: break-word; }
 .empty { margin: 0; padding: 1.5rem 1.2rem; border-radius: 1rem; border: 1px dashed var(--surface-border); color: var(--text-muted); }
 .site-footer { margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid var(--surface-divider); color: var(--text-muted); font-size: 0.875rem; }
 @media (max-width: 767px) {
@@ -1146,6 +1205,7 @@ const START_AGENT_SCRIPT: &str = r##"
     const agentName = document.getElementById("start-agent-name");
     const agentTag = document.getElementById("start-agent-tag");
     const agentOptions = JSON.parse(document.getElementById("start-agent-options")?.textContent || "[]");
+    const agentNote = document.getElementById("start-agent-note");
     function parseAgentRef(image) {
       try {
         const path = new URL(image).pathname.split("/").pop() || image;
@@ -1174,6 +1234,11 @@ const START_AGENT_SCRIPT: &str = r##"
       }
       if (agentName) agentName.textContent = name;
       if (agentTag) { agentTag.textContent = tag ? "@" + tag : ""; agentTag.hidden = !tag; }
+      if (agentNote) {
+        const pending = hit?.pulled === false;
+        agentNote.textContent = pending ? "pulls on first start" : "";
+        agentNote.hidden = !pending;
+      }
     }
     function commitTyped(raw) {
       const value = (raw || "").trim();
@@ -1461,6 +1526,19 @@ mod tests {
             image_html: "repo.slopkit.dev/deepwriter@latest".to_string(),
             uptime: "2m 3s".to_string(),
             logs_ws_path: "/v1/sessions/0f5b2c1a-0000-4000-8000-abcdefabcdef/logs/ws".to_string(),
+            error: None,
+        }
+    }
+
+    fn start_agent_fixture(name: &str, tag: &str, pulled: bool) -> StartAgentOption {
+        StartAgentOption {
+            name: name.to_string(),
+            tag: tag.to_string(),
+            image: format!("https://repo.slopkit.dev/agents/{name}@{tag}"),
+            avatar_src: format!("/avatars/{name}.svg"),
+            description: String::new(),
+            pulled,
+            avatar_from_card: false,
         }
     }
 
@@ -1599,5 +1677,124 @@ mod tests {
         ] {
             assert!(meta.contains(needle), "the status row is missing {needle}");
         }
+    }
+
+    // --- the start form's union of pulled and published agents ---
+
+    /// The combobox `options` JSON the form embeds.
+    fn embedded_options(page: &str) -> Vec<serde_json::Value> {
+        let start = page
+            .find("options='")
+            .expect("the combobox carries options")
+            + "options='".len();
+        let end = start + page[start..].find('\'').expect("options attribute ends");
+        // The attribute is HTML-escaped (`esc` turns `"` into `&quot;`), which a
+        // browser decodes back; the test has to do the same.
+        let decoded = page[start..end]
+            .replace("&quot;", "\"")
+            .replace("&#x27;", "'")
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">");
+        serde_json::from_str(&decoded).expect("options is JSON")
+    }
+
+    /// The `#start-agent-options` list the picker script reads.
+    fn embedded_agent_options(page: &str) -> Vec<serde_json::Value> {
+        let marker = "<script type=\"application/json\" id=\"start-agent-options\">";
+        let start = page.find(marker).expect("agent options script") + marker.len();
+        let end = start + page[start..].find("</script>").expect("script ends");
+        serde_json::from_str(&page[start..end]).expect("agent options is JSON")
+    }
+
+    #[test]
+    fn the_page_offers_the_pulled_and_the_catalog_only_agent() {
+        let agents = vec![
+            start_agent_fixture("deepwriter", "latest", true),
+            start_agent_fixture("operator", "latest", false),
+        ];
+        let page = render_summary_page(&[], "valid", &agents, false);
+        let options = embedded_options(&page);
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["label"], "deepwriter");
+        assert_eq!(
+            options[0]["value"],
+            "https://repo.slopkit.dev/agents/deepwriter@latest"
+        );
+        assert_eq!(options[0]["hint"], "@latest");
+        assert_eq!(options[1]["label"], "operator");
+        assert_eq!(options[1]["hint"], "@latest · pulls on first start");
+
+        let rows = embedded_agent_options(&page);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["pulled"], true);
+        assert_eq!(rows[1]["pulled"], false);
+        assert_eq!(rows[1]["name"], "operator");
+    }
+
+    #[test]
+    fn every_option_row_carries_its_pull_state_on_the_page() {
+        let agents = vec![
+            start_agent_fixture("deepwriter", "latest", true),
+            start_agent_fixture("operator", "latest", false),
+        ];
+        let page = render_summary_page(&[], "valid", &agents, false);
+        // The marker reaches the user on two surfaces, both in this form:
+        // the option hint the combobox renders as list text, and the face note
+        // for the selected row. Neither reaches into the combobox's shadow root.
+        let options = embedded_options(&page);
+        assert_eq!(options[0]["hint"], "@latest");
+        assert_eq!(options[1]["hint"], "@latest · pulls on first start");
+
+        let rows = embedded_agent_options(&page);
+        assert_eq!(rows[0]["pulled"], true);
+        assert_eq!(rows[1]["pulled"], false);
+
+        assert!(page.contains("id=\"start-agent-note\""));
+        assert!(page.contains("agentNote.textContent = pending ? \"pulls on first start\" : \"\""));
+        // Nothing claims a DOM class the page never applies: the combobox's
+        // options live behind a shadow root, so a light-DOM query finds none.
+        assert!(!page.contains("not-pulled"));
+        assert!(!page.contains("agentRowClasses"));
+    }
+
+    #[test]
+    fn a_failed_session_shows_the_pull_error() {
+        let mut view = session_detail_fixture();
+        view.status = "failed".to_string();
+        view.error = Some("could not pull 'operator@latest': anonymous GET 404".to_string());
+        let page = render_detail_page(&view, "valid");
+        assert!(page.contains("<p class=\"session-error\" id=\"session-error\">"));
+        assert!(page.contains("could not pull &#x27;operator@latest&#x27;"));
+        assert!(page.contains("anonymous GET 404"));
+    }
+
+    #[test]
+    fn a_healthy_session_has_no_error_line() {
+        let mut view = session_detail_fixture();
+        // A stale error from an earlier attempt must not stick to a live session.
+        view.error = Some("old failure".to_string());
+        let page = render_detail_page(&view, "valid");
+        assert!(!page.contains("id=\"session-error\""));
+        assert!(!page.contains("old failure"));
+    }
+
+    #[test]
+    fn a_failed_session_without_an_error_renders_no_line() {
+        let mut view = session_detail_fixture();
+        view.status = "failed".to_string();
+        view.error = None;
+        let page = render_detail_page(&view, "valid");
+        assert!(!page.contains("id=\"session-error\""));
+    }
+
+    #[test]
+    fn a_stale_pipeline_error_is_escaped() {
+        let mut view = session_detail_fixture();
+        view.status = "failed".to_string();
+        view.error = Some("<script>alert(1)</script>".to_string());
+        let page = render_detail_page(&view, "valid");
+        assert!(!page.contains("<script>alert(1)</script>"));
+        assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     }
 }

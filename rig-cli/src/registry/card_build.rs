@@ -739,14 +739,12 @@ pub fn upsert_catalog_entry(catalog: &mut RepoCatalog, entry: RepoCatalogEntry) 
     catalog.updated_at = now_iso8601();
 }
 
-/// A fresh catalog for a repository.
+/// A fresh catalog for a repository. `rig-core` owns the shape, so the runtime's
+/// anonymous reader and `rig publish` build the same empty catalog.
 pub fn empty_catalog(repo: &str) -> RepoCatalog {
-    RepoCatalog {
-        repo: repo.to_string(),
-        updated_at: now_iso8601(),
-        agents: Vec::new(),
-        layers: Vec::new(),
-    }
+    let mut catalog = rig_core::registry::catalog::empty_catalog(repo);
+    catalog.updated_at = now_iso8601();
+    catalog
 }
 
 /// Project a card down to the smaller catalog entry.

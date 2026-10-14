@@ -23,6 +23,7 @@ use crate::core::nix_system::{apply_host_closure, NixSystem};
 use crate::core::paths::Paths;
 use crate::nix::bin::resolve_nix;
 use crate::nix::cache::copy_from_cache;
+use crate::registry::catalog::fetch_public_text;
 use crate::registry::local_images::realized_store_path;
 use crate::registry::s3::{public_object_url, split_s3_repo};
 
@@ -189,7 +190,7 @@ pub fn resolve_image_name(
 }
 
 /// Object key prefix for an image: `[bucketPrefix/]agents|layers/name@tag`.
-fn object_prefix(image_ref: &ImageRef) -> String {
+pub fn object_prefix(image_ref: &ImageRef) -> String {
     let split = split_s3_repo(&image_ref.repo);
     let kind_dir = match image_ref.kind {
         ImageKind::Agent => "agents",
@@ -204,7 +205,7 @@ fn object_prefix(image_ref: &ImageRef) -> String {
 }
 
 /// Public binary-cache URL for a repository (`<repo>/cache`).
-fn cache_url(repo: &str) -> String {
+pub fn cache_url(repo: &str) -> String {
     let split = split_s3_repo(repo);
     let prefix = if split.bucket_prefix.is_empty() {
         "cache".to_string()
@@ -214,33 +215,9 @@ fn cache_url(repo: &str) -> String {
     public_object_url(repo, &prefix)
 }
 
-/// Anonymous HTTPS GET. `None` on 404; an error on any other non-2xx. Takes a
-/// shared client so a candidate loop reuses one TLS pool.
-async fn fetch_public_text(
-    client: &reqwest::Client,
-    url: &str,
-) -> Result<Option<String>, RigError> {
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| RigError::new(format!("anonymous GET {url} failed: {e}")))?;
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    if !status.is_success() {
-        return Err(RigError::new(format!(
-            "anonymous GET {url} failed: {status}"
-        )));
-    }
-    let text = response
-        .text()
-        .await
-        .map_err(|e| RigError::new(format!("anonymous GET {url} read failed: {e}")))?;
-    Ok(Some(text))
-}
-
+/// Anonymous HTTPS GET, shared with the catalog reader. `None` on 404; an error
+/// on any other non-2xx. Takes a shared client so a candidate loop reuses one
+/// TLS pool. `fetch_card` is its only remaining caller here.
 async fn fetch_card(
     client: &reqwest::Client,
     image_ref: &ImageRef,

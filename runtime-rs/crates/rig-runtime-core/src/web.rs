@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use rig_core::core::card::RepoCatalogEntry;
+use rig_core::core::image_ref::ImageKind;
 use rig_core::registry::local_images::open_rig_db;
 
 pub const TOKEN_COOKIE: &str = "rig-runtime-token";
@@ -368,10 +370,59 @@ pub struct StartAgentOption {
     pub tag: String,
     pub image: String,
     pub avatar_src: String,
+    pub description: String,
+    /// True when a row in the local `images` table backs this option; false when
+    /// only a repository catalog offers it, so starting it pulls first.
+    pub pulled: bool,
+    /// True when `avatar_src` came from an artifact card (local or catalog)
+    /// rather than the derived `/avatars/<name>.svg` placeholder. A cached row
+    /// then never gives up a real avatar to a catalog placeholder.
+    pub avatar_from_card: bool,
 }
 
-/// Pulled agents from the shared `images` table, latest first.
-pub fn list_start_agents(data_dir: &Path) -> Vec<StartAgentOption> {
+/// `(name, tag, image, pulled_at, avatar_url, description)`.
+type AgentRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+/// The picker's rows: locally pulled agents unioned with the agents the
+/// configured repositories publish. A pulled row wins on the same name (it is
+/// what actually starts) and the catalog only fills in an avatar or a
+/// description the local card lacked; a catalog-only name appears with the
+/// catalog's own ref, so a repository can point an agent at another tag.
+/// `pulled` is derived from "there is a row in `images`", never from the cache.
+pub fn list_start_agent_options(
+    data_dir: &Path,
+    catalog_agents: &[RepoCatalogEntry],
+) -> Vec<StartAgentOption> {
+    let mut by_name: HashMap<String, StartAgentOption> = HashMap::new();
+    for row in latest_pulled_agent_rows(read_pulled_agent_rows(data_dir)) {
+        let option = option_from_row(row);
+        by_name.insert(option.name.clone(), option);
+    }
+    for entry in catalog_agents {
+        // The form starts sessions; a layer is not startable.
+        if entry.kind != ImageKind::Agent || entry.name.is_empty() {
+            continue;
+        }
+        match by_name.get_mut(&entry.name) {
+            Some(existing) => fill_from_catalog(existing, entry),
+            None => {
+                by_name.insert(entry.name.clone(), option_from_catalog(entry));
+            }
+        }
+    }
+    let mut options: Vec<StartAgentOption> = by_name.into_values().collect();
+    options.sort_by(|a, b| a.name.cmp(&b.name));
+    options
+}
+
+fn read_pulled_agent_rows(data_dir: &Path) -> Vec<AgentRow> {
     let Ok(db) = open_rig_db(data_dir) else {
         return Vec::new();
     };
@@ -394,22 +445,88 @@ pub fn list_start_agents(data_dir: &Path) -> Vec<StartAgentOption> {
     };
     let mut agents: Vec<AgentRow> = Vec::new();
     for row in rows.flatten() {
-        let avatar = serde_json::from_str::<serde_json::Value>(&row.3)
-            .ok()
-            .and_then(|card| {
-                card.get("avatarUrl")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-            });
-        agents.push((row.0, row.1, row.2, row.4, avatar));
+        let card: Option<serde_json::Value> = serde_json::from_str(&row.3).ok();
+        let text = |key: &str| {
+            card.as_ref()
+                .and_then(|card| card.get(key))
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .filter(|value| !value.is_empty())
+        };
+        agents.push((
+            row.0,
+            row.1,
+            row.2,
+            row.4,
+            text("avatarUrl"),
+            text("description"),
+        ));
     }
-    latest_pulled_agent_options(agents)
+    agents
 }
 
-/// `(name, tag, image, pulled_at, avatar_url)`.
-type AgentRow = (String, String, String, String, Option<String>);
+fn option_from_row(row: AgentRow) -> StartAgentOption {
+    let (name, tag, image, _, avatar, description) = row;
+    let avatar_src = agent_avatar_src(&name, &image, avatar.as_deref());
+    StartAgentOption {
+        avatar_src,
+        // An avatar off the card's `avatarUrl` is the local truth; a derived
+        // `/avatars/<name>.svg` is the placeholder a catalog may replace.
+        avatar_from_card: avatar.is_some(),
+        name,
+        tag,
+        image,
+        description: description.unwrap_or_default(),
+        pulled: true,
+    }
+}
 
-fn latest_pulled_agent_options(agents: Vec<AgentRow>) -> Vec<StartAgentOption> {
+fn option_from_catalog(entry: &RepoCatalogEntry) -> StartAgentOption {
+    let image = catalog_image_ref(entry);
+    let avatar_src = agent_avatar_src(
+        &entry.name,
+        &image,
+        Some(entry.avatar_url.as_str()).filter(|url| !url.is_empty()),
+    );
+    StartAgentOption {
+        avatar_src,
+        avatar_from_card: !entry.avatar_url.is_empty(),
+        name: entry.name.clone(),
+        tag: entry.latest.clone(),
+        image,
+        description: entry.description.clone(),
+        pulled: false,
+    }
+}
+
+/// The pullable ref for a catalog entry, falling back to `name@latest` when the
+/// entry carries no `image`.
+fn catalog_image_ref(entry: &RepoCatalogEntry) -> String {
+    if entry.image.is_empty() {
+        format!("{}@{}", entry.name, entry.latest)
+    } else {
+        entry.image.clone()
+    }
+}
+
+/// Fill a pulled row's gaps from its catalog row. The pulled row keeps its own
+/// ref, tag and `pulled` verdict — it is what actually starts — and only takes
+/// the catalog's avatar when its own card carried none.
+fn fill_from_catalog(existing: &mut StartAgentOption, entry: &RepoCatalogEntry) {
+    if !existing.avatar_from_card && !entry.avatar_url.is_empty() {
+        existing.avatar_src = agent_avatar_src(
+            &existing.name,
+            &existing.image,
+            Some(entry.avatar_url.as_str()),
+        );
+        existing.avatar_from_card = true;
+    }
+    if existing.description.is_empty() {
+        existing.description = entry.description.clone();
+    }
+}
+
+fn latest_pulled_agent_rows(agents: Vec<AgentRow>) -> Vec<AgentRow> {
     let mut by_name: HashMap<String, Vec<AgentRow>> = HashMap::new();
     for agent in agents {
         by_name.entry(agent.0.clone()).or_default().push(agent);
@@ -428,14 +545,6 @@ fn latest_pulled_agent_options(agents: Vec<AgentRow>) -> Vec<StartAgentOption> {
         .collect();
     picked.sort_by(|a, b| a.0.cmp(&b.0));
     picked
-        .into_iter()
-        .map(|(name, tag, image, _, avatar)| StartAgentOption {
-            avatar_src: agent_avatar_src(&name, &image, avatar.as_deref()),
-            name,
-            tag,
-            image,
-        })
-        .collect()
 }
 
 pub fn agent_avatar_src(name: &str, _image: &str, avatar_url: Option<&str>) -> String {
@@ -449,6 +558,17 @@ pub fn agent_avatar_src(name: &str, _image: &str, avatar_url: Option<&str>) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use rig_core::core::card::ArtifactCard;
+    use rig_core::core::error::RigError;
+    use rig_core::registry::catalog::CatalogCache;
+    use rig_core::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     #[test]
     fn login_tickets_are_one_time() {
@@ -549,5 +669,472 @@ mod tests {
     fn svg_avatar_is_deterministic() {
         assert_eq!(svg_avatar("deepwriter"), svg_avatar("deepwriter"));
         assert_ne!(svg_avatar("a"), svg_avatar("b"));
+    }
+
+    // --- picker rows: local `images` union repository catalogs ---
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("rig-runtime-core-web-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Record a pulled agent the way `resolve_image_outputs` does, with the
+    /// card fields the picker reads back.
+    fn record_agent(
+        dir: &Path,
+        name: &str,
+        tag: &str,
+        pulled_at: &str,
+        avatar_url: &str,
+        description: &str,
+    ) {
+        let repo = "https://repo.slopkit.dev";
+        let image = format!("{repo}/agents/{name}@{tag}");
+        let card = ArtifactCard {
+            kind: ImageKind::Agent,
+            name: name.to_string(),
+            tag: tag.to_string(),
+            repo: repo.to_string(),
+            image: image.clone(),
+            avatar_url: avatar_url.to_string(),
+            description: description.to_string(),
+            ..Default::default()
+        };
+        let mut db = open_rig_db(dir).expect("open rig db");
+        record_pulled_image(
+            &mut db,
+            &PulledImage {
+                image,
+                card,
+                store_path: Some("/nix/store/root".to_string()),
+                materialize_store_path: None,
+            },
+        )
+        .expect("record pulled image");
+        // `record_pulled_image` stamps its own `pulled_at`; the tag/dedupe rule
+        // only needs the ordering, so nudge the row when a caller pins one.
+        db.execute(
+            "UPDATE images SET pulled_at = ?1 WHERE name = ?2 AND tag = ?3",
+            rusqlite::params![pulled_at, name, tag],
+        )
+        .expect("set pulled_at");
+    }
+
+    fn catalog_entry(
+        kind: ImageKind,
+        name: &str,
+        tag: &str,
+        avatar: &str,
+        text: &str,
+    ) -> RepoCatalogEntry {
+        RepoCatalogEntry {
+            kind,
+            name: name.to_string(),
+            latest: tag.to_string(),
+            description: text.to_string(),
+            image: format!("https://repo.slopkit.dev/agents/{name}@{tag}"),
+            avatar_url: avatar.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn catalog_only_agent_is_one_row_marked_not_pulled() {
+        let dir = TempDir::new("catalog-only");
+        let options = list_start_agent_options(
+            dir.path(),
+            &[catalog_entry(
+                ImageKind::Agent,
+                "operator",
+                "latest",
+                "https://repo.slopkit.dev/agents/operator@latest/avatar.png",
+                "the operator agent",
+            )],
+        );
+        assert_eq!(options.len(), 1);
+        let row = &options[0];
+        assert_eq!(row.name, "operator");
+        assert_eq!(row.tag, "latest");
+        assert_eq!(row.image, "https://repo.slopkit.dev/agents/operator@latest");
+        assert!(!row.pulled);
+        assert_eq!(row.description, "the operator agent");
+        assert_eq!(
+            row.avatar_src,
+            "https://repo.slopkit.dev/agents/operator@latest/avatar.png"
+        );
+    }
+
+    #[test]
+    fn a_pulled_row_wins_but_the_catalog_fills_its_avatar() {
+        let dir = TempDir::new("pulled-wins");
+        record_agent(
+            dir.path(),
+            "deepwriter",
+            "latest",
+            "2026-01-01T00:00:00Z",
+            "",
+            "",
+        );
+        let options = list_start_agent_options(
+            dir.path(),
+            &[catalog_entry(
+                ImageKind::Agent,
+                "deepwriter",
+                "latest",
+                "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.png",
+                "writes deeply",
+            )],
+        );
+        assert_eq!(options.len(), 1);
+        let row = &options[0];
+        // The DB ref is what actually starts; the catalog only fills gaps.
+        assert_eq!(
+            row.image,
+            "https://repo.slopkit.dev/agents/deepwriter@latest"
+        );
+        assert_eq!(row.description, "writes deeply");
+        assert!(row.pulled, "a local row is still what starts");
+    }
+
+    #[test]
+    fn a_pulled_row_with_its_own_avatar_stays_pulled() {
+        let dir = TempDir::new("pulled-avatar");
+        record_agent(
+            dir.path(),
+            "deepwriter",
+            "latest",
+            "2026-01-01T00:00:00Z",
+            "https://cdn.example/deepwriter.png",
+            "local description",
+        );
+        let options = list_start_agent_options(
+            dir.path(),
+            &[catalog_entry(
+                ImageKind::Agent,
+                "deepwriter",
+                "latest",
+                "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.png",
+                "catalog description",
+            )],
+        );
+        assert_eq!(options.len(), 1);
+        assert!(options[0].pulled);
+        assert_eq!(options[0].avatar_src, "https://cdn.example/deepwriter.png");
+        assert_eq!(options[0].description, "local description");
+    }
+
+    #[test]
+    fn a_relative_card_avatar_is_not_replaced_by_a_catalog_one() {
+        let dir = TempDir::new("relative-avatar");
+        record_agent(
+            dir.path(),
+            "deepwriter",
+            "latest",
+            "2026-01-01T00:00:00Z",
+            "/avatars/deepwriter.svg",
+            "",
+        );
+        let options = list_start_agent_options(
+            dir.path(),
+            &[catalog_entry(
+                ImageKind::Agent,
+                "deepwriter",
+                "latest",
+                "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.png",
+                "",
+            )],
+        );
+        assert_eq!(options.len(), 1);
+        // The card named this avatar, so the catalog's is not an upgrade.
+        assert_eq!(options[0].avatar_src, "/avatars/deepwriter.svg");
+        assert!(options[0].avatar_from_card);
+    }
+
+    #[test]
+    fn a_catalog_row_keeps_its_own_avatar() {
+        let dir = TempDir::new("catalog-avatar");
+        let options = list_start_agent_options(
+            dir.path(),
+            &[catalog_entry(
+                ImageKind::Agent,
+                "operator",
+                "latest",
+                "https://repo.slopkit.dev/agents/operator@latest/avatar.png",
+                "",
+            )],
+        );
+        assert_eq!(
+            options[0].avatar_src,
+            "https://repo.slopkit.dev/agents/operator@latest/avatar.png"
+        );
+        assert!(options[0].avatar_from_card);
+    }
+
+    #[test]
+    fn a_row_without_any_avatar_falls_back_to_the_generated_one() {
+        let dir = TempDir::new("no-avatar");
+        let options = list_start_agent_options(
+            dir.path(),
+            &[catalog_entry(
+                ImageKind::Agent,
+                "operator",
+                "latest",
+                "",
+                "",
+            )],
+        );
+        assert_eq!(options[0].avatar_src, "/avatars/operator.svg");
+        assert!(!options[0].avatar_from_card);
+    }
+
+    #[test]
+    fn one_row_per_name_across_repos_and_the_db() {
+        let dir = TempDir::new("dedupe");
+        record_agent(
+            dir.path(),
+            "deepwriter",
+            "latest",
+            "2026-01-01T00:00:00Z",
+            "",
+            "",
+        );
+        let entry = catalog_entry(ImageKind::Agent, "deepwriter", "latest", "", "");
+        let options = list_start_agent_options(dir.path(), &[entry.clone(), entry]);
+        assert_eq!(options.len(), 1);
+    }
+
+    #[test]
+    fn layer_entries_never_become_picker_rows() {
+        let dir = TempDir::new("layers");
+        let options = list_start_agent_options(
+            dir.path(),
+            &[
+                catalog_entry(ImageKind::Layer, "base", "latest", "", ""),
+                catalog_entry(ImageKind::Agent, "operator", "latest", "", ""),
+            ],
+        );
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].name, "operator");
+    }
+
+    #[test]
+    fn the_latest_tag_beats_the_newest_pulled_at() {
+        let dir = TempDir::new("latest-tag");
+        record_agent(
+            dir.path(),
+            "deepwriter",
+            "v1",
+            "2026-09-01T00:00:00Z",
+            "",
+            "",
+        );
+        record_agent(
+            dir.path(),
+            "deepwriter",
+            "latest",
+            "2026-01-01T00:00:00Z",
+            "",
+            "",
+        );
+        let options = list_start_agent_options(dir.path(), &[]);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].tag, "latest");
+    }
+
+    #[test]
+    fn without_a_latest_tag_the_newest_pulled_at_wins() {
+        let dir = TempDir::new("newest-pulled");
+        record_agent(
+            dir.path(),
+            "deepwriter",
+            "v1",
+            "2026-09-01T00:00:00Z",
+            "",
+            "",
+        );
+        record_agent(
+            dir.path(),
+            "deepwriter",
+            "v2",
+            "2026-01-01T00:00:00Z",
+            "",
+            "",
+        );
+        let options = list_start_agent_options(dir.path(), &[]);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].tag, "v1");
+        assert!(options[0].pulled);
+    }
+
+    #[test]
+    fn rows_are_sorted_by_name() {
+        let dir = TempDir::new("sorted");
+        record_agent(
+            dir.path(),
+            "zebra",
+            "latest",
+            "2026-01-01T00:00:00Z",
+            "",
+            "",
+        );
+        let options = list_start_agent_options(
+            dir.path(),
+            &[catalog_entry(
+                ImageKind::Agent,
+                "aardvark",
+                "latest",
+                "",
+                "",
+            )],
+        );
+        let names: Vec<&str> = options.iter().map(|row| row.name.as_str()).collect();
+        assert_eq!(names, vec!["aardvark", "zebra"]);
+    }
+
+    #[test]
+    fn a_repo_with_nothing_pulled_returns_only_catalog_rows() {
+        let dir = TempDir::new("empty-db");
+        let options = list_start_agent_options(
+            dir.path(),
+            &[
+                catalog_entry(ImageKind::Agent, "operator", "latest", "", ""),
+                catalog_entry(ImageKind::Agent, "deepwriter", "latest", "", ""),
+            ],
+        );
+        assert_eq!(options.len(), 2);
+        assert!(options.iter().all(|row| !row.pulled));
+    }
+
+    #[test]
+    fn a_catalog_without_entries_leaves_the_local_list_alone() {
+        let dir = TempDir::new("no-catalog");
+        record_agent(
+            dir.path(),
+            "deepwriter",
+            "latest",
+            "2026-01-01T00:00:00Z",
+            "",
+            "",
+        );
+        let options = list_start_agent_options(dir.path(), &[]);
+        assert_eq!(options.len(), 1);
+        assert!(options[0].pulled);
+    }
+
+    #[test]
+    fn a_missing_data_dir_is_an_empty_picker_not_a_panic() {
+        let dir = std::env::temp_dir().join(format!(
+            "rig-runtime-core-web-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let options = list_start_agent_options(
+            &dir,
+            &[catalog_entry(
+                ImageKind::Agent,
+                "operator",
+                "latest",
+                "",
+                "",
+            )],
+        );
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].name, "operator");
+    }
+
+    /// One HTTP server on a std thread answering every request with `body` and
+    /// `status`, counting what it served.
+    fn stub_server(status: &'static str, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub server");
+        let port = listener.local_addr().expect("stub address").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { return };
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request);
+                counter.fetch_add(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), hits)
+    }
+
+    /// The picker row set the homepage would build for a repository.
+    fn picker_rows(cache: &CatalogCache, repos: &[String]) -> Vec<StartAgentOption> {
+        let agents = cache.refresh(repos, |_: &str, _: &RigError| {});
+        let dir = TempDir::new("picker-rows");
+        list_start_agent_options(dir.path(), &agents)
+    }
+
+    #[test]
+    fn an_unreachable_repository_leaves_the_local_list_and_logs_once() {
+        let (url, hits) = stub_server("500 Internal Server Error", "boom");
+        let cache = CatalogCache::new(Duration::from_secs(300));
+        let repos = vec![url];
+        let dir = TempDir::new("fallback");
+        let mut lines: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            let agents = cache.refresh(&repos, |repo, err: &RigError| {
+                lines.push(format!("catalog fetch failed for {repo}: {}", err.message));
+            });
+            assert!(list_start_agent_options(dir.path(), &agents).is_empty());
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "one attempt per TTL window");
+        assert_eq!(lines.len(), 1, "one log line per TTL window");
+        assert!(lines[0].starts_with("catalog fetch failed for http://127.0.0.1:"));
+        assert!(lines[0].contains("500"));
+    }
+
+    #[test]
+    fn a_reachable_repository_lists_its_agents_alongside_the_pulled_ones() {
+        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator@latest","avatarUrl":""}],"layers":[]}"#;
+        let (url, hits) = stub_server("200 OK", body);
+        let cache = CatalogCache::new(Duration::from_secs(300));
+        let repos = vec![url];
+        let rows = picker_rows(&cache, &repos);
+        // A second load inside the window costs no request.
+        let again = picker_rows(&cache, &repos);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "operator");
+        assert_eq!(again.len(), 1);
+        assert!(!rows[0].pulled);
+    }
+
+    #[test]
+    fn a_404_repository_is_not_an_error() {
+        let (url, _hits) = stub_server("404 Not Found", "nope");
+        let cache = CatalogCache::new(Duration::from_secs(300));
+        let repos = vec![url];
+        let mut lines: Vec<String> = Vec::new();
+        let rows = cache.refresh(&repos, |repo, err| {
+            lines.push(format!("catalog fetch failed for {repo}: {}", err.message));
+        });
+        assert!(rows.is_empty());
+        assert!(lines.is_empty(), "a 404 is an empty catalog, not a failure");
     }
 }

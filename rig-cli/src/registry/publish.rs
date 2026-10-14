@@ -28,9 +28,9 @@ use crate::nix::build::{build_out_path, flake_installable};
 use crate::nix::cache::{copy_to_cache, default_cache_dir};
 use crate::nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
 use crate::registry::card_build::{
-    build_agent_card, build_layer_card, catalog_entry_from_card, empty_catalog, layer_ref,
-    now_iso8601, object_prefix, stamp_published_card, upsert_catalog_entry, website_url,
-    AgentCardOptions, LayerCardOptions,
+    build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, now_iso8601,
+    object_prefix, stamp_published_card, upsert_catalog_entry, website_url, AgentCardOptions,
+    LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
 use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
@@ -181,14 +181,9 @@ pub fn catalog_publish_images(
 // Repo keys + cache URLs
 // ---------------------------------------------------------------------------
 
-pub fn catalog_key(repo: &str) -> String {
-    let split = split_s3_repo(repo);
-    if split.bucket_prefix.is_empty() {
-        "catalog.json".to_string()
-    } else {
-        format!("{}/catalog.json", split.bucket_prefix)
-    }
-}
+/// Object key of a repository catalog. Shared with `rig-core`'s anonymous
+/// reader so the two loaders agree on where `catalog.json` lives.
+pub use rig_core::registry::catalog::catalog_key;
 
 pub fn repo_index_key(repo: &str) -> String {
     let split = split_s3_repo(repo);
@@ -230,8 +225,12 @@ pub struct S3CatalogFetch<'a> {
 
 impl CatalogFetch for S3CatalogFetch<'_> {
     fn fetch_public(&self, repo: &str) -> Result<Option<String>, RigError> {
-        let url = public_object_url(repo, &catalog_key(repo));
-        block_on(fetch_public_text(&url))
+        // The anonymous-HTTPS leg both loaders share: `rig-core` owns the
+        // request and the parse, `rig-cli` adds the authenticated S3 fallback.
+        // Return the call directly: wrapping it in `Ok(..?)` re-wraps a value
+        // that is already this exact `Result`, which clippy rejects as
+        // `needless_question_mark` under `-D warnings`.
+        rig_core::registry::catalog::load_public_catalog_text(repo)
     }
 
     fn read_key(&self, key: &str) -> Result<Option<String>, RigError> {
@@ -242,45 +241,17 @@ impl CatalogFetch for S3CatalogFetch<'_> {
     }
 }
 
-async fn fetch_public_text(url: &str) -> Result<Option<String>, RigError> {
-    let client = crate::core::http::redirecting_client(std::time::Duration::from_secs(30))?;
-    let response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| RigError::new(format!("anonymous GET {url} failed: {e}")))?;
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    if !status.is_success() {
-        return Err(RigError::new(format!(
-            "anonymous GET {url} failed: {status}"
-        )));
-    }
-    let text = response
-        .text()
-        .await
-        .map_err(|e| RigError::new(format!("anonymous GET {url} read failed: {e}")))?;
-    Ok(Some(text))
-}
-
-fn parse_catalog(repo: &str, raw: &str) -> Result<RepoCatalog, RigError> {
-    serde_json::from_str(raw)
-        .map_err(|e| RigError::new(format!("invalid catalog.json for {repo}: {e}")))
-}
-
 /// Load the repo catalog, preferring anonymous HTTPS over S3.
 pub fn load_catalog(repo: &str, fetch: &dyn CatalogFetch) -> Result<RepoCatalog, RigError> {
     if let Some(raw) = fetch.fetch_public(repo)?.filter(|raw| !raw.is_empty()) {
-        return parse_catalog(repo, &raw);
+        return rig_core::registry::catalog::parse_catalog(repo, &raw);
     }
     match fetch
         .read_key(&catalog_key(repo))?
         .filter(|raw| !raw.is_empty())
     {
-        Some(raw) => parse_catalog(repo, &raw),
-        None => Ok(empty_catalog(repo)),
+        Some(raw) => rig_core::registry::catalog::parse_catalog(repo, &raw),
+        None => Ok(rig_core::registry::catalog::empty_catalog(repo)),
     }
 }
 
@@ -2337,7 +2308,7 @@ mod tests {
     }
 
     fn empty_repo() -> RepoCatalog {
-        empty_catalog("https://repo.slopkit.dev")
+        rig_core::registry::catalog::empty_catalog("https://repo.slopkit.dev")
     }
 
     #[test]
