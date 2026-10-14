@@ -94,17 +94,20 @@ agent names.
 - `bun run test:nix` and the runtime test suite pass; no `VERSION` hand-bump
   (the default-branch pipeline does it).
 
-## Open questions
+## Decisions
 
-1. Should the whole catalog be listed, or agents only (`RepoCatalog.agents`)?
-   The Start session form starts agents, so the default here is agents only —
-   confirm the layer half stays out.
-2. Catalogue source: `repo.slopkit.dev` from `load_user_repositories()` and the
-   runtime's own config, or a fixed registry? If the runtime should read a
-   specific repo regardless of user config, say which.
-3. Should the picker pull on demand *when opened* (prefetch the list on page
-   load) or only at create? This spec pulls at create and lists from the
-   catalog; prefetching every entry would be a large first-page cost.
+- **Agents only.** The picker reads `RepoCatalog.agents`. Layers are never
+  listed: the form starts sessions, and a layer is not startable.
+- **Repository list comes from config.** Use `load_user_repositories()`, the
+  same source `registry/pull.rs` already resolves bare refs against. No second
+  config source and no hardcoded `repo.slopkit.dev`.
+- **Pull at create, not at page load.** Opening the homepage fetches
+  `catalog.json` and lists entries; the image is pulled when a session is
+  created. The page must never trigger a pull, so a catalog of N agents costs
+  one catalog fetch, not N pulls.
+- **`operator` needs no code here.** It is a new agent (tracked separately).
+  Once published and in a configured repository's `catalog.json`, it appears in
+  the picker like every other agent.
 
 ## Out of scope
 
