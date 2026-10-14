@@ -449,10 +449,16 @@ mod tests {
     /// store, so `copy_from_cache` skips `nix copy` and no nix binary is needed.
     /// Proves create resolves the image and records it in `images`, which is what
     /// makes the option appear from the local DB on the next page load.
-    #[tokio::test]
-    async fn a_catalog_ref_create_realizes_and_records_the_image() {
+    ///
+    /// Plain `#[test]`, not `#[tokio::test]`: `resolve_image_outputs` drives its
+    /// own `async_rt::block_on`, and calling that from inside a tokio worker
+    /// panics with "Cannot start a runtime from within a runtime".
+    #[test]
+    fn a_catalog_ref_create_realizes_and_records_the_image() {
+        use crate::test_support::{repo_config_lock, EnvVarGuard};
         use rig_core::core::nix_system::host_nix_system;
         use rig_core::registry::local_images::open_rig_db;
+        let _lock = repo_config_lock();
         let dir = tempfile::tempdir().unwrap();
         let system = host_nix_system().expect("host system");
         let store_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-operator";
@@ -475,20 +481,14 @@ mod tests {
             workspace_root: dir.path().to_path_buf(),
             data_dir: dir.path().to_path_buf(),
         };
-        // `resolve_image_outputs` resolves the repository through
-        // `load_user_repositories()`, which reads this variable (the only seam
-        // the backend exposes). Restore whatever was there before.
         let cfg = dir.path().join("config.toml");
         std::fs::write(&cfg, format!("repositories = [\"{repo}\"]\n")).unwrap();
-        let previous = std::env::var_os("RIG_USER_CONFIG");
-        std::env::set_var("RIG_USER_CONFIG", &cfg);
+        let _env = EnvVarGuard::set_config(&cfg);
+
         let reference = format!("{repo}/agents/operator@latest");
-        let resolved = backend.resolve_image_outputs(&reference);
-        match previous {
-            Some(value) => std::env::set_var("RIG_USER_CONFIG", value),
-            None => std::env::remove_var("RIG_USER_CONFIG"),
-        }
-        let outputs = resolved.expect("a reachable repo with a realized store path resolves");
+        let outputs = backend
+            .resolve_image_outputs(&reference)
+            .expect("a reachable repo with a realized store path resolves");
         assert_eq!(
             outputs.root,
             realized.to_string_lossy(),

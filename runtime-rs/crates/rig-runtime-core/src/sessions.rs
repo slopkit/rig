@@ -1579,17 +1579,22 @@ mod tests {
     ///
     /// `NixBackend` resolves repositories through `load_user_repositories()`,
     /// which reads the process-global `RIG_USER_CONFIG`; that is the only seam
-    /// the backend exposes today, so this test owns the variable for its span
-    /// and restores whatever was there before. No sibling test in this binary
-    /// pulls an image, so nothing else reads it concurrently.
-    #[tokio::test]
-    async fn a_create_against_a_404_repository_settles_as_failed() {
+    /// the backend exposes today. `backends/nix.rs` has a sibling test that does
+    /// the same, and both live in this crate's one test binary, so the lock is
+    /// what keeps them from reading each other's stub repository.
+    ///
+    /// Plain `#[test]` driving its own current-thread runtime: a
+    /// `std::sync::MutexGuard` held across `.await` trips clippy's
+    /// `await_holding_lock`, which `-D warnings` makes fatal.
+    #[test]
+    fn a_create_against_a_404_repository_settles_as_failed() {
+        use crate::test_support::{repo_config_lock, EnvVarGuard};
+        let _lock = repo_config_lock();
         let dir = tempfile::tempdir().unwrap();
         let repo = stub_repo("404 Not Found", "nope");
         let cfg = dir.path().join("config.toml");
         std::fs::write(&cfg, format!("repositories = [\"{repo}\"]\n")).unwrap();
-        let previous = std::env::var_os("RIG_USER_CONFIG");
-        std::env::set_var("RIG_USER_CONFIG", &cfg);
+        let _env = EnvVarGuard::set_config(&cfg);
         let registry = SessionRegistry::new(
             dir.path(),
             dir.path(),
@@ -1609,16 +1614,18 @@ mod tests {
             env: Default::default(),
         };
         registry.begin_create(&mut spec).unwrap();
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            registry.run_create(spec.clone()),
-        )
-        .await;
-        match previous {
-            Some(value) => std::env::set_var("RIG_USER_CONFIG", value),
-            None => std::env::remove_var("RIG_USER_CONFIG"),
-        }
-        let settled = result.expect("a failed pull must settle, not hang");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let settled = runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                registry.run_create(spec.clone()),
+            )
+            .await
+        });
+        let settled = settled.expect("a failed pull must settle, not hang");
         assert_eq!(settled.status, SessionStatus::Failed);
         let error = settled.error.expect("the pull error is recorded");
         assert!(
