@@ -104,10 +104,11 @@ describe("RuntimeClient", () => {
     }));
     const created = await client(fetchFn).create({
       name: "n1",
-      agent: "repo.slopkit.dev/agency-developer:latest",
+      agent: "agency-developer",
       backend: "nix",
       work: { prompt: "hi", context: { role: "developer" } },
       workdir: { kind: "clone", url: "https://example.com/repo.git", ref: "main" },
+      env: { KIT_TOKEN_OPERATOR: "glpat-x", KIT_SESSION_NAME: "agency-operator-c1" },
     });
     expect(created.id).toBe("new");
     expect(calls[0]).toMatchObject({
@@ -115,10 +116,11 @@ describe("RuntimeClient", () => {
       method: "POST",
       body: {
         name: "n1",
-        agent: "repo.slopkit.dev/agency-developer:latest",
+        agent: "agency-developer",
         backend: "nix",
         work: { prompt: "hi", context: { role: "developer" } },
         workdir: { kind: "clone", url: "https://example.com/repo.git", ref: "main" },
+        env: { KIT_TOKEN_OPERATOR: "glpat-x", KIT_SESSION_NAME: "agency-operator-c1" },
       },
     });
   });

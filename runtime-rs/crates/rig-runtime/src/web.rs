@@ -4,7 +4,7 @@
 //! Improvements: the Session tab drives `<slopkit-chat>` through the new
 //! `acpChat` ACP transport (`/v1/acp`) instead of a receive-only socket + REST.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use axum::{
@@ -220,6 +220,36 @@ fn percent_decode(raw: &str) -> String {
         .collect()
 }
 
+/// Parse the start form's environment textarea: one `KEY=value` per line.
+///
+/// Blank lines and `#` comments are ignored so a human can paste a commented
+/// block. Anything else without an `=` is an error naming the line number,
+/// rather than a silently dropped variable: the operator PAT this form exists to
+/// carry fails loudly when misspelled. Keys are trimmed; values keep everything
+/// after the first `=` (a `=` in a token stays part of the value) with only the
+/// surrounding whitespace trimmed.
+fn parse_env_block(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (i, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            return Err(format!(
+                "environment line {} is not KEY=value: {trimmed:?}",
+                i + 1
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("environment line {} has an empty key", i + 1));
+        }
+        out.insert(key.to_string(), value.trim().to_string());
+    }
+    Ok(out)
+}
+
 async fn create_from_form(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -245,6 +275,12 @@ async fn create_from_form(
         .get("name")
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty());
+    let env = match parse_env_block(form.get("env").map(String::as_str).unwrap_or("")) {
+        Ok(env) => env,
+        Err(message) => {
+            return (StatusCode::BAD_REQUEST, format!("{message}\n")).into_response();
+        }
+    };
     let mut spec = rig_runtime_core::session::SessionSpec {
         id: uuid::Uuid::new_v4().to_string(),
         name,
@@ -255,7 +291,7 @@ async fn create_from_form(
             context: None,
         }),
         workdir: None,
-        env: Default::default(),
+        env,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -826,6 +862,9 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
         <label for="start-prompt">Prompt
           <textarea id="start-prompt" name="prompt" rows="3" placeholder="Optional first message"{disabled}></textarea>
         </label>
+        <label for="start-env">Environment
+          <textarea id="start-env" name="env" rows="3" placeholder="KEY=value, one per line (optional)" spellcheck="false"{disabled}></textarea>
+        </label>
         <button type="submit" class="start-btn"{disabled}>Start</button>
       </div>
     </form>"##,
@@ -1126,7 +1165,7 @@ a:hover { text-decoration: underline; }
 .start-form { display: grid; gap: 0.75rem; margin: 0 0 1.5rem; padding: 1.1rem 1.2rem; border-radius: 1rem; border: 1px solid var(--surface-border); background: var(--surface); }
 .start-form h2 { margin: 0; font-family: var(--font-display); font-size: 1.05rem; font-weight: 700; letter-spacing: -0.03em; }
 .start-fields { display: grid; gap: 0.7rem; }
-@media (min-width: 768px) { .start-fields { grid-template-columns: minmax(16rem, 22rem) 1fr auto; align-items: stretch; } }
+@media (min-width: 768px) { .start-fields { grid-template-columns: minmax(16rem, 22rem) 1fr 1fr auto; align-items: stretch; } }
 .start-form label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; color: var(--text-muted); }
 .start-form input, .start-form textarea { font: inherit; padding: 0.5rem 0.7rem; border-radius: 0.65rem; border: 1px solid var(--surface-border); background: #0e1016; color: var(--text); }
 .start-form textarea { min-height: 4.5rem; resize: vertical; }
@@ -1479,6 +1518,53 @@ mod tests {
         ] {
             assert_eq!(kit_base_from(Some(raw)), DEFAULT_KIT_BASE, "{raw}");
         }
+    }
+
+    #[test]
+    fn parse_env_block_reads_key_values() {
+        let env = parse_env_block(
+            "\
+# operator session\n\
+KIT_TOKEN_OPERATOR=glpat-abc\n\
+\n\
+RIG_RUNTIME_TOKEN=rt\n\
+KIT_SESSION_NAME=agency-operator-c1\n",
+        )
+        .expect("parses");
+        assert_eq!(env.get("KIT_TOKEN_OPERATOR").map(String::as_str), Some("glpat-abc"));
+        assert_eq!(env.get("RIG_RUNTIME_TOKEN").map(String::as_str), Some("rt"));
+        assert_eq!(env.len(), 3);
+    }
+
+    #[test]
+    fn parse_env_block_keeps_equals_in_the_value() {
+        let env = parse_env_block("DATA=a=b=c").expect("parses");
+        assert_eq!(env.get("DATA").map(String::as_str), Some("a=b=c"));
+    }
+
+    #[test]
+    fn parse_env_block_trims_surrounding_whitespace() {
+        let env = parse_env_block("  KEY =  v  ").expect("parses");
+        assert_eq!(env.get("KEY").map(String::as_str), Some("v"));
+    }
+
+    #[test]
+    fn parse_env_block_rejects_a_line_without_equals() {
+        let err = parse_env_block("KIT_TOKEN_OPERATOR=ok\nBROKEN line\n").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn parse_env_block_rejects_an_empty_key() {
+        let err = parse_env_block("=value").unwrap_err();
+        assert!(err.contains("empty key"), "{err}");
+    }
+
+    #[test]
+    fn start_form_has_an_environment_field() {
+        let html = start_form("valid", &[start_agent_fixture("agency-operator", "latest", true)]);
+        assert!(html.contains("name=\"env\""), "{html}");
+        assert!(html.contains("for=\"start-env\""), "{html}");
     }
 
     #[test]
