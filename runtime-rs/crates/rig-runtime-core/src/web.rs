@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rig_core::core::card::RepoCatalogEntry;
+use rig_core::core::card::{CardSecret, RepoCatalogEntry};
 use rig_core::core::image_ref::ImageKind;
 use rig_core::registry::local_images::open_rig_db;
 
@@ -378,9 +378,13 @@ pub struct StartAgentOption {
     /// rather than the derived `/avatars/<name>.svg` placeholder. A cached row
     /// then never gives up a real avatar to a catalog placeholder.
     pub avatar_from_card: bool,
+    /// The env vars the agent's layers declare, from its card. The start form
+    /// pre-fills the non-secret defaults and lists the rest by name. Empty for a
+    /// catalog-only agent: its card is not on disk until it is pulled.
+    pub secrets: Vec<CardSecret>,
 }
 
-/// `(name, tag, image, pulled_at, avatar_url, description)`.
+/// `(name, tag, image, pulled_at, avatar_url, description, secrets_json)`.
 type AgentRow = (
     String,
     String,
@@ -388,6 +392,7 @@ type AgentRow = (
     String,
     Option<String>,
     Option<String>,
+    Vec<CardSecret>,
 );
 
 /// The picker's rows: locally pulled agents unioned with the agents the
@@ -453,6 +458,14 @@ fn read_pulled_agent_rows(data_dir: &Path) -> Vec<AgentRow> {
                 .map(str::to_string)
                 .filter(|value| !value.is_empty())
         };
+        // The card's `secrets` carry name, required, description, default and
+        // the secret flag. An older card without the new fields still parses
+        // (they default), it just pre-fills nothing.
+        let secrets: Vec<CardSecret> = card
+            .as_ref()
+            .and_then(|card| card.get("secrets"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
         agents.push((
             row.0,
             row.1,
@@ -460,13 +473,14 @@ fn read_pulled_agent_rows(data_dir: &Path) -> Vec<AgentRow> {
             row.4,
             text("avatarUrl"),
             text("description"),
+            secrets,
         ));
     }
     agents
 }
 
 fn option_from_row(row: AgentRow) -> StartAgentOption {
-    let (name, tag, image, _, avatar, description) = row;
+    let (name, tag, image, _, avatar, description, secrets) = row;
     let avatar_src = agent_avatar_src(&name, &image, avatar.as_deref());
     StartAgentOption {
         avatar_src,
@@ -478,6 +492,7 @@ fn option_from_row(row: AgentRow) -> StartAgentOption {
         image,
         description: description.unwrap_or_default(),
         pulled: true,
+        secrets,
     }
 }
 
@@ -496,6 +511,9 @@ fn option_from_catalog(entry: &RepoCatalogEntry) -> StartAgentOption {
         image,
         description: entry.description.clone(),
         pulled: false,
+        // The catalog entry carries no secrets; the card that has them lands on
+        // disk only after a pull.
+        secrets: Vec::new(),
     }
 }
 
