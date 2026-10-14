@@ -563,7 +563,6 @@ mod tests {
 
     use rig_core::core::card::ArtifactCard;
     use rig_core::core::error::RigError;
-    use rig_core::core::image_ref::ImageKind;
     use rig_core::registry::catalog::CatalogCache;
     use rig_core::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
     use std::io::{Read, Write};
@@ -673,10 +672,6 @@ mod tests {
     }
 
     // --- picker rows: local `images` union repository catalogs ---
-
-    use rig_core::core::card::ArtifactCard;
-    use rig_core::core::image_ref::ImageKind;
-    use rig_core::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
 
     struct TempDir(std::path::PathBuf);
 

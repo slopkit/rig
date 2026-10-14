@@ -1576,14 +1576,19 @@ mod tests {
 
     /// A catalog-only agent whose repository has no `card.json` must settle as
     /// `failed` with the pull error, not hang in `creating` and not panic.
+    ///
+    /// `NixBackend` resolves repositories through `load_user_repositories()`,
+    /// which reads the process-global `RIG_USER_CONFIG`; that is the only seam
+    /// the backend exposes today, so this test owns the variable for its span
+    /// and restores whatever was there before. No sibling test in this binary
+    /// pulls an image, so nothing else reads it concurrently.
     #[tokio::test]
     async fn a_create_against_a_404_repository_settles_as_failed() {
         let dir = tempfile::tempdir().unwrap();
         let repo = stub_repo("404 Not Found", "nope");
         let cfg = dir.path().join("config.toml");
         std::fs::write(&cfg, format!("repositories = [\"{repo}\"]\n")).unwrap();
-        // `load_user_repositories` reads the process env; set it for the resolve
-        // call the create makes and restore it afterwards.
+        let previous = std::env::var_os("RIG_USER_CONFIG");
         std::env::set_var("RIG_USER_CONFIG", &cfg);
         let registry = SessionRegistry::new(
             dir.path(),
@@ -1609,7 +1614,10 @@ mod tests {
             registry.run_create(spec.clone()),
         )
         .await;
-        std::env::remove_var("RIG_USER_CONFIG");
+        match previous {
+            Some(value) => std::env::set_var("RIG_USER_CONFIG", value),
+            None => std::env::remove_var("RIG_USER_CONFIG"),
+        }
         let settled = result.expect("a failed pull must settle, not hang");
         assert_eq!(settled.status, SessionStatus::Failed);
         let error = settled.error.expect("the pull error is recorded");
