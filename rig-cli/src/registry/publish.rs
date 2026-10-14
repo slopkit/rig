@@ -227,7 +227,7 @@ impl CatalogFetch for S3CatalogFetch<'_> {
     fn fetch_public(&self, repo: &str) -> Result<Option<String>, RigError> {
         // The one anonymous-HTTPS fetch both loaders use: `rig-core` owns the
         // request and the parse, `rig-cli` adds the authenticated S3 fallback.
-        Ok(rig_core::registry::catalog::load_public_catalog_text(repo)?)
+        rig_core::registry::catalog::load_public_catalog_text(repo)
     }
 
     fn read_key(&self, key: &str) -> Result<Option<String>, RigError> {
