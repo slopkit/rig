@@ -1,108 +1,128 @@
-# Add the `operator` image to the runtime Start session picker
+# Start session picker lists every agent in the registry, pulling on demand
 
-Status: draft (kit::spec). Scope: a published `operator` agent must show up in
-the runtime homepage's "Start a session" Agent combobox.
+Status: draft (kit::spec). Scope: the runtime homepage's "Start a session"
+Agent combobox must offer every agent any configured repository publishes —
+not only images this runtime has already pulled — and a session started from
+one of those refs must pull it on create.
 
 ## Problem
 
 `render_summary_page` → `start_form` (`runtime-rs/crates/rig-runtime/src/web.rs`)
 builds the Agent combobox from `list_start_agents(&state.data_dir)`
 (`rig-runtime-core/src/web.rs`), which reads `images WHERE kind = 'agent'` from
-`$RIG_DATA_DIR/rigdb.sqlite` and keeps one row per name (a `latest` tag when
-present, else newest `pulled_at`). The menu therefore shows exactly the agent
-images this runtime has already pulled, and nothing else.
+`$RIG_DATA_DIR/rigdb.sqlite`. The local table is written in exactly one place:
+`resolve_image_outputs` in `backends/nix.rs`, after a pull succeeds. So the menu
+offers only agents that have already been started once on this host.
 
-There is no `operator` agent in the repo: `agents/` holds `deepwriter`,
-`devops`, `echo`, `github-skill-demo`, `gitlab-only`, `slack-agent`, `support`,
-`wito-opencode`. Nothing in `layers/`, `modules/`, or `AGENTS.md` uses the name
-either. So "add operator to the select options" is two pieces of work:
+Consequences:
 
-1. **Create and publish an `operator` agent image** (new agent under `agents/`,
-   or an existing one renamed). Without this the name is not pullable and a
-   menu entry would start a session that fails on pull.
-2. **Make sure it appears in the picker** once pulled. The menu is
-   data-driven, so this is mostly verification — but `latest_pulled_agent_options`
-   collapses several rows into one per name, and that dedupe is where an option
-   can go missing.
+- A freshly deployed runtime shows an empty or near-empty Agent field. The
+  catalog the repositories publish is not consulted, even though the runtime
+  already resolves against it on create.
+- `operator` — and every other agent published to `repo.slopkit.dev` — is
+  invisible until someone else starts one first.
+- An agent is only in the menu if it lives where the runtime's local pull path
+  found it; an agent composed from another repository is not listed.
+
+`RepoCatalog` / `RepoCatalogEntry` (`core/card.rs`) already model a repository's
+`catalog.json` (`agents`, `layers`, per-entry `name`, `latest`, `description`,
+`image`, `avatarUrl`, `versions`), and the runtime already reads user-configured
+repositories (`load_user_repositories`) when pulling. The listing side simply
+never uses them.
 
 ## Solution
 
-### 1. The `operator` agent (new)
+Make the picker's source the union of **pulled** (local DB) and **published**
+(repository catalogs), and let create pull anything in that union. No hardcoded
+agent names.
 
-`agents/operator/default.nix`, following the `support` / `devops` shape:
-
-```nix
-{ lib, layers, ... }:
-{
-  agent = {
-    name = "operator";
-    description = "…";
-    compose = [ … ];
-  };
-}
-```
-
-The compose list is the open question (below). It must at minimum produce a
-session root that can run a harness (`opencode` or `claude` layer plus a model
-layer), and it must be `publish = true` (the default). Register it in the root
-flake's catalog (the bundled checks in `flake.nix` touch
-`catalog.agents.<name>`), and add a check that the catalog entry exists, so a
-typo in the directory name fails the build.
-
-Publish: `rig publish --all repo.slopkit.dev` covers every catalog agent except
-opted-out ones, so the new agent goes out with the next default-branch publish
-once it is in the catalog.
-
-### 2. The picker
-
-- Keep the shape: `value` = image ref, `label` = name, `hint` = `@tag`,
-  `initials` for the face, avatar from `card_json` `avatarUrl`; embedded
-  `#start-agent-options` keeps `name`, `tag`, `image`, `avatarSrc`. A new option
-  must not invent a second shape.
-- Pin `latest_pulled_agent_options` with a unit test: name → chosen row, for
-  (a) a `latest` tag present, (b) no `latest`, several tags, (c) one tag only.
-  That is the rule that decides whether `operator` shows up, so it must not be
-  silently changeable.
-- No hardcoded agent list in the runtime. A runtime that has not pulled
-  `operator` still starts it when the user pastes the ref (`POST /sessions`
-  pulls on create).
+1. **Fetch repository catalogs.** For each URL in `load_user_repositories()`,
+   GET `<repo>/catalog.json` (anonymous HTTPS first — the same preference
+   `loadCatalog` already implements for publish; S3 signed as the fallback when
+   the repo is `s3://`). Parse into `RepoCatalog`. Cache in memory with a short
+   TTL (minutes) so the homepage does not fetch on every request; a failed
+   fetch degrades to the local list plus a log line, never a 500.
+2. **Merge for the picker.** `list_start_agents` (or a new
+   `list_start_agent_options`) returns one row per agent name:
+   - a locally pulled agent keeps today's rule (a `latest` tag when present,
+     else newest `pulled_at`);
+   - an agent that is only in a catalog appears with its `latest` tag, catalog
+     `image` ref, `description`, and `avatarUrl`;
+   - a pulled row wins over a catalog row of the same name (it is what actually
+     starts), but the catalog fills in an avatar/description the DB lacks.
+3. **Render.** Keep the option shape: combobox `value` = image ref, `label` =
+   name, `hint` = `@tag`, `initials`; embedded `#start-agent-options` keeps
+   `name`, `tag`, `image`, `avatarSrc`. Mark a not-yet-pulled option so the UI
+   can say "will pull on start" instead of implying it is ready. The combobox
+   stays free-text: a pasted ref for an agent in no catalog still works.
+4. **Create pulls on demand.** `create_from_form` already posts to
+   `POST /sessions`, and `resolve_image_outputs` pulls and records the image.
+   Verify (test) that an agent offered only by a catalog reference creates:
+   pull → realize → record → session, with the session starting normally. A
+   pull failure returns a session in `failed` with the pull error in the
+   process log, not a silent hang.
+5. **`operator` is just one row.** It is a new agent, not part of this task
+   (the human confirmed). Once published, it appears like any other catalog
+   entry, with no code change beyond what this task builds.
 
 ## Delivery shape
 
-- Size: tiny-to-small.
+- Size: medium.
 - Shape: single-task — one `kit::task` MR.
-- Rationale: one new agent directory plus the picker test. Publishing rides the
-  existing `publish --all` job, so no extra MR. The task does both halves so a
-  menu change is never claimed done against an unpublished agent.
+- Rationale: one data-source change in `rig-runtime-core` (catalog fetch + cache
+  + merge) plus its renderer and tests. Splitting fetch from merge would ship a
+  half-used fetch MR for no benefit. The task is *not* an epic: it is one
+  coherent change to how the picker is populated, provable end to end on one
+  runtime.
 
 ## Acceptance
 
-- `rig pull operator@latest repo.slopkit.dev` succeeds on a fresh runtime, and a
-  session created from that ref runs.
-- With `operator` in `$RIG_DATA_DIR/rigdb.sqlite` (`kind = 'agent'`), the
-  homepage Agent combobox lists `operator` with its tag hint and avatar, like
-  every other pulled agent.
-- `nix flake check` (`bun run test:nix`) passes with the new agent in the
-  catalog; the bundled catalog check names `operator`.
-- A unit test covers `latest_pulled_agent_options` for the three tag cases.
-- Pasting a ref for an unpulled agent still creates (and pulls) the session.
+- On a runtime that has pulled nothing, the Start session Agent combobox lists
+  every agent `repo.slopkit.dev/catalog.json` publishes (name, `@latest` tag,
+  avatar), plus any locally pulled agent not in the catalog.
+- Starting a session from a catalog-only option pulls the image and creates a
+  running session; the option then also appears from the local DB on the next
+  load, without duplicating the row.
+- A repository that is unreachable does not break the page: the menu falls back
+  to the local list and the failure is logged once per TTL.
+- `operator@latest` appears in the combobox once published to the configured
+  repository, with no runtime code change specific to it.
+- Unit tests cover: catalog + DB merge (pulled wins, tag/dedupe rules), TTL
+  cache (one fetch per window, refetch after expiry), and catalog-fetch failure
+  fallback.
+- A pasted ref that is in no catalog still creates a session.
+- `bun run test:nix` and the runtime test suite pass; no `VERSION` hand-bump
+  (the default-branch pipeline does it).
 
 ## Open questions
 
-1. **What composes `operator`?** I have no brief for its behaviour. Smallest
-   useful default: same stack as `devops` (`base,secret-guard,git,gitlab,github`)
-   if it is a repo/forge operator, or `base,secret-guard,shell,unslop,opencode,deepseek`
-   if it should be a chat-driven agent like `deepwriter`. Which, and does it get
-   triggers the way `support` does?
-2. **Is `operator` new, or a rename of an existing agent** (`devops`?) — i.e.
-   should the old name stay published?
-3. **Which registry/tag** does "operator" mean — `operator@latest` on
-   `repo.slopkit.dev`, or a ref some other repo publishes?
+1. Should the whole catalog be listed, or agents only (`RepoCatalog.agents`)?
+   The Start session form starts agents, so the default here is agents only —
+   confirm the layer half stays out.
+2. Catalogue source: `repo.slopkit.dev` from `load_user_repositories()` and the
+   runtime's own config, or a fixed registry? If the runtime should read a
+   specific repo regardless of user config, say which.
+3. Should the picker pull on demand *when opened* (prefetch the list on page
+   load) or only at create? This spec pulls at create and lists from the
+   catalog; prefetching every entry would be a large first-page cost.
 
 ## Out of scope
 
+- Creating/publishing the `operator` agent itself (new agent, tracked
+  separately; this task only makes it visible).
 - A backend picker on the Start session form (`create_from_form` hardcodes
   `backend: "nix"`; `firecracker` is not running on the relay).
-- Hardcoding any agent name into the runtime's menu.
-- `rig session create` changes (the CLI already accepts any readable ref).
-- Trigger-created sessions (the webhook path names the session, not the menu).
+- Hardcoding any agent name into the runtime.
+- The hub website's browse/publish UX; this is the runtime page only.
+- Layers in the picker (agent images only).
+
+## Further notes
+
+- The runtime already resolves a bare `name@latest` against
+  `load_user_repositories()` (`registry/pull.rs`), so the listing path and the
+  create path can share one repository list — do not add a second config source.
+- `record_pulled_image` (`registry/local_images.rs`) is the only writer of the
+  local `images` table from the runtime side; keep it that way and derive the
+  not-pulled marker from "no row in `images`" rather than a new column.
+- `RepoCatalogEntry.image` is the pullable ref; prefer it over rebuilding
+  `name@latest` so a repository can point an agent at a different tag.
