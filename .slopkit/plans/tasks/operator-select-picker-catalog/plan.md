@@ -1,6 +1,6 @@
 ---
 title: Start session picker lists every agent in configured repository catalogs, pulling on demand
-status: "status::ready-for-review"
+status: "status::approved"
 kind: task
 spec: operator-select
 source_mr_iid: 37
