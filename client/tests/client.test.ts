@@ -160,6 +160,35 @@ describe("RuntimeClient", () => {
     });
   });
 
+  test("resume posts to the resume path and returns the woken session", async () => {
+    const { fetch: fetchFn, calls } = mockFetch(() => ({
+      status: 200,
+      body: { id: "s1", name: "agency-operator-c1", agent: "agency-operator", status: "idle" },
+    }));
+    const resumed = await client(fetchFn).resume("s1");
+    expect(resumed).toEqual({
+      id: "s1",
+      name: "agency-operator-c1",
+      agent: "agency-operator",
+      status: "idle",
+    });
+    expect(calls[0]).toMatchObject({
+      url: "https://runtime.example/v1/sessions/s1/resume",
+      method: "POST",
+    });
+  });
+
+  test("resume throws RuntimeHttpError on failure", async () => {
+    const { fetch: fetchFn } = mockFetch(() => ({ status: 409, body: "nope" }));
+    try {
+      await client(fetchFn).resume("s1");
+      throw new Error("expected throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(RuntimeHttpError);
+      expect((e as RuntimeHttpError).status).toBe(409);
+    }
+  });
+
   test("delete ignores 404", async () => {
     const { fetch: fetchFn, calls } = mockFetch(() => ({ status: 404 }));
     await client(fetchFn).delete("gone");

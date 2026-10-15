@@ -58,10 +58,12 @@ impl SessionStatus {
         )
     }
 
-    /// Statuses that may be woken to run another turn: idle in place, or
-    /// archived (resume restarts processes on the existing home).
+    /// Statuses that may be woken to run another turn: idle in place, archived
+    /// (parked but the home survives), or stopped (processes down, home still
+    /// on disk). Resume restarts processes on the existing home, so a stopped
+    /// session keeps its harness transcript instead of being recreated.
     pub fn is_resumable(self) -> bool {
-        matches!(self, Self::Idle | Self::Archived)
+        matches!(self, Self::Idle | Self::Archived | Self::Stopped)
     }
 }
 

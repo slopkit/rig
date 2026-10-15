@@ -166,6 +166,24 @@ export class RuntimeClient {
     };
   }
 
+  /**
+   * Wake a parked session (`idle` / `archived` / `stopped`) on its existing
+   * home, so its harness transcript is kept. Returns the resumed record.
+   */
+  async resume(idOrName: string): Promise<RuntimeSession> {
+    const res = await this.request(
+      `/v1/sessions/${encodeURIComponent(idOrName)}/resume`,
+      { method: "POST" },
+    );
+    if (!res.ok) {
+      throw new RuntimeHttpError(
+        res.status,
+        `resume session ${idOrName} failed: ${res.status} ${await res.text()}`,
+      );
+    }
+    return (await res.json()) as RuntimeSession;
+  }
+
   async delete(idOrName: string): Promise<void> {
     const res = await this.request(`/v1/sessions/${encodeURIComponent(idOrName)}`, {
       method: "DELETE",

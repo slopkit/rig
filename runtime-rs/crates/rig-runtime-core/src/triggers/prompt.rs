@@ -162,10 +162,13 @@ pub struct ResolvedTriggerSession {
     pub session: Option<SessionRecord>,
 }
 
-fn is_dead(record: &SessionRecord) -> bool {
+/// Terminal: nothing on disk to wake, so a prompt cannot reuse it. `stopped`
+/// is not terminal — `resume` restarts its processes on the surviving home, so
+/// the harness transcript is kept.
+fn is_terminal(record: &SessionRecord) -> bool {
     matches!(
         record.status,
-        SessionStatus::Stopped | SessionStatus::Failed
+        SessionStatus::Failed | SessionStatus::Recycled
     )
 }
 
@@ -195,7 +198,7 @@ pub async fn resolve_trigger_session(
     }
 
     if let Ok(Some(exact)) = registry.get_by_name(canonical) {
-        if !is_dead(&exact) {
+        if !is_terminal(&exact) {
             return settle_trigger_session(registry, exact).await;
         }
     }
@@ -233,19 +236,18 @@ async fn settle_trigger_session(
         .ok()
         .flatten()
         .unwrap_or(existing);
-    if is_dead(&session) {
-        let why = format!("is {}", session.status.as_str());
-        return reject(registry, &session, why);
-    }
     if session.status == SessionStatus::Creating {
         session = registry.when_settled(&session.id, 120_000).await;
     }
+    // Resume before the dead check: a stopped session is dead by status but its
+    // home survives, so it wakes on the existing transcript rather than being
+    // rejected (and the caller falling back to a fresh session).
     if session.status.is_resumable() || session.status == SessionStatus::Suspended {
         if let Ok(resumed) = registry.resume(&session.id).await {
             session = resumed;
         }
     }
-    if is_dead(&session) {
+    if is_terminal(&session) {
         let why = format!("settled to {}", session.status.as_str());
         return reject(registry, &session, why);
     }
@@ -405,8 +407,21 @@ mod tests {
     #[test]
     fn archived_is_live_for_triggers() {
         assert!(live_status(SessionStatus::Archived));
-        assert!(!is_dead(&SessionRecord {
+        assert!(!is_terminal(&SessionRecord {
             status: SessionStatus::Archived,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn stopped_is_resumable_not_terminal() {
+        assert!(SessionStatus::Stopped.is_resumable());
+        assert!(!is_terminal(&SessionRecord {
+            status: SessionStatus::Stopped,
+            ..Default::default()
+        }));
+        assert!(is_terminal(&SessionRecord {
+            status: SessionStatus::Failed,
             ..Default::default()
         }));
     }

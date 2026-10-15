@@ -75,20 +75,24 @@ triggers.mention = {
 
 Resolve **once** per POST, before handler fan-out, when any matching trigger has a `prompt` **or** a `session` template. Handler-only triggers with `session` therefore create the channel session so Process logs have a home. Triggers with neither still create no session.
 
-Let `canonical` be the name from **Name**. Live = `running` | `idle` | `creating` | `suspended`. Dead = `stopped` | `failed`. NATO siblings are names `allocateSessionName` would emit from `canonical` as the series base (`canonical`, `canonical-alpha`, …).
+Let `canonical` be the name from **Name**. Live = `running` | `idle` | `creating` | `suspended`. Parked = `stopped` | `suspended` | `archived` (the home survives and `resume` restarts its processes on it). Terminal = `failed` | `recycled` (nothing to wake). NATO siblings are names `allocateSessionName` would emit from `canonical` as the series base (`canonical`, `canonical-alpha`, …).
 
 Unpinned:
 
-1. Live session named `canonical` → use it (wait if `creating`; resume `idle`/`suspended`).
+1. Session named `canonical` that is not terminal → use it (wait if `creating`; resume `idle`/`suspended`/`stopped`/`archived`).
 2. Else newest live NATO sibling of `canonical` → use it.
 3. Else create: `canonical` if that name is free, otherwise the next free NATO name from that base. Workdir still comes from `?workdir*` or the backend default.
 
 Pinned (`?session=`):
 
-- Same live/create path on that exact name.
-- Dead exact name → 409, no create, no sibling hunt. Handler IO still tees onto that record when it exists.
+- Same not-terminal/create path on that exact name.
+- Terminal exact name → 409, no create, no sibling hunt. Handler IO still tees onto that record when it exists.
 
-Prompt delivery (when a matching trigger has `prompt`) is unchanged after the session is resolved: render the prompt file, `enqueueSessionWork`, ACP turn. A dead pinned session does not enqueue.
+Prompt delivery (when a matching trigger has `prompt`) is unchanged after the session is resolved: render the prompt file, `enqueueSessionWork`, ACP turn. A terminal pinned session does not enqueue.
+
+`stopped` was moved out of the terminal set so a long-lived session (the operational
+case: an operator session that idled out and stopped) keeps its harness transcript
+when a later trigger wakes it, instead of being replaced by a fresh sibling.
 
 ## HTTP
 

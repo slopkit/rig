@@ -373,7 +373,10 @@ impl Backend for NixBackend {
 fn resume_accepts(status: SessionStatus) -> bool {
     matches!(
         status,
-        SessionStatus::Idle | SessionStatus::Suspended | SessionStatus::Archived
+        SessionStatus::Idle
+            | SessionStatus::Suspended
+            | SessionStatus::Archived
+            | SessionStatus::Stopped
     )
 }
 
@@ -393,6 +396,11 @@ mod tests {
     fn resume_accepts_archived() {
         assert!(resume_accepts(SessionStatus::Archived));
         assert!(!resume_accepts(SessionStatus::Recycled));
+    }
+
+    #[test]
+    fn resume_accepts_stopped() {
+        assert!(resume_accepts(SessionStatus::Stopped));
     }
 
     #[tokio::test]
