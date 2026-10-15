@@ -17,8 +17,8 @@ Operators want one session per Slack workspace and channel, created when that ch
 1. Each trigger may declare an optional Mustache `session` string. Same render context as prompts: `payload`, `headers`, `query`, `body`.
 2. The runtime is still vendor-blind. It renders the catalog string, sanitizes it, prefixes the agent leaf, and upserts that name.
 3. Slack layers set `session = "{{payload.team_id}}-{{payload.event.channel}}"`. Threads stay on that session; `thread_ts` remains prompt data.
-4. `?session=` still pins a name for debugging. Pinned stopped/failed is 409.
-5. A live session with the canonical name is reused. A dead canonical name does not 409: the runtime takes a live NATO sibling (`…-alpha`, …) or creates one.
+4. `?session=` still pins a name for debugging. Pinned terminal (`failed`/`recycled`) is 409.
+5. A not-terminal session with the canonical name is reused (resumed if `idle`/`archived`/`stopped`). A terminal canonical name does not 409: the runtime takes a live NATO sibling (`…-alpha`, …) or creates one.
 
 ## Non-goals
 

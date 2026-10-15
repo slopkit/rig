@@ -28,8 +28,12 @@ The persist design explicitly listed "wiping those orphan dirs" and "inventing r
 | `recycled` | Terminal, trimmed | gone | home/workdir removed, `state/` kept | no |
 
 - `is_live()` is unchanged (`creating | running | idle | suspended`), so attach, shell, ACP gating, and boot recovery keep their current meaning. An archived session is not "live".
-- Add `is_resumable()` = `idle | archived`. Triggers and the prompt path use it.
-- `recycled` is terminal: it never resumes. A trigger on a recycled name follows the existing dead-session path and creates a fresh session.
+- Add `is_resumable()` = `idle | archived | stopped`. The trigger path uses it. The HTTP prompt and shell routes keep their own stricter guard (below), so they still reject `stopped` until it is resumed.
+- `stopped` is resumable, not terminal: its processes are down but its home is
+  still on disk, so `resume` restarts them on that home and the harness
+  transcript survives. A trigger on a stopped name wakes it in place instead of
+  creating a sibling.
+- `recycled` is terminal: it never resumes. A trigger on a recycled name follows the existing terminal-session path and creates a fresh session.
 
 ### Timestamps
 
@@ -119,7 +123,7 @@ A `tokio::spawn` interval task in `rig-runtime` (the first periodic task in the 
 
 All cleanup jobs in a pass run under one `tokio::sync::Semaphore` with `RIG_GC_MAX_CONCURRENCY` permits (default 1), so passes never stampede. `creating`, `running`, and `suspended` sessions are skipped.
 
-`Backend::park` is a new trait method (`backends/mod.rs`) that stops processes and leaves status to the caller; nix implements it as the body of `stop` (`nix.rs:357-363`) without setting `stopped`. `resume` (`nix.rs:326-344`) accepts `Archived` in addition to `Idle | Suspended`.
+`Backend::park` is a new trait method (`backends/mod.rs`) that stops processes and leaves status to the caller; nix implements it as the body of `stop` (`nix.rs:357-363`) without setting `stopped`. `resume` (`nix.rs:326-344`) accepts `Archived` and `Stopped` in addition to `Idle | Suspended`.
 
 ## What recycle keeps and removes
 
@@ -138,10 +142,10 @@ SQLite rows (`sessions`, `session_updates`, `session_logs`) are never removed by
 
 ## Re-trigger
 
-- `resolve_trigger_session` (`triggers/prompt.rs:182-212`) and `settle_trigger_session` (`:226-258`) treat `archived` as resumable: resume in place (`backend.resume` restarts MCP + services on the existing home) and run. The `is_dead`/`live_status` helpers gain `archived` on the live side.
+- `resolve_trigger_session` (`triggers/prompt.rs`) and `settle_trigger_session` treat `archived` and `stopped` as resumable: resume in place (`backend.resume` restarts MCP + services on the existing home) and run. The terminal test is `is_terminal` (`failed | recycled`); `live_status` keeps `archived` on the live side. Resume runs **before** that check, so a `stopped` name wakes on its surviving transcript instead of being rejected.
 - Resume sets `lastActiveAt = now` and clears `archivedAt`, so the reaper cannot immediately re-archive a session that has just been woken before its next turn settles.
-- The HTTP prompt guard (`main.rs:425-433`) and the website prompt reject (`web.rs:248-260`) accept `archived` and route through `ensure_session_runtime` / `resume`.
-- `recycled` stays dead, so a trigger creates a fresh session as today. Kept state is **archival only** — it is not restored into a replacement session.
+- The HTTP prompt guard (`main.rs:425-433`) and the website prompt reject (`web.rs:248-260`) accept `archived` and route through `ensure_session_runtime` / `resume`. They still reject `stopped` (`web.rs:331-345`) — the trigger path resumes it first; a direct prompt or `rig shell` on a stopped session gets a 409 until something resumes it.
+- `recycled` stays terminal, so a trigger creates a fresh session as today. Kept state is **archival only** — it is not restored into a replacement session.
 
 ## API, CLI, website
 
