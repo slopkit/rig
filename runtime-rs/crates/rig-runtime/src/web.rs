@@ -1625,14 +1625,17 @@ GITLAB_HOST=gitlab.techtailors.net\n",
 
     #[test]
     fn start_form_has_an_environment_field() {
-        let html = start_form(
+        let page = render_summary_page(
+            &[],
             "valid",
             &[start_agent_fixture("agency-operator", "latest", true)],
+            false,
         );
-        assert!(html.contains("name=\"env\""), "{html}");
-        assert!(html.contains("for=\"start-env\""), "{html}");
-        // The script that fills the field from the picked agent ships with it.
-        assert!(html.contains("paintEnv"), "{html}");
+        assert!(page.contains("name=\"env\""), "{page}");
+        assert!(page.contains("for=\"start-env\""), "{page}");
+        // The script that fills the field from the picked agent ships on the
+        // same page, after the form.
+        assert!(page.contains("paintEnv"), "{page}");
     }
 
     #[test]
