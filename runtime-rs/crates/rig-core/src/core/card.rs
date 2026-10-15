@@ -13,6 +13,13 @@ pub struct CardSecret {
     pub name: String,
     pub required: bool,
     pub description: Option<String>,
+    /// The layer's declared default, when it has one. The start form pre-fills
+    /// this for a non-secret var so a human sees the value the layer expects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default: Option<String>,
+    /// True when the layer marks the value secret. The form lists the name but
+    /// never renders a value for it, even a default.
+    pub secret: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -335,7 +342,7 @@ mod tests {
             "compose": ["shell"],
             "depends": [],
             "layers": [{"name": "base", "tag": "latest", "image": "x", "cardUrl": "y", "storePath": "/nix/store/abc", "sizeBytes": 12}],
-            "secrets": [{"name": "TOKEN", "required": true, "description": "api token"}],
+            "secrets": [{"name": "TOKEN", "required": true, "description": "api token", "default": "abc", "secret": true}],
             "skills": ["find-skills"],
             "mcp": [],
             "sandbox": {"networkAllow": 2, "writeAllow": 1},
@@ -375,6 +382,20 @@ mod tests {
         );
         assert_eq!(card.versions[0].published_at, "2026-01-01T00:00:00Z");
         assert_eq!(card.flake.as_ref().unwrap().nar_hash, "sha256-abc");
+        assert_eq!(card.secrets[0].default.as_deref(), Some("abc"));
+        assert!(card.secrets[0].secret);
+    }
+
+    #[test]
+    fn card_secret_default_and_flag_are_optional() {
+        // A card published before these fields existed still parses: no default,
+        // not secret. The form then lists the name with an empty value.
+        let json = r#"{"kind":"agent","name":"a","tag":"latest",
+            "secrets":[{"name":"PLAIN","required":false,"description":"d"}]}"#;
+        let card: ArtifactCard = serde_json::from_str(json).unwrap();
+        assert_eq!(card.secrets[0].name, "PLAIN");
+        assert_eq!(card.secrets[0].default, None);
+        assert!(!card.secrets[0].secret);
     }
 
     #[test]

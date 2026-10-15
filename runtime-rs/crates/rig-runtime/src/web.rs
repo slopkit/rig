@@ -4,7 +4,7 @@
 //! Improvements: the Session tab drives `<slopkit-chat>` through the new
 //! `acpChat` ACP transport (`/v1/acp`) instead of a receive-only socket + REST.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use axum::{
@@ -220,6 +220,42 @@ fn percent_decode(raw: &str) -> String {
         .collect()
 }
 
+/// Parse the start form's environment textarea: one `KEY=value` per line.
+///
+/// Blank lines and `#` comments are ignored so a human can paste a commented
+/// block. Anything else without an `=` is an error naming the line number,
+/// rather than a silently dropped variable: the operator PAT this form exists to
+/// carry fails loudly when misspelled. Keys are trimmed; values keep everything
+/// after the first `=` (a `=` in a token stays part of the value) with only the
+/// surrounding whitespace trimmed.
+fn parse_env_block(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (i, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            return Err(format!(
+                "environment line {} is not KEY=value: {trimmed:?}",
+                i + 1
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("environment line {} has an empty key", i + 1));
+        }
+        let value = value.trim();
+        // A blank value is left out rather than sent as an empty string: an unset
+        // var is what the layer expects when the human fills nothing in, and an
+        // empty value would shadow a host default with "".
+        if !value.is_empty() {
+            out.insert(key.to_string(), value.to_string());
+        }
+    }
+    Ok(out)
+}
+
 async fn create_from_form(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -245,6 +281,12 @@ async fn create_from_form(
         .get("name")
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty());
+    let env = match parse_env_block(form.get("env").map(String::as_str).unwrap_or("")) {
+        Ok(env) => env,
+        Err(message) => {
+            return (StatusCode::BAD_REQUEST, format!("{message}\n")).into_response();
+        }
+    };
     let mut spec = rig_runtime_core::session::SessionSpec {
         id: uuid::Uuid::new_v4().to_string(),
         name,
@@ -255,7 +297,7 @@ async fn create_from_form(
             context: None,
         }),
         workdir: None,
-        env: Default::default(),
+        env,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -785,6 +827,13 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
                 "avatarSrc": agent.avatar_src,
                 "description": agent.description,
                 "pulled": agent.pulled,
+                "secrets": agent.secrets.iter().map(|secret| serde_json::json!({
+                    "name": secret.name,
+                    "required": secret.required,
+                    "description": secret.description,
+                    "default": secret.default,
+                    "secret": secret.secret,
+                })).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -825,6 +874,9 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
         </div>
         <label for="start-prompt">Prompt
           <textarea id="start-prompt" name="prompt" rows="3" placeholder="Optional first message"{disabled}></textarea>
+        </label>
+        <label for="start-env">Environment
+          <textarea id="start-env" name="env" rows="4" placeholder="KEY=value, one per line; filled from the agent when you pick one" spellcheck="false"{disabled}></textarea>
         </label>
         <button type="submit" class="start-btn"{disabled}>Start</button>
       </div>
@@ -1126,7 +1178,7 @@ a:hover { text-decoration: underline; }
 .start-form { display: grid; gap: 0.75rem; margin: 0 0 1.5rem; padding: 1.1rem 1.2rem; border-radius: 1rem; border: 1px solid var(--surface-border); background: var(--surface); }
 .start-form h2 { margin: 0; font-family: var(--font-display); font-size: 1.05rem; font-weight: 700; letter-spacing: -0.03em; }
 .start-fields { display: grid; gap: 0.7rem; }
-@media (min-width: 768px) { .start-fields { grid-template-columns: minmax(16rem, 22rem) 1fr auto; align-items: stretch; } }
+@media (min-width: 768px) { .start-fields { grid-template-columns: minmax(16rem, 22rem) 1fr 1fr auto; align-items: stretch; } }
 .start-form label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; color: var(--text-muted); }
 .start-form input, .start-form textarea { font: inherit; padding: 0.5rem 0.7rem; border-radius: 0.65rem; border: 1px solid var(--surface-border); background: #0e1016; color: var(--text); }
 .start-form textarea { min-height: 4.5rem; resize: vertical; }
@@ -1206,6 +1258,30 @@ const START_AGENT_SCRIPT: &str = r##"
     const agentTag = document.getElementById("start-agent-tag");
     const agentOptions = JSON.parse(document.getElementById("start-agent-options")?.textContent || "[]");
     const agentNote = document.getElementById("start-agent-note");
+    const envField = document.getElementById("start-env");
+    // The agent's declared env, one KEY=value line per var. A non-secret default
+    // is pre-filled so the human sees the value the layer expects; a secret (or a
+    // var with no default) is listed by name with an empty value. Each var gets a
+    // comment line naming it and its description, so the description can never be
+    // read as the value.
+    function envLines(agent) {
+      const secrets = Array.isArray(agent?.secrets) ? agent.secrets : [];
+      if (!secrets.length) return "";
+      const lines = [];
+      for (const s of secrets) {
+        const parts = [s.name + ":"];
+        if (s.description) parts.push(s.description);
+        parts.push(s.required ? "(required)" : "(optional)");
+        lines.push("# " + parts.join(" "));
+        lines.push(s.secret || s.default == null ? s.name + "=" : s.name + "=" + s.default);
+      }
+      return lines.join("\n") + "\n";
+    }
+    function paintEnv(image) {
+      if (!envField) return;
+      const hit = agentOptions.find((a) => a.image === image);
+      envField.value = hit ? envLines(hit) : "";
+    }
     function parseAgentRef(image) {
       try {
         const path = new URL(image).pathname.split("/").pop() || image;
@@ -1221,6 +1297,7 @@ const START_AGENT_SCRIPT: &str = r##"
     function paintAgent(image) {
       if (!agentField) return;
       agentField.value = image || "";
+      paintEnv(image);
       if (!image) { agentFace?.classList.add("is-empty"); return; }
       const hit = agentOptions.find((a) => a.image === image);
       const parsed = parseAgentRef(image);
@@ -1453,6 +1530,7 @@ const PROCESS_SCRIPT: &str = r##"
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rig_core::core::card::CardSecret;
 
     #[test]
     fn kit_base_defaults_and_normalizes() {
@@ -1479,6 +1557,118 @@ mod tests {
         ] {
             assert_eq!(kit_base_from(Some(raw)), DEFAULT_KIT_BASE, "{raw}");
         }
+    }
+
+    #[test]
+    fn parse_env_block_reads_key_values() {
+        let env = parse_env_block(
+            "\
+# operator session\n\
+KIT_TOKEN_OPERATOR=glpat-abc\n\
+\n\
+RIG_RUNTIME_TOKEN=rt\n\
+KIT_SESSION_NAME=agency-operator-c1\n",
+        )
+        .expect("parses");
+        assert_eq!(
+            env.get("KIT_TOKEN_OPERATOR").map(String::as_str),
+            Some("glpat-abc")
+        );
+        assert_eq!(env.get("RIG_RUNTIME_TOKEN").map(String::as_str), Some("rt"));
+        assert_eq!(env.len(), 3);
+    }
+
+    #[test]
+    fn parse_env_block_keeps_equals_in_the_value() {
+        let env = parse_env_block("DATA=a=b=c").expect("parses");
+        assert_eq!(env.get("DATA").map(String::as_str), Some("a=b=c"));
+    }
+
+    #[test]
+    fn parse_env_block_trims_surrounding_whitespace() {
+        let env = parse_env_block("  KEY =  v  ").expect("parses");
+        assert_eq!(env.get("KEY").map(String::as_str), Some("v"));
+    }
+
+    #[test]
+    fn parse_env_block_rejects_a_line_without_equals() {
+        let err = parse_env_block("KIT_TOKEN_OPERATOR=ok\nBROKEN line\n").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn parse_env_block_rejects_an_empty_key() {
+        let err = parse_env_block("=value").unwrap_err();
+        assert!(err.contains("empty key"), "{err}");
+    }
+
+    #[test]
+    fn parse_env_block_skips_blank_values_and_comments() {
+        // The form pre-fills every declared var, secrets with an empty value.
+        // A blank value is omitted, not sent as "", and a leading `#` line is a
+        // comment rather than a var.
+        let env = parse_env_block(
+            "\
+# GITLAB_TOKEN: operator PAT (required)\n\
+GITLAB_TOKEN=\n\
+# GITLAB_HOST: GitLab host (optional)\n\
+GITLAB_HOST=gitlab.techtailors.net\n",
+        )
+        .expect("parses");
+        assert!(!env.contains_key("GITLAB_TOKEN"));
+        assert_eq!(
+            env.get("GITLAB_HOST").map(String::as_str),
+            Some("gitlab.techtailors.net")
+        );
+        assert_eq!(env.len(), 1);
+    }
+
+    #[test]
+    fn start_form_has_an_environment_field() {
+        let page = render_summary_page(
+            &[],
+            "valid",
+            &[start_agent_fixture("agency-operator", "latest", true)],
+            false,
+        );
+        assert!(page.contains("name=\"env\""), "{page}");
+        assert!(page.contains("for=\"start-env\""), "{page}");
+        // The script that fills the field from the picked agent ships on the
+        // same page, after the form.
+        assert!(page.contains("paintEnv"), "{page}");
+    }
+
+    #[test]
+    fn agent_options_json_carries_declared_secrets() {
+        let mut agent = start_agent_fixture("agency-operator", "latest", true);
+        agent.secrets = vec![
+            CardSecret {
+                name: "GITLAB_TOKEN".to_string(),
+                required: true,
+                description: Some("operator PAT".to_string()),
+                default: None,
+                secret: true,
+            },
+            CardSecret {
+                name: "GITLAB_HOST".to_string(),
+                required: false,
+                description: None,
+                default: Some("gitlab.techtailors.net".to_string()),
+                secret: false,
+            },
+        ];
+        let html = start_form("valid", &[agent]);
+        let json = html
+            .split("id=\"start-agent-options\">")
+            .nth(1)
+            .and_then(|rest| rest.split("</script>").next())
+            .expect("options block");
+        let parsed: serde_json::Value = serde_json::from_str(json).expect("valid JSON");
+        let secrets = parsed[0]["secrets"].as_array().expect("secrets array");
+        assert_eq!(secrets.len(), 2);
+        assert_eq!(secrets[0]["name"], "GITLAB_TOKEN");
+        assert_eq!(secrets[0]["secret"], true);
+        assert_eq!(secrets[1]["default"], "gitlab.techtailors.net");
     }
 
     #[test]
@@ -1539,6 +1729,7 @@ mod tests {
             description: String::new(),
             pulled,
             avatar_from_card: false,
+            secrets: Vec::new(),
         }
     }
 

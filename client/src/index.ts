@@ -17,6 +17,8 @@ export type CreateSessionInput = {
   backend?: "nix" | "firecracker";
   work?: { prompt?: string; context?: unknown };
   workdir?: WorkdirSpec;
+  /** Create-time session env, forwarded to the session's process. */
+  env?: Record<string, string>;
 };
 
 export type RuntimeClientOptions = {

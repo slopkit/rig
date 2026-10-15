@@ -44,6 +44,8 @@ pub fn layer_secrets(layer: &LayerMeta) -> Vec<CardSecret> {
             name: name.clone(),
             required: secret.required,
             description: Some(secret.description.clone()),
+            default: secret.default.clone(),
+            secret: secret.secret,
         })
         .collect()
 }
@@ -893,16 +895,37 @@ mod tests {
             Secret {
                 description: "DeepSeek API token".to_string(),
                 required: true,
-                ..Secret::default()
+                default: None,
+                secret: true,
+            },
+        );
+        source.secrets.insert(
+            "GITLAB_HOST".to_string(),
+            Secret {
+                description: "GitLab host".to_string(),
+                required: false,
+                default: Some("gitlab.techtailors.net".to_string()),
+                secret: false,
             },
         );
         assert_eq!(
             layer_secrets(&source),
-            vec![CardSecret {
-                name: "DEEPSEEK_API_KEY".to_string(),
-                required: true,
-                description: Some("DeepSeek API token".to_string()),
-            }]
+            vec![
+                CardSecret {
+                    name: "DEEPSEEK_API_KEY".to_string(),
+                    required: true,
+                    description: Some("DeepSeek API token".to_string()),
+                    default: None,
+                    secret: true,
+                },
+                CardSecret {
+                    name: "GITLAB_HOST".to_string(),
+                    required: false,
+                    description: Some("GitLab host".to_string()),
+                    default: Some("gitlab.techtailors.net".to_string()),
+                    secret: false,
+                },
+            ]
         );
     }
 
