@@ -351,8 +351,8 @@ What the modal can do on an error page is bounded by the routes:
   `401 unauthorized` body before any page renders, so the modal never appears
   on a bad-token form submit. It appears on the branches that run after
   `token_ok` passes: an `env` line that is not `KEY=value` and a rejected
-  create (`400`), an empty prompt and a prompt to a session that is not live
-  (`400`), a prompt to an unresolvable name (`404`), and a stop that fails
+  create (`400`), an empty prompt (`400`), a prompt to a session that is not
+  live (`409`), a prompt to an unresolvable name (`404`), and a stop that fails
   (`404`).
 - A spent `login` ticket still answers `401 invalid login ticket`.
 
@@ -367,8 +367,12 @@ follow from reading `page_scripts` and `settings_panel`, not from a test.
   the default set is now `running | idle | creating | failed`, not the three
   statuses it lists, and `?archived=1` is a toggle: `render_summary_page`
   renders "Hide archived" (`href="/"`) while the param is set and "Show
-  archived" (`href="/?archived=1"`) while it is not. The detail chip also
-  separates `failed` and `archived` from the healthy green.
+  archived" (`href="/?archived=1"`) while it is not. The link sits in the hero
+  under the lede, and `SUMMARY_REFRESH_SCRIPT` refetches `location.href` and
+  replaces only `stats-row` and `session-list`, so a poll never re-renders the
+  toggle. Switching it is a navigation; the answered page carries the other
+  variant. The detail chip also separates `failed` and `archived` from the
+  healthy green.
 - `AGENTS.md` is an agent instruction file, so this role leaves it alone. Its
   "Learned User Preferences" entry for the web UI (5 s poll, `.start-head`,
   `typedAgent`, avatar derivation, confirm on Stop, read-only composer) is
