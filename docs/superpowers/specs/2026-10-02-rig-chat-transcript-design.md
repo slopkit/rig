@@ -33,7 +33,9 @@ Replace the iframe with the reusable `<slopkit-chat>` element.
   removed for the session view (one composer).
 - **Fallback:** keep the `/transcript` route and the `web-transcript` build; the
   page links to the plain transcript as a fallback. Removing `web-transcript` is
-  a later change.
+  a later change. *(The link is gone as of `f721cae`: the route and build stay,
+  but no page in this repo reaches them. See
+  [As built (f721cae)](#as-built-f721cae).)*
 - **Auth:** the WS upgrade uses the existing token cookie;
   `authorizeSessionUpgrade` already reads it.
 
@@ -141,3 +143,61 @@ Session tab a same-origin `/transcript` iframe with the AI Elements renderer, wh
 the `<slopkit-chat>` element and `/transcript` survives as the fallback link. It also does not
 say that the page passes the session id and agent to the element, or that the element reads the
 context and git routes itself.
+
+## As built (f721cae)
+
+The session page lost two pieces of chrome, and the ACP bridge gained a tool-label pass.
+The `/transcript` route, the `/v1/sessions/:id/acp/ws` transport, and the `?replay=1`
+contract above are unchanged.
+
+The transcript link and the status line are gone from the served page.
+`render_detail_page` no longer emits `<a class="plain-transcript" href="…">Plain
+transcript</a>`, and `transcript_fallback_href` and `encode_query` went with it
+([`web.rs`](../../../runtime-rs/crates/rig-runtime/src/web.rs)). `SessionDetailView` drops
+`progress`, which existed only to feed the link's `progress=` query parameter. The
+`#stream-status` paragraph is gone in both token states, along with its `.stream-status`
+CSS, the `white-space: normal` phone rule, and the `statusEl` writes (streaming,
+disconnected, error). The log socket still connects, pings, and reconnects. The
+missing-token case is the single `.session-auth-hint` banner.
+
+The tests now assert absence. `an_anonymous_session_page_explains_the_token` checks that
+`id="stream-status"` is missing in both token states and that `plain-transcript` is
+missing on the valid page. `served_session_page_has_the_compact_chrome_hooks` dropped
+both needles from its list, and `session_page_status_wraps_and_controls_meet_touch_height`
+no longer looks for the stream-status wrap rule.
+
+The bridge normalizes tool labels. `normalize_tool_update` in
+[`acp.rs`](../../../runtime-rs/crates/rig-runtime-core/src/acp.rs) runs in `push_update`
+and in `restore`, so a replayed update goes through it too. For `tool_call` and
+`tool_call_update` only, it sets `name` from a known alias (`read_file`, `view`, `cat` to
+`read`; `write`, `apply_patch`, `multiedit` to `edit`; `shell`, `run`, `execute` to
+`bash`; `search` to `grep`; `ls` to `glob`), else from `kind` (`execute` to `bash`,
+`search` to `grep`, `fetch` to `read`), else it leaves the update alone. It then strips a
+leading `<name> `, `<raw name> `, or `<kind> ` from `title`, so `Read src/a.ts` becomes
+`src/a.ts`. A title whose verb is not the tool name (`Run tests` under `execute`) keeps
+its verb. The stored row carries the normalized form because `append_session_update`
+writes the stamped item after normalization. Tests:
+`a_tool_name_falls_back_to_the_kind`, `a_tool_name_alias_is_canonicalized`,
+`a_human_title_keeps_its_verb_when_it_is_not_the_tool_name`,
+`a_non_tool_update_is_unchanged`.
+
+One inference: an update persisted before `f721cae` renders normalized after recovery,
+so its `title` no longer matches what the harness sent. The code does this on purpose for
+label consistency, and no test covers an old row.
+
+### Docs still to update
+
+[`AGENTS.md`](../../../AGENTS.md) is off-limits to this role. Two lines in its runtime web
+UI bullet need a human edit. It says the Session tab reaches `/transcript` through a
+fallback link, where `/transcript` is now an unlinked route with no page in this repo
+pointing at it. It also says nothing about tool-label normalization, which is what makes
+Flue and OpenCode rows read the same.
+
+[`2026-10-27-runtime-web-ui-ux-fixes-design.md`](./2026-10-27-runtime-web-ui-ux-fixes-design.md)
+carries the third-pass section and is current.
+[`2026-09-13-opencode-acp-session-service-design.md`](./2026-09-13-opencode-acp-session-service-design.md)
+now points at it from the `params.update` paragraph.
+
+The earlier text in this file stays as written history. The Open questions entry ("Should
+the fallback link be a small 'Plain transcript' affordance") and the `web-transcript`
+fallback decision describe a link that `f721cae` removed.
