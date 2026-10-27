@@ -364,7 +364,7 @@ follow from reading `page_scripts` and `settings_panel`, not from a test.
 
 ### Second audit (production 0.4.153)
 
-A second pass against production and the local stack found nine more issues:
+A second pass against production and the local stack found ten more issues:
 
 - An `idle` or `running` session that failed updated the chip but left the old
   error line, Stop, and usable composer. The page now reloads on any terminal
@@ -387,6 +387,9 @@ A second pass against production and the local stack found nine more issues:
   response.
 - A spent login ticket returned bare text. It now renders a page with a way
   back.
+- An anonymous session page showed an empty chat and a `Process log error`
+  line. It now shows one banner that explains the token, hides Stop, and skips
+  opening the log socket until a token is present.
 
 Still open after this pass: the chat's host-only `Pick element` and
 `Screenshot region` buttons do nothing on the runtime page, `/transcript` is a

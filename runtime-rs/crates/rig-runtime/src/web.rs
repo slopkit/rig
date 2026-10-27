@@ -1142,10 +1142,10 @@ fn page_scripts(extra: &str) -> String {
 
 fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
     let valid = token_state == "valid";
-    let auth_hint = if valid {
-        "Process log streaming."
+    let stream_status = if valid {
+        r#"<p class="stream-status" id="stream-status">Process log streaming.</p>"#.to_string()
     } else {
-        "Set an API token in Settings to stream logs."
+        String::new()
     };
     let live = matches!(view.status.as_str(), "creating" | "running" | "idle");
     let readonly = if live { "" } else { " readonly" };
@@ -1161,6 +1161,11 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         .join("\n    ");
     let transcript_href = transcript_fallback_href(view);
     let failure = failure_line(view);
+    let auth_banner = if valid {
+        String::new()
+    } else {
+        r#"<p class="session-auth-hint">Set an API token in <button type="button" class="link-btn" data-open-settings>Settings</button> to open the chat and stream logs.</p>"#.to_string()
+    };
     let stop = if view.can_stop && valid {
         stop_form(&view.name)
     } else {
@@ -1188,9 +1193,10 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
       </div>
       {stop}
       <a class="plain-transcript" href="{transcript_href}">Plain transcript</a>
-      <p class="stream-status" id="stream-status">{auth_hint}</p>
+      {stream_status}
     </div>
   </div>
+  {auth_banner}
   <div class="process-toolbar" id="process-toolbar" role="group" aria-label="Process categories">
     {categories}
   </div>
@@ -1221,9 +1227,10 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         uptime = esc(&view.uptime),
         image_html = view.image_html,
         transcript_href = esc(&transcript_href),
-        auth_hint = esc(auth_hint),
+        stream_status = stream_status,
         readonly = readonly,
         failure = failure,
+        auth_banner = auth_banner,
         stop = stop,
         settings = settings_panel(token_state),
         scripts = page_scripts(&process_script(view, valid)),
@@ -1471,12 +1478,14 @@ body.session-page { display: flex; flex-direction: column; height: 100vh; height
 .session-stage > slopkit-chat.log-pane { min-height: 0; height: 100%; }
 .log-line-err { color: #fca5a5; }
 .stream-status { margin: 0; font-size: 0.75rem; color: var(--text-muted); white-space: nowrap; }
+.session-auth-hint { margin: 0; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-divider); background: #0e1016; color: var(--text-muted); font-size: 0.8rem; }
 .plain-transcript { font-size: 0.75rem; color: var(--text-muted); }
 @media (max-width: 640px) {
   .session-chrome { padding: 0.3rem 0.6rem; gap: 0.3rem 0.6rem; }
   .session-chrome vk-breadcrumb { display: none; }
   .session-raw-id, .session-uptime, .session-meta .image-ref { display: none; }
   .stream-status { white-space: normal; overflow-wrap: anywhere; }
+  .session-auth-hint { padding: 0.35rem 0.6rem; }
   .tab-btn, .process-chip { min-height: 2rem; display: inline-flex; align-items: center; }
 }
 "##;
@@ -1840,7 +1849,7 @@ const PROCESS_SCRIPT: &str = r##"
       pollStatus();
       setInterval(pollStatus, 5000);
     }
-    connect();
+    if (__VALID__) connect();
 "##;
 
 #[cfg(test)]
@@ -2563,6 +2572,22 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         view.can_stop = true;
         let page = render_detail_page(&view, "missing");
         assert!(!page.contains("class=\"stop-form\""));
+    }
+
+    #[test]
+    fn an_anonymous_session_page_explains_the_token() {
+        let missing = render_detail_page(&session_detail_fixture(), "missing");
+        assert!(
+            missing.contains("<p class=\"session-auth-hint\">"),
+            "no auth hint"
+        );
+        assert!(missing.contains("data-open-settings"));
+        assert!(missing.contains("if (false) connect();"));
+        assert!(!missing.contains("id=\"stream-status\""));
+        let valid = render_detail_page(&session_detail_fixture(), "valid");
+        assert!(!valid.contains("<p class=\"session-auth-hint\">"));
+        assert!(valid.contains("if (true) connect();"));
+        assert!(valid.contains("id=\"stream-status\""));
     }
 
     #[test]
