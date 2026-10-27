@@ -856,11 +856,11 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
       {hint}
       <div class="start-fields">
         <div class="agent-field">
-          <label for="start-agent-combo">Agent</label>
           <div class="agent-picker">
             <input type="hidden" id="start-agent" name="agent" required{disabled} />
             <vk-combobox
               id="start-agent-combo"
+              label="Agent"
               placeholder="Filter or paste an image"
               options='{options}'
               {disabled_trim}
@@ -1204,6 +1204,7 @@ a:hover { text-decoration: underline; }
 .agent-picker vk-combobox { display: block; min-height: 4.5rem; }
 .agent-picker vk-combobox::part(wrapper) { min-height: 4.5rem; align-items: stretch; padding: 0.35rem 0.35rem 0.35rem 0.55rem; border-radius: 0.65rem; background: #0e1016; }
 .agent-picker-face { pointer-events: none; position: absolute; inset: 1px 2.5rem 1px 1px; display: flex; align-items: center; gap: 0.7rem; padding: 0.35rem 0.45rem; border-radius: 0.55rem; }
+.agent-picker:has(.agent-picker-face:not(.is-empty)) vk-combobox:not([open])::part(input) { color: transparent; caret-color: transparent; }
 .agent-picker-face.is-empty { display: none; }
 .agent-picker vk-combobox[open] ~ .agent-picker-face { display: none; }
 .agent-picker-copy { display: flex; flex-direction: column; gap: 0.15rem; min-width: 0; }
@@ -2134,5 +2135,20 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(missing.contains("data-open-settings"));
         let valid = start_form("valid", &[]);
         assert!(!valid.contains("Set an API token in"));
+    }
+
+    #[test]
+    fn the_agent_combobox_is_labelled_and_the_face_hides_input_text() {
+        let page = render_summary_page(
+            &[],
+            "valid",
+            &[start_agent_fixture("echo", "latest", true)],
+            false,
+        );
+        assert!(page.contains("label=\"Agent\""));
+        assert!(!page.contains("for=\"start-agent-combo\""));
+        assert!(page.contains(
+            ".agent-picker:has(.agent-picker-face:not(.is-empty)) vk-combobox:not([open])::part(input)"
+        ));
     }
 }
