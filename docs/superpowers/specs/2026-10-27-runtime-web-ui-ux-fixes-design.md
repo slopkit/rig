@@ -1,0 +1,265 @@
+# Design: runtime web UI fixes (sessions and start form)
+
+**Status:** Draft for approval
+**Date:** 2026-10-27
+**Scope:** `runtime-rs/crates/rig-runtime/src/web.rs` (server-rendered pages, handlers, CSS, inline scripts)
+**Related:** [`web.rs`](../../../runtime-rs/crates/rig-runtime/src/web.rs), root [`AGENTS.md`](../../../AGENTS.md)
+
+## Problem
+
+The runtime's own web UI at `/` and `/sessions/{name}` has defects that block the
+main flow. The worst one is silent: the sessions page reloads itself every 15
+seconds and throws away a half-written prompt. Several other defects either hide
+a broken session or make the start form fail without explaining why.
+
+The chat element inside the session page is also styled light while the page
+around it is dark.
+
+## How this was tested
+
+- Built `rig-runtime` 0.4.151 from `main` and ran it against a scratch data dir.
+- Served `viber-kit/public` on `:8080` for the `vk-*` components and the chat.
+- Drove Chromium through `agent-browser` at 1280x900, 900x700, 390x844, and
+  320x568.
+- Sessions used the `echo` agent so turns, tool rows, and the Process tab were
+  real.
+
+The scratch data dir had sessions seeded in `creating`, `idle`, `failed`, and
+`archived` states. One agent was set to a registry image ref
+(`https://repo.slopkit.dev/agents/agency-developer@b0355d96`) to cover the
+common case.
+
+## Findings
+
+| ID | Severity | Finding |
+|---|---|---|
+| UI-1 | P0 | The sessions page reloads every 15 s and wipes the start form |
+| UI-2 | P2 | A creating session page reloads every 15 s and drops chat input |
+| UI-3 | P1 | Typing an image ref then pressing Start submits an empty agent |
+| UI-4 | P1 | Failed sessions disappear from the sessions list |
+| UI-5 | P1 | A session stuck in `creating` has no Stop action |
+| UI-6 | P1 | An agent string containing `</script>` runs arbitrary JavaScript |
+| UI-7 | P1 | Agents given as image refs get a broken avatar |
+| UI-8 | P2 | The chat renders light while the page is dark |
+| UI-9 | P2 | The picked-agent face is drawn on top of the combobox text |
+| UI-10 | P2 | `failed` and `archived` statuses use the healthy green chip |
+| UI-11 | P2 | A missing token disables the start form with no explanation |
+| UI-12 | P2 | No Stop on the session page; no confirmation on the list |
+| UI-13 | P3 | The session name is not a link and the action says Logs |
+| UI-14 | P2 | Form errors are plain-text pages with no way back |
+| UI-15 | P2 | Dead sessions keep an active message composer |
+| UI-16 | P3 | The Agent label is not associated with the combobox |
+| UI-17 | P3 | The stat labelled Agents counts sessions, not agents |
+
+### UI-1: the sessions page reloads and wipes the start form
+
+`document_head("SlopKit Rig runtime", true, "")` adds
+`<meta http-equiv="refresh" content="15">` on `/`. That is a full document
+reload. It clears the Prompt and Environment textareas, the picked agent, an
+open Settings modal, and scroll position.
+
+Reproduction: type `half written prompt`, wait 16 seconds, read the textarea.
+It is empty.
+
+This breaks the main flow. Composing an environment block with a token takes
+longer than 15 seconds on a phone.
+
+### UI-2: a creating session page reloads and drops chat input
+
+`render_detail_page` sets the same refresh meta while `status == "creating"`.
+The page already polls `GET /v1/sessions/{id}` every 5 seconds and repaints the
+status chip. The reload is redundant, and it reconnects the ACP websocket and
+drops anything typed into the composer.
+
+### UI-3: a typed image ref is lost on submit
+
+The start form's submit handler only commits typed text when the combobox still
+has its `open` attribute:
+
+```js
+const typed = agentCombo?.shadowRoot?.querySelector("input")?.value?.trim();
+if (typed && agentCombo?.hasAttribute("open")) commitTyped(typed);
+```
+
+Pressing Start fires `mousedown` first. The document-level mousedown handler
+closes the dropdown. By the time `submit` runs, `open` is false, the typed value
+is ignored, and the hidden `agent` input is empty.
+
+The server answers with a bare `image name is empty` text page. The `required`
+attribute on the hidden input does not help because constraint validation skips
+`type="hidden"`.
+
+Reproduction: open the dropdown, type `echo@latest`, click Start. URL becomes
+`/sessions` with the plain text error.
+
+### UI-4: failed sessions disappear
+
+`summary` lists only `running`, `idle`, `creating`, and optionally `archived`.
+A session that settles as `failed` vanishes from the only page that lists
+sessions. Its error is reachable only through a URL the user may not have kept.
+
+A failed row should stay visible, show the error, and carry a red chip.
+
+### UI-5: a stuck creating session cannot be stopped
+
+`summary_view` sets `can_stop` only for `running` and `idle`. A session that
+never finishes creating (a stuck pull, a broken backend) has only a Logs link.
+One seeded row had been `creating` for 443 hours.
+
+`SessionRegistry::stop` already calls `backend.stop`, so cancelling a creating
+session is supported by the runtime.
+
+### UI-6: agent string can inject script
+
+`chat_script` embeds the agent in an inline module:
+
+```rust
+let agent = serde_json::to_string(&view.agent).unwrap_or_else(|_| "\"\"".into());
+```
+
+`serde_json` escapes quotes and control characters, not `<`. An agent value of
+`echo</script><script>window.__pwned=1</script>` closes the script block and
+runs on page load. This was reproduced in the browser; `window.__pwned` was 1.
+
+Creating a session needs the runtime token, but session tokens, webhooks, and
+`RIG_DEFAULT_AGENT` can also put an arbitrary agent string into a record.
+The fix is the same `<` escaping the agent-options JSON already uses.
+
+### UI-7: broken avatar for image refs
+
+`avatar_src` falls back to `/avatars/{agent}.svg`. For an agent such as
+`https://repo.slopkit.dev/agents/agency-developer@b0355d96`, the slashes make
+the URL miss the single-segment `/avatars/{file}` route, and the row shows the
+browser's broken-image icon with the session name.
+
+Separately, the session page derives its avatar from the session name:
+
+```rust
+fn avatar_from(view: &SessionDetailView) -> String {
+    format!("/avatars/{}.svg", esc(&view.name))
+}
+```
+
+So the same session shows one avatar in the list (agent seed) and a different
+one on its page (session-name seed). A custom `avatarUrl` on the record is also
+ignored on the detail page.
+
+### UI-8: light chat on a dark page
+
+`document_head` sets `data-vk-theme="dark"` on `<html>`, and the page CSS uses a
+dark palette. `<slopkit-chat>` has its own theme attribute and defaults to
+`light` (`ChatV2.tsx`: `themeProp ?? saved.theme ?? "light"`). The page never
+sets it, so the transcript, Context, Files, Git, and Diff panes are white.
+
+### UI-9: the picked-agent face double-renders text
+
+The `.agent-picker-face` is an absolute overlay on top of the combobox input.
+With an agent picked, the input still paints its selected label underneath the
+face's own name and tag. The result is two overlapping copies of the name.
+Seen on both desktop and 390 px.
+
+### UI-10: failed and archived chips are green
+
+`session_row` and `render_detail_page` only vary the chip for `creating`
+(amber). Every other status, including `failed` and `archived`, gets the green
+healthy chip. The detail page's JS poll also only toggles `chip-creating`, so a
+session that fails while you watch keeps the green chip.
+
+### UI-11: no explanation when the token is missing
+
+With no token (or an invalid one), every start-form control is disabled. The
+only clue is the Settings modal text, and that modal is closed unless the token
+is present but invalid. A first-time user sees a dead form and no reason.
+
+### UI-12: stopping is hidden or instant
+
+The session page has no Stop action. The list has one, with no confirmation, so
+one tap on a phone kills a running session. Moving Stop onto the session page
+without a confirm would repeat that.
+
+### UI-13: the row is hard to open
+
+Only the small Logs button links to the session page. The session name and
+avatar are not links. The label Logs undersells a page that is a chat, a process
+log, and a transcript.
+
+### UI-14: form errors are plain text
+
+`create_from_form`, `prompt`, `stop`, and `detail` return `text/plain` strings
+with no navigation. A bad environment line shows
+`environment line 2 is not KEY=value: "BROKEN line"` on a blank page.
+
+### UI-15: dead sessions keep a composer
+
+For `failed`, `stopped`, and `archived` sessions the chat is mounted in normal
+mode. The composer accepts text, but the ACP turn cannot succeed. The failed
+page also says `Streaming live.` for the log socket, which reads as if the
+session works.
+
+### UI-16: the Agent label is not associated
+
+The visible `<label for="start-agent-combo">` does not label an internal input
+in a shadow root, and `vk-combobox` is not a form-associated custom element.
+Assistive tech announces the combobox as `Filter or paste an image` (the
+placeholder) rather than Agent.
+
+### UI-17: the Agents stat counts sessions
+
+`vk-stat title="Agents" value="{sessions.len()}"` counts session rows. With
+archived rows hidden the number is neither agents nor all sessions.
+
+## Decisions
+
+- **Poll the list, do not reload the page.** Every 5 seconds, fetch the same URL
+  and replace only `#session-list` and `#stats-row`. The form, modal, focus, and
+  scroll survive. Skip the poll while the document is hidden.
+- **Remove the refresh meta from both pages.** The session page already polls
+  its status. Reload once only when a creating session settles as failed, so the
+  error line appears.
+- **Show failed sessions in the default list.** Keep `stopped` and `recycled`
+  hidden; they are terminal cleanup states with no actions in this UI.
+- **Allow Stop while creating** on both the list and the session page, with a
+  native confirm.
+- **One avatar helper** parses image refs to the agent name, percent-encodes the
+  route segment, and is used by both pages. Custom `avatarUrl` wins on both.
+- **Embed script data with `<` escaped.** One helper for every inline JSON
+  value.
+- **Set the chat to dark** because the page is dark. The chat's own toggle still
+  works for the session.
+- **Keep the transcript app as is.** Its source is only a built `dist` in this
+  repo, so a header and back link are out of scope for this pass.
+
+## Non-goals
+
+- Reworking `@slopkit/chat` internals (toolbar density, tabs, minimap). Only the
+  theme attribute and the readonly flag are set from the runtime page.
+- The `/transcript` single-page app. It is served from `runtime/web-transcript/dist`
+  and has no source in this repo.
+- The local stack's bubblewrap overlay failure. A session fails when the host
+  `bwrap` or the filesystem cannot mount the per-session overlay. That is an
+  environment issue and is unrelated to these pages.
+
+## Risks
+
+- Replacing list rows while the user is aiming at a Stop button can move the
+  target. Rows are replaced only when their HTML actually changed, and the poll
+  interval is 5 seconds.
+- `:has()` and `::part()` are required for the picker text fix. Chromium 105,
+  Safari 15.4, and Firefox 121 already ship both. The UI already relies on
+  `::part()`.
+- `confirm()` blocks the page. It is one line and matches the destructive
+  action; a custom dialog can replace it later if it feels heavy.
+
+## Acceptance
+
+- Fill the start form, wait 30 seconds, values survive.
+- Type an image ref, press Start, and the session is created from that ref or an
+  inline error appears. No bare text page.
+- Open a page whose agent is an image ref; the avatar matches the list avatar
+  and renders.
+- The chat is dark on first load.
+- A failed session is listed with its error and a red chip, is stoppable while
+  creating, and its composer is readonly.
+- An agent value containing `</script>` does not execute.
+- Layouts at 390 and 320 px keep working: no horizontal overflow, controls
+  reachable, start form usable.

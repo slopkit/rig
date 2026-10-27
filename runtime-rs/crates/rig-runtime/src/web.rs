@@ -619,12 +619,7 @@ fn detail_view(session: &SessionRecord) -> SessionDetailView {
     }
 }
 
-fn document_head(title: &str, refresh: bool, extra_css: &str) -> String {
-    let refresh_meta = if refresh {
-        "<meta http-equiv=\"refresh\" content=\"15\" />"
-    } else {
-        ""
-    };
+fn document_head(title: &str, extra_css: &str) -> String {
     let base = kit_base();
     let base_attr = esc(&base);
     let base_js = serde_json::to_string(&base).unwrap_or_else(|_| "\"/\"".to_string());
@@ -635,7 +630,6 @@ fn document_head(title: &str, refresh: bool, extra_css: &str) -> String {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="slopkit-ui-base" content="{base_attr}" />
-  {refresh_meta}
   <title>{title}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -682,6 +676,7 @@ fn render_summary_page(
         let rows: String = sessions.iter().map(session_row).collect();
         format!(r#"<ul class="catalog-list">{rows}</ul>"#)
     };
+    let list = format!(r#"<div id="session-list">{body}</div>"#);
     let archived_link = if show_archived {
         r#"<a class="chip" href="/">Hide archived</a>"#.to_string()
     } else {
@@ -697,12 +692,12 @@ fn render_summary_page(
       <p class="hero-lede">Creating, running, and idle agents on this runtime.</p>
       {archived_link}
     </div>
-    <div class="stats-row">
+    <div class="stats-row" id="stats-row">
       <vk-stat title="Agents" value="{count}" variant="outlined"></vk-stat>
       <vk-stat title="Version" value="{version}" variant="outlined"></vk-stat>
     </div>
     {start_form}
-    {body}
+    {list}
     <footer class="site-footer">rig-runtime {version}</footer>
   </div>
   {settings}
@@ -710,14 +705,14 @@ fn render_summary_page(
 </body>
 </html>
 "##,
-        head = document_head("SlopKit Rig runtime", true, ""),
+        head = document_head("SlopKit Rig runtime", ""),
         navbar = site_navbar("sessions"),
         count = sessions.len(),
         version = esc(RUNTIME_VERSION),
         start_form = start_form(token_state, agents),
         archived_link = archived_link,
         settings = settings_panel(token_state),
-        scripts = page_scripts(&start_agent_script()),
+        scripts = page_scripts(&format!("{}{}", start_agent_script(), SUMMARY_REFRESH_SCRIPT)),
     )
 }
 
@@ -996,7 +991,6 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
 "##,
         head = document_head(
             &format!("{} — SlopKit Rig", view.name),
-            view.status == "creating",
             DETAIL_CSS,
         ),
         navbar = site_navbar("session"),
@@ -1089,11 +1083,13 @@ fn start_agent_script() -> String {
 fn process_script(view: &SessionDetailView, valid: bool) -> String {
     let ws = serde_json::to_string(&view.logs_ws_path).unwrap_or_else(|_| "\"\"".into());
     let session_id = serde_json::to_string(&view.id).unwrap_or_else(|_| "\"\"".into());
+    let status = serde_json::to_string(&view.status).unwrap_or_else(|_| "\"\"".into());
     let categories = serde_json::to_string(&LOG_CATEGORIES).unwrap_or_else(|_| "[]".into());
     PROCESS_SCRIPT
         .replace("__CATEGORIES__", &categories)
         .replace("__LOGS_WS__", &ws)
         .replace("__SESSION_ID__", &session_id)
+        .replace("__STATUS__", &status)
         .replace("__VALID__", if valid { "true" } else { "false" })
         .replace("__HB__", &LOGS_WS_HEARTBEAT_MS.to_string())
         .replace("__STALE__", &LOGS_WS_STALE_MS.to_string())
@@ -1247,6 +1243,35 @@ body.session-page { display: flex; flex-direction: column; height: 100vh; height
   .stream-status { white-space: normal; overflow-wrap: anywhere; }
   .tab-btn, .process-chip { min-height: 2rem; display: inline-flex; align-items: center; }
 }
+"##;
+
+/// Refresh only the parts of the sessions page that change. A full reload
+/// would wipe the start form, the open Settings modal, and scroll position.
+const SUMMARY_REFRESH_SCRIPT: &str = r##"
+    const REFRESH_MS = 5000;
+    let refreshing = false;
+    async function refreshSessions() {
+      if (refreshing || document.hidden) return;
+      refreshing = true;
+      try {
+        const res = await fetch(location.href, {
+          headers: { Accept: "text/html" },
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const next = new DOMParser().parseFromString(await res.text(), "text/html");
+        for (const id of ["stats-row", "session-list"]) {
+          const incoming = next.getElementById(id);
+          const current = document.getElementById(id);
+          if (incoming && current && incoming.innerHTML !== current.innerHTML) {
+            current.innerHTML = incoming.innerHTML;
+          }
+        }
+      } catch {} finally {
+        refreshing = false;
+      }
+    }
+    setInterval(refreshSessions, REFRESH_MS);
 "##;
 
 const START_AGENT_SCRIPT: &str = r##"
@@ -1507,11 +1532,20 @@ const PROCESS_SCRIPT: &str = r##"
     }
     const statusChip = document.getElementById("session-status-chip");
     const sessionId = __SESSION_ID__;
+    const initialStatus = __STATUS__;
+    let lastStatus = initialStatus;
     if (__VALID__ && statusChip && sessionId) {
       const paintStatus = (status) => {
         if (!status) return;
         statusChip.textContent = status;
         statusChip.classList.toggle("chip-creating", status === "creating");
+        // A creating page has no error line yet. Reload once when the session
+        // settles as failed so the server can render the reason.
+        if (lastStatus === "creating" && status === "failed") {
+          location.reload();
+          return;
+        }
+        lastStatus = status;
       };
       const pollStatus = async () => {
         try {
@@ -1675,7 +1709,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn document_head_carries_the_base() {
         // The head embeds the resolved base in the importmap + kit hooks.
         let base = kit_base();
-        let head = document_head("t", false, "");
+        let head = document_head("t", "");
         assert!(head.contains(&format!("data-kit-base=\"{base}\"")));
         assert!(head.contains(&format!("\"@slopkit/\":\"{base}\"")));
         assert!(head.contains(&format!("globalThis.__SLOPKIT_UI_BASE__ = \"{base}\"")));
@@ -1987,5 +2021,28 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let page = render_detail_page(&view, "valid");
         assert!(!page.contains("<script>alert(1)</script>"));
         assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    }
+
+    #[test]
+    fn the_summary_page_does_not_reload_itself() {
+        let page = render_summary_page(&[], "valid", &[], false);
+        assert!(
+            !page.contains("http-equiv=\"refresh\""),
+            "a full reload wipes the start form"
+        );
+        assert!(page.contains("id=\"session-list\""));
+        assert!(page.contains("id=\"stats-row\""));
+        assert!(page.contains("refreshSessions"));
+        assert!(page.contains("REFRESH_MS = 5000"));
+    }
+
+    #[test]
+    fn a_creating_session_page_does_not_reload_itself() {
+        let mut view = session_detail_fixture();
+        view.status = "creating".to_string();
+        let page = render_detail_page(&view, "valid");
+        assert!(!page.contains("http-equiv=\"refresh\""));
+        assert!(page.contains("location.reload"));
+        assert!(page.contains("initialStatus"));
     }
 }
