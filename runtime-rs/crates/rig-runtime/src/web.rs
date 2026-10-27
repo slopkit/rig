@@ -844,7 +844,10 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
     };
     format!(
         r##"<form class="start-form" method="post" action="/sessions">
-      <h2>Start a session</h2>
+      <div class="start-head">
+        <h2>Start a session</h2>
+        <button type="submit" class="start-btn"{disabled}>Start</button>
+      </div>
       <div class="start-fields">
         <div class="agent-field">
           <label for="start-agent-combo">Agent</label>
@@ -865,6 +868,7 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
               </span>
             </div>
           </div>
+          <p class="start-error" id="start-agent-error" role="alert" hidden></p>
           <script type="application/json" id="start-agent-options">{agent_options}</script>
         </div>
         <label for="start-prompt">Prompt
@@ -873,7 +877,6 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
         <label for="start-env">Environment
           <textarea id="start-env" name="env" rows="4" placeholder="KEY=value, one per line; filled from the agent when you pick one" spellcheck="false"{disabled}></textarea>
         </label>
-        <button type="submit" class="start-btn"{disabled}>Start</button>
       </div>
     </form>"##,
         disabled = disabled,
@@ -1181,8 +1184,9 @@ a:hover { text-decoration: underline; }
 .aside-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; justify-content: flex-end; }
 .start-form { display: grid; gap: 0.75rem; margin: 0 0 1.5rem; padding: 1.1rem 1.2rem; border-radius: 1rem; border: 1px solid var(--surface-border); background: var(--surface); }
 .start-form h2 { margin: 0; font-family: var(--font-display); font-size: 1.05rem; font-weight: 700; letter-spacing: -0.03em; }
+.start-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
 .start-fields { display: grid; gap: 0.7rem; }
-@media (min-width: 768px) { .start-fields { grid-template-columns: minmax(16rem, 22rem) 1fr 1fr auto; align-items: stretch; } }
+@media (min-width: 768px) { .start-fields { grid-template-columns: minmax(16rem, 22rem) 1fr 1fr; align-items: stretch; } }
 .start-form label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; color: var(--text-muted); }
 .start-form input, .start-form textarea { font: inherit; padding: 0.5rem 0.7rem; border-radius: 0.65rem; border: 1px solid var(--surface-border); background: #0e1016; color: var(--text); }
 .start-form textarea { min-height: 4.5rem; resize: vertical; }
@@ -1197,8 +1201,10 @@ a:hover { text-decoration: underline; }
 .agent-picker-name { font-size: 0.95rem; font-weight: 650; color: var(--text); letter-spacing: -0.02em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .agent-picker-note { font-size: 0.72rem; color: var(--text-muted); }
 .agent-picker-note[hidden] { display: none; }
-.start-btn { appearance: none; font: inherit; font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--rig-primary) 35%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 10%, transparent); color: var(--rig-primary); cursor: pointer; align-self: end; }
+.start-btn { appearance: none; font: inherit; font-size: 13px; font-weight: 600; padding: 6px 12px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--rig-primary) 35%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 10%, transparent); color: var(--rig-primary); cursor: pointer; }
 .start-btn:disabled { cursor: not-allowed; opacity: 0.4; }
+.start-error { margin: 0.15rem 0 0; font-size: 0.8rem; color: #fca5a5; }
+.start-error[hidden] { display: none; }
 .token-status { margin: 0 0 0.75rem; font-size: 0.9rem; color: var(--text-muted); }
 .token-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.6rem 0.75rem; margin: 0; }
 .token-form label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; color: var(--text-muted); min-width: min(100%, 18rem); flex: 1; }
@@ -1291,7 +1297,17 @@ const START_AGENT_SCRIPT: &str = r##"
     const agentTag = document.getElementById("start-agent-tag");
     const agentOptions = JSON.parse(document.getElementById("start-agent-options")?.textContent || "[]");
     const agentNote = document.getElementById("start-agent-note");
+    const agentError = document.getElementById("start-agent-error");
     const envField = document.getElementById("start-env");
+    // The combobox resets its input when the list closes, so keep the last
+    // typed value here. Otherwise clicking Start after a typed ref submits an
+    // empty agent.
+    let typedAgent = "";
+    function showAgentError(message) {
+      if (!agentError) return;
+      agentError.textContent = message || "";
+      agentError.hidden = !message;
+    }
     // The agent's declared env, one KEY=value line per var. A non-secret default
     // is pre-filled so the human sees the value the layer expects; a secret (or a
     // var with no default) is listed by name with an empty value. Each var gets a
@@ -1331,6 +1347,7 @@ const START_AGENT_SCRIPT: &str = r##"
       if (!agentField) return;
       agentField.value = image || "";
       paintEnv(image);
+      if (image) showAgentError("");
       if (!image) { agentFace?.classList.add("is-empty"); return; }
       const hit = agentOptions.find((a) => a.image === image);
       const parsed = parseAgentRef(image);
@@ -1352,12 +1369,23 @@ const START_AGENT_SCRIPT: &str = r##"
     }
     function commitTyped(raw) {
       const value = (raw || "").trim();
-      if (!value) return;
+      if (!value) return false;
       const hit = agentOptions.find((a) => a.image === value || a.name === value || a.name + "@" + a.tag === value);
+      // A bare filter (for example "agency") is not an image. Only accept a
+      // known option, a name@tag, or something with a repo path.
+      if (!hit && !value.includes("/") && !value.includes("@")) return false;
       paintAgent(hit ? hit.image : value);
       if (agentCombo && hit) agentCombo.setAttribute("value", hit.image);
+      return true;
     }
-    agentCombo?.addEventListener("vk-change", (event) => { paintAgent(event.detail?.value || ""); });
+    agentCombo?.addEventListener("input", () => {
+      typedAgent = agentCombo?.shadowRoot?.querySelector("input")?.value?.trim() || "";
+    });
+    agentCombo?.addEventListener("vk-open", () => { typedAgent = ""; });
+    agentCombo?.addEventListener("vk-change", (event) => {
+      typedAgent = "";
+      paintAgent(event.detail?.value || "");
+    });
     const picker = document.querySelector(".agent-picker");
     picker?.addEventListener("paste", (event) => {
       const text = event.clipboardData?.getData("text")?.trim();
@@ -1366,10 +1394,16 @@ const START_AGENT_SCRIPT: &str = r##"
       commitTyped(text);
       if (agentCombo) agentCombo.setAttribute("value", text);
     }, true);
-    document.querySelector(".start-form")?.addEventListener("submit", () => {
-      if (agentField?.value) return;
-      const typed = agentCombo?.shadowRoot?.querySelector("input")?.value?.trim();
-      if (typed && agentCombo?.hasAttribute("open")) commitTyped(typed);
+    document.querySelector(".start-form")?.addEventListener("submit", (event) => {
+      if (!agentField?.value) {
+        const typed = agentCombo?.shadowRoot?.querySelector("input")?.value?.trim() || typedAgent;
+        if (typed) commitTyped(typed);
+      }
+      if (!agentField?.value) {
+        event.preventDefault();
+        showAgentError("Pick an agent before starting.");
+        agentCombo?.focus();
+      }
     });
 "##;
 
@@ -2064,5 +2098,23 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             "the agent string closed the chat script block"
         );
         assert!(page.contains("\\u003c/script"));
+    }
+
+    #[test]
+    fn the_start_form_commits_a_typed_agent_on_submit() {
+        let page = render_summary_page(
+            &[],
+            "valid",
+            &[start_agent_fixture("echo", "latest", true)],
+            false,
+        );
+        assert!(page.contains("id=\"start-agent-error\""));
+        assert!(page.contains("Pick an agent before starting."));
+        assert!(
+            !page.contains("typed && agentCombo?.hasAttribute(\"open\")"),
+            "the old guard ignores a value typed before the click closed the list"
+        );
+        assert!(page.contains("let typedAgent = \"\""));
+        assert!(page.contains("!value.includes(\"/\") && !value.includes(\"@\")"));
     }
 }
