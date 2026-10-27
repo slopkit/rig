@@ -1,6 +1,6 @@
 # Design: runtime web UI fixes (sessions and start form)
 
-**Status:** Draft for approval
+**Status:** Implemented (2026-10-27)
 **Date:** 2026-10-27
 **Scope:** `runtime-rs/crates/rig-runtime/src/web.rs` (server-rendered pages, handlers, CSS, inline scripts)
 **Related:** [`web.rs`](../../../runtime-rs/crates/rig-runtime/src/web.rs), root [`AGENTS.md`](../../../AGENTS.md)
