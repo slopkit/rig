@@ -566,7 +566,6 @@ struct SessionSummaryView {
     root: String,
     memory: String,
     can_stop: bool,
-    stop_enabled: bool,
 }
 
 fn summary_view(session: &SessionRecord) -> SessionSummaryView {
@@ -599,8 +598,10 @@ fn summary_view(session: &SessionRecord) -> SessionSummaryView {
         home,
         root,
         memory,
-        can_stop: matches!(session.status, SessionStatus::Running | SessionStatus::Idle),
-        stop_enabled: true,
+        can_stop: matches!(
+            session.status,
+            SessionStatus::Running | SessionStatus::Idle | SessionStatus::Creating
+        ),
     }
 }
 
@@ -615,6 +616,7 @@ struct SessionDetailView {
     logs_ws_path: String,
     /// Why a create or turn settled as `failed`. Only rendered for `failed`.
     error: Option<String>,
+    can_stop: bool,
 }
 
 fn detail_view(session: &SessionRecord) -> SessionDetailView {
@@ -628,6 +630,10 @@ fn detail_view(session: &SessionRecord) -> SessionDetailView {
         uptime: format_uptime_now(&session.created_at),
         logs_ws_path: format!("/v1/sessions/{}/logs/ws", session.id),
         error: session.error.clone(),
+        can_stop: matches!(
+            session.status,
+            SessionStatus::Running | SessionStatus::Idle | SessionStatus::Creating
+        ),
     }
 }
 
@@ -740,7 +746,7 @@ fn session_row(session: &SessionSummaryView) -> String {
         .map(|p| format!("<span>{}</span>", esc(p)))
         .unwrap_or_default();
     let stop = if session.can_stop {
-        stop_form(session)
+        stop_form(&session.name)
     } else {
         String::new()
     };
@@ -932,17 +938,12 @@ fn agent_hint(agent: &StartAgentOption) -> String {
     }
 }
 
-fn stop_form(session: &SessionSummaryView) -> String {
-    let disabled = if session.stop_enabled {
-        ""
-    } else {
-        " disabled"
-    };
+fn stop_form(name: &str) -> String {
     format!(
         r##"<form class="stop-form" method="post" action="/sessions/{name}/stop">
-      <button type="submit" class="stop-btn"{disabled}>Stop</button>
+      <button type="submit" class="stop-btn">Stop</button>
     </form>"##,
-        name = rig_core::core::url::encode_path_segment(&session.name),
+        name = rig_core::core::url::encode_path_segment(name),
     )
 }
 
@@ -953,6 +954,11 @@ fn page_scripts(extra: &str) -> String {
     const settings = document.getElementById("settings");
     document.querySelectorAll("[data-open-settings]").forEach((btn) => {{
       btn.addEventListener("click", () => settings?.show());
+    }});
+    document.querySelectorAll("form.stop-form").forEach((form) => {{
+      form.addEventListener("submit", (event) => {{
+        if (!window.confirm("Stop this session?")) event.preventDefault();
+      }});
     }});
     {extra}
   </script>"##,
@@ -983,6 +989,11 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         .join("\n    ");
     let transcript_href = transcript_fallback_href(view);
     let failure = failure_line(view);
+    let stop = if view.can_stop {
+        stop_form(&view.name)
+    } else {
+        String::new()
+    };
     format!(
         r##"{head}
 <body class="session-page">
@@ -1003,6 +1014,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         <button type="button" class="tab-btn" role="tab" data-tab="session" aria-selected="true">Session</button>
         <button type="button" class="tab-btn" role="tab" data-tab="process" aria-selected="false">Process</button>
       </div>
+      {stop}
       <a class="plain-transcript" href="{transcript_href}">Plain transcript</a>
       <p class="stream-status" id="stream-status">{auth_hint}</p>
     </div>
@@ -1040,6 +1052,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         transcript_href = esc(&transcript_href),
         auth_hint = esc(auth_hint),
         failure = failure,
+        stop = stop,
         settings = settings_panel(token_state),
         scripts = page_scripts(&process_script(view, valid)),
         chat = chat_script(view, valid),
@@ -1830,6 +1843,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             uptime: "2m 3s".to_string(),
             logs_ws_path: "/v1/sessions/0f5b2c1a-0000-4000-8000-abcdefabcdef/logs/ws".to_string(),
             error: None,
+            can_stop: false,
         }
     }
 
@@ -2192,7 +2206,6 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             root: "0 B".to_string(),
             memory: "—".to_string(),
             can_stop: matches!(status, "running" | "idle" | "creating"),
-            stop_enabled: true,
         }
     }
 
@@ -2212,5 +2225,32 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(listed(SessionStatus::Failed, false));
         assert!(!listed(SessionStatus::Archived, false));
         assert!(listed(SessionStatus::Archived, true));
+    }
+
+    #[test]
+    fn a_creating_session_can_be_stopped() {
+        let mut view = summary_fixture("echo-stuck", "creating");
+        view.progress = Some("pulling image".to_string());
+        let page = render_summary_page(&[view], "valid", &[], false);
+        assert!(page.contains("action=\"/sessions/echo-stuck/stop\""));
+        assert!(page.contains("Stop this session?"));
+    }
+
+    #[test]
+    fn the_session_page_has_a_stop_action() {
+        let mut view = session_detail_fixture();
+        view.can_stop = true;
+        let page = render_detail_page(&view, "valid");
+        assert!(page.contains("class=\"stop-form\""));
+        assert!(page.contains("Stop this session?"));
+    }
+
+    #[test]
+    fn a_failed_session_has_no_stop_action() {
+        let mut view = session_detail_fixture();
+        view.status = "failed".to_string();
+        view.can_stop = false;
+        let page = render_detail_page(&view, "valid");
+        assert!(!page.contains("class=\"stop-form\""));
     }
 }
