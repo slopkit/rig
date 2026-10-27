@@ -176,6 +176,11 @@ branch does not bump `VERSION`. A manual (web) pipeline has no push event, so Gi
 `changes` as true and an operator can force a full run. Add a new source directory to the anchor
 when changing it should trigger a build.
 
+`commit-version` pushes the bump, so it can race a docs commit that lands while the pipeline runs.
+It commits on top of `$CI_COMMIT_SHA`, fetches `$CI_DEFAULT_BRANCH` with the push token, rebases
+onto that tip, and only then pushes. A plain `git push` here is rejected as non-fast-forward and
+loses the bump; the rebase keeps it on top of the concurrent docs commit.
+
 Anything that `needs: deploy` takes the same gate. The push component's `wait` needs `deploy`,
 which that rule skips on docs-only changes, so the pipeline failed with `'wait' needs 'deploy' but
 'deploy' does not exist`. The root `wait` job extends `.push:wait`, repeats `deploy`'s gate plus a
