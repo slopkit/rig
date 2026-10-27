@@ -184,7 +184,14 @@ async fn detail(
             token_state(&state, &headers),
         ))
         .into_response(),
-        _ => (StatusCode::NOT_FOUND, "not found\n").into_response(),
+        _ => (
+            StatusCode::NOT_FOUND,
+            Html(render_error_page(
+                "Session not found",
+                &format!("No session named \"{name}\"."),
+            )),
+        )
+            .into_response(),
     }
 }
 
@@ -280,7 +287,11 @@ async fn create_from_form(
     let env = match parse_env_block(form.get("env").map(String::as_str).unwrap_or("")) {
         Ok(env) => env,
         Err(message) => {
-            return (StatusCode::BAD_REQUEST, format!("{message}\n")).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Html(render_error_page("Cannot start the session", &message)),
+            )
+                .into_response();
         }
     };
     let mut spec = rig_runtime_core::session::SessionSpec {
@@ -297,7 +308,13 @@ async fn create_from_form(
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
-        Err(err) => return (StatusCode::BAD_REQUEST, format!("{}\n", err.message)).into_response(),
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Html(render_error_page("Cannot start the session", &err.message)),
+            )
+                .into_response();
+        }
     };
     let registry = state.registry.clone();
     let create_spec = spec.clone();
@@ -315,7 +332,14 @@ async fn prompt(
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     let Ok(Some(session)) = state.registry.resolve(&name) else {
-        return (StatusCode::NOT_FOUND, "not found\n").into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Html(render_error_page(
+                "Session not found",
+                &format!("No session named \"{name}\"."),
+            )),
+        )
+            .into_response();
     };
     let prompt = form_params(&body)
         .get("prompt")
@@ -324,7 +348,14 @@ async fn prompt(
         .trim()
         .to_string();
     if prompt.is_empty() {
-        return (StatusCode::BAD_REQUEST, "prompt is required\n").into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_error_page(
+                "Prompt is empty",
+                "Type a message before sending it.",
+            )),
+        )
+            .into_response();
     }
     if matches!(
         session.status,
@@ -332,10 +363,13 @@ async fn prompt(
     ) {
         return (
             StatusCode::CONFLICT,
-            format!(
-                "cannot prompt while session is {}\n",
-                session.status.as_str()
-            ),
+            Html(render_error_page(
+                "Session cannot take a prompt",
+                &format!(
+                    "The session is {}. Start a new session instead.",
+                    session.status.as_str()
+                ),
+            )),
         )
             .into_response();
     }
@@ -365,7 +399,11 @@ async fn stop(
             state.session_tokens.revoke_session(&session.id);
             Redirect::to("/").into_response()
         }
-        Err(err) => (StatusCode::NOT_FOUND, format!("{}\n", err.message)).into_response(),
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Html(render_error_page("Cannot stop the session", &err.message)),
+        )
+            .into_response(),
     }
 }
 
@@ -679,6 +717,30 @@ fn site_navbar(current: &str) -> String {
     <button type="button" class="nav-link" data-open-settings>Settings</button>
   </vk-navbar>"##,
         mark = RIG_MARK,
+    )
+}
+
+/// A form or route failed. Render a page, not a bare text body: the browser
+/// keeps the session list and a link back.
+fn render_error_page(title: &str, message: &str) -> String {
+    format!(
+        r##"{head}
+<body>
+  {navbar}
+  <div class="page-shell">
+    <div class="hero">
+      <h1 class="hero-title">{title}</h1>
+      <p class="hero-lede">{message}</p>
+      <p><a class="chip" href="/">Back to sessions</a></p>
+    </div>
+  </div>
+</body>
+</html>
+"##,
+        head = document_head(title, ""),
+        navbar = site_navbar("sessions"),
+        title = esc(title),
+        message = esc(message),
     )
 }
 
@@ -2262,5 +2324,17 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let page = render_summary_page(&[view], "valid", &[], false);
         assert!(page.contains("<a class=\"row-link\" href=\"/sessions/echo-one\">echo-one</a>"));
         assert!(page.contains(">Open</a>"));
+    }
+
+    #[test]
+    fn an_error_page_keeps_the_navigation() {
+        let page = render_error_page(
+            "Cannot start the session",
+            "environment line 2 is not KEY=value",
+        );
+        assert!(page.contains("<h1 class=\"hero-title\">Cannot start the session</h1>"));
+        assert!(page.contains("environment line 2 is not KEY=value"));
+        assert!(page.contains("href=\"/\""));
+        assert!(page.contains("Back to sessions"));
     }
 }

@@ -1476,4 +1476,35 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
+
+    /// A bad environment line keeps the chrome and a way back.
+    #[tokio::test]
+    async fn a_bad_environment_line_renders_an_html_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call_raw(
+            state,
+            form_request(
+                "/sessions",
+                "agent=echo&env=BROKEN+line",
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("environment line 1"), "{body}");
+        assert!(body.contains("Back to sessions"), "{body}");
+        assert!(body.contains("Cannot start the session"), "{body}");
+    }
+
+    /// An unknown session renders a page instead of a bare string.
+    #[tokio::test]
+    async fn an_unknown_session_renders_an_html_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call_raw(state, get("/sessions/does-not-exist", None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("Session not found"), "{body}");
+        assert!(body.contains("Back to sessions"), "{body}");
+    }
 }
