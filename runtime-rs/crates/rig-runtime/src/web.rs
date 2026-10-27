@@ -766,7 +766,7 @@ fn session_row(session: &SessionSummaryView) -> String {
         r##"<li class="catalog-row">
     <img class="avatar" src="{avatar}" alt="{name}" />
     <div class="catalog-row-body">
-      <h3>{name}</h3>
+      <h3><a class="row-link" href="/sessions/{name_url}">{name}</a></h3>
       <p class="image-ref">{image_html}</p>
       <p class="catalog-meta">
         {progress}
@@ -780,7 +780,7 @@ fn session_row(session: &SessionSummaryView) -> String {
     <div class="catalog-aside">
       <span class="{chip}">{status}</span>
       <div class="aside-actions">
-        <a class="logs-btn" href="/sessions/{name_url}">Logs</a>
+        <a class="logs-btn" href="/sessions/{name_url}" aria-label="Open session {name}">Open</a>
         {stop}
       </div>
     </div>
@@ -1218,6 +1218,8 @@ a:hover { text-decoration: underline; }
 .catalog-row { display: grid; grid-template-columns: auto 1fr; gap: 0.9rem 1.1rem; padding: 1.1rem 1.2rem; border-radius: 1rem; border: 1px solid var(--surface-border); background: var(--surface); color: inherit; }
 .catalog-row-body { min-width: 0; }
 .catalog-row-body h3 { margin: 0 0 0.25rem; font-family: var(--font-display); font-size: 1.25rem; font-weight: 700; letter-spacing: -0.03em; color: var(--rig-primary); }
+.catalog-row-body h3 a { color: inherit; }
+.catalog-row-body h3 a:hover { text-decoration: underline; }
 .image-ref { margin: 0; font-family: "Geist Mono", ui-monospace, monospace; font-size: 0.8rem; color: var(--text-muted); word-break: break-all; }
 .catalog-meta { display: flex; flex-wrap: wrap; gap: 0.35rem 0.85rem; margin: 0.55rem 0 0; font-size: 0.8rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .catalog-aside { display: flex; flex-direction: column; align-items: flex-end; gap: 0.5rem; }
@@ -2252,5 +2254,13 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         view.can_stop = false;
         let page = render_detail_page(&view, "valid");
         assert!(!page.contains("class=\"stop-form\""));
+    }
+
+    #[test]
+    fn the_session_name_links_to_the_session_page() {
+        let view = summary_fixture("echo-one", "idle");
+        let page = render_summary_page(&[view], "valid", &[], false);
+        assert!(page.contains("<a class=\"row-link\" href=\"/sessions/echo-one\">echo-one</a>"));
+        assert!(page.contains(">Open</a>"));
     }
 }
