@@ -729,7 +729,6 @@ struct SessionDetailView {
     id: String,
     status: String,
     agent: String,
-    progress: Option<String>,
     image_html: String,
     avatar_src: String,
     uptime: String,
@@ -745,7 +744,6 @@ fn detail_view(session: &SessionRecord) -> SessionDetailView {
         id: session.id.clone(),
         status: session.status.as_str().to_string(),
         agent: session.agent.clone(),
-        progress: session.progress.clone(),
         image_html: image_html(&session.agent),
         avatar_src: avatar_src(session),
         uptime: format_uptime_now(&session.created_at),
@@ -1142,11 +1140,6 @@ fn page_scripts(extra: &str) -> String {
 
 fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
     let valid = token_state == "valid";
-    let stream_status = if valid {
-        r#"<p class="stream-status" id="stream-status">Process log streaming.</p>"#.to_string()
-    } else {
-        String::new()
-    };
     let live = matches!(view.status.as_str(), "creating" | "running" | "idle");
     let readonly = if live { "" } else { " readonly" };
     let chip = status_chip_class(&view.status);
@@ -1159,7 +1152,6 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n    ");
-    let transcript_href = transcript_fallback_href(view);
     let failure = failure_line(view);
     let auth_banner = if valid {
         String::new()
@@ -1192,8 +1184,6 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         <button type="button" class="tab-btn" role="tab" data-tab="process" aria-selected="false">Process</button>
       </div>
       {stop}
-      <a class="plain-transcript" href="{transcript_href}">Plain transcript</a>
-      {stream_status}
     </div>
   </div>
   {auth_banner}
@@ -1226,8 +1216,6 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         id = esc(&view.id),
         uptime = esc(&view.uptime),
         image_html = view.image_html,
-        transcript_href = esc(&transcript_href),
-        stream_status = stream_status,
         readonly = readonly,
         failure = failure,
         auth_banner = auth_banner,
@@ -1252,32 +1240,6 @@ fn failure_line(view: &SessionDetailView) -> String {
         "<p class=\"session-error\" id=\"session-error\">{}</p>",
         esc(error)
     )
-}
-
-fn transcript_fallback_href(view: &SessionDetailView) -> String {
-    let mut parts = vec![
-        format!("ws={}", encode_query(&view.logs_ws_path)),
-        format!("status={}", encode_query(&view.status)),
-        format!("name={}", encode_query(&view.name)),
-    ];
-    if let Some(progress) = &view.progress {
-        parts.push(format!("progress={}", encode_query(progress)));
-    }
-    format!("/transcript?{}", parts.join("&"))
-}
-
-fn encode_query(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else if byte == b' ' {
-            out.push('+');
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 fn chat_script(view: &SessionDetailView, valid: bool) -> String {
@@ -1477,14 +1439,11 @@ body.session-page { display: flex; flex-direction: column; height: 100vh; height
 .process-chip[aria-pressed="true"] { border-color: color-mix(in srgb, var(--rig-primary) 40%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 12%, transparent); color: var(--rig-primary); }
 .session-stage > slopkit-chat.log-pane { min-height: 0; height: 100%; }
 .log-line-err { color: #fca5a5; }
-.stream-status { margin: 0; font-size: 0.75rem; color: var(--text-muted); white-space: nowrap; }
 .session-auth-hint { margin: 0; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-divider); background: #0e1016; color: var(--text-muted); font-size: 0.8rem; }
-.plain-transcript { font-size: 0.75rem; color: var(--text-muted); }
 @media (max-width: 640px) {
   .session-chrome { padding: 0.3rem 0.6rem; gap: 0.3rem 0.6rem; }
   .session-chrome vk-breadcrumb { display: none; }
   .session-raw-id, .session-uptime, .session-meta .image-ref { display: none; }
-  .stream-status { white-space: normal; overflow-wrap: anywhere; }
   .session-auth-hint { padding: 0.35rem 0.6rem; }
   .tab-btn, .process-chip { min-height: 2rem; display: inline-flex; align-items: center; }
 }
@@ -1721,7 +1680,6 @@ const PROCESS_SCRIPT: &str = r##"
       });
     });
     syncCategoryChips();
-    const statusEl = document.getElementById("stream-status");
     const wsPath = __LOGS_WS__;
     function appendProcess(frame) {
       if (!processPane || frame.stream !== "process") return;
@@ -1771,7 +1729,6 @@ const PROCESS_SCRIPT: &str = r##"
       clearTimers();
       detach();
       if (stopped) return;
-      if (statusEl) statusEl.textContent = "Process log disconnected — retrying…";
       reconnect = setTimeout(connect, RECONNECT_MS);
     }
     function armStale() {
@@ -1788,16 +1745,14 @@ const PROCESS_SCRIPT: &str = r##"
       socket.onopen = () => {
         if (stopped) return;
         opened = true;
-        if (statusEl) statusEl.textContent = "Process log streaming.";
         heartbeat = setInterval(() => { try { socket.send(JSON.stringify({ type: "ping" })); } catch {} }, HEARTBEAT_MS);
         armStale();
       };
       socket.onclose = () => {
         if (stopped) return;
-        if (!opened) { if (statusEl) statusEl.textContent = "Process log error — check API token in Settings."; return; }
+        if (!opened) return;
         scheduleReconnect();
       };
-      socket.onerror = () => { if (statusEl) statusEl.textContent = "Process log error — check API token in Settings."; };
       socket.onmessage = (ev) => {
         armStale();
         let msg;
@@ -2037,7 +1992,6 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             id: "0f5b2c1a-0000-4000-8000-abcdefabcdef".to_string(),
             status: "idle".to_string(),
             agent: "repo.slopkit.dev/deepwriter@latest".to_string(),
-            progress: None,
             image_html: "repo.slopkit.dev/deepwriter@latest".to_string(),
             avatar_src: "/avatars/deepwriter.svg".to_string(),
             uptime: "2m 3s".to_string(),
@@ -2110,10 +2064,6 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn session_page_status_wraps_and_controls_meet_touch_height() {
         let block = media_block(DETAIL_CSS, "max-width: 640px");
         assert!(
-            block.contains(".stream-status { white-space: normal; overflow-wrap: anywhere; }"),
-            "{block}"
-        );
-        assert!(
             block.contains(
                 ".tab-btn, .process-chip { min-height: 2rem; display: inline-flex; align-items: center; }"
             ),
@@ -2176,9 +2126,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             "<span class=\"image-ref\">",
             "<button type=\"button\" class=\"tab-btn\" role=\"tab\" data-tab=\"session\"",
             "<button type=\"button\" class=\"tab-btn\" role=\"tab\" data-tab=\"process\"",
-            "class=\"plain-transcript\"",
             "<slopkit-chat",
-            "<p class=\"stream-status\" id=\"stream-status\">Process log streaming.</p>",
             "height: 100dvh",
         ] {
             assert!(page.contains(needle), "the served page is missing {needle}");
@@ -2587,7 +2535,8 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let valid = render_detail_page(&session_detail_fixture(), "valid");
         assert!(!valid.contains("<p class=\"session-auth-hint\">"));
         assert!(valid.contains("if (true) connect();"));
-        assert!(valid.contains("id=\"stream-status\""));
+        assert!(!valid.contains("id=\"stream-status\""));
+        assert!(!valid.contains("plain-transcript"));
     }
 
     #[test]

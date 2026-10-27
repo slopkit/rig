@@ -15,6 +15,81 @@ use crate::session::SessionRecord;
 use crate::session_logs::{session_log_store, LogAppend, LogStream, SessionLogStore};
 use crate::session_part::session_part_from_acp;
 
+/// Normalize tool metadata that harnesses disagree about. ACP lets an agent
+/// omit `name` and send only a human `title`; the chat renders `name` as the
+/// row label, so a spec-compliant harness otherwise shows a sentence where
+/// another shows `bash`. Use `kind` for the label and drop a leading verb from
+/// the title so `Read src/a.ts` does not read `read Read src/a.ts`.
+pub fn normalize_tool_update(mut update: Value) -> Value {
+    let Some(update_kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+        return update;
+    };
+    if update_kind != "tool_call" && update_kind != "tool_call_update" {
+        return update;
+    }
+    let tool_kind = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|value| value.to_ascii_lowercase());
+    let raw_name = update
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let Some(name) = canonical_tool_name(&raw_name, tool_kind.as_deref()) else {
+        return update;
+    };
+    update["name"] = Value::String(name.to_string());
+    if let Some(title) = update.get("title").and_then(Value::as_str) {
+        let mut prefixes = vec![name, raw_name.as_str()];
+        if let Some(kind) = tool_kind.as_deref() {
+            prefixes.push(kind);
+        }
+        if let Some(stripped) = strip_tool_verb(title, &prefixes) {
+            update["title"] = Value::String(stripped);
+        }
+    }
+    update
+}
+
+fn canonical_tool_name(name: &str, kind: Option<&str>) -> Option<&'static str> {
+    match name {
+        "read" | "read_file" | "readfile" | "view" | "cat" => return Some("read"),
+        "edit" | "edit_file" | "write" | "write_file" | "multiedit" | "patch" | "apply_patch" => {
+            return Some("edit");
+        }
+        "bash" | "shell" | "terminal" | "run" | "run_command" | "execute" => return Some("bash"),
+        "grep" | "search" => return Some("grep"),
+        "glob" | "list" | "ls" => return Some("glob"),
+        _ => {}
+    }
+    match kind? {
+        "read" => Some("read"),
+        "edit" => Some("edit"),
+        "execute" => Some("bash"),
+        "search" => Some("grep"),
+        "fetch" => Some("read"),
+        _ => None,
+    }
+}
+
+fn strip_tool_verb(title: &str, prefixes: &[&str]) -> Option<String> {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in prefixes.iter().filter(|prefix| !prefix.is_empty()) {
+        let needle = format!("{prefix} ");
+        if !lower.starts_with(&needle) {
+            continue;
+        }
+        let rest = trimmed.get(needle.len()..)?.trim_start();
+        if !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct AcpUpdate {
     pub session_id: String,
@@ -61,6 +136,7 @@ impl AcpBridge {
 
     /// Restore a persisted update into the in-memory transcript (recovery).
     pub fn restore(&self, session_id: &str, at: String, update: Value) {
+        let update = normalize_tool_update(update);
         let mut inner = self.inner.lock().expect("acp bridge");
         inner
             .history
@@ -74,7 +150,7 @@ impl AcpBridge {
     }
 
     pub fn push_update(&self, session_id: &str, update: Value) {
-        let mut update = update;
+        let mut update = normalize_tool_update(update);
         // Stamp the active turn so clients can associate every update with the
         // prompt that produced it. `_meta` is an ACP-reserved field, so an
         // existing `turnId` (e.g. replayed from the harness) is preserved.
@@ -574,5 +650,51 @@ mod tests {
             Some("ab".to_string())
         );
         assert_eq!(prompt_text(&json!("direct")), Some("direct".to_string()));
+    }
+
+    #[test]
+    fn a_tool_name_falls_back_to_the_kind() {
+        let update = normalize_tool_update(json!({
+            "sessionUpdate": "tool_call",
+            "title": "Read src/a.ts",
+            "kind": "read",
+        }));
+        assert_eq!(update["name"], json!("read"));
+        assert_eq!(update["title"], json!("src/a.ts"));
+    }
+
+    #[test]
+    fn a_tool_name_alias_is_canonicalized() {
+        for (input, expected) in [
+            ("read_file", "read"),
+            ("Bash", "bash"),
+            ("execute", "bash"),
+            ("search", "grep"),
+            ("apply_patch", "edit"),
+        ] {
+            let update = normalize_tool_update(json!({
+                "sessionUpdate": "tool_call",
+                "name": input,
+                "kind": "read",
+            }));
+            assert_eq!(update["name"], json!(expected), "{input}");
+        }
+    }
+
+    #[test]
+    fn a_human_title_keeps_its_verb_when_it_is_not_the_tool_name() {
+        let update = normalize_tool_update(json!({
+            "sessionUpdate": "tool_call",
+            "title": "Run tests",
+            "kind": "execute",
+        }));
+        assert_eq!(update["name"], json!("bash"));
+        assert_eq!(update["title"], json!("Run tests"));
+    }
+
+    #[test]
+    fn a_non_tool_update_is_unchanged() {
+        let update = json!({"sessionUpdate": "agent_message_chunk", "name": "read"});
+        assert_eq!(normalize_tool_update(update.clone()), update);
     }
 }

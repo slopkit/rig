@@ -401,9 +401,21 @@ A second pass against production and the local stack found ten more issues:
 
 Still open after this pass: the chat's host-only `Pick element` and
 `Screenshot region` buttons do nothing on the runtime page, `/transcript` is a
-dead end with no back link and no source in this repo, failed sessions
-accumulate with no dismiss action, and the underlying session failures shown in
-the list include bwrap store-mount errors and a double-encoded clone URL.
+dead end with no back link and no source in this repo (it is no longer linked),
+failed sessions accumulate with no dismiss action, and the underlying session
+failures shown in the list include bwrap store-mount errors and a double-encoded
+clone URL.
+
+### Third pass (cleanup and tool labels)
+
+- The session page no longer renders the "Plain transcript" link or the
+  "Process log streaming." line. The log socket still runs; the no-token case is
+  covered by the single auth banner.
+- The ACP bridge normalizes tool labels before they are stored or replayed. The
+  row name comes from the tool `kind` or an alias (`execute` to `bash`,
+  `search` to `grep`, `read_file` to `read`), and a leading verb is removed from
+  a human title, so `Read src/a.ts` renders as `read src/a.ts` on both Flue and
+  OpenCode.
 
 ### Cross-references this work changes
 
