@@ -842,12 +842,18 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
         ),
         None => "initials=\"?\"".to_string(),
     };
+    let hint = if token_state == "valid" {
+        String::new()
+    } else {
+        r#"<p class="start-hint">Set an API token in <button type="button" class="link-btn" data-open-settings>Settings</button> to start a session.</p>"#.to_string()
+    };
     format!(
         r##"<form class="start-form" method="post" action="/sessions">
       <div class="start-head">
         <h2>Start a session</h2>
         <button type="submit" class="start-btn"{disabled}>Start</button>
       </div>
+      {hint}
       <div class="start-fields">
         <div class="agent-field">
           <label for="start-agent-combo">Agent</label>
@@ -884,6 +890,7 @@ fn start_form(token_state: &str, agents: &[StartAgentOption]) -> String {
         options = esc(&options_json),
         agent_options = agent_options_json.replace('<', "\\u003c"),
         face = face,
+        hint = hint,
     )
 }
 
@@ -1185,6 +1192,8 @@ a:hover { text-decoration: underline; }
 .start-form { display: grid; gap: 0.75rem; margin: 0 0 1.5rem; padding: 1.1rem 1.2rem; border-radius: 1rem; border: 1px solid var(--surface-border); background: var(--surface); }
 .start-form h2 { margin: 0; font-family: var(--font-display); font-size: 1.05rem; font-weight: 700; letter-spacing: -0.03em; }
 .start-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.start-hint { margin: 0; font-size: 0.85rem; color: var(--text-muted); }
+.link-btn { appearance: none; background: none; border: 0; padding: 0; font: inherit; color: var(--rig-primary); text-decoration: underline; cursor: pointer; }
 .start-fields { display: grid; gap: 0.7rem; }
 @media (min-width: 768px) { .start-fields { grid-template-columns: minmax(16rem, 22rem) 1fr 1fr; align-items: stretch; } }
 .start-form label { display: flex; flex-direction: column; gap: 0.3rem; font-size: 0.8rem; color: var(--text-muted); }
@@ -2116,5 +2125,14 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         );
         assert!(page.contains("let typedAgent = \"\""));
         assert!(page.contains("!value.includes(\"/\") && !value.includes(\"@\")"));
+    }
+
+    #[test]
+    fn the_start_form_points_to_settings_without_a_token() {
+        let missing = start_form("missing", &[]);
+        assert!(missing.contains("Set an API token in"));
+        assert!(missing.contains("data-open-settings"));
+        let valid = start_form("valid", &[]);
+        assert!(!valid.contains("Set an API token in"));
     }
 }
