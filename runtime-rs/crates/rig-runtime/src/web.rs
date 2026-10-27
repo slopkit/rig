@@ -152,11 +152,7 @@ async fn summary(
         .list()
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| match s.status {
-            SessionStatus::Running | SessionStatus::Idle | SessionStatus::Creating => true,
-            SessionStatus::Archived => show_archived,
-            _ => false,
-        })
+        .filter(|s| listed(s.status, show_archived))
         .collect();
     let views: Vec<SessionSummaryView> = sessions.iter().map(summary_view).collect();
     // Awaited, not `block_on`: this handler already runs on a tokio worker, and
@@ -544,10 +540,25 @@ fn avatar_src(session: &SessionRecord) -> String {
     format!("/avatars/{}.svg", esc(&session.agent))
 }
 
+/// Sessions the page lists by default. `stopped` and `recycled` are terminal
+/// cleanup states with no action in this UI, so they stay out of the list.
+fn listed(status: SessionStatus, show_archived: bool) -> bool {
+    match status {
+        SessionStatus::Running
+        | SessionStatus::Idle
+        | SessionStatus::Creating
+        | SessionStatus::Failed => true,
+        SessionStatus::Archived => show_archived,
+        _ => false,
+    }
+}
+
 struct SessionSummaryView {
     name: String,
     status: String,
     progress: Option<String>,
+    /// Why the session failed. Rendered only when present.
+    error: Option<String>,
     avatar_src: String,
     image_html: String,
     uptime: String,
@@ -581,6 +592,7 @@ fn summary_view(session: &SessionRecord) -> SessionSummaryView {
         name: session.address().to_string(),
         status: session.status.as_str().to_string(),
         progress: session.progress.clone(),
+        error: session.error.clone(),
         avatar_src: avatar_src(session),
         image_html: image_html(&session.agent),
         uptime: format_uptime_now(&session.created_at),
@@ -689,11 +701,11 @@ fn render_summary_page(
   <div class="page-shell">
     <div class="hero">
       <h1 class="hero-title">Sessions on this host</h1>
-      <p class="hero-lede">Creating, running, and idle agents on this runtime.</p>
+      <p class="hero-lede">Creating, running, idle, and failed sessions on this runtime.</p>
       {archived_link}
     </div>
     <div class="stats-row" id="stats-row">
-      <vk-stat title="Agents" value="{count}" variant="outlined"></vk-stat>
+      <vk-stat title="Sessions" value="{count}" variant="outlined"></vk-stat>
       <vk-stat title="Version" value="{version}" variant="outlined"></vk-stat>
     </div>
     {start_form}
@@ -732,6 +744,18 @@ fn session_row(session: &SessionSummaryView) -> String {
     } else {
         String::new()
     };
+    let error = session
+        .error
+        .as_ref()
+        .filter(|error| !error.trim().is_empty())
+        .map(|error| {
+            format!(
+                "<p class=\"session-error-inline\" title=\"{}\">{}</p>",
+                esc(error),
+                esc(error)
+            )
+        })
+        .unwrap_or_default();
     format!(
         r##"<li class="catalog-row">
     <img class="avatar" src="{avatar}" alt="{name}" />
@@ -745,6 +769,7 @@ fn session_row(session: &SessionSummaryView) -> String {
         <span>home {home}</span>
         <span>memory {memory}</span>
       </p>
+      {error}
     </div>
     <div class="catalog-aside">
       <span class="{chip}">{status}</span>
@@ -762,6 +787,7 @@ fn session_row(session: &SessionSummaryView) -> String {
         root = esc(&session.root),
         home = esc(&session.home),
         memory = esc(&session.memory),
+        error = error,
         chip = chip,
         status = esc(&session.status),
         name_url = rig_core::core::url::encode_path_segment(&session.name),
@@ -1224,6 +1250,7 @@ a:hover { text-decoration: underline; }
 .chip { display: inline-flex; align-items: center; padding: 6px 10px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--rig-primary) 22%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 6%, transparent); font-size: 13px; font-weight: 600; color: var(--rig-primary); }
 .chip-creating { border-color: color-mix(in srgb, #fbbf24 40%, var(--surface-border)); background: color-mix(in srgb, #fbbf24 10%, transparent); color: #fbbf24; }
 .session-error { flex-basis: 100%; margin: 0.35rem 0 0; padding: 0.45rem 0.6rem; border-radius: 0.5rem; border: 1px solid color-mix(in srgb, #f87171 35%, var(--surface-border)); background: color-mix(in srgb, #f87171 10%, transparent); color: #fca5a5; font-family: "Geist Mono", ui-monospace, monospace; font-size: 0.78rem; white-space: pre-wrap; word-break: break-word; }
+.session-error-inline { margin: 0.45rem 0 0; font-size: 0.8rem; color: #fca5a5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 .empty { margin: 0; padding: 1.5rem 1.2rem; border-radius: 1rem; border: 1px dashed var(--surface-border); color: var(--text-muted); }
 .site-footer { margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid var(--surface-divider); color: var(--text-muted); font-size: 0.875rem; }
 @media (max-width: 767px) {
@@ -2150,5 +2177,40 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(page.contains(
             ".agent-picker:has(.agent-picker-face:not(.is-empty)) vk-combobox:not([open])::part(input)"
         ));
+    }
+
+    fn summary_fixture(name: &str, status: &str) -> SessionSummaryView {
+        SessionSummaryView {
+            name: name.to_string(),
+            status: status.to_string(),
+            progress: None,
+            error: None,
+            avatar_src: "/avatars/echo.svg".to_string(),
+            image_html: "echo".to_string(),
+            uptime: "1m".to_string(),
+            home: "0 B".to_string(),
+            root: "0 B".to_string(),
+            memory: "—".to_string(),
+            can_stop: matches!(status, "running" | "idle" | "creating"),
+            stop_enabled: true,
+        }
+    }
+
+    #[test]
+    fn failed_sessions_are_listed_and_carry_their_error() {
+        let mut view = summary_fixture("echo-broken", "failed");
+        view.error = Some("could not pull operator@latest: GET 404".to_string());
+        let page = render_summary_page(&[view], "valid", &[], false);
+        assert!(page.contains("echo-broken"));
+        assert!(page.contains("could not pull operator@latest"));
+    }
+
+    #[test]
+    fn stopped_sessions_stay_hidden() {
+        assert!(!listed(SessionStatus::Stopped, true));
+        assert!(!listed(SessionStatus::Recycled, true));
+        assert!(listed(SessionStatus::Failed, false));
+        assert!(!listed(SessionStatus::Archived, false));
+        assert!(listed(SessionStatus::Archived, true));
     }
 }
