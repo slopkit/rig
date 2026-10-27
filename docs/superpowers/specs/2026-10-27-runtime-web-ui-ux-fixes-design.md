@@ -307,7 +307,15 @@ What the code does now, file by file, in
   Stop button and cannot reach the bare `401 unauthorized` body.
 - **Missing token is explained.** When `token_state` is not `valid`, the start
   form renders `<p class="start-hint">Set an API token in Settings …</p>` with
-  a `data-open-settings` button that opens the same modal as the nav link.
+  a `data-open-settings` button that opens the same modal as the nav link. The
+  session detail page explains it the same way: `render_detail_page` then
+  renders `<p class="session-auth-hint">Set an API token in Settings to open
+  the chat and stream logs.</p>` below the chrome, also with a
+  `data-open-settings` button. The page keeps polling the status chip; only
+  the log socket waits for a token, because `process_script` guards its
+  `connect()` with `__VALID__` after the `setInterval` is registered. A valid
+  token renders no banner and keeps the `#stream-status` line. Test:
+  `an_anonymous_session_page_explains_the_token`.
 - **Start sits beside the heading.** The submit lives in `.start-head`, outside
   the field grid and the combobox popover. The typed ref survives because the
   page keeps `typedAgent` and falls back to it on submit.
