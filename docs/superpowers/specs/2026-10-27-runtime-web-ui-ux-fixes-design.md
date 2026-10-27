@@ -269,7 +269,8 @@ archived rows hidden the number is neither agents nor all sessions.
 
 ## As built (967803a)
 
-The fixes landed as 17 commits on `main`, one per finding. `967803a` is`chore(release): 0.4.152 [skip ci]`: `set-version` raised the patch version
+The fixes landed as 17 commits on `main`, one per finding. `967803a` is
+`chore(release): 0.4.152 [skip ci]`: `set-version` raised the patch version
 because the code push touched the `.rig-code-paths` anchor, and the diff is
 `VERSION`, `package.json`, and `client/package.json` only. Nothing in this
 section is caused by that bump. A later commit, `6fc130f`, flipped this
@@ -332,8 +333,13 @@ The error page now takes `token_state` and renders both. Every call site passes
 `token_state(&state, &headers)`, so the panel text matches the page that
 produced the error: "Token saved.", "Token is invalid.", or "Enter an API
 token to start and stop agents." An invalid token opens the modal on load, the
-same way the sessions page does, and saving posts to `/settings/token`, which
-sends the browser back to the referer (a `/sessions/…` path) or `/`.
+same way the sessions page does, and saving posts to `/settings/token`.
+
+`set_token` ignores the submitted value for navigation: it redirects to the
+`Referer` header only when that header starts with `/sessions/`, otherwise to
+`/`. So a not-found `/sessions/{name}` page returns there and every other error
+page (a failed start form post, the prompt and stop paths) lands on `/`. A
+browser that sends no `Referer` lands on `/` too.
 
 What the modal can do on an error page is bounded by the routes:
 
@@ -343,12 +349,12 @@ What the modal can do on an error page is bounded by the routes:
 - `POST /sessions`, `POST /sessions/{name}/prompt`, and
   `POST /sessions/{name}/stop` answer a bad token with a bare
   `401 unauthorized` body before any page renders, so the modal never appears
-  on a bad-token form submit. It appears on the `400` paths that run after
-  `token_ok` passes: an `env` line that is not `KEY=value`, a rejected create,
-  an empty prompt, a prompt to a session that is not live, and a stop that
-  fails.
+  on a bad-token form submit. It appears on the branches that run after
+  `token_ok` passes: an `env` line that is not `KEY=value` and a rejected
+  create (`400`), an empty prompt and a prompt to a session that is not live
+  (`400`), a prompt to an unresolvable name (`404`), and a stop that fails
+  (`404`).
 - A spent `login` ticket still answers `401 invalid login ticket`.
-- Where the browser cannot reach the referer, the save lands on `/`.
 
 `an_error_page_keeps_the_navigation` asserts `id="settings"` on the rendered
 page. Nothing in it exercises the open-on-load case or the click, so those
