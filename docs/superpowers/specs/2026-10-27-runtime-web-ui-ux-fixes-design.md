@@ -360,8 +360,14 @@ What the modal can do on an error page is bounded by the routes:
 page. Nothing in it exercises the open-on-load case or the click, so those
 follow from reading `page_scripts` and `settings_panel`, not from a test.
 
-### Docs still to update
+### Cross-references this work changes
 
+- [`2026-10-05-session-lifecycle-archive-recycle-gc-design.md`](./2026-10-05-session-lifecycle-archive-recycle-gc-design.md)
+  describes the website summary filter. Read its line 154 with this document:
+  the default set is now `running | idle | creating | failed`, not the three
+  statuses it lists, and `?archived=1` is a toggle you can turn back off from
+  the page. The detail chip also separates `failed` and `archived` from the
+  healthy green.
 - `AGENTS.md` is an agent instruction file, so this role leaves it alone. Its
   "Learned User Preferences" entry for the web UI (5 s poll, `.start-head`,
   `typedAgent`, avatar derivation, confirm on Stop, read-only composer) is
