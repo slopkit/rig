@@ -154,7 +154,17 @@ The JSON-RPC client multiplexes one NDJSON stream: `session/update` notification
 }
 ```
 
-Each `session/update` notification’s `params.update` is pushed onto our bridge as-is. `agent_thought_chunk`, `agent_message_chunk`, `tool_call`, and `tool_call_update` are what the Session tab already renders. `plan` / `usage_update` land as `other`.
+Each `session/update` notification’s `params.update` is pushed onto our bridge. `agent_thought_chunk`, `agent_message_chunk`, `tool_call`, and `tool_call_update` are what the Session tab already renders. `plan` / `usage_update` land as `other`.
+
+One exception to "as-is": `tool_call` and `tool_call_update` go through
+`normalize_tool_update` first. ACP lets an agent omit `name` and send only a
+human `title`, and harnesses disagree on the alias, so the bridge sets `name`
+from the real name or, failing that, from the tool `kind` (`execute` → `bash`,
+`search` → `grep`), and strips a leading verb from a title so it does not read
+`read Read src/a.ts`. That is what makes the Session tab show the same row label
+for Flue and OpenCode. See
+[`2026-10-27-runtime-web-ui-ux-fixes-design.md`](./2026-10-27-runtime-web-ui-ux-fixes-design.md)
+("Third pass").
 
 When `session/prompt` returns, set `streamedUpdates: true` so `completeSessionTurn` does **not** dump stdout as a second assistant blob. Map OpenCode `stopReason`:
 

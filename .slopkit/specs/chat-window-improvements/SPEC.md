@@ -85,11 +85,11 @@ runtime points at that host; it never serves or bundles those files.
     768px while carrying three children (avatar, body, aside), so `.catalog-aside`
     with the status chip and the Logs/Stop buttons wraps under the avatar and is
     crammed into its width. The three-column rule only applies at 768px and up.
-  - `.stream-status` is `white-space: nowrap` inside the wrapping session chrome,
-    so a long hint pushes the row wide instead of wrapping.
   - The session chrome carries the breadcrumb, avatar, name, id, uptime, image
-    ref, tabs, transcript link, and status line; on a phone it takes most of the
-    screen before the chat starts.
+    ref, and tabs; on a phone it takes most of the screen before the chat
+    starts. The transcript link and the `.stream-status` line that this spec
+    used to list were removed from that markup in `f721cae`, so the wrap rule
+    below has no target left.
   - Tap targets: `.tab-btn`, `.process-chip`, and `.logs-btn` are sized for a
     pointer (0.7rem to 0.8rem text with 0.15rem to 0.28rem padding), below a
     comfortable touch size.
@@ -121,8 +121,9 @@ sits, and stop.
   code here.
 - No error-marker work. The runtime already marks failures with `_meta.error`,
   and the element reads the ACP stream, not log frames. The only log-frame
-  consumer is the external plain-transcript app, reached through a fallback
-  link, so `SessionPart`/`LogFrame` gain nothing.
+  consumer is the external plain-transcript app; the session page stopped
+  linking it in `f721cae`, so no in-repo page reaches it and
+  `SessionPart`/`LogFrame` gain nothing.
 
 ## Delivery shape
 
@@ -142,9 +143,8 @@ sits, and stop.
 - The session page's height rule uses viewport-true units (dvh) with a vh
   fallback, and the chat pane keeps `height: 100%` of the stage.
 - The session chrome drops to a compact form below the phone breakpoint: name,
-  status chip, tabs, and the transcript link remain; the breadcrumb, raw id,
-  uptime, and image ref do not show, and the status line wraps instead of
-  forcing width.
+  status chip, and tabs remain; the breadcrumb, raw id, uptime, and image ref do
+  not show. There is no transcript link or status line left to keep.
 - On the sessions list at 390px, each row keeps the avatar and body in one row
   and gives the status chip plus Logs/Stop their own full-width row with
   start-aligned actions.
@@ -179,9 +179,8 @@ sits, and stop.
     fallback, keeping `overflow: hidden` and the stage's `min-height: 0` so the
     chat pane still fills it. Add a `max-width: 640px` block: compact
     `.session-chrome` padding, hide `.session-chrome vk-breadcrumb`,
-    `.session-meta` extras and `.image-ref` in that block, let `.stream-status`
-    wrap (`white-space: normal`), and give `.tab-btn` and `.process-chip` a
-    touch-sized min-height.
+    `.session-meta` extras and `.image-ref` in that block, and give `.tab-btn`
+    and `.process-chip` a touch-sized min-height.
   - `CSS`: `.catalog-row` below 768px puts `.catalog-aside` on its own row
     (`grid-column: 1 / -1`), `.aside-actions` start-aligned, and `.page-shell`
     uses tighter padding. Add the same touch-height rule for `.logs-btn` and

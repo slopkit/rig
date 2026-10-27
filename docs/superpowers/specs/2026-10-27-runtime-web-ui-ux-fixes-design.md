@@ -314,7 +314,8 @@ What the code does now, file by file, in
   `data-open-settings` button. The page keeps polling the status chip; only
   the log socket waits for a token, because `process_script` guards its
   `connect()` with `__VALID__` after the `setInterval` is registered. A valid
-  token renders no banner and keeps the `#stream-status` line. Test:
+  token renders no banner. The page has no separate `#stream-status` line in
+  either case (third pass). Test:
   `an_anonymous_session_page_explains_the_token`.
 - **Start sits beside the heading.** The submit lives in `.start-head`, outside
   the field grid and the combobox popover. The typed ref survives because the
