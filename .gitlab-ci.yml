@@ -150,9 +150,13 @@ commit-version:
       git config user.email "ci@${CI_SERVER_HOST}"
       git config user.name "rig-ci"
       git commit -m "chore(release): ${RIG_RELEASE_VERSION} [skip ci]"
-      git push \
-        "https://gitlab-ci-token:${token}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" \
-        "HEAD:${CI_DEFAULT_BRANCH}"
+      remote="https://gitlab-ci-token:${token}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+      # The auto-documenter can push a docs commit while this job runs. Rebase
+      # onto the current branch tip before pushing so a docs-only push does not
+      # lose the version bump.
+      git fetch "$remote" "$CI_DEFAULT_BRANCH"
+      git rebase FETCH_HEAD
+      git push "$remote" "HEAD:${CI_DEFAULT_BRANCH}"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: *rig_code_changes
