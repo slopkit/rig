@@ -817,7 +817,11 @@ fn render_summary_page(
         start_form = start_form(token_state, agents),
         archived_link = archived_link,
         settings = settings_panel(token_state),
-        scripts = page_scripts(&format!("{}{}", start_agent_script(), SUMMARY_REFRESH_SCRIPT)),
+        scripts = page_scripts(&format!(
+            "{}{}",
+            start_agent_script(),
+            SUMMARY_REFRESH_SCRIPT
+        )),
     )
 }
 
@@ -1129,10 +1133,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
 </body>
 </html>
 "##,
-        head = document_head(
-            &format!("{} — SlopKit Rig", view.name),
-            DETAIL_CSS,
-        ),
+        head = document_head(&format!("{} — SlopKit Rig", view.name), DETAIL_CSS,),
         navbar = site_navbar("session"),
         crumb = esc(&crumb_label(&view.name)),
         avatar = view.avatar_src,

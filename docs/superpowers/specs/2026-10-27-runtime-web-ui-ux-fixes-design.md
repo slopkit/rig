@@ -213,6 +213,9 @@ archived rows hidden the number is neither agents nor all sessions.
 - **Poll the list, do not reload the page.** Every 5 seconds, fetch the same URL
   and replace only `#session-list` and `#stats-row`. The form, modal, focus, and
   scroll survive. Skip the poll while the document is hidden.
+- **Keep the Start button out of the agent list's overlay.** The button sits in
+  the form header, so an open dropdown cannot swallow the click that was meant
+  to submit.
 - **Remove the refresh meta from both pages.** The session page already polls
   its status. Reload once only when a creating session settles as failed, so the
   error line appears.

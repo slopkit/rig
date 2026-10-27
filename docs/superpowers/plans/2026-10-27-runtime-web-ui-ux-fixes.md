@@ -1275,3 +1275,25 @@ git commit -m "fix(runtime-ui): color failed and archived status chips"
   - [ ] Chat is dark on first load; failed session composer is readonly.
   - [ ] No horizontal scroll at 320 px.
 - [ ] `git status` is clean on `main`, and each batch has its own commit.
+
+---
+
+## Implementation notes (added after execution)
+
+These came up while running the plan. The committed code follows them.
+
+- The Start button moved from the end of the field grid to a `.start-head` row
+  beside the heading. The agent dropdown is a top-layer popover that covered the
+  old button position at 1280x900 and on phones, so clicking Start hit the list.
+- The combobox clears its input when the list closes. `typedAgent` keeps the
+  last typed value, and submit falls back to it. A bare filter such as `agency`
+  is rejected; a known option, `name@tag`, or a value with `/` or `@` is
+  accepted.
+- Unit tests that need the inline scripts or page CSS render
+  `render_summary_page`, not `start_form` alone.
+- The avatar helper returns the generated `/avatars/<name>.svg` for image refs.
+  A session record only carries `avatarUrl` when the creator supplied one; the
+  catalog card's portrait is not on the record.
+- `window.confirm` on Stop was verified by code and the page assertion. The
+  headless browser auto-accepts dialogs, so the prompt was not observed in a
+  screenshot.
