@@ -821,12 +821,17 @@ fn render_summary_page(
     )
 }
 
+fn status_chip_class(status: &str) -> &'static str {
+    match status {
+        "creating" => "chip chip-creating",
+        "failed" => "chip chip-failed",
+        "archived" | "stopped" | "recycled" => "chip chip-muted",
+        _ => "chip",
+    }
+}
+
 fn session_row(session: &SessionSummaryView) -> String {
-    let chip = if session.status == "creating" {
-        "chip chip-creating"
-    } else {
-        "chip"
-    };
+    let chip = status_chip_class(&session.status);
     let progress = session
         .progress
         .as_ref()
@@ -1062,11 +1067,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
     };
     let live = matches!(view.status.as_str(), "creating" | "running" | "idle");
     let readonly = if live { "" } else { " readonly" };
-    let chip = if view.status == "creating" {
-        "chip chip-creating"
-    } else {
-        "chip"
-    };
+    let chip = status_chip_class(&view.status);
     let categories: String = LOG_CATEGORIES
         .iter()
         .map(|category| {
@@ -1352,6 +1353,8 @@ a:hover { text-decoration: underline; }
 .avatar-sm { width: 1.75rem; height: 1.75rem; border-radius: 0.45rem; }
 .chip { display: inline-flex; align-items: center; padding: 6px 10px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--rig-primary) 22%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 6%, transparent); font-size: 13px; font-weight: 600; color: var(--rig-primary); }
 .chip-creating { border-color: color-mix(in srgb, #fbbf24 40%, var(--surface-border)); background: color-mix(in srgb, #fbbf24 10%, transparent); color: #fbbf24; }
+.chip-failed { border-color: color-mix(in srgb, #f87171 35%, var(--surface-border)); background: color-mix(in srgb, #f87171 10%, transparent); color: #fca5a5; }
+.chip-muted { border-color: var(--surface-border); background: transparent; color: var(--text-muted); }
 .session-error { flex-basis: 100%; margin: 0.35rem 0 0; padding: 0.45rem 0.6rem; border-radius: 0.5rem; border: 1px solid color-mix(in srgb, #f87171 35%, var(--surface-border)); background: color-mix(in srgb, #f87171 10%, transparent); color: #fca5a5; font-family: "Geist Mono", ui-monospace, monospace; font-size: 0.78rem; white-space: pre-wrap; word-break: break-word; }
 .session-error-inline { margin: 0.45rem 0 0; font-size: 0.8rem; color: #fca5a5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
 .empty { margin: 0; padding: 1.5rem 1.2rem; border-radius: 1rem; border: 1px dashed var(--surface-border); color: var(--text-muted); }
@@ -1720,7 +1723,11 @@ const PROCESS_SCRIPT: &str = r##"
       const paintStatus = (status) => {
         if (!status) return;
         statusChip.textContent = status;
-        statusChip.classList.toggle("chip-creating", status === "creating");
+        statusChip.className =
+          "chip" +
+          (status === "creating" ? " chip-creating" : "") +
+          (status === "failed" ? " chip-failed" : "") +
+          (status === "archived" || status === "stopped" || status === "recycled" ? " chip-muted" : "");
         // A creating page has no error line yet. Reload once when the session
         // settles as failed so the server can render the reason.
         if (lastStatus === "creating" && status === "failed") {
@@ -2412,5 +2419,19 @@ GITLAB_HOST=gitlab.techtailors.net\n",
 
         let live = render_detail_page(&session_detail_fixture(), "valid");
         assert!(!chat_tag(&live).contains("readonly"));
+    }
+
+    #[test]
+    fn failed_and_archived_chips_are_not_green() {
+        assert_eq!(status_chip_class("failed"), "chip chip-failed");
+        assert_eq!(status_chip_class("archived"), "chip chip-muted");
+        assert_eq!(status_chip_class("idle"), "chip");
+        assert!(CSS.contains(".chip-failed {"));
+        assert!(CSS.contains(".chip-muted {"));
+
+        let mut failed = session_detail_fixture();
+        failed.status = "failed".to_string();
+        let page = render_detail_page(&failed, "valid");
+        assert!(page.contains("chip chip-failed"));
     }
 }
