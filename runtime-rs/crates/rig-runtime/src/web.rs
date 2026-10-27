@@ -74,6 +74,25 @@ pub fn routes(state: AppState) -> Router<AppState> {
             state,
             redeem_login_ticket,
         ))
+        .layer(axum::middleware::from_fn(no_store_html))
+}
+
+/// Every server-rendered page must be fetched, not reused from the browser
+/// cache. A deploy changes these pages in place.
+async fn no_store_html(request: axum::extract::Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let is_html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/html"));
+    if is_html {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            "no-store".parse().expect("valid cache-control"),
+        );
+    }
+    response
 }
 
 async fn redeem_login_ticket(
@@ -98,7 +117,15 @@ async fn redeem_login_ticket(
         return next.run(request).await;
     };
     if !state.session_tokens.redeem_login_ticket(&ticket) {
-        return (StatusCode::UNAUTHORIZED, "invalid login ticket\n").into_response();
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(render_error_page(
+                "Login link expired",
+                "This one-time login link is invalid or has already been used. Ask for a new link.",
+                "missing",
+            )),
+        )
+            .into_response();
     }
     let path = request.uri().path();
     let location = if others.is_empty() {
@@ -423,6 +450,20 @@ async fn stop(
     }
 }
 
+/// Browsers send an absolute URL in `Referer`. Take only its path so a token
+/// save on a session page returns there instead of falling back to `/`.
+fn referrer_path(referer: &str) -> &str {
+    if referer.starts_with('/') {
+        return referer;
+    }
+    if let Some((_, rest)) = referer.split_once("://") {
+        if let Some(slash) = rest.find('/') {
+            return &rest[slash..];
+        }
+    }
+    "/"
+}
+
 async fn set_token(State(_state): State<AppState>, headers: HeaderMap, body: String) -> Response {
     let token = form_params(&body)
         .get("token")
@@ -434,8 +475,9 @@ async fn set_token(State(_state): State<AppState>, headers: HeaderMap, body: Str
         .get(header::REFERER)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("/");
-    let location = if referer.starts_with("/sessions/") {
-        referer.to_string()
+    let path = referrer_path(referer);
+    let location = if path.starts_with("/sessions/") {
+        path.to_string()
     } else {
         "/".to_string()
     };
@@ -798,7 +840,13 @@ fn render_summary_page(
     let body = if sessions.is_empty() {
         r#"<p class="empty">No agents running</p>"#.to_string()
     } else {
-        let rows: String = sessions.iter().map(session_row).collect();
+        let mut ordered: Vec<&SessionSummaryView> = sessions.iter().collect();
+        ordered.sort_by_key(|session| status_rank(&session.status));
+        let valid = token_state == "valid";
+        let rows: String = ordered
+            .iter()
+            .map(|session| session_row(session, valid))
+            .collect();
         format!(r#"<ul class="catalog-list">{rows}</ul>"#)
     };
     let list = format!(r#"<div id="session-list">{body}</div>"#);
@@ -854,14 +902,24 @@ fn status_chip_class(status: &str) -> &'static str {
     }
 }
 
-fn session_row(session: &SessionSummaryView) -> String {
+fn status_rank(status: &str) -> u8 {
+    match status {
+        "creating" | "running" => 0,
+        "idle" => 1,
+        "failed" => 2,
+        "archived" => 3,
+        _ => 4,
+    }
+}
+
+fn session_row(session: &SessionSummaryView, token_valid: bool) -> String {
     let chip = status_chip_class(&session.status);
     let progress = session
         .progress
         .as_ref()
         .map(|p| format!("<span>{}</span>", esc(p)))
         .unwrap_or_default();
-    let stop = if session.can_stop {
+    let stop = if session.can_stop && token_valid {
         stop_form(&session.name)
     } else {
         String::new()
@@ -1103,7 +1161,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         .join("\n    ");
     let transcript_href = transcript_fallback_href(view);
     let failure = failure_line(view);
-    let stop = if view.can_stop {
+    let stop = if view.can_stop && valid {
         stop_form(&view.name)
     } else {
         String::new()
@@ -1327,8 +1385,8 @@ a:hover { text-decoration: underline; }
 .catalog-list { display: flex; flex-direction: column; gap: 0.75rem; margin: 0; padding: 0; list-style: none; }
 .catalog-row { display: grid; grid-template-columns: auto 1fr; gap: 0.9rem 1.1rem; padding: 1.1rem 1.2rem; border-radius: 1rem; border: 1px solid var(--surface-border); background: var(--surface); color: inherit; }
 .catalog-row-body { min-width: 0; }
-.catalog-row-body h3 { margin: 0 0 0.25rem; font-family: var(--font-display); font-size: 1.25rem; font-weight: 700; letter-spacing: -0.03em; color: var(--rig-primary); }
-.catalog-row-body h3 a { color: inherit; }
+.catalog-row-body h3 { margin: 0 0 0.25rem; font-family: var(--font-display); font-size: 1.25rem; font-weight: 700; letter-spacing: -0.03em; color: var(--rig-primary); overflow-wrap: anywhere; }
+.catalog-row-body h3 a { color: inherit; overflow-wrap: anywhere; }
 .catalog-row-body h3 a:hover { text-decoration: underline; }
 .image-ref { margin: 0; font-family: "Geist Mono", ui-monospace, monospace; font-size: 0.8rem; color: var(--text-muted); word-break: break-all; }
 .catalog-meta { display: flex; flex-wrap: wrap; gap: 0.35rem 0.85rem; margin: 0.55rem 0 0; font-size: 0.8rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
@@ -1394,7 +1452,7 @@ body.session-page { display: flex; flex-direction: column; height: 100vh; height
 .session-chrome { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem 0.85rem; padding: 0.4rem 1rem; border-bottom: 1px solid var(--surface-border); background: var(--surface); }
 .session-chrome vk-breadcrumb { min-width: 0; }
 .session-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem 0.75rem; min-width: 0; flex: 1; }
-.session-id { margin: 0; font-family: var(--font-display); font-size: 0.95rem; font-weight: 700; letter-spacing: -0.03em; }
+.session-id { margin: 0; font-family: var(--font-display); font-size: 0.95rem; font-weight: 700; letter-spacing: -0.03em; overflow-wrap: anywhere; min-width: 0; }
 .session-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.7rem; font-size: 0.75rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .session-meta .image-ref { font-size: 0.75rem; }
 .tabs { display: flex; gap: 0.35rem; margin-left: auto; }
@@ -1430,6 +1488,11 @@ const SUMMARY_REFRESH_SCRIPT: &str = r##"
     let refreshing = false;
     async function refreshSessions() {
       if (refreshing || document.hidden) return;
+      // Do not replace rows under the keyboard focus. The uptime text changes
+      // every minute, so an unconditional swap would drop focus for keyboard
+      // users once a minute.
+      const list = document.getElementById("session-list");
+      if (list?.contains(document.activeElement)) return;
       refreshing = true;
       try {
         const res = await fetch(location.href, {
@@ -1668,8 +1731,11 @@ const PROCESS_SCRIPT: &str = r##"
       text.textContent = frame.text;
       line.append(at, label, text);
       if (!selectedCategories.has(category)) line.style.display = "none";
+      // Only follow the tail when the reader is already at it. Yanking a
+      // scrolled-up pane to the bottom makes older lines unreadable.
+      const stick = processPane.scrollTop + processPane.clientHeight >= processPane.scrollHeight - 8;
       processPane.appendChild(line);
-      processPane.scrollTop = processPane.scrollHeight;
+      if (stick) processPane.scrollTop = processPane.scrollHeight;
     }
     const HEARTBEAT_MS = __HB__;
     const STALE_MS = __STALE__;
@@ -1749,9 +1815,15 @@ const PROCESS_SCRIPT: &str = r##"
           (status === "creating" ? " chip-creating" : "") +
           (status === "failed" ? " chip-failed" : "") +
           (status === "archived" || status === "stopped" || status === "recycled" ? " chip-muted" : "");
-        // A creating page has no error line yet. Reload once when the session
-        // settles as failed so the server can render the reason.
-        if (lastStatus === "creating" && status === "failed") {
+        // A terminal status changes the whole page: it adds an error line,
+        // hides Stop, or makes the composer readonly. A reload is the simplest
+        // way to get the server-rendered state.
+        const terminal =
+          status === "failed" ||
+          status === "stopped" ||
+          status === "archived" ||
+          status === "recycled";
+        if (status !== lastStatus && terminal) {
           location.reload();
           return;
         }
@@ -2246,6 +2318,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(page.contains("id=\"stats-row\""));
         assert!(page.contains("refreshSessions"));
         assert!(page.contains("REFRESH_MS = 5000"));
+        assert!(page.contains("contains(document.activeElement)"));
     }
 
     #[test]
@@ -2256,6 +2329,9 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(!page.contains("http-equiv=\"refresh\""));
         assert!(page.contains("location.reload"));
         assert!(page.contains("initialStatus"));
+        assert!(page.contains("const terminal ="));
+        assert!(page.contains("status === \"failed\""));
+        assert!(page.contains("status === \"archived\""));
     }
 
     #[test]
@@ -2456,5 +2532,70 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         failed.status = "failed".to_string();
         let page = render_detail_page(&failed, "valid");
         assert!(page.contains("chip chip-failed"));
+    }
+
+    #[test]
+    fn active_sessions_sort_before_failures() {
+        let views = vec![
+            summary_fixture("echo-failed", "failed"),
+            summary_fixture("echo-idle", "idle"),
+            summary_fixture("echo-creating", "creating"),
+        ];
+        let page = render_summary_page(&views, "valid", &[], false);
+        let creating = page.find("echo-creating").expect("creating row");
+        let idle = page.find("echo-idle").expect("idle row");
+        let failed = page.find("echo-failed").expect("failed row");
+        assert!(creating < idle, "creating must come before idle");
+        assert!(idle < failed, "active sessions must come before failures");
+    }
+
+    #[test]
+    fn a_missing_token_hides_stop() {
+        let view = summary_fixture("echo-idle", "idle");
+        assert!(view.can_stop);
+        let page = render_summary_page(&[view], "missing", &[], false);
+        assert!(!page.contains("class=\"stop-form\""));
+    }
+
+    #[test]
+    fn the_session_page_hides_stop_without_a_token() {
+        let mut view = session_detail_fixture();
+        view.can_stop = true;
+        let page = render_detail_page(&view, "missing");
+        assert!(!page.contains("class=\"stop-form\""));
+    }
+
+    #[test]
+    fn process_logs_follow_the_tail_only_when_at_the_bottom() {
+        let page = render_detail_page(&session_detail_fixture(), "valid");
+        assert!(page.contains("const stick = processPane.scrollTop"));
+        assert!(page.contains("if (stick) processPane.scrollTop"));
+    }
+
+    #[test]
+    fn long_session_names_wrap_instead_of_overflowing() {
+        let heading = rule_body(CSS, ".catalog-row-body h3 {");
+        assert!(heading.contains("overflow-wrap: anywhere"), "{heading}");
+        let session_id = rule_body(DETAIL_CSS, ".session-id {");
+        assert!(
+            session_id.contains("overflow-wrap: anywhere"),
+            "{session_id}"
+        );
+    }
+
+    #[test]
+    fn token_saves_keep_the_session_path() {
+        assert_eq!(
+            referrer_path("http://localhost:7443/sessions/ui-live"),
+            "/sessions/ui-live"
+        );
+        assert_eq!(
+            referrer_path("https://rig-runtime.slopkit.dev/sessions/x?y=1"),
+            "/sessions/x?y=1"
+        );
+        assert_eq!(referrer_path("/sessions/x"), "/sessions/x");
+        assert_eq!(referrer_path("https://example.com/"), "/");
+        assert_eq!(referrer_path("https://example.com"), "/");
+        assert_eq!(referrer_path(""), "/");
     }
 }

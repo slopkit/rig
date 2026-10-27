@@ -1507,4 +1507,54 @@ mod tests {
         assert!(body.contains("Session not found"), "{body}");
         assert!(body.contains("Back to sessions"), "{body}");
     }
+
+    /// A deployed page must not be reused from the browser cache.
+    #[tokio::test]
+    async fn html_pages_are_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let response = router(state).oneshot(get("/", None)).await.expect("router");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+    }
+
+    /// Saving the token on a session page returns to that page.
+    #[tokio::test]
+    async fn saving_the_token_returns_to_the_session_referer() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let request = Request::builder()
+            .method("POST")
+            .uri("/settings/token")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::REFERER, "http://localhost:7443/sessions/ui-live")
+            .body(Body::from("token=dev"))
+            .expect("form request");
+        let response = router(state).oneshot(request).await.expect("router");
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("/sessions/ui-live")
+        );
+    }
+
+    /// A stale one-time login link is a page, not bare text.
+    #[tokio::test]
+    async fn an_expired_login_ticket_renders_a_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call_raw(state, get("/?login=bogus", None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(body.contains("Login link expired"), "{body}");
+        assert!(body.contains("Back to sessions"), "{body}");
+    }
 }

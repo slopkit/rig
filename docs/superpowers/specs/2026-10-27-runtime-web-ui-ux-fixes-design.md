@@ -283,9 +283,10 @@ What the code does now, file by file, in
 - **No document reload.** `document_head(title, extra_css)` no longer takes a
   refresh argument and emits no `<meta http-equiv="refresh">`. `/` replaces
   only the rows and the stats by `setInterval(refreshSessions, REFRESH_MS)`.
-  A session page still reloads once when a poll sees `creating` turn into
-  `failed` (`location.reload()`, guarded by `lastStatus`), which is the only
-  reload left.
+  A session page reloads once when a poll sees any transition to a terminal
+  status (`failed`, `stopped`, `archived`, `recycled`) so the server can render
+  the error line, hide Stop, and set `readonly`; the guard is `lastStatus`, not
+  the initial `creating` status.
 - **Failed sessions stay listed.** `listed()` admits `running`, `idle`,
   `creating`, and `failed`; `archived` only with the archived toggle;
   `stopped` and `recycled` never. The reason comes from `SessionSummaryView.error`,
@@ -302,7 +303,8 @@ What the code does now, file by file, in
 - **Stop is on both pages and asks first.** `page_scripts` binds every
   `form.stop-form` submit to `window.confirm("Stop this session?")` and calls
   `preventDefault` on a decline; `stop_form` is rendered on the list rows and
-  the detail page.
+  the detail page only when the token is valid. An anonymous visitor sees no
+  Stop button and cannot reach the bare `401 unauthorized` body.
 - **Missing token is explained.** When `token_state` is not `valid`, the start
   form renders `<p class="start-hint">Set an API token in Settings …</p>` with
   a `data-open-settings` button that opens the same modal as the nav link.
@@ -335,11 +337,10 @@ produced the error: "Token saved.", "Token is invalid.", or "Enter an API
 token to start and stop agents." An invalid token opens the modal on load, the
 same way the sessions page does, and saving posts to `/settings/token`.
 
-`set_token` ignores the submitted value for navigation: it redirects to the
-`Referer` header only when that header starts with `/sessions/`, otherwise to
-`/`. So a not-found `/sessions/{name}` page returns there and every other error
-page (a failed start form post, the prompt and stop paths) lands on `/`. A
-browser that sends no `Referer` lands on `/` too.
+`set_token` ignores the submitted value for navigation: it takes the path out
+of the `Referer` header (which browsers send as an absolute URL) and redirects
+there only when the path starts with `/sessions/`, otherwise to `/`. A browser
+that sends no `Referer` lands on `/` too.
 
 What the modal can do on an error page is bounded by the routes:
 
@@ -354,11 +355,44 @@ What the modal can do on an error page is bounded by the routes:
   create (`400`), an empty prompt (`400`), a prompt to a session that is not
   live (`409`), a prompt to an unresolvable name (`404`), and a stop that fails
   (`404`).
-- A spent `login` ticket still answers `401 invalid login ticket`.
+- A spent `login` ticket renders the "Login link expired" HTML page, not a bare
+  `401 invalid login ticket` body.
 
 `an_error_page_keeps_the_navigation` asserts `id="settings"` on the rendered
 page. Nothing in it exercises the open-on-load case or the click, so those
 follow from reading `page_scripts` and `settings_panel`, not from a test.
+
+### Second audit (production 0.4.153)
+
+A second pass against production and the local stack found nine more issues:
+
+- An `idle` or `running` session that failed updated the chip but left the old
+  error line, Stop, and usable composer. The page now reloads on any terminal
+  transition.
+- Stop was rendered to anonymous visitors, and clicking it landed on a bare
+  `401 unauthorized` page. Stop is now rendered only for a valid token.
+- Active sessions sat below every failed row. The list sorts `creating` and
+  `running` first, then `idle`, `failed`, `archived`.
+- New process frames yanked a scrolled-up log to the bottom. The pane now
+  follows the tail only when it was already at the bottom.
+- The 5 s list poll replaced rows while a keyboard user had focus inside the
+  list. It now skips the swap when focus is inside `#session-list`.
+- A session name with no break points (`a…a`) made the page 769 px wide at
+  320 px. Session names and the detail title wrap anywhere.
+- Saving the token from a session page sent the browser to `/` because
+  `Referer` is absolute. `referrer_path` takes the path and returns to the
+  session.
+- HTML had no cache headers, so a browser could keep an old page across a
+  deploy. `no_store_html` adds `Cache-Control: no-store` to every `text/html`
+  response.
+- A spent login ticket returned bare text. It now renders a page with a way
+  back.
+
+Still open after this pass: the chat's host-only `Pick element` and
+`Screenshot region` buttons do nothing on the runtime page, `/transcript` is a
+dead end with no back link and no source in this repo, failed sessions
+accumulate with no dismiss action, and the underlying session failures shown in
+the list include bwrap store-mount errors and a double-encoded clone URL.
 
 ### Cross-references this work changes
 
