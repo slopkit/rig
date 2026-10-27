@@ -266,3 +266,66 @@ archived rows hidden the number is neither agents nor all sessions.
 - An agent value containing `</script>` does not execute.
 - Layouts at 390 and 320 px keep working: no horizontal overflow, controls
   reachable, start form usable.
+
+## As built (967803a)
+
+The fixes landed as 17 commits on `main`, one per finding. `967803a` is`chore(release): 0.4.152 [skip ci]`: `set-version` raised the patch version
+because the code push touched the `.rig-code-paths` anchor, and the diff is
+`VERSION`, `package.json`, and `client/package.json` only. Nothing in this
+section is caused by that bump. A later commit, `6fc130f`, flipped this
+document's status to Implemented and recorded the page rules in
+[`AGENTS.md`](../../../AGENTS.md), which this role does not edit.
+
+What the code does now, file by file, in
+[`web.rs`](../../../runtime-rs/crates/rig-runtime/src/web.rs):
+
+- **No document reload.** `document_head(title, extra_css)` no longer takes a
+  refresh argument and emits no `<meta http-equiv="refresh">`. `/` replaces
+  only the rows and the stats by `setInterval(refreshSessions, REFRESH_MS)`.
+  A session page still reloads once when a poll sees `creating` turn into
+  `failed` (`location.reload()`, guarded by `lastStatus`), which is the only
+  reload left.
+- **Failed sessions stay listed.** `listed()` admits `running`, `idle`,
+  `creating`, and `failed`; `archived` only with the archived toggle;
+  `stopped` and `recycled` never. The reason comes from `SessionSummaryView.error`,
+  rendered only when present.
+- **One avatar source.** `avatar_href(agent, avatar_url)` returns the record's
+  custom URL when it is `http(s)` or root-relative, otherwise
+  `/avatars/{avatar_seed(agent)}.svg`. `avatar_seed` parses the agent as an
+  image ref and keeps its name, so an image ref and a bare name give the same
+  face. The list row and the detail page both call `avatar_src(session)`.
+- **Read-only composer for dead sessions.** `render_detail_page` adds `readonly`
+  to the chat element when the status is not live, and passes `theme="dark"`
+  so the element matches the `<html data-vk-theme="dark">` page. Tests:
+  `a_dead_session_has_a_readonly_chat`.
+- **Stop is on both pages and asks first.** `page_scripts` binds every
+  `form.stop-form` submit to `window.confirm("Stop this session?")` and calls
+  `preventDefault` on a decline; `stop_form` is rendered on the list rows and
+  the detail page.
+- **Missing token is explained.** When `token_state` is not `valid`, the start
+  form renders `<p class="start-hint">Set an API token in Settings …</p>` with
+  a `data-open-settings` button that opens the same modal as the nav link.
+- **Start sits beside the heading.** The submit lives in `.start-head`, outside
+  the field grid and the combobox popover. The typed ref survives because the
+  page keeps `typedAgent` and falls back to it on submit.
+- **Status chips.** `failed` and `archived` no longer share the healthy green
+  chip, and the detail page's status poll repaints the chip beyond `creating`.
+- **Inline data is escaped.** `json_for_script` serializes the value and then
+  replaces every `<` with `\u003c`; `chat_script` and `process_script` route
+  `__AGENT__`, `__SESSION_ID__`, `__STATUS__`, and `__LOGS_WS__` through it.
+  The avatar rules are covered by `an_image_ref_uses_the_agent_name_for_its_avatar`
+  and `a_custom_avatar_wins_on_every_page`.
+
+Not covered by a test in this repo: the picker's `:has()` / `::part()` rules
+and the `window.confirm` prompt. The plan records that the headless browser
+auto-accepts dialogs, so the prompt was checked by reading the handler, not by
+observing it.
+
+### Docs still to update
+
+- `AGENTS.md` is an agent instruction file, so this role leaves it alone. Its
+  "Learned User Preferences" entry for the web UI (5 s poll, `.start-head`,
+  `typedAgent`, avatar derivation, confirm on Stop, read-only composer) is
+  accurate as of `6fc130f` and needs no change.
+- `README.md` documents the CLI and the shell/attach flow, not the browser
+  pages, so it has no target for this work.
