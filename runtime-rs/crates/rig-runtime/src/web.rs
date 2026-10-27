@@ -569,13 +569,36 @@ fn image_html(agent: &str) -> String {
     }
 }
 
-fn avatar_src(session: &SessionRecord) -> String {
-    let spec = session.avatar_url.clone().unwrap_or_default();
-    let spec = spec.trim();
+fn avatar_seed(agent: &str) -> String {
+    let fallback = rig_core::registry::pull::load_user_repositories()
+        .into_iter()
+        .next();
+    if let Ok(parsed) = parse_image_ref(agent, fallback.as_deref(), ImageKind::Agent) {
+        return parsed.name;
+    }
+    agent
+        .rsplit('/')
+        .next()
+        .unwrap_or(agent)
+        .split('@')
+        .next()
+        .unwrap_or(agent)
+        .to_string()
+}
+
+fn avatar_href(agent: &str, avatar_url: Option<&str>) -> String {
+    let spec = avatar_url.unwrap_or("").trim();
     if spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with('/') {
         return esc(spec);
     }
-    format!("/avatars/{}.svg", esc(&session.agent))
+    format!(
+        "/avatars/{}.svg",
+        rig_core::core::url::encode_path_segment(&avatar_seed(agent))
+    )
+}
+
+fn avatar_src(session: &SessionRecord) -> String {
+    avatar_href(&session.agent, session.avatar_url.as_deref())
 }
 
 /// Sessions the page lists by default. `stopped` and `recycled` are terminal
@@ -650,6 +673,7 @@ struct SessionDetailView {
     agent: String,
     progress: Option<String>,
     image_html: String,
+    avatar_src: String,
     uptime: String,
     logs_ws_path: String,
     /// Why a create or turn settled as `failed`. Only rendered for `failed`.
@@ -665,6 +689,7 @@ fn detail_view(session: &SessionRecord) -> SessionDetailView {
         agent: session.agent.clone(),
         progress: session.progress.clone(),
         image_html: image_html(&session.agent),
+        avatar_src: avatar_src(session),
         uptime: format_uptime_now(&session.created_at),
         logs_ws_path: format!("/v1/sessions/{}/logs/ws", session.id),
         error: session.error.clone(),
@@ -1105,7 +1130,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         ),
         navbar = site_navbar("session"),
         crumb = esc(&crumb_label(&view.name)),
-        avatar = avatar_from(view),
+        avatar = view.avatar_src,
         name = esc(&view.name),
         status = esc(&view.status),
         id = esc(&view.id),
@@ -1119,10 +1144,6 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         scripts = page_scripts(&process_script(view, valid)),
         chat = chat_script(view, valid),
     )
-}
-
-fn avatar_from(view: &SessionDetailView) -> String {
-    format!("/avatars/{}.svg", esc(&view.name))
 }
 
 /// The reason a session failed, shown on the session page. A session that is
@@ -1904,6 +1925,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             agent: "repo.slopkit.dev/deepwriter@latest".to_string(),
             progress: None,
             image_html: "repo.slopkit.dev/deepwriter@latest".to_string(),
+            avatar_src: "/avatars/deepwriter.svg".to_string(),
             uptime: "2m 3s".to_string(),
             logs_ws_path: "/v1/sessions/0f5b2c1a-0000-4000-8000-abcdefabcdef/logs/ws".to_string(),
             error: None,
@@ -2336,5 +2358,29 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(page.contains("environment line 2 is not KEY=value"));
         assert!(page.contains("href=\"/\""));
         assert!(page.contains("Back to sessions"));
+    }
+
+    #[test]
+    fn an_image_ref_uses_the_agent_name_for_its_avatar() {
+        let href = avatar_href(
+            "https://repo.slopkit.dev/agents/agency-developer@b0355d96",
+            None,
+        );
+        assert_eq!(href, "/avatars/agency-developer.svg");
+    }
+
+    #[test]
+    fn a_custom_avatar_wins_on_every_page() {
+        assert_eq!(
+            avatar_href("echo", Some("https://cdn.example/face.png")),
+            "https://cdn.example/face.png"
+        );
+    }
+
+    #[test]
+    fn the_session_page_uses_the_list_avatar() {
+        let view = session_detail_fixture();
+        let page = render_detail_page(&view, "valid");
+        assert!(page.contains(&format!("src=\"{}\"", view.avatar_src)));
     }
 }
