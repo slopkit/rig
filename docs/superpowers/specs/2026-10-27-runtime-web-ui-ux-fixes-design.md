@@ -415,8 +415,11 @@ clone URL.
 - The ACP bridge normalizes tool labels before they are stored or replayed. The
   row name comes from the tool `kind` or an alias (`execute` to `bash`,
   `search` to `grep`, `read_file` to `read`), and a leading verb is removed from
-  a human title, so `Read src/a.ts` renders as `read src/a.ts` on both Flue and
-  OpenCode.
+  a human title, so `{ name: "read", title: "Read src/a.ts" }` reaches the chat as
+  `name: "read"`, `title: "src/a.ts"` on both Flue and OpenCode. The full alias
+  table and the tests are in
+  [`2026-10-02-rig-chat-transcript-design.md`](./2026-10-02-rig-chat-transcript-design.md)
+  ("As built (f721cae)").
 
 ### Cross-references this work changes
 

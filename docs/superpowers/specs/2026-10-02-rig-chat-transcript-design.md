@@ -201,3 +201,32 @@ now points at it from the `params.update` paragraph.
 The earlier text in this file stays as written history. The Open questions entry ("Should
 the fallback link be a small 'Plain transcript' affordance") and the `web-transcript`
 fallback decision describe a link that `f721cae` removed.
+
+## Docs pass for `f721cae` (commit `18e7284`)
+
+`18e7284` is documentation only; it changed no behaviour.
+
+Written in it: the "As built (f721cae)" section above, the pointer from the fallback
+decision, and the `AGENTS.md` gap.
+
+Written alongside it in `f3ef9ae`:
+
+- `.slopkit/specs/chat-window-improvements/SPEC.md` (drops the `.stream-status` wrap
+  rule, the transcript link, and the phone-breakpoint line that kept it)
+- [`2026-10-27-runtime-web-ui-ux-fixes-design.md`](./2026-10-27-runtime-web-ui-ux-fixes-design.md)
+  ("Third pass"; its "Keep the transcript app as is" decision still holds, because the app
+  is unlinked, not deleted)
+- [`2026-09-13-opencode-acp-session-service-design.md`](./2026-09-13-opencode-acp-session-service-design.md)
+  (the `params.update` paragraph is no longer "as-is")
+
+The "Third pass" section of the web-ui design doc said `Read src/a.ts` renders as
+`read src/a.ts`. The bridge sets `name` to `read` and rewrites `title` to `src/a.ts`,
+so that example described a label no row shows. `18e7284` left it in place; this pass
+rewrote it.
+
+No doc edit for the rest: `docs/superpowers/plans/2026-10-02-rig-chat-transcript.md` and
+`docs/superpowers/plans/2026-10-27-runtime-web-ui-ux-fixes.md` are executed plans, and
+`.slopkit/plans/tasks/runtime-session-page-mobile/plan.md` is a finished task plan. Their
+`plain-transcript` and `stream-status` markup is what those plans built at the time;
+rewriting it would describe a plan that never ran. The specs that own the current
+behaviour carry the correction instead.
