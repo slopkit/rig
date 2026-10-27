@@ -1057,8 +1057,8 @@ fn encode_query(value: &str) -> String {
 }
 
 fn chat_script(view: &SessionDetailView, valid: bool) -> String {
-    let session_id = serde_json::to_string(&view.id).unwrap_or_else(|_| "\"\"".into());
-    let agent = serde_json::to_string(&view.agent).unwrap_or_else(|_| "\"\"".into());
+    let session_id = json_for_script(&view.id);
+    let agent = json_for_script(&view.agent);
     let valid = if valid { "true" } else { "false" };
     CHAT_SCRIPT
         .replace("__SESSION_ID__", &session_id)
@@ -1080,10 +1080,18 @@ fn start_agent_script() -> String {
     START_AGENT_SCRIPT.to_string()
 }
 
+/// JSON for an inline `<script>` body. `serde_json` escapes quotes but not
+/// `<`, so an agent ending in `</script>` would close the block.
+fn json_for_script(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('<', "\\u003c")
+}
+
 fn process_script(view: &SessionDetailView, valid: bool) -> String {
-    let ws = serde_json::to_string(&view.logs_ws_path).unwrap_or_else(|_| "\"\"".into());
-    let session_id = serde_json::to_string(&view.id).unwrap_or_else(|_| "\"\"".into());
-    let status = serde_json::to_string(&view.status).unwrap_or_else(|_| "\"\"".into());
+    let ws = json_for_script(&view.logs_ws_path);
+    let session_id = json_for_script(&view.id);
+    let status = json_for_script(&view.status);
     let categories = serde_json::to_string(&LOG_CATEGORIES).unwrap_or_else(|_| "[]".into());
     PROCESS_SCRIPT
         .replace("__CATEGORIES__", &categories)
@@ -2044,5 +2052,17 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(!page.contains("http-equiv=\"refresh\""));
         assert!(page.contains("location.reload"));
         assert!(page.contains("initialStatus"));
+    }
+
+    #[test]
+    fn an_agent_that_closes_the_script_tag_is_escaped() {
+        let mut view = session_detail_fixture();
+        view.agent = "echo</script><script>window.__pwned=1</script>".to_string();
+        let page = render_detail_page(&view, "valid");
+        assert!(
+            !page.contains("</script><script>window.__pwned"),
+            "the agent string closed the chat script block"
+        );
+        assert!(page.contains("\\u003c/script"));
     }
 }
