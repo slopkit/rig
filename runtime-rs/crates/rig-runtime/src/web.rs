@@ -189,6 +189,7 @@ async fn detail(
             Html(render_error_page(
                 "Session not found",
                 &format!("No session named \"{name}\"."),
+                token_state(&state, &headers),
             )),
         )
             .into_response(),
@@ -289,7 +290,11 @@ async fn create_from_form(
         Err(message) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Html(render_error_page("Cannot start the session", &message)),
+                Html(render_error_page(
+                    "Cannot start the session",
+                    &message,
+                    token_state(&state, &headers),
+                )),
             )
                 .into_response();
         }
@@ -311,7 +316,11 @@ async fn create_from_form(
         Err(err) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Html(render_error_page("Cannot start the session", &err.message)),
+                Html(render_error_page(
+                    "Cannot start the session",
+                    &err.message,
+                    token_state(&state, &headers),
+                )),
             )
                 .into_response();
         }
@@ -337,6 +346,7 @@ async fn prompt(
             Html(render_error_page(
                 "Session not found",
                 &format!("No session named \"{name}\"."),
+                token_state(&state, &headers),
             )),
         )
             .into_response();
@@ -353,6 +363,7 @@ async fn prompt(
             Html(render_error_page(
                 "Prompt is empty",
                 "Type a message before sending it.",
+                token_state(&state, &headers),
             )),
         )
             .into_response();
@@ -369,6 +380,7 @@ async fn prompt(
                     "The session is {}. Start a new session instead.",
                     session.status.as_str()
                 ),
+                token_state(&state, &headers),
             )),
         )
             .into_response();
@@ -401,7 +413,11 @@ async fn stop(
         }
         Err(err) => (
             StatusCode::NOT_FOUND,
-            Html(render_error_page("Cannot stop the session", &err.message)),
+            Html(render_error_page(
+                "Cannot stop the session",
+                &err.message,
+                token_state(&state, &headers),
+            )),
         )
             .into_response(),
     }
@@ -747,7 +763,7 @@ fn site_navbar(current: &str) -> String {
 
 /// A form or route failed. Render a page, not a bare text body: the browser
 /// keeps the session list and a link back.
-fn render_error_page(title: &str, message: &str) -> String {
+fn render_error_page(title: &str, message: &str, token_state: &str) -> String {
     format!(
         r##"{head}
 <body>
@@ -759,6 +775,8 @@ fn render_error_page(title: &str, message: &str) -> String {
       <p><a class="chip" href="/">Back to sessions</a></p>
     </div>
   </div>
+  {settings}
+  {scripts}
 </body>
 </html>
 "##,
@@ -766,6 +784,8 @@ fn render_error_page(title: &str, message: &str) -> String {
         navbar = site_navbar("sessions"),
         title = esc(title),
         message = esc(message),
+        settings = settings_panel(token_state),
+        scripts = page_scripts(""),
     )
 }
 
@@ -2366,11 +2386,13 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let page = render_error_page(
             "Cannot start the session",
             "environment line 2 is not KEY=value",
+            "valid",
         );
         assert!(page.contains("<h1 class=\"hero-title\">Cannot start the session</h1>"));
         assert!(page.contains("environment line 2 is not KEY=value"));
         assert!(page.contains("href=\"/\""));
         assert!(page.contains("Back to sessions"));
+        assert!(page.contains("id=\"settings\""));
     }
 
     #[test]
