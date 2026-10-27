@@ -321,11 +321,46 @@ and the `window.confirm` prompt. The plan records that the headless browser
 auto-accepts dialogs, so the prompt was checked by reading the handler, not by
 observing it.
 
+### Error pages keep the Settings modal (a0559a8)
+
+`a0559a8` fixes one gap in the same family. `render_error_page` rendered the
+navbar, which carries the `data-open-settings` button, but not the
+`settings_panel` element and not `page_scripts`. The click handler had nothing
+to open, so the button did nothing on any page that reported a failure.
+
+The error page now takes `token_state` and renders both. Every call site passes
+`token_state(&state, &headers)`, so the panel text matches the page that
+produced the error: "Token saved.", "Token is invalid.", or "Enter an API
+token to start and stop agents." An invalid token opens the modal on load, the
+same way the sessions page does, and saving posts to `/settings/token`, which
+sends the browser back to the referer (a `/sessions/…` path) or `/`.
+
+What the modal can do on an error page is bounded by the routes:
+
+- `GET /sessions/{name}` has no token check, so a not-found page is reachable
+  without a token. With a missing token the modal opens on a click; with an
+  invalid one it opens on load.
+- `POST /sessions`, `POST /sessions/{name}/prompt`, and
+  `POST /sessions/{name}/stop` answer a bad token with a bare
+  `401 unauthorized` body before any page renders, so the modal never appears
+  on a bad-token form submit. It appears on the `400` paths that run after
+  `token_ok` passes: an `env` line that is not `KEY=value`, a rejected create,
+  an empty prompt, a prompt to a session that is not live, and a stop that
+  fails.
+- A spent `login` ticket still answers `401 invalid login ticket`.
+- Where the browser cannot reach the referer, the save lands on `/`.
+
+`an_error_page_keeps_the_navigation` asserts `id="settings"` on the rendered
+page. Nothing in it exercises the open-on-load case or the click, so those
+follow from reading `page_scripts` and `settings_panel`, not from a test.
+
 ### Docs still to update
 
 - `AGENTS.md` is an agent instruction file, so this role leaves it alone. Its
   "Learned User Preferences" entry for the web UI (5 s poll, `.start-head`,
   `typedAgent`, avatar derivation, confirm on Stop, read-only composer) is
-  accurate as of `6fc130f` and needs no change.
+  accurate as of `6fc130f` and needs no change. It does not mention the error
+  page, and the Settings modal being reachable there is a consequence of the
+  existing rules, not a new one.
 - `README.md` documents the CLI and the shell/attach flow, not the browser
   pages, so it has no target for this work.
