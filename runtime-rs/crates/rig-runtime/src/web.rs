@@ -1056,10 +1056,12 @@ fn page_scripts(extra: &str) -> String {
 fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
     let valid = token_state == "valid";
     let auth_hint = if valid {
-        "Streaming live."
+        "Process log streaming."
     } else {
         "Set an API token in Settings to stream logs."
     };
+    let live = matches!(view.status.as_str(), "creating" | "running" | "idle");
+    let readonly = if live { "" } else { " readonly" };
     let chip = if view.status == "creating" {
         "chip chip-creating"
     } else {
@@ -1113,8 +1115,10 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
     <slopkit-chat
       id="pane-session"
       class="log-pane active"
+      theme="dark"
       role="tabpanel"
       data-stream="session"
+      {readonly}
     ></slopkit-chat>
     <pre id="pane-process" class="log-pane" role="tabpanel" data-stream="process"></pre>
   </div>
@@ -1138,6 +1142,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         image_html = view.image_html,
         transcript_href = esc(&transcript_href),
         auth_hint = esc(auth_hint),
+        readonly = readonly,
         failure = failure,
         stop = stop,
         settings = settings_panel(token_state),
@@ -1667,7 +1672,7 @@ const PROCESS_SCRIPT: &str = r##"
       clearTimers();
       detach();
       if (stopped) return;
-      if (statusEl) statusEl.textContent = "Disconnected — retrying…";
+      if (statusEl) statusEl.textContent = "Process log disconnected — retrying…";
       reconnect = setTimeout(connect, RECONNECT_MS);
     }
     function armStale() {
@@ -1684,16 +1689,16 @@ const PROCESS_SCRIPT: &str = r##"
       socket.onopen = () => {
         if (stopped) return;
         opened = true;
-        if (statusEl) statusEl.textContent = "Streaming live.";
+        if (statusEl) statusEl.textContent = "Process log streaming.";
         heartbeat = setInterval(() => { try { socket.send(JSON.stringify({ type: "ping" })); } catch {} }, HEARTBEAT_MS);
         armStale();
       };
       socket.onclose = () => {
         if (stopped) return;
-        if (!opened) { if (statusEl) statusEl.textContent = "Stream error — check API token in Settings."; return; }
+        if (!opened) { if (statusEl) statusEl.textContent = "Process log error — check API token in Settings."; return; }
         scheduleReconnect();
       };
-      socket.onerror = () => { if (statusEl) statusEl.textContent = "Stream error — check API token in Settings."; };
+      socket.onerror = () => { if (statusEl) statusEl.textContent = "Process log error — check API token in Settings."; };
       socket.onmessage = (ev) => {
         armStale();
         let msg;
@@ -2064,7 +2069,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             "<button type=\"button\" class=\"tab-btn\" role=\"tab\" data-tab=\"process\"",
             "class=\"plain-transcript\"",
             "<slopkit-chat",
-            "<p class=\"stream-status\" id=\"stream-status\">Streaming live.</p>",
+            "<p class=\"stream-status\" id=\"stream-status\">Process log streaming.</p>",
             "height: 100dvh",
         ] {
             assert!(page.contains(needle), "the served page is missing {needle}");
@@ -2382,5 +2387,30 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let view = session_detail_fixture();
         let page = render_detail_page(&view, "valid");
         assert!(page.contains(&format!("src=\"{}\"", view.avatar_src)));
+    }
+
+    fn chat_tag(page: &str) -> &str {
+        page.split("id=\"pane-session\"")
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("chat tag")
+    }
+
+    #[test]
+    fn the_chat_matches_the_dark_page() {
+        let page = render_detail_page(&session_detail_fixture(), "valid");
+        assert!(page.contains("<slopkit-chat"));
+        assert!(chat_tag(&page).contains("theme=\"dark\""));
+    }
+
+    #[test]
+    fn a_dead_session_has_a_readonly_chat() {
+        let mut failed = session_detail_fixture();
+        failed.status = "failed".to_string();
+        let page = render_detail_page(&failed, "valid");
+        assert!(chat_tag(&page).contains("readonly"));
+
+        let live = render_detail_page(&session_detail_fixture(), "valid");
+        assert!(!chat_tag(&live).contains("readonly"));
     }
 }
