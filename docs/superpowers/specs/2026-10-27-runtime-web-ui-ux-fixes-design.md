@@ -470,9 +470,14 @@ composer popover, the Files preview) are in `slopkit/ui` on
   the 5 s poll replaces.
 - The Files tab browses the virtual agent root `/`: `GET /files?root=1` merges
   the materialized home at `home/agent` with the workdir at
-  `home/agent/workdir`. `GET /file?path=...` returns a capped text preview.
-  Both reject paths outside those roots, symlink escapes, `.git`, `.ssh`,
-  `.gnupg`, `copies.json`, and sockets.
+  `home/agent/workdir` and answers `{ files, truncated }`, stopping at
+  `MAX_SESSION_PATHS` (20 000). `GET /file?path=...` returns
+  `{ path, content, binary, truncated, size }`, reads at most 512 KiB, and
+  empties `content` when the file is binary. Both reject paths outside those
+  roots, symlink escapes, `.git`, `.ssh`, `.gnupg`, `.aws`, `.netrc`,
+  `.git-credentials`, `copies.json`, and `.sock` files. The tab itself is in
+  `slopkit/ui`; the runtime page renders only Session and Process, and loads
+  the listing on demand.
 - The composer hint moved into a 1 s hover/focus popover on the send button.
   It is fixed-positioned so the composer's own scroll box cannot clip it.
 
