@@ -575,19 +575,6 @@ pub fn esc(value: &str) -> String {
     out
 }
 
-fn crumb_label(value: &str) -> String {
-    let cleaned: String = value
-        .chars()
-        .map(|c| if c == '|' || c == ',' { ' ' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "session".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 fn agent_initials(name: &str) -> String {
     let letters: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let base = if !letters.is_empty() {
@@ -600,30 +587,36 @@ fn agent_initials(name: &str) -> String {
     two.to_uppercase()
 }
 
-fn image_html(agent: &str) -> String {
-    let label = esc(agent);
+fn image_url(agent: &str) -> Option<String> {
     if !is_session_image_ref(agent) {
-        return label;
+        return None;
     }
     let fallback = rig_core::registry::pull::load_user_repositories()
         .into_iter()
         .next();
-    match parse_image_ref(agent, fallback.as_deref(), ImageKind::Agent) {
-        Ok(parsed) => {
+    parse_image_ref(agent, fallback.as_deref(), ImageKind::Agent)
+        .ok()
+        .map(|parsed| {
             let dir = match parsed.kind {
                 ImageKind::Agent => "agents",
                 ImageKind::Layer => "layers",
             };
-            let url = format!(
+            format!(
                 "{}/{dir}/{}@{}",
                 parsed.repo.trim_end_matches('/'),
                 parsed.name,
                 parsed.tag
-            );
+            )
+        })
+}
+
+fn image_html(agent: &str) -> String {
+    match image_url(agent) {
+        Some(url) => {
             let href = esc(&url);
             format!("<a href=\"{href}\">{href}</a>")
         }
-        Err(_) => label,
+        None => esc(agent),
     }
 }
 
@@ -679,6 +672,7 @@ struct SessionSummaryView {
     /// Why the session failed. Rendered only when present.
     error: Option<String>,
     avatar_src: String,
+    avatar_fallback: String,
     image_html: String,
     uptime: String,
     home: String,
@@ -712,6 +706,7 @@ fn summary_view(session: &SessionRecord) -> SessionSummaryView {
         progress: session.progress.clone(),
         error: session.error.clone(),
         avatar_src: avatar_src(session),
+        avatar_fallback: avatar_href(&session.agent, None),
         image_html: image_html(&session.agent),
         uptime: format_uptime_now(&session.created_at),
         home,
@@ -719,7 +714,10 @@ fn summary_view(session: &SessionRecord) -> SessionSummaryView {
         memory,
         can_stop: matches!(
             session.status,
-            SessionStatus::Running | SessionStatus::Idle | SessionStatus::Creating
+            SessionStatus::Running
+                | SessionStatus::Idle
+                | SessionStatus::Creating
+                | SessionStatus::Failed
         ),
     }
 }
@@ -729,8 +727,9 @@ struct SessionDetailView {
     id: String,
     status: String,
     agent: String,
-    image_html: String,
+    image_url: String,
     avatar_src: String,
+    avatar_fallback: String,
     uptime: String,
     logs_ws_path: String,
     /// Why a create or turn settled as `failed`. Only rendered for `failed`.
@@ -744,14 +743,18 @@ fn detail_view(session: &SessionRecord) -> SessionDetailView {
         id: session.id.clone(),
         status: session.status.as_str().to_string(),
         agent: session.agent.clone(),
-        image_html: image_html(&session.agent),
+        image_url: image_url(&session.agent).unwrap_or_else(|| session.agent.clone()),
         avatar_src: avatar_src(session),
+        avatar_fallback: avatar_href(&session.agent, None),
         uptime: format_uptime_now(&session.created_at),
         logs_ws_path: format!("/v1/sessions/{}/logs/ws", session.id),
         error: session.error.clone(),
         can_stop: matches!(
             session.status,
-            SessionStatus::Running | SessionStatus::Idle | SessionStatus::Creating
+            SessionStatus::Running
+                | SessionStatus::Idle
+                | SessionStatus::Creating
+                | SessionStatus::Failed
         ),
     }
 }
@@ -936,7 +939,7 @@ fn session_row(session: &SessionSummaryView, token_valid: bool) -> String {
         .unwrap_or_default();
     format!(
         r##"<li class="catalog-row">
-    <img class="avatar" src="{avatar}" alt="{name}" />
+    <img class="avatar" src="{avatar}" alt="{name}" data-avatar-fallback="{avatar_fallback}" />
     <div class="catalog-row-body">
       <h3><a class="row-link" href="/sessions/{name_url}">{name}</a></h3>
       <p class="image-ref">{image_html}</p>
@@ -958,6 +961,7 @@ fn session_row(session: &SessionSummaryView, token_valid: bool) -> String {
     </div>
   </li>"##,
         avatar = session.avatar_src,
+        avatar_fallback = session.avatar_fallback,
         name = esc(&session.name),
         image_html = session.image_html,
         progress = progress,
@@ -1132,6 +1136,21 @@ fn page_scripts(extra: &str) -> String {
         if (!window.confirm("Stop this session?")) event.preventDefault();
       }});
     }});
+    // A catalog avatar URL can be stale (the operator's mycroft.png is a 404).
+    // Fall back to the generated mark exactly once. A capture listener also
+    // covers rows the summary poll replaces after this script runs.
+    const swapAvatar = (img) => {{
+      if (!(img instanceof HTMLImageElement)) return;
+      if (!img.matches("img.avatar[data-avatar-fallback]")) return;
+      const fallback = img.getAttribute("data-avatar-fallback");
+      if (!fallback || img.dataset.fallbackApplied) return;
+      img.dataset.fallbackApplied = "1";
+      img.src = fallback;
+    }};
+    document.addEventListener("error", (event) => swapAvatar(event.target), true);
+    document.querySelectorAll("img.avatar[data-avatar-fallback]").forEach((img) => {{
+      if (img.complete && img.naturalWidth === 0) swapAvatar(img);
+    }});
     {extra}
   </script>"##,
         extra = extra
@@ -1167,25 +1186,21 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         r##"{head}
 <body class="session-page">
   {navbar}
-  <div class="session-chrome">
-    <vk-breadcrumb items="Sessions|/, {crumb}"></vk-breadcrumb>
-    <div class="session-bar">
-      <img class="avatar avatar-sm" src="{avatar}" alt="" />
+  <header class="session-nav">
+    <div class="session-nav-center">
+      <img class="avatar avatar-sm" src="{avatar}" data-avatar-fallback="{avatar_fallback}" alt="" />
       <p class="session-id">{name}</p>
-      <p class="session-meta">
-        <span id="session-status-chip" class="{chip}">{status}</span>
-        <span class="session-raw-id">id {id}</span>
-        <span class="session-uptime">uptime {uptime}</span>
-        <span class="image-ref">{image_html}</span>
-      </p>
-      {failure}
+      <span id="session-status-chip" class="{chip}">{status}</span>
+    </div>
+    <div class="session-nav-actions">
       <div class="tabs" role="tablist">
         <button type="button" class="tab-btn" role="tab" data-tab="session" aria-selected="true">Session</button>
         <button type="button" class="tab-btn" role="tab" data-tab="process" aria-selected="false">Process</button>
       </div>
       {stop}
     </div>
-  </div>
+  </header>
+  {failure}
   {auth_banner}
   <div class="process-toolbar" id="process-toolbar" role="group" aria-label="Process categories">
     {categories}
@@ -1195,6 +1210,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
       id="pane-session"
       class="log-pane active"
       theme="dark"
+      flush
       role="tabpanel"
       data-stream="session"
       {readonly}
@@ -1209,13 +1225,10 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
 "##,
         head = document_head(&format!("{} — SlopKit Rig", view.name), DETAIL_CSS,),
         navbar = site_navbar("session"),
-        crumb = esc(&crumb_label(&view.name)),
         avatar = view.avatar_src,
+        avatar_fallback = view.avatar_fallback,
         name = esc(&view.name),
         status = esc(&view.status),
-        id = esc(&view.id),
-        uptime = esc(&view.uptime),
-        image_html = view.image_html,
         readonly = readonly,
         failure = failure,
         auth_banner = auth_banner,
@@ -1245,10 +1258,16 @@ fn failure_line(view: &SessionDetailView) -> String {
 fn chat_script(view: &SessionDetailView, valid: bool) -> String {
     let session_id = json_for_script(&view.id);
     let agent = json_for_script(&view.agent);
+    let uptime = json_for_script(&view.uptime);
+    let image = json_for_script(&view.image_url);
+    let status = json_for_script(&view.status);
     let valid = if valid { "true" } else { "false" };
     CHAT_SCRIPT
         .replace("__SESSION_ID__", &session_id)
         .replace("__AGENT__", &agent)
+        .replace("__UPTIME__", &uptime)
+        .replace("__IMAGE__", &image)
+        .replace("__STATUS__", &status)
         .replace("__VALID__", valid)
 }
 
@@ -1418,15 +1437,14 @@ a:hover { text-decoration: underline; }
 const DETAIL_CSS: &str = r##"
 html { height: 100%; min-height: 0; }
 body.session-page { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; background: var(--page-bg); }
-.session-chrome { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem 0.85rem; padding: 0.4rem 1rem; border-bottom: 1px solid var(--surface-border); background: var(--surface); }
-.session-chrome vk-breadcrumb { min-width: 0; }
-.session-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem 0.75rem; min-width: 0; flex: 1; }
-.session-id { margin: 0; font-family: var(--font-display); font-size: 0.95rem; font-weight: 700; letter-spacing: -0.03em; overflow-wrap: anywhere; min-width: 0; }
-.session-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem 0.7rem; font-size: 0.75rem; color: var(--text-muted); font-variant-numeric: tabular-nums; }
-.session-meta .image-ref { font-size: 0.75rem; }
-.tabs { display: flex; gap: 0.35rem; margin-left: auto; }
+.session-nav { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 0.5rem; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-border); background: var(--surface); }
+.session-nav-center { grid-column: 2; display: flex; align-items: center; justify-content: center; gap: 0.5rem; min-width: 0; }
+.session-nav-actions { grid-column: 3; justify-self: end; display: flex; align-items: center; gap: 0.4rem; }
+.session-id { margin: 0; font-family: var(--font-display); font-size: 0.95rem; font-weight: 700; letter-spacing: -0.03em; overflow-wrap: anywhere; min-width: 0; text-align: center; }
+.tabs { display: flex; gap: 0.35rem; }
 .tab-btn { appearance: none; font: inherit; font-size: 0.8rem; font-weight: 600; padding: 0.28rem 0.7rem; border-radius: 999px; cursor: pointer; border: 1px solid var(--surface-border); background: transparent; color: var(--text-muted); }
 .tab-btn[aria-selected="true"] { border-color: color-mix(in srgb, var(--rig-primary) 40%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 12%, transparent); color: var(--rig-primary); }
+.session-page .session-error { margin: 0.45rem 1rem; }
 .session-stage { flex: 1; min-height: 0; position: relative; }
 .log-pane { display: none; margin: 0; padding: 0.75rem 1rem; position: absolute; inset: 0; overflow: auto; border: 0; border-radius: 0; background: #0e1016; font-family: "Geist Mono", ui-monospace, monospace; font-size: 0.8rem; line-height: 1.45; white-space: pre-wrap; word-break: break-word; color: var(--text); }
 .log-pane.active { display: block; }
@@ -1437,13 +1455,14 @@ body.session-page { display: flex; flex-direction: column; height: 100vh; height
 .process-toolbar.active { display: flex; }
 .process-chip { appearance: none; font: inherit; font-size: 0.7rem; font-weight: 600; padding: 0.15rem 0.55rem; border-radius: 999px; cursor: pointer; border: 1px solid var(--surface-border); background: transparent; color: var(--text-muted); }
 .process-chip[aria-pressed="true"] { border-color: color-mix(in srgb, var(--rig-primary) 40%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 12%, transparent); color: var(--rig-primary); }
-.session-stage > slopkit-chat.log-pane { min-height: 0; height: 100%; }
+.session-stage > slopkit-chat.log-pane { min-height: 0; height: 100%; padding: 0; }
 .log-line-err { color: #fca5a5; }
 .session-auth-hint { margin: 0; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-divider); background: #0e1016; color: var(--text-muted); font-size: 0.8rem; }
 @media (max-width: 640px) {
-  .session-chrome { padding: 0.3rem 0.6rem; gap: 0.3rem 0.6rem; }
-  .session-chrome vk-breadcrumb { display: none; }
-  .session-raw-id, .session-uptime, .session-meta .image-ref { display: none; }
+  .session-nav { grid-template-columns: 1fr; padding: 0.3rem 0.6rem; }
+  .session-nav-center { grid-column: 1; }
+  .session-nav-actions { grid-column: 1; justify-self: center; }
+  .session-id { font-size: 0.9rem; }
   .session-auth-hint { padding: 0.35rem 0.6rem; }
   .tab-btn, .process-chip { min-height: 2rem; display: inline-flex; align-items: center; }
 }
@@ -1608,21 +1627,20 @@ const CHAT_SCRIPT: &str = r##"<script type="module" id="chat-script">
   const chat = document.getElementById("pane-session");
   const sessionId = __SESSION_ID__;
   const agent = __AGENT__;
+  const uptime = __UPTIME__;
+  const image = __IMAGE__;
+  const status = __STATUS__;
   const valid = __VALID__;
   if (chat && !valid) chat.setAttribute("disabled", "");
   if (chat && valid) {
     // Same-origin page: the session data routes authenticate by cookie, so the
     // element can fetch context/git itself and fill its own tabs.
-    chat.setSession({ baseUrl: location.origin, sessionId, agent });
+    chat.setSession({ baseUrl: location.origin, sessionId, agent, uptime, image, status });
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const acp = acpChat({ url: proto + "//" + location.host + "/v1/acp", sessionId });
-    chat.connect(acp.source);
-    chat.addEventListener("prompt", async (ev) => {
-      const text = String(ev.detail?.text ?? "").trim();
-      if (!text) return;
-      await acp.prompt(text);
-    });
-    chat.addEventListener("stop", () => { void acp.cancel(); });
+    // Pass the whole client, not just its source: the element then owns the
+    // prompt round trip and can finish the turn when `session/prompt` resolves.
+    chat.connect(acp);
   }
 </script>"##;
 
@@ -1992,8 +2010,9 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             id: "0f5b2c1a-0000-4000-8000-abcdefabcdef".to_string(),
             status: "idle".to_string(),
             agent: "repo.slopkit.dev/deepwriter@latest".to_string(),
-            image_html: "repo.slopkit.dev/deepwriter@latest".to_string(),
+            image_url: "https://repo.slopkit.dev/agents/deepwriter@latest".to_string(),
             avatar_src: "/avatars/deepwriter.svg".to_string(),
+            avatar_fallback: "/avatars/deepwriter.svg".to_string(),
             uptime: "2m 3s".to_string(),
             logs_ws_path: "/v1/sessions/0f5b2c1a-0000-4000-8000-abcdefabcdef/logs/ws".to_string(),
             error: None,
@@ -2045,17 +2064,15 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn session_page_compact_chrome_below_the_phone_breakpoint() {
         let block = media_block(DETAIL_CSS, "max-width: 640px");
         assert!(
-            block.contains(".session-chrome { padding: 0.3rem 0.6rem; gap: 0.3rem 0.6rem; }"),
+            block.contains(".session-nav { grid-template-columns: 1fr; padding: 0.3rem 0.6rem; }"),
             "{block}"
         );
         assert!(
-            block.contains(".session-chrome vk-breadcrumb { display: none; }"),
+            block.contains(".session-nav-center { grid-column: 1; }"),
             "{block}"
         );
         assert!(
-            block.contains(
-                ".session-raw-id, .session-uptime, .session-meta .image-ref { display: none; }"
-            ),
+            block.contains(".session-nav-actions { grid-column: 1; justify-self: center; }"),
             "{block}"
         );
     }
@@ -2077,7 +2094,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(stage.contains("flex: 1; min-height: 0"), "{stage}");
         assert!(
             DETAIL_CSS.contains(
-                ".session-stage > slopkit-chat.log-pane { min-height: 0; height: 100%; }"
+                ".session-stage > slopkit-chat.log-pane { min-height: 0; height: 100%; padding: 0; }"
             ),
             "the chat pane must fill the stage"
         );
@@ -2120,29 +2137,51 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let page = render_detail_page(&session_detail_fixture(), "valid");
         for needle in [
             "<body class=\"session-page\">",
+            "<header class=\"session-nav\">",
+            "<div class=\"session-nav-center\">",
+            "<img class=\"avatar avatar-sm\" src=\"/avatars/deepwriter.svg\" data-avatar-fallback=\"/avatars/deepwriter.svg\"",
             "<span id=\"session-status-chip\" class=\"chip\">idle</span>",
-            "<span class=\"session-raw-id\">id ",
-            "<span class=\"session-uptime\">uptime ",
-            "<span class=\"image-ref\">",
             "<button type=\"button\" class=\"tab-btn\" role=\"tab\" data-tab=\"session\"",
             "<button type=\"button\" class=\"tab-btn\" role=\"tab\" data-tab=\"process\"",
             "<slopkit-chat",
+            "flush",
             "height: 100dvh",
         ] {
             assert!(page.contains(needle), "the served page is missing {needle}");
         }
-        // The raw id, uptime and image ref stay inside the status row whose
-        // rules hide them, so the compact block hits the right spans.
-        let meta_start = page.find("<p class=\"session-meta\">").expect("meta row");
-        let meta_end = meta_start + page[meta_start..].find("</p>").expect("meta row ends");
-        let meta = &page[meta_start..meta_end];
-        for needle in [
-            "class=\"session-raw-id\"",
-            "class=\"session-uptime\"",
-            "class=\"image-ref\"",
-        ] {
-            assert!(meta.contains(needle), "the status row is missing {needle}");
-        }
+        assert!(!page.contains("vk-breadcrumb"), "breadcrumbs are gone");
+        assert!(!page.contains("session-raw-id"), "raw id moved to Context");
+        assert!(!page.contains("session-uptime"), "uptime moved to Context");
+        assert!(
+            page.contains("const uptime = \"2m 3s\";"),
+            "the chat receives uptime"
+        );
+        assert!(
+            page.contains("const image = \"https://repo.slopkit.dev/agents/deepwriter@latest\";"),
+            "the chat receives the image ref"
+        );
+    }
+
+    #[test]
+    fn a_stale_avatar_falls_back_to_the_generated_mark() {
+        let page = render_detail_page(&session_detail_fixture(), "valid");
+        assert!(page.contains("data-avatar-fallback=\"/avatars/deepwriter.svg\""));
+        assert!(page.contains("const swapAvatar"));
+        let summary =
+            render_summary_page(&[summary_fixture("echo-one", "idle")], "valid", &[], false);
+        assert!(summary.contains("data-avatar-fallback=\"/avatars/echo.svg\""));
+    }
+
+    #[test]
+    fn a_failed_session_offers_stop() {
+        let mut view = session_detail_fixture();
+        view.status = "failed".to_string();
+        view.can_stop = true;
+        view.error = Some("clone failed".to_string());
+        let page = render_detail_page(&view, "valid");
+        assert!(page.contains("class=\"stop-form\""), "{page}");
+        assert!(page.contains("class=\"stop-btn\""), "{page}");
+        assert!(page.contains("clone failed"));
     }
 
     // --- the start form's union of pulled and published agents ---
@@ -2352,6 +2391,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             progress: None,
             error: None,
             avatar_src: "/avatars/echo.svg".to_string(),
+            avatar_fallback: "/avatars/echo.svg".to_string(),
             image_html: "echo".to_string(),
             uptime: "1m".to_string(),
             home: "0 B".to_string(),
@@ -2398,12 +2438,18 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     }
 
     #[test]
-    fn a_failed_session_has_no_stop_action() {
-        let mut view = session_detail_fixture();
-        view.status = "failed".to_string();
-        view.can_stop = false;
-        let page = render_detail_page(&view, "valid");
-        assert!(!page.contains("class=\"stop-form\""));
+    fn a_failed_session_can_be_stopped_from_the_detail_view() {
+        let mut session = SessionRecord::new(
+            "s1".into(),
+            None,
+            "echo".into(),
+            "nix".into(),
+            "echo-failed".into(),
+        );
+        session.status = SessionStatus::Failed;
+        let view = detail_view(&session);
+        assert!(view.can_stop);
+        assert!(summary_view(&session).can_stop);
     }
 
     #[test]

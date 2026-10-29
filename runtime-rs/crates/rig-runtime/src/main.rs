@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Json, Response},
@@ -481,28 +481,84 @@ async fn session_context_route(State(state): State<AppState>, Path(id): Path<Str
     .into_response()
 }
 
-/// `GET /v1/sessions/{id}/files` — the workdir file tree, loaded on demand.
-///
-/// This is deliberately not part of the context payload: a large repository
-/// would bloat every session load and every turn. The chat fetches it once,
-/// when the Files pane is opened. The list is capped at
-/// [`rig_runtime_core::session_git::MAX_SESSION_PATHS`] and `truncated` reports
-/// whether the cap was hit.
-async fn session_files_route(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    let Some(workdir) = session_workdir(&state, &id) else {
+/// `GET /v1/sessions/{id}/files[?root=1]` — the workdir tree, or the virtual
+/// agent filesystem rooted at `/` when `root` is set. Loaded on demand: a large
+/// repository must not bloat every session load.
+#[derive(Deserialize, Default)]
+struct FilesQuery {
+    #[serde(default)]
+    root: Option<String>,
+}
+
+async fn session_files_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<FilesQuery>,
+) -> Response {
+    let Some(fs) = session_fs(&state, &id) else {
         return not_found("session", &id);
     };
     let limit = rig_runtime_core::session_git::MAX_SESSION_PATHS;
-    match tokio::task::spawn_blocking(move || {
-        rig_runtime_core::session_git::workdir_files(&workdir, limit)
-    })
-    .await
-    {
+    let root = query
+        .root
+        .as_deref()
+        .is_some_and(|value| value == "1" || value == "true");
+    let files = if root {
+        tokio::task::spawn_blocking(move || {
+            rig_runtime_core::session_files::root_files(
+                std::path::Path::new(&fs.home_dir),
+                std::path::Path::new(&fs.workdir_host_path),
+                limit,
+            )
+        })
+        .await
+    } else {
+        let workdir = PathBuf::from(fs.workdir_host_path);
+        tokio::task::spawn_blocking(move || {
+            rig_runtime_core::session_git::workdir_files(&workdir, limit)
+        })
+        .await
+    };
+    match files {
         Ok(files) => {
             let truncated = files.len() >= limit;
             Json(json!({ "files": files, "truncated": truncated })).into_response()
         }
         Err(err) => internal(RigError::new(format!("file listing task failed: {err}"))),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct FileQuery {
+    #[serde(default)]
+    path: String,
+}
+
+/// `GET /v1/sessions/{id}/file?path=home/agent/...` — a text preview from the
+/// virtual agent filesystem. Paths outside the home or workdir are rejected.
+async fn session_file_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+) -> Response {
+    let Some(fs) = session_fs(&state, &id) else {
+        return not_found("session", &id);
+    };
+    if query.path.trim().is_empty() {
+        return bad_request("missing file path");
+    }
+    match tokio::task::spawn_blocking(move || {
+        rig_runtime_core::session_files::read_file(
+            std::path::Path::new(&fs.home_dir),
+            std::path::Path::new(&fs.workdir_host_path),
+            &query.path,
+        )
+    })
+    .await
+    {
+        Ok(Ok(preview)) => Json(preview).into_response(),
+        Ok(Err(err)) => bad_request(&err.to_string()),
+        Err(err) => internal(RigError::new(format!("file read task failed: {err}"))),
     }
 }
 
@@ -558,6 +614,15 @@ fn session_workdir(state: &AppState, id: &str) -> Option<PathBuf> {
         .flatten()
         .and_then(|session| session.fs)
         .map(|fs| PathBuf::from(fs.workdir_host_path))
+}
+
+fn session_fs(state: &AppState, id: &str) -> Option<rig_runtime_core::session_fs::SessionFs> {
+    state
+        .registry
+        .resolve(id)
+        .ok()
+        .flatten()
+        .and_then(|session| session.fs)
 }
 
 /// Bearer token from the `Authorization` header or the `access_token`/`token`
@@ -624,6 +689,7 @@ fn session_data_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/sessions/{id}/context", get(session_context_route))
         .route("/v1/sessions/{id}/files", get(session_files_route))
+        .route("/v1/sessions/{id}/file", get(session_file_route))
         .route(
             "/v1/sessions/{id}/git/status",
             get(session_git_status_route),
@@ -926,6 +992,10 @@ fn conflict_or_internal(err: rig_core::core::error::RigError) -> Response {
     } else {
         internal(err)
     }
+}
+
+fn bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, format!("{message}\n")).into_response()
 }
 
 fn bad_request_or_not_found(err: rig_core::core::error::RigError) -> Response {
@@ -1260,6 +1330,59 @@ mod tests {
             .unwrap()
             .iter()
             .any(|f| f == "later.txt"));
+    }
+
+    #[tokio::test]
+    async fn files_route_lists_the_agent_root_and_previews_files() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".config/app")).unwrap();
+        std::fs::write(home.join(".config/app/settings.json"), "{\"ok\":true}\n").unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        init_repo(&workdir);
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        let (status, body) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/files?root=1"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let files = body["files"].as_array().unwrap();
+        assert!(files
+            .iter()
+            .any(|f| f == "home/agent/.config/app/settings.json"));
+        assert!(files.iter().any(|f| f == "home/agent/workdir/tracked.txt"));
+
+        let (status, body) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/file?path=home/agent/workdir/tracked.txt"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["content"], json!("one\n"));
+        assert_eq!(body["binary"], json!(false));
+
+        let (status, _) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/file?path=/etc/passwd"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

@@ -442,3 +442,39 @@ clone URL.
   existing rules, not a new one.
 - `README.md` documents the CLI and the shell/attach flow, not the browser
   pages, so it has no target for this work.
+
+### Fourth pass (queue, header, files)
+
+The page and the chat element changed together in this pass. The page is in this
+repo; the element changes (`chat.connect(acp)`, replayed user chunks, the
+composer popover, the Files preview) are in `slopkit/ui` on
+`fix/chat-queue-files`.
+
+- The runtime now hands the whole ACP client to `slopkit-chat`, not only its
+  source. The element owns `session/prompt` and finishes the optimistic turn
+  when the response lands. The response's `_meta.turnId` rekeys that turn, so
+  live chunks and the queue agree on which turn is running. This is what makes
+  the queue drain when the agent stops. Replayed user chunks no longer vanish:
+  a named historical turn is created `done`, and a live chunk adopts the echo
+  only when it repeats the prompt just sent.
+- The session header lost the breadcrumb and the raw id/uptime/image row. The
+  avatar and session name are centered; the Session/Process tabs and Stop sit
+  on the right. Context -> Session now carries the raw id, uptime, and image
+  reference. Stop is offered for `failed` sessions too, which is how a failed
+  turn's process is cleaned up.
+- The page passes `flush` to the chat: the chat's own title is hidden, its
+  stream/turn/composer gutters are removed, and the stage is edge-to-edge. The
+  session page no longer adds a padding box around the element.
+- A stale catalog avatar (the operator's `mycroft.png` returns 404) falls back
+  once to the generated `/avatars/<seed>.svg`. A capture listener covers rows
+  the 5 s poll replaces.
+- The Files tab browses the virtual agent root `/`: `GET /files?root=1` merges
+  the materialized home at `home/agent` with the workdir at
+  `home/agent/workdir`. `GET /file?path=...` returns a capped text preview.
+  Both reject paths outside those roots, symlink escapes, `.git`, `.ssh`,
+  `.gnupg`, `copies.json`, and sockets.
+- The composer hint moved into a 1 s hover/focus popover on the send button.
+  It is fixed-positioned so the composer's own scroll box cannot clip it.
+
+Still open: the host-only pick/screenshot buttons, `/transcript` with no source,
+and failed sessions that accumulate because nothing dismisses them.
