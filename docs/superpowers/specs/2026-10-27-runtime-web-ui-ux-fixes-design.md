@@ -482,4 +482,4 @@ composer popover, the Files preview) are in `slopkit/ui` on
   It is fixed-positioned so the composer's own scroll box cannot clip it.
 
 Still open: the host-only pick/screenshot buttons, `/transcript` with no source,
-and failed sessions that accumulate because nothing dismisses them.
+and failed sessions that accumulate until someone presses the new Stop button.
