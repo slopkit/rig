@@ -785,7 +785,9 @@ fn document_head(title: &str, extra_css: &str) -> String {
     )
 }
 
-fn site_navbar(current: &str) -> String {
+/// The site bar. `extra` joins the mobile menu only: the session page puts its
+/// tabs and Stop there, so a phone shows one hamburger instead of two.
+fn site_navbar(current: &str, extra: &str) -> String {
     let sessions_current = if current == "sessions" {
         " aria-current=\"page\""
     } else {
@@ -799,8 +801,10 @@ fn site_navbar(current: &str) -> String {
     </span>
     <a class="nav-link" href="/"{sessions_current}>Sessions</a>
     <button type="button" class="nav-link" data-open-settings>Settings</button>
+    {extra}
   </vk-navbar>"##,
         mark = RIG_MARK,
+        extra = extra,
     )
 }
 
@@ -824,7 +828,7 @@ fn render_error_page(title: &str, message: &str, token_state: &str) -> String {
 </html>
 "##,
         head = document_head(title, ""),
-        navbar = site_navbar("sessions"),
+        navbar = site_navbar("sessions", ""),
         title = esc(title),
         message = esc(message),
         settings = settings_panel(token_state),
@@ -882,7 +886,7 @@ fn render_summary_page(
 </html>
 "##,
         head = document_head("SlopKit Rig runtime", ""),
-        navbar = site_navbar("sessions"),
+        navbar = site_navbar("sessions", ""),
         count = sessions.len(),
         version = esc(RUNTIME_VERSION),
         start_form = start_form(token_state, agents),
@@ -1138,28 +1142,14 @@ fn page_scripts(extra: &str) -> String {
         if (!window.confirm("Stop this session?")) event.preventDefault();
       }});
     }});
-    // Below the phone breakpoint the session actions collapse into a menu. The
-    // server always renders the actions inline; the button only appears when
-    // the media query hides them, so this script can run on every page.
-    const sessionNav = document.querySelector(".session-nav");
-    const sessionMenu = sessionNav?.querySelector(".session-menu-btn");
-    if (sessionNav && sessionMenu) {{
-      const setMenu = (open) => {{
-        sessionNav.toggleAttribute("data-menu-open", open);
-        sessionMenu.setAttribute("aria-expanded", String(open));
-      }};
-      sessionMenu.addEventListener("click", () => {{
-        setMenu(!sessionNav.hasAttribute("data-menu-open"));
-      }});
-      sessionNav.addEventListener("click", (event) => {{
-        if (event.target.closest("[data-tab], .stop-btn")) setMenu(false);
-      }});
-      document.addEventListener("click", (event) => {{
-        if (!sessionNav.hasAttribute("data-menu-open")) return;
-        if (!sessionNav.contains(event.target)) setMenu(false);
-      }});
-      document.addEventListener("keydown", (event) => {{
-        if (event.key === "Escape") setMenu(false);
+    // On a phone the session tabs and Stop live in the site bar's menu. Close
+    // that menu once a choice is made; the bar owns its own open state.
+    const navbar = document.querySelector("vk-navbar");
+    if (navbar) {{
+      navbar.addEventListener("click", (event) => {{
+        if (event.target.closest(".nav-session-actions [data-tab], .nav-session-actions .stop-btn")) {{
+          navbar.removeAttribute("mobile-open");
+        }}
       }});
     }}
     // A catalog avatar URL can be stale (the operator's mycroft.png is a 404).
@@ -1208,6 +1198,18 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
     } else {
         String::new()
     };
+    // The same tabs and Stop ride in the site bar's mobile menu, so a phone
+    // keeps one hamburger. The inline copy is the desktop layout.
+    let nav_actions = format!(
+        r##"<div class="nav-session-actions">
+      <div class="tabs nav-tabs" role="tablist">
+        <button type="button" class="nav-link nav-tab" role="tab" data-tab="session" aria-selected="true">Session</button>
+        <button type="button" class="nav-link nav-tab" role="tab" data-tab="process" aria-selected="false">Process</button>
+      </div>
+      {stop}
+    </div>"##,
+        stop = stop,
+    );
     format!(
         r##"{head}
 <body class="session-page">
@@ -1218,9 +1220,6 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
       <p class="session-id">{name}</p>
       <span id="session-status-chip" class="{chip}">{status}</span>
     </div>
-    <button type="button" class="session-menu-btn" aria-expanded="false" aria-controls="session-actions" aria-label="Session actions">
-      {menu_mark}
-    </button>
     <div class="session-nav-actions" id="session-actions">
       <div class="tabs" role="tablist">
         <button type="button" class="tab-btn" role="tab" data-tab="session" aria-selected="true">Session</button>
@@ -1253,12 +1252,11 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
 </html>
 "##,
         head = document_head(&format!("{} — SlopKit Rig", view.name), DETAIL_CSS,),
-        navbar = site_navbar("session"),
+        navbar = site_navbar("session", &nav_actions),
         avatar = view.avatar_src,
         avatar_fallback = view.avatar_fallback,
         name = esc(&view.name),
         status = esc(&view.status),
-        menu_mark = MENU_MARK,
         readonly = readonly,
         failure = failure,
         auth_banner = auth_banner,
@@ -1342,12 +1340,6 @@ fn process_script(view: &SessionDetailView, valid: bool) -> String {
 // ---------------------------------------------------------------------------
 // Static assets (ported verbatim; lime colors inlined)
 // ---------------------------------------------------------------------------
-
-/// The phone-only trigger for the session actions menu. Inline so the header
-/// needs no icon element from the kit before scripts load.
-const MENU_MARK: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-      <path d="M4 7h16M4 12h16M4 17h16" />
-    </svg>"##;
 
 const RIG_MARK: &str = r##"<svg viewBox="0 0 80 80" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <rect width="80" height="80" rx="20" fill="url(#rig-nav)"/>
@@ -1481,13 +1473,22 @@ a:hover { text-decoration: underline; }
 const DETAIL_CSS: &str = r##"
 html { height: 100%; min-height: 0; }
 body.session-page { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; background: var(--page-bg); }
-.session-nav { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 0.5rem; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-border); background: var(--surface); }
+.session-nav { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 0.5rem; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-border); background: var(--surface); }
 .session-nav-center { grid-column: 2; display: flex; align-items: center; justify-content: center; gap: 0.5rem; min-width: 0; }
 .session-nav-actions { grid-column: 3; justify-self: end; display: flex; align-items: center; gap: 0.4rem; }
-.session-menu-btn { display: none; appearance: none; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; padding: 0; border-radius: 0.6rem; border: 1px solid var(--surface-border); background: transparent; color: var(--text); cursor: pointer; }
-.session-menu-btn svg { width: 1.15rem; height: 1.15rem; }
-.session-menu-btn[aria-expanded="true"] { border-color: color-mix(in srgb, var(--rig-primary) 40%, var(--surface-border)); color: var(--rig-primary); }
 .session-id { margin: 0; font-family: var(--font-display); font-size: 0.95rem; font-weight: 700; letter-spacing: -0.03em; overflow-wrap: anywhere; min-width: 0; text-align: center; }
+/* The session tabs and Stop join the site bar's phone menu; above the site
+   bar breakpoint they sit inline in the header instead. */
+.nav-session-actions { display: none; }
+.nav-tab[aria-selected="true"] { color: var(--rig-primary); }
+@media (max-width: 768px) {
+  .nav-session-actions { display: flex; flex-direction: column; gap: 0.15rem; margin-top: 0.35rem; padding-top: 0.5rem; border-top: 1px solid var(--surface-border); }
+  .nav-session-actions .nav-tabs { flex-direction: column; gap: 0.15rem; }
+  .nav-session-actions .nav-tab { text-align: left; }
+  .nav-session-actions .stop-form { margin: 0.35rem 0 0; }
+  .nav-session-actions .stop-btn { width: 100%; }
+  .session-nav-actions { display: none; }
+}
 .tabs { display: flex; gap: 0.35rem; }
 .tab-btn { appearance: none; font: inherit; font-size: 0.8rem; font-weight: 600; padding: 0.28rem 0.7rem; border-radius: 999px; cursor: pointer; border: 1px solid var(--surface-border); background: transparent; color: var(--text-muted); }
 .tab-btn[aria-selected="true"] { border-color: color-mix(in srgb, var(--rig-primary) 40%, var(--surface-border)); background: color-mix(in srgb, var(--rig-primary) 12%, transparent); color: var(--rig-primary); }
@@ -1506,31 +1507,11 @@ body.session-page { display: flex; flex-direction: column; height: 100vh; height
 .log-line-err { color: #fca5a5; }
 .session-auth-hint { margin: 0; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-divider); background: #0e1016; color: var(--text-muted); font-size: 0.8rem; }
 @media (max-width: 640px) {
-  .session-nav { grid-template-columns: minmax(0, 1fr) auto; padding: 0.3rem 0.6rem; }
+  .session-nav { grid-template-columns: 1fr; padding: 0.3rem 0.6rem; }
   .session-nav-center { grid-column: 1; justify-content: flex-start; }
   /* The avatar and the status carry the identity; the full name is too wide for
      a phone and stays available in the Context tab. */
   .session-id { display: none; }
-  .session-menu-btn { display: inline-flex; grid-column: 2; justify-self: end; }
-  .session-nav-actions {
-    display: none;
-    position: absolute;
-    top: calc(100% + 0.15rem);
-    right: 0.6rem;
-    z-index: 20;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 0.35rem;
-    min-width: 11rem;
-    padding: 0.5rem;
-    border: 1px solid var(--surface-border);
-    border-radius: 0.75rem;
-    background: var(--surface);
-    box-shadow: 0 18px 40px -20px rgba(0, 0, 0, 0.8);
-  }
-  .session-nav[data-menu-open] .session-nav-actions { display: flex; }
-  .session-nav-actions .tabs { flex-direction: column; }
-  .session-nav-actions .tab-btn, .session-nav-actions .stop-btn { width: 100%; justify-content: center; }
   .session-auth-hint { padding: 0.35rem 0.6rem; }
   .tab-btn, .process-chip { min-height: 2rem; display: inline-flex; align-items: center; }
 }
@@ -2132,8 +2113,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn session_page_compact_chrome_below_the_phone_breakpoint() {
         let block = media_block(DETAIL_CSS, "max-width: 640px");
         assert!(
-            block
-                .contains(".session-nav { grid-template-columns: minmax(0, 1fr) auto; padding: 0.3rem 0.6rem; }"),
+            block.contains(".session-nav { grid-template-columns: 1fr; padding: 0.3rem 0.6rem; }"),
             "{block}"
         );
         assert!(
@@ -2141,32 +2121,35 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             "{block}"
         );
         assert!(
-            block.contains(
-                ".session-menu-btn { display: inline-flex; grid-column: 2; justify-self: end; }"
-            ),
-            "{block}"
-        );
-        assert!(
-            block.contains(".session-nav[data-menu-open] .session-nav-actions { display: flex; }"),
-            "{block}"
+            block.contains(".session-id { display: none; }"),
+            "the bot name must not crowd the phone header: {block}"
         );
     }
 
     #[test]
-    fn phone_chrome_hides_the_session_name_and_opens_an_actions_menu() {
-        let block = media_block(DETAIL_CSS, "max-width: 640px");
+    fn phone_session_actions_ride_in_the_site_bar_menu() {
+        let block = media_block(DETAIL_CSS, "max-width: 768px");
         assert!(
-            block.contains(".session-id { display: none; }"),
-            "the bot name must not crowd the phone header: {block}"
+            block.contains(".nav-session-actions { display: flex; flex-direction: column;"),
+            "{block}"
+        );
+        assert!(
+            block.contains(".session-nav-actions { display: none; }"),
+            "the inline actions must yield to the site bar on a phone: {block}"
         );
         let page = render_detail_page(&session_detail_fixture(), "valid");
         assert!(
-            page.contains("class=\"session-menu-btn\" aria-expanded=\"false\" aria-controls=\"session-actions\""),
-            "the phone menu needs a trigger wired to the actions"
+            !page.contains("session-menu-btn"),
+            "the page must not add a second hamburger"
         );
-        assert!(page.contains("id=\"session-actions\""));
-        assert!(page.contains("const sessionMenu"));
-        assert!(page.contains("data-menu-open"));
+        assert!(page.contains("<div class=\"nav-session-actions\">"));
+        assert!(page.contains(
+            "<button type=\"button\" class=\"nav-link nav-tab\" role=\"tab\" data-tab=\"session\""
+        ));
+        assert!(
+            page.contains("navbar.removeAttribute(\"mobile-open\")"),
+            "a chosen session action closes the site bar menu"
+        );
     }
 
     #[test]
