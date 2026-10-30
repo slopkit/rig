@@ -861,14 +861,16 @@ fn render_summary_page(
 <body>
   {navbar}
   <div class="page-shell">
-    <div class="hero">
-      <h1 class="hero-title">Sessions on this host</h1>
-      <p class="hero-lede">Creating, running, idle, and failed sessions on this runtime.</p>
-      {archived_link}
-    </div>
-    <div class="stats-row" id="stats-row">
-      <vk-stat title="Sessions" value="{count}" variant="outlined"></vk-stat>
-      <vk-stat title="Version" value="{version}" variant="outlined"></vk-stat>
+    <div class="hero-row">
+      <div class="hero">
+        <h1 class="hero-title">Sessions on this host</h1>
+        <p class="hero-lede">Creating, running, idle, and failed sessions on this runtime.</p>
+        {archived_link}
+      </div>
+      <div class="stats-row" id="stats-row">
+        <vk-stat title="Sessions" value="{count}" variant="outlined"></vk-stat>
+        <vk-stat title="Version" value="{version}" variant="outlined"></vk-stat>
+      </div>
     </div>
     {start_form}
     {list}
@@ -1136,6 +1138,30 @@ fn page_scripts(extra: &str) -> String {
         if (!window.confirm("Stop this session?")) event.preventDefault();
       }});
     }});
+    // Below the phone breakpoint the session actions collapse into a menu. The
+    // server always renders the actions inline; the button only appears when
+    // the media query hides them, so this script can run on every page.
+    const sessionNav = document.querySelector(".session-nav");
+    const sessionMenu = sessionNav?.querySelector(".session-menu-btn");
+    if (sessionNav && sessionMenu) {{
+      const setMenu = (open) => {{
+        sessionNav.toggleAttribute("data-menu-open", open);
+        sessionMenu.setAttribute("aria-expanded", String(open));
+      }};
+      sessionMenu.addEventListener("click", () => {{
+        setMenu(!sessionNav.hasAttribute("data-menu-open"));
+      }});
+      sessionNav.addEventListener("click", (event) => {{
+        if (event.target.closest("[data-tab], .stop-btn")) setMenu(false);
+      }});
+      document.addEventListener("click", (event) => {{
+        if (!sessionNav.hasAttribute("data-menu-open")) return;
+        if (!sessionNav.contains(event.target)) setMenu(false);
+      }});
+      document.addEventListener("keydown", (event) => {{
+        if (event.key === "Escape") setMenu(false);
+      }});
+    }}
     // A catalog avatar URL can be stale (the operator's mycroft.png is a 404).
     // Fall back to the generated mark exactly once. A capture listener also
     // covers rows the summary poll replaces after this script runs.
@@ -1192,7 +1218,10 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
       <p class="session-id">{name}</p>
       <span id="session-status-chip" class="{chip}">{status}</span>
     </div>
-    <div class="session-nav-actions">
+    <button type="button" class="session-menu-btn" aria-expanded="false" aria-controls="session-actions" aria-label="Session actions">
+      {menu_mark}
+    </button>
+    <div class="session-nav-actions" id="session-actions">
       <div class="tabs" role="tablist">
         <button type="button" class="tab-btn" role="tab" data-tab="session" aria-selected="true">Session</button>
         <button type="button" class="tab-btn" role="tab" data-tab="process" aria-selected="false">Process</button>
@@ -1229,6 +1258,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         avatar_fallback = view.avatar_fallback,
         name = esc(&view.name),
         status = esc(&view.status),
+        menu_mark = MENU_MARK,
         readonly = readonly,
         failure = failure,
         auth_banner = auth_banner,
@@ -1313,6 +1343,12 @@ fn process_script(view: &SessionDetailView, valid: bool) -> String {
 // Static assets (ported verbatim; lime colors inlined)
 // ---------------------------------------------------------------------------
 
+/// The phone-only trigger for the session actions menu. Inline so the header
+/// needs no icon element from the kit before scripts load.
+const MENU_MARK: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+      <path d="M4 7h16M4 12h16M4 17h16" />
+    </svg>"##;
+
 const RIG_MARK: &str = r##"<svg viewBox="0 0 80 80" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <rect width="80" height="80" rx="20" fill="url(#rig-nav)"/>
   <rect x="38" y="16" width="4" height="48" rx="1.5" fill="#fff"/>
@@ -1368,8 +1404,16 @@ a:hover { text-decoration: underline; }
 .hero { margin-bottom: 1.25rem; }
 .hero-title { margin: 0 0 0.75rem; font-family: var(--font-display); font-size: clamp(1.5rem, 2.2vw + 0.75rem, 2.25rem); font-weight: 700; letter-spacing: -0.03em; line-height: 1.15; }
 .hero-lede { margin: 0; max-width: 40rem; font-size: 1.125rem; color: var(--text-muted); }
+.hero-row { display: grid; gap: 1.25rem; margin-bottom: 2rem; }
+.hero-row .hero { margin-bottom: 0; }
+.hero-row .stats-row { margin: 0; }
 .stats-row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 1rem; margin: 1.5rem 0 2rem; }
 @media (min-width: 768px) { .stats-row { grid-template-columns: repeat(2, minmax(0, 16rem)); } }
+@media (min-width: 900px) {
+  .hero-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 2rem; }
+  .hero-row .hero { min-width: 0; }
+  .hero-row .stats-row { flex: none; grid-template-columns: repeat(2, minmax(0, 11rem)); }
+}
 .catalog-list { display: flex; flex-direction: column; gap: 0.75rem; margin: 0; padding: 0; list-style: none; }
 .catalog-row { display: grid; grid-template-columns: auto 1fr; gap: 0.9rem 1.1rem; padding: 1.1rem 1.2rem; border-radius: 1rem; border: 1px solid var(--surface-border); background: var(--surface); color: inherit; }
 .catalog-row-body { min-width: 0; }
@@ -1437,9 +1481,12 @@ a:hover { text-decoration: underline; }
 const DETAIL_CSS: &str = r##"
 html { height: 100%; min-height: 0; }
 body.session-page { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; background: var(--page-bg); }
-.session-nav { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 0.5rem; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-border); background: var(--surface); }
+.session-nav { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 0.5rem; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-border); background: var(--surface); }
 .session-nav-center { grid-column: 2; display: flex; align-items: center; justify-content: center; gap: 0.5rem; min-width: 0; }
 .session-nav-actions { grid-column: 3; justify-self: end; display: flex; align-items: center; gap: 0.4rem; }
+.session-menu-btn { display: none; appearance: none; align-items: center; justify-content: center; width: 2.25rem; height: 2.25rem; padding: 0; border-radius: 0.6rem; border: 1px solid var(--surface-border); background: transparent; color: var(--text); cursor: pointer; }
+.session-menu-btn svg { width: 1.15rem; height: 1.15rem; }
+.session-menu-btn[aria-expanded="true"] { border-color: color-mix(in srgb, var(--rig-primary) 40%, var(--surface-border)); color: var(--rig-primary); }
 .session-id { margin: 0; font-family: var(--font-display); font-size: 0.95rem; font-weight: 700; letter-spacing: -0.03em; overflow-wrap: anywhere; min-width: 0; text-align: center; }
 .tabs { display: flex; gap: 0.35rem; }
 .tab-btn { appearance: none; font: inherit; font-size: 0.8rem; font-weight: 600; padding: 0.28rem 0.7rem; border-radius: 999px; cursor: pointer; border: 1px solid var(--surface-border); background: transparent; color: var(--text-muted); }
@@ -1459,10 +1506,31 @@ body.session-page { display: flex; flex-direction: column; height: 100vh; height
 .log-line-err { color: #fca5a5; }
 .session-auth-hint { margin: 0; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-divider); background: #0e1016; color: var(--text-muted); font-size: 0.8rem; }
 @media (max-width: 640px) {
-  .session-nav { grid-template-columns: 1fr; padding: 0.3rem 0.6rem; }
-  .session-nav-center { grid-column: 1; }
-  .session-nav-actions { grid-column: 1; justify-self: center; }
-  .session-id { font-size: 0.9rem; }
+  .session-nav { grid-template-columns: minmax(0, 1fr) auto; padding: 0.3rem 0.6rem; }
+  .session-nav-center { grid-column: 1; justify-content: flex-start; }
+  /* The avatar and the status carry the identity; the full name is too wide for
+     a phone and stays available in the Context tab. */
+  .session-id { display: none; }
+  .session-menu-btn { display: inline-flex; grid-column: 2; justify-self: end; }
+  .session-nav-actions {
+    display: none;
+    position: absolute;
+    top: calc(100% + 0.15rem);
+    right: 0.6rem;
+    z-index: 20;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.35rem;
+    min-width: 11rem;
+    padding: 0.5rem;
+    border: 1px solid var(--surface-border);
+    border-radius: 0.75rem;
+    background: var(--surface);
+    box-shadow: 0 18px 40px -20px rgba(0, 0, 0, 0.8);
+  }
+  .session-nav[data-menu-open] .session-nav-actions { display: flex; }
+  .session-nav-actions .tabs { flex-direction: column; }
+  .session-nav-actions .tab-btn, .session-nav-actions .stop-btn { width: 100%; justify-content: center; }
   .session-auth-hint { padding: 0.35rem 0.6rem; }
   .tab-btn, .process-chip { min-height: 2rem; display: inline-flex; align-items: center; }
 }
@@ -2064,17 +2132,41 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn session_page_compact_chrome_below_the_phone_breakpoint() {
         let block = media_block(DETAIL_CSS, "max-width: 640px");
         assert!(
-            block.contains(".session-nav { grid-template-columns: 1fr; padding: 0.3rem 0.6rem; }"),
+            block
+                .contains(".session-nav { grid-template-columns: minmax(0, 1fr) auto; padding: 0.3rem 0.6rem; }"),
             "{block}"
         );
         assert!(
-            block.contains(".session-nav-center { grid-column: 1; }"),
+            block.contains(".session-nav-center { grid-column: 1; justify-content: flex-start; }"),
             "{block}"
         );
         assert!(
-            block.contains(".session-nav-actions { grid-column: 1; justify-self: center; }"),
+            block.contains(
+                ".session-menu-btn { display: inline-flex; grid-column: 2; justify-self: end; }"
+            ),
             "{block}"
         );
+        assert!(
+            block.contains(".session-nav[data-menu-open] .session-nav-actions { display: flex; }"),
+            "{block}"
+        );
+    }
+
+    #[test]
+    fn phone_chrome_hides_the_session_name_and_opens_an_actions_menu() {
+        let block = media_block(DETAIL_CSS, "max-width: 640px");
+        assert!(
+            block.contains(".session-id { display: none; }"),
+            "the bot name must not crowd the phone header: {block}"
+        );
+        let page = render_detail_page(&session_detail_fixture(), "valid");
+        assert!(
+            page.contains("class=\"session-menu-btn\" aria-expanded=\"false\" aria-controls=\"session-actions\""),
+            "the phone menu needs a trigger wired to the actions"
+        );
+        assert!(page.contains("id=\"session-actions\""));
+        assert!(page.contains("const sessionMenu"));
+        assert!(page.contains("data-menu-open"));
     }
 
     #[test]
@@ -2450,6 +2542,22 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let view = detail_view(&session);
         assert!(view.can_stop);
         assert!(summary_view(&session).can_stop);
+    }
+
+    #[test]
+    fn the_summary_stats_sit_beside_the_title_on_a_wide_page() {
+        let page = render_summary_page(&[], "valid", &[], false);
+        assert!(
+            page.contains("<div class=\"hero-row\">"),
+            "the hero and the stats share one row container"
+        );
+        let hero = page.find("<div class=\"hero\">").expect("hero");
+        let stats = page.find("id=\"stats-row\"").expect("stats");
+        assert!(hero < stats, "the stats follow the title in source order");
+        assert!(
+            page.contains(".hero-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 2rem; }"),
+            "a wide page puts the stats on the right"
+        );
     }
 
     #[test]
