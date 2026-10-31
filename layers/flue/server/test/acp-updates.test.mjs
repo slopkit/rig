@@ -66,6 +66,7 @@ test("maps Flue conversation chunks onto ACP session updates", () => {
     {
       sessionUpdate: "tool_call",
       toolCallId: "call_1",
+      name: "spec_split_to_plans",
       title: "spec_split_to_plans",
       status: "in_progress",
       rawInput: { slug: "demo" },
@@ -85,11 +86,75 @@ test("maps Flue conversation chunks onto ACP session updates", () => {
       sessionUpdate: "tool_call_update",
       toolCallId: "call_2",
       status: "failed",
+      content: [
+        {
+          type: "content",
+          content: { type: "text", text: "wiki missing" },
+        },
+      ],
       error: "wiki missing",
     },
     {
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: "opened !2" },
+    },
+  ]);
+});
+
+test("labels a shell call with its command and an ACP kind", () => {
+  const updates = acpUpdatesFromChunks([
+    {
+      type: "tool-input",
+      toolCallId: "call_bash",
+      toolName: "bash",
+      input: { command: "ls -la /home" },
+    },
+    {
+      type: "tool-input",
+      toolCallId: "call_read",
+      toolName: "read",
+      input: { file_path: "src/a.ts" },
+    },
+    {
+      type: "tool-output",
+      toolCallId: "call_bash",
+      output: { output: "not found", details: { exitCode: 2 } },
+    },
+  ]);
+
+  assert.deepEqual(updates, [
+    {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_bash",
+      name: "bash",
+      kind: "execute",
+      title: "ls -la /home",
+      status: "in_progress",
+      rawInput: { command: "ls -la /home" },
+    },
+    {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_read",
+      name: "read",
+      kind: "read",
+      title: "src/a.ts",
+      status: "in_progress",
+      rawInput: { file_path: "src/a.ts" },
+    },
+    {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call_bash",
+      status: "completed",
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: '{"output":"not found","details":{"exitCode":2}}',
+          },
+        },
+      ],
+      rawOutput: { exitCode: 2 },
     },
   ]);
 });
