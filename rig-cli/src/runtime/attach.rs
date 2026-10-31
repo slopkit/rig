@@ -173,8 +173,25 @@ pub(crate) async fn connect_ws_path(
     let (ws, _response) =
         tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
             .await
-            .map_err(|e| RigError::new(format!("websocket error: {e}")))?;
+            .map_err(|e| RigError::new(connect_error_message(&e.to_string())))?;
     Ok(ws)
+}
+
+/// A TLS failure on a remote runtime is almost always a certificate the CLI does
+/// not trust, so name the knob instead of leaving the user with the rustls text.
+pub(crate) fn connect_error_message(detail: &str) -> String {
+    let lowered = detail.to_ascii_lowercase();
+    let untrusted = lowered.contains("certificate")
+        || lowered.contains("unknownissuer")
+        || lowered.contains("invalid peer certificate");
+    if untrusted {
+        format!(
+            "websocket error: {detail} (a self-signed runtime certificate needs \
+             RIG_RUNTIME_INSECURE_TLS=1)"
+        )
+    } else {
+        format!("websocket error: {detail}")
+    }
 }
 
 /// WebSocket URL for a runtime path, with the endpoint token in the query
@@ -415,5 +432,13 @@ mod tests {
             ws_url(&endpoint, "/v1/sessions/x/shell/ws", Surface::Shell, true),
             "wss://127.0.0.1:7443/v1/sessions/x/shell/ws?access_token=dev&raw_secrets=1"
         );
+    }
+
+    #[test]
+    fn a_certificate_failure_names_the_knob() {
+        let message = connect_error_message("Tls(\"invalid peer certificate: UnknownIssuer\")");
+        assert!(message.contains("RIG_RUNTIME_INSECURE_TLS"), "{message}");
+        let plain = connect_error_message("Connection refused (os error 111)");
+        assert!(!plain.contains("RIG_RUNTIME_INSECURE_TLS"), "{plain}");
     }
 }

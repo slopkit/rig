@@ -36,6 +36,9 @@ pub struct RelayOptions<'a> {
     pub agent: Option<&'a str>,
     /// Pin the proxy to one existing session (`--session`).
     pub session: Option<&'a str>,
+    /// How the runtime holds the files. `None` leaves it to the runtime, which
+    /// binds the client path when it can.
+    pub workdir: Option<Value>,
     pub version: &'a str,
 }
 
@@ -59,6 +62,7 @@ struct Relay {
 struct RelayOptionsOwned {
     agent: Option<String>,
     session: Option<String>,
+    workdir: Option<Value>,
     version: String,
 }
 
@@ -68,6 +72,7 @@ impl Relay {
             options: RelayOptionsOwned {
                 agent: options.agent.map(str::to_string),
                 session: options.session.map(str::to_string),
+                workdir: options.workdir.clone(),
                 version: options.version.to_string(),
             },
             to_client: HashMap::new(),
@@ -149,9 +154,11 @@ impl Relay {
 
     fn outbound_new_session(&mut self, frame: &Value) -> Value {
         let mut outbound = frame.clone();
-        let Some(agent) = self.options.agent.clone() else {
+        let agent = self.options.agent.clone();
+        let workdir = self.options.workdir.clone();
+        if agent.is_none() && workdir.is_none() {
             return outbound;
-        };
+        }
         let params = outbound
             .as_object_mut()
             .and_then(|object| object.get_mut("params"))
@@ -161,7 +168,13 @@ impl Relay {
             if let Some(meta) = meta.as_object_mut() {
                 let rig = meta.entry("rig").or_insert_with(|| json!({}));
                 if let Some(rig) = rig.as_object_mut() {
-                    rig.insert("agent".to_string(), json!(agent));
+                    if let Some(agent) = agent {
+                        rig.insert("agent".to_string(), json!(agent));
+                    }
+                    if let Some(workdir) = workdir {
+                        // Never overwrite what the editor chose.
+                        rig.entry("workdir").or_insert(workdir);
+                    }
                 }
             }
         }
@@ -477,6 +490,7 @@ mod tests {
         Relay::new(RelayOptions {
             agent: Some("deepwriter"),
             session,
+            workdir: None,
             version: "1.2.3",
         })
     }
@@ -546,6 +560,50 @@ mod tests {
         assert_eq!(
             outbound["params"]["_meta"]["rig"]["workdir"]["name"],
             json!("p")
+        );
+    }
+
+    #[test]
+    fn a_configured_workdir_is_carried_in_meta() {
+        let mut relay = Relay::new(RelayOptions {
+            agent: Some("deepwriter"),
+            session: None,
+            workdir: Some(json!({ "kind": "persistent", "name": "editor" })),
+            version: "1.2.3",
+        });
+        let outbound = relay
+            .outbound(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": { "cwd": "/home/dev/project", "mcpServers": [] },
+            }))
+            .expect("forwarded");
+        assert_eq!(
+            outbound["params"]["_meta"]["rig"]["workdir"]["name"],
+            json!("editor")
+        );
+        assert_eq!(
+            outbound["params"]["_meta"]["rig"]["agent"],
+            json!("deepwriter")
+        );
+
+        // What the editor sent wins.
+        let outbound = relay
+            .outbound(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {
+                    "cwd": "/home/dev/project",
+                    "mcpServers": [],
+                    "_meta": { "rig": { "workdir": { "kind": "persistent", "name": "mine" } } },
+                },
+            }))
+            .expect("forwarded");
+        assert_eq!(
+            outbound["params"]["_meta"]["rig"]["workdir"]["name"],
+            json!("mine")
         );
     }
 
@@ -766,6 +824,7 @@ mod tests {
             let options = RelayOptions {
                 agent: Some("deepwriter"),
                 session: None,
+                workdir: None,
                 version: "9.9.9",
             };
             let relay = tokio::spawn(async move {

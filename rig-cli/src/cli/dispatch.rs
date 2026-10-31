@@ -98,13 +98,30 @@ pub fn run() -> i32 {
         Some(Command::Acp {
             agent,
             session,
+            workdir_persistent,
+            workdir_clone,
+            workdir_ref,
             runtime,
-        }) => crate::cli::commands::acp::run(
-            &out,
-            agent.as_deref(),
-            session.as_deref(),
-            runtime.as_deref(),
-        ),
+        }) => {
+            let workdir = match crate::cli::commands::acp::workdir_from_flags(
+                workdir_persistent.as_deref(),
+                workdir_clone.as_deref(),
+                workdir_ref.as_deref(),
+            ) {
+                Ok(workdir) => workdir,
+                Err(err) => {
+                    out.error(&err);
+                    return 1;
+                }
+            };
+            crate::cli::commands::acp::run(
+                &out,
+                agent.as_deref(),
+                session.as_deref(),
+                runtime.as_deref(),
+                workdir,
+            )
+        }
         Some(Command::Attach { target, runtime }) => {
             crate::cli::commands::attach::attach(&out, &target, runtime.as_deref())
         }

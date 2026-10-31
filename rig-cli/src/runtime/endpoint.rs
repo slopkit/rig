@@ -48,6 +48,43 @@ fn resolution(inputs: &ResolveInputs, default_url: &str) -> RuntimeEndpoint {
     }
 }
 
+/// A runtime saved by `rig runtime use`, addressed by name.
+///
+/// `rig acp --runtime <name>` accepts a book name as well as a URL, because the
+/// editor command is written once and the name is what the user remembers.
+pub fn saved(paths: &Paths, name: &str) -> Option<RuntimeEndpoint> {
+    let book = crate::runtime::book::load(paths);
+    saved_from_book(&book, name)
+}
+
+fn saved_from_book(
+    book: &crate::runtime::book::RuntimeBook,
+    name: &str,
+) -> Option<RuntimeEndpoint> {
+    book.runtimes
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| endpoint_for(&entry.url, &entry.token))
+}
+
+fn endpoint_for(url: &str, token: &str) -> RuntimeEndpoint {
+    let base_url = url.trim_end_matches('/').to_string();
+    RuntimeEndpoint {
+        insecure_tls: is_local_url(&base_url),
+        base_url,
+        token: token.to_string(),
+    }
+}
+
+/// The names a user could have meant, for an error that names them.
+pub fn saved_names(paths: &Paths) -> Vec<String> {
+    crate::runtime::book::load(paths)
+        .runtimes
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect()
+}
+
 pub fn resolve(paths: &Paths) -> RuntimeEndpoint {
     let book = crate::runtime::book::load(paths);
     let saved = crate::runtime::book::current(&book).map(|entry| (entry.url, entry.token));
@@ -65,6 +102,34 @@ pub fn resolve(paths: &Paths) -> RuntimeEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_runtime_resolves_by_name() {
+        let book = crate::runtime::book::RuntimeBook {
+            current: Some("omega".to_string()),
+            runtimes: vec![
+                crate::runtime::book::SavedRuntime {
+                    name: "omega".to_string(),
+                    url: "https://omega.example".to_string(),
+                    token: "omega-token".to_string(),
+                },
+                crate::runtime::book::SavedRuntime {
+                    name: "local".to_string(),
+                    url: "https://127.0.0.1:7443".to_string(),
+                    token: "local-token".to_string(),
+                },
+            ],
+        };
+        let omega = saved_from_book(&book, "omega").expect("saved");
+        assert_eq!(omega.base_url, "https://omega.example");
+        assert_eq!(omega.token, "omega-token");
+        assert!(!omega.insecure_tls);
+
+        let local = saved_from_book(&book, "local").expect("saved");
+        assert!(local.insecure_tls, "localhost credentials are self-signed");
+
+        assert!(saved_from_book(&book, "nope").is_none());
+    }
 
     #[test]
     fn detects_localhost_hosts() {

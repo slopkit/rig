@@ -137,6 +137,17 @@ pub enum Command {
         /// Serve one existing session instead of creating them.
         #[arg(long, value_name = "SESSION")]
         session: Option<String>,
+        /// Keep the files in a named directory on the runtime instead of binding
+        /// the editor's path.
+        #[arg(long = "workdir-persistent", value_name = "NAME")]
+        workdir_persistent: Option<String>,
+        /// Clone this repository on the runtime and work there.
+        #[arg(long = "workdir-clone", value_name = "URL")]
+        workdir_clone: Option<String>,
+        /// Branch or tag for `--workdir-clone`.
+        #[arg(long = "workdir-ref", value_name = "REF")]
+        workdir_ref: Option<String>,
+        /// Runtime URL, or a name saved by `rig runtime use`.
         #[arg(long)]
         runtime: Option<String>,
     },
