@@ -274,8 +274,17 @@ fn exit_with(message: String) -> ! {
 
 #[allow(deprecated)] // routes the deprecated login-ticket mint for the legacy UI link
 fn router(state: AppState) -> Router {
+    // `POST /v1/sessions` answers to `session:create` as well as to the
+    // administrative token, because that is what a connect ticket redeems into.
+    // Everything else stays administrative.
+    let scoped = Router::new()
+        .route("/sessions", post(create_session))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session_create,
+        ));
     let api = Router::new()
-        .route("/sessions", post(create_session).get(list_sessions))
+        .route("/sessions", get(list_sessions))
         .route("/sessions/by-name/{name}", get(get_by_name))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/suspend", post(suspend_session))
@@ -286,6 +295,7 @@ fn router(state: AppState) -> Router {
         .route("/sessions/{id}/acp", post(acp_request))
         .route("/sessions/{id}/token", post(mint_session_token))
         .route("/login-tickets", post(mint_login_ticket))
+        .route("/connect-tickets", post(mint_connect_ticket))
         .route("/gc", post(run_gc))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -297,7 +307,11 @@ fn router(state: AppState) -> Router {
                 .route("/sessions/{id}/attach/ws", get(ws::attach_ws))
                 .route("/sessions/{id}/shell/ws", get(ws::shell_ws))
                 .route("/sessions/{id}/exec/ws", get(ws::exec_ws)),
-        );
+        )
+        // The ticket is the credential here, so this route sits outside the
+        // bearer layer on purpose.
+        .merge(Router::new().route("/connect-tickets/redeem", post(redeem_connect_ticket)))
+        .merge(scoped);
 
     let web = web::routes(state.clone());
     let acp = acp_transport::acp_router(
@@ -395,6 +409,101 @@ pub(crate) fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Toke
 
 /// The administrative credential, and only it. A session-bound token never
 /// satisfies this, whatever scopes it was minted with.
+/// Scopes a connect ticket redeems into. Enough to create sessions and drive
+/// them from an editor; not enough to stop someone else's work or touch GC.
+const CONNECT_SCOPES: [&str; 5] = [
+    scope::SESSION_CREATE,
+    scope::ACP,
+    scope::CONTEXT,
+    scope::GIT,
+    scope::UPLOAD,
+];
+
+/// Lifetime of a redeemed connect token (30 days).
+const CONNECT_TOKEN_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// `POST /v1/sessions` accepts the administrative token or one scoped to create
+/// sessions. A session-bound token never creates sessions, whatever it holds.
+async fn require_session_create(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let allowed = authenticate(&state, request.headers()).is_some_and(|token| {
+        token.is_administrative()
+            || (token.session_id.is_none() && token.allows(scope::SESSION_CREATE))
+    });
+    if allowed {
+        next.run(request).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response()
+    }
+}
+
+/// `POST /v1/connect-tickets` — mint a one-time ticket an editor link carries.
+///
+/// A URL ends up in history and logs, so a ticket is the only credential that may
+/// travel in one. Redeeming it yields a scoped token, never the administrative
+/// secret.
+async fn mint_connect_ticket(State(state): State<AppState>) -> Response {
+    let minted = state.tokens.mint(TokenSpec::ticket(
+        &CONNECT_SCOPES,
+        TokenStore::DEFAULT_TICKET_TTL_MS,
+    ));
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "ticket": minted.token,
+            "expiresAt": minted.record.expires_at,
+            "scopes": CONNECT_SCOPES,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct RedeemTicketBody {
+    ticket: String,
+}
+
+/// `POST /v1/connect-tickets/redeem` — trade a ticket for a scoped token. This
+/// route has no bearer requirement: the ticket is the credential, it is good for
+/// one use, and it expires.
+async fn redeem_connect_ticket(
+    State(state): State<AppState>,
+    Json(body): Json<RedeemTicketBody>,
+) -> Response {
+    let Some(ticket) = state.tokens.redeem(&body.ticket) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "ticket is invalid or already used\n",
+        )
+            .into_response();
+    };
+    let scopes: Vec<&str> = CONNECT_SCOPES
+        .into_iter()
+        .filter(|scope| ticket.allows(scope))
+        .collect();
+    if scopes.len() != CONNECT_SCOPES.len() {
+        return (StatusCode::UNAUTHORIZED, "ticket is not a connect ticket\n").into_response();
+    }
+    let minted = state.tokens.mint(TokenSpec {
+        session_id: None,
+        scopes: CONNECT_SCOPES.iter().map(|s| s.to_string()).collect(),
+        ttl_ms: CONNECT_TOKEN_TTL_MS,
+        one_time: false,
+    });
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "token": minted.token,
+            "scopes": minted.record.scopes,
+            "expiresAt": minted.record.expires_at,
+        })),
+    )
+        .into_response()
+}
+
 pub(crate) fn authorized_admin(state: &AppState, headers: &HeaderMap) -> bool {
     authenticate(state, headers).is_some_and(|token| token.is_administrative())
 }
@@ -1745,6 +1854,88 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_connect_ticket_redeems_into_a_scoped_token_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+
+        let (status, body) = call(
+            state.clone(),
+            post("/v1/connect-tickets", Some("global-token"), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let ticket = body["ticket"].as_str().expect("ticket").to_string();
+        assert_eq!(
+            body["scopes"],
+            json!(["session:create", "acp", "context", "git", "upload"])
+        );
+
+        let (status, body) = call(
+            state.clone(),
+            post(
+                "/v1/connect-tickets/redeem",
+                None,
+                &json!({ "ticket": ticket }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "the ticket is the credential");
+        let token = body["token"].as_str().expect("token").to_string();
+
+        // The token creates a session...
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/sessions",
+                Some(&token),
+                &json!({ "agent": "deepwriter" }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // ...and nothing administrative.
+        let (status, _) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(state.clone(), post("/v1/gc", Some(&token), "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // The ticket is spent.
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/connect-tickets/redeem",
+                None,
+                &json!({ "ticket": ticket }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_session_token_cannot_create_sessions_even_with_the_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session(&state);
+        let minted = state.tokens.mint(TokenSpec::session(
+            &id,
+            &[scope::SESSION_CREATE, scope::ACP],
+            60_000,
+        ));
+        let (status, _) = call(
+            state,
+            post(
+                "/v1/sessions",
+                Some(&minted.token),
+                &json!({ "agent": "deepwriter" }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

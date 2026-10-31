@@ -1118,6 +1118,62 @@ fn agent_hint(agent: &StartAgentOption) -> String {
     }
 }
 
+/// The "connect an editor" block on a session page.
+///
+/// The page cannot mint a ticket at render time: that would put a credential in
+/// every cached response. It mints one on click, with the cookie the page already
+/// has, and shows the command and the `rig://` link that follow from it.
+fn connect_editor_block(name: &str, agent: &str) -> String {
+    format!(
+        r##"<details class="connect-editor" id="connect-editor">
+    <summary>Connect an editor</summary>
+    <div class="connect-editor-body">
+      <p>Run this in a terminal, or open the link. Both set the runtime and add the agent to your editor.</p>
+      <button type="button" class="link-btn" id="connect-editor-mint">Show command</button>
+      <pre id="connect-editor-output" hidden></pre>
+      <p class="connect-editor-note">Then start a thread in the editor and pick the entry rig added. This session stays here for <code>rig acp --session</code>.</p>
+    </div>
+  </details>
+  <script>
+    (() => {{
+      const agent = {agent};
+      const session = {name};
+      const button = document.getElementById("connect-editor-mint");
+      const output = document.getElementById("connect-editor-output");
+      if (!button || !output) return;
+      button.addEventListener("click", async () => {{
+        button.disabled = true;
+        try {{
+          const response = await fetch("/v1/connect-tickets", {{ method: "POST", credentials: "same-origin" }});
+          if (!response.ok) throw new Error("the runtime refused to mint a ticket");
+          const {{ ticket }} = await response.json();
+          const runtime = location.origin;
+          const params = new URLSearchParams({{ runtime, agent, ticket }});
+          const link = "rig://acp?" + params.toString();
+          const command = "rig acp --link '" + link + "'";
+          const pinned = "rig acp --runtime " + runtime + " --agent " + agent + " --session " + session;
+          output.textContent = command + "\n\n" + pinned;
+          output.hidden = false;
+        }} catch (error) {{
+          output.textContent = String(error);
+          output.hidden = false;
+        }} finally {{
+          button.disabled = false;
+        }}
+      }});
+    }})();
+  </script>"##,
+        // `<` must not appear verbatim inside a script block: a session name
+        // that carries `</script>` would end it.
+        agent = serde_json::to_string(agent)
+            .unwrap_or_else(|_| "\"\"".to_string())
+            .replace('<', "\\u003c"),
+        name = serde_json::to_string(name)
+            .unwrap_or_else(|_| "\"\"".to_string())
+            .replace('<', "\\u003c"),
+    )
+}
+
 fn stop_form(name: &str) -> String {
     format!(
         r##"<form class="stop-form" method="post" action="/sessions/{name}/stop">
@@ -1228,6 +1284,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
   </header>
   {failure}
   {auth_banner}
+  {connect_editor}
   <div class="process-toolbar" id="process-toolbar" role="group" aria-label="Process categories">
     {categories}
   </div>
@@ -1258,6 +1315,11 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         readonly = readonly,
         failure = failure,
         auth_banner = auth_banner,
+        connect_editor = if valid {
+            connect_editor_block(&view.name, &view.agent)
+        } else {
+            String::new()
+        },
         stop = stop,
         settings = settings_panel(token_state),
         scripts = page_scripts(&process_script(view, valid)),
@@ -1471,6 +1533,11 @@ a:hover { text-decoration: underline; }
 const DETAIL_CSS: &str = r##"
 html { height: 100%; min-height: 0; }
 body.session-page { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; background: var(--page-bg); }
+.connect-editor { margin: 0.45rem 1rem; border: 1px solid var(--surface-border); border-radius: 0.65rem; padding: 0.5rem 0.75rem; background: var(--surface); }
+.connect-editor summary { cursor: pointer; font-weight: 600; }
+.connect-editor-body { display: flex; flex-direction: column; gap: 0.5rem; padding-top: 0.5rem; }
+.connect-editor-body p { margin: 0; color: var(--text-muted); }
+.connect-editor-body pre { margin: 0; padding: 0.5rem; border-radius: 0.5rem; background: #0e1016; overflow-x: auto; }
 .session-nav { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 0.5rem; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-border); background: var(--surface); }
 .session-nav-center { grid-column: 2; display: flex; align-items: center; justify-content: center; gap: 0.5rem; min-width: 0; }
 .session-nav-actions { grid-column: 3; justify-self: end; display: flex; align-items: center; gap: 0.4rem; }
@@ -2508,6 +2575,20 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let page = render_detail_page(&view, "valid");
         assert!(page.contains("class=\"stop-form\""));
         assert!(page.contains("Stop this session?"));
+    }
+
+    #[test]
+    fn the_session_page_offers_a_connect_command_only_with_a_token() {
+        let view = session_detail_fixture();
+        let page = render_detail_page(&view, "valid");
+        assert!(page.contains("Connect an editor"));
+        assert!(page.contains("rig://acp?"));
+        assert!(page.contains("--session"));
+        // The ticket is minted on click, never at render time.
+        assert!(!page.contains("&ticket="));
+
+        let page = render_detail_page(&view, "missing");
+        assert!(!page.contains("Connect an editor"));
     }
 
     #[test]

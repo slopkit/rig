@@ -4,9 +4,11 @@
 //! a URL or a name saved by `rig runtime use`, so one command works for a local
 //! runtime and for a remote one.
 
+use crate::acp::editor::Editor;
 use crate::acp::relay::{self, RelayOptions};
 use crate::cli::commands::session::apply_runtime_flag;
 use crate::core::async_rt::block_on;
+
 use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::version::BUILD_INFO;
@@ -97,6 +99,138 @@ fn resolve_endpoint(
         "no runtime named '{value}'; saved: {}",
         names.join(", ")
     )))
+}
+
+/// `rig acp --ticket`: the step a `rig://acp?…` link performs. Redeem the ticket,
+/// save the runtime so later commands find it, and leave the editor configured.
+pub fn connect(
+    out: &Output,
+    ticket: &str,
+    runtime: Option<&str>,
+    agent: Option<&str>,
+    editor: Option<&str>,
+) -> i32 {
+    let paths = Paths::from_env();
+    let endpoint = match resolve_endpoint(&paths, runtime) {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+    let client = match crate::runtime::client::RuntimeClient::new(endpoint.clone()) {
+        Ok(client) => client,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+    let token = match block_on(client.redeem_connect_ticket(ticket)) {
+        Ok(token) => token,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+    // The scoped token replaces whatever this runtime had saved: it is what the
+    // link was minted for.
+    if let Err(err) = crate::runtime::book::login(&paths, &endpoint.base_url, &token, None) {
+        out.error(&err);
+        return 1;
+    }
+
+    let editor = match editor {
+        Some(name) => match Editor::parse(name) {
+            Some(editor) => editor,
+            None => {
+                out.error(&crate::core::error::RigError::new(format!(
+                    "unknown editor '{name}'; use zed, t3, or none"
+                )));
+                return 1;
+            }
+        },
+        None => Editor::detect(),
+    };
+    out.human(&format!(
+        "saved runtime {} ({})",
+        endpoint.base_url,
+        editor.name()
+    ));
+    match configure_editor(out, editor, agent, &endpoint.base_url) {
+        Ok(()) => 0,
+        Err(err) => {
+            out.error(&err);
+            1
+        }
+    }
+}
+
+/// `rig acp --link rig://acp?…`: the same step, reading the link the runtime page
+/// hands out.
+pub fn connect_link(out: &Output, link: &str, editor: Option<&str>, agent: Option<&str>) -> i32 {
+    let Some((runtime, link_agent, ticket)) = crate::acp::editor::parse_connect_link(link) else {
+        out.error(&crate::core::error::RigError::new(
+            "that is not a rig://acp link with a runtime and a ticket",
+        ));
+        return 1;
+    };
+    connect(
+        out,
+        &ticket,
+        Some(&runtime),
+        agent.or(link_agent.as_deref()),
+        editor,
+    )
+}
+
+/// Write the editor's own configuration, or print what to paste when rig cannot
+/// safely write it.
+fn configure_editor(
+    out: &Output,
+    editor: Editor,
+    agent: Option<&str>,
+    runtime: &str,
+) -> Result<(), crate::core::error::RigError> {
+    let args = crate::acp::editor::acp_args(agent, runtime);
+    let command = crate::acp::editor::acp_command(agent, runtime);
+    match editor {
+        Editor::Zed => {
+            let home = std::env::var("HOME")
+                .map_err(|_| crate::core::error::RigError::new("HOME is not set"))?;
+            let path = std::path::Path::new(&home).join(".config/zed/settings.json");
+            let existing = std::fs::read_to_string(&path).unwrap_or_default();
+            let label = match agent {
+                Some(agent) => format!("rig {agent}"),
+                None => "rig".to_string(),
+            };
+            let merged = crate::acp::editor::merge_zed_settings(&existing, &label, "rig", &args)?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    crate::core::error::RigError::new(format!(
+                        "cannot create {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            crate::core::atomic::write(&path, merged).map_err(|e| {
+                crate::core::error::RigError::new(format!("cannot write {}: {e}", path.display()))
+            })?;
+            out.human(&format!("added \"{label}\" to {}", path.display()));
+            out.human("restart the agent panel if the entry does not appear");
+        }
+        Editor::T3 => {
+            out.human(
+                "T3 Code: Settings → Providers → Add provider → Show more → Local ACP command",
+            );
+            for (label, value) in crate::acp::editor::t3_fields("rig", &args) {
+                out.human(&format!("  {label}: {value}"));
+            }
+        }
+        Editor::None => {
+            out.human(&format!("editor command: {command}"));
+        }
+    }
+    Ok(())
 }
 
 /// `rig acp-rsh`: the `ssh` Autobahn thinks it is calling.

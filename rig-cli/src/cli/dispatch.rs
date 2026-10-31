@@ -102,25 +102,45 @@ pub fn run() -> i32 {
             workdir_clone,
             workdir_ref,
             runtime,
+            ticket,
+            editor,
+            link,
         }) => {
-            let workdir = match crate::cli::commands::acp::workdir_from_flags(
-                workdir_persistent.as_deref(),
-                workdir_clone.as_deref(),
-                workdir_ref.as_deref(),
-            ) {
-                Ok(workdir) => workdir,
-                Err(err) => {
-                    out.error(&err);
-                    return 1;
-                }
-            };
-            crate::cli::commands::acp::run(
-                &out,
-                agent.as_deref(),
-                session.as_deref(),
-                runtime.as_deref(),
-                workdir,
-            )
+            if let Some(link) = link.as_deref() {
+                crate::cli::commands::acp::connect_link(
+                    &out,
+                    link,
+                    editor.as_deref(),
+                    agent.as_deref(),
+                )
+            } else if let Some(ticket) = ticket.as_deref() {
+                crate::cli::commands::acp::connect(
+                    &out,
+                    ticket,
+                    runtime.as_deref(),
+                    agent.as_deref(),
+                    editor.as_deref(),
+                )
+            } else {
+                let workdir = match crate::cli::commands::acp::workdir_from_flags(
+                    workdir_persistent.as_deref(),
+                    workdir_clone.as_deref(),
+                    workdir_ref.as_deref(),
+                ) {
+                    Ok(workdir) => workdir,
+                    Err(err) => {
+                        out.error(&err);
+                        return 1;
+                    }
+                };
+                crate::cli::commands::acp::run(
+                    &out,
+                    agent.as_deref(),
+                    session.as_deref(),
+                    runtime.as_deref(),
+                    workdir,
+                )
+            }
         }
         Some(Command::AcpRsh {
             session,

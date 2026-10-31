@@ -150,6 +150,16 @@ pub enum Command {
         /// Runtime URL, or a name saved by `rig runtime use`.
         #[arg(long)]
         runtime: Option<String>,
+        /// Redeem a connect ticket from the runtime page, save the runtime, print
+        /// the editor entry, and exit.
+        #[arg(long, value_name = "TICKET")]
+        ticket: Option<String>,
+        /// Editor to configure with `--ticket`: zed, t3, or none.
+        #[arg(long, value_name = "EDITOR")]
+        editor: Option<String>,
+        /// The `rig://` link the runtime page hands out. Implies `--ticket`.
+        #[arg(long, value_name = "URI")]
+        link: Option<String>,
     },
     /// Transport shim for `autobahn`: speaks the little of `ssh` it uses.
     ///

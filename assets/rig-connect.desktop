@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=rig connect
+Comment=Configure an editor for a rig runtime from a rig://acp link
+Exec=rig acp --link %u
+Terminal=true
+NoDisplay=true
+MimeType=x-scheme-handler/rig;
+Categories=Development;

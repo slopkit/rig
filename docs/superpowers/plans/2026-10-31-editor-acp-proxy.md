@@ -139,14 +139,21 @@ against a real binary. Everything on our side of the seam is pinned by tests.
 
 ## 10. Handing work back
 
-Connect tickets, the button on the agent card and the session page, the `rig://`
-deep link, Linux scheme registration, the Zed config writer, the T3 snippet printer,
-and the `VERSION` bump.
+Connect tickets (`POST /v1/connect-tickets`, redeemed by the ticket alone), the
+scoped `session:create` route, the session page's connect block, the `rig://` link
+(`rig acp --link`), the Zed config writer, the T3 snippet printer, and the `.desktop`
+template.
 
-Files: `main.rs`, `web.rs`, `rig-cli/src/acp/`, `install.sh`, docs.
+Files: `main.rs`, `web.rs`, `rig-cli/src/acp/editor.rs`, `cli/commands/acp.rs`,
+`assets/rig-connect.desktop`, docs.
 
-**Tests:** a link redeemed into a temporary `HOME` end to end, including the Zed
-entry and a refused replay.
+**Tests:** a ticket redeeming once into a token that creates sessions and nothing
+administrative, a session-bound token being refused session creation, link
+round trip, Zed entry merge (and the comment guard), T3 rows, and the page block
+appearing only with a token.
+
+**Version:** the ACP and HTTP contract moved, so `VERSION` requires the release
+bump. The default-branch pipeline does that on push (`set-version`).
 
 ## Verification before each commit
 

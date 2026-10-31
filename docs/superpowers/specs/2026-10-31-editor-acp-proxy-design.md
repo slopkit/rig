@@ -206,18 +206,21 @@ administrative authority.
 
 ### Handing a session back
 
-Two affordances on the runtime web UI:
+The runtime web UI's session page carries a "Connect an editor" block. It mints
+the ticket when the button is pressed, not when the page renders, so no credential
+lands in a cached response, and it shows both the `rig://acp?…` link and the
+`rig acp --runtime … --agent … --session <name>` command for pinned mode.
 
-- **Agent card** (`/agents/<name>`): "Connect editor". Mints a ticket scoped to that
-  agent and shows `rig acp --runtime https://… --agent <name>`, the T3 wizard values
-  (executable `rig`, one argument per row), and a `rig://acp?…` link.
-- **Session page**: the same, plus `--session <name>` for pinned mode and the
-  `rig attach` and `rig shell` commands for a human.
+An agent card page lives on the website, not in this repo, so its equivalent button
+is a change there. The endpoints it needs are the ones this repo adds.
 
-`rig://acp?runtime=…&agent=…&ticket=…[&session=…]` redeems the ticket, writes the
-runtime into the book, writes the Zed `agent_servers` entry (T3 settings live behind
-a secret store, so T3 gets the snippet printed), and opens the editor at the project
-path.
+`rig acp --link 'rig://acp?runtime=…&agent=…&ticket=…'` redeems the ticket, writes
+the runtime into the book with the scoped token, and configures the editor: Zed's
+`agent_servers` entry is written (a settings file that is not strict JSON, which
+Zed allows with comments, is refused rather than rewritten), and T3 gets the
+wizard values printed (its provider instances live behind a secret store, so
+editing them is not safe). Linux registration is `assets/rig-connect.desktop`; the
+Home Manager module that installs it is in the nix-configs repo.
 
 The link keeps the session id in its payload so that `zed://agent/thread/<id>`
 (discussion zed-industries/zed#66184) or `t3code://threads/<env>/<thread>` (issue
