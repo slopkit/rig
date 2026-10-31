@@ -42,7 +42,6 @@ pub(crate) struct AppState {
     /// from the user-global config (`load_user_repositories`); tests point it at
     /// a stub server without touching the process environment.
     pub(crate) repositories: Arc<Vec<String>>,
-    pub(crate) default_agent: Option<String>,
     pub(crate) data_dir: PathBuf,
     pub(crate) transcript_dist: Option<PathBuf>,
     pub(crate) gc_grace_ms: u64,
@@ -116,7 +115,6 @@ async fn main() {
         )),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         repositories: Arc::new(load_user_repositories()),
-        default_agent: std::env::var("RIG_DEFAULT_AGENT").ok(),
         data_dir: config.data_dir.clone(),
         transcript_dist,
         gc_grace_ms: config.gc_grace_ms,
@@ -304,7 +302,7 @@ fn router(state: AppState) -> Router {
     let web = web::routes(state.clone());
     let acp = acp_transport::acp_router(
         state.registry.clone(),
-        state.default_agent.clone(),
+        state.data_dir.clone(),
         state.tokens.clone(),
     )
     .layer(middleware::from_fn_with_state(
@@ -1050,7 +1048,6 @@ mod tests {
             )),
             catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
             repositories: Arc::new(Vec::new()),
-            default_agent: None,
             data_dir: dir.to_path_buf(),
             transcript_dist: None,
             gc_grace_ms: 0,

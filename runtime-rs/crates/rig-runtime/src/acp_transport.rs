@@ -13,13 +13,15 @@
 //! or the first ACP message (`initialize._meta.sessionToken`).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AgentNotification, CancelNotification, ExtNotification, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionNotification,
-    SessionUpdate, StopReason,
+    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
+    LoadSessionResponse, Meta, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, SessionCapabilities, SessionId, SessionInfo, SessionListCapabilities,
+    SessionNotification, SessionUpdate, StopReason,
 };
 use agent_client_protocol::{
     on_receive_request, Agent, Client, ConnectTo, ConnectionTo, RequestCancellation, Responder,
@@ -34,7 +36,8 @@ use axum::{
 };
 use rig_runtime_core::acp::{update_turn_id, AcpUpdate};
 use rig_runtime_core::harness_runner::HarnessRunResult;
-use rig_runtime_core::session::{SessionRecord, SessionSpec};
+use rig_runtime_core::schemas::WorkdirSpec;
+use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::session_context::{read_session_context, redact_secrets};
 use rig_runtime_core::session_git;
 use rig_runtime_core::sessions::SessionRegistry;
@@ -77,15 +80,15 @@ type SharedScope = Arc<Mutex<AcpScope>>;
 /// router's factory and see every session.
 pub fn acp_router(
     registry: Arc<SessionRegistry>,
-    default_agent: Option<String>,
+    data_dir: PathBuf,
     tokens: Arc<TokenStore>,
 ) -> Router {
-    build_router(registry, default_agent, tokens, AcpScope::Global)
+    build_router(registry, data_dir, tokens, AcpScope::Global)
 }
 
 fn build_router(
     registry: Arc<SessionRegistry>,
-    default_agent: Option<String>,
+    data_dir: PathBuf,
     tokens: Arc<TokenStore>,
     scope: AcpScope,
 ) -> Router {
@@ -93,7 +96,7 @@ fn build_router(
     let server = AcpHttpServer::new(move || {
         build_agent(
             registry.clone(),
-            default_agent.clone(),
+            data_dir.clone(),
             tokens.clone(),
             scope.clone(),
         )
@@ -135,7 +138,7 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
     };
     let router = build_router(
         state.registry.clone(),
-        state.default_agent.clone(),
+        state.data_dir.clone(),
         state.tokens.clone(),
         scope,
     );
@@ -262,12 +265,13 @@ fn check_session(
 
 fn build_agent(
     registry: Arc<SessionRegistry>,
-    default_agent: Option<String>,
+    data_dir: PathBuf,
     tokens: Arc<TokenStore>,
     scope: SharedScope,
 ) -> impl ConnectTo<agent_client_protocol::Client> {
     let new_registry = registry.clone();
-    let new_default = default_agent.clone();
+    let new_data_dir = data_dir.clone();
+    let list_registry = registry.clone();
     let new_scope = scope.clone();
     let initialize_scope = scope.clone();
     let initialize_tokens = tokens.clone();
@@ -321,15 +325,17 @@ fn build_agent(
                         }
                     }
                 }
+                let mut capabilities = AgentCapabilities::new().load_session(true);
+                capabilities.session_capabilities =
+                    SessionCapabilities::new().list(SessionListCapabilities::new());
                 responder.respond(
-                    InitializeResponse::new(req.protocol_version)
-                        .agent_capabilities(AgentCapabilities::new().load_session(true)),
+                    InitializeResponse::new(req.protocol_version).agent_capabilities(capabilities),
                 )
             },
             on_receive_request!(),
         )
         .on_receive_request(
-            async move |_req: NewSessionRequest, responder, _cx| {
+            async move |req: NewSessionRequest, responder, _cx| {
                 // A session token is bound to an existing session; it may not
                 // create new sessions.
                 match allowed_session(&new_scope) {
@@ -341,19 +347,8 @@ fn build_agent(
                     Err(err) => return Err(err),
                 }
                 let registry = new_registry.clone();
-                let agent = new_default
-                    .clone()
-                    .unwrap_or_else(|| "deepwriter".to_string());
-                let mut spec = SessionSpec {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    name: None,
-                    agent,
-                    backend: "nix".to_string(),
-                    work: None,
-                    workdir: None,
-                    guest_workdir: None,
-                    env: Default::default(),
-                };
+                let rig = rig_meta(&req.meta)?;
+                let mut spec = new_session_spec(&req, &rig, &new_data_dir)?;
                 match registry.create(&mut spec).await {
                     Ok(record) => {
                         responder.respond(NewSessionResponse::new(SessionId::from(record.id)))
@@ -370,10 +365,26 @@ fn build_agent(
                 check_session(&load_scope, &req.session_id)?;
                 let registry = load_registry.clone();
                 let id = req.session_id.to_string();
-                let Some(session) = registry.get(&id).ok().flatten() else {
+                let Some(mut session) = registry.get(&id).ok().flatten() else {
                     return Err(agent_client_protocol::Error::invalid_params()
                         .data(format!("unknown session {id}")));
                 };
+                if session.status == SessionStatus::Recycled {
+                    return Err(agent_client_protocol::Error::invalid_params()
+                        .data(format!("session {id} was recycled and cannot be resumed")));
+                }
+                // An editor reopens a thread long after the session settled.
+                // Attaching to a dead session would answer prompts into
+                // nothing, so bring it back first.
+                if !session.status.is_live() {
+                    match registry.resume(&id).await {
+                        Ok(resumed) => session = resumed,
+                        Err(err) => {
+                            return Err(agent_client_protocol::Error::internal_error()
+                                .data(format!("cannot resume session {id}: {}", err.message)));
+                        }
+                    }
+                }
                 for notification in
                     transcript_notifications(&req.session_id, &registry.bridge().transcript(&id))
                 {
@@ -383,6 +394,24 @@ fn build_agent(
                 // initial state when the transcript attaches.
                 send_rig_notifications(&cx, &session);
                 responder.respond(LoadSessionResponse::new())
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: ListSessionsRequest, responder, _cx| {
+                let rig = rig_meta(&req.meta)?;
+                let cwd = req
+                    .cwd
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned());
+                let sessions = list_registry.list().map_err(|err| {
+                    agent_client_protocol::Error::internal_error().data(err.message)
+                })?;
+                responder.respond(ListSessionsResponse::new(list_infos(
+                    sessions,
+                    cwd.as_deref(),
+                    rig.agent.as_deref(),
+                )))
             },
             on_receive_request!(),
         )
@@ -437,6 +466,134 @@ fn build_agent(
             },
             agent_client_protocol::on_receive_notification!(),
         )
+}
+
+/// Build the session a `session/new` asks for.
+///
+/// The agent is required: an editor that gets a silently chosen agent shows the
+/// wrong name for a whole thread. `cwd` is the guest workdir, because that is
+/// where the client has the project; the host side is the same path on a runtime
+/// that shares the machine, or whatever `_meta.rig.workdir` names.
+fn new_session_spec(
+    req: &NewSessionRequest,
+    rig: &RigMeta,
+    data_dir: &std::path::Path,
+) -> Result<SessionSpec, agent_client_protocol::Error> {
+    let Some(agent) = rig.agent.clone() else {
+        return Err(agent_client_protocol::Error::invalid_params().data(format!(
+            "session/new needs _meta.rig.agent; {}",
+            available_agents(data_dir)
+        )));
+    };
+    if let Some(reason) = rig_runtime_core::bwrap::guest_workdir_error(&req.cwd.to_string_lossy()) {
+        return Err(agent_client_protocol::Error::invalid_params().data(reason));
+    }
+    let cwd = req.cwd.to_string_lossy().into_owned();
+    let workdir = match rig.workdir.clone() {
+        Some(workdir) => Some(workdir),
+        None => {
+            if !std::path::Path::new(&cwd).is_dir() {
+                return Err(agent_client_protocol::Error::invalid_params().data(format!(
+                    "cwd {cwd} does not exist on the runtime host; pass _meta.rig.workdir \
+                     to clone it or use a persistent workdir"
+                )));
+            }
+            Some(WorkdirSpec::Host { path: cwd.clone() })
+        }
+    };
+    Ok(SessionSpec {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: None,
+        agent,
+        backend: rig.backend.clone().unwrap_or_else(|| "nix".to_string()),
+        work: None,
+        workdir,
+        guest_workdir: Some(cwd),
+        env: Default::default(),
+    })
+}
+
+/// The `session/list` view: live and settled sessions for one editor project.
+fn list_infos(
+    sessions: Vec<SessionRecord>,
+    cwd: Option<&str>,
+    agent: Option<&str>,
+) -> Vec<SessionInfo> {
+    let mut infos = Vec::new();
+    for session in sessions {
+        if session.status == SessionStatus::Recycled {
+            continue;
+        }
+        let guest = session
+            .fs
+            .as_ref()
+            .map(|fs| fs.guest_workdir().to_string())
+            .unwrap_or_else(|| rig_runtime_core::bwrap::GUEST_WORKDIR.to_string());
+        if cwd.is_some_and(|cwd| guest != cwd) {
+            continue;
+        }
+        if agent.is_some_and(|agent| !same_agent(&session.agent, agent)) {
+            continue;
+        }
+        let mut info = SessionInfo::new(SessionId::from(session.id.clone()), guest);
+        info.title = session.name.clone();
+        info.updated_at = Some(
+            session
+                .last_active_at
+                .clone()
+                .unwrap_or_else(|| session.created_at.clone()),
+        );
+        infos.push(info);
+    }
+    infos
+}
+
+/// `_meta.rig` on a request: what the proxy knows and ACP does not.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct RigMeta {
+    agent: Option<String>,
+    backend: Option<String>,
+    workdir: Option<WorkdirSpec>,
+}
+
+fn rig_meta(meta: &Option<Meta>) -> Result<RigMeta, agent_client_protocol::Error> {
+    let Some(value) = meta.as_ref().and_then(|meta| meta.get("rig")) else {
+        return Ok(RigMeta::default());
+    };
+    serde_json::from_value(value.clone()).map_err(|err| {
+        agent_client_protocol::Error::invalid_params().data(format!("invalid _meta.rig: {err}"))
+    })
+}
+
+/// `deepwriter` and `repo.slopkit.dev/deepwriter@latest` are the same agent.
+fn same_agent(left: &str, right: &str) -> bool {
+    fn leaf(value: &str) -> &str {
+        let value = value.rsplit('/').next().unwrap_or(value);
+        value.split('@').next().unwrap_or(value)
+    }
+    left == right || leaf(left) == leaf(right)
+}
+
+/// What a client could have asked for, for the error when it asked for nothing.
+fn available_agents(data_dir: &std::path::Path) -> String {
+    let Ok(db) = rig_core::registry::local_images::open_rig_db(data_dir) else {
+        return "pull an agent first (rig pull <image>)".to_string();
+    };
+    let Ok(images) = rig_core::registry::local_images::list_local_inspect_images(&db) else {
+        return "pull an agent first (rig pull <image>)".to_string();
+    };
+    let mut names: Vec<String> = images
+        .into_iter()
+        .filter(|image| image.kind == "agent")
+        .map(|image| image.image)
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        "no agents are pulled on this runtime (rig pull <image>)".to_string()
+    } else {
+        format!("pulled agents: {}", names.join(", "))
+    }
 }
 
 fn prompt_text(req: &PromptRequest) -> String {
@@ -760,6 +917,163 @@ mod tests {
 
     fn frame_update_turn(frame: &Value) -> Option<&str> {
         frame["params"]["update"]["_meta"]["turnId"].as_str()
+    }
+
+    fn new_request(cwd: &str) -> NewSessionRequest {
+        NewSessionRequest::new(PathBuf::from(cwd))
+    }
+
+    fn record(id: &str, agent: &str, guest: &str, status: SessionStatus) -> SessionRecord {
+        let mut record = SessionRecord::new(
+            id.to_string(),
+            Some(id.to_string()),
+            agent.to_string(),
+            "nix".to_string(),
+            "2026-10-31T00:00:00.000Z".to_string(),
+        );
+        record.status = status;
+        record.fs = Some(rig_runtime_core::session_fs::SessionFs {
+            home_dir: "/data/home".to_string(),
+            workdir_host_path: "/data/workdir".to_string(),
+            guest_workdir: guest.to_string(),
+            root_store_path: "/nix/store/root".to_string(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+        });
+        record
+    }
+
+    #[test]
+    fn session_new_requires_an_agent() {
+        let err = new_session_spec(
+            &new_request("/tmp"),
+            &RigMeta::default(),
+            std::path::Path::new("/data"),
+        )
+        .expect_err("agent is required");
+        let message = format!("{err:?}");
+        assert!(message.contains("_meta.rig.agent"), "{message}");
+    }
+
+    #[test]
+    fn session_new_maps_cwd_to_the_guest_workdir() {
+        // Not `tempfile`: /tmp is reserved inside the sandbox (it is a tmpfs),
+        // so a project there is refused by design.
+        let home = std::env::var("HOME").expect("HOME");
+        let cwd =
+            std::path::Path::new(&home).join(format!("rig-acp-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).expect("project dir");
+        let rig = RigMeta {
+            agent: Some("deepwriter".to_string()),
+            backend: None,
+            workdir: None,
+        };
+        let spec =
+            new_session_spec(&new_request(&cwd.to_string_lossy()), &rig, &cwd).expect("spec");
+        assert_eq!(spec.agent, "deepwriter");
+        assert_eq!(
+            spec.guest_workdir.as_deref(),
+            Some(cwd.to_string_lossy().as_ref())
+        );
+        match spec.workdir {
+            Some(WorkdirSpec::Host { path }) => assert_eq!(path, cwd.to_string_lossy()),
+            other => panic!("expected a host workdir, got {other:?}"),
+        }
+        assert_eq!(spec.backend, "nix");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn session_new_honours_a_workdir_override_for_a_missing_cwd() {
+        let rig = RigMeta {
+            agent: Some("deepwriter".to_string()),
+            backend: Some("nix".to_string()),
+            workdir: Some(WorkdirSpec::Persistent {
+                name: "editor".to_string(),
+            }),
+        };
+        let spec = new_session_spec(
+            &new_request("/home/dev/project"),
+            &rig,
+            std::path::Path::new("/data"),
+        )
+        .expect("spec");
+        assert_eq!(spec.guest_workdir.as_deref(), Some("/home/dev/project"));
+        assert!(matches!(spec.workdir, Some(WorkdirSpec::Persistent { .. })));
+    }
+
+    #[test]
+    fn session_new_explains_a_missing_cwd() {
+        let rig = RigMeta {
+            agent: Some("deepwriter".to_string()),
+            ..Default::default()
+        };
+        let err = new_session_spec(
+            &new_request("/home/dev/missing"),
+            &rig,
+            std::path::Path::new("/data"),
+        )
+        .expect_err("missing cwd");
+        assert!(format!("{err:?}").contains("_meta.rig.workdir"));
+    }
+
+    #[test]
+    fn session_new_refuses_a_guest_path_the_sandbox_needs() {
+        let rig = RigMeta {
+            agent: Some("deepwriter".to_string()),
+            ..Default::default()
+        };
+        let err = new_session_spec(&new_request("/etc"), &rig, std::path::Path::new("/data"))
+            .expect_err("reserved path");
+        assert!(format!("{err:?}").contains("guest workdir"));
+    }
+
+    #[test]
+    fn session_list_filters_by_project_agent_and_recycled() {
+        let sessions = vec![
+            record("a", "deepwriter", "/home/dev/one", SessionStatus::Idle),
+            record(
+                "b",
+                "repo.slopkit.dev/deepwriter@latest",
+                "/home/dev/one",
+                SessionStatus::Stopped,
+            ),
+            record("c", "slack-agent", "/home/dev/one", SessionStatus::Idle),
+            record("d", "deepwriter", "/home/dev/two", SessionStatus::Idle),
+            record("e", "deepwriter", "/home/dev/one", SessionStatus::Recycled),
+        ];
+
+        let all = list_infos(sessions.clone(), None, None);
+        assert_eq!(all.len(), 4, "recycled sessions are hidden");
+
+        let project = list_infos(sessions.clone(), Some("/home/dev/one"), None);
+        let ids: Vec<String> = project.iter().map(|i| i.session_id.to_string()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+
+        let mine = list_infos(sessions.clone(), Some("/home/dev/one"), Some("deepwriter"));
+        let ids: Vec<String> = mine.iter().map(|i| i.session_id.to_string()).collect();
+        assert_eq!(ids, vec!["a", "b"], "the image ref matches the bare name");
+
+        let stopped = list_infos(sessions, None, Some("slack-agent"));
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].title.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn session_meta_rejects_malformed_values() {
+        let mut meta = Meta::new();
+        meta.insert("rig".to_string(), serde_json::json!({"agent": 7}));
+        assert!(rig_meta(&Some(meta)).is_err());
+        let mut meta = Meta::new();
+        meta.insert(
+            "rig".to_string(),
+            serde_json::json!({"agent": "deepwriter", "unknown": true}),
+        );
+        let parsed = rig_meta(&Some(meta)).expect("unknown keys are ignored");
+        assert_eq!(parsed.agent.as_deref(), Some("deepwriter"));
+        assert!(rig_meta(&None).expect("absent meta").agent.is_none());
     }
 
     #[tokio::test]
