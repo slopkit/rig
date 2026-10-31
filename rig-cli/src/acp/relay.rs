@@ -16,9 +16,11 @@
 
 use std::collections::HashMap;
 
+use futures_util::StreamExt;
 use rig_core::core::error::RigError;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::runtime::attach::connect_ws_path;
 use crate::runtime::client::RuntimeClient;
@@ -285,18 +287,44 @@ where
     W: AsyncWrite + Unpin,
 {
     let pinned = options.session.map(str::to_string);
-    let mut ws = connect_ws_path(endpoint, "/v1/acp").await?;
+    let ws = connect_ws_path(endpoint, "/v1/acp").await?;
     let client = RuntimeClient::new(endpoint.clone())?;
     let mut relay = Relay::new(options);
     let sync = relay.options.sync.clone();
-    {
+
+    // One writer task owns the sink, so outbound frames and the keepalive share
+    // it. Cloudflare fronts the hosted runtime and drops a WebSocket that sends
+    // nothing for about 100 seconds, which is exactly what an ACP connection does
+    // while it waits for an editor.
+    let (mut sink, mut stream) = ws.split();
+    let (outbound, mut out_rx) = tokio::sync::mpsc::channel::<Message>(64);
+    let _writer = tokio::spawn(async move {
         use futures_util::SinkExt;
-        ws.send(tokio_tungstenite::tungstenite::Message::Text(
-            relay.runtime_initialize().to_string(),
-        ))
+        let period = ping_interval();
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                message = out_rx.recv() => match message {
+                    Some(message) => {
+                        if sink.send(message).await.is_err() {
+                            return;
+                        }
+                    }
+                    None => return,
+                },
+                _ = ticker.tick() => {
+                    if sink.send(Message::Ping(Vec::new())).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    outbound
+        .send(Message::Text(relay.runtime_initialize().to_string()))
         .await
-        .map_err(|e| RigError::new(format!("acp: cannot reach the runtime: {e}")))?;
-    }
+        .map_err(|_| RigError::new("acp: cannot reach the runtime"))?;
 
     let mut lines = BufReader::new(input).lines();
     loop {
@@ -335,7 +363,7 @@ where
                     write_frame(&mut output, &response).await?;
                     if let Some(session) = relay.pinned_id.clone() {
                         let request = relay.pinned_replay_request(&session);
-                        send(&mut ws, &request).await?;
+                        send(&outbound, &request).await?;
                     }
                     continue;
                 }
@@ -359,9 +387,9 @@ where
                     continue;
                 };
                 relay.note_new_session(&frame, &outgoing);
-                send(&mut ws, &outgoing).await?;
+                send(&outbound, &outgoing).await?;
             }
-            incoming = futures_util::StreamExt::next(&mut ws) => {
+            incoming = stream.next() => {
                 let Some(message) = incoming else { break };
                 let message = message.map_err(|e| RigError::new(format!("acp: runtime: {e}")))?;
                 let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
@@ -420,13 +448,25 @@ async fn start_sync(
     }
 }
 
-async fn send(ws: &mut crate::runtime::attach::Ws, frame: &Value) -> Result<(), RigError> {
-    use futures_util::SinkExt;
-    ws.send(tokio_tungstenite::tungstenite::Message::Text(
-        frame.to_string(),
-    ))
-    .await
-    .map_err(|e| RigError::new(format!("acp: cannot send to the runtime: {e}")))
+async fn send(
+    outbound: &tokio::sync::mpsc::Sender<Message>,
+    frame: &Value,
+) -> Result<(), RigError> {
+    outbound
+        .send(Message::Text(frame.to_string()))
+        .await
+        .map_err(|_| RigError::new("acp: the runtime connection closed"))
+}
+
+/// How often the proxy pings the runtime: long enough to be free, short enough
+/// that a proxy with a ~100 second idle timeout never sees silence.
+fn ping_interval() -> std::time::Duration {
+    std::env::var("RIG_ACP_PING_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(std::time::Duration::from_millis)
+        .unwrap_or(std::time::Duration::from_secs(30))
 }
 
 /// Rewrite a prompt's content blocks into text the runtime can hand the agent.
@@ -902,7 +942,9 @@ mod tests {
                 version: "9.9.9",
             };
             let relay = tokio::spawn(async move {
-                let _ = run(&endpoint, options, relay_input, relay_output).await;
+                if let Err(err) = run(&endpoint, options, relay_input, relay_output).await {
+                    eprintln!("relay stopped: {err}");
+                }
             });
 
             let mut output = BufReader::new(client_read).lines();
@@ -1030,6 +1072,80 @@ mod tests {
         read_frame(output).await
     }
 
+    /// The connection must not go silent: a proxy with a ~100 second idle
+    /// timeout drops it, and the editor then sees a dead agent.
+    #[test]
+    fn the_proxy_pings_while_it_waits() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // Shorter than any real timeout, so the test is quick.
+        std::env::set_var("RIG_ACP_PING_MS", "50");
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let pinged = Arc::new(AtomicBool::new(false));
+            let seen = pinged.clone();
+
+            use axum::{
+                extract::ws::{Message as AxumMessage, WebSocketUpgrade},
+                routing::get,
+                Router,
+            };
+            let app = Router::new().route(
+                "/v1/acp",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.recv().await {
+                            if matches!(message, AxumMessage::Ping(_)) {
+                                seen.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    })
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let endpoint = RuntimeEndpoint {
+                base_url: format!("http://{address}"),
+                token: "t".to_string(),
+                insecure_tls: false,
+            };
+            // stdin stays open and silent, which is the editor's idle state.
+            let (_stdin_keep, relay_input) = tokio::io::duplex(64);
+            let (relay_output, _out) = tokio::io::duplex(64 * 1024);
+            let options = RelayOptions {
+                agent: Some("echo"),
+                session: None,
+                workdir: None,
+                sync: None,
+                version: "9.9.9",
+            };
+            let relay = tokio::spawn(async move {
+                if let Err(err) = run(&endpoint, options, relay_input, relay_output).await {
+                    eprintln!("relay stopped: {err}");
+                }
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline && !pinged.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(
+                pinged.load(Ordering::SeqCst),
+                "an idle connection must send pings, or a proxy will cut it"
+            );
+            relay.abort();
+            server.abort();
+        });
+        std::env::remove_var("RIG_ACP_PING_MS");
+    }
+
     /// A stub runtime that speaks just enough ACP for the relay test.
     async fn stub_runtime(listener: tokio::net::TcpListener) {
         use axum::{
@@ -1123,9 +1239,12 @@ mod tests {
                                     .unwrap();
                                 // The answer comes back with the runtime's own id.
                                 loop {
-                                    let Some(Ok(AxumMessage::Text(reply))) = socket.recv().await
-                                    else {
+                                    let Some(Ok(message)) = socket.recv().await else {
                                         return;
+                                    };
+                                    let AxumMessage::Text(reply) = message else {
+                                        // A keepalive ping is not a reply.
+                                        continue;
                                     };
                                     let reply: Value = serde_json::from_str(&reply).expect("json");
                                     if reply.get("method").is_none() {
