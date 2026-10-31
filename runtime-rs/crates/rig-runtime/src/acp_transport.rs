@@ -12,7 +12,7 @@
 //! the `Sec-WebSocket-Protocol` handshake (preferred), the URL query (fallback),
 //! or the first ACP message (`initialize._meta.sessionToken`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -279,6 +279,12 @@ fn build_agent(
     let load_scope = scope.clone();
     let prompt_registry = registry.clone();
     let prompt_scope = scope.clone();
+    // Sessions this connection follows live after `session/load`. The relay is
+    // the only sender for those sessions on this connection, so a prompt the
+    // same client sends does not duplicate every update.
+    let live_sessions: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let load_live = live_sessions.clone();
+    let prompt_live = live_sessions.clone();
     let cancel_scope = scope.clone();
     let cancels = TurnRegistry::default();
     let prompt_cancels = cancels.clone();
@@ -385,15 +391,37 @@ fn build_agent(
                         }
                     }
                 }
-                for notification in
-                    transcript_notifications(&req.session_id, &registry.bridge().transcript(&id))
-                {
+                // Subscribe before taking the snapshot, under one bridge lock:
+                // everything that already happened is replayed, everything after
+                // it is live, and nothing is sent twice or lost in between.
+                let bridge = registry.bridge().clone();
+                let (updates, history) = bridge.subscribe_with_snapshot(&id);
+                for notification in transcript_notifications(&req.session_id, &history) {
                     let _ = cx.send_notification(notification);
                 }
                 // Push the session data tabs (Context/Files/Git/Diff) their
                 // initial state when the transcript attaches.
                 send_rig_notifications(&cx, &session);
-                responder.respond(LoadSessionResponse::new())
+                responder.respond(LoadSessionResponse::new())?;
+
+                // A browser refresh drops the connection mid-turn. Without a
+                // relay the new connection only sees the replay snapshot and
+                // never the chunks the running turn keeps producing, because
+                // those go to the connection that sent the prompt. Follow the
+                // session until this connection closes so a reloaded page
+                // streams again.
+                let first_attach = {
+                    let mut live = load_live.lock().expect("acp live sessions");
+                    live.insert(id)
+                };
+                if first_attach {
+                    let relay = cx.clone();
+                    let session_id = req.session_id.clone();
+                    cx.spawn(
+                        async move { relay_session_updates(relay, session_id, updates).await },
+                    )?;
+                }
+                Ok(())
             },
             on_receive_request!(),
         )
@@ -428,6 +456,7 @@ fn build_agent(
                 let turn_id = uuid::Uuid::new_v4().to_string();
                 let cancellation = responder.cancellation();
                 let cancels = prompt_cancels.clone();
+                let live = prompt_live.clone();
                 let cx_task = cx.clone();
                 // Run the turn off the dispatch loop so a second prompt is read
                 // immediately and queues behind this one (the per-session FIFO
@@ -443,6 +472,7 @@ fn build_agent(
                         turn_id,
                         responder,
                         cancellation,
+                        live,
                     )
                     .await
                 })?;
@@ -653,15 +683,48 @@ fn transcript_notifications(
 ) -> Vec<SessionNotification> {
     updates
         .iter()
-        .filter_map(|update| {
-            let typed = serde_json::from_value::<SessionUpdate>(update.update.clone()).ok()?;
-            let mut notification = SessionNotification::new(session_id.clone(), typed);
-            if let Some(turn_id) = update_turn_id(&update.update) {
-                notification = notification.meta(turn_meta(turn_id));
-            }
-            Some(notification)
-        })
+        .filter_map(|update| notification_for(session_id, &update.update))
         .collect()
+}
+
+/// One stored or live update as the notification a client receives, keeping the
+/// `_meta.turnId` the turn stamped on it.
+fn notification_for(session_id: &SessionId, update: &Value) -> Option<SessionNotification> {
+    let typed = serde_json::from_value::<SessionUpdate>(update.clone()).ok()?;
+    let mut notification = SessionNotification::new(session_id.clone(), typed);
+    if let Some(turn_id) = update_turn_id(update) {
+        notification = notification.meta(turn_meta(turn_id));
+    }
+    Some(notification)
+}
+
+/// Forward every update for one session to a connection that attached to it.
+///
+/// The prompt that is still running after a page reload sends its chunks to the
+/// connection that started it. This relay is what lets the reloaded connection
+/// see those chunks, and any later turn on the session, until it closes.
+async fn relay_session_updates(
+    cx: ConnectionTo<Client>,
+    session_id: SessionId,
+    mut updates: broadcast::Receiver<Value>,
+) -> Result<(), agent_client_protocol::Error> {
+    loop {
+        tokio::select! {
+            _ = cx.incoming_closed() => break,
+            received = updates.recv() => match received {
+                Ok(update) => {
+                    if let Some(notification) = notification_for(&session_id, &update) {
+                        if cx.send_notification(notification).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 fn turn_meta(turn_id: &str) -> Meta {
@@ -738,8 +801,15 @@ async fn run_prompt_turn(
     turn_id: String,
     responder: Responder<PromptResponse>,
     cancellation: RequestCancellation,
+    live_sessions: Arc<Mutex<HashSet<String>>>,
 ) -> Result<(), agent_client_protocol::Error> {
     let bridge = registry.bridge().clone();
+    // A connection that loaded this session already forwards every update
+    // through its relay; sending here too would duplicate each chunk.
+    let relayed = live_sessions
+        .lock()
+        .expect("acp live sessions")
+        .contains(&session_id);
     // Subscribe before the turn is admitted so no update is missed.
     let mut updates = bridge.subscribe(&session_id);
     // Drop any stale queued updates; this turn's arrive through the live
@@ -749,14 +819,16 @@ async fn run_prompt_turn(
     let mut updates_open = true;
     let mut cancel_open = true;
 
+    let notification_session = SessionId::from(session_id.clone());
     let send_update = |update: Value| {
+        if relayed {
+            return;
+        }
         if update_turn_id(&update) != Some(turn_id.as_str()) {
             return;
         }
-        if let Ok(typed) = serde_json::from_value::<SessionUpdate>(update) {
-            let _ = cx.send_notification(
-                SessionNotification::new(session_id.clone(), typed).meta(turn_meta(&turn_id)),
-            );
+        if let Some(notification) = notification_for(&notification_session, &update) {
+            let _ = cx.send_notification(notification);
         }
     };
 
@@ -834,8 +906,9 @@ async fn run_prompt_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::JsonRpcMessage;
+    use agent_client_protocol::{Channel, JsonRpcMessage, RawJsonRpcMessage, TransportFrame};
     use axum::http::header::HeaderValue;
+    use futures_util::StreamExt as _;
     use rig_runtime_core::acp::AcpBridge;
     use rig_runtime_core::session::SessionWork;
     use rig_runtime_core::session_logs::SessionLogStore;
@@ -1147,6 +1220,57 @@ mod tests {
         let replayed = replayed_frames(&restored);
         assert_eq!(replayed, live);
         assert_eq!(replayed.len(), 6, "{replayed:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reloaded_connection_streams_the_running_turn() {
+        let (transport, mut peer) = Channel::duplex();
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.push_update(
+            "s1",
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "before"},
+            }),
+        );
+        // What `session/load` does now: take the replay snapshot and the live
+        // receiver together, then replay the snapshot to the client.
+        let (updates, history) = bridge.subscribe_with_snapshot("s1");
+        assert_eq!(history.len(), 1);
+
+        let relay = tokio::spawn(Agent.builder().connect_with(transport, async move |cx| {
+            relay_session_updates(cx, SessionId::from("s1"), updates).await
+        }));
+
+        // The running turn keeps producing chunks after the reload.
+        bridge.push_update(
+            "s1",
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "after"},
+            }),
+        );
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), peer.rx.next())
+            .await
+            .expect("a live frame")
+            .expect("a transport frame");
+        let TransportFrame::Single(RawJsonRpcMessage::Notification(notification)) = frame else {
+            panic!("expected a session update notification, got {frame:?}");
+        };
+        assert_eq!(notification.method.as_ref(), "session/update");
+        let params = notification
+            .params
+            .map(agent_client_protocol::RawJsonRpcParams::into_value)
+            .unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            params["update"]["content"]["text"],
+            serde_json::json!("after"),
+            "the live update reaches the reloaded connection, and the snapshot is not replayed twice"
+        );
+
+        drop(peer);
+        let _ = relay.await;
     }
 
     fn upgrade_headers() -> HeaderMap {

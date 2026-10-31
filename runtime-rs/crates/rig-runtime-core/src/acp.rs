@@ -266,6 +266,25 @@ impl AcpBridge {
             .subscribe()
     }
 
+    /// Subscribe and take the transcript snapshot in one lock.
+    ///
+    /// A reconnecting client replays the snapshot and then follows the
+    /// receiver. Taking both under the same lock means no update is both in
+    /// the snapshot and on the receiver, and none falls between the two.
+    pub fn subscribe_with_snapshot(
+        &self,
+        session_id: &str,
+    ) -> (broadcast::Receiver<Value>, Vec<AcpUpdate>) {
+        let mut inner = self.inner.lock().expect("acp bridge");
+        let rx = inner
+            .subscribers
+            .entry(session_id.to_string())
+            .or_insert_with(|| broadcast::channel(1024).0)
+            .subscribe();
+        let history = inner.history.get(session_id).cloned().unwrap_or_default();
+        (rx, history)
+    }
+
     pub fn mark_replayed(&self, session_id: &str) {
         self.inner
             .lock()
@@ -566,6 +585,32 @@ mod tests {
         assert_eq!(update_turn_id(&history[1].update), Some("turn-1"));
         assert_eq!(update_turn_id(&history[2].update), None);
         assert!(bridge.active_turn("s1").is_none());
+    }
+
+    #[test]
+    fn subscribe_with_snapshot_splits_history_from_live_updates() {
+        let logs = SessionLogStore::new(1024);
+        let bridge = AcpBridge::new(logs);
+        bridge.push_update(
+            "s1",
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "before"}}),
+        );
+
+        let (mut rx, history) = bridge.subscribe_with_snapshot("s1");
+        assert_eq!(history.len(), 1, "the snapshot holds what already happened");
+
+        bridge.push_update(
+            "s1",
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "after"}}),
+        );
+        let live = rx
+            .try_recv()
+            .expect("the update after the snapshot is live");
+        assert_eq!(live["content"]["text"], json!("after"));
+        assert!(
+            rx.try_recv().is_err(),
+            "the snapshot update is not replayed on the live receiver"
+        );
     }
 
     #[test]
