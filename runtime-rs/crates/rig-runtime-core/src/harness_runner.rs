@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use rig_core::core::error::RigError;
 use serde::{Deserialize, Serialize};
@@ -361,13 +362,57 @@ pub fn summarize_harness_command(command: &[String]) -> String {
     out.join(" ")
 }
 
-pub fn service_work_timeout_ms() -> u64 {
-    match std::env::var("RIG_SERVICE_WORK_TIMEOUT_MS") {
+/// A positive millisecond setting from the environment, else `default`.
+fn env_ms(name: &str, default: u64) -> u64 {
+    match std::env::var(name) {
         Ok(raw) => match raw.parse::<u64>() {
             Ok(value) if value > 0 => value,
-            _ => 10 * 60_000,
+            _ => default,
         },
-        Err(_) => 10 * 60_000,
+        Err(_) => default,
+    }
+}
+
+/// `RIG_SERVICE_WORK_TIMEOUT_MS` — how long a work POST may take to answer with
+/// response headers, and how long one ACP prompt may run before it is
+/// cancelled. Default 10 minutes. It is not a deadline over a streamed body:
+/// see [`WorkTimeouts`].
+pub fn service_work_timeout_ms() -> u64 {
+    env_ms("RIG_SERVICE_WORK_TIMEOUT_MS", 10 * 60_000)
+}
+
+/// `RIG_SERVICE_WORK_IDLE_TIMEOUT_MS` — how long a streamed work turn may stay
+/// silent between frames before it fails. Default 30 minutes.
+pub fn service_work_idle_timeout_ms() -> u64 {
+    env_ms("RIG_SERVICE_WORK_IDLE_TIMEOUT_MS", 30 * 60_000)
+}
+
+/// The two clocks on one work POST.
+///
+/// `start_ms` is a deadline over the request, not over the turn: a work service
+/// answers with response headers before it settles (the Flue service writes
+/// them before `agent.read`), so a long turn never touches it. `idle_ms` is
+/// what a running turn is actually measured against — a stream that stops
+/// producing frames is stuck, and silence is the only thing worth failing a
+/// long turn for.
+///
+/// Before this, one `ClientBuilder::timeout` covered the whole response body,
+/// so every turn longer than `start_ms` was cut mid-stream and reported as
+/// `work POST returned an unreadable body`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkTimeouts {
+    /// How long the service may take to answer with response headers.
+    pub start_ms: u64,
+    /// How long the stream may stay silent between frames.
+    pub idle_ms: u64,
+}
+
+impl WorkTimeouts {
+    pub fn from_env() -> Self {
+        Self {
+            start_ms: service_work_timeout_ms(),
+            idle_ms: service_work_idle_timeout_ms(),
+        }
     }
 }
 
@@ -375,12 +420,11 @@ pub async fn deliver_http_work(
     url: &str,
     body: Value,
     on_update: Option<UpdateCallback>,
-    timeout_ms: Option<u64>,
+    timeouts: Option<WorkTimeouts>,
 ) -> HarnessRunResult {
+    let timeouts = timeouts.unwrap_or_else(WorkTimeouts::from_env);
     let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(
-            timeout_ms.unwrap_or_else(service_work_timeout_ms),
-        ))
+        .connect_timeout(Duration::from_millis(timeouts.start_ms))
         .build()
     {
         Ok(client) => client,
@@ -394,16 +438,28 @@ pub async fn deliver_http_work(
             }
         }
     };
-    let response = match client
+    let send = client
         .post(url)
         .header("content-type", "application/json")
         .header("accept", "application/x-ndjson, application/json")
         .body(body.to_string())
-        .send()
-        .await
+        .send();
+    let response = match tokio::time::timeout(Duration::from_millis(timeouts.start_ms), send).await
     {
-        Ok(response) => response,
-        Err(e) => {
+        Err(_) => {
+            return HarnessRunResult {
+                code: 1,
+                stop_reason: "error".into(),
+                output: format!(
+                    "work POST to {url} did not answer within {}ms",
+                    timeouts.start_ms
+                ),
+                transient: true,
+                ..Default::default()
+            }
+        }
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
             return HarnessRunResult {
                 code: 1,
                 stop_reason: "error".into(),
@@ -423,14 +479,39 @@ pub async fn deliver_http_work(
         .to_string();
     if content_type.contains("application/x-ndjson") || content_type.contains("application/ndjson")
     {
-        return read_ndjson_work(response, status.as_u16(), ok, on_update).await;
+        return read_ndjson_work(
+            url,
+            response,
+            status.as_u16(),
+            ok,
+            on_update,
+            timeouts.idle_ms,
+        )
+        .await;
     }
-    match response.json::<Value>().await {
-        Ok(json) => work_result_from_record(status.as_u16(), ok, &json),
-        Err(e) => HarnessRunResult {
+    match tokio::time::timeout(
+        Duration::from_millis(timeouts.idle_ms),
+        response.json::<Value>(),
+    )
+    .await
+    {
+        Err(_) => HarnessRunResult {
             code: if ok { 1 } else { status.as_u16() as i32 },
             stop_reason: "error".into(),
-            output: format!("work POST to {url} returned {status} with an unreadable body: {e}"),
+            output: format!(
+                "work POST to {url} returned {status} and then stalled: no body within {}ms",
+                timeouts.idle_ms
+            ),
+            transient: true,
+            ..Default::default()
+        },
+        Ok(Ok(json)) => work_result_from_record(status.as_u16(), ok, &json),
+        Ok(Err(e)) => HarnessRunResult {
+            code: if ok { 1 } else { status.as_u16() as i32 },
+            stop_reason: "error".into(),
+            output: format!(
+                "work POST to {url} returned {status} and the body could not be read: {e}"
+            ),
             transient: true,
             ..Default::default()
         },
@@ -477,28 +558,53 @@ fn classify_ndjson_record(record: &Value) -> NdjsonRecord {
 }
 
 async fn read_ndjson_work(
+    url: &str,
     response: reqwest::Response,
     status: u16,
     ok: bool,
     on_update: Option<UpdateCallback>,
+    idle_ms: u64,
 ) -> HarnessRunResult {
     use futures_util::StreamExt;
     let mut collected: Vec<Value> = Vec::new();
     let mut receipt: Option<Value> = None;
     let mut final_record = Value::Null;
     let mut buffer = String::new();
+    let mut chunks: u64 = 0;
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let Ok(chunk) = chunk else {
-            return HarnessRunResult {
-                code: if ok { 1 } else { status as i32 },
-                stop_reason: "error".into(),
-                output: "work POST returned an unreadable body".into(),
-                transient: true,
-                receipt,
-                ..Default::default()
-            };
+    loop {
+        // Silence, not length, is what fails a streamed turn: the service keeps
+        // writing frames while the agent works, so a gap this long means it is
+        // stuck, while a turn that keeps streaming may run as long as it needs.
+        let chunk = match tokio::time::timeout(Duration::from_millis(idle_ms), stream.next()).await {
+            Err(_) => {
+                return HarnessRunResult {
+                    code: if ok { 1 } else { status as i32 },
+                    stop_reason: "error".into(),
+                    output: format!(
+                        "work POST to {url} stalled: no frame for {idle_ms}ms after {chunks} chunk(s)"
+                    ),
+                    transient: true,
+                    receipt,
+                    ..Default::default()
+                }
+            }
+            Ok(None) => break,
+            Ok(Some(Err(e))) => {
+                return HarnessRunResult {
+                    code: if ok { 1 } else { status as i32 },
+                    stop_reason: "error".into(),
+                    output: format!(
+                        "work POST to {url} returned {status} and the stream broke after {chunks} chunk(s): {e}"
+                    ),
+                    transient: true,
+                    receipt,
+                    ..Default::default()
+                }
+            }
+            Ok(Some(Ok(chunk))) => chunk,
         };
+        chunks += 1;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
         let mut lines: Vec<String> = buffer.split('\n').map(str::to_string).collect();
         buffer = lines.pop().unwrap_or_default();
@@ -913,5 +1019,146 @@ mod tests {
         // Undeclared context keys never become env.
         assert_eq!(get("CI_MERGE_REQUEST_IID"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Write one NDJSON frame with its own chunk framing.
+    fn write_frame(socket: &mut std::net::TcpStream, value: Value) {
+        use std::io::Write;
+        let body = format!("{value}\n");
+        let _ = socket.write_all(format!("{:x}\r\n", body.len()).as_bytes());
+        let _ = socket.write_all(body.as_bytes());
+        let _ = socket.write_all(b"\r\n");
+        let _ = socket.flush();
+    }
+
+    /// Answer one POST with a chunked `application/x-ndjson` body, then let
+    /// `script` write the frames. Returns the port it bound.
+    fn ndjson_stub<F>(script: F) -> u16
+    where
+        F: FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind stub service");
+        let port = listener.local_addr().expect("stub address").port();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request);
+            // Headers before the work starts, as the Flue service does, so the
+            // start budget is spent on the answer and never on the turn.
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ntransfer-encoding: chunked\r\n\r\n";
+            let _ = socket.write_all(head.as_bytes());
+            script(&mut socket);
+        });
+        port
+    }
+
+    fn settlement() -> Value {
+        serde_json::json!({"ok": true, "stopReason": "end_turn", "output": "settled"})
+    }
+
+    #[tokio::test]
+    async fn a_streaming_turn_outlives_the_start_budget() {
+        // 20 frames, 40ms apart: ~800ms of streaming against a 300ms start
+        // budget. While `ClientBuilder::timeout` was one deadline over the
+        // whole body this turn was cut at 300ms and read as an unreadable
+        // body; only silence may fail it now.
+        let port = ndjson_stub(|socket| {
+            for index in 0..20 {
+                std::thread::sleep(Duration::from_millis(40));
+                write_frame(
+                    socket,
+                    json!({"update": {"sessionUpdate": "agent_message_chunk", "n": index}}),
+                );
+            }
+            write_frame(socket, settlement());
+            let _ = std::io::Write::write_all(socket, b"0\r\n\r\n");
+        });
+        let result = deliver_http_work(
+            &format!("http://127.0.0.1:{port}/v1/prompt"),
+            json!({"prompt": "hi"}),
+            None,
+            Some(WorkTimeouts {
+                start_ms: 300,
+                idle_ms: 1_500,
+            }),
+        )
+        .await;
+        assert_eq!(result.stop_reason, "end_turn", "{}", result.output);
+        assert_eq!(result.code, 0);
+        assert_eq!(result.output, "settled");
+        assert!(!result.transient);
+        assert_eq!(result.updates.map(|updates| updates.len()), Some(20));
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_fails_with_the_stall_and_its_chunk_count() {
+        let port = ndjson_stub(|socket| {
+            write_frame(
+                socket,
+                json!({"update": {"sessionUpdate": "agent_message_chunk"}}),
+            );
+            std::thread::sleep(Duration::from_millis(1_500));
+        });
+        let result = deliver_http_work(
+            &format!("http://127.0.0.1:{port}/v1/prompt"),
+            json!({"prompt": "hi"}),
+            None,
+            Some(WorkTimeouts {
+                start_ms: 5_000,
+                idle_ms: 400,
+            }),
+        )
+        .await;
+        assert_eq!(result.stop_reason, "error");
+        assert!(
+            result.transient,
+            "a stall keeps the pending turn for replay"
+        );
+        assert!(result.output.contains("stalled"), "{}", result.output);
+        assert!(
+            result.output.contains("no frame for 400ms"),
+            "{}",
+            result.output
+        );
+        assert!(
+            result.output.contains("after 1 chunk(s)"),
+            "{}",
+            result.output
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broken_stream_reports_its_cause() {
+        // A receipt, then the socket dies without the terminating chunk.
+        let port = ndjson_stub(|socket| {
+            write_frame(socket, json!({"receipt": {"submissionId": "sub_ik_1"}}));
+        });
+        let result = deliver_http_work(
+            &format!("http://127.0.0.1:{port}/v1/prompt"),
+            json!({"prompt": "hi"}),
+            None,
+            Some(WorkTimeouts {
+                start_ms: 5_000,
+                idle_ms: 5_000,
+            }),
+        )
+        .await;
+        assert_eq!(result.stop_reason, "error");
+        assert!(result.transient);
+        assert_eq!(result.receipt.unwrap()["submissionId"], "sub_ik_1");
+        assert!(result.output.contains("stream broke"), "{}", result.output);
+        assert!(
+            !result.output.contains("unreadable"),
+            "the old wording hid whether this was a deadline: {}",
+            result.output
+        );
+        let (_, cause) = result
+            .output
+            .rsplit_once(": ")
+            .expect("the transport error is kept in the message");
+        assert!(!cause.trim().is_empty(), "{}", result.output);
     }
 }

@@ -88,7 +88,7 @@ where
 mod tests {
     use super::*;
     use crate::acp::update_turn_id;
-    use crate::harness_runner::{deliver_http_work, HarnessRunResult};
+    use crate::harness_runner::{deliver_http_work, HarnessRunResult, WorkTimeouts};
     use crate::session::{SessionRecord, SessionWork};
     use crate::session_logs::{LogStream, SessionLogStore};
     use serde_json::json;
@@ -186,13 +186,16 @@ mod tests {
                     move |on_update| {
                         let url = url.clone();
                         async move {
-                            // The 5s delivery timeout keeps a broken stub from
-                            // hanging CI instead of failing it.
+                            // The 5s budgets keep a broken stub from hanging CI
+                            // instead of failing it.
                             deliver_http_work(
                                 &url,
                                 json!({"prompt": "hi"}),
                                 Some(on_update),
-                                Some(5_000),
+                                Some(WorkTimeouts {
+                                    start_ms: 5_000,
+                                    idle_ms: 5_000,
+                                }),
                             )
                             .await
                         }
