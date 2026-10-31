@@ -95,6 +95,16 @@ pub fn run() -> i32 {
         },
         Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
         Some(Command::Session { cmd }) => crate::cli::commands::session::dispatch(&cmd, &out),
+        Some(Command::Acp {
+            agent,
+            session,
+            runtime,
+        }) => crate::cli::commands::acp::run(
+            &out,
+            agent.as_deref(),
+            session.as_deref(),
+            runtime.as_deref(),
+        ),
         Some(Command::Attach { target, runtime }) => {
             crate::cli::commands::attach::attach(&out, &target, runtime.as_deref())
         }

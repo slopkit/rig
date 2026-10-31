@@ -128,6 +128,18 @@ pub enum Command {
         #[command(flatten)]
         args: PublishArgs,
     },
+    /// Serve an ACP agent over stdio for an editor (T3 Code, Zed, ...).
+    Acp {
+        /// Agent image the session runs. Required unless the editor supplies
+        /// `_meta.rig.agent` itself.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Serve one existing session instead of creating them.
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
     /// Attach stdin/stdout to a session's agent process.
     Attach {
         #[arg(value_name = "SESSION")]

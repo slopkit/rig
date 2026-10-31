@@ -1,0 +1,784 @@
+//! ACP relay: an editor's stdio agent on one side, the runtime's ACP WebSocket
+//! on the other.
+//!
+//! Frames pass through unchanged except for request ids that the runtime sends
+//! to the client (permission prompts and the like). Those are renumbered so they
+//! cannot collide with ids the client chose, and the client's response is
+//! translated back. Everything else, including methods the runtime does not
+//! implement, reaches the runtime and fails there, in its own words.
+//!
+//! Two methods are answered here:
+//!
+//! - `initialize`, because the editor's capabilities describe the editor, not
+//!   the runtime, and the runtime handshake happens on its own.
+//! - `session/new` in pinned mode (`--session`), where the proxy serves one
+//!   existing session instead of creating one, then replays its transcript.
+
+use std::collections::HashMap;
+
+use rig_core::core::error::RigError;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+
+use crate::runtime::attach::connect_ws_path;
+use crate::runtime::endpoint::RuntimeEndpoint;
+
+/// The proxy runs one agent, so it names itself in `agentInfo`.
+const AGENT_NAME: &str = "rig";
+
+/// Prefix for request ids this proxy invents for runtime-to-client requests.
+const RELAY_ID_PREFIX: &str = "rig-relay-";
+
+pub struct RelayOptions<'a> {
+    /// Agent image the runtime session runs. `None` lets the runtime answer from
+    /// `_meta.rig` supplied by the editor.
+    pub agent: Option<&'a str>,
+    /// Pin the proxy to one existing session (`--session`).
+    pub session: Option<&'a str>,
+    pub version: &'a str,
+}
+
+struct Relay {
+    options: RelayOptionsOwned,
+    /// Runtime request id to the id the client sees.
+    to_client: HashMap<String, String>,
+    /// Client-visible id back to the runtime's own id, keeping its JSON type.
+    to_runtime: HashMap<String, Value>,
+    next_relay_id: u64,
+    /// `session/load` requests this proxy issued for a pinned replay, so their
+    /// responses are not forwarded as if the editor had asked.
+    internal_requests: HashMap<String, ()>,
+    next_internal_id: u64,
+    /// The pinned session id, once the runtime has answered for it.
+    pinned_id: Option<String>,
+    /// Whether the pinned transcript was requested already.
+    pinned_replayed: bool,
+}
+
+struct RelayOptionsOwned {
+    agent: Option<String>,
+    session: Option<String>,
+    version: String,
+}
+
+impl Relay {
+    fn new(options: RelayOptions<'_>) -> Self {
+        Self {
+            options: RelayOptionsOwned {
+                agent: options.agent.map(str::to_string),
+                session: options.session.map(str::to_string),
+                version: options.version.to_string(),
+            },
+            to_client: HashMap::new(),
+            to_runtime: HashMap::new(),
+            next_relay_id: 1,
+            internal_requests: HashMap::new(),
+            next_internal_id: 1,
+            pinned_id: None,
+            pinned_replayed: false,
+        }
+    }
+
+    /// The answer to `initialize`, which the editor asked of *this process*.
+    ///
+    /// The proxy speaks v1 whatever the editor asks for. T3 Code prefers the v2
+    /// preview and negotiates down when the agent answers v1.
+    fn initialize_response(&self, request: &Value) -> Value {
+        let protocol = json!(1);
+        let mut agent_name = AGENT_NAME.to_string();
+        if let Some(agent) = &self.options.agent {
+            agent_name = format!("{AGENT_NAME} {agent}");
+        }
+        let capabilities = json!({
+            "loadSession": true,
+            "sessionCapabilities": { "list": {} },
+        });
+        json!({
+            "jsonrpc": "2.0",
+            "id": request.get("id").cloned().unwrap_or(Value::Null),
+            "result": {
+                "protocolVersion": protocol,
+                "agentCapabilities": capabilities,
+                "agentInfo": {
+                    "name": agent_name,
+                    "title": format!("rig ({})", self.options.agent.clone().unwrap_or_else(|| "agent".into())),
+                    "version": self.options.version,
+                },
+            },
+        })
+    }
+
+    /// Hand a client frame to the runtime, after the edits the proxy owns.
+    fn outbound(&mut self, frame: &Value) -> Option<Value> {
+        let method = frame.get("method").and_then(|method| method.as_str());
+
+        // A response to a request the runtime sent us: put the original id back.
+        if method.is_none() {
+            let id = frame.get("id").and_then(Value::as_str).unwrap_or_default();
+            if let Some(original) = self.to_runtime.remove(id) {
+                self.to_client.remove(&original.to_string());
+                let mut rewritten = frame.clone();
+                rewritten["id"] = original;
+                return Some(rewritten);
+            }
+            // A response to one of our internal requests: swallow it.
+            if self.internal_requests.remove(id).is_some() {
+                return None;
+            }
+            return Some(frame.clone());
+        }
+
+        match method {
+            Some("session/new") => Some(self.outbound_new_session(frame)),
+            _ => Some(frame.clone()),
+        }
+    }
+
+    /// Pinned mode serves one existing session, so the proxy answers
+    /// `session/new` itself instead of asking the runtime to create anything.
+    fn pinned_new_response(&mut self, frame: &Value) -> Value {
+        let pinned = self.options.session.clone().unwrap_or_default();
+        self.pinned_id = Some(pinned.clone());
+        json!({
+            "jsonrpc": "2.0",
+            "id": frame.get("id").cloned().unwrap_or(Value::Null),
+            "result": { "sessionId": pinned },
+        })
+    }
+
+    fn outbound_new_session(&mut self, frame: &Value) -> Value {
+        let mut outbound = frame.clone();
+        let Some(agent) = self.options.agent.clone() else {
+            return outbound;
+        };
+        let params = outbound
+            .as_object_mut()
+            .and_then(|object| object.get_mut("params"))
+            .and_then(Value::as_object_mut);
+        if let Some(params) = params {
+            let meta = params.entry("_meta").or_insert_with(|| json!({}));
+            if let Some(meta) = meta.as_object_mut() {
+                let rig = meta.entry("rig").or_insert_with(|| json!({}));
+                if let Some(rig) = rig.as_object_mut() {
+                    rig.insert("agent".to_string(), json!(agent));
+                }
+            }
+        }
+        outbound
+    }
+
+    /// A frame from the runtime, ready for the editor.
+    fn inbound(&mut self, mut frame: Value) -> Option<Value> {
+        let method = frame
+            .get("method")
+            .and_then(|method| method.as_str())
+            .map(str::to_string);
+        if method.is_none() {
+            return Some(frame);
+        }
+        if frame.get("id").is_none() {
+            // Notification: pass through unchanged.
+            return Some(frame);
+        }
+        let original = frame["id"].clone();
+        let original_key = original.to_string();
+        let relayed = format!("{RELAY_ID_PREFIX}{}", self.next_relay_id);
+        self.next_relay_id += 1;
+        self.to_client.insert(original_key, relayed.clone());
+        self.to_runtime.insert(relayed.clone(), original);
+        frame["id"] = Value::String(relayed);
+        Some(frame)
+    }
+
+    /// Ask the runtime for a pinned session's transcript. The editor already has
+    /// the id from the `session/new` answer, so the replay can stream now.
+    fn pinned_replay_request(&mut self, session: &str) -> Value {
+        let id = format!("{RELAY_ID_PREFIX}internal-{}", self.next_internal_id);
+        self.next_internal_id += 1;
+        self.internal_requests.insert(id.clone(), ());
+        self.pinned_replayed = true;
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/load",
+            "params": { "sessionId": session },
+        })
+    }
+
+    /// The agent the runtime handshake should advertise.
+    fn runtime_initialize(&self) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": "rig-initialize",
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+            },
+        })
+    }
+}
+
+/// Run the relay until the editor closes stdin.
+pub async fn run<R, W>(
+    endpoint: &RuntimeEndpoint,
+    options: RelayOptions<'_>,
+    input: R,
+    mut output: W,
+) -> Result<(), RigError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let pinned = options.session.map(str::to_string);
+    let mut ws = connect_ws_path(endpoint, "/v1/acp").await?;
+    let mut relay = Relay::new(options);
+    {
+        use futures_util::SinkExt;
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            relay.runtime_initialize().to_string(),
+        ))
+        .await
+        .map_err(|e| RigError::new(format!("acp: cannot reach the runtime: {e}")))?;
+    }
+
+    let mut lines = BufReader::new(input).lines();
+    loop {
+        tokio::select! {
+            line = lines.next_line() => {
+                let Some(line) = line.map_err(|e| RigError::new(format!("acp: stdin: {e}")))? else {
+                    break;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let frame: Value = match serde_json::from_str(&line) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": { "code": -32700, "message": format!("invalid JSON: {err}") },
+                        });
+                        write_frame(&mut output, &reply).await?;
+                        continue;
+                    }
+                };
+                if frame.get("method").and_then(Value::as_str) == Some("initialize") {
+                    let response = relay.initialize_response(&frame);
+                    write_frame(&mut output, &response).await?;
+                    continue;
+                }
+                // Pinned mode answers `session/new` itself, then asks the
+                // runtime for the transcript. The editor learns the id from the
+                // answer, so the replay has to come after it.
+                if frame.get("method").and_then(Value::as_str) == Some("session/new")
+                    && pinned.is_some()
+                {
+                    let response = relay.pinned_new_response(&frame);
+                    write_frame(&mut output, &response).await?;
+                    if let Some(session) = relay.pinned_id.clone() {
+                        let request = relay.pinned_replay_request(&session);
+                        send(&mut ws, &request).await?;
+                    }
+                    continue;
+                }
+                let Some(outgoing) = relay.outbound(&frame) else {
+                    continue;
+                };
+                send(&mut ws, &outgoing).await?;
+            }
+            incoming = futures_util::StreamExt::next(&mut ws) => {
+                let Some(message) = incoming else { break };
+                let message = message.map_err(|e| RigError::new(format!("acp: runtime: {e}")))?;
+                let tokio_tungstenite::tungstenite::Message::Text(text) = message else {
+                    continue;
+                };
+                let frame: Value = match serde_json::from_str(&text) {
+                    Ok(frame) => frame,
+                    Err(_) => continue,
+                };
+                // The runtime handshake answer is this proxy's business.
+                if frame.get("id").and_then(Value::as_str) == Some("rig-initialize") {
+                    if let Some(error) = frame.get("error") {
+                        let message = error
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("initialize failed");
+                        return Err(RigError::new(format!("acp: runtime: {message}")));
+                    }
+                    continue;
+                }
+                if let Some(ready) = relay.inbound(frame) {
+                    write_frame(&mut output, &ready).await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn send(ws: &mut crate::runtime::attach::Ws, frame: &Value) -> Result<(), RigError> {
+    use futures_util::SinkExt;
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        frame.to_string(),
+    ))
+    .await
+    .map_err(|e| RigError::new(format!("acp: cannot send to the runtime: {e}")))
+}
+
+async fn write_frame<W: AsyncWrite + Unpin>(output: &mut W, frame: &Value) -> Result<(), RigError> {
+    let mut line = frame.to_string();
+    line.push('\n');
+    output
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| RigError::new(format!("acp: stdout: {e}")))?;
+    output
+        .flush()
+        .await
+        .map_err(|e| RigError::new(format!("acp: stdout: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relay(session: Option<&str>) -> Relay {
+        Relay::new(RelayOptions {
+            agent: Some("deepwriter"),
+            session,
+            version: "1.2.3",
+        })
+    }
+
+    #[test]
+    fn initialize_is_answered_locally_with_v1_capabilities() {
+        let relay = relay(None);
+        let response = relay.initialize_response(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "initialize",
+            "params": { "protocolVersion": 2, "clientCapabilities": {} },
+        }));
+        assert_eq!(response["id"], json!(7));
+        assert_eq!(
+            response["result"]["agentCapabilities"]["loadSession"],
+            json!(true)
+        );
+        assert!(response["result"]["agentCapabilities"]["sessionCapabilities"]["list"].is_object());
+        assert_eq!(
+            response["result"]["agentInfo"]["name"],
+            json!("rig deepwriter")
+        );
+        // The editor asked for v2; the proxy answers v1 and says so through the
+        // capability set rather than by echoing a version it cannot serve.
+        assert_eq!(response["result"]["protocolVersion"], json!(1));
+    }
+
+    #[test]
+    fn session_new_carries_the_agent_in_meta() {
+        let mut relay = relay(None);
+        let outbound = relay
+            .outbound(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": { "cwd": "/home/dev/project", "mcpServers": [] },
+            }))
+            .expect("forwarded");
+        assert_eq!(outbound["method"], json!("session/new"));
+        assert_eq!(
+            outbound["params"]["_meta"]["rig"]["agent"],
+            json!("deepwriter")
+        );
+        assert_eq!(outbound["params"]["cwd"], json!("/home/dev/project"));
+    }
+
+    #[test]
+    fn session_new_keeps_other_rig_meta_fields() {
+        let mut relay = relay(None);
+        let outbound = relay
+            .outbound(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": {
+                    "cwd": "/home/dev/project",
+                    "mcpServers": [],
+                    "_meta": { "rig": { "workdir": { "kind": "persistent", "name": "p" } } },
+                },
+            }))
+            .expect("forwarded");
+        assert_eq!(
+            outbound["params"]["_meta"]["rig"]["agent"],
+            json!("deepwriter")
+        );
+        assert_eq!(
+            outbound["params"]["_meta"]["rig"]["workdir"]["name"],
+            json!("p")
+        );
+    }
+
+    #[test]
+    fn other_methods_and_notifications_pass_through() {
+        let mut relay = relay(None);
+        let prompt = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": { "sessionId": "s1", "prompt": [{ "type": "text", "text": "hi" }] },
+        });
+        assert_eq!(relay.outbound(&prompt), Some(prompt));
+        let notification = json!({ "jsonrpc": "2.0", "method": "session/cancel", "params": {} });
+        assert_eq!(relay.outbound(&notification), Some(notification));
+    }
+
+    #[test]
+    fn runtime_requests_get_a_new_id_and_the_response_is_translated_back() {
+        let mut relay = relay(None);
+        let from_runtime = relay
+            .inbound(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/request_permission",
+                "params": { "sessionId": "s1" },
+            }))
+            .expect("forwarded");
+        let relayed = from_runtime["id"].as_str().expect("relayed id").to_string();
+        assert_ne!(
+            relayed, "1",
+            "an editor that also used id 1 must not collide"
+        );
+
+        let back = relay
+            .outbound(&json!({
+                "jsonrpc": "2.0",
+                "id": relayed,
+                "result": { "outcome": { "outcome": "selected", "optionId": "allow" } },
+            }))
+            .expect("forwarded");
+        assert_eq!(
+            back["id"],
+            json!(1),
+            "the runtime gets its own id type back"
+        );
+    }
+
+    #[test]
+    fn notifications_from_the_runtime_are_untouched() {
+        let mut relay = relay(None);
+        let update = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "s1", "update": { "sessionUpdate": "agent_message_chunk" } },
+        });
+        assert_eq!(relay.inbound(update.clone()), Some(update));
+    }
+
+    #[test]
+    fn a_pinned_session_new_is_answered_without_creating_one() {
+        let mut relay = relay(Some("review-mr-42"));
+        let response = relay.pinned_new_response(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/new",
+            "params": { "cwd": "/home/dev/project", "mcpServers": [] },
+        }));
+        assert_eq!(response["id"], json!(5));
+        assert_eq!(response["result"]["sessionId"], json!("review-mr-42"));
+        assert_eq!(response.get("method"), None);
+        assert_eq!(relay.pinned_id.as_deref(), Some("review-mr-42"));
+    }
+
+    /// Drive the relay against a stub runtime over a real WebSocket and an
+    /// in-memory stdio pair: the full editor path minus the editor.
+    #[test]
+    fn relays_an_editor_session_through_the_runtime() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(stub_runtime(listener));
+
+            let endpoint = RuntimeEndpoint {
+                base_url: format!("http://{address}"),
+                token: "t".to_string(),
+                insecure_tls: false,
+            };
+            let (client_write, relay_input) = tokio::io::duplex(64 * 1024);
+            let (relay_output, client_read) = tokio::io::duplex(64 * 1024);
+            let options = RelayOptions {
+                agent: Some("deepwriter"),
+                session: None,
+                version: "9.9.9",
+            };
+            let relay = tokio::spawn(async move {
+                let _ = run(&endpoint, options, relay_input, relay_output).await;
+            });
+
+            let mut output = BufReader::new(client_read).lines();
+            let mut input = client_write;
+
+            // initialize is answered by the proxy, not the runtime.
+            let reply = exchange(
+                &mut input,
+                &mut output,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": 2, "clientCapabilities": {} },
+                }),
+            )
+            .await;
+            assert_eq!(reply["result"]["protocolVersion"], json!(1));
+            assert_eq!(
+                reply["result"]["agentInfo"]["name"],
+                json!("rig deepwriter")
+            );
+
+            // session/new reaches the runtime with the agent attached.
+            let reply = exchange(
+                &mut input,
+                &mut output,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "session/new",
+                    "params": { "cwd": "/home/dev/project", "mcpServers": [] },
+                }),
+            )
+            .await;
+            assert_eq!(reply["result"]["sessionId"], json!("s1"));
+
+            // A prompt streams updates, asks for permission, and settles. The
+            // answer is the last of those frames, not the first.
+            send_frame(
+                &mut input,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "session/prompt",
+                    "params": {
+                        "sessionId": "s1",
+                        "prompt": [{ "type": "text", "text": "hello" }],
+                    },
+                }),
+            )
+            .await;
+            let mut saw_update = false;
+            let mut saw_permission = false;
+            let mut settled = false;
+            for _ in 0..6 {
+                let value = read_frame(&mut output).await;
+                if value.get("method").is_none() {
+                    assert_eq!(value["id"], json!(3), "{value}");
+                    assert_eq!(value["result"]["stopReason"], json!("end_turn"));
+                    settled = true;
+                    break;
+                }
+                match value["method"].as_str() {
+                    Some("session/update") => {
+                        assert_eq!(
+                            value["params"]["update"]["sessionUpdate"],
+                            json!("agent_message_chunk")
+                        );
+                        saw_update = true;
+                    }
+                    Some("session/request_permission") => {
+                        let relayed = value["id"].as_str().expect("relayed id").to_string();
+                        assert_ne!(relayed, "1");
+                        send_frame(
+                            &mut input,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": relayed,
+                                "result": {
+                                    "outcome": { "outcome": "selected", "optionId": "allow" }
+                                },
+                            }),
+                        )
+                        .await;
+                        saw_permission = true;
+                    }
+                    other => panic!("unexpected frame: {other:?} {value}"),
+                }
+            }
+            assert!(saw_update, "the transcript streamed");
+            assert!(saw_permission, "the permission request was relayed");
+            assert!(settled, "the turn settled");
+
+            drop(input);
+            let _ = relay.await;
+            server.abort();
+        });
+    }
+
+    type ClientInput = tokio::io::DuplexStream;
+    type ClientOutput = tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>;
+
+    async fn send_frame(input: &mut ClientInput, frame: Value) {
+        use tokio::io::AsyncWriteExt;
+        input
+            .write_all(format!("{frame}\n").as_bytes())
+            .await
+            .unwrap();
+        input.flush().await.unwrap();
+    }
+
+    async fn read_frame(output: &mut ClientOutput) -> Value {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), output.next_line())
+            .await
+            .expect("frame in time")
+            .expect("line")
+            .expect("utf8");
+        serde_json::from_str(&line).expect("json")
+    }
+
+    /// Write one frame and read one back.
+    async fn exchange(input: &mut ClientInput, output: &mut ClientOutput, frame: Value) -> Value {
+        send_frame(input, frame).await;
+        read_frame(output).await
+    }
+
+    /// A stub runtime that speaks just enough ACP for the relay test.
+    async fn stub_runtime(listener: tokio::net::TcpListener) {
+        use axum::{
+            extract::ws::{Message as AxumMessage, WebSocketUpgrade},
+            routing::get,
+            Router,
+        };
+        let app = Router::new().route(
+            "/v1/acp",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket| async move {
+                    loop {
+                        let Some(Ok(message)) = socket.recv().await else { return };
+                        let AxumMessage::Text(text) = message else { continue };
+                        let frame: Value = serde_json::from_str(&text).expect("json");
+                        let id = frame["id"].clone();
+                        match frame["method"].as_str() {
+                            Some("initialize") => {
+                                socket
+                                    .send(AxumMessage::Text(
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "protocolVersion": 1, "agentCapabilities": {} },
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                            }
+                            Some("session/new") => {
+                                assert_eq!(
+                                    frame["params"]["_meta"]["rig"]["agent"],
+                                    json!("deepwriter")
+                                );
+                                assert_eq!(frame["params"]["cwd"], json!("/home/dev/project"));
+                                socket
+                                    .send(AxumMessage::Text(
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "sessionId": "s1" },
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                            }
+                            Some("session/prompt") => {
+                                socket
+                                    .send(AxumMessage::Text(
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "method": "session/update",
+                                            "params": {
+                                                "sessionId": "s1",
+                                                "update": {
+                                                    "sessionUpdate": "agent_message_chunk",
+                                                    "content": { "type": "text", "text": "hi" },
+                                                },
+                                            },
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                socket
+                                    .send(AxumMessage::Text(
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": 1,
+                                            "method": "session/request_permission",
+                                            "params": { "sessionId": "s1", "options": [] },
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                                // The answer comes back with the runtime's own id.
+                                loop {
+                                    let Some(Ok(AxumMessage::Text(reply))) = socket.recv().await
+                                    else {
+                                        return;
+                                    };
+                                    let reply: Value = serde_json::from_str(&reply).expect("json");
+                                    if reply.get("method").is_none() {
+                                        assert_eq!(reply["id"], json!(1), "{reply}");
+                                        assert_eq!(
+                                            reply["result"]["outcome"]["optionId"],
+                                            json!("allow")
+                                        );
+                                        break;
+                                    }
+                                }
+                                socket
+                                    .send(AxumMessage::Text(
+                                        json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": { "stopReason": "end_turn" },
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    ))
+                                    .await
+                                    .unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+            }),
+        );
+        axum::serve(listener, app).await.unwrap();
+    }
+
+    #[test]
+    fn the_pinned_replay_is_an_internal_request_whose_answer_is_swallowed() {
+        let mut relay = relay(Some("review-mr-42"));
+        let request = relay.pinned_replay_request("review-mr-42");
+        assert_eq!(request["method"], json!("session/load"));
+        let id = request["id"].as_str().expect("id").to_string();
+        assert!(relay.internal_requests.contains_key(&id));
+        assert!(
+            relay
+                .outbound(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+                .is_none(),
+            "the editor never asked for this"
+        );
+    }
+}

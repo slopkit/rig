@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod add;
 pub mod attach;
 pub mod build;
