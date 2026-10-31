@@ -189,25 +189,40 @@ pub(crate) async fn connect_ws_path(
     let (ws, _response) =
         tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
             .await
-            .map_err(|e| RigError::new(connect_error_message(&e.to_string())))?;
+            .map_err(|e| RigError::new(connect_error_message(&e.to_string(), endpoint)))?;
     Ok(ws)
 }
 
 /// A TLS failure on a remote runtime is almost always a certificate the CLI does
 /// not trust, so name the knob instead of leaving the user with the rustls text.
-pub(crate) fn connect_error_message(detail: &str) -> String {
+pub(crate) fn connect_error_message(detail: &str, endpoint: &RuntimeEndpoint) -> String {
     let lowered = detail.to_ascii_lowercase();
     let untrusted = lowered.contains("certificate")
         || lowered.contains("unknownissuer")
         || lowered.contains("invalid peer certificate");
     if untrusted {
-        format!(
+        return format!(
             "websocket error: {detail} (a self-signed runtime certificate needs \
              RIG_RUNTIME_INSECURE_TLS=1)"
-        )
-    } else {
-        format!("websocket error: {detail}")
+        );
     }
+    // A 401 says nothing about which token was sent, so say it here: the length
+    // alone separates "no token" from "a token the runtime does not accept", and
+    // an old build that sent the token only in the query string looks identical.
+    if lowered.contains("401") || lowered.contains("unauthorized") {
+        let source = match std::env::var("RIG_RUNTIME_URL").ok() {
+            Some(url) if url == endpoint.base_url => "RIG_RUNTIME_URL",
+            _ => "the saved runtime",
+        };
+        return format!(
+            "websocket error: {detail} ({} rejected the token: {} characters from {source}; \
+             the token must be accepted by that runtime and sent as a header, which needs a \
+             build from 0.4.171 or later — check `rig version`)",
+            endpoint.base_url,
+            endpoint.token.chars().count(),
+        );
+    }
+    format!("websocket error: {detail}")
 }
 
 /// WebSocket URL for a runtime path, with the endpoint token in the query
@@ -450,11 +465,43 @@ mod tests {
         );
     }
 
+    fn endpoint(base_url: &str) -> RuntimeEndpoint {
+        RuntimeEndpoint {
+            base_url: base_url.to_string(),
+            token: "abc123".to_string(),
+            insecure_tls: false,
+        }
+    }
+
+    #[test]
+    fn a_401_names_the_endpoint_and_the_token_length() {
+        let message = connect_error_message(
+            "HTTP error: 401 Unauthorized",
+            &endpoint("https://rig-runtime.slopkit.dev"),
+        );
+        assert!(
+            message.contains("https://rig-runtime.slopkit.dev"),
+            "{message}"
+        );
+        assert!(message.contains("6 characters"), "{message}");
+        assert!(message.contains("rig version"), "{message}");
+        assert!(
+            !message.contains("abc123"),
+            "the token itself must not leak"
+        );
+    }
+
     #[test]
     fn a_certificate_failure_names_the_knob() {
-        let message = connect_error_message("Tls(\"invalid peer certificate: UnknownIssuer\")");
+        let message = connect_error_message(
+            "Tls(\"invalid peer certificate: UnknownIssuer\")",
+            &endpoint("https://r.example"),
+        );
         assert!(message.contains("RIG_RUNTIME_INSECURE_TLS"), "{message}");
-        let plain = connect_error_message("Connection refused (os error 111)");
+        let plain = connect_error_message(
+            "Connection refused (os error 111)",
+            &endpoint("https://r.example"),
+        );
         assert!(!plain.contains("RIG_RUNTIME_INSECURE_TLS"), "{plain}");
     }
 }
