@@ -281,6 +281,37 @@ The runtime side of the sync target stays at `$RIG_DATA_DIR/sessions/<id>/workdi
 bind, not from the host layout, so the client path never has to exist on the
 runtime host.
 
+## Client auth: one WebSocket opener, token in a header
+
+`rig acp` opens `/v1/acp` through the same WebSocket opener as attach, shell, and
+exec (`connect_ws_path` in `rig-cli/src/runtime/attach.rs`), which sends
+`Authorization: Bearer <token>` on every upgrade.
+
+The admin token is header-only. `acp_auth` reads it through `authorized_admin`, so
+it lands in `websocket_error` unless the upgrade carries the header or the
+`rig-runtime-token` cookie. Its query fallback (`?access_token=` / `?token=`) is
+session-token only. `ws_scope` maps that on `/v1/acp`, and `ws_authorized` validates
+it only for attach, shell, logs, and exec. So an admin token in the query string of
+a `/v1/acp` upgrade gets 401. That is what `rig acp` did against a real runtime, and
+a stub that ignored auth hid it. The relay test's stub now asserts the `Bearer`
+header, so a query-only client fails the test.
+
+`authenticated_ws_url` still appends the query token. Attach, shell, and exec
+depend on it: their handlers accept `?access_token=` with the admin token.
+
+### A 401 names the endpoint and the token length
+
+A bare `websocket error: HTTP error: 401 Unauthorized` cannot separate three
+causes: no token, a token this runtime rejects, and an older build that sent the
+token only in the query string. `connect_error_message` takes the
+`RuntimeEndpoint` and, when the failure text says `401` or `unauthorized`, appends
+the endpoint base URL, the token length in characters, and where the token came
+from — `RIG_RUNTIME_URL` when that variable set the endpoint, otherwise the saved
+runtime. The token value never appears. The hint names the header requirement and
+the minimum build (`0.4.171`), and points at `rig version`. A TLS failure keeps
+its own `RIG_RUNTIME_INSECURE_TLS` message and every other failure stays
+unadorned.
+
 ## Not in scope
 
 - **Editor MCP servers.** Forwarding them requires making rig's own MCP reach a
@@ -338,6 +369,9 @@ set-version job.
   rejection, and the chat composer attaching a file.
 - **Sync shim.** The shim's argv parsing and stdio contract, and a real sync against
   the e2e runtime when the autobahn binary is available.
+- **401 message.** `a_401_names_the_endpoint_and_the_token_length` asserts the base
+  URL, the character count, the `rig version` pointer, and that the token value is
+  absent. The certificate and connection-refused tests assert they stay unchanged.
 
 ## Open gaps
 
