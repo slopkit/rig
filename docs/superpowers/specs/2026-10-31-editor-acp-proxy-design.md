@@ -206,13 +206,18 @@ administrative authority.
 
 ### Handing a session back
 
-The runtime web UI's session page carries a "Connect an editor" block. It mints
-the ticket when the button is pressed, not when the page renders, so no credential
-lands in a cached response, and it shows both the `rig://acp?…` link and the
-`rig acp --runtime … --agent … --session <name>` command for pinned mode.
+Two pages in the runtime web UI carry a "Connect an editor" block: the session page
+and the agent card at `GET /agents/<name>`. Both mint the ticket when the button is
+pressed, not when the page renders, so no credential lands in a cached response,
+and both show the `rig://acp?…` link; the session page also shows the pinned
+`rig acp --runtime … --agent … --session <name>` command. The card page lists what
+the agent declares (image, tag, description, secret names, pulled or not), which is
+the information someone needs before connecting to it.
 
-An agent card page lives on the website, not in this repo, so its equivalent button
-is a change there. The endpoints it needs are the ones this repo adds.
+The agent card reads the same data the start form does, so a catalog-only agent
+gets a page too. The session page's "Attach a file" control uploads through the
+same endpoint and copies the guest path; a paperclip inside the chat composer would
+have to live in the `@slopkit/chat` element, which is a different repository.
 
 `rig acp --link 'rig://acp?runtime=…&agent=…&ticket=…'` redeems the ticket, writes
 the runtime into the book with the scoped token, and configures the editor: Zed's

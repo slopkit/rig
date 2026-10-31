@@ -63,6 +63,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/", get(summary))
         .route("/sessions", post(create_from_form))
         .route("/sessions/{name}", get(detail))
+        .route("/agents/{name}", get(agent_page))
         .route("/sessions/{name}/prompt", post(prompt))
         .route("/sessions/{name}/stop", post(stop))
         .route("/settings/token", post(set_token))
@@ -218,6 +219,172 @@ async fn detail(
         )
             .into_response(),
     }
+}
+
+/// `GET /agents/{name}` — an agent's card, with what it declares and how to reach
+/// it from an editor.
+///
+/// The card data is the same set the start form uses: pulled images, plus what
+/// the configured repositories publish. An agent that is only in a catalog still
+/// gets a page, because pulling it is one `rig pull` away.
+async fn agent_page(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let catalog_agents = state
+        .catalog
+        .refresh_async(state.repositories.as_slice(), |repo, err| {
+            runtime_log(format!("catalog fetch failed for {repo}: {}", err.message));
+        })
+        .await;
+    let agents = list_start_agent_options(&state.data_dir, &catalog_agents);
+    let found = agents.into_iter().find(|agent| {
+        agent.name == name || agent.image == name || agent.image.starts_with(&format!("{name}@"))
+    });
+    match found {
+        Some(agent) => {
+            Html(render_agent_page(&agent, token_state(&state, &headers))).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Html(render_error_page(
+                "Agent not found",
+                &format!("No agent named \"{name}\" is pulled or published."),
+                token_state(&state, &headers),
+            )),
+        )
+            .into_response(),
+    }
+}
+
+/// "Attach a file" on a session page: upload into `$HOME/uploads/` and hand back
+/// the guest path.
+///
+/// The chat composer belongs to the `@slopkit/chat` element, so this is the
+/// page-level control over the same endpoint: upload, copy the path, paste it.
+/// The file never lands in the workdir, so it cannot become part of a commit.
+fn attach_block(session_id: &str) -> String {
+    format!(
+        r##"<details class="connect-editor" id="attach-file">
+    <summary>Attach a file</summary>
+    <div class="connect-editor-body">
+      <p>Uploads into the session and gives you the path to paste into the chat. Uploads stay out of the workdir, so they cannot end up in a commit.</p>
+      <input type="file" id="attach-file-input" />
+      <pre id="attach-file-output" hidden></pre>
+    </div>
+  </details>
+  <script>
+    (() => {{
+      const sessionId = {session_id};
+      const input = document.getElementById("attach-file-input");
+      const output = document.getElementById("attach-file-output");
+      if (!input || !output) return;
+      input.addEventListener("change", async () => {{
+        const file = input.files && input.files[0];
+        if (!file) return;
+        const relative = "attachments/" + Date.now() + "-" + file.name;
+        try {{
+          const response = await fetch(
+            "/v1/sessions/" + encodeURIComponent(sessionId) + "/files?path=" + encodeURIComponent(relative),
+            {{ method: "POST", credentials: "same-origin", body: file }}
+          );
+          const body = await response.json().catch(() => ({{}}));
+          if (!response.ok) throw new Error(body.error || response.status + " " + response.statusText);
+          output.textContent = "Uploaded. Paste this into the chat:\n" + body.path;
+          output.hidden = false;
+          try {{ await navigator.clipboard.writeText(body.path); }} catch {{}}
+        }} catch (error) {{
+          output.textContent = String(error);
+          output.hidden = false;
+        }} finally {{
+          input.value = "";
+        }}
+      }});
+    }})();
+  </script>"##,
+        session_id = script_literal(session_id),
+    )
+}
+
+/// The agent card page: identity, what it declares, and the editor block.
+fn render_agent_page(agent: &StartAgentOption, token_state: &str) -> String {
+    let valid = token_state == "valid";
+    let secrets = if agent.secrets.is_empty() {
+        String::new()
+    } else {
+        let rows: String = agent
+            .secrets
+            .iter()
+            .map(|secret| {
+                format!(
+                    "<li><code>{}</code>{}</li>",
+                    esc(&secret.name),
+                    if secret.required { " (required)" } else { "" }
+                )
+            })
+            .collect();
+        format!(
+            r#"<section class="agent-card-section"><h2>Secrets</h2><ul class="agent-card-list">{rows}</ul>
+      <p class="agent-card-note">Declared by this agent's layers. The runtime resolves them from its own environment when a session starts.</p></section>"#
+        )
+    };
+    let pull_note = if agent.pulled {
+        String::new()
+    } else {
+        "<p class=\"agent-card-note\">Not pulled yet. <code>rig pull</code> this image, or start it once, before connecting.</p>".to_string()
+    };
+    let body = format!(
+        r##"<main class="agent-card">
+    <header class="agent-card-head">
+      <img class="avatar avatar-lg" src="{avatar}" data-avatar-fallback="{fallback}" alt="" />
+      <div>
+        <h1>{name}</h1>
+        <span class="chip">{tag}</span>
+      </div>
+    </header>
+    <p class="agent-card-desc">{description}</p>
+    <p class="agent-card-note"><code>{image}</code></p>
+    {pull_note}
+    {connect}
+    {secrets}
+    <p class="agent-card-note"><a href="/">Back to sessions</a></p>
+  </main>"##,
+        avatar = esc(&agent.avatar_src),
+        fallback = esc(&agent.avatar_src),
+        name = esc(&agent.name),
+        tag = esc(&agent.tag),
+        description = esc(&agent.description),
+        image = esc(&agent.image),
+        pull_note = pull_note,
+        connect = if valid {
+            connect_editor_block(&agent.image, None)
+        } else {
+            "<p class=\"agent-card-note\">Set an API token in Settings to mint a connect ticket.</p>"
+                .to_string()
+        },
+        secrets = secrets,
+    );
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+  {head}
+</head>
+<body class="agent-page">
+  {navbar}
+  {body}
+  {settings}
+  {scripts}
+</body>
+</html>
+"##,
+        head = document_head(&format!("{} — SlopKit Rig", agent.name), DETAIL_CSS),
+        navbar = site_navbar("sessions", ""),
+        body = body,
+        settings = settings_panel(token_state),
+        scripts = page_scripts(""),
+    )
 }
 
 fn form_params(body: &str) -> HashMap<String, String> {
@@ -1118,12 +1285,22 @@ fn agent_hint(agent: &StartAgentOption) -> String {
     }
 }
 
-/// The "connect an editor" block on a session page.
+/// The "connect an editor" block, on a session page or an agent card.
+/// A string as a JavaScript literal that cannot end the enclosing script block.
+fn script_literal(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('<', "\\u003c")
+}
+
+/// The "connect an editor" block, on a session page or an agent card.
 ///
 /// The page cannot mint a ticket at render time: that would put a credential in
 /// every cached response. It mints one on click, with the cookie the page already
-/// has, and shows the command and the `rig://` link that follow from it.
-fn connect_editor_block(name: &str, agent: &str) -> String {
+/// has, and shows the command and the `rig://` link that follow from it. With a
+/// session it also offers the pinned command, which is how the runtime hands one
+/// existing session back to an editor.
+fn connect_editor_block(agent: &str, session: Option<&str>) -> String {
     format!(
         r##"<details class="connect-editor" id="connect-editor">
     <summary>Connect an editor</summary>
@@ -1131,13 +1308,14 @@ fn connect_editor_block(name: &str, agent: &str) -> String {
       <p>Run this in a terminal, or open the link. Both set the runtime and add the agent to your editor.</p>
       <button type="button" class="link-btn" id="connect-editor-mint">Show command</button>
       <pre id="connect-editor-output" hidden></pre>
-      <p class="connect-editor-note">Then start a thread in the editor and pick the entry rig added. This session stays here for <code>rig acp --session</code>.</p>
+      <p class="connect-editor-note">Then start a thread in the editor and pick the entry rig added. A pinned session stays here for <code>rig acp --session</code>.</p>
+      {card}
     </div>
   </details>
   <script>
     (() => {{
       const agent = {agent};
-      const session = {name};
+      const session = {session};
       const button = document.getElementById("connect-editor-mint");
       const output = document.getElementById("connect-editor-output");
       if (!button || !output) return;
@@ -1150,9 +1328,12 @@ fn connect_editor_block(name: &str, agent: &str) -> String {
           const runtime = location.origin;
           const params = new URLSearchParams({{ runtime, agent, ticket }});
           const link = "rig://acp?" + params.toString();
-          const command = "rig acp --link '" + link + "'";
-          const pinned = "rig acp --runtime " + runtime + " --agent " + agent + " --session " + session;
-          output.textContent = command + "\n\n" + pinned;
+          const lines = ["rig acp --link '" + link + "'"];
+          if (session) {{
+            lines.push("");
+            lines.push("rig acp --runtime " + runtime + " --agent " + agent + " --session " + session);
+          }}
+          output.textContent = lines.join("\n");
           output.hidden = false;
         }} catch (error) {{
           output.textContent = String(error);
@@ -1163,14 +1344,15 @@ fn connect_editor_block(name: &str, agent: &str) -> String {
       }});
     }})();
   </script>"##,
-        // `<` must not appear verbatim inside a script block: a session name
-        // that carries `</script>` would end it.
-        agent = serde_json::to_string(agent)
-            .unwrap_or_else(|_| "\"\"".to_string())
-            .replace('<', "\\u003c"),
-        name = serde_json::to_string(name)
-            .unwrap_or_else(|_| "\"\"".to_string())
-            .replace('<', "\\u003c"),
+        agent = script_literal(agent),
+        session = script_literal(session.unwrap_or_default()),
+        card = match session {
+            Some(_) => format!(
+                r#"<p class="connect-editor-note"><a href="/agents/{}">Agent card</a>: image, secrets, and a connect command without a session.</p>"#,
+                rig_core::core::url::encode_path_segment(agent)
+            ),
+            None => String::new(),
+        },
     )
 }
 
@@ -1285,6 +1467,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
   {failure}
   {auth_banner}
   {connect_editor}
+  {attach_file}
   <div class="process-toolbar" id="process-toolbar" role="group" aria-label="Process categories">
     {categories}
   </div>
@@ -1316,7 +1499,12 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         failure = failure,
         auth_banner = auth_banner,
         connect_editor = if valid {
-            connect_editor_block(&view.name, &view.agent)
+            connect_editor_block(&view.agent, Some(&view.name))
+        } else {
+            String::new()
+        },
+        attach_file = if valid {
+            attach_block(&view.id)
         } else {
             String::new()
         },
@@ -1533,6 +1721,16 @@ a:hover { text-decoration: underline; }
 const DETAIL_CSS: &str = r##"
 html { height: 100%; min-height: 0; }
 body.session-page { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; background: var(--page-bg); }
+.agent-page { background: var(--page-bg); }
+.agent-card { max-width: 46rem; margin: 2rem auto; padding: 0 1rem; display: flex; flex-direction: column; gap: 0.75rem; }
+.agent-card-head { display: flex; align-items: center; gap: 0.75rem; }
+.agent-card-head h1 { margin: 0; font-size: 1.5rem; }
+.agent-card-desc { margin: 0; color: var(--text); }
+.agent-card-note { margin: 0; color: var(--text-muted); font-size: 0.9rem; }
+.agent-card-list { margin: 0; padding-left: 1.1rem; color: var(--text-muted); }
+.agent-card-section h2 { margin: 0 0 0.3rem; font-size: 1rem; }
+.agent-card .connect-editor { margin: 0; }
+.attach-file input[type="file"] { font: inherit; color: var(--text); }
 .connect-editor { margin: 0.45rem 1rem; border: 1px solid var(--surface-border); border-radius: 0.65rem; padding: 0.5rem 0.75rem; background: var(--surface); }
 .connect-editor summary { cursor: pointer; font-weight: 600; }
 .connect-editor-body { display: flex; flex-direction: column; gap: 0.5rem; padding-top: 0.5rem; }
@@ -2589,6 +2787,53 @@ GITLAB_HOST=gitlab.techtailors.net\n",
 
         let page = render_detail_page(&view, "missing");
         assert!(!page.contains("Connect an editor"));
+    }
+
+    #[test]
+    fn the_agent_card_offers_a_connect_command() {
+        let agent = start_agent_fixture("deepwriter", "latest", true);
+        let page = render_agent_page(&agent, "valid");
+        assert!(page.contains("<h1>deepwriter</h1>"));
+        assert!(page.contains("Connect an editor"));
+        assert!(page.contains("rig://acp?"));
+        assert!(page.contains("deepwriter@latest") || page.contains(&agent.image));
+        // No session on this page, so the pinned command is not offered.
+        assert!(page.contains("const session = \"\";"));
+        // The ticket is minted on click, never rendered.
+        assert!(!page.contains("&ticket="));
+    }
+
+    #[test]
+    fn an_agent_card_without_a_token_does_not_offer_connect() {
+        let agent = start_agent_fixture("deepwriter", "latest", true);
+        let page = render_agent_page(&agent, "missing");
+        assert!(!page.contains("Connect an editor"));
+        assert!(page.contains("Set an API token"));
+    }
+
+    #[test]
+    fn an_unpulled_agent_says_so() {
+        let agent = start_agent_fixture("ghost", "latest", false);
+        let page = render_agent_page(&agent, "valid");
+        assert!(page.contains("Not pulled yet"));
+    }
+
+    #[test]
+    fn the_session_page_offers_an_attachment_upload() {
+        let view = session_detail_fixture();
+        let page = render_detail_page(&view, "valid");
+        assert!(page.contains("Attach a file"));
+        assert!(page.contains("/files?path="));
+        assert!(page.contains("attachments/"));
+        assert!(page.contains("const sessionId = \""));
+        assert!(!render_detail_page(&view, "missing").contains("Attach a file"));
+    }
+
+    #[test]
+    fn an_attachment_block_cannot_end_its_script() {
+        let block = attach_block("s1</script><script>alert(1)</script>");
+        assert!(!block.contains("</script><script>alert(1)"), "{block}");
+        assert!(block.contains("\\u003c/script>"));
     }
 
     #[test]

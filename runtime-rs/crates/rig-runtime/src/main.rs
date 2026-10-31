@@ -1664,6 +1664,20 @@ mod tests {
 
     /// A session created for an editor lists and previews its workdir at the
     /// client path, which is where the editor will open the file.
+    /// An unknown agent gets the runtime's own error page, not a bare body.
+    #[tokio::test]
+    async fn an_unknown_agent_renders_an_error_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call_raw(state, get("/agents/ghost", None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            body.contains("Agent not found"),
+            "{}",
+            &body[..body.len().min(200)]
+        );
+    }
+
     #[tokio::test]
     async fn files_route_follows_the_guest_workdir() {
         if !git_available() {
