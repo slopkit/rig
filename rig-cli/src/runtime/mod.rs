@@ -5,6 +5,7 @@ pub mod certs;
 pub mod client;
 pub mod connect;
 pub mod endpoint;
+pub mod exec;
 pub mod pick;
 pub mod session;
 pub mod supervisor;

@@ -152,8 +152,55 @@ fn secure_connector() -> Result<tokio_tungstenite::Connector, RigError> {
     Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
 }
 
-type Ws =
+pub(crate) type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Open an authenticated WebSocket to a runtime path, with the endpoint's TLS
+/// trust. Shared by attach, shell, and exec.
+pub(crate) async fn connect_ws_path(
+    endpoint: &RuntimeEndpoint,
+    path: &str,
+) -> Result<Ws, RigError> {
+    let url = authenticated_ws_url(endpoint, path);
+    let request = url
+        .into_client_request()
+        .map_err(|e| RigError::new(format!("invalid websocket URL: {e}")))?;
+    let connector = Some(if endpoint.insecure_tls {
+        insecure_connector()
+    } else {
+        secure_connector()?
+    });
+    let (ws, _response) =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
+            .await
+            .map_err(|e| RigError::new(format!("websocket error: {e}")))?;
+    Ok(ws)
+}
+
+/// WebSocket URL for a runtime path, with the endpoint token in the query
+/// (browsers and tungstenite cannot always set headers on an upgrade).
+pub(crate) fn authenticated_ws_url(endpoint: &RuntimeEndpoint, path: &str) -> String {
+    let base = if let Some(rest) = endpoint.base_url.strip_prefix("https") {
+        format!("wss{rest}")
+    } else if let Some(rest) = endpoint.base_url.strip_prefix("http") {
+        format!("ws{rest}")
+    } else {
+        endpoint.base_url.clone()
+    };
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("access_token", &endpoint.token);
+    format!(
+        "{}{}?{}",
+        base.trim_end_matches('/'),
+        path,
+        serializer.finish()
+    )
+}
 
 async fn connect(
     endpoint: &RuntimeEndpoint,

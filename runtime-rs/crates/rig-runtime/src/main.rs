@@ -297,7 +297,8 @@ fn router(state: AppState) -> Router {
             Router::new()
                 .route("/sessions/{id}/logs/ws", get(ws::logs_ws))
                 .route("/sessions/{id}/attach/ws", get(ws::attach_ws))
-                .route("/sessions/{id}/shell/ws", get(ws::shell_ws)),
+                .route("/sessions/{id}/shell/ws", get(ws::shell_ws))
+                .route("/sessions/{id}/exec/ws", get(ws::exec_ws)),
         );
 
     let web = web::routes(state.clone());
