@@ -638,6 +638,9 @@
           roots-behavior = pkgs.runCommand "rig-roots-behavior" { root = rootAgent; } ''
             test -x "$root/bin/bash"
             test -x "$root/bin/env"
+            # FHS scripts use /usr/bin/env; the root mirrors /bin there.
+            test -x "$root/usr/bin/env"
+            test "$(readlink -f "$root/usr/bin/env")" = "$(readlink -f "$root/bin/env")"
             touch "$out"
           '';
           file-conflicts = pkgs.runCommand "rig-file-conflicts"
