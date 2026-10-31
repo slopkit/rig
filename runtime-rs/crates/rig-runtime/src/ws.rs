@@ -43,12 +43,12 @@ pub(crate) fn ws_authorized(
     headers: &HeaderMap,
     query: &HashMap<String, String>,
 ) -> bool {
-    if let Some(token) = query_token(query) {
-        if crate::constant_time_eq(&state.token, token) {
-            return true;
+    if let Some(presented) = query_token(query) {
+        if let Some(token) = state.tokens.validate(presented) {
+            return token.is_administrative();
         }
     }
-    crate::authorized(&state.token, headers)
+    crate::authorized_admin(state, headers)
 }
 
 fn resize_frame(bytes: &[u8]) -> Option<(u16, u16)> {

@@ -20,6 +20,7 @@ use rig_runtime_core::{
     sessions::SessionRegistry,
     version::{RUNTIME_VERSION, SERVICE},
 };
+use rig_runtime_core::tokens::{scope, Token, TokenSpec, TokenStore};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -32,7 +33,8 @@ mod ws;
 pub(crate) struct AppState {
     pub(crate) token: Arc<String>,
     pub(crate) registry: Arc<SessionRegistry>,
-    pub(crate) session_tokens: Arc<rig_runtime_core::web::SessionTokenStore>,
+    /// Every credential the runtime issues, plus the administrative token.
+    pub(crate) tokens: Arc<TokenStore>,
     /// One shared, short-TTL catalog cache: the Start session form lists what
     /// the configured repositories publish without fetching per page load.
     pub(crate) catalog: Arc<rig_core::registry::catalog::CatalogCache>,
@@ -108,7 +110,10 @@ async fn main() {
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
-        session_tokens: Arc::new(rig_runtime_core::web::SessionTokenStore::default()),
+        tokens: Arc::new(TokenStore::new(
+            config.token.clone(),
+            TokenStore::DEFAULT_SESSION_TTL_MS,
+        )),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         repositories: Arc::new(load_user_repositories()),
         default_agent: std::env::var("RIG_DEFAULT_AGENT").ok(),
@@ -119,7 +124,7 @@ async fn main() {
         gc_permits: gc_permits.clone(),
     };
     let reaper = state.registry.clone();
-    let reaper_tokens = state.session_tokens.clone();
+    let reaper_tokens = state.tokens.clone();
     let tick = config.lifecycle_tick_ms;
     let gc_grace_ms = state.gc_grace_ms;
     let recycle_retention_ms = state.recycle_retention_ms;
@@ -299,7 +304,7 @@ fn router(state: AppState) -> Router {
     let acp = acp_transport::acp_router(
         state.registry.clone(),
         state.default_agent.clone(),
-        state.session_tokens.clone(),
+        state.tokens.clone(),
     )
     .layer(middleware::from_fn_with_state(
         state.clone(),
@@ -347,42 +352,52 @@ async fn require_bearer(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if authorized(&state.token, request.headers()) {
+    if authorized_admin(&state, request.headers()) {
         next.run(request).await
     } else {
         (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response()
     }
 }
 
-pub(crate) fn authorized(token: &str, headers: &HeaderMap) -> bool {
+/// The secret presented on this request: `Authorization: Bearer` or the token
+/// cookie. Resolving it is [`authenticate`]'s job, not this function's.
+fn presented_credential(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
         if let Some(bearer) = value.strip_prefix("Bearer ") {
-            if constant_time_eq(token, bearer.trim()) {
-                return true;
-            }
+            return Some(bearer.trim().to_string());
         }
     }
-    if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        for part in cookie.split(';') {
-            if let Some(value) = part.trim().strip_prefix("rig-runtime-token=") {
-                if constant_time_eq(token, value) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
+    rig_runtime_core::web::read_cookie(Some(cookie), rig_runtime_core::web::TOKEN_COOKIE)
 }
 
-pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
+/// Read a `access_token`/`token` value out of a query string.
+pub(crate) fn query_credential(query: &str) -> Option<&str> {
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "access_token" || key == "token" {
+            return Some(value);
+        }
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    None
+}
+
+/// Resolve the credential on this request through the one token store. Every
+/// route authorizes by asking this for a [`Token`] and then checking scopes, so
+/// there is no second place where a secret is compared.
+pub(crate) fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Token> {
+    state.tokens.validate(&presented_credential(headers)?)
+}
+
+/// The administrative credential, and only it. A session-bound token never
+/// satisfies this, whatever scopes it was minted with.
+pub(crate) fn authorized_admin(state: &AppState, headers: &HeaderMap) -> bool {
+    authenticate(state, headers).is_some_and(|token| token.is_administrative())
 }
 
 #[derive(Deserialize)]
@@ -625,28 +640,6 @@ fn session_fs(state: &AppState, id: &str) -> Option<rig_runtime_core::session_fs
         .and_then(|session| session.fs)
 }
 
-/// Bearer token from the `Authorization` header or the `access_token`/`token`
-/// query fallback. Returns the raw value; validation happens at the call site.
-fn extract_session_token<'a>(headers: &'a HeaderMap, query: &'a str) -> Option<&'a str> {
-    if let Some(value) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(bearer) = value.strip_prefix("Bearer ") {
-            return Some(bearer.trim());
-        }
-    }
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
-        if key == "access_token" || key == "token" {
-            return Some(value);
-        }
-    }
-    None
-}
-
 /// Auth for the session data routes: either the global bearer/cookie, or a
 /// session-scoped token that carries `context`, `git`, or `acp` and matches the
 /// requested session.
@@ -655,9 +648,6 @@ async fn session_data_auth(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if authorized(&state.token, request.headers()) {
-        return next.run(request).await;
-    }
     let id = request
         .uri()
         .path()
@@ -668,16 +658,16 @@ async fn session_data_auth(
     if id.is_empty() {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
-    let raw = extract_session_token(request.headers(), request.uri().query().unwrap_or(""));
-    let Some(scoped) = raw.and_then(|token| state.session_tokens.validate_session_token(token))
-    else {
+    // Header/cookie first, then the query fallback the direct-mode embed uses.
+    let presented = query_credential(request.uri().query().unwrap_or("")).map(str::to_string);
+    let token = match authenticate(&state, request.headers()) {
+        Some(token) => Some(token),
+        None => presented.and_then(|raw| state.tokens.validate(&raw)),
+    };
+    let Some(token) = token else {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     };
-    if scoped.session_id != id
-        || !(scoped.has_scope("context")
-            || scoped.has_scope("git")
-            || scoped.has_scope(acp_transport::ACP_SCOPE))
-    {
+    if !token.admits(&id) || !token.allows_any(&[scope::CONTEXT, scope::GIT, scope::ACP]) {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     next.run(request).await
@@ -744,7 +734,7 @@ async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -
     match state.registry.delete(&id).await {
         Ok(true) => {
             if let Some(session) = resolved {
-                state.session_tokens.revoke_session(&session.id);
+                state.tokens.revoke_session(&session.id);
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -771,7 +761,7 @@ async fn stop_session(State(state): State<AppState>, Path(id): Path<String>) -> 
     match state.registry.stop(&id).await {
         Ok(record) => {
             // A stopped session is over: its tokens must not outlive it.
-            state.session_tokens.revoke_session(&record.id);
+            state.tokens.revoke_session(&record.id);
             Json(record).into_response()
         }
         Err(err) => bad_request_or_not_found(err),
@@ -811,36 +801,48 @@ async fn mint_session_token(
         Ok(None) => return not_found("session", &id),
         Err(err) => return internal(err),
     };
-    let scopes = body
+    let scopes: Vec<String> = body
         .scopes
         .filter(|scopes| !scopes.is_empty())
         .unwrap_or_else(|| {
             vec![
-                acp_transport::ACP_SCOPE.to_string(),
-                "context".to_string(),
-                "git".to_string(),
+                scope::ACP.to_string(),
+                scope::CONTEXT.to_string(),
+                scope::GIT.to_string(),
             ]
         });
+    // The wildcard belongs to the administrative token that configuration
+    // supplies. A caller cannot mint their way into it.
+    if scopes.iter().any(|scope| scope == scope::ALL) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("the {} scope cannot be minted\n", scope::ALL),
+        )
+            .into_response();
+    }
     let ttl_ms = body
         .ttl_ms
-        .unwrap_or(rig_runtime_core::web::SessionTokenStore::DEFAULT_SESSION_TTL_MS)
-        .clamp(
-            1_000,
-            rig_runtime_core::web::SessionTokenStore::MAX_SESSION_TTL_MS,
-        );
+        .unwrap_or(state.tokens.default_ttl_ms())
+        .clamp(1_000, TokenStore::MAX_SESSION_TTL_MS);
     let minted = state
-        .session_tokens
-        .mint_session_token(&session.id, scopes, ttl_ms);
+        .tokens
+        .mint(TokenSpec::session(&session.id, &scope_refs(&scopes), ttl_ms));
     (
         StatusCode::CREATED,
         Json(json!({
             "token": minted.token,
-            "sessionId": minted.session.session_id,
-            "scopes": minted.session.scopes,
-            "expiresAt": minted.session.expires_at,
+            "sessionId": minted.record.session_id,
+            "scopes": minted.record.scopes,
+            "expiresAt": minted.record.expires_at,
         })),
     )
         .into_response()
+}
+
+/// Borrow a `Vec<String>` of scopes as `&[&str]` for [`TokenSpec`]. Minting from
+/// names is the common case; the endpoint takes them from a request body.
+fn scope_refs(scopes: &[String]) -> Vec<&str> {
+    scopes.iter().map(String::as_str).collect()
 }
 
 /// `POST /v1/login-tickets` — bearer-authenticated mint of a strictly one-time
@@ -853,11 +855,11 @@ async fn mint_session_token(
 /// those callers move to session tokens.
 #[deprecated(note = "legacy one-time login link; use a session token instead")]
 async fn mint_login_ticket(State(state): State<AppState>) -> Response {
-    (
-        StatusCode::CREATED,
-        Json(json!({ "token": state.session_tokens.issue_login_ticket() })),
-    )
-        .into_response()
+    let minted = state.tokens.mint(TokenSpec::ticket(
+        &[scope::WEB],
+        TokenStore::DEFAULT_TICKET_TTL_MS,
+    ));
+    (StatusCode::CREATED, Json(json!({ "token": minted.token }))).into_response()
 }
 
 fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<String>) -> Response {
@@ -1032,7 +1034,10 @@ mod tests {
         AppState {
             token: Arc::new("global-token".to_string()),
             registry,
-            session_tokens: Arc::new(rig_runtime_core::web::SessionTokenStore::default()),
+            tokens: Arc::new(TokenStore::new(
+                "global-token",
+                TokenStore::DEFAULT_SESSION_TTL_MS,
+            )),
             catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
             repositories: Arc::new(Vec::new()),
             default_agent: None,
@@ -1185,9 +1190,7 @@ mod tests {
         assert_eq!(body["context"]["gitlabToken"], json!("[redacted]"));
 
         // A token without a data scope is rejected.
-        let read = state
-            .session_tokens
-            .mint_session_token(&id, vec!["read".into()], 60_000);
+        let read = state.tokens.mint(TokenSpec::session(&id, &["read"], 60_000));
         let (status, _) = call(
             state.clone(),
             get(
@@ -1200,8 +1203,8 @@ mod tests {
 
         // A context-scoped token for this session is accepted.
         let scoped = state
-            .session_tokens
-            .mint_session_token(&id, vec!["context".into()], 60_000);
+            .tokens
+            .mint(TokenSpec::session(&id, &[scope::CONTEXT], 60_000));
         let (status, _) = call(
             state.clone(),
             get(
@@ -1222,10 +1225,9 @@ mod tests {
         let workdir = dir.path().join("workdir");
         std::fs::create_dir_all(&workdir).unwrap();
         let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
-        let other =
-            state
-                .session_tokens
-                .mint_session_token("someone-else", vec!["context".into()], 60_000);
+        let other = state
+            .tokens
+            .mint(TokenSpec::session("someone-else", &[scope::CONTEXT], 60_000));
         let (status, _) = call(
             state.clone(),
             get(
@@ -1235,6 +1237,89 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Every scope against the routes that exist today. The matrix is the guard
+    /// for the one-token-model refactor: a route that stops checking a scope, or
+    /// a token that starts satisfying one it was not minted with, fails here.
+    #[tokio::test]
+    async fn scope_matrix_against_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        // Data routes accept context, git, or acp; session creation does not.
+        let allowed_on_data = [scope::CONTEXT, scope::GIT, scope::ACP];
+        for granted in [
+            scope::ACP,
+            scope::CONTEXT,
+            scope::GIT,
+            scope::UPLOAD,
+            scope::SESSION_CREATE,
+            scope::WEB,
+        ] {
+            let minted = state
+                .tokens
+                .mint(TokenSpec::session(&id, &[granted], 60_000));
+            let expected = if allowed_on_data.contains(&granted) {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            let (status, _) = call(
+                state.clone(),
+                get(
+                    &format!("/v1/sessions/{id}/context?access_token={}", minted.token),
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(status, expected, "context route with scope {granted}");
+
+            // The administrative API is never reachable with a session token,
+            // whatever it was minted with.
+            let (status, _) = call(
+                state.clone(),
+                get("/v1/sessions", Some(&minted.token)),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "admin route with scope {granted}"
+            );
+        }
+
+        // The administrative token still reaches both.
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/context"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(state, get("/v1/sessions", Some("global-token"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_wildcard_scope_cannot_be_minted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session(&state);
+        let (status, _) = call(
+            state,
+            post(
+                &format!("/v1/sessions/{id}/token"),
+                Some("global-token"),
+                r#"{"scopes":["*"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1412,8 +1497,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         let token = body["token"].as_str().expect("token").to_string();
-        assert!(state.session_tokens.redeem_login_ticket(&token));
-        assert!(!state.session_tokens.redeem_login_ticket(&token));
+        assert!(state.tokens.redeem(&token).is_some());
+        assert!(!state.tokens.redeem(&token).is_some());
     }
 
     #[tokio::test]
@@ -1435,16 +1520,13 @@ mod tests {
         assert_eq!(body["sessionId"].as_str(), Some(id.as_str()));
         assert_eq!(body["scopes"], json!(["acp", "context", "git"]));
         let token = body["token"].as_str().expect("token");
-        let minted = state
-            .session_tokens
-            .validate_session_token(token)
-            .expect("valid token");
-        assert_eq!(minted.session_id, id);
-        assert!(minted.has_scope("acp"));
+        let minted = state.tokens.validate(token).expect("valid token");
+        assert_eq!(minted.session_id.as_deref(), Some(id.as_str()));
+        assert!(minted.allows(scope::ACP));
 
         // Revoking the session drops it.
-        assert_eq!(state.session_tokens.revoke_session(&id), 1);
-        assert!(state.session_tokens.validate_session_token(token).is_none());
+        assert_eq!(state.tokens.revoke_session(&id), 1);
+        assert!(state.tokens.validate(token).is_none());
     }
 
     #[tokio::test]
@@ -1480,8 +1562,8 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(body["scopes"], json!(["read"]));
         let token = body["token"].as_str().expect("token");
-        let minted = state.session_tokens.validate_session_token(token).unwrap();
-        assert!(!minted.has_scope("acp"));
+        let minted = state.tokens.validate(token).unwrap();
+        assert!(!minted.allows(scope::ACP));
         // The requested hour is within the cap.
         assert!(minted.expires_at > chrono::Utc::now().timestamp_millis() + 3_000_000);
     }

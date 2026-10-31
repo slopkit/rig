@@ -38,15 +38,13 @@ use rig_runtime_core::session::{SessionRecord, SessionSpec};
 use rig_runtime_core::session_context::{read_session_context, redact_secrets};
 use rig_runtime_core::session_git;
 use rig_runtime_core::sessions::SessionRegistry;
-use rig_runtime_core::web::SessionTokenStore;
+use rig_runtime_core::tokens::{scope, TokenStore};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch};
 use tower::ServiceExt;
 
 use crate::AppState;
 
-/// Scope a session token must carry to authorize the ACP transport.
-pub const ACP_SCOPE: &str = "acp";
 
 /// WebSocket subprotocol carrying a session token: `rig.acp.token.<token>`.
 const WS_TOKEN_PROTOCOL_PREFIX: &str = "rig.acp.token.";
@@ -81,15 +79,15 @@ type SharedScope = Arc<Mutex<AcpScope>>;
 pub fn acp_router(
     registry: Arc<SessionRegistry>,
     default_agent: Option<String>,
-    session_tokens: Arc<SessionTokenStore>,
+    tokens: Arc<TokenStore>,
 ) -> Router {
-    build_router(registry, default_agent, session_tokens, AcpScope::Global)
+    build_router(registry, default_agent, tokens, AcpScope::Global)
 }
 
 fn build_router(
     registry: Arc<SessionRegistry>,
     default_agent: Option<String>,
-    session_tokens: Arc<SessionTokenStore>,
+    tokens: Arc<TokenStore>,
     scope: AcpScope,
 ) -> Router {
     let scope = Arc::new(Mutex::new(scope));
@@ -97,7 +95,7 @@ fn build_router(
         build_agent(
             registry.clone(),
             default_agent.clone(),
-            session_tokens.clone(),
+            tokens.clone(),
             scope.clone(),
         )
     })
@@ -126,11 +124,11 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
     // the offered one and set it on the `101` response (see
     // `select_subprotocol`).
     let protocol = negotiated_subprotocol(request.headers());
-    if crate::authorized(&state.token, request.headers()) {
+    if crate::authorized_admin(&state, request.headers()) {
         return select_subprotocol(next.run(request).await, protocol.as_deref());
     }
     let Some(scope) = ws_scope(
-        &state.session_tokens,
+        &state.tokens,
         request.headers(),
         request.uri().query().unwrap_or(""),
     ) else {
@@ -139,7 +137,7 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
     let router = build_router(
         state.registry.clone(),
         state.default_agent.clone(),
-        state.session_tokens.clone(),
+        state.tokens.clone(),
         scope,
     );
     match router.oneshot(request).await {
@@ -187,7 +185,7 @@ fn select_subprotocol(mut response: Response, protocol: Option<&str>) -> Respons
 /// A session token (subprotocol or query) or the first-message marker, or
 /// `None` when no session credential is offered. Any offered-but-invalid token
 /// is rejected the same as no credential at all.
-fn ws_scope(tokens: &SessionTokenStore, headers: &HeaderMap, query: &str) -> Option<AcpScope> {
+fn ws_scope(tokens: &TokenStore, headers: &HeaderMap, query: &str) -> Option<AcpScope> {
     if !wants_upgrade(headers) {
         return None;
     }
@@ -216,10 +214,10 @@ fn ws_scope(tokens: &SessionTokenStore, headers: &HeaderMap, query: &str) -> Opt
     None
 }
 
-fn session_scope(tokens: &SessionTokenStore, token: &str) -> Option<AcpScope> {
-    let token = tokens.validate_session_token(token)?;
-    if token.has_scope(ACP_SCOPE) {
-        Some(AcpScope::Session(token.session_id))
+fn session_scope(tokens: &TokenStore, token: &str) -> Option<AcpScope> {
+    let token = tokens.validate(token)?;
+    if token.allows(scope::ACP) {
+        Some(AcpScope::Session(token.session_id?))
     } else {
         None
     }
@@ -239,8 +237,8 @@ fn wants_upgrade(headers: &HeaderMap) -> bool {
 
 /// Session the connection is allowed to touch, or an error if `FirstMessage`
 /// scope has not been authorized yet.
-fn allowed_session(scope: &SharedScope) -> Result<Option<String>, agent_client_protocol::Error> {
-    match &*scope.lock().expect("acp scope") {
+fn allowed_session(shared: &SharedScope) -> Result<Option<String>, agent_client_protocol::Error> {
+    match &*shared.lock().expect("acp scope") {
         AcpScope::Global => Ok(None),
         AcpScope::Session(session) => Ok(Some(session.clone())),
         AcpScope::FirstMessage => Err(agent_client_protocol::Error::invalid_params()
@@ -249,11 +247,11 @@ fn allowed_session(scope: &SharedScope) -> Result<Option<String>, agent_client_p
 }
 
 fn check_session(
-    scope: &SharedScope,
+    shared: &SharedScope,
     session: &SessionId,
 ) -> Result<(), agent_client_protocol::Error> {
     let requested = session.to_string();
-    match allowed_session(scope)? {
+    match allowed_session(shared)? {
         Some(allowed) if allowed != requested => {
             Err(agent_client_protocol::Error::invalid_params().data(format!(
                 "session token is scoped to {allowed}, not {requested}"
@@ -266,14 +264,14 @@ fn check_session(
 fn build_agent(
     registry: Arc<SessionRegistry>,
     default_agent: Option<String>,
-    session_tokens: Arc<SessionTokenStore>,
+    tokens: Arc<TokenStore>,
     scope: SharedScope,
 ) -> impl ConnectTo<agent_client_protocol::Client> {
     let new_registry = registry.clone();
     let new_default = default_agent.clone();
     let new_scope = scope.clone();
     let initialize_scope = scope.clone();
-    let initialize_tokens = session_tokens.clone();
+    let initialize_tokens = tokens.clone();
     let load_registry = registry.clone();
     let load_scope = scope.clone();
     let prompt_registry = registry.clone();
@@ -303,10 +301,18 @@ fn build_agent(
                         return Err(agent_client_protocol::Error::invalid_params()
                             .data("initialize must carry _meta.sessionToken"));
                     };
-                    match initialize_tokens.validate_session_token(token) {
-                        Some(session) if session.has_scope(ACP_SCOPE) => {
-                            *initialize_scope.lock().expect("acp scope") =
-                                AcpScope::Session(session.session_id);
+                    match initialize_tokens.validate(token) {
+                        Some(session) if session.allows(scope::ACP) => {
+                            match session.session_id {
+                                Some(session_id) => {
+                                    *initialize_scope.lock().expect("acp scope") =
+                                        AcpScope::Session(session_id);
+                                }
+                                None => {
+                                    return Err(agent_client_protocol::Error::invalid_params()
+                                        .data("ticket must be redeeming into a session token"));
+                                }
+                            }
                         }
                         Some(_) => {
                             return Err(agent_client_protocol::Error::invalid_params()
@@ -849,8 +855,12 @@ mod tests {
 
     #[test]
     fn subprotocol_token_binds_one_session() {
-        let store = SessionTokenStore::default();
-        let minted = store.mint_session_token("s1", vec![ACP_SCOPE.into()], 60_000);
+        let store = TokenStore::new("global", TokenStore::DEFAULT_SESSION_TTL_MS);
+        let minted = store.mint(rig_runtime_core::tokens::TokenSpec::session(
+            "s1",
+            &[scope::ACP],
+            60_000,
+        ));
         let mut headers = upgrade_headers();
         headers.insert(
             header::SEC_WEBSOCKET_PROTOCOL,
@@ -864,8 +874,12 @@ mod tests {
 
     #[test]
     fn query_token_is_the_fallback() {
-        let store = SessionTokenStore::default();
-        let minted = store.mint_session_token("s2", vec![ACP_SCOPE.into()], 60_000);
+        let store = TokenStore::new("global", TokenStore::DEFAULT_SESSION_TTL_MS);
+        let minted = store.mint(rig_runtime_core::tokens::TokenSpec::session(
+            "s2",
+            &[scope::ACP],
+            60_000,
+        ));
         let headers = upgrade_headers();
         match ws_scope(
             &store,
@@ -879,7 +893,7 @@ mod tests {
 
     #[test]
     fn first_message_marker_starts_unbound() {
-        let store = SessionTokenStore::default();
+        let store = TokenStore::new("global", TokenStore::DEFAULT_SESSION_TTL_MS);
         let mut headers = upgrade_headers();
         headers.insert(
             header::SEC_WEBSOCKET_PROTOCOL,
@@ -946,9 +960,17 @@ mod tests {
 
     #[test]
     fn expired_tokens_and_missing_scope_are_rejected() {
-        let store = SessionTokenStore::default();
-        let expired = store.mint_session_token("s1", vec![ACP_SCOPE.into()], -1);
-        let no_scope = store.mint_session_token("s1", vec!["read".into()], 60_000);
+        let store = TokenStore::new("global", TokenStore::DEFAULT_SESSION_TTL_MS);
+        let expired = store.mint(rig_runtime_core::tokens::TokenSpec::session(
+            "s1",
+            &[scope::ACP],
+            -1,
+        ));
+        let no_scope = store.mint(rig_runtime_core::tokens::TokenSpec::session(
+            "s1",
+            &[scope::CONTEXT],
+            60_000,
+        ));
         let mut headers = upgrade_headers();
         for minted in [expired, no_scope] {
             headers.insert(

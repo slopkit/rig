@@ -116,7 +116,7 @@ async fn redeem_login_ticket(
     let Some(ticket) = ticket else {
         return next.run(request).await;
     };
-    if !state.session_tokens.redeem_login_ticket(&ticket) {
+    if state.tokens.redeem(&ticket).is_none() {
         return (
             StatusCode::UNAUTHORIZED,
             Html(render_error_page(
@@ -152,13 +152,10 @@ fn token_state(state: &AppState, headers: &HeaderMap) -> &'static str {
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     match read_cookie(cookie, TOKEN_COOKIE) {
         None => "missing",
-        Some(token) => {
-            if crate::constant_time_eq(&state.token, &token) {
-                "valid"
-            } else {
-                "invalid"
-            }
-        }
+        Some(token) => match state.tokens.validate(&token) {
+            Some(valid) if valid.is_administrative() => "valid",
+            _ => "invalid",
+        },
     }
 }
 
@@ -435,7 +432,7 @@ async fn stop(
     }
     match state.registry.stop(&name).await {
         Ok(session) => {
-            state.session_tokens.revoke_session(&session.id);
+            state.tokens.revoke_session(&session.id);
             Redirect::to("/").into_response()
         }
         Err(err) => (
