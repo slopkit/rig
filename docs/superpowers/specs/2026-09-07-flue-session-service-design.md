@@ -175,6 +175,24 @@ service that answered). A dropped connection or timeout reads as transient
 instead, so the runtime keeps the pending turn and replays it with the same
 `idempotencyKey`.
 
+A work POST has two budgets, not one deadline over the body:
+
+- `RIG_SERVICE_WORK_TIMEOUT_MS` (default 10 minutes) — how long the service may take to
+  answer with response headers. The service writes them before it awaits settlement
+  (`startNdjson` runs before `agent.dispatch`), so a turn that runs for an hour never
+  spends this budget. The same setting stays the total budget of one ACP prompt.
+- `RIG_SERVICE_WORK_IDLE_TIMEOUT_MS` (default 30 minutes) — how long the stream may stay
+  silent between frames. An agent that keeps producing updates may stream for as long as it
+  needs; silence means the service is stuck.
+
+A stall or a broken connection settles the turn as `transient` and says which it was, with the
+chunk count: `work POST to … stalled: no frame for 1800000ms after 12 chunk(s)` or `work POST to
+… returned 200 and the stream broke after 3 chunk(s): error decoding response body`. Both keep the
+pending turn for replay. Before this the runtime set one `ClientBuilder::timeout` over the whole
+response body, so every turn longer than 10 minutes was cut mid-stream and reported as `work POST
+returned an unreadable body` — a deadline dressed up as a malformed body. `WorkTimeouts` carries
+the pair, and `a_streaming_turn_outlives_the_start_budget` pins it.
+
 **Why not unix socket in v1:** HTTP is enough for loopback, easier readiness
 probes and curl debugging inside `rig shell`. Socket can be added later as
 `work.kind: "unix"`.
