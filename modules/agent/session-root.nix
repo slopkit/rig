@@ -27,6 +27,21 @@ pkgs.runCommand name { } ''
     cp -a ${rootEnv}/. "$out/"
     chmod -R u+w "$out"
   ''}
+  # Scripts outside nixpkgs hardcode the FHS interpreter paths:
+  # `#!/usr/bin/env bash`, `#!/usr/bin/python3`. NixOS has /usr/bin, but a
+  # buildEnv root only links /bin, so those scripts failed inside a session
+  # with "/usr/bin/env: bad interpreter: No such file or directory". Mirror
+  # every /bin entry under /usr/bin with a relative link.
+  if [ -d "$out/bin" ]; then
+    mkdir -p "$out/usr/bin"
+    for entry in "$out"/bin/*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      target="$out/usr/bin/$(basename "$entry")"
+      if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        ln -s "../../bin/$(basename "$entry")" "$target"
+      fi
+    done
+  fi
   mkdir -p \
     "$out/home/agent" \
     "$out/tmp" \
