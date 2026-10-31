@@ -6,3 +6,4 @@ Accepted ADRs for SlopKit Rig. Design drafts and plans stay under [`../superpowe
 |---|---|
 | [2026-08-30](./2026-08-30-flake-architecture-adr.md) | Flake-native composition (layers & agents as flakes) |
 | [2026-09-01](./2026-09-01-root-devenv-dx-only-adr.md) | Root devenv is monorepo DX only (no agent profiles) |
+| [2026-10-31](./2026-10-31-editor-acp-proxy-adr.md) | Editors drive rig agents over ACP through a stdio proxy |

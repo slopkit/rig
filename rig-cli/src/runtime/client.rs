@@ -245,6 +245,66 @@ impl RuntimeClient {
         }
     }
 
+    /// Trade a one-time connect ticket for a scoped token.
+    ///
+    /// The ticket is the credential, so no bearer is needed; sending one anyway
+    /// is harmless and keeps the call on one code path.
+    pub async fn redeem_connect_ticket(&self, ticket: &str) -> Result<String, RigError> {
+        let response = self
+            .authed(reqwest::Method::POST, "/v1/connect-tickets/redeem")
+            .json(&serde_json::json!({ "ticket": ticket }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(RigError::new(format!(
+                "connect ticket rejected ({status}): {}",
+                text.trim()
+            )));
+        }
+        let body: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| RigError::new(format!("connect response was not JSON: {e}")))?;
+        body.get("token")
+            .and_then(|token| token.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| RigError::new("connect response carried no token"))
+    }
+
+    /// Write a file into the session's `$HOME/uploads/`. Returns the guest path
+    /// the agent should reference.
+    pub async fn upload_file(
+        &self,
+        id_or_name: &str,
+        relative: &str,
+        bytes: Vec<u8>,
+    ) -> Result<String, RigError> {
+        let session = self.get(id_or_name).await?;
+        let encoded: String = url::form_urlencoded::byte_serialize(relative.as_bytes()).collect();
+        let path = format!("/v1/sessions/{}/files?path={encoded}", session.id);
+        let response = self
+            .authed(reqwest::Method::POST, &path)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(connect_error)?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(RigError::new(format!(
+                "upload failed ({status}): {}",
+                text.trim()
+            )));
+        }
+        let body: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| RigError::new(format!("upload response was not JSON: {e}")))?;
+        body.get("path")
+            .and_then(|path| path.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| RigError::new("upload response carried no path"))
+    }
+
     pub async fn attach_info(&self, id_or_name: &str) -> Result<AttachInfo, RigError> {
         let session = self.get(id_or_name).await?;
         let path = session

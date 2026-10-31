@@ -352,6 +352,7 @@ async fn start_each(
     started: &mut Vec<u32>,
 ) -> Result<(), RigError> {
     let fs = session.fs.as_ref().expect("fs checked");
+    let guest_workdir = fs.guest_workdir().to_string();
     let label = session.name.clone().unwrap_or_else(|| session.id.clone());
     for (name, service) in &bound.services {
         let mut env = opts.env.clone();
@@ -372,6 +373,7 @@ async fn start_each(
             root_store_path: fs.root_store_path.clone(),
             home_dir: fs.home_dir.clone(),
             workdir_host_path: fs.workdir_host_path.clone(),
+            guest_workdir: Some(fs.guest_workdir().to_string()),
             command: service.command.clone(),
             clear_env: Some(true),
             env: guard.env,
@@ -508,7 +510,9 @@ async fn start_each(
                     "ACP service '{name}' requires piped stdin and stdout"
                 )));
             };
-            let client = connect_acp_work(stdin, stdout, opts.acp_handshake_timeout_ms).await?;
+            let client =
+                connect_acp_work(stdin, stdout, opts.acp_handshake_timeout_ms, &guest_workdir)
+                    .await?;
             register_acp_work(&session.id, client);
         }
     }

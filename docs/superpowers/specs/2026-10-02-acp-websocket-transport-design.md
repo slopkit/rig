@@ -105,6 +105,13 @@ can be cancelled.
   harness output.
 - `session/load` replay keeps the stored `_meta.turnId` on the replayed notifications, and
   the `_rig/*` notifications below go out after the transcript.
+- `session/load` also subscribes the connection to the session before taking the replay
+  snapshot (`AcpBridge::subscribe_with_snapshot`), then relays every later update to it
+  until the connection closes. A browser refresh therefore keeps streaming a turn that
+  the old, dead connection started; a prompt the same connection sends is left to the
+  relay, so its updates are not sent twice. Tests:
+  `subscribe_with_snapshot_splits_history_from_live_updates` and
+  `a_reloaded_connection_streams_the_running_turn`.
 
 ### Cancellation
 

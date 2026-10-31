@@ -12,14 +12,16 @@
 //! the `Sec-WebSocket-Protocol` handshake (preferred), the URL query (fallback),
 //! or the first ACP message (`initialize._meta.sessionToken`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{
     AgentCapabilities, AgentNotification, CancelNotification, ExtNotification, InitializeRequest,
-    InitializeResponse, LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest,
-    NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionNotification,
-    SessionUpdate, StopReason,
+    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
+    LoadSessionResponse, Meta, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, SessionCapabilities, SessionId, SessionInfo, SessionListCapabilities,
+    SessionNotification, SessionUpdate, StopReason,
 };
 use agent_client_protocol::{
     on_receive_request, Agent, Client, ConnectTo, ConnectionTo, RequestCancellation, Responder,
@@ -34,19 +36,17 @@ use axum::{
 };
 use rig_runtime_core::acp::{update_turn_id, AcpUpdate};
 use rig_runtime_core::harness_runner::HarnessRunResult;
-use rig_runtime_core::session::{SessionRecord, SessionSpec};
+use rig_runtime_core::schemas::WorkdirSpec;
+use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::session_context::{read_session_context, redact_secrets};
 use rig_runtime_core::session_git;
 use rig_runtime_core::sessions::SessionRegistry;
-use rig_runtime_core::web::SessionTokenStore;
+use rig_runtime_core::tokens::{scope, TokenStore};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch};
 use tower::ServiceExt;
 
 use crate::AppState;
-
-/// Scope a session token must carry to authorize the ACP transport.
-pub const ACP_SCOPE: &str = "acp";
 
 /// WebSocket subprotocol carrying a session token: `rig.acp.token.<token>`.
 const WS_TOKEN_PROTOCOL_PREFIX: &str = "rig.acp.token.";
@@ -80,24 +80,24 @@ type SharedScope = Arc<Mutex<AcpScope>>;
 /// router's factory and see every session.
 pub fn acp_router(
     registry: Arc<SessionRegistry>,
-    default_agent: Option<String>,
-    session_tokens: Arc<SessionTokenStore>,
+    data_dir: PathBuf,
+    tokens: Arc<TokenStore>,
 ) -> Router {
-    build_router(registry, default_agent, session_tokens, AcpScope::Global)
+    build_router(registry, data_dir, tokens, AcpScope::Global)
 }
 
 fn build_router(
     registry: Arc<SessionRegistry>,
-    default_agent: Option<String>,
-    session_tokens: Arc<SessionTokenStore>,
+    data_dir: PathBuf,
+    tokens: Arc<TokenStore>,
     scope: AcpScope,
 ) -> Router {
     let scope = Arc::new(Mutex::new(scope));
     let server = AcpHttpServer::new(move || {
         build_agent(
             registry.clone(),
-            default_agent.clone(),
-            session_tokens.clone(),
+            data_dir.clone(),
+            tokens.clone(),
             scope.clone(),
         )
     })
@@ -126,11 +126,11 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
     // the offered one and set it on the `101` response (see
     // `select_subprotocol`).
     let protocol = negotiated_subprotocol(request.headers());
-    if crate::authorized(&state.token, request.headers()) {
+    if crate::authorized_admin(&state, request.headers()) {
         return select_subprotocol(next.run(request).await, protocol.as_deref());
     }
     let Some(scope) = ws_scope(
-        &state.session_tokens,
+        &state.tokens,
         request.headers(),
         request.uri().query().unwrap_or(""),
     ) else {
@@ -138,8 +138,8 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
     };
     let router = build_router(
         state.registry.clone(),
-        state.default_agent.clone(),
-        state.session_tokens.clone(),
+        state.data_dir.clone(),
+        state.tokens.clone(),
         scope,
     );
     match router.oneshot(request).await {
@@ -187,7 +187,7 @@ fn select_subprotocol(mut response: Response, protocol: Option<&str>) -> Respons
 /// A session token (subprotocol or query) or the first-message marker, or
 /// `None` when no session credential is offered. Any offered-but-invalid token
 /// is rejected the same as no credential at all.
-fn ws_scope(tokens: &SessionTokenStore, headers: &HeaderMap, query: &str) -> Option<AcpScope> {
+fn ws_scope(tokens: &TokenStore, headers: &HeaderMap, query: &str) -> Option<AcpScope> {
     if !wants_upgrade(headers) {
         return None;
     }
@@ -216,10 +216,10 @@ fn ws_scope(tokens: &SessionTokenStore, headers: &HeaderMap, query: &str) -> Opt
     None
 }
 
-fn session_scope(tokens: &SessionTokenStore, token: &str) -> Option<AcpScope> {
-    let token = tokens.validate_session_token(token)?;
-    if token.has_scope(ACP_SCOPE) {
-        Some(AcpScope::Session(token.session_id))
+fn session_scope(tokens: &TokenStore, token: &str) -> Option<AcpScope> {
+    let token = tokens.validate(token)?;
+    if token.allows(scope::ACP) {
+        Some(AcpScope::Session(token.session_id?))
     } else {
         None
     }
@@ -239,8 +239,8 @@ fn wants_upgrade(headers: &HeaderMap) -> bool {
 
 /// Session the connection is allowed to touch, or an error if `FirstMessage`
 /// scope has not been authorized yet.
-fn allowed_session(scope: &SharedScope) -> Result<Option<String>, agent_client_protocol::Error> {
-    match &*scope.lock().expect("acp scope") {
+fn allowed_session(shared: &SharedScope) -> Result<Option<String>, agent_client_protocol::Error> {
+    match &*shared.lock().expect("acp scope") {
         AcpScope::Global => Ok(None),
         AcpScope::Session(session) => Ok(Some(session.clone())),
         AcpScope::FirstMessage => Err(agent_client_protocol::Error::invalid_params()
@@ -249,11 +249,11 @@ fn allowed_session(scope: &SharedScope) -> Result<Option<String>, agent_client_p
 }
 
 fn check_session(
-    scope: &SharedScope,
+    shared: &SharedScope,
     session: &SessionId,
 ) -> Result<(), agent_client_protocol::Error> {
     let requested = session.to_string();
-    match allowed_session(scope)? {
+    match allowed_session(shared)? {
         Some(allowed) if allowed != requested => {
             Err(agent_client_protocol::Error::invalid_params().data(format!(
                 "session token is scoped to {allowed}, not {requested}"
@@ -265,19 +265,26 @@ fn check_session(
 
 fn build_agent(
     registry: Arc<SessionRegistry>,
-    default_agent: Option<String>,
-    session_tokens: Arc<SessionTokenStore>,
+    data_dir: PathBuf,
+    tokens: Arc<TokenStore>,
     scope: SharedScope,
 ) -> impl ConnectTo<agent_client_protocol::Client> {
     let new_registry = registry.clone();
-    let new_default = default_agent.clone();
+    let new_data_dir = data_dir.clone();
+    let list_registry = registry.clone();
     let new_scope = scope.clone();
     let initialize_scope = scope.clone();
-    let initialize_tokens = session_tokens.clone();
+    let initialize_tokens = tokens.clone();
     let load_registry = registry.clone();
     let load_scope = scope.clone();
     let prompt_registry = registry.clone();
     let prompt_scope = scope.clone();
+    // Sessions this connection follows live after `session/load`. The relay is
+    // the only sender for those sessions on this connection, so a prompt the
+    // same client sends does not duplicate every update.
+    let live_sessions: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let load_live = live_sessions.clone();
+    let prompt_live = live_sessions.clone();
     let cancel_scope = scope.clone();
     let cancels = TurnRegistry::default();
     let prompt_cancels = cancels.clone();
@@ -303,11 +310,17 @@ fn build_agent(
                         return Err(agent_client_protocol::Error::invalid_params()
                             .data("initialize must carry _meta.sessionToken"));
                     };
-                    match initialize_tokens.validate_session_token(token) {
-                        Some(session) if session.has_scope(ACP_SCOPE) => {
-                            *initialize_scope.lock().expect("acp scope") =
-                                AcpScope::Session(session.session_id);
-                        }
+                    match initialize_tokens.validate(token) {
+                        Some(session) if session.allows(scope::ACP) => match session.session_id {
+                            Some(session_id) => {
+                                *initialize_scope.lock().expect("acp scope") =
+                                    AcpScope::Session(session_id);
+                            }
+                            None => {
+                                return Err(agent_client_protocol::Error::invalid_params()
+                                    .data("ticket must be redeeming into a session token"));
+                            }
+                        },
                         Some(_) => {
                             return Err(agent_client_protocol::Error::invalid_params()
                                 .data("session token is missing the acp scope"));
@@ -318,15 +331,17 @@ fn build_agent(
                         }
                     }
                 }
+                let mut capabilities = AgentCapabilities::new().load_session(true);
+                capabilities.session_capabilities =
+                    SessionCapabilities::new().list(SessionListCapabilities::new());
                 responder.respond(
-                    InitializeResponse::new(req.protocol_version)
-                        .agent_capabilities(AgentCapabilities::new().load_session(true)),
+                    InitializeResponse::new(req.protocol_version).agent_capabilities(capabilities),
                 )
             },
             on_receive_request!(),
         )
         .on_receive_request(
-            async move |_req: NewSessionRequest, responder, _cx| {
+            async move |req: NewSessionRequest, responder, _cx| {
                 // A session token is bound to an existing session; it may not
                 // create new sessions.
                 match allowed_session(&new_scope) {
@@ -338,18 +353,8 @@ fn build_agent(
                     Err(err) => return Err(err),
                 }
                 let registry = new_registry.clone();
-                let agent = new_default
-                    .clone()
-                    .unwrap_or_else(|| "deepwriter".to_string());
-                let mut spec = SessionSpec {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    name: None,
-                    agent,
-                    backend: "nix".to_string(),
-                    work: None,
-                    workdir: None,
-                    env: Default::default(),
-                };
+                let rig = rig_meta(&req.meta)?;
+                let mut spec = new_session_spec(&req, &rig, &new_data_dir)?;
                 match registry.create(&mut spec).await {
                     Ok(record) => {
                         responder.respond(NewSessionResponse::new(SessionId::from(record.id)))
@@ -366,19 +371,75 @@ fn build_agent(
                 check_session(&load_scope, &req.session_id)?;
                 let registry = load_registry.clone();
                 let id = req.session_id.to_string();
-                let Some(session) = registry.get(&id).ok().flatten() else {
+                let Some(mut session) = registry.get(&id).ok().flatten() else {
                     return Err(agent_client_protocol::Error::invalid_params()
                         .data(format!("unknown session {id}")));
                 };
-                for notification in
-                    transcript_notifications(&req.session_id, &registry.bridge().transcript(&id))
-                {
+                if session.status == SessionStatus::Recycled {
+                    return Err(agent_client_protocol::Error::invalid_params()
+                        .data(format!("session {id} was recycled and cannot be resumed")));
+                }
+                // An editor reopens a thread long after the session settled.
+                // Attaching to a dead session would answer prompts into
+                // nothing, so bring it back first.
+                if !session.status.is_live() {
+                    match registry.resume(&id).await {
+                        Ok(resumed) => session = resumed,
+                        Err(err) => {
+                            return Err(agent_client_protocol::Error::internal_error()
+                                .data(format!("cannot resume session {id}: {}", err.message)));
+                        }
+                    }
+                }
+                // Subscribe before taking the snapshot, under one bridge lock:
+                // everything that already happened is replayed, everything after
+                // it is live, and nothing is sent twice or lost in between.
+                let bridge = registry.bridge().clone();
+                let (updates, history) = bridge.subscribe_with_snapshot(&id);
+                for notification in transcript_notifications(&req.session_id, &history) {
                     let _ = cx.send_notification(notification);
                 }
                 // Push the session data tabs (Context/Files/Git/Diff) their
                 // initial state when the transcript attaches.
                 send_rig_notifications(&cx, &session);
-                responder.respond(LoadSessionResponse::new())
+                responder.respond(LoadSessionResponse::new())?;
+
+                // A browser refresh drops the connection mid-turn. Without a
+                // relay the new connection only sees the replay snapshot and
+                // never the chunks the running turn keeps producing, because
+                // those go to the connection that sent the prompt. Follow the
+                // session until this connection closes so a reloaded page
+                // streams again.
+                let first_attach = {
+                    let mut live = load_live.lock().expect("acp live sessions");
+                    live.insert(id)
+                };
+                if first_attach {
+                    let relay = cx.clone();
+                    let session_id = req.session_id.clone();
+                    cx.spawn(
+                        async move { relay_session_updates(relay, session_id, updates).await },
+                    )?;
+                }
+                Ok(())
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: ListSessionsRequest, responder, _cx| {
+                let rig = rig_meta(&req.meta)?;
+                let cwd = req
+                    .cwd
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned());
+                let sessions = list_registry.list().map_err(|err| {
+                    agent_client_protocol::Error::internal_error().data(err.message)
+                })?;
+                responder.respond(ListSessionsResponse::new(list_infos(
+                    sessions,
+                    cwd.as_deref(),
+                    rig.agent.as_deref(),
+                )))
             },
             on_receive_request!(),
         )
@@ -395,6 +456,7 @@ fn build_agent(
                 let turn_id = uuid::Uuid::new_v4().to_string();
                 let cancellation = responder.cancellation();
                 let cancels = prompt_cancels.clone();
+                let live = prompt_live.clone();
                 let cx_task = cx.clone();
                 // Run the turn off the dispatch loop so a second prompt is read
                 // immediately and queues behind this one (the per-session FIFO
@@ -410,6 +472,7 @@ fn build_agent(
                         turn_id,
                         responder,
                         cancellation,
+                        live,
                     )
                     .await
                 })?;
@@ -433,6 +496,134 @@ fn build_agent(
             },
             agent_client_protocol::on_receive_notification!(),
         )
+}
+
+/// Build the session a `session/new` asks for.
+///
+/// The agent is required: an editor that gets a silently chosen agent shows the
+/// wrong name for a whole thread. `cwd` is the guest workdir, because that is
+/// where the client has the project; the host side is the same path on a runtime
+/// that shares the machine, or whatever `_meta.rig.workdir` names.
+fn new_session_spec(
+    req: &NewSessionRequest,
+    rig: &RigMeta,
+    data_dir: &std::path::Path,
+) -> Result<SessionSpec, agent_client_protocol::Error> {
+    let Some(agent) = rig.agent.clone() else {
+        return Err(agent_client_protocol::Error::invalid_params().data(format!(
+            "session/new needs _meta.rig.agent; {}",
+            available_agents(data_dir)
+        )));
+    };
+    if let Some(reason) = rig_runtime_core::bwrap::guest_workdir_error(&req.cwd.to_string_lossy()) {
+        return Err(agent_client_protocol::Error::invalid_params().data(reason));
+    }
+    let cwd = req.cwd.to_string_lossy().into_owned();
+    let workdir = match rig.workdir.clone() {
+        Some(workdir) => Some(workdir),
+        None => {
+            if !std::path::Path::new(&cwd).is_dir() {
+                return Err(agent_client_protocol::Error::invalid_params().data(format!(
+                    "cwd {cwd} does not exist on the runtime host; pass _meta.rig.workdir \
+                     to clone it or use a persistent workdir"
+                )));
+            }
+            Some(WorkdirSpec::Host { path: cwd.clone() })
+        }
+    };
+    Ok(SessionSpec {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: None,
+        agent,
+        backend: rig.backend.clone().unwrap_or_else(|| "nix".to_string()),
+        work: None,
+        workdir,
+        guest_workdir: Some(cwd),
+        env: Default::default(),
+    })
+}
+
+/// The `session/list` view: live and settled sessions for one editor project.
+fn list_infos(
+    sessions: Vec<SessionRecord>,
+    cwd: Option<&str>,
+    agent: Option<&str>,
+) -> Vec<SessionInfo> {
+    let mut infos = Vec::new();
+    for session in sessions {
+        if session.status == SessionStatus::Recycled {
+            continue;
+        }
+        let guest = session
+            .fs
+            .as_ref()
+            .map(|fs| fs.guest_workdir().to_string())
+            .unwrap_or_else(|| rig_runtime_core::bwrap::GUEST_WORKDIR.to_string());
+        if cwd.is_some_and(|cwd| guest != cwd) {
+            continue;
+        }
+        if agent.is_some_and(|agent| !same_agent(&session.agent, agent)) {
+            continue;
+        }
+        let mut info = SessionInfo::new(SessionId::from(session.id.clone()), guest);
+        info.title = session.name.clone();
+        info.updated_at = Some(
+            session
+                .last_active_at
+                .clone()
+                .unwrap_or_else(|| session.created_at.clone()),
+        );
+        infos.push(info);
+    }
+    infos
+}
+
+/// `_meta.rig` on a request: what the proxy knows and ACP does not.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct RigMeta {
+    agent: Option<String>,
+    backend: Option<String>,
+    workdir: Option<WorkdirSpec>,
+}
+
+fn rig_meta(meta: &Option<Meta>) -> Result<RigMeta, agent_client_protocol::Error> {
+    let Some(value) = meta.as_ref().and_then(|meta| meta.get("rig")) else {
+        return Ok(RigMeta::default());
+    };
+    serde_json::from_value(value.clone()).map_err(|err| {
+        agent_client_protocol::Error::invalid_params().data(format!("invalid _meta.rig: {err}"))
+    })
+}
+
+/// `deepwriter` and `repo.slopkit.dev/deepwriter@latest` are the same agent.
+fn same_agent(left: &str, right: &str) -> bool {
+    fn leaf(value: &str) -> &str {
+        let value = value.rsplit('/').next().unwrap_or(value);
+        value.split('@').next().unwrap_or(value)
+    }
+    left == right || leaf(left) == leaf(right)
+}
+
+/// What a client could have asked for, for the error when it asked for nothing.
+fn available_agents(data_dir: &std::path::Path) -> String {
+    let Ok(db) = rig_core::registry::local_images::open_rig_db(data_dir) else {
+        return "pull an agent first (rig pull <image>)".to_string();
+    };
+    let Ok(images) = rig_core::registry::local_images::list_local_inspect_images(&db) else {
+        return "pull an agent first (rig pull <image>)".to_string();
+    };
+    let mut names: Vec<String> = images
+        .into_iter()
+        .filter(|image| image.kind == "agent")
+        .map(|image| image.image)
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        "no agents are pulled on this runtime (rig pull <image>)".to_string()
+    } else {
+        format!("pulled agents: {}", names.join(", "))
+    }
 }
 
 fn prompt_text(req: &PromptRequest) -> String {
@@ -492,15 +683,48 @@ fn transcript_notifications(
 ) -> Vec<SessionNotification> {
     updates
         .iter()
-        .filter_map(|update| {
-            let typed = serde_json::from_value::<SessionUpdate>(update.update.clone()).ok()?;
-            let mut notification = SessionNotification::new(session_id.clone(), typed);
-            if let Some(turn_id) = update_turn_id(&update.update) {
-                notification = notification.meta(turn_meta(turn_id));
-            }
-            Some(notification)
-        })
+        .filter_map(|update| notification_for(session_id, &update.update))
         .collect()
+}
+
+/// One stored or live update as the notification a client receives, keeping the
+/// `_meta.turnId` the turn stamped on it.
+fn notification_for(session_id: &SessionId, update: &Value) -> Option<SessionNotification> {
+    let typed = serde_json::from_value::<SessionUpdate>(update.clone()).ok()?;
+    let mut notification = SessionNotification::new(session_id.clone(), typed);
+    if let Some(turn_id) = update_turn_id(update) {
+        notification = notification.meta(turn_meta(turn_id));
+    }
+    Some(notification)
+}
+
+/// Forward every update for one session to a connection that attached to it.
+///
+/// The prompt that is still running after a page reload sends its chunks to the
+/// connection that started it. This relay is what lets the reloaded connection
+/// see those chunks, and any later turn on the session, until it closes.
+async fn relay_session_updates(
+    cx: ConnectionTo<Client>,
+    session_id: SessionId,
+    mut updates: broadcast::Receiver<Value>,
+) -> Result<(), agent_client_protocol::Error> {
+    loop {
+        tokio::select! {
+            _ = cx.incoming_closed() => break,
+            received = updates.recv() => match received {
+                Ok(update) => {
+                    if let Some(notification) = notification_for(&session_id, &update) {
+                        if cx.send_notification(notification).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 fn turn_meta(turn_id: &str) -> Meta {
@@ -577,8 +801,15 @@ async fn run_prompt_turn(
     turn_id: String,
     responder: Responder<PromptResponse>,
     cancellation: RequestCancellation,
+    live_sessions: Arc<Mutex<HashSet<String>>>,
 ) -> Result<(), agent_client_protocol::Error> {
     let bridge = registry.bridge().clone();
+    // A connection that loaded this session already forwards every update
+    // through its relay; sending here too would duplicate each chunk.
+    let relayed = live_sessions
+        .lock()
+        .expect("acp live sessions")
+        .contains(&session_id);
     // Subscribe before the turn is admitted so no update is missed.
     let mut updates = bridge.subscribe(&session_id);
     // Drop any stale queued updates; this turn's arrive through the live
@@ -588,14 +819,16 @@ async fn run_prompt_turn(
     let mut updates_open = true;
     let mut cancel_open = true;
 
+    let notification_session = SessionId::from(session_id.clone());
     let send_update = |update: Value| {
+        if relayed {
+            return;
+        }
         if update_turn_id(&update) != Some(turn_id.as_str()) {
             return;
         }
-        if let Ok(typed) = serde_json::from_value::<SessionUpdate>(update) {
-            let _ = cx.send_notification(
-                SessionNotification::new(session_id.clone(), typed).meta(turn_meta(&turn_id)),
-            );
+        if let Some(notification) = notification_for(&notification_session, &update) {
+            let _ = cx.send_notification(notification);
         }
     };
 
@@ -673,8 +906,9 @@ async fn run_prompt_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::JsonRpcMessage;
+    use agent_client_protocol::{Channel, JsonRpcMessage, RawJsonRpcMessage, TransportFrame};
     use axum::http::header::HeaderValue;
+    use futures_util::StreamExt as _;
     use rig_runtime_core::acp::AcpBridge;
     use rig_runtime_core::session::SessionWork;
     use rig_runtime_core::session_logs::SessionLogStore;
@@ -758,6 +992,163 @@ mod tests {
         frame["params"]["update"]["_meta"]["turnId"].as_str()
     }
 
+    fn new_request(cwd: &str) -> NewSessionRequest {
+        NewSessionRequest::new(PathBuf::from(cwd))
+    }
+
+    fn record(id: &str, agent: &str, guest: &str, status: SessionStatus) -> SessionRecord {
+        let mut record = SessionRecord::new(
+            id.to_string(),
+            Some(id.to_string()),
+            agent.to_string(),
+            "nix".to_string(),
+            "2026-10-31T00:00:00.000Z".to_string(),
+        );
+        record.status = status;
+        record.fs = Some(rig_runtime_core::session_fs::SessionFs {
+            home_dir: "/data/home".to_string(),
+            workdir_host_path: "/data/workdir".to_string(),
+            guest_workdir: guest.to_string(),
+            root_store_path: "/nix/store/root".to_string(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+        });
+        record
+    }
+
+    #[test]
+    fn session_new_requires_an_agent() {
+        let err = new_session_spec(
+            &new_request("/tmp"),
+            &RigMeta::default(),
+            std::path::Path::new("/data"),
+        )
+        .expect_err("agent is required");
+        let message = format!("{err:?}");
+        assert!(message.contains("_meta.rig.agent"), "{message}");
+    }
+
+    #[test]
+    fn session_new_maps_cwd_to_the_guest_workdir() {
+        // Not `tempfile`: /tmp is reserved inside the sandbox (it is a tmpfs),
+        // so a project there is refused by design.
+        let home = std::env::var("HOME").expect("HOME");
+        let cwd =
+            std::path::Path::new(&home).join(format!("rig-acp-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&cwd).expect("project dir");
+        let rig = RigMeta {
+            agent: Some("deepwriter".to_string()),
+            backend: None,
+            workdir: None,
+        };
+        let spec =
+            new_session_spec(&new_request(&cwd.to_string_lossy()), &rig, &cwd).expect("spec");
+        assert_eq!(spec.agent, "deepwriter");
+        assert_eq!(
+            spec.guest_workdir.as_deref(),
+            Some(cwd.to_string_lossy().as_ref())
+        );
+        match spec.workdir {
+            Some(WorkdirSpec::Host { path }) => assert_eq!(path, cwd.to_string_lossy()),
+            other => panic!("expected a host workdir, got {other:?}"),
+        }
+        assert_eq!(spec.backend, "nix");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn session_new_honours_a_workdir_override_for_a_missing_cwd() {
+        let rig = RigMeta {
+            agent: Some("deepwriter".to_string()),
+            backend: Some("nix".to_string()),
+            workdir: Some(WorkdirSpec::Persistent {
+                name: "editor".to_string(),
+            }),
+        };
+        let spec = new_session_spec(
+            &new_request("/home/dev/project"),
+            &rig,
+            std::path::Path::new("/data"),
+        )
+        .expect("spec");
+        assert_eq!(spec.guest_workdir.as_deref(), Some("/home/dev/project"));
+        assert!(matches!(spec.workdir, Some(WorkdirSpec::Persistent { .. })));
+    }
+
+    #[test]
+    fn session_new_explains_a_missing_cwd() {
+        let rig = RigMeta {
+            agent: Some("deepwriter".to_string()),
+            ..Default::default()
+        };
+        let err = new_session_spec(
+            &new_request("/home/dev/missing"),
+            &rig,
+            std::path::Path::new("/data"),
+        )
+        .expect_err("missing cwd");
+        assert!(format!("{err:?}").contains("_meta.rig.workdir"));
+    }
+
+    #[test]
+    fn session_new_refuses_a_guest_path_the_sandbox_needs() {
+        let rig = RigMeta {
+            agent: Some("deepwriter".to_string()),
+            ..Default::default()
+        };
+        let err = new_session_spec(&new_request("/etc"), &rig, std::path::Path::new("/data"))
+            .expect_err("reserved path");
+        assert!(format!("{err:?}").contains("guest workdir"));
+    }
+
+    #[test]
+    fn session_list_filters_by_project_agent_and_recycled() {
+        let sessions = vec![
+            record("a", "deepwriter", "/home/dev/one", SessionStatus::Idle),
+            record(
+                "b",
+                "repo.slopkit.dev/deepwriter@latest",
+                "/home/dev/one",
+                SessionStatus::Stopped,
+            ),
+            record("c", "slack-agent", "/home/dev/one", SessionStatus::Idle),
+            record("d", "deepwriter", "/home/dev/two", SessionStatus::Idle),
+            record("e", "deepwriter", "/home/dev/one", SessionStatus::Recycled),
+        ];
+
+        let all = list_infos(sessions.clone(), None, None);
+        assert_eq!(all.len(), 4, "recycled sessions are hidden");
+
+        let project = list_infos(sessions.clone(), Some("/home/dev/one"), None);
+        let ids: Vec<String> = project.iter().map(|i| i.session_id.to_string()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+
+        let mine = list_infos(sessions.clone(), Some("/home/dev/one"), Some("deepwriter"));
+        let ids: Vec<String> = mine.iter().map(|i| i.session_id.to_string()).collect();
+        assert_eq!(ids, vec!["a", "b"], "the image ref matches the bare name");
+
+        let stopped = list_infos(sessions, None, Some("slack-agent"));
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].title.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn session_meta_rejects_malformed_values() {
+        let mut meta = Meta::new();
+        meta.insert("rig".to_string(), serde_json::json!({"agent": 7}));
+        assert!(rig_meta(&Some(meta)).is_err());
+        let mut meta = Meta::new();
+        meta.insert(
+            "rig".to_string(),
+            serde_json::json!({"agent": "deepwriter", "unknown": true}),
+        );
+        let parsed = rig_meta(&Some(meta)).expect("unknown keys are ignored");
+        assert_eq!(parsed.agent.as_deref(), Some("deepwriter"));
+        assert!(rig_meta(&None).expect("absent meta").agent.is_none());
+    }
+
     #[tokio::test]
     async fn load_replays_one_user_chunk_per_prompt_in_order() {
         let bridge = AcpBridge::new(SessionLogStore::new(1024));
@@ -831,6 +1222,57 @@ mod tests {
         assert_eq!(replayed.len(), 6, "{replayed:?}");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reloaded_connection_streams_the_running_turn() {
+        let (transport, mut peer) = Channel::duplex();
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.push_update(
+            "s1",
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "before"},
+            }),
+        );
+        // What `session/load` does now: take the replay snapshot and the live
+        // receiver together, then replay the snapshot to the client.
+        let (updates, history) = bridge.subscribe_with_snapshot("s1");
+        assert_eq!(history.len(), 1);
+
+        let relay = tokio::spawn(Agent.builder().connect_with(transport, async move |cx| {
+            relay_session_updates(cx, SessionId::from("s1"), updates).await
+        }));
+
+        // The running turn keeps producing chunks after the reload.
+        bridge.push_update(
+            "s1",
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "after"},
+            }),
+        );
+
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(1), peer.rx.next())
+            .await
+            .expect("a live frame")
+            .expect("a transport frame");
+        let TransportFrame::Single(RawJsonRpcMessage::Notification(notification)) = frame else {
+            panic!("expected a session update notification, got {frame:?}");
+        };
+        assert_eq!(notification.method.as_ref(), "session/update");
+        let params = notification
+            .params
+            .map(agent_client_protocol::RawJsonRpcParams::into_value)
+            .unwrap_or(serde_json::Value::Null);
+        assert_eq!(
+            params["update"]["content"]["text"],
+            serde_json::json!("after"),
+            "the live update reaches the reloaded connection, and the snapshot is not replayed twice"
+        );
+
+        drop(peer);
+        let _ = relay.await;
+    }
+
     fn upgrade_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
@@ -849,8 +1291,12 @@ mod tests {
 
     #[test]
     fn subprotocol_token_binds_one_session() {
-        let store = SessionTokenStore::default();
-        let minted = store.mint_session_token("s1", vec![ACP_SCOPE.into()], 60_000);
+        let store = TokenStore::new("global", TokenStore::DEFAULT_SESSION_TTL_MS);
+        let minted = store.mint(rig_runtime_core::tokens::TokenSpec::session(
+            "s1",
+            &[scope::ACP],
+            60_000,
+        ));
         let mut headers = upgrade_headers();
         headers.insert(
             header::SEC_WEBSOCKET_PROTOCOL,
@@ -864,8 +1310,12 @@ mod tests {
 
     #[test]
     fn query_token_is_the_fallback() {
-        let store = SessionTokenStore::default();
-        let minted = store.mint_session_token("s2", vec![ACP_SCOPE.into()], 60_000);
+        let store = TokenStore::new("global", TokenStore::DEFAULT_SESSION_TTL_MS);
+        let minted = store.mint(rig_runtime_core::tokens::TokenSpec::session(
+            "s2",
+            &[scope::ACP],
+            60_000,
+        ));
         let headers = upgrade_headers();
         match ws_scope(
             &store,
@@ -879,7 +1329,7 @@ mod tests {
 
     #[test]
     fn first_message_marker_starts_unbound() {
-        let store = SessionTokenStore::default();
+        let store = TokenStore::new("global", TokenStore::DEFAULT_SESSION_TTL_MS);
         let mut headers = upgrade_headers();
         headers.insert(
             header::SEC_WEBSOCKET_PROTOCOL,
@@ -946,9 +1396,17 @@ mod tests {
 
     #[test]
     fn expired_tokens_and_missing_scope_are_rejected() {
-        let store = SessionTokenStore::default();
-        let expired = store.mint_session_token("s1", vec![ACP_SCOPE.into()], -1);
-        let no_scope = store.mint_session_token("s1", vec!["read".into()], 60_000);
+        let store = TokenStore::new("global", TokenStore::DEFAULT_SESSION_TTL_MS);
+        let expired = store.mint(rig_runtime_core::tokens::TokenSpec::session(
+            "s1",
+            &[scope::ACP],
+            -1,
+        ));
+        let no_scope = store.mint(rig_runtime_core::tokens::TokenSpec::session(
+            "s1",
+            &[scope::CONTEXT],
+            60_000,
+        ));
         let mut headers = upgrade_headers();
         for minted in [expired, no_scope] {
             headers.insert(

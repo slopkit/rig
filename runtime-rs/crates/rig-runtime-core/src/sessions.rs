@@ -1102,6 +1102,7 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         backend: record.backend.clone(),
         work: record.work.clone(),
         workdir: record.workdir.clone(),
+        guest_workdir: record.fs.as_ref().map(|fs| fs.guest_workdir().to_string()),
         env: record.env.clone(),
     })
 }
@@ -1302,6 +1303,7 @@ mod tests {
         record.fs = Some(crate::session_fs::SessionFs {
             home_dir: home.to_string(),
             workdir_host_path: format!("{home}/../workdir"),
+            guest_workdir: crate::bwrap::GUEST_WORKDIR.to_string(),
             root_store_path: "/nix/store/x".into(),
             nix_upper: None,
             nix_work: None,
@@ -1493,6 +1495,7 @@ mod tests {
             record.fs = Some(crate::session_fs::SessionFs {
                 home_dir: home.to_string_lossy().into_owned(),
                 workdir_host_path: format!("{}/../workdir", home.display()),
+                guest_workdir: crate::bwrap::GUEST_WORKDIR.to_string(),
                 root_store_path: "/nix/store/x".into(),
                 nix_upper: None,
                 nix_work: None,
@@ -1611,6 +1614,7 @@ mod tests {
             backend: "nix".to_string(),
             work: None,
             workdir: None,
+            guest_workdir: None,
             env: Default::default(),
         };
         registry.begin_create(&mut spec).unwrap();

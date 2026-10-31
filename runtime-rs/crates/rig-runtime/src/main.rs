@@ -13,6 +13,7 @@ use axum::{
 };
 use rig_core::core::error::RigError;
 use rig_core::registry::pull::load_user_repositories;
+use rig_runtime_core::tokens::{scope, Token, TokenSpec, TokenStore};
 use rig_runtime_core::{
     config::RuntimeConfig,
     schemas::parse_workdir_spec,
@@ -32,7 +33,8 @@ mod ws;
 pub(crate) struct AppState {
     pub(crate) token: Arc<String>,
     pub(crate) registry: Arc<SessionRegistry>,
-    pub(crate) session_tokens: Arc<rig_runtime_core::web::SessionTokenStore>,
+    /// Every credential the runtime issues, plus the administrative token.
+    pub(crate) tokens: Arc<TokenStore>,
     /// One shared, short-TTL catalog cache: the Start session form lists what
     /// the configured repositories publish without fetching per page load.
     pub(crate) catalog: Arc<rig_core::registry::catalog::CatalogCache>,
@@ -40,7 +42,6 @@ pub(crate) struct AppState {
     /// from the user-global config (`load_user_repositories`); tests point it at
     /// a stub server without touching the process environment.
     pub(crate) repositories: Arc<Vec<String>>,
-    pub(crate) default_agent: Option<String>,
     pub(crate) data_dir: PathBuf,
     pub(crate) transcript_dist: Option<PathBuf>,
     pub(crate) gc_grace_ms: u64,
@@ -108,10 +109,12 @@ async fn main() {
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
-        session_tokens: Arc::new(rig_runtime_core::web::SessionTokenStore::default()),
+        tokens: Arc::new(TokenStore::new(
+            config.token.clone(),
+            TokenStore::DEFAULT_SESSION_TTL_MS,
+        )),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         repositories: Arc::new(load_user_repositories()),
-        default_agent: std::env::var("RIG_DEFAULT_AGENT").ok(),
         data_dir: config.data_dir.clone(),
         transcript_dist,
         gc_grace_ms: config.gc_grace_ms,
@@ -119,7 +122,7 @@ async fn main() {
         gc_permits: gc_permits.clone(),
     };
     let reaper = state.registry.clone();
-    let reaper_tokens = state.session_tokens.clone();
+    let reaper_tokens = state.tokens.clone();
     let tick = config.lifecycle_tick_ms;
     let gc_grace_ms = state.gc_grace_ms;
     let recycle_retention_ms = state.recycle_retention_ms;
@@ -271,8 +274,17 @@ fn exit_with(message: String) -> ! {
 
 #[allow(deprecated)] // routes the deprecated login-ticket mint for the legacy UI link
 fn router(state: AppState) -> Router {
+    // `POST /v1/sessions` answers to `session:create` as well as to the
+    // administrative token, because that is what a connect ticket redeems into.
+    // Everything else stays administrative.
+    let scoped = Router::new()
+        .route("/sessions", post(create_session))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_session_create,
+        ));
     let api = Router::new()
-        .route("/sessions", post(create_session).get(list_sessions))
+        .route("/sessions", get(list_sessions))
         .route("/sessions/by-name/{name}", get(get_by_name))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/suspend", post(suspend_session))
@@ -283,6 +295,7 @@ fn router(state: AppState) -> Router {
         .route("/sessions/{id}/acp", post(acp_request))
         .route("/sessions/{id}/token", post(mint_session_token))
         .route("/login-tickets", post(mint_login_ticket))
+        .route("/connect-tickets", post(mint_connect_ticket))
         .route("/gc", post(run_gc))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -292,14 +305,19 @@ fn router(state: AppState) -> Router {
             Router::new()
                 .route("/sessions/{id}/logs/ws", get(ws::logs_ws))
                 .route("/sessions/{id}/attach/ws", get(ws::attach_ws))
-                .route("/sessions/{id}/shell/ws", get(ws::shell_ws)),
-        );
+                .route("/sessions/{id}/shell/ws", get(ws::shell_ws))
+                .route("/sessions/{id}/exec/ws", get(ws::exec_ws)),
+        )
+        // The ticket is the credential here, so this route sits outside the
+        // bearer layer on purpose.
+        .merge(Router::new().route("/connect-tickets/redeem", post(redeem_connect_ticket)))
+        .merge(scoped);
 
     let web = web::routes(state.clone());
     let acp = acp_transport::acp_router(
         state.registry.clone(),
-        state.default_agent.clone(),
-        state.session_tokens.clone(),
+        state.data_dir.clone(),
+        state.tokens.clone(),
     )
     .layer(middleware::from_fn_with_state(
         state.clone(),
@@ -347,42 +365,147 @@ async fn require_bearer(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if authorized(&state.token, request.headers()) {
+    if authorized_admin(&state, request.headers()) {
         next.run(request).await
     } else {
         (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response()
     }
 }
 
-pub(crate) fn authorized(token: &str, headers: &HeaderMap) -> bool {
+/// The secret presented on this request: `Authorization: Bearer` or the token
+/// cookie. Resolving it is [`authenticate`]'s job, not this function's.
+fn presented_credential(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
         if let Some(bearer) = value.strip_prefix("Bearer ") {
-            if constant_time_eq(token, bearer.trim()) {
-                return true;
-            }
+            return Some(bearer.trim().to_string());
         }
     }
-    if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
-        for part in cookie.split(';') {
-            if let Some(value) = part.trim().strip_prefix("rig-runtime-token=") {
-                if constant_time_eq(token, value) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
+    rig_runtime_core::web::read_cookie(Some(cookie), rig_runtime_core::web::TOKEN_COOKIE)
 }
 
-pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
+/// Read a `access_token`/`token` value out of a query string.
+pub(crate) fn query_credential(query: &str) -> Option<&str> {
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "access_token" || key == "token" {
+            return Some(value);
+        }
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    None
+}
+
+/// Resolve the credential on this request through the one token store. Every
+/// route authorizes by asking this for a [`Token`] and then checking scopes, so
+/// there is no second place where a secret is compared.
+pub(crate) fn authenticate(state: &AppState, headers: &HeaderMap) -> Option<Token> {
+    state.tokens.validate(&presented_credential(headers)?)
+}
+
+/// The administrative credential, and only it. A session-bound token never
+/// satisfies this, whatever scopes it was minted with.
+/// Scopes a connect ticket redeems into. Enough to create sessions and drive
+/// them from an editor; not enough to stop someone else's work or touch GC.
+const CONNECT_SCOPES: [&str; 5] = [
+    scope::SESSION_CREATE,
+    scope::ACP,
+    scope::CONTEXT,
+    scope::GIT,
+    scope::UPLOAD,
+];
+
+/// Lifetime of a redeemed connect token (30 days).
+const CONNECT_TOKEN_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// `POST /v1/sessions` accepts the administrative token or one scoped to create
+/// sessions. A session-bound token never creates sessions, whatever it holds.
+async fn require_session_create(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let allowed = authenticate(&state, request.headers()).is_some_and(|token| {
+        token.is_administrative()
+            || (token.session_id.is_none() && token.allows(scope::SESSION_CREATE))
+    });
+    if allowed {
+        next.run(request).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response()
+    }
+}
+
+/// `POST /v1/connect-tickets` — mint a one-time ticket an editor link carries.
+///
+/// A URL ends up in history and logs, so a ticket is the only credential that may
+/// travel in one. Redeeming it yields a scoped token, never the administrative
+/// secret.
+async fn mint_connect_ticket(State(state): State<AppState>) -> Response {
+    let minted = state.tokens.mint(TokenSpec::ticket(
+        &CONNECT_SCOPES,
+        TokenStore::DEFAULT_TICKET_TTL_MS,
+    ));
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "ticket": minted.token,
+            "expiresAt": minted.record.expires_at,
+            "scopes": CONNECT_SCOPES,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct RedeemTicketBody {
+    ticket: String,
+}
+
+/// `POST /v1/connect-tickets/redeem` — trade a ticket for a scoped token. This
+/// route has no bearer requirement: the ticket is the credential, it is good for
+/// one use, and it expires.
+async fn redeem_connect_ticket(
+    State(state): State<AppState>,
+    Json(body): Json<RedeemTicketBody>,
+) -> Response {
+    let Some(ticket) = state.tokens.redeem(&body.ticket) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "ticket is invalid or already used\n",
+        )
+            .into_response();
+    };
+    let scopes: Vec<&str> = CONNECT_SCOPES
+        .into_iter()
+        .filter(|scope| ticket.allows(scope))
+        .collect();
+    if scopes.len() != CONNECT_SCOPES.len() {
+        return (StatusCode::UNAUTHORIZED, "ticket is not a connect ticket\n").into_response();
+    }
+    let minted = state.tokens.mint(TokenSpec {
+        session_id: None,
+        scopes: CONNECT_SCOPES.iter().map(|s| s.to_string()).collect(),
+        ttl_ms: CONNECT_TOKEN_TTL_MS,
+        one_time: false,
+    });
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "token": minted.token,
+            "scopes": minted.record.scopes,
+            "expiresAt": minted.record.expires_at,
+        })),
+    )
+        .into_response()
+}
+
+pub(crate) fn authorized_admin(state: &AppState, headers: &HeaderMap) -> bool {
+    authenticate(state, headers).is_some_and(|token| token.is_administrative())
 }
 
 #[derive(Deserialize)]
@@ -393,6 +516,10 @@ struct CreateSessionBody {
     backend: Option<String>,
     work: Option<SessionWork>,
     workdir: Option<serde_json::Value>,
+    /// Guest path the workdir is bound onto. An editor sends its project
+    /// directory so the agent's file paths resolve there.
+    #[serde(default)]
+    guest_workdir: Option<String>,
     env: Option<BTreeMap<String, String>>,
 }
 
@@ -408,6 +535,7 @@ async fn create_session(
         backend,
         work: body.work,
         workdir: body.workdir.as_ref().and_then(parse_workdir_spec),
+        guest_workdir: body.guest_workdir,
         env: body.env.unwrap_or_default(),
     };
     let record = match state.registry.begin_create(&mut spec) {
@@ -508,6 +636,7 @@ async fn session_files_route(
             rig_runtime_core::session_files::root_files(
                 std::path::Path::new(&fs.home_dir),
                 std::path::Path::new(&fs.workdir_host_path),
+                fs.guest_workdir(),
                 limit,
             )
         })
@@ -534,6 +663,66 @@ struct FileQuery {
     path: String,
 }
 
+/// Largest upload the runtime accepts. Sized for screenshots and logs; a
+/// repository does not arrive one file at a time.
+fn max_upload_bytes() -> usize {
+    std::env::var("RIG_MAX_UPLOAD_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(25 * 1024 * 1024)
+}
+
+/// `POST /v1/sessions/{id}/files?path=…` — write a file under `$HOME/uploads/`.
+///
+/// Uploads stay out of the workdir, so an editor attachment never becomes part of
+/// a commit and never shows up in `git status`. The response carries the guest
+/// path, which is what the agent should reference.
+async fn session_upload_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if query.path.trim().is_empty() {
+        return bad_request("missing file path");
+    }
+    let Some(fs) = session_fs(&state, &id) else {
+        return not_found("session", &id);
+    };
+    let limit = max_upload_bytes();
+    if body.len() > limit {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("upload is {} bytes, the limit is {limit}\n", body.len()),
+        )
+            .into_response();
+    }
+    let path = query.path.clone();
+    let home = PathBuf::from(&fs.home_dir);
+    let bytes = body.to_vec();
+    let written = tokio::task::spawn_blocking(move || {
+        let (host, guest) = rig_runtime_core::session_files::upload_path(&home, &path)?;
+        if let Some(parent) = host.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| RigError::new(format!("cannot create upload dir: {e}")))?;
+        }
+        std::fs::write(&host, &bytes)
+            .map_err(|e| RigError::new(format!("cannot write upload: {e}")))?;
+        Ok::<_, RigError>((guest, bytes.len()))
+    })
+    .await;
+    match written {
+        Ok(Ok((path, size))) => (
+            StatusCode::CREATED,
+            Json(json!({ "sessionId": id, "path": path, "size": size })),
+        )
+            .into_response(),
+        Ok(Err(err)) => bad_request(&err.to_string()),
+        Err(err) => internal(RigError::new(format!("upload task failed: {err}"))),
+    }
+}
+
 /// `GET /v1/sessions/{id}/file?path=home/agent/...` — a text preview from the
 /// virtual agent filesystem. Paths outside the home or workdir are rejected.
 async fn session_file_route(
@@ -551,6 +740,7 @@ async fn session_file_route(
         rig_runtime_core::session_files::read_file(
             std::path::Path::new(&fs.home_dir),
             std::path::Path::new(&fs.workdir_host_path),
+            fs.guest_workdir(),
             &query.path,
         )
     })
@@ -625,28 +815,6 @@ fn session_fs(state: &AppState, id: &str) -> Option<rig_runtime_core::session_fs
         .and_then(|session| session.fs)
 }
 
-/// Bearer token from the `Authorization` header or the `access_token`/`token`
-/// query fallback. Returns the raw value; validation happens at the call site.
-fn extract_session_token<'a>(headers: &'a HeaderMap, query: &'a str) -> Option<&'a str> {
-    if let Some(value) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(bearer) = value.strip_prefix("Bearer ") {
-            return Some(bearer.trim());
-        }
-    }
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
-        if key == "access_token" || key == "token" {
-            return Some(value);
-        }
-    }
-    None
-}
-
 /// Auth for the session data routes: either the global bearer/cookie, or a
 /// session-scoped token that carries `context`, `git`, or `acp` and matches the
 /// requested session.
@@ -655,9 +823,6 @@ async fn session_data_auth(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if authorized(&state.token, request.headers()) {
-        return next.run(request).await;
-    }
     let id = request
         .uri()
         .path()
@@ -668,16 +833,23 @@ async fn session_data_auth(
     if id.is_empty() {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
-    let raw = extract_session_token(request.headers(), request.uri().query().unwrap_or(""));
-    let Some(scoped) = raw.and_then(|token| state.session_tokens.validate_session_token(token))
-    else {
+    // Header/cookie first, then the query fallback the direct-mode embed uses.
+    let presented = query_credential(request.uri().query().unwrap_or("")).map(str::to_string);
+    let token = match authenticate(&state, request.headers()) {
+        Some(token) => Some(token),
+        None => presented.and_then(|raw| state.tokens.validate(&raw)),
+    };
+    let Some(token) = token else {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     };
-    if scoped.session_id != id
-        || !(scoped.has_scope("context")
-            || scoped.has_scope("git")
-            || scoped.has_scope(acp_transport::ACP_SCOPE))
-    {
+    // Reading needs a read scope; writing an upload needs its own, so a token
+    // handed to a file viewer cannot deposit files.
+    let required: &[&str] = if request.method() == axum::http::Method::POST {
+        &[scope::UPLOAD]
+    } else {
+        &[scope::CONTEXT, scope::GIT, scope::ACP]
+    };
+    if !token.admits(&id) || !token.allows_any(required) {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     next.run(request).await
@@ -688,7 +860,13 @@ async fn session_data_auth(
 fn session_data_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/sessions/{id}/context", get(session_context_route))
-        .route("/v1/sessions/{id}/files", get(session_files_route))
+        .route(
+            "/v1/sessions/{id}/files",
+            get(session_files_route)
+                .post(session_upload_route)
+                // The default 2 MiB body limit is smaller than a screenshot.
+                .layer(axum::extract::DefaultBodyLimit::max(max_upload_bytes())),
+        )
         .route("/v1/sessions/{id}/file", get(session_file_route))
         .route(
             "/v1/sessions/{id}/git/status",
@@ -744,7 +922,7 @@ async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -
     match state.registry.delete(&id).await {
         Ok(true) => {
             if let Some(session) = resolved {
-                state.session_tokens.revoke_session(&session.id);
+                state.tokens.revoke_session(&session.id);
             }
             StatusCode::NO_CONTENT.into_response()
         }
@@ -771,7 +949,7 @@ async fn stop_session(State(state): State<AppState>, Path(id): Path<String>) -> 
     match state.registry.stop(&id).await {
         Ok(record) => {
             // A stopped session is over: its tokens must not outlive it.
-            state.session_tokens.revoke_session(&record.id);
+            state.tokens.revoke_session(&record.id);
             Json(record).into_response()
         }
         Err(err) => bad_request_or_not_found(err),
@@ -811,36 +989,50 @@ async fn mint_session_token(
         Ok(None) => return not_found("session", &id),
         Err(err) => return internal(err),
     };
-    let scopes = body
+    let scopes: Vec<String> = body
         .scopes
         .filter(|scopes| !scopes.is_empty())
         .unwrap_or_else(|| {
             vec![
-                acp_transport::ACP_SCOPE.to_string(),
-                "context".to_string(),
-                "git".to_string(),
+                scope::ACP.to_string(),
+                scope::CONTEXT.to_string(),
+                scope::GIT.to_string(),
             ]
         });
+    // The wildcard belongs to the administrative token that configuration
+    // supplies. A caller cannot mint their way into it.
+    if scopes.iter().any(|scope| scope == scope::ALL) {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("the {} scope cannot be minted\n", scope::ALL),
+        )
+            .into_response();
+    }
     let ttl_ms = body
         .ttl_ms
-        .unwrap_or(rig_runtime_core::web::SessionTokenStore::DEFAULT_SESSION_TTL_MS)
-        .clamp(
-            1_000,
-            rig_runtime_core::web::SessionTokenStore::MAX_SESSION_TTL_MS,
-        );
-    let minted = state
-        .session_tokens
-        .mint_session_token(&session.id, scopes, ttl_ms);
+        .unwrap_or(state.tokens.default_ttl_ms())
+        .clamp(1_000, TokenStore::MAX_SESSION_TTL_MS);
+    let minted = state.tokens.mint(TokenSpec::session(
+        &session.id,
+        &scope_refs(&scopes),
+        ttl_ms,
+    ));
     (
         StatusCode::CREATED,
         Json(json!({
             "token": minted.token,
-            "sessionId": minted.session.session_id,
-            "scopes": minted.session.scopes,
-            "expiresAt": minted.session.expires_at,
+            "sessionId": minted.record.session_id,
+            "scopes": minted.record.scopes,
+            "expiresAt": minted.record.expires_at,
         })),
     )
         .into_response()
+}
+
+/// Borrow a `Vec<String>` of scopes as `&[&str]` for [`TokenSpec`]. Minting from
+/// names is the common case; the endpoint takes them from a request body.
+fn scope_refs(scopes: &[String]) -> Vec<&str> {
+    scopes.iter().map(String::as_str).collect()
 }
 
 /// `POST /v1/login-tickets` — bearer-authenticated mint of a strictly one-time
@@ -853,11 +1045,11 @@ async fn mint_session_token(
 /// those callers move to session tokens.
 #[deprecated(note = "legacy one-time login link; use a session token instead")]
 async fn mint_login_ticket(State(state): State<AppState>) -> Response {
-    (
-        StatusCode::CREATED,
-        Json(json!({ "token": state.session_tokens.issue_login_ticket() })),
-    )
-        .into_response()
+    let minted = state.tokens.mint(TokenSpec::ticket(
+        &[scope::WEB],
+        TokenStore::DEFAULT_TICKET_TTL_MS,
+    ));
+    (StatusCode::CREATED, Json(json!({ "token": minted.token }))).into_response()
 }
 
 fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<String>) -> Response {
@@ -1032,10 +1224,12 @@ mod tests {
         AppState {
             token: Arc::new("global-token".to_string()),
             registry,
-            session_tokens: Arc::new(rig_runtime_core::web::SessionTokenStore::default()),
+            tokens: Arc::new(TokenStore::new(
+                "global-token",
+                TokenStore::DEFAULT_SESSION_TTL_MS,
+            )),
             catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
             repositories: Arc::new(Vec::new()),
-            default_agent: None,
             data_dir: dir.to_path_buf(),
             transcript_dist: None,
             gc_grace_ms: 0,
@@ -1052,6 +1246,7 @@ mod tests {
             backend: "nix".to_string(),
             work: None,
             workdir: None,
+            guest_workdir: None,
             env: Default::default(),
         };
         state.registry.begin_create(&mut spec).expect("create").id
@@ -1101,6 +1296,7 @@ mod tests {
             backend: "nix".to_string(),
             work: None,
             workdir: None,
+            guest_workdir: None,
             env: Default::default(),
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
@@ -1110,6 +1306,7 @@ mod tests {
         record.fs = Some(rig_runtime_core::session_fs::SessionFs {
             home_dir: home.to_string_lossy().into_owned(),
             workdir_host_path: workdir.to_string_lossy().into_owned(),
+            guest_workdir: rig_runtime_core::bwrap::GUEST_WORKDIR.to_string(),
             root_store_path: "/nix/store/does-not-exist".to_string(),
             nix_upper: None,
             nix_work: None,
@@ -1186,8 +1383,8 @@ mod tests {
 
         // A token without a data scope is rejected.
         let read = state
-            .session_tokens
-            .mint_session_token(&id, vec!["read".into()], 60_000);
+            .tokens
+            .mint(TokenSpec::session(&id, &["read"], 60_000));
         let (status, _) = call(
             state.clone(),
             get(
@@ -1200,8 +1397,8 @@ mod tests {
 
         // A context-scoped token for this session is accepted.
         let scoped = state
-            .session_tokens
-            .mint_session_token(&id, vec!["context".into()], 60_000);
+            .tokens
+            .mint(TokenSpec::session(&id, &[scope::CONTEXT], 60_000));
         let (status, _) = call(
             state.clone(),
             get(
@@ -1222,10 +1419,11 @@ mod tests {
         let workdir = dir.path().join("workdir");
         std::fs::create_dir_all(&workdir).unwrap();
         let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
-        let other =
-            state
-                .session_tokens
-                .mint_session_token("someone-else", vec!["context".into()], 60_000);
+        let other = state.tokens.mint(TokenSpec::session(
+            "someone-else",
+            &[scope::CONTEXT],
+            60_000,
+        ));
         let (status, _) = call(
             state.clone(),
             get(
@@ -1235,6 +1433,85 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Every scope against the routes that exist today. The matrix is the guard
+    /// for the one-token-model refactor: a route that stops checking a scope, or
+    /// a token that starts satisfying one it was not minted with, fails here.
+    #[tokio::test]
+    async fn scope_matrix_against_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        // Data routes accept context, git, or acp; session creation does not.
+        let allowed_on_data = [scope::CONTEXT, scope::GIT, scope::ACP];
+        for granted in [
+            scope::ACP,
+            scope::CONTEXT,
+            scope::GIT,
+            scope::UPLOAD,
+            scope::SESSION_CREATE,
+            scope::WEB,
+        ] {
+            let minted = state
+                .tokens
+                .mint(TokenSpec::session(&id, &[granted], 60_000));
+            let expected = if allowed_on_data.contains(&granted) {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            let (status, _) = call(
+                state.clone(),
+                get(
+                    &format!("/v1/sessions/{id}/context?access_token={}", minted.token),
+                    None,
+                ),
+            )
+            .await;
+            assert_eq!(status, expected, "context route with scope {granted}");
+
+            // The administrative API is never reachable with a session token,
+            // whatever it was minted with.
+            let (status, _) = call(state.clone(), get("/v1/sessions", Some(&minted.token))).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "admin route with scope {granted}"
+            );
+        }
+
+        // The administrative token still reaches both.
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}/context"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(state, get("/v1/sessions", Some("global-token"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_wildcard_scope_cannot_be_minted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session(&state);
+        let (status, _) = call(
+            state,
+            post(
+                &format!("/v1/sessions/{id}/token"),
+                Some("global-token"),
+                r#"{"scopes":["*"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -1385,6 +1662,282 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
+    /// A session created for an editor lists and previews its workdir at the
+    /// client path, which is where the editor will open the file.
+    #[tokio::test]
+    async fn files_route_follows_the_guest_workdir() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        init_repo(&workdir);
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        // Repoint the session at a client path the way a create request does.
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
+        let mut record = store.get(&id).expect("get").expect("record");
+        let mut fs = record.fs.clone().expect("fs");
+        fs.guest_workdir = "/home/dev/project".to_string();
+        record.fs = Some(fs);
+        store.upsert(&record).expect("upsert");
+
+        let (status, body) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/files?root=1"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let files = body["files"].as_array().unwrap();
+        assert!(
+            files.iter().any(|f| f == "home/dev/project/tracked.txt"),
+            "{files:?}"
+        );
+        assert!(!files.iter().any(|f| f == "home/agent/workdir/tracked.txt"));
+
+        let (status, body) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/file?path=home/dev/project/tracked.txt"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["content"], json!("one\n"));
+    }
+
+    fn upload_request(uri: &str, bearer: &str, bytes: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(Body::from(bytes))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn an_upload_lands_in_the_home_and_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        let (status, body) = call(
+            state.clone(),
+            upload_request(
+                &format!("/v1/sessions/{id}/files?path=shots/hi.png"),
+                "global-token",
+                b"\x89PNG binary".to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["path"], json!("/home/agent/uploads/shots/hi.png"));
+        assert_eq!(body["size"], json!(11));
+        assert_eq!(
+            std::fs::read(home.join("uploads/shots/hi.png")).unwrap(),
+            b"\x89PNG binary"
+        );
+        // Uploads never touch the workdir.
+        assert!(!workdir.join("shots").exists());
+
+        // The virtual root lists it for the Files tab.
+        let (status, body) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/files?root=1"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let files = body["files"].as_array().unwrap();
+        assert!(
+            files.iter().any(|f| f == "home/agent/uploads/shots/hi.png"),
+            "{files:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_needs_the_upload_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        let reader = state
+            .tokens
+            .mint(TokenSpec::session(&id, &[scope::CONTEXT], 60_000));
+        let (status, _) = call(
+            state.clone(),
+            upload_request(
+                &format!("/v1/sessions/{id}/files?path=a.txt"),
+                &reader.token,
+                b"hi".to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a reader cannot upload");
+
+        let uploader = state
+            .tokens
+            .mint(TokenSpec::session(&id, &[scope::UPLOAD], 60_000));
+        let (status, _) = call(
+            state.clone(),
+            upload_request(
+                &format!("/v1/sessions/{id}/files?path=a.txt"),
+                &uploader.token,
+                b"hi".to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // The uploader cannot read files back with that scope alone.
+        let (status, _) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/context?access_token={}", uploader.token),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_upload_refuses_escapes_and_oversized_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        for path in ["../escape.txt", ".ssh/id", "a//b"] {
+            let (status, _) = call(
+                state.clone(),
+                upload_request(
+                    &format!("/v1/sessions/{id}/files?path={path}"),
+                    "global-token",
+                    b"x".to_vec(),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+        assert!(!dir.path().join("escape.txt").exists());
+
+        let oversized = vec![0u8; max_upload_bytes() + 1];
+        let (status, _) = call(
+            state.clone(),
+            upload_request(
+                &format!("/v1/sessions/{id}/files?path=big.bin"),
+                "global-token",
+                oversized,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn a_connect_ticket_redeems_into_a_scoped_token_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+
+        let (status, body) = call(
+            state.clone(),
+            post("/v1/connect-tickets", Some("global-token"), ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let ticket = body["ticket"].as_str().expect("ticket").to_string();
+        assert_eq!(
+            body["scopes"],
+            json!(["session:create", "acp", "context", "git", "upload"])
+        );
+
+        let (status, body) = call(
+            state.clone(),
+            post(
+                "/v1/connect-tickets/redeem",
+                None,
+                &json!({ "ticket": ticket }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "the ticket is the credential");
+        let token = body["token"].as_str().expect("token").to_string();
+
+        // The token creates a session...
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/sessions",
+                Some(&token),
+                &json!({ "agent": "deepwriter" }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // ...and nothing administrative.
+        let (status, _) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(state.clone(), post("/v1/gc", Some(&token), "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // The ticket is spent.
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/connect-tickets/redeem",
+                None,
+                &json!({ "ticket": ticket }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_session_token_cannot_create_sessions_even_with_the_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session(&state);
+        let minted = state.tokens.mint(TokenSpec::session(
+            &id,
+            &[scope::SESSION_CREATE, scope::ACP],
+            60_000,
+        ));
+        let (status, _) = call(
+            state,
+            post(
+                "/v1/sessions",
+                Some(&minted.token),
+                &json!({ "agent": "deepwriter" }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn mint_endpoints_require_bearer_auth() {
         let dir = tempfile::tempdir().unwrap();
@@ -1412,8 +1965,8 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
         let token = body["token"].as_str().expect("token").to_string();
-        assert!(state.session_tokens.redeem_login_ticket(&token));
-        assert!(!state.session_tokens.redeem_login_ticket(&token));
+        assert!(state.tokens.redeem(&token).is_some());
+        assert!(!state.tokens.redeem(&token).is_some());
     }
 
     #[tokio::test]
@@ -1435,16 +1988,13 @@ mod tests {
         assert_eq!(body["sessionId"].as_str(), Some(id.as_str()));
         assert_eq!(body["scopes"], json!(["acp", "context", "git"]));
         let token = body["token"].as_str().expect("token");
-        let minted = state
-            .session_tokens
-            .validate_session_token(token)
-            .expect("valid token");
-        assert_eq!(minted.session_id, id);
-        assert!(minted.has_scope("acp"));
+        let minted = state.tokens.validate(token).expect("valid token");
+        assert_eq!(minted.session_id.as_deref(), Some(id.as_str()));
+        assert!(minted.allows(scope::ACP));
 
         // Revoking the session drops it.
-        assert_eq!(state.session_tokens.revoke_session(&id), 1);
-        assert!(state.session_tokens.validate_session_token(token).is_none());
+        assert_eq!(state.tokens.revoke_session(&id), 1);
+        assert!(state.tokens.validate(token).is_none());
     }
 
     #[tokio::test]
@@ -1480,8 +2030,8 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(body["scopes"], json!(["read"]));
         let token = body["token"].as_str().expect("token");
-        let minted = state.session_tokens.validate_session_token(token).unwrap();
-        assert!(!minted.has_scope("acp"));
+        let minted = state.tokens.validate(token).unwrap();
+        assert!(!minted.allows(scope::ACP));
         // The requested hour is within the cap.
         assert!(minted.expires_at > chrono::Utc::now().timestamp_millis() + 3_000_000);
     }

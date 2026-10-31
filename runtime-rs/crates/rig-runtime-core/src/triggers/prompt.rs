@@ -270,6 +270,7 @@ async fn create_trigger_session(
         backend: "nix".to_string(),
         work: None,
         workdir: target.workdir.clone(),
+        guest_workdir: None,
         env: target.env.clone(),
     };
     match registry.create(&mut spec).await {

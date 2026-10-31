@@ -408,11 +408,13 @@ Fetching layers from a **named registry** is required from day one (not deferred
 | [`docs/adr/`](./docs/adr/) | **Accepted ADRs** (see [`README`](./docs/adr/README.md)) |
 | [`docs/adr/2026-08-30-flake-architecture-adr.md`](./docs/adr/2026-08-30-flake-architecture-adr.md) | Flake-native layers & agents |
 | [`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md) | Root devenv = monorepo DX only |
+| [`docs/adr/2026-10-31-editor-acp-proxy-adr.md`](./docs/adr/2026-10-31-editor-acp-proxy-adr.md) | Editors drive rig agents over ACP through a stdio proxy |
 | [`docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md`](./docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md) | Native skills + harness modules |
 | [`docs/superpowers/specs/2026-09-12-layer-triggers-design.md`](./docs/superpowers/specs/2026-09-12-layer-triggers-design.md) | Layer webhook triggers + trigger providers |
 | [`docs/superpowers/specs/2026-09-13-trigger-session-identity-design.md`](./docs/superpowers/specs/2026-09-13-trigger-session-identity-design.md) | Trigger `session` Mustache; Slack workspace+channel upsert |
 | [`docs/superpowers/specs/2026-09-13-opencode-acp-session-service-design.md`](./docs/superpowers/specs/2026-09-13-opencode-acp-session-service-design.md) | OpenCode ACP session service |
 | [`docs/superpowers/specs/2026-10-27-runtime-web-ui-ux-fixes-design.md`](./docs/superpowers/specs/2026-10-27-runtime-web-ui-ux-fixes-design.md) | Runtime web UI fixes (session list, start form, chat) |
+| [`docs/superpowers/specs/2026-10-31-editor-acp-proxy-design.md`](./docs/superpowers/specs/2026-10-31-editor-acp-proxy-design.md) | Editor ACP proxy (`rig acp`), guest path identity, uploads, remote sync |
 | `docs/superpowers/roadmap.md` | Deferred / unlocked features |
 | `docs/superpowers/research/` | Protocol, suspend, MicroVM notes |
 

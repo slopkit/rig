@@ -128,6 +128,54 @@ pub enum Command {
         #[command(flatten)]
         args: PublishArgs,
     },
+    /// Serve an ACP agent over stdio for an editor (T3 Code, Zed, ...).
+    Acp {
+        /// Agent image the session runs. Required unless the editor supplies
+        /// `_meta.rig.agent` itself.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Serve one existing session instead of creating them.
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
+        /// Keep the files in a named directory on the runtime instead of binding
+        /// the editor's path.
+        #[arg(long = "workdir-persistent", value_name = "NAME")]
+        workdir_persistent: Option<String>,
+        /// Clone this repository on the runtime and work there.
+        #[arg(long = "workdir-clone", value_name = "URL")]
+        workdir_clone: Option<String>,
+        /// Branch or tag for `--workdir-clone`.
+        #[arg(long = "workdir-ref", value_name = "REF")]
+        workdir_ref: Option<String>,
+        /// Runtime URL, or a name saved by `rig runtime use`.
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Redeem a connect ticket from the runtime page, save the runtime, print
+        /// the editor entry, and exit.
+        #[arg(long, value_name = "TICKET")]
+        ticket: Option<String>,
+        /// Editor to configure with `--ticket`: zed, t3, or none.
+        #[arg(long, value_name = "EDITOR")]
+        editor: Option<String>,
+        /// The `rig://` link the runtime page hands out. Implies `--ticket`.
+        #[arg(long, value_name = "URI")]
+        link: Option<String>,
+    },
+    /// Transport shim for `autobahn`: speaks the little of `ssh` it uses.
+    ///
+    /// Hidden because nobody types it. `rig acp` writes a script that points
+    /// `AUTOBAHN_SSH` here.
+    #[command(hide = true)]
+    AcpRsh {
+        #[arg(long, value_name = "SESSION")]
+        session: String,
+        /// Runtime URL, or a name saved by `rig runtime use`.
+        #[arg(long)]
+        runtime: Option<String>,
+        /// The `ssh` argv Autobahn would have passed.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
     /// Attach stdin/stdout to a session's agent process.
     Attach {
         #[arg(value_name = "SESSION")]

@@ -266,6 +266,7 @@ pub async fn connect_acp_work(
     stdin: ChildStdin,
     stdout: ChildStdout,
     handshake_timeout_ms: Option<u64>,
+    guest_workdir: &str,
 ) -> Result<AcpWorkClient, RigError> {
     let inner = Arc::new(Inner {
         stdin: tokio::sync::Mutex::new(Some(stdin)),
@@ -309,7 +310,7 @@ pub async fn connect_acp_work(
     let (_id, rx) = client
         .request(
             "session/new",
-            json!({"cwd": "/home/agent/workdir", "mcpServers": []}),
+            json!({"cwd": guest_workdir, "mcpServers": []}),
         )
         .await;
     let created = match AcpWorkClient::await_response(rx, timeout).await {

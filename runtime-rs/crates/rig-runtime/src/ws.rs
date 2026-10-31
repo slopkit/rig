@@ -1,14 +1,20 @@
-//! WebSocket endpoints: logs, attach (agent stdio), and shell (PTY).
+//! WebSocket endpoints: logs, attach (agent stdio), shell (PTY), and exec
+//! (a command with pipes, no terminal).
 //!
 //! Auth accepts the bearer header, the `rig-runtime-token` cookie, or
 //! `?access_token=`/`?token=` (browsers cannot set headers on WebSocket).
+//!
+//! Exec carries a command instead of a terminal: the first client text frame is
+//! `{"command":[…]}` (optionally `env`), the server answers `{"ready":true}`,
+//! binary frames are stdin (client to server) and stdout or stderr tagged with a
+//! leading `0x01`/`0x02` (server to client), and `{"exit":N}` ends the stream.
 //!
 //! Wire contract (`runtime/src/attach*.ts`): raw bytes both directions; resize
 //! is a 5-byte frame `0x1E, cols>>8, cols, rows>>8, rows`. Shell sends
 //! `[rig-runtime] pty ready` after spawn and `[rig-runtime] shell exited` on
 //! teardown; attach sends `[rig-runtime] attach ready`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 
 use axum::{
@@ -20,7 +26,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
-use rig_runtime_core::bwrap::{bwrap_enter_args, BwrapOpts, GUEST_WORKDIR};
+use rig_runtime_core::bwrap::{bwrap_enter_args, BwrapOpts};
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
 use rig_runtime_core::session_logs::{session_log_store, LogStream};
 
@@ -43,12 +49,12 @@ pub(crate) fn ws_authorized(
     headers: &HeaderMap,
     query: &HashMap<String, String>,
 ) -> bool {
-    if let Some(token) = query_token(query) {
-        if crate::constant_time_eq(&state.token, token) {
-            return true;
+    if let Some(presented) = query_token(query) {
+        if let Some(token) = state.tokens.validate(presented) {
+            return token.is_administrative();
         }
     }
-    crate::authorized(&state.token, headers)
+    crate::authorized_admin(state, headers)
 }
 
 fn resize_frame(bytes: &[u8]) -> Option<(u16, u16)> {
@@ -214,6 +220,239 @@ pub async fn shell_ws(
     ws.on_upgrade(move |socket| shell_loop(socket, session, raw_secrets))
 }
 
+/// A command to run inside the session root over the exec channel.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ExecRequest {
+    command: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+const EXEC_STDOUT: u8 = 0x01;
+const EXEC_STDERR: u8 = 0x02;
+
+/// `GET /v1/sessions/{id}/exec/ws` — run one command in the session root with
+/// pipes, no terminal.
+///
+/// The administrative token passes. A session token passes when it carries the
+/// `acp` scope and is bound to this session: prompting an agent already runs
+/// arbitrary commands, so exec is the same authority, and the ACP proxy needs it
+/// as a transport.
+pub async fn exec_ws(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    use rig_runtime_core::tokens::scope;
+    let Some(token) = query_token(&query)
+        .and_then(|presented| state.tokens.validate(presented))
+        .or_else(|| crate::authenticate(&state, &headers))
+    else {
+        return (axum::http::StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    };
+    let Ok(Some(session)) = state.registry.resolve(&id) else {
+        return (axum::http::StatusCode::NOT_FOUND, "session not found\n").into_response();
+    };
+    if !(token.admits(&session.id) && token.allows(scope::ACP)) {
+        return (axum::http::StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+    }
+    if matches!(
+        session.status,
+        SessionStatus::Stopped | SessionStatus::Failed | SessionStatus::Suspended
+    ) {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            format!("session {} is {}\n", session.id, session.status.as_str()),
+        )
+            .into_response();
+    }
+    ws.on_upgrade(move |socket| exec_loop(socket, session))
+}
+
+/// Spawn `command` inside the session root with pipes.
+fn spawn_exec(
+    session: &SessionRecord,
+    request: &ExecRequest,
+) -> Result<tokio::process::Child, rig_core::core::error::RigError> {
+    if request.command.is_empty() {
+        return Err(rig_core::core::error::RigError::new("exec needs a command"));
+    }
+    let fs = session
+        .fs
+        .as_ref()
+        .ok_or_else(|| rig_core::core::error::RigError::new("session has no filesystem"))?;
+    let argv = bwrap_enter_args(&BwrapOpts {
+        root_store_path: fs.root_store_path.clone(),
+        home_dir: fs.home_dir.clone(),
+        workdir_host_path: fs.workdir_host_path.clone(),
+        guest_workdir: Some(fs.guest_workdir().to_string()),
+        command: request.command.clone(),
+        // `--clearenv`: exec sees the layout variables and the caller's env
+        // only. Layer secrets are for the harness and the services, not for
+        // whatever the ACP proxy decides to run.
+        clear_env: Some(true),
+        env: request
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        ..Default::default()
+    })?;
+    tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| rig_core::core::error::RigError::new(format!("cannot spawn exec: {e}")))
+}
+
+/// Read a child pipe into the outgoing channel, tagged with its stream.
+async fn pump_exec<R>(
+    mut reader: R,
+    tag: u8,
+    tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) -> std::io::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buf).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        let mut frame = Vec::with_capacity(read + 1);
+        frame.push(tag);
+        frame.extend_from_slice(&buf[..read]);
+        if tx.send(frame).await.is_err() {
+            return Ok(());
+        }
+    }
+}
+
+async fn exec_loop(mut socket: WebSocket, session: SessionRecord) {
+    // First frame: the command.
+    let request = loop {
+        match socket.recv().await {
+            Some(Ok(Message::Text(text))) => match serde_json::from_str::<ExecRequest>(&text) {
+                Ok(request) => break request,
+                Err(err) => {
+                    let _ = socket
+                        .send(Message::Text(
+                            serde_json::json!({"error": format!("invalid exec request: {err}")})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    return;
+                }
+            },
+            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => continue,
+            _ => return,
+        }
+    };
+
+    let mut child = match spawn_exec(&session, &request) {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = socket
+                .send(Message::Text(
+                    serde_json::json!({"error": err.message}).to_string().into(),
+                ))
+                .await;
+            return;
+        }
+    };
+    let mut stdin = match child.stdin.take() {
+        Some(stdin) => stdin,
+        None => return,
+    };
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => return,
+    };
+    let stderr = match child.stderr.take() {
+        Some(stderr) => stderr,
+        None => return,
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let stdout_task = tokio::spawn(pump_exec(stdout, EXEC_STDOUT, tx.clone()));
+    let stderr_task = tokio::spawn(pump_exec(stderr, EXEC_STDERR, tx.clone()));
+    drop(tx);
+
+    let (mut sink, mut stream) = socket.split();
+    if sink
+        .send(Message::Text(
+            serde_json::json!({"ready": true, "pid": child.id()})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .is_err()
+    {
+        let _ = child.kill().await;
+        return;
+    }
+
+    let mut exit: Option<i32> = None;
+    let mut stdin_open = true;
+    loop {
+        tokio::select! {
+            chunk = rx.recv() => {
+                let Some(chunk) = chunk else { continue };
+                if sink.send(Message::Binary(chunk.into())).await.is_err() {
+                    let _ = child.kill().await;
+                    return;
+                }
+            }
+            message = stream.next() => {
+                match message {
+                    Some(Ok(Message::Binary(data))) if stdin_open => {
+                        use tokio::io::AsyncWriteExt;
+                        if stdin.write_all(&data).await.is_err() {
+                            stdin_open = false;
+                        }
+                    }
+                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                    _ => {
+                        // Client went away: stop the command.
+                        let _ = child.kill().await;
+                        return;
+                    }
+                }
+            }
+            status = child.wait(), if exit.is_none() => {
+                exit = status.ok().and_then(|status| status.code());
+                // Give the pumps a moment to deliver what is already buffered,
+                // then report the code.
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(250), async {
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                })
+                .await;
+                while let Ok(chunk) = rx.try_recv() {
+                    let _ = sink.send(Message::Binary(chunk.into())).await;
+                }
+                break;
+            }
+        }
+    }
+    // Dropping stdin closes the child's end.
+    drop(stdin);
+    let _ = sink
+        .send(Message::Text(
+            serde_json::json!({"exit": exit.unwrap_or(-1)})
+                .to_string()
+                .into(),
+        ))
+        .await;
+}
+
 async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: bool) {
     let Some(fs) = session.fs.clone() else {
         return;
@@ -232,10 +471,12 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
         ("PAGER".into(), "cat".into()),
         ("GIT_PAGER".into(), "cat".into()),
     ];
+    let guest_workdir = fs.guest_workdir().to_string();
     let argv = match bwrap_enter_args(&BwrapOpts {
         root_store_path: fs.root_store_path.clone(),
         home_dir: fs.home_dir.clone(),
         workdir_host_path: fs.workdir_host_path.clone(),
+        guest_workdir: Some(guest_workdir.clone()),
         command: vec![shell, "--noprofile".into(), "--norc".into(), "-i".into()],
         clear_env: Some(true),
         env,
@@ -255,7 +496,7 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
     };
     let mut command = portable_pty::CommandBuilder::new(&argv[0]);
     command.args(&argv[1..]);
-    command.cwd(GUEST_WORKDIR);
+    command.cwd(&guest_workdir);
     let child = match pty.slave.spawn_command(command) {
         Ok(child) => child,
         Err(_) => return,
@@ -338,4 +579,139 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
     let mut child = child;
     let _ = child.kill();
     read_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig_runtime_core::session_fs::SessionFs;
+
+    fn store_path(marker: &str, relative: &str) -> Option<String> {
+        let entries = std::fs::read_dir("/nix/store").ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.contains(marker) {
+                continue;
+            }
+            let candidate = entry.path().join(relative);
+            if candidate.is_file() || candidate.is_dir() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        None
+    }
+
+    fn bwrap_works() -> bool {
+        let Ok(bwrap) = rig_runtime_core::bwrap::resolve_bwrap() else {
+            return false;
+        };
+        std::process::Command::new(bwrap)
+            .args(["--ro-bind", "/", "/", "/bin/true"])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    /// A session whose root has the directories bwrap expects, as a real session
+    /// root does, with `home/agent` bound from a temp dir.
+    fn test_session(dir: &std::path::Path) -> SessionRecord {
+        let root = dir.join("root");
+        for path in ["home/agent", "nix/store", "tmp", "dev", "proc", "etc"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for path in ["etc/resolv.conf", "etc/hosts"] {
+            std::fs::write(root.join(path), "").unwrap();
+        }
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut record = SessionRecord::new(
+            "s1".to_string(),
+            None,
+            "echo".to_string(),
+            "nix".to_string(),
+            "2026-10-31T00:00:00.000Z".to_string(),
+        );
+        record.fs = Some(SessionFs {
+            home_dir: home.to_string_lossy().into_owned(),
+            workdir_host_path: workdir.to_string_lossy().into_owned(),
+            guest_workdir: "/home/dev/project".to_string(),
+            root_store_path: root.to_string_lossy().into_owned(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+        });
+        record
+    }
+
+    /// The exec channel runs its command inside the session root, at the guest
+    /// workdir, and separates stdout from stderr.
+    #[test]
+    fn exec_runs_the_command_at_the_guest_workdir() {
+        let Some(bash) = store_path("-bash-", "bin/bash") else {
+            return;
+        };
+        let Some(coreutils) = store_path("-coreutils-", "bin") else {
+            return;
+        };
+        if !bwrap_works() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_session(dir.path());
+
+        let request = ExecRequest {
+            command: vec![
+                bash,
+                "-c".to_string(),
+                "pwd; printf out; printf err >&2; exit 7".to_string(),
+            ],
+            env: [("PATH".to_string(), format!("{coreutils}:/bin:/usr/bin"))]
+                .into_iter()
+                .collect(),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (code, out, err) = runtime.block_on(async move {
+            let mut child = spawn_exec(&session, &request).expect("spawn");
+            let stdout = child.stdout.take().unwrap();
+            let stderr = child.stderr.take().unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+            let a = tokio::spawn(pump_exec(stdout, EXEC_STDOUT, tx.clone()));
+            let b = tokio::spawn(pump_exec(stderr, EXEC_STDERR, tx.clone()));
+            drop(tx);
+            let status = child.wait().await.expect("wait");
+            let _ = a.await;
+            let _ = b.await;
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            while let Ok(frame) = rx.try_recv() {
+                let (tag, rest) = frame.split_first().unwrap();
+                if *tag == EXEC_STDOUT {
+                    out.extend_from_slice(rest);
+                } else {
+                    err.extend_from_slice(rest);
+                }
+            }
+            (status.code(), out, err)
+        });
+        assert_eq!(code, Some(7));
+        assert_eq!(String::from_utf8_lossy(&out), "/home/dev/project\nout");
+        assert_eq!(String::from_utf8_lossy(&err), "err");
+    }
+
+    #[test]
+    fn exec_refuses_an_empty_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_session(dir.path());
+        let request = ExecRequest {
+            command: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        assert!(spawn_exec(&session, &request).is_err());
+    }
 }

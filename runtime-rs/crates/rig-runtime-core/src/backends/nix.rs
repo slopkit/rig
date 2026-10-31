@@ -183,7 +183,12 @@ impl NixBackend {
                 service_env.insert(key, value);
             }
         }
-        service_env.insert("CI_PROJECT_DIR".into(), "/home/agent/workdir".into());
+        let guest_workdir = session
+            .fs
+            .as_ref()
+            .map(|fs| fs.guest_workdir().to_string())
+            .unwrap_or_else(|| crate::bwrap::GUEST_WORKDIR.to_string());
+        service_env.insert("CI_PROJECT_DIR".into(), guest_workdir);
         let gitlab_host = secrets
             .iter()
             .find(|(key, _)| key == "GITLAB_HOST")
@@ -273,6 +278,7 @@ impl Backend for NixBackend {
             &PrepareInput {
                 session_id: spec.id.clone(),
                 workdir: workdir.clone(),
+                guest_workdir: spec.guest_workdir.clone(),
                 root_store_path: outputs.root.clone(),
                 materialize_store_path: outputs.materialize.clone(),
                 clone_token,

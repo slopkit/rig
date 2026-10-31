@@ -152,8 +152,72 @@ fn secure_connector() -> Result<tokio_tungstenite::Connector, RigError> {
     Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
 }
 
-type Ws =
+pub(crate) type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Open an authenticated WebSocket to a runtime path, with the endpoint's TLS
+/// trust. Shared by attach, shell, and exec.
+pub(crate) async fn connect_ws_path(
+    endpoint: &RuntimeEndpoint,
+    path: &str,
+) -> Result<Ws, RigError> {
+    let url = authenticated_ws_url(endpoint, path);
+    let request = url
+        .into_client_request()
+        .map_err(|e| RigError::new(format!("invalid websocket URL: {e}")))?;
+    let connector = Some(if endpoint.insecure_tls {
+        insecure_connector()
+    } else {
+        secure_connector()?
+    });
+    let (ws, _response) =
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
+            .await
+            .map_err(|e| RigError::new(connect_error_message(&e.to_string())))?;
+    Ok(ws)
+}
+
+/// A TLS failure on a remote runtime is almost always a certificate the CLI does
+/// not trust, so name the knob instead of leaving the user with the rustls text.
+pub(crate) fn connect_error_message(detail: &str) -> String {
+    let lowered = detail.to_ascii_lowercase();
+    let untrusted = lowered.contains("certificate")
+        || lowered.contains("unknownissuer")
+        || lowered.contains("invalid peer certificate");
+    if untrusted {
+        format!(
+            "websocket error: {detail} (a self-signed runtime certificate needs \
+             RIG_RUNTIME_INSECURE_TLS=1)"
+        )
+    } else {
+        format!("websocket error: {detail}")
+    }
+}
+
+/// WebSocket URL for a runtime path, with the endpoint token in the query
+/// (browsers and tungstenite cannot always set headers on an upgrade).
+pub(crate) fn authenticated_ws_url(endpoint: &RuntimeEndpoint, path: &str) -> String {
+    let base = if let Some(rest) = endpoint.base_url.strip_prefix("https") {
+        format!("wss{rest}")
+    } else if let Some(rest) = endpoint.base_url.strip_prefix("http") {
+        format!("ws{rest}")
+    } else {
+        endpoint.base_url.clone()
+    };
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("access_token", &endpoint.token);
+    format!(
+        "{}{}?{}",
+        base.trim_end_matches('/'),
+        path,
+        serializer.finish()
+    )
+}
 
 async fn connect(
     endpoint: &RuntimeEndpoint,
@@ -368,5 +432,13 @@ mod tests {
             ws_url(&endpoint, "/v1/sessions/x/shell/ws", Surface::Shell, true),
             "wss://127.0.0.1:7443/v1/sessions/x/shell/ws?access_token=dev&raw_secrets=1"
         );
+    }
+
+    #[test]
+    fn a_certificate_failure_names_the_knob() {
+        let message = connect_error_message("Tls(\"invalid peer certificate: UnknownIssuer\")");
+        assert!(message.contains("RIG_RUNTIME_INSECURE_TLS"), "{message}");
+        let plain = connect_error_message("Connection refused (os error 111)");
+        assert!(!plain.contains("RIG_RUNTIME_INSECURE_TLS"), "{plain}");
     }
 }
