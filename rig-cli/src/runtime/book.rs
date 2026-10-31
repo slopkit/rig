@@ -93,6 +93,17 @@ pub fn save(paths: &Paths, book: &RuntimeBook) -> Result<(), RigError> {
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
 }
 
+/// The name `current` points at when no usable entry backs it.
+///
+/// An entry disappears when its token or URL is empty, which is how a login with
+/// an empty token used to leave the book claiming a runtime it had dropped.
+pub fn unusable_current(book: &RuntimeBook) -> Option<&str> {
+    match (&book.current, current(book)) {
+        (Some(name), None) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
 pub fn current(book: &RuntimeBook) -> Option<SavedRuntime> {
     book.runtimes
         .iter()
@@ -110,6 +121,13 @@ pub fn login(
     let name = name
         .map(str::to_string)
         .unwrap_or_else(|| default_name_for_url(&url));
+    // `load` drops entries with an empty token, so saving one would report
+    // "(current)" and then behave as if nothing was saved.
+    if token.trim().is_empty() {
+        return Err(RigError::new(
+            "runtime login needs a non-empty token: pass --token or set RIG_RUNTIME_TOKEN",
+        ));
+    }
     let mut book = load(paths);
     let entry = SavedRuntime {
         name: name.clone(),
@@ -179,6 +197,38 @@ mod tests {
         // Unparseable and host-less values fall back.
         assert_eq!(default_name_for_url("one.example"), "runtime");
         assert_eq!(default_name_for_url(""), "runtime");
+    }
+
+    #[test]
+    fn an_empty_token_is_refused_not_saved() {
+        let dir = std::env::temp_dir().join(format!("rig-book-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = Paths::with_home(&dir, &dir, &dir);
+        let err = login(&paths, "https://one.example", "", Some("prod")).expect_err("refused");
+        assert!(err.message.contains("non-empty token"), "{}", err.message);
+        assert!(login(&paths, "https://one.example", "  ", None).is_err());
+        assert!(load(&paths).runtimes.is_empty(), "nothing was written");
+        assert!(current(&load(&paths)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_current_name_without_a_usable_entry_is_reported() {
+        let book = RuntimeBook {
+            current: Some("prod".to_string()),
+            runtimes: Vec::new(),
+        };
+        assert_eq!(unusable_current(&book), Some("prod"));
+        let healthy = RuntimeBook {
+            current: Some("prod".to_string()),
+            runtimes: vec![SavedRuntime {
+                name: "prod".to_string(),
+                url: "https://one.example".to_string(),
+                token: "t".to_string(),
+            }],
+        };
+        assert_eq!(unusable_current(&healthy), None);
+        assert_eq!(unusable_current(&RuntimeBook::default()), None);
     }
 
     #[test]
