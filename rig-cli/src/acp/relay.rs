@@ -1039,7 +1039,16 @@ mod tests {
         };
         let app = Router::new().route(
             "/v1/acp",
-            get(|ws: WebSocketUpgrade| async move {
+            get(|headers: axum::http::HeaderMap, ws: WebSocketUpgrade| async move {
+                // `/v1/acp` takes the administrative token as a header, not as a
+                // query parameter. A query-only client gets 401 here.
+                assert_eq!(
+                    headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("Bearer t"),
+                    "the upgrade must carry the token as a header"
+                );
                 ws.on_upgrade(|mut socket| async move {
                     loop {
                         let Some(Ok(message)) = socket.recv().await else { return };

@@ -162,9 +162,25 @@ pub(crate) async fn connect_ws_path(
     path: &str,
 ) -> Result<Ws, RigError> {
     let url = authenticated_ws_url(endpoint, path);
-    let request = url
+    let mut request = url
         .into_client_request()
         .map_err(|e| RigError::new(format!("invalid websocket URL: {e}")))?;
+    // The query token is a fallback the runtime accepts for *session* tokens on
+    // some paths. `/v1/acp` only takes the administrative token as a header, so
+    // send it as one; attach and shell accept the header too.
+    if !endpoint.token.is_empty() {
+        use tokio_tungstenite::tungstenite::http::{header::AUTHORIZATION, HeaderValue};
+        match HeaderValue::from_str(&format!("Bearer {}", endpoint.token)) {
+            Ok(value) => {
+                request.headers_mut().insert(AUTHORIZATION, value);
+            }
+            Err(_) => {
+                return Err(RigError::new(
+                    "the runtime token cannot be sent as an Authorization header",
+                ));
+            }
+        }
+    }
     let connector = Some(if endpoint.insecure_tls {
         insecure_connector()
     } else {
