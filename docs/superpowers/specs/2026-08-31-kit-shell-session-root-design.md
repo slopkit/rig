@@ -66,6 +66,7 @@ Notes:
 - Materialize may still create **its own** subdirectories (`skills/`, `secrets/`, …). “No wrapper subdirectory” means no extra nesting above that tree.
 - Host rig monorepo is **not** auto-mounted. Visibility of the project is only via the session workdir configuration.
 - `/nix/store` is no longer always read-only: sessions whose overlay state was prepared get a writable per-session store (overlay over the shared store plus a writable `/nix/var/nix`) — see [writable per-session Nix store](./2026-10-08-writable-session-nix-store-design.md).
+- “FHS-ish” means `/bin` plus a `/usr/bin` mirror of it, not a FHS root: a `buildEnv` links packages under `/bin`, and the root builder then symlinks each `/bin` entry into `/usr/bin`, so a script whose shebang is `#!/usr/bin/env bash` or `#!/usr/bin/python3` runs inside the session. `pathsToLink` still carries `/usr`, so a package's own `/usr/lib` files land there, but the mirror covers `/bin` entries only — nothing is added to `/usr/local/bin`.
 
 ## Layer → devenv
 

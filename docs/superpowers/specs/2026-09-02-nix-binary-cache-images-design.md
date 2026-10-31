@@ -20,7 +20,9 @@ is `nix copy`.
    are that layer’s `packages` only. A package-less layer is not a bwrap
    root; it still merges into agent roots via the composition. Do not copy the
    closure into `$out`. `/bin/bash` is a store symlink when bash is in
-   `packages`.
+   `packages`. Every `/bin` entry is also mirrored under `/usr/bin` with a
+   relative link, so the FHS interpreter paths scripts hardcode
+   (`#!/usr/bin/env bash`, `#!/usr/bin/python3`) resolve inside a session.
 2. **Publish** runs `nix copy --to file://…` for each layer that has
    packages, the agent root, and the materialize derivation, then uploads
    that cache dir to `$repo/cache/` (`nix-cache-info`, `*.narinfo`,
