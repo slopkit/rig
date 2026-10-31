@@ -37,12 +37,22 @@ pub fn run(
             return 1;
         }
     }
+    // A local runtime shares this machine, so its files need no synchronization.
+    let sync: Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>> =
+        if endpoint::is_local_url(&endpoint.base_url) {
+            None
+        } else {
+            Some(std::sync::Arc::new(crate::acp::sync::RemoteSync::new(
+                &endpoint.base_url,
+            )))
+        };
     let options = RelayOptions {
         agent,
         session,
         workdir: workdir
             .as_ref()
             .map(|workdir| serde_json::to_value(workdir).unwrap_or(serde_json::Value::Null)),
+        sync,
         version: BUILD_INFO.version,
     };
     match block_on(relay::run(
@@ -87,6 +97,57 @@ fn resolve_endpoint(
         "no runtime named '{value}'; saved: {}",
         names.join(", ")
     )))
+}
+
+/// `rig acp-rsh`: the `ssh` Autobahn thinks it is calling.
+///
+/// Autobahn runs `ssh -T -o … -- <host> <command>` and speaks its own protocol
+/// over stdio. Everything before `--` is an option this transport does not need,
+/// the host is a label, and the command runs inside the session root over the
+/// runtime's exec channel. No SSH server exists on either side.
+pub fn rsh(out: &Output, session: &str, runtime: Option<&str>, argv: &[String]) -> i32 {
+    let Some(command) = parse_ssh_argv(argv) else {
+        out.error(&crate::core::error::RigError::new(
+            "acp-rsh expects `<options> -- <host> <command>`",
+        ));
+        return 1;
+    };
+    let paths = Paths::from_env();
+    let endpoint = match resolve_endpoint(&paths, runtime) {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            out.error(&err);
+            return 1;
+        }
+    };
+    match crate::runtime::exec::run(&endpoint, session, &remote_argv(&command)) {
+        Ok(code) => code,
+        Err(err) => {
+            out.error(&err);
+            1
+        }
+    }
+}
+
+/// The argv the exec channel runs. `ssh` runs its command through a shell, and
+/// Autobahn's commands rely on that, so this does too.
+pub fn remote_argv(command: &str) -> Vec<String> {
+    vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()]
+}
+
+/// The command Autobahn wants run: everything after the host, joined.
+///
+/// The option prefix ends at `--`, which Autobahn always sends (it is what stops
+/// a hostile host from being read as `ProxyCommand`). Without it there is nothing
+/// to transport.
+pub fn parse_ssh_argv(argv: &[String]) -> Option<String> {
+    let separator = argv.iter().position(|arg| arg == "--")?;
+    let rest = &argv[separator + 1..];
+    let (_host, command) = rest.split_first()?;
+    if command.is_empty() {
+        return None;
+    }
+    Some(command.join(" "))
 }
 
 /// The workdir flags are mutually exclusive; clap enforces one of each kind.
@@ -135,6 +196,51 @@ mod tests {
         );
         assert!(workdir_from_flags(Some("a"), Some("b"), None).is_err());
         assert!(workdir_from_flags(None, None, Some("main")).is_err());
+    }
+
+    #[test]
+    fn the_ssh_argv_is_read_the_way_autobahn_writes_it() {
+        let argv: Vec<String> = [
+            "-T",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "BatchMode=yes",
+            "--",
+            "rig-session",
+            "sh -c 'uname -m'",
+        ]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+        assert_eq!(parse_ssh_argv(&argv).as_deref(), Some("sh -c 'uname -m'"));
+
+        // A command with no argument still runs.
+        let argv: Vec<String> = ["--", "host", "/usr/bin/true"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        assert_eq!(parse_ssh_argv(&argv).as_deref(), Some("/usr/bin/true"));
+
+        // No separator, or no command: nothing to transport.
+        let argv: Vec<String> = ["-T", "host", "cmd"]
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+        assert!(parse_ssh_argv(&argv).is_none());
+        let argv: Vec<String> = ["--", "host"]
+            .iter()
+            .map(|value| value.to_string())
+            .collect();
+        assert!(parse_ssh_argv(&argv).is_none());
+    }
+
+    #[test]
+    fn the_remote_command_runs_under_a_shell() {
+        assert_eq!(
+            remote_argv("sh -c 'uname -m'"),
+            vec!["/bin/sh", "-c", "sh -c 'uname -m'"]
+        );
     }
 
     #[test]

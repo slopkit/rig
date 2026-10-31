@@ -39,6 +39,8 @@ pub struct RelayOptions<'a> {
     /// How the runtime holds the files. `None` leaves it to the runtime, which
     /// binds the client path when it can.
     pub workdir: Option<Value>,
+    /// File synchronization, for a runtime that does not share this machine.
+    pub sync: Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>>,
     pub version: &'a str,
 }
 
@@ -55,6 +57,8 @@ struct Relay {
     next_internal_id: u64,
     /// The pinned session id, once the runtime has answered for it.
     pinned_id: Option<String>,
+    /// A forwarded `session/new`, waiting for the runtime to name the session.
+    pending_new: Option<(String, String)>,
     /// Whether the pinned transcript was requested already.
     pinned_replayed: bool,
 }
@@ -63,6 +67,7 @@ struct RelayOptionsOwned {
     agent: Option<String>,
     session: Option<String>,
     workdir: Option<Value>,
+    sync: Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>>,
     version: String,
 }
 
@@ -73,6 +78,7 @@ impl Relay {
                 agent: options.agent.map(str::to_string),
                 session: options.session.map(str::to_string),
                 workdir: options.workdir.clone(),
+                sync: options.sync.clone(),
                 version: options.version.to_string(),
             },
             to_client: HashMap::new(),
@@ -81,6 +87,7 @@ impl Relay {
             internal_requests: HashMap::new(),
             next_internal_id: 1,
             pinned_id: None,
+            pending_new: None,
             pinned_replayed: false,
         }
     }
@@ -181,6 +188,39 @@ impl Relay {
         outbound
     }
 
+    /// Remember a forwarded `session/new`, so the answer can start file sync.
+    fn note_new_session(&mut self, request: &Value, forwarded: &Value) {
+        let Some(id) = request.get("id") else { return };
+        if forwarded.get("method").and_then(Value::as_str) != Some("session/new") {
+            return;
+        }
+        let cwd = request
+            .get("params")
+            .and_then(|params| params.get("cwd"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        self.pending_new = Some((id.to_string(), cwd));
+    }
+
+    /// The session id a `session/new` answer names, if this is that answer.
+    fn take_new_session(&mut self, frame: &Value) -> Option<(String, String)> {
+        if frame.get("method").is_some() {
+            return None;
+        }
+        let (pending_id, cwd) = self.pending_new.clone()?;
+        if frame.get("id").map(Value::to_string) != Some(pending_id) {
+            return None;
+        }
+        let session = frame
+            .get("result")
+            .and_then(|result| result.get("sessionId"))
+            .and_then(Value::as_str)?
+            .to_string();
+        self.pending_new = None;
+        Some((session, cwd))
+    }
+
     /// A frame from the runtime, ready for the editor.
     fn inbound(&mut self, mut frame: Value) -> Option<Value> {
         let method = frame
@@ -248,6 +288,7 @@ where
     let mut ws = connect_ws_path(endpoint, "/v1/acp").await?;
     let client = RuntimeClient::new(endpoint.clone())?;
     let mut relay = Relay::new(options);
+    let sync = relay.options.sync.clone();
     {
         use futures_util::SinkExt;
         ws.send(tokio_tungstenite::tungstenite::Message::Text(
@@ -317,6 +358,7 @@ where
                 let Some(outgoing) = relay.outbound(&frame) else {
                     continue;
                 };
+                relay.note_new_session(&frame, &outgoing);
                 send(&mut ws, &outgoing).await?;
             }
             incoming = futures_util::StreamExt::next(&mut ws) => {
@@ -340,13 +382,42 @@ where
                     }
                     continue;
                 }
+                let created = relay.take_new_session(&frame);
                 if let Some(ready) = relay.inbound(frame) {
                     write_frame(&mut output, &ready).await?;
+                }
+                if let Some((session, cwd)) = created {
+                    start_sync(&sync, &client, &session, &cwd).await;
                 }
             }
         }
     }
+    if let Some(sync) = &sync {
+        sync.stopped();
+    }
     Ok(())
+}
+
+/// Ask the runtime where the session keeps its files, and hand both paths to the
+/// sync engine. A failure here is reported and does not stop the session: the
+/// agent still works, the editor just does not see the files move.
+async fn start_sync(
+    sync: &Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>>,
+    client: &RuntimeClient,
+    session: &str,
+    client_cwd: &str,
+) {
+    let Some(sync) = sync else { return };
+    match client.get(session).await {
+        Ok(record) => {
+            let Some(fs) = record.fs else {
+                eprintln!("rig acp: session {session} has no filesystem to sync");
+                return;
+            };
+            sync.session_started(session, client_cwd, &fs.workdir_host_path);
+        }
+        Err(err) => eprintln!("rig acp: cannot read session {session} for sync: {err}"),
+    }
 }
 
 async fn send(ws: &mut crate::runtime::attach::Ws, frame: &Value) -> Result<(), RigError> {
@@ -491,6 +562,7 @@ mod tests {
             agent: Some("deepwriter"),
             session,
             workdir: None,
+            sync: None,
             version: "1.2.3",
         })
     }
@@ -569,6 +641,7 @@ mod tests {
             agent: Some("deepwriter"),
             session: None,
             workdir: Some(json!({ "kind": "persistent", "name": "editor" })),
+            sync: None,
             version: "1.2.3",
         });
         let outbound = relay
@@ -825,6 +898,7 @@ mod tests {
                 agent: Some("deepwriter"),
                 session: None,
                 workdir: None,
+                sync: None,
                 version: "9.9.9",
             };
             let relay = tokio::spawn(async move {

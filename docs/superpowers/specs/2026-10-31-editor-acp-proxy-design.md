@@ -250,10 +250,15 @@ command: a platform probe that ends in `exec` of the agent binary, and one
 `mkdir/cat/chmod/mv` install with the binary on stdin. It never uses `scp`, `sftp`,
 port forwarding, or an interactive session.
 
-So `rig acp` writes a per-session shim, points `AUTOBAHN_SSH` at it, and the shim
-forwards the trailing command to the exec channel. Nothing listens for SSH. No key
-material is added. The authority is the session's own, behind the same token as the
-ACP connection.
+So `rig acp` writes a per-session shim (`rig acp-rsh`), points `AUTOBAHN_SSH` at it,
+and the shim forwards the trailing command to the exec channel. Nothing listens for
+SSH. No key material is added. The authority is the session's own, behind the same
+token as the ACP connection.
+
+The relay learns the session's host workdir from `GET /v1/sessions/{id}` the first
+time a `session/new` answer arrives, because only the runtime knows where it put the
+files. A missing `autobahn` binary is reported and the session carries on: file sync
+is an improvement, not a precondition.
 
 The session root needs `sh` and coreutils for that install script. Both are already
 in the devenv root. `gzip` is optional: its absence makes autobahn resend the agent

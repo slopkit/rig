@@ -122,6 +122,11 @@ pub fn run() -> i32 {
                 workdir,
             )
         }
+        Some(Command::AcpRsh {
+            session,
+            runtime,
+            argv,
+        }) => crate::cli::commands::acp::rsh(&out, &session, runtime.as_deref(), &argv),
         Some(Command::Attach { target, runtime }) => {
             crate::cli::commands::attach::attach(&out, &target, runtime.as_deref())
         }

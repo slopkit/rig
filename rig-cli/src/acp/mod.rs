@@ -2,3 +2,4 @@
 //! to a rig runtime's `/v1/acp` WebSocket.
 
 pub mod relay;
+pub mod sync;

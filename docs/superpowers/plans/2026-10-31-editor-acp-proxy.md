@@ -122,14 +122,20 @@ certificate, asserting the error names the fix.
 
 ## 9. Autobahn over the exec channel
 
-The `AUTOBAHN_SSH` shim, group lifecycle (`rig-<session>` in
-`~/.autobahn/config.toml`), teardown on stdin close, and the argv contract pinned by a
-test.
+The `AUTOBAHN_SSH` shim (`rig acp-rsh`, hidden), the group in
+`~/.autobahn/config.toml` with its stanza and removal, the watcher lifecycle, and
+teardown on stdin close.
 
-Files: `rig-cli/src/acp/sync.rs`.
+Files: `rig-cli/src/acp/sync.rs`, `rig-cli/src/cli/commands/acp.rs`.
 
-**Tests:** shim argv parsing against the recorded Autobahn invocation, stdio
-piping, and a real sync against the e2e runtime when the binary is present.
+**Tests:** argv parsing against the invocation Autobahn's `ssh_argv` builds, the
+shell wrapping of its one-string command, group add/replace/remove against a
+sample config, group naming, shim quoting, and the policy that a missing
+`autobahn` binary is a message, not a failed session.
+
+**Not verifiable here:** autobahn is not on this machine and not in nixpkgs, so
+the watcher's own flags (`autobahn watch`) are unproven until someone runs it
+against a real binary. Everything on our side of the seam is pinned by tests.
 
 ## 10. Handing work back
 

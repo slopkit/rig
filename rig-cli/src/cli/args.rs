@@ -151,6 +151,21 @@ pub enum Command {
         #[arg(long)]
         runtime: Option<String>,
     },
+    /// Transport shim for `autobahn`: speaks the little of `ssh` it uses.
+    ///
+    /// Hidden because nobody types it. `rig acp` writes a script that points
+    /// `AUTOBAHN_SSH` here.
+    #[command(hide = true)]
+    AcpRsh {
+        #[arg(long, value_name = "SESSION")]
+        session: String,
+        /// Runtime URL, or a name saved by `rig runtime use`.
+        #[arg(long)]
+        runtime: Option<String>,
+        /// The `ssh` argv Autobahn would have passed.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
     /// Attach stdin/stdout to a session's agent process.
     Attach {
         #[arg(value_name = "SESSION")]
