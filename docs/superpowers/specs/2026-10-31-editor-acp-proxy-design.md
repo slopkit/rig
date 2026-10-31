@@ -1,0 +1,333 @@
+# Design: Editor ACP proxy for the rig runtime
+
+**Status:** Accepted
+**Date:** 2026-10-31
+**Related:** [ACP WebSocket transport](./2026-10-02-acp-websocket-transport-design.md), [OpenCode ACP session service](./2026-09-13-opencode-acp-session-service-design.md), [Flue hooks and session tokens](./2026-10-08-flue-hooks-and-session-tokens-design.md), [ADR: editor ACP proxy](../../adr/2026-10-31-editor-acp-proxy-adr.md), runtime [`AGENTS.md`](../../../AGENTS.md)
+
+## Problem
+
+The runtime already speaks ACP over a WebSocket at `/v1/acp`
+(`runtime-rs/crates/rig-runtime/src/acp_transport.rs`). It handles `initialize`,
+`session/new`, `session/load` with transcript replay, `session/prompt` with live
+`session/update` notifications, and `session/cancel`.
+
+No editor can use it. Every ACP editor launches the agent as a child process and
+talks newline-delimited JSON-RPC over its stdin and stdout. The runtime is a
+server on a port, and `rig-cli` contains no ACP code at all.
+
+So rig agents cannot be driven from T3 Code, Zed, or any other ACP client. The
+session page and the transcript renderer give a browser view, but not an editor
+thread with the project in front of it.
+
+## Decision
+
+Add `rig acp`, a subcommand of the existing portable `rig` binary. It is an ACP
+agent over stdio that relays JSON-RPC frames to a runtime `/v1/acp` WebSocket.
+Local and remote runtimes use the same code path and differ only in endpoint,
+TLS trust, and token.
+
+Six supporting decisions:
+
+1. **Relay, do not translate.** Frames cross the proxy unchanged except for request
+   id remapping. Only `initialize` is answered locally. Unknown and future ACP
+   methods reach the runtime instead of failing in a translation layer.
+2. **The agent's paths are the editor's paths.** A session's guest workdir becomes
+   the client's absolute `cwd`, so a path the agent prints is a path the editor can
+   open.
+3. **The runtime owns sessions.** The proxy creates nothing. It forwards
+   `session/new` and the runtime does the work.
+4. **One token model.** Scopes on one token store, validated in one place, for the
+   global bearer, session tokens, login tickets, and the new connect tickets.
+5. **Remote files sync with Autobahn**, driven through a `rig` transport shim. No
+   SSH server is added anywhere.
+6. **The runtime hands work back.** A session page and an agent card render a
+   connect button, a one-time ticket, a copyable command, and a `rig://` link.
+
+## Architecture
+
+```
+editor  ──stdio ACP──►  rig acp  ──wss /v1/acp──►  runtime session  ──►  harness
+                          │
+                          └── autobahn (remote only) ⇄ session workdir
+```
+
+The editor spawns `rig acp` the way it spawns any other agent. One proxy process
+serves every thread in that editor: each `session/new` becomes one runtime
+session, and the returned id is the rig session id, which is what makes
+`session/load` work when the editor reconnects.
+
+## The proxy
+
+`rig acp` lives in `rig-cli/src/acp/`. Flags: `--agent <name>`, `--runtime
+<url|book-name>`, `--session <name>` (pinned mode), `--editor <zed|t3|none>`.
+
+### Relay rules
+
+Stdin and stdout carry JSON-RPC only. Diagnostics go to stderr. Three rules:
+
+- **`initialize` is answered locally.** The proxy replies with protocol v1,
+  `loadSession: true`, and `agentInfo` naming rig, the agent, and the version. It
+  then opens the runtime WebSocket and performs its own `initialize` there, so the
+  editor's capabilities never reach the runtime.
+- **Request ids are remapped per direction.** Editor requests keep their ids toward
+  the runtime. Runtime-originated requests (today none, tomorrow permission
+  prompts) are allocated from a high range the editor never uses, and the response
+  is mapped back. A response is routed by looking up the id in the table for that
+  direction. Notifications pass through with no table.
+- **Everything else is forwarded verbatim**, including methods the runtime does not
+  implement. They fail at the runtime, which is the component that should fail
+  them, and the error reaches the editor in its own words.
+
+### Session creation
+
+`session/new` carries `cwd` and `mcpServers` in ACP, and no field for the agent.
+The proxy adds `_meta.rig = { agent, backend?, workdir? }` and forwards the request
+with `cwd` intact. The runtime honors both:
+
+- `cwd` becomes the session's guest workdir and, on a local runtime, the host bind
+  source.
+- `_meta.rig.agent` is required. The current `deepwriter` fallback
+  (`acp_transport.rs:341-343`) is removed, and a missing agent returns an error
+  listing the catalog.
+- `_meta.rig.backend` defaults to the runtime's configured default backend.
+
+`mcpServers` is ignored with one stderr line. rig's MCP declarations do not reach a
+harness today (`session_processes.rs:105-107` spawns each server with null stdio and
+no module reads `mcp.json`), so forwarding editor servers would create processes
+nothing talks to. The gap is recorded in [Not in scope](#not-in-scope).
+
+### Session listing, loading, pinning
+
+- **`session/load`** resumes a session that is `stopped`, `failed`, or `archived`,
+  then replays its transcript. Only `recycled` returns an error. Without this an
+  editor restart leaves dead threads.
+- **`session/list`** answers from the registry, filtered by agent and workdir, so an
+  editor can enumerate what it did not create. Zed's thread import and any sidebar
+  use it.
+- **`--session <name>`** pins the proxy to one existing session. `session/new`
+  returns that id without creating anything, then the stored transcript streams as
+  `session/update` notifications. This is the only path that lets the runtime hand a
+  session back to an editor, because neither T3 nor Zed accepts a link that opens a
+  thread by session id today.
+
+### Prompt content
+
+`PromptRequest` content blocks map as follows. The current `prompt_text`
+(`acp_transport.rs:438-449`) concatenates `text` only.
+
+| Block | Handling |
+|---|---|
+| `text` | Appended as today |
+| `resource_link` | Appended as its absolute path, so the agent reads the file itself |
+| `image` | Uploaded through the session file endpoint and appended as the path |
+| anything else | Dropped, with one stderr line |
+
+### Exit behavior
+
+When the editor kills the proxy, stdin closes. The proxy stops its Autobahn group
+and leaves the runtime session alive and idle, so the next `session/load` resumes
+the same work. Sessions end through the normal stop, suspend, and GC paths.
+
+## Runtime contract changes
+
+### Guest workdir is the client path
+
+The guest workdir is the constant `/home/agent/workdir` (`bwrap.rs:15`). An agent
+running in a session reports paths the editor cannot map to its project, on a
+local runtime as much as a remote one.
+
+The session's guest workdir becomes the client's absolute `cwd`:
+
+- `SessionFs` and `meta.json` gain the guest path. `SessionSpec` and the create
+  request carry it.
+- `bwrap_enter_args` binds the host workdir at that path, creates ancestor
+  directories above the read-only root, and passes `--chdir` to it.
+- `/home/agent/workdir` becomes a `--symlink` to the guest path, so
+  `CI_PROJECT_DIR` (`backends/nix.rs:186`), the worktrunk layer, and the flue layer
+  keep working unchanged.
+- The `./x` rewrite (`bwrap.rs:230-234`) becomes guest-workdir relative instead of
+  `$HOME` relative.
+- The shell PTY (`ws.rs:23,258`), the files virtual root
+  (`session_files.rs:33-34,50`), and the ACP service `cwd` (`acp_work.rs:312`)
+  follow the session value.
+
+Sessions created without a client path keep `/home/agent/workdir`, so triggers and
+web-created sessions are unaffected.
+
+### File uploads
+
+There is no write endpoint today, and axum's default body limit is 2 MiB.
+
+`POST /v1/sessions/{id}/files?path=…` accepts a raw body and writes it under
+`$HOME/uploads/`. Uploads stay out of the workdir, so an editor attachment never
+becomes part of a commit and never appears in `git status`. The path filters,
+sensitive-name list, and symlink checks are shared with the read path
+(`session_files.rs`). The body limit rises to a configured maximum. The `upload`
+scope authorizes it.
+
+The runtime's own chat composer gets attachments in the same change, using the same
+endpoint. That is the cheapest way to prove the endpoint without an editor.
+
+### Exec channel
+
+`GET /v1/sessions/{id}/exec/ws` spawns a command inside the session root with plain
+pipes, no PTY, streams stdin, forwards stdout and stderr, and returns the exit code.
+It reuses `ws.rs::shell_ws` minus `portable-pty`, and carries the same authorization
+as the shell channel.
+
+This exists for one reason: Autobahn needs to run commands on the far side and has
+no transport other than `ssh`. See [Remote](#remote).
+
+### One token model
+
+Tokens today are three unrelated code paths: a global bearer compared as a string
+(`authorized`), scoped session tokens in `SessionTokenStore` with the `acp`,
+`context`, and `git` scopes, and one-time login tickets.
+
+They become one token kind with scopes, minted and validated in one place, with one
+middleware. Scopes: `acp`, `context`, `git`, `session:create`, `upload`. The global
+bearer stays as the unscoped administrative token.
+
+## Remote
+
+### Connecting
+
+`rig acp --runtime <url|book-name>` resolves the endpoint exactly as every other
+`rig` command does, through `RUNTIME_URL`, the runtime book, and the connect file
+(`rig-cli/src/runtime/endpoint.rs`). TLS trust follows the same rules: local
+endpoints use the development certificate, remote endpoints use the system roots
+unless `RIG_RUNTIME_INSECURE_TLS` says otherwise.
+
+The runtime WebSocket accepts the global bearer as today. The proxy prefers a
+scoped token where it has one, so a long-lived editor process does not hold
+administrative authority.
+
+### Handing a session back
+
+Two affordances on the runtime web UI:
+
+- **Agent card** (`/agents/<name>`): "Connect editor". Mints a ticket scoped to that
+  agent and shows `rig acp --runtime https://… --agent <name>`, the T3 wizard values
+  (executable `rig`, one argument per row), and a `rig://acp?…` link.
+- **Session page**: the same, plus `--session <name>` for pinned mode and the
+  `rig attach` and `rig shell` commands for a human.
+
+`rig://acp?runtime=…&agent=…&ticket=…[&session=…]` redeems the ticket, writes the
+runtime into the book, writes the Zed `agent_servers` entry (T3 settings live behind
+a secret store, so T3 gets the snippet printed), and opens the editor at the project
+path.
+
+The link keeps the session id in its payload so that `zed://agent/thread/<id>`
+(discussion zed-industries/zed#66184) or `t3code://threads/<env>/<thread>` (issue
+pingdotgg/t3code#4996) becomes a one-line change once either ships. Neither is
+available today.
+
+Tickets redeem into a **scoped** token with `session:create`, `acp`, `context`,
+`git`, and `upload`. The global bearer never travels in a URL.
+
+### Files on a remote runtime
+
+No mount is possible. The pod has no sshd, the laptop sits behind NAT, and
+`/dev/fuse` is not wired into the deployment. So the files are synchronized.
+
+**Autobahn** does the sync. It is the only tool whose measurements hold up on trees
+with a large `.git` and a `node_modules`: 14 to 30 ms p50 propagation on a Chromium
+checkout, about 0.1% of a core idle, and memory that does not scale with the tree.
+The alternatives are slow (unison, 2 to 5 s per change), unmaintained (mutagen, no
+release since February 2025), heavy (syncthing, ten minutes for a 94k-file tree over
+localhost), or equally young (synx).
+
+Autobahn reaches a peer with `ssh`. It has no pluggable transport, and it blocks
+`ProxyCommand` on purpose. It does have `AUTOBAHN_SSH`, an override for the ssh
+binary, described in its source as a customization hook in the spirit of Mutagen's
+`MUTAGEN_SSH_PATH`.
+
+That is the seam. It invokes `ssh -T -o … -- <host> <command>` and speaks its
+protocol over the child's stdio. Everything it runs remotely is a POSIX shell
+command: a platform probe that ends in `exec` of the agent binary, and one
+`mkdir/cat/chmod/mv` install with the binary on stdin. It never uses `scp`, `sftp`,
+port forwarding, or an interactive session.
+
+So `rig acp` writes a per-session shim, points `AUTOBAHN_SSH` at it, and the shim
+forwards the trailing command to the exec channel. Nothing listens for SSH. No key
+material is added. The authority is the session's own, behind the same token as the
+ACP connection.
+
+The session root needs `sh` and coreutils for that install script. Both are already
+in the devenv root. `gzip` is optional: its absence makes autobahn resend the agent
+uncompressed.
+
+Autobahn gets one group named `rig-<session>` in the user's own
+`~/.autobahn/config.toml`, removed on exit. It shows up in `autobahn status`, and a
+group left behind names its own session.
+
+The runtime side of the sync target stays at `$RIG_DATA_DIR/sessions/<id>/workdir`
+(the existing `WorkdirSpec` host resolution). Path identity comes from the guest
+bind, not from the host layout, so the client path never has to exist on the
+runtime host.
+
+## Not in scope
+
+- **Editor MCP servers.** Forwarding them requires making rig's own MCP reach a
+  harness first. That is a separate task, and `session/new` says so on stderr.
+- **Editor permission prompts.** The runtime auto-answers
+  `session/request_permission` for its ACP services
+  (`acp_work::select_permission_option`). Forwarding them to the editor is tracked
+  as a follow-up; the proxy passes the traffic through if the runtime ever sends it.
+- **ACP v2.** T3 Code prefers the v2 preview and negotiates v1. The proxy advertises
+  v1 from one constant.
+- **AG-UI.** Unchanged from the roadmap.
+- **A terminal ACP client.** The `rig://` link opens `rig shell`, not a TUI.
+
+## Contract and versioning
+
+This changes the runtime HTTP and ACP contract: `session/new` honors `cwd` and
+`_meta.rig`, `session/load` resumes, `session/list` exists, and the new files and
+exec endpoints appear. `VERSION` moves with the first merge, through the normal
+set-version job.
+
+## Risks
+
+1. **Guest path identity is the widest change.** Around ten call sites plus layer
+   assumptions, including trigger sessions. The `/home/agent/workdir` symlink keeps
+   layers working, and the commits are split so the sandbox change can be reverted
+   without the files routes.
+2. **Autobahn is a solo-maintainer prerelease under AGPL-or-paid.** It is an
+   external binary that `rig` invokes, not a vendored dependency. The fallback is
+   unison or rsync over the same exec channel, which costs seconds per change
+   instead of milliseconds. The version is pinned, and a test asserts the argv shape
+   the shim parses, so an upstream change fails loudly.
+3. **The exec channel is shell authority inside the session.** It is the same
+   authority the harness already has, and it is behind the session token, but it is
+   a new endpoint that can run commands.
+
+## Tests
+
+- **Token model.** Scope matrix unit tests, plus the existing bearer, session token,
+  and login ticket tests unchanged.
+- **Guest path.** `bwrap_enter_args` argv tests for a client path with missing
+  ancestors and for the default path, plus an end-to-end assertion that a session
+  created with `cwd` reports that path inside the sandbox, that the symlink resolves,
+  and that the files routes list and preview through it.
+- **Exec channel.** `uname -m` returns the root's platform, a 5 MiB blob streams
+  through `cat >` intact, and a non-zero command returns its exit code.
+- **ACP contract.** `session/new` with `_meta.rig` and `cwd`, a missing agent's
+  error, `session/load` resuming a stopped session, `session/list` filtering, and
+  `session/update` streaming order.
+- **Proxy.** A scripted ACP client over stdio driving `rig acp` against a real local
+  runtime with a fake argv agent: `initialize`, `session/new`, `session/prompt` with
+  streamed updates, `session/cancel`, `session/load` replay, pinned mode, id
+  remapping under concurrent requests, and a prompt carrying text, a resource link,
+  and an image.
+- **Uploads.** Round trip, binary safety, size limit, traversal and sensitive-name
+  rejection, and the chat composer attaching a file.
+- **Sync shim.** The shim's argv parsing and stdio contract, and a real sync against
+  the e2e runtime when the autobahn binary is available.
+
+## Open gaps
+
+- Editor permission prompts (above).
+- rig MCP consumption, which forwarding depends on.
+- Editor deeplinks that open a thread by session id, in either editor.
+- A macOS URL handler for `rig://`. Linux gets a `.desktop` entry and a Home
+  Manager module first.
