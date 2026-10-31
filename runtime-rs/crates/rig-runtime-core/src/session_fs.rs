@@ -598,9 +598,10 @@ mod tests {
         assert_eq!(fs.guest_workdir(), "/home/dev/project");
         assert_eq!(fs.workdir_host_path, workdir.to_string_lossy());
 
-        let meta: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.path().join("sessions/s1/meta.json")).unwrap())
-                .expect("meta json");
+        let meta: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("sessions/s1/meta.json")).unwrap(),
+        )
+        .expect("meta json");
         assert_eq!(meta["guestWorkdir"], "/home/dev/project");
     }
 
@@ -627,7 +628,11 @@ mod tests {
             let mut input = prepare(dir.path(), &workdir);
             input.guest_workdir = Some(bad.to_string());
             let err = prepare_session_fs(dir.path(), &input).expect_err("must refuse");
-            assert!(err.message.contains("guest workdir"), "{bad}: {}", err.message);
+            assert!(
+                err.message.contains("guest workdir"),
+                "{bad}: {}",
+                err.message
+            );
         }
     }
 

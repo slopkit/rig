@@ -211,7 +211,11 @@ impl TokenStore {
         if constant_time_eq(&self.global, presented) {
             return None;
         }
-        let entry = self.entries.lock().expect("token store").remove(presented)?;
+        let entry = self
+            .entries
+            .lock()
+            .expect("token store")
+            .remove(presented)?;
         (!entry.record.is_expired(now_ms())).then_some(entry.record)
     }
 

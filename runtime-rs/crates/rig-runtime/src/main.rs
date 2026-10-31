@@ -13,6 +13,7 @@ use axum::{
 };
 use rig_core::core::error::RigError;
 use rig_core::registry::pull::load_user_repositories;
+use rig_runtime_core::tokens::{scope, Token, TokenSpec, TokenStore};
 use rig_runtime_core::{
     config::RuntimeConfig,
     schemas::parse_workdir_spec,
@@ -20,7 +21,6 @@ use rig_runtime_core::{
     sessions::SessionRegistry,
     version::{RUNTIME_VERSION, SERVICE},
 };
-use rig_runtime_core::tokens::{scope, Token, TokenSpec, TokenStore};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -528,6 +528,7 @@ async fn session_files_route(
             rig_runtime_core::session_files::root_files(
                 std::path::Path::new(&fs.home_dir),
                 std::path::Path::new(&fs.workdir_host_path),
+                fs.guest_workdir(),
                 limit,
             )
         })
@@ -571,6 +572,7 @@ async fn session_file_route(
         rig_runtime_core::session_files::read_file(
             std::path::Path::new(&fs.home_dir),
             std::path::Path::new(&fs.workdir_host_path),
+            fs.guest_workdir(),
             &query.path,
         )
     })
@@ -829,9 +831,11 @@ async fn mint_session_token(
         .ttl_ms
         .unwrap_or(state.tokens.default_ttl_ms())
         .clamp(1_000, TokenStore::MAX_SESSION_TTL_MS);
-    let minted = state
-        .tokens
-        .mint(TokenSpec::session(&session.id, &scope_refs(&scopes), ttl_ms));
+    let minted = state.tokens.mint(TokenSpec::session(
+        &session.id,
+        &scope_refs(&scopes),
+        ttl_ms,
+    ));
     (
         StatusCode::CREATED,
         Json(json!({
@@ -1198,7 +1202,9 @@ mod tests {
         assert_eq!(body["context"]["gitlabToken"], json!("[redacted]"));
 
         // A token without a data scope is rejected.
-        let read = state.tokens.mint(TokenSpec::session(&id, &["read"], 60_000));
+        let read = state
+            .tokens
+            .mint(TokenSpec::session(&id, &["read"], 60_000));
         let (status, _) = call(
             state.clone(),
             get(
@@ -1233,9 +1239,11 @@ mod tests {
         let workdir = dir.path().join("workdir");
         std::fs::create_dir_all(&workdir).unwrap();
         let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
-        let other = state
-            .tokens
-            .mint(TokenSpec::session("someone-else", &[scope::CONTEXT], 60_000));
+        let other = state.tokens.mint(TokenSpec::session(
+            "someone-else",
+            &[scope::CONTEXT],
+            60_000,
+        ));
         let (status, _) = call(
             state.clone(),
             get(
@@ -1290,11 +1298,7 @@ mod tests {
 
             // The administrative API is never reachable with a session token,
             // whatever it was minted with.
-            let (status, _) = call(
-                state.clone(),
-                get("/v1/sessions", Some(&minted.token)),
-            )
-            .await;
+            let (status, _) = call(state.clone(), get("/v1/sessions", Some(&minted.token))).await;
             assert_eq!(
                 status,
                 StatusCode::UNAUTHORIZED,
@@ -1476,6 +1480,58 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A session created for an editor lists and previews its workdir at the
+    /// client path, which is where the editor will open the file.
+    #[tokio::test]
+    async fn files_route_follows_the_guest_workdir() {
+        if !git_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        init_repo(&workdir);
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        // Repoint the session at a client path the way a create request does.
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
+        let mut record = store.get(&id).expect("get").expect("record");
+        let mut fs = record.fs.clone().expect("fs");
+        fs.guest_workdir = "/home/dev/project".to_string();
+        record.fs = Some(fs);
+        store.upsert(&record).expect("upsert");
+
+        let (status, body) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/files?root=1"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let files = body["files"].as_array().unwrap();
+        assert!(
+            files.iter().any(|f| f == "home/dev/project/tracked.txt"),
+            "{files:?}"
+        );
+        assert!(!files.iter().any(|f| f == "home/agent/workdir/tracked.txt"));
+
+        let (status, body) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/file?path=home/dev/project/tracked.txt"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["content"], json!("one\n"));
     }
 
     #[tokio::test]

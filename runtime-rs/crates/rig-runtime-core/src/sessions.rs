@@ -1102,10 +1102,7 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         backend: record.backend.clone(),
         work: record.work.clone(),
         workdir: record.workdir.clone(),
-        guest_workdir: record
-            .fs
-            .as_ref()
-            .map(|fs| fs.guest_workdir().to_string()),
+        guest_workdir: record.fs.as_ref().map(|fs| fs.guest_workdir().to_string()),
         env: record.env.clone(),
     })
 }

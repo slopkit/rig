@@ -20,7 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
-use rig_runtime_core::bwrap::{bwrap_enter_args, BwrapOpts, GUEST_WORKDIR};
+use rig_runtime_core::bwrap::{bwrap_enter_args, BwrapOpts};
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
 use rig_runtime_core::session_logs::{session_log_store, LogStream};
 
@@ -232,11 +232,12 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
         ("PAGER".into(), "cat".into()),
         ("GIT_PAGER".into(), "cat".into()),
     ];
+    let guest_workdir = fs.guest_workdir().to_string();
     let argv = match bwrap_enter_args(&BwrapOpts {
         root_store_path: fs.root_store_path.clone(),
         home_dir: fs.home_dir.clone(),
         workdir_host_path: fs.workdir_host_path.clone(),
-            guest_workdir: Some(fs.guest_workdir().to_string()),
+        guest_workdir: Some(guest_workdir.clone()),
         command: vec![shell, "--noprofile".into(), "--norc".into(), "-i".into()],
         clear_env: Some(true),
         env,
@@ -256,7 +257,7 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
     };
     let mut command = portable_pty::CommandBuilder::new(&argv[0]);
     command.args(&argv[1..]);
-    command.cwd(GUEST_WORKDIR);
+    command.cwd(&guest_workdir);
     let child = match pty.slave.spawn_command(command) {
         Ok(child) => child,
         Err(_) => return,

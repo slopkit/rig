@@ -579,7 +579,11 @@ mod tests {
         .iter()
         .map(|value| value.to_string())
         .collect();
-        assert!(argv.windows(tail.len()).any(|window| window == tail.as_slice()), "{argv:?}");
+        assert!(
+            argv.windows(tail.len())
+                .any(|window| window == tail.as_slice()),
+            "{argv:?}"
+        );
         // The default layout's `--dir /home/agent/workdir` must not appear: the
         // path is a symlink now.
         assert!(!argv
@@ -614,10 +618,16 @@ mod tests {
         .iter()
         .map(|value| value.to_string())
         .collect();
-        assert!(argv.windows(tail.len()).any(|window| window == tail.as_slice()), "{argv:?}");
+        assert!(
+            argv.windows(tail.len())
+                .any(|window| window == tail.as_slice()),
+            "{argv:?}"
+        );
         // Only the client path's top-level ancestor becomes a tmpfs.
         assert!(argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/srv"));
-        assert!(!argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/home"));
+        assert!(!argv
+            .windows(2)
+            .any(|w| w[0] == "--tmpfs" && w[1] == "/home"));
     }
 
     #[test]
@@ -626,9 +636,13 @@ mod tests {
         assert!(argv
             .windows(3)
             .any(|w| w == ["--bind", "/host/project", "/home/agent/workdir"]));
-        assert!(!argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/home"));
+        assert!(!argv
+            .windows(2)
+            .any(|w| w[0] == "--tmpfs" && w[1] == "/home"));
         assert!(!argv.iter().any(|arg| arg == "--symlink"));
-        assert!(argv.windows(2).any(|w| w[0] == "--chdir" && w[1] == "/home/agent/workdir"));
+        assert!(argv
+            .windows(2)
+            .any(|w| w[0] == "--chdir" && w[1] == "/home/agent/workdir"));
     }
 
     /// Whether this machine can create a bubblewrap namespace at all.
@@ -694,10 +708,7 @@ mod tests {
             home_dir: home.to_string_lossy().into_owned(),
             workdir_host_path: work.to_string_lossy().into_owned(),
             guest_workdir: Some("/home/dev/project".to_string()),
-            env: vec![(
-                "PATH".to_string(),
-                format!("{coreutils}:/bin:/usr/bin"),
-            )],
+            env: vec![("PATH".to_string(), format!("{coreutils}:/bin:/usr/bin"))],
             command: vec![
                 shell,
                 "-c".to_string(),
@@ -743,13 +754,13 @@ mod tests {
             "/tmp/work",
             "/var/lib/app",
         ] {
-            assert!(
-                guest_workdir_error(bad).is_some(),
-                "{bad} must be rejected"
-            );
+            assert!(guest_workdir_error(bad).is_some(), "{bad} must be rejected");
         }
         for good in ["/home/wito/Projects/foo", "/srv/app", "/opt/work/space"] {
-            assert!(guest_workdir_error(good).is_none(), "{good} must be allowed");
+            assert!(
+                guest_workdir_error(good).is_none(),
+                "{good} must be allowed"
+            );
         }
     }
 
@@ -760,7 +771,11 @@ mod tests {
             ..session()
         };
         let err = bwrap_enter_args(&opts).expect_err("must refuse");
-        assert!(err.message.contains("cannot be under /etc"), "{}", err.message);
+        assert!(
+            err.message.contains("cannot be under /etc"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

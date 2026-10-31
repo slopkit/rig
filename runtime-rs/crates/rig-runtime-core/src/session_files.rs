@@ -26,12 +26,13 @@ pub struct FilePreview {
     pub size: usize,
 }
 
-/// Files under the virtual root. The agent home is `/home/agent`; the workdir
-/// is merged at `/home/agent/workdir` because that is where bwrap mounts it.
-pub fn root_files(home: &Path, workdir: &Path, limit: usize) -> Vec<String> {
+/// Files under the virtual root. The agent home is `/home/agent`; the workdir is
+/// merged where bwrap mounts it, which is the session's guest workdir.
+pub fn root_files(home: &Path, workdir: &Path, guest_workdir: &str, limit: usize) -> Vec<String> {
     let mut files = Vec::new();
     walk(home, home, "home/agent", limit, &mut files);
-    walk(workdir, workdir, "home/agent/workdir", limit, &mut files);
+    let workdir_prefix = guest_workdir.trim_start_matches('/');
+    walk(workdir, workdir, workdir_prefix, limit, &mut files);
     files.sort();
     files.dedup();
     files.truncate(limit);
@@ -39,7 +40,12 @@ pub fn root_files(home: &Path, workdir: &Path, limit: usize) -> Vec<String> {
 }
 
 /// Read a text preview for a virtual path from [`root_files`].
-pub fn read_file(home: &Path, workdir: &Path, virtual_path: &str) -> Result<FilePreview, RigError> {
+pub fn read_file(
+    home: &Path,
+    workdir: &Path,
+    guest_workdir: &str,
+    virtual_path: &str,
+) -> Result<FilePreview, RigError> {
     let relative = virtual_path.trim_start_matches('/');
     if relative.is_empty() || relative.split('/').any(|part| part == "..") {
         return Err(RigError::new("invalid file path"));
@@ -47,7 +53,8 @@ pub fn read_file(home: &Path, workdir: &Path, virtual_path: &str) -> Result<File
     if is_sensitive(relative) {
         return Err(RigError::new("file is not previewable"));
     }
-    let (root, rest) = if let Some(rest) = relative.strip_prefix("home/agent/workdir/") {
+    let workdir_prefix = format!("{}/", guest_workdir.trim_start_matches('/'));
+    let (root, rest) = if let Some(rest) = relative.strip_prefix(&workdir_prefix) {
         (workdir, rest)
     } else if let Some(rest) = relative.strip_prefix("home/agent/") {
         (home, rest)
@@ -165,9 +172,15 @@ fn is_sensitive(relative: &str) -> bool {
 /// Resolve a virtual path to a host path without canonicalizing. Kept private
 /// to tests; the public API returns previews.
 #[cfg(test)]
-fn resolve(home: &Path, workdir: &Path, virtual_path: &str) -> Option<PathBuf> {
+fn resolve(
+    home: &Path,
+    workdir: &Path,
+    guest_workdir: &str,
+    virtual_path: &str,
+) -> Option<PathBuf> {
     let relative = virtual_path.trim_start_matches('/');
-    let (root, rest) = if let Some(rest) = relative.strip_prefix("home/agent/workdir/") {
+    let workdir_prefix = format!("{}/", guest_workdir.trim_start_matches('/'));
+    let (root, rest) = if let Some(rest) = relative.strip_prefix(&workdir_prefix) {
         (workdir, rest)
     } else {
         (home, relative.strip_prefix("home/agent/")?)
@@ -198,7 +211,12 @@ mod tests {
     #[test]
     fn root_files_merge_home_and_workdir() {
         let (_dir, home, workdir) = fixture();
-        let files = root_files(&home, &workdir, crate::session_git::MAX_SESSION_PATHS);
+        let files = root_files(
+            &home,
+            &workdir,
+            crate::bwrap::GUEST_WORKDIR,
+            crate::session_git::MAX_SESSION_PATHS,
+        );
         assert!(files.contains(&"home/agent/workdir/main.rs".to_string()));
         assert!(files.contains(&"home/agent/.config/app/settings.json".to_string()));
         assert!(!files.iter().any(|file| file.contains(".ssh")));
@@ -207,12 +225,24 @@ mod tests {
     #[test]
     fn read_file_returns_text_and_flags_binary() {
         let (_dir, home, workdir) = fixture();
-        let preview = read_file(&home, &workdir, "home/agent/workdir/main.rs").unwrap();
+        let preview = read_file(
+            &home,
+            &workdir,
+            crate::bwrap::GUEST_WORKDIR,
+            "home/agent/workdir/main.rs",
+        )
+        .unwrap();
         assert_eq!(preview.content, "fn main() {}\n");
         assert!(!preview.binary);
         assert!(!preview.truncated);
         std::fs::write(workdir.join("blob.bin"), [0u8, 1, 2]).unwrap();
-        let preview = read_file(&home, &workdir, "home/agent/workdir/blob.bin").unwrap();
+        let preview = read_file(
+            &home,
+            &workdir,
+            crate::bwrap::GUEST_WORKDIR,
+            "home/agent/workdir/blob.bin",
+        )
+        .unwrap();
         assert!(preview.binary);
         assert!(preview.content.is_empty());
     }
@@ -220,25 +250,78 @@ mod tests {
     #[test]
     fn read_file_rejects_sensitive_and_outside_paths() {
         let (_dir, home, workdir) = fixture();
-        assert!(read_file(&home, &workdir, "home/agent/.ssh/id_ed25519").is_err());
-        assert!(read_file(&home, &workdir, "/etc/passwd").is_err());
-        assert!(read_file(&home, &workdir, "home/agent/../secret").is_err());
+        assert!(read_file(
+            &home,
+            &workdir,
+            crate::bwrap::GUEST_WORKDIR,
+            "home/agent/.ssh/id_ed25519"
+        )
+        .is_err());
+        assert!(read_file(&home, &workdir, crate::bwrap::GUEST_WORKDIR, "/etc/passwd").is_err());
+        assert!(read_file(
+            &home,
+            &workdir,
+            crate::bwrap::GUEST_WORKDIR,
+            "home/agent/../secret"
+        )
+        .is_err());
     }
 
     #[test]
     fn read_file_rejects_a_symlink_escape() {
         let (_dir, home, workdir) = fixture();
         std::os::unix::fs::symlink("/etc/passwd", workdir.join("leak.txt")).unwrap();
-        assert!(read_file(&home, &workdir, "home/agent/workdir/leak.txt").is_err());
+        assert!(read_file(
+            &home,
+            &workdir,
+            crate::bwrap::GUEST_WORKDIR,
+            "home/agent/workdir/leak.txt"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_client_guest_workdir_moves_the_workdir_prefix() {
+        let (_dir, home, workdir) = fixture();
+        let guest = "/home/dev/project";
+        let files = root_files(
+            &home,
+            &workdir,
+            guest,
+            crate::session_git::MAX_SESSION_PATHS,
+        );
+        assert!(
+            files.contains(&"home/dev/project/main.rs".to_string()),
+            "{files:?}"
+        );
+        assert!(!files.iter().any(|file| file.contains("home/agent/workdir")));
+        // Home files keep their own prefix.
+        assert!(files.contains(&"home/agent/.config/app/settings.json".to_string()));
+
+        let preview = read_file(&home, &workdir, guest, "home/dev/project/main.rs").unwrap();
+        assert_eq!(preview.content, "fn main() {}\n");
+        // The old default prefix no longer resolves for this session.
+        assert!(read_file(&home, &workdir, guest, "home/agent/workdir/main.rs").is_err());
     }
 
     #[test]
     fn resolve_stays_inside_the_roots() {
         let (_dir, home, workdir) = fixture();
         assert_eq!(
-            resolve(&home, &workdir, "home/agent/workdir/main.rs"),
+            resolve(
+                &home,
+                &workdir,
+                crate::bwrap::GUEST_WORKDIR,
+                "home/agent/workdir/main.rs"
+            ),
             Some(workdir.join("main.rs"))
         );
-        assert!(resolve(&home, &workdir, "home/agent/../escape").is_none());
+        assert!(resolve(
+            &home,
+            &workdir,
+            crate::bwrap::GUEST_WORKDIR,
+            "home/agent/../escape"
+        )
+        .is_none());
     }
 }

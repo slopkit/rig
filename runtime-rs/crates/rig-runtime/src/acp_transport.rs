@@ -45,7 +45,6 @@ use tower::ServiceExt;
 
 use crate::AppState;
 
-
 /// WebSocket subprotocol carrying a session token: `rig.acp.token.<token>`.
 const WS_TOKEN_PROTOCOL_PREFIX: &str = "rig.acp.token.";
 /// WebSocket subprotocol that tells the server the token arrives in the first
@@ -302,18 +301,16 @@ fn build_agent(
                             .data("initialize must carry _meta.sessionToken"));
                     };
                     match initialize_tokens.validate(token) {
-                        Some(session) if session.allows(scope::ACP) => {
-                            match session.session_id {
-                                Some(session_id) => {
-                                    *initialize_scope.lock().expect("acp scope") =
-                                        AcpScope::Session(session_id);
-                                }
-                                None => {
-                                    return Err(agent_client_protocol::Error::invalid_params()
-                                        .data("ticket must be redeeming into a session token"));
-                                }
+                        Some(session) if session.allows(scope::ACP) => match session.session_id {
+                            Some(session_id) => {
+                                *initialize_scope.lock().expect("acp scope") =
+                                    AcpScope::Session(session_id);
                             }
-                        }
+                            None => {
+                                return Err(agent_client_protocol::Error::invalid_params()
+                                    .data("ticket must be redeeming into a session token"));
+                            }
+                        },
                         Some(_) => {
                             return Err(agent_client_protocol::Error::invalid_params()
                                 .data("session token is missing the acp scope"));

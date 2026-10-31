@@ -64,7 +64,7 @@ pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
                 root_store_path: fs.root_store_path.clone(),
                 home_dir: fs.home_dir.clone(),
                 workdir_host_path: fs.workdir_host_path.clone(),
-            guest_workdir: Some(fs.guest_workdir().to_string()),
+                guest_workdir: Some(fs.guest_workdir().to_string()),
                 command: opts.argv.clone(),
                 clear_env: Some(true),
                 env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
