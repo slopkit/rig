@@ -7,9 +7,7 @@
 //! including symlink escapes, are rejected.
 
 use std::io::Read;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rig_core::core::error::RigError;
 use serde::Serialize;
@@ -151,7 +149,9 @@ fn walk(root: &Path, dir: &Path, prefix: &str, limit: usize, out: &mut Vec<Strin
     }
 }
 
-fn is_sensitive(relative: &str) -> bool {
+/// True when a relative path names something the runtime never serves: VCS
+/// metadata, credentials, or a socket.
+pub fn is_sensitive(relative: &str) -> bool {
     let relative = relative.trim_start_matches('/');
     let parts: Vec<&str> = relative.split('/').collect();
     if parts.contains(&".git") {
@@ -167,6 +167,36 @@ fn is_sensitive(relative: &str) -> bool {
             ".ssh" | ".gnupg" | ".aws" | ".netrc" | ".git-credentials"
         )
     })
+}
+
+/// Where an upload lands: `$HOME/uploads/<relative>`. Returns the host path and
+/// the guest path the agent should reference.
+///
+/// The relative path is caller-supplied, so it is validated here rather than at
+/// the edge: one gate for every caller.
+pub fn upload_path(home: &Path, relative: &str) -> Result<(PathBuf, String), RigError> {
+    let relative = relative.trim_start_matches('/');
+    if relative.is_empty() {
+        return Err(RigError::new("upload needs a file name"));
+    }
+    if relative.contains('\\') {
+        return Err(RigError::new("upload path must use forward slashes"));
+    }
+    let parts: Vec<&str> = relative.split('/').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || *part == "." || *part == "..")
+    {
+        return Err(RigError::new("invalid upload path"));
+    }
+    if is_sensitive(relative) {
+        return Err(RigError::new("upload path is not allowed"));
+    }
+    let host = parts
+        .iter()
+        .fold(home.join("uploads"), |path, part| path.join(part));
+    let guest = format!("/home/agent/uploads/{relative}");
+    Ok((host, guest))
 }
 
 /// Resolve a virtual path to a host path without canonicalizing. Kept private
@@ -323,5 +353,37 @@ mod tests {
             "home/agent/../escape"
         )
         .is_none());
+    }
+
+    #[test]
+    fn upload_paths_land_in_the_session_uploads_dir() {
+        let home = Path::new("/data/sessions/s1/home");
+        let (host, guest) = upload_path(home, "shot.png").expect("upload");
+        assert_eq!(host, home.join("uploads/shot.png"));
+        assert_eq!(guest, "/home/agent/uploads/shot.png");
+
+        let (host, guest) = upload_path(home, "nested/dir/log.txt").expect("upload");
+        assert_eq!(host, home.join("uploads/nested/dir/log.txt"));
+        assert_eq!(guest, "/home/agent/uploads/nested/dir/log.txt");
+    }
+
+    #[test]
+    fn upload_paths_reject_escapes_and_secrets() {
+        let home = Path::new("/data/sessions/s1/home");
+        for bad in [
+            "",
+            "/",
+            "../outside",
+            "a/../../outside",
+            "./dot",
+            "a//b",
+            ".ssh/id_ed25519",
+            ".git/config",
+            "deep/creds/.netrc",
+        ] {
+            assert!(upload_path(home, bad).is_err(), "{bad} must be refused");
+        }
+        // A Windows separator would escape the join on a host that honours it.
+        assert!(upload_path(home, "a\\b").is_err());
     }
 }

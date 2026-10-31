@@ -119,7 +119,7 @@ nothing talks to. The gap is recorded in [Not in scope](#not-in-scope).
 |---|---|
 | `text` | Appended as today |
 | `resource_link` | Appended as its absolute path, so the agent reads the file itself |
-| `image` | Uploaded through the session file endpoint and appended as the path |
+| `image` | Uploaded to `$HOME/uploads/images/<uuid>.<ext>` and appended as that path |
 | anything else | Dropped, with one stderr line |
 
 ### Exit behavior
@@ -166,8 +166,9 @@ sensitive-name list, and symlink checks are shared with the read path
 (`session_files.rs`). The body limit rises to a configured maximum. The `upload`
 scope authorizes it.
 
-The runtime's own chat composer gets attachments in the same change, using the same
-endpoint. That is the cheapest way to prove the endpoint without an editor.
+The runtime's chat composer is the `@slopkit/chat` element, which lives in its own
+package, so its attachment control is a change there. The endpoint is the same
+one it will call.
 
 ### Exec channel
 

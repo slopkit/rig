@@ -554,6 +554,66 @@ struct FileQuery {
     path: String,
 }
 
+/// Largest upload the runtime accepts. Sized for screenshots and logs; a
+/// repository does not arrive one file at a time.
+fn max_upload_bytes() -> usize {
+    std::env::var("RIG_MAX_UPLOAD_BYTES")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(25 * 1024 * 1024)
+}
+
+/// `POST /v1/sessions/{id}/files?path=…` — write a file under `$HOME/uploads/`.
+///
+/// Uploads stay out of the workdir, so an editor attachment never becomes part of
+/// a commit and never shows up in `git status`. The response carries the guest
+/// path, which is what the agent should reference.
+async fn session_upload_route(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    if query.path.trim().is_empty() {
+        return bad_request("missing file path");
+    }
+    let Some(fs) = session_fs(&state, &id) else {
+        return not_found("session", &id);
+    };
+    let limit = max_upload_bytes();
+    if body.len() > limit {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("upload is {} bytes, the limit is {limit}\n", body.len()),
+        )
+            .into_response();
+    }
+    let path = query.path.clone();
+    let home = PathBuf::from(&fs.home_dir);
+    let bytes = body.to_vec();
+    let written = tokio::task::spawn_blocking(move || {
+        let (host, guest) = rig_runtime_core::session_files::upload_path(&home, &path)?;
+        if let Some(parent) = host.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| RigError::new(format!("cannot create upload dir: {e}")))?;
+        }
+        std::fs::write(&host, &bytes)
+            .map_err(|e| RigError::new(format!("cannot write upload: {e}")))?;
+        Ok::<_, RigError>((guest, bytes.len()))
+    })
+    .await;
+    match written {
+        Ok(Ok((path, size))) => (
+            StatusCode::CREATED,
+            Json(json!({ "sessionId": id, "path": path, "size": size })),
+        )
+            .into_response(),
+        Ok(Err(err)) => bad_request(&err.to_string()),
+        Err(err) => internal(RigError::new(format!("upload task failed: {err}"))),
+    }
+}
+
 /// `GET /v1/sessions/{id}/file?path=home/agent/...` — a text preview from the
 /// virtual agent filesystem. Paths outside the home or workdir are rejected.
 async fn session_file_route(
@@ -673,7 +733,14 @@ async fn session_data_auth(
     let Some(token) = token else {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     };
-    if !token.admits(&id) || !token.allows_any(&[scope::CONTEXT, scope::GIT, scope::ACP]) {
+    // Reading needs a read scope; writing an upload needs its own, so a token
+    // handed to a file viewer cannot deposit files.
+    let required: &[&str] = if request.method() == axum::http::Method::POST {
+        &[scope::UPLOAD]
+    } else {
+        &[scope::CONTEXT, scope::GIT, scope::ACP]
+    };
+    if !token.admits(&id) || !token.allows_any(required) {
         return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
     }
     next.run(request).await
@@ -684,7 +751,13 @@ async fn session_data_auth(
 fn session_data_routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/sessions/{id}/context", get(session_context_route))
-        .route("/v1/sessions/{id}/files", get(session_files_route))
+        .route(
+            "/v1/sessions/{id}/files",
+            get(session_files_route)
+                .post(session_upload_route)
+                // The default 2 MiB body limit is smaller than a screenshot.
+                .layer(axum::extract::DefaultBodyLimit::max(max_upload_bytes())),
+        )
         .route("/v1/sessions/{id}/file", get(session_file_route))
         .route(
             "/v1/sessions/{id}/git/status",
@@ -1530,6 +1603,148 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["content"], json!("one\n"));
+    }
+
+    fn upload_request(uri: &str, bearer: &str, bytes: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(Body::from(bytes))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn an_upload_lands_in_the_home_and_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        let (status, body) = call(
+            state.clone(),
+            upload_request(
+                &format!("/v1/sessions/{id}/files?path=shots/hi.png"),
+                "global-token",
+                b"\x89PNG binary".to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["path"], json!("/home/agent/uploads/shots/hi.png"));
+        assert_eq!(body["size"], json!(11));
+        assert_eq!(
+            std::fs::read(home.join("uploads/shots/hi.png")).unwrap(),
+            b"\x89PNG binary"
+        );
+        // Uploads never touch the workdir.
+        assert!(!workdir.join("shots").exists());
+
+        // The virtual root lists it for the Files tab.
+        let (status, body) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/files?root=1"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let files = body["files"].as_array().unwrap();
+        assert!(
+            files.iter().any(|f| f == "home/agent/uploads/shots/hi.png"),
+            "{files:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upload_needs_the_upload_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        let reader = state
+            .tokens
+            .mint(TokenSpec::session(&id, &[scope::CONTEXT], 60_000));
+        let (status, _) = call(
+            state.clone(),
+            upload_request(
+                &format!("/v1/sessions/{id}/files?path=a.txt"),
+                &reader.token,
+                b"hi".to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "a reader cannot upload");
+
+        let uploader = state
+            .tokens
+            .mint(TokenSpec::session(&id, &[scope::UPLOAD], 60_000));
+        let (status, _) = call(
+            state.clone(),
+            upload_request(
+                &format!("/v1/sessions/{id}/files?path=a.txt"),
+                &uploader.token,
+                b"hi".to_vec(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // The uploader cannot read files back with that scope alone.
+        let (status, _) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/{id}/context?access_token={}", uploader.token),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_upload_refuses_escapes_and_oversized_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        for path in ["../escape.txt", ".ssh/id", "a//b"] {
+            let (status, _) = call(
+                state.clone(),
+                upload_request(
+                    &format!("/v1/sessions/{id}/files?path={path}"),
+                    "global-token",
+                    b"x".to_vec(),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        }
+        assert!(!dir.path().join("escape.txt").exists());
+
+        let oversized = vec![0u8; max_upload_bytes() + 1];
+        let (status, _) = call(
+            state.clone(),
+            upload_request(
+                &format!("/v1/sessions/{id}/files?path=big.bin"),
+                "global-token",
+                oversized,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

@@ -95,13 +95,19 @@ mode.
 ## 7. Uploads
 
 `POST /v1/sessions/{id}/files?path=…` writing under `$HOME/uploads/`, a raised body
-limit, shared path and sensitive-name filters, the `upload` scope, the ACP image
-path, and attachments in the runtime chat composer.
+limit, shared path and sensitive-name filters, a method-aware auth check (a `POST`
+needs `upload`, a read does not), and the ACP prompt mapping: resource links become
+their path, images are uploaded as `images/<uuid>.<ext>` and referenced by path.
 
-Files: `main.rs`, `session_files.rs`, `web.rs`, `acp_transport.rs`.
+Files: `main.rs`, `session_files.rs`, `client.rs`, `acp/relay.rs`.
 
-**Tests:** round trip, binary safety, size limit, traversal and sensitive-name
-rejection, and the composer attaching a file.
+**Tests:** round trip, the virtual root listing the upload, binary safety, size
+limit, traversal and sensitive-name rejection, scope separation, and the prompt
+mapping for text, resource links, and images.
+
+**Found while building:** the chat composer is the `@slopkit/chat` element from a
+separate package, not this repo, so its paperclip attachment is a change there.
+The endpoint this repo ships is what that element will call.
 
 ## 8. Remote endpoint
 

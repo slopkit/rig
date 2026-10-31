@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::runtime::attach::connect_ws_path;
+use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::RuntimeEndpoint;
 
 /// The proxy runs one agent, so it names itself in `agentInfo`.
@@ -232,6 +233,7 @@ where
 {
     let pinned = options.session.map(str::to_string);
     let mut ws = connect_ws_path(endpoint, "/v1/acp").await?;
+    let client = RuntimeClient::new(endpoint.clone())?;
     let mut relay = Relay::new(options);
     {
         use futures_util::SinkExt;
@@ -252,7 +254,7 @@ where
                 if line.trim().is_empty() {
                     continue;
                 }
-                let frame: Value = match serde_json::from_str(&line) {
+                let mut frame: Value = match serde_json::from_str(&line) {
                     Ok(frame) => frame,
                     Err(err) => {
                         let reply = json!({
@@ -282,6 +284,22 @@ where
                         send(&mut ws, &request).await?;
                     }
                     continue;
+                }
+                if frame.get("method").and_then(Value::as_str) == Some("session/prompt") {
+                    match prompt_blocks(&mut frame, &client).await {
+                        Ok(()) => {}
+                        Err(err) => {
+                            // An attachment that could not be delivered must
+                            // fail the prompt, not disappear.
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": frame.get("id").cloned().unwrap_or(Value::Null),
+                                "error": { "code": -32603, "message": err.message },
+                            });
+                            write_frame(&mut output, &reply).await?;
+                            continue;
+                        }
+                    }
                 }
                 let Some(outgoing) = relay.outbound(&frame) else {
                     continue;
@@ -325,6 +343,117 @@ async fn send(ws: &mut crate::runtime::attach::Ws, frame: &Value) -> Result<(), 
     ))
     .await
     .map_err(|e| RigError::new(format!("acp: cannot send to the runtime: {e}")))
+}
+
+/// Rewrite a prompt's content blocks into text the runtime can hand the agent.
+///
+/// The runtime reads text blocks only. A resource link becomes its path, and an
+/// image is uploaded into the session home and named by the path it landed on,
+/// so the agent opens a real file instead of receiving bytes it cannot see.
+async fn prompt_blocks(frame: &mut Value, client: &RuntimeClient) -> Result<(), RigError> {
+    let Some(params) = frame.get_mut("params").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let session = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let Some(blocks) = params.get_mut("prompt").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+
+    let mut rewritten: Vec<Value> = Vec::with_capacity(blocks.len());
+    let mut changed = false;
+    for block in blocks.iter() {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => rewritten.push(block.clone()),
+            Some("resource_link") => {
+                let path = block
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .map(|uri| uri.strip_prefix("file://").unwrap_or(uri))
+                    .unwrap_or_default()
+                    .to_string();
+                if path.is_empty() {
+                    eprintln!("rig acp: dropping a resource link without a path");
+                    changed = true;
+                    continue;
+                }
+                rewritten.push(json!({ "type": "text", "text": path }));
+                changed = true;
+            }
+            Some("image") => {
+                let mime = block
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("image/png");
+                let data = block
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let Some(bytes) = decode_base64(data) else {
+                    return Err(RigError::new("acp: image block was not valid base64"));
+                };
+                let name = format!("images/{}.{}", uuid::Uuid::new_v4(), image_extension(mime));
+                let path = client.upload_file(&session, &name, bytes).await?;
+                rewritten.push(json!({
+                    "type": "text",
+                    "text": format!("Image attached by the editor: {path}"),
+                }));
+                changed = true;
+            }
+            other => {
+                eprintln!(
+                    "rig acp: dropping an unsupported prompt block ({}); \
+                     the agent would not receive it",
+                    other.unwrap_or("missing type")
+                );
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        *blocks = rewritten;
+    }
+    Ok(())
+}
+
+fn image_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    }
+}
+
+/// Standard base64, tolerating padding differences.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut lookup = [255u8; 256];
+    for (index, byte) in TABLE.iter().enumerate() {
+        lookup[*byte as usize] = index as u8;
+    }
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        if byte == b'=' || byte == b'\n' || byte == b'\r' || byte == b' ' {
+            continue;
+        }
+        let value = lookup[byte as usize];
+        if value == 255 {
+            return None;
+        }
+        buffer = (buffer << 6) | value as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(output: &mut W, frame: &Value) -> Result<(), RigError> {
@@ -493,6 +622,127 @@ mod tests {
 
     /// Drive the relay against a stub runtime over a real WebSocket and an
     /// in-memory stdio pair: the full editor path minus the editor.
+    fn prompt_frame(blocks: Value) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/prompt",
+            "params": { "sessionId": "s1", "prompt": blocks },
+        })
+    }
+
+    #[test]
+    fn base64_decodes_standard_input() {
+        assert_eq!(decode_base64("aGk=").expect("decode"), b"hi");
+        assert_eq!(
+            decode_base64("aGVsbG8gd29ybGQ=").expect("decode"),
+            b"hello world"
+        );
+        assert_eq!(decode_base64("").expect("empty"), Vec::<u8>::new());
+        assert!(decode_base64("!!!!").is_none());
+    }
+
+    #[test]
+    fn text_only_prompts_are_left_alone() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let client = RuntimeClient::new(RuntimeEndpoint {
+            base_url: "http://127.0.0.1:1".to_string(),
+            token: "t".to_string(),
+            insecure_tls: false,
+        })
+        .expect("client");
+        let mut frame = prompt_frame(json!([{ "type": "text", "text": "hello" }]));
+        let before = frame.clone();
+        runtime
+            .block_on(prompt_blocks(&mut frame, &client))
+            .expect("no rewrite");
+        assert_eq!(frame, before);
+    }
+
+    #[test]
+    fn resource_links_become_the_file_path() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let client = RuntimeClient::new(RuntimeEndpoint {
+            base_url: "http://127.0.0.1:1".to_string(),
+            token: "t".to_string(),
+            insecure_tls: false,
+        })
+        .expect("client");
+        let mut frame = prompt_frame(json!([
+            { "type": "text", "text": "look at" },
+            { "type": "resource_link", "uri": "file:///home/dev/project/src/main.rs", "name": "main.rs" },
+        ]));
+        runtime
+            .block_on(prompt_blocks(&mut frame, &client))
+            .expect("rewrite");
+        let blocks = frame["params"]["prompt"].as_array().expect("array");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[1],
+            json!({ "type": "text", "text": "/home/dev/project/src/main.rs" })
+        );
+    }
+
+    /// An image is uploaded and named by the path it landed on.
+    #[test]
+    fn images_are_uploaded_and_referenced_by_path() {
+        use axum::{
+            routing::{get, post},
+            Router,
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new()
+                .route(
+                    "/v1/sessions/s1",
+                    get(|| async { axum::Json(json!({ "id": "s1", "status": "idle" })) }),
+                )
+                .route(
+                    "/v1/sessions/s1/files",
+                    post(|| async {
+                        axum::Json(json!({
+                            "sessionId": "s1",
+                            "path": "/home/agent/uploads/images/shot.png",
+                            "size": 3,
+                        }))
+                    }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let client = RuntimeClient::new(RuntimeEndpoint {
+                base_url: format!("http://{address}"),
+                token: "t".to_string(),
+                insecure_tls: false,
+            })
+            .expect("client");
+            let mut frame = prompt_frame(json!([
+                { "type": "image", "mimeType": "image/png", "data": "aGk=" },
+            ]));
+            prompt_blocks(&mut frame, &client).await.expect("rewrite");
+            let blocks = frame["params"]["prompt"].as_array().expect("array");
+            assert_eq!(
+                blocks[0],
+                json!({
+                    "type": "text",
+                    "text": "Image attached by the editor: /home/agent/uploads/images/shot.png",
+                })
+            );
+            server.abort();
+        });
+    }
+
     #[test]
     fn relays_an_editor_session_through_the_runtime() {
         use tokio::io::{AsyncBufReadExt, BufReader};
