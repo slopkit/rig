@@ -757,7 +757,10 @@ mod tests {
             guest_workdir: Some(GUEST_WORKDIR.to_string()),
             ..session()
         };
-        let argv = bwrap_enter_args(&opts).expect("the default layout must build");
+        // `build_argv` rather than `bwrap_enter_args`: the layout is what this
+        // asserts, and resolving the host binary would make the test depend on
+        // bwrap being installed, which a CI runner does not have.
+        let argv = build_argv("/bwrap", false, &opts);
         assert!(argv
             .windows(3)
             .any(|w| w == ["--bind", "/host/project", "/home/agent/workdir"]));
