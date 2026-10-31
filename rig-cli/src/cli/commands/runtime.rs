@@ -145,6 +145,15 @@ fn stop(out: &Output) -> i32 {
 
 fn status(out: &Output) -> i32 {
     let paths = Paths::from_env();
+    // A book that names a runtime it cannot load would otherwise be silent: the
+    // probe below would quietly target the local default instead.
+    let book = crate::runtime::book::load(&paths);
+    if let Some(name) = crate::runtime::book::unusable_current(&book) {
+        eprintln!(
+            "rig: saved runtime '{name}' has no token or URL, so it is not in use; \
+             run `rig runtime login <url> --name {name}` again"
+        );
+    }
     let endpoint = resolve(&paths);
     let base_url = endpoint.base_url.clone();
     let client = match RuntimeClient::new(endpoint) {
