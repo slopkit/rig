@@ -93,6 +93,7 @@ pub fn start_session_processes(
             root_store_path: fs.root_store_path.clone(),
             home_dir: fs.home_dir.clone(),
             workdir_host_path: fs.workdir_host_path.clone(),
+            guest_workdir: Some(fs.guest_workdir().to_string()),
             command,
             clear_env: Some(true),
             env: guard.env,

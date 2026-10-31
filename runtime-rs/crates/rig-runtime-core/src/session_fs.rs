@@ -44,6 +44,10 @@ impl SessionFsLayout {
 pub struct SessionFs {
     pub home_dir: String,
     pub workdir_host_path: String,
+    /// Guest path the host workdir is bound onto. Sessions created without a
+    /// client path keep [`crate::bwrap::GUEST_WORKDIR`].
+    #[serde(default = "default_guest_workdir")]
+    pub guest_workdir: String,
     pub root_store_path: String,
     /// Per-session overlay upper for `/nix/store` (host path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,7 +63,23 @@ pub struct SessionFs {
     pub nix_bin: Option<String>,
 }
 
+/// Older `meta.json` files carry no guest path; the default layout is still the
+/// one they were created with.
+fn default_guest_workdir() -> String {
+    crate::bwrap::GUEST_WORKDIR.to_string()
+}
+
 impl SessionFs {
+    /// Where the workdir appears inside the sandbox. Empty on a record read from
+    /// an older store, hence the fallback rather than a bare field read.
+    pub fn guest_workdir(&self) -> &str {
+        if self.guest_workdir.is_empty() {
+            crate::bwrap::GUEST_WORKDIR
+        } else {
+            &self.guest_workdir
+        }
+    }
+
     /// Build the writable per-session Nix store mount, if it was prepared.
     pub fn nix_store_mount(&self) -> Option<crate::bwrap::NixStoreMount> {
         Some(crate::bwrap::NixStoreMount {
@@ -376,6 +396,9 @@ fn copy_dir_contents(src: &Path, dest: &Path) -> std::io::Result<()> {
 pub struct PrepareInput {
     pub session_id: String,
     pub workdir: WorkdirSpec,
+    /// Guest path for the workdir (the client's `cwd`). Validated here; `None`
+    /// keeps the default layout.
+    pub guest_workdir: Option<String>,
     pub root_store_path: String,
     pub materialize_store_path: String,
     pub clone_token: Option<String>,
@@ -425,6 +448,16 @@ pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<Sessi
     std::fs::create_dir_all(&layout.home_dir)
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", layout.home_dir.display())))?;
 
+    let guest_workdir = match input.guest_workdir.as_deref() {
+        Some(path) => {
+            if let Some(reason) = crate::bwrap::guest_workdir_error(path) {
+                return Err(RigError::new(reason));
+            }
+            path.to_string()
+        }
+        None => crate::bwrap::GUEST_WORKDIR.to_string(),
+    };
+
     let workdir_host_path = prepare_workdir(
         &input.workdir,
         &layout,
@@ -472,6 +505,7 @@ pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<Sessi
     let fs = SessionFs {
         home_dir: layout.home_dir.to_string_lossy().into_owned(),
         workdir_host_path,
+        guest_workdir,
         root_store_path: input.root_store_path.clone(),
         nix_upper: nix_upper_s,
         nix_work: nix_work_s,
@@ -484,6 +518,7 @@ pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<Sessi
         "workdir": input.workdir,
         "homeDir": fs.home_dir,
         "workdirHostPath": fs.workdir_host_path,
+        "guestWorkdir": fs.guest_workdir,
         "rootStorePath": fs.root_store_path,
     });
     std::fs::write(&layout.meta_file, format!("{meta:#}"))
@@ -536,6 +571,64 @@ mod tests {
             resolve_copied_store_path("/nix/store/aaaa-root", "./local"),
             "./local"
         );
+    }
+
+    fn prepare(dir: &Path, workdir: &Path) -> PrepareInput {
+        PrepareInput {
+            session_id: "s1".to_string(),
+            workdir: WorkdirSpec::Host {
+                path: workdir.to_string_lossy().into_owned(),
+            },
+            guest_workdir: Some("/home/dev/project".to_string()),
+            root_store_path: "/nix/store/root".to_string(),
+            materialize_store_path: dir.join("materialize").to_string_lossy().into_owned(),
+            clone_token: None,
+            gitlab_host: None,
+        }
+    }
+
+    #[test]
+    fn a_guest_workdir_reaches_the_record_and_the_meta_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(dir.path().join("materialize")).unwrap();
+
+        let fs = prepare_session_fs(dir.path(), &prepare(dir.path(), &workdir)).expect("prepare");
+        assert_eq!(fs.guest_workdir(), "/home/dev/project");
+        assert_eq!(fs.workdir_host_path, workdir.to_string_lossy());
+
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("sessions/s1/meta.json")).unwrap())
+                .expect("meta json");
+        assert_eq!(meta["guestWorkdir"], "/home/dev/project");
+    }
+
+    #[test]
+    fn a_session_without_a_client_path_keeps_the_default_guest_workdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(dir.path().join("materialize")).unwrap();
+        let mut input = prepare(dir.path(), &workdir);
+        input.guest_workdir = None;
+
+        let fs = prepare_session_fs(dir.path(), &input).expect("prepare");
+        assert_eq!(fs.guest_workdir(), crate::bwrap::GUEST_WORKDIR);
+    }
+
+    #[test]
+    fn an_unsafe_guest_workdir_is_refused_before_any_mount() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(dir.path().join("materialize")).unwrap();
+        for bad in ["/etc/rig", "/home/agent/x", "relative", "/"] {
+            let mut input = prepare(dir.path(), &workdir);
+            input.guest_workdir = Some(bad.to_string());
+            let err = prepare_session_fs(dir.path(), &input).expect_err("must refuse");
+            assert!(err.message.contains("guest workdir"), "{bad}: {}", err.message);
+        }
     }
 
     #[test]

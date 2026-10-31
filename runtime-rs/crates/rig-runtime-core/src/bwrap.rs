@@ -133,6 +133,52 @@ pub fn nix_store_bind(root_store_path: &str) -> Vec<String> {
     ]
 }
 
+/// Top-level guest directories a client workdir may not occupy. Each one either
+/// carries the sandbox itself or would be replaced wholesale by a tmpfs.
+const RESERVED_TOP_LEVEL: [&str; 14] = [
+    "etc", "nix", "proc", "dev", "sys", "usr", "bin", "sbin", "lib", "lib64", "tmp", "var", "run",
+    "boot",
+];
+
+/// Why `path` cannot be a guest workdir, or `None` when it can.
+///
+/// A guest workdir is the client's `cwd`, so it is attacker-controlled from the
+/// runtime's point of view. It must be one normalized absolute path that fits
+/// the sandbox layout: never the agent home (which is bound separately) and
+/// never a top-level directory the sandbox itself needs.
+pub fn guest_workdir_error(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return Some(format!("guest workdir must be absolute: {path}"));
+    }
+    if path == "/" {
+        return Some("guest workdir cannot be the sandbox root".to_string());
+    }
+    for segment in path.split('/').skip(1) {
+        if segment.is_empty() {
+            return Some(format!(
+                "guest workdir must not contain empty segments: {path}"
+            ));
+        }
+        if segment == "." || segment == ".." {
+            return Some(format!(
+                "guest workdir must not contain relative segments: {path}"
+            ));
+        }
+    }
+    let top = path.split('/').nth(1).unwrap_or("");
+    if RESERVED_TOP_LEVEL.contains(&top) {
+        return Some(format!(
+            "guest workdir cannot be under /{top}: the sandbox needs it"
+        ));
+    }
+    if path == GUEST_HOME || path.starts_with(&format!("{GUEST_HOME}/")) {
+        return Some(format!(
+            "guest workdir cannot be inside the agent home ({GUEST_HOME})"
+        ));
+    }
+    None
+}
+
 /// Resolve the host bubblewrap binary (`RIG_BWRAP`/`KIT_BWRAP`, PATH, or
 /// nix-portable's static bwrap).
 pub fn resolve_bwrap() -> Result<String, RigError> {
@@ -199,6 +245,10 @@ pub struct BwrapOpts {
     pub root_store_path: String,
     pub home_dir: String,
     pub workdir_host_path: String,
+    /// Guest path the host workdir is bound onto. `None` keeps
+    /// [`GUEST_WORKDIR`]; a client path (the editor's `cwd`) puts the files
+    /// where the client expects them.
+    pub guest_workdir: Option<String>,
     pub command: Vec<String>,
     pub clear_env: Option<bool>,
     /// Extra variables to set inside the sandbox (values are literal), in order.
@@ -213,12 +263,21 @@ pub struct BwrapOpts {
 
 /// Full `bwrap ...` argv for entering a session root.
 pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
+    if let Some(guest) = opts.guest_workdir.as_deref() {
+        if let Some(reason) = guest_workdir_error(guest) {
+            return Err(RigError::new(reason));
+        }
+    }
     let bwrap = resolve_bwrap()?;
     Ok(build_argv(&bwrap, bwrap_keep_host_env(), opts))
 }
 
 fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String> {
     let clear_env = opts.clear_env.unwrap_or(true) && !keep_host_env;
+    let guest_workdir = opts
+        .guest_workdir
+        .clone()
+        .unwrap_or_else(|| GUEST_WORKDIR.to_string());
     let overlay = host_command_overlay(&opts.command, Some(&opts.root_store_path));
     let mut command: Vec<String> = if overlay.len() == 3 {
         std::iter::once(overlay[1].clone())
@@ -289,20 +348,13 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
             argv.extend(nix_store_bind(&opts.root_store_path));
         }
     }
-    argv.push("--bind".to_string());
-    argv.push(opts.home_dir.clone());
-    argv.push(GUEST_HOME.to_string());
-    argv.push("--dir".to_string());
-    argv.push(GUEST_WORKDIR.to_string());
-    argv.push("--bind".to_string());
-    argv.push(opts.workdir_host_path.clone());
-    argv.push(GUEST_WORKDIR.to_string());
+    push_workdir_mounts(&mut argv, &guest_workdir, opts);
     for value in ["/dev", "/proc"] {
         argv.push(if value == "/dev" { "--dev" } else { "--proc" }.to_string());
         argv.push(value.to_string());
     }
     argv.push("--chdir".to_string());
-    argv.push(GUEST_WORKDIR.to_string());
+    argv.push(guest_workdir.to_string());
     let mut setenv = |key: &str, value: &str| {
         argv.push("--setenv".to_string());
         argv.push(key.to_string());
@@ -333,6 +385,68 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
     argv.extend(overlay);
     argv.extend(command);
     argv
+}
+
+/// Mount the session home and the host workdir.
+///
+/// The session root is read-only, so a directory that does not already exist in
+/// it cannot be created. When the workdir sits at a path the root does not have
+/// (the editor's `cwd`, e.g. `/home/wito/Projects/foo`) the first component is
+/// replaced with a writable tmpfs and the rest is created inside it. The agent
+/// home is rebuilt under that tmpfs so `/home/agent` still exists.
+///
+/// `guest_workdir == GUEST_WORKDIR` keeps the original layout, where the workdir
+/// is a real directory inside the home. Any other path becomes a bind, with
+/// `/home/agent/workdir` symlinked to it so layers and `CI_PROJECT_DIR` keep
+/// resolving.
+fn push_workdir_mounts(argv: &mut Vec<String>, guest_workdir: &str, opts: &BwrapOpts) {
+    fn dir(argv: &mut Vec<String>, value: &str) {
+        argv.push("--dir".to_string());
+        argv.push(value.to_string());
+    }
+    fn mount(argv: &mut Vec<String>, flag: &str, source: &str, dest: &str) {
+        argv.push(flag.to_string());
+        argv.push(source.to_string());
+        argv.push(dest.to_string());
+    }
+
+    if guest_workdir == GUEST_WORKDIR {
+        mount(argv, "--bind", &opts.home_dir, GUEST_HOME);
+        dir(argv, GUEST_WORKDIR);
+        mount(argv, "--bind", &opts.workdir_host_path, GUEST_WORKDIR);
+        return;
+    }
+
+    let segments: Vec<&str> = guest_workdir
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    // Replace the top-level ancestor with a tmpfs so the client path can be
+    // created. For a path under /home that ancestor is /home itself, which also
+    // carries the agent home.
+    let top = format!("/{}", segments[0]);
+    argv.push("--tmpfs".to_string());
+    argv.push(top.clone());
+    if top == "/home" {
+        dir(argv, "/home/agent");
+    }
+    mount(argv, "--bind", &opts.home_dir, GUEST_HOME);
+
+    // Create every ancestor of the workdir, then bind the host directory onto
+    // the last segment.
+    let mut current = String::new();
+    for segment in &segments[..segments.len() - 1] {
+        current.push('/');
+        current.push_str(segment);
+        // Already created by the tmpfs and the home bind above.
+        if current == top || current == "/home/agent" {
+            continue;
+        }
+        dir(argv, &current);
+    }
+    mount(argv, "--bind", &opts.workdir_host_path, guest_workdir);
+    // `--symlink SRC DEST`: DEST points at the client path.
+    mount(argv, "--symlink", guest_workdir, GUEST_WORKDIR);
 }
 
 fn which(name: &str) -> Option<String> {
@@ -424,6 +538,229 @@ mod tests {
 
     fn overlay() -> Vec<String> {
         host_command_overlay(&["/bin/bash".to_string()], None)
+    }
+
+    /// A client path the session root does not contain: `/home` becomes a
+    /// writable tmpfs, every ancestor is created, and the host workdir is bound
+    /// at the client path with `/home/agent/workdir` symlinked to it.
+    #[test]
+    fn binds_a_client_workdir_at_its_own_path() {
+        let opts = BwrapOpts {
+            guest_workdir: Some("/home/wito/Projects/foo".into()),
+            ..session()
+        };
+        let argv = build_argv("/bwrap", false, &opts);
+
+        let tail: Vec<String> = vec![
+            "--tmpfs",
+            "/home",
+            "--dir",
+            "/home/agent",
+            "--bind",
+            "/data/sessions/s1/home",
+            "/home/agent",
+            "--dir",
+            "/home/wito",
+            "--dir",
+            "/home/wito/Projects",
+            "--bind",
+            "/host/project",
+            "/home/wito/Projects/foo",
+            "--symlink",
+            "/home/wito/Projects/foo",
+            "/home/agent/workdir",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--chdir",
+            "/home/wito/Projects/foo",
+        ]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+        assert!(argv.windows(tail.len()).any(|window| window == tail.as_slice()), "{argv:?}");
+        // The default layout's `--dir /home/agent/workdir` must not appear: the
+        // path is a symlink now.
+        assert!(!argv
+            .windows(2)
+            .any(|w| w[0] == "--dir" && w[1] == "/home/agent/workdir"));
+    }
+
+    #[test]
+    fn binds_a_client_workdir_outside_home() {
+        let opts = BwrapOpts {
+            guest_workdir: Some("/srv/app/nested".into()),
+            ..session()
+        };
+        let argv = build_argv("/bwrap", false, &opts);
+        let tail: Vec<String> = vec![
+            "--tmpfs",
+            "/srv",
+            "--bind",
+            "/data/sessions/s1/home",
+            "/home/agent",
+            "--dir",
+            "/srv/app",
+            "--bind",
+            "/host/project",
+            "/srv/app/nested",
+            "--symlink",
+            "/srv/app/nested",
+            "/home/agent/workdir",
+            "--dev",
+            "/dev",
+        ]
+        .iter()
+        .map(|value| value.to_string())
+        .collect();
+        assert!(argv.windows(tail.len()).any(|window| window == tail.as_slice()), "{argv:?}");
+        // Only the client path's top-level ancestor becomes a tmpfs.
+        assert!(argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/srv"));
+        assert!(!argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/home"));
+    }
+
+    #[test]
+    fn the_default_layout_is_unchanged() {
+        let argv = build_argv("/bwrap", false, &session());
+        assert!(argv
+            .windows(3)
+            .any(|w| w == ["--bind", "/host/project", "/home/agent/workdir"]));
+        assert!(!argv.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/home"));
+        assert!(!argv.iter().any(|arg| arg == "--symlink"));
+        assert!(argv.windows(2).any(|w| w[0] == "--chdir" && w[1] == "/home/agent/workdir"));
+    }
+
+    /// Whether this machine can create a bubblewrap namespace at all.
+    fn bwrap_works() -> bool {
+        let Ok(bwrap) = resolve_bwrap() else {
+            return false;
+        };
+        std::process::Command::new(bwrap)
+            .args(["--ro-bind", "/", "/", "/bin/true"])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Find `/nix/store/*<marker>*/<relative>` for the sandbox test.
+    fn store_path(marker: &str, relative: &str) -> Option<String> {
+        let entries = std::fs::read_dir("/nix/store").ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.contains(marker) {
+                continue;
+            }
+            let candidate = entry.path().join(relative);
+            if candidate.is_file() || candidate.is_dir() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        None
+    }
+
+    /// End to end against the real binary. The root only carries the
+    /// directories a session root has, and the client path is one the root does
+    /// not contain, which is the case that needs the tmpfs.
+    #[test]
+    fn a_client_workdir_is_mounted_at_its_own_path() {
+        let Some(shell) = store_path("-bash-", "bin/bash") else {
+            return;
+        };
+        let Some(coreutils) = store_path("-coreutils-", "bin") else {
+            return;
+        };
+        if !bwrap_works() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("root");
+        for path in ["home/agent", "nix/store", "tmp", "dev", "proc", "etc"] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        // Resolver placeholders: a real session root has them, and bwrap cannot
+        // create a bind target in a read-only parent.
+        for path in ["etc/resolv.conf", "etc/hosts"] {
+            std::fs::write(root.join(path), "").unwrap();
+        }
+        let home = dir.path().join("home");
+        let work = dir.path().join("workdir");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("hello.txt"), "hi\n").unwrap();
+
+        let argv = bwrap_enter_args(&BwrapOpts {
+            root_store_path: root.to_string_lossy().into_owned(),
+            home_dir: home.to_string_lossy().into_owned(),
+            workdir_host_path: work.to_string_lossy().into_owned(),
+            guest_workdir: Some("/home/dev/project".to_string()),
+            env: vec![(
+                "PATH".to_string(),
+                format!("{coreutils}:/bin:/usr/bin"),
+            )],
+            command: vec![
+                shell,
+                "-c".to_string(),
+                "pwd; cat ./hello.txt; readlink /home/agent/workdir; \
+                 touch \"$HOME/marker\" && echo home-ok"
+                    .to_string(),
+            ],
+            ..Default::default()
+        })
+        .expect("argv");
+
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .expect("run bwrap");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines[0], "/home/dev/project", "{stdout}");
+        assert_eq!(lines[1], "hi", "{stdout}");
+        assert_eq!(lines[2], "/home/dev/project", "{stdout}");
+        assert_eq!(lines[3], "home-ok", "{stdout}");
+        assert!(home.join("marker").exists(), "the home bind is writable");
+        assert!(!root.join("home/dev").exists(), "the root is untouched");
+    }
+
+    #[test]
+    fn client_workdirs_are_validated() {
+        for bad in [
+            "relative/path",
+            "/",
+            "/home/agent",
+            "/home/agent/nested",
+            "/home//double",
+            "/home/wito/../etc",
+            "/etc/app",
+            "/nix/store/app",
+            "/proc/self",
+            "/tmp/work",
+            "/var/lib/app",
+        ] {
+            assert!(
+                guest_workdir_error(bad).is_some(),
+                "{bad} must be rejected"
+            );
+        }
+        for good in ["/home/wito/Projects/foo", "/srv/app", "/opt/work/space"] {
+            assert!(guest_workdir_error(good).is_none(), "{good} must be allowed");
+        }
+    }
+
+    #[test]
+    fn bwrap_enter_args_refuses_an_invalid_guest_workdir() {
+        let opts = BwrapOpts {
+            guest_workdir: Some("/etc".into()),
+            ..session()
+        };
+        let err = bwrap_enter_args(&opts).expect_err("must refuse");
+        assert!(err.message.contains("cannot be under /etc"), "{}", err.message);
     }
 
     #[test]

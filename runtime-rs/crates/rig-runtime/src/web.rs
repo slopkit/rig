@@ -333,6 +333,7 @@ async fn create_from_form(
             context: None,
         }),
         workdir: None,
+        guest_workdir: None,
         env,
     };
     let record = match state.registry.begin_create(&mut spec) {

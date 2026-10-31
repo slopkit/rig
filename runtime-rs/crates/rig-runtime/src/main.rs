@@ -408,6 +408,10 @@ struct CreateSessionBody {
     backend: Option<String>,
     work: Option<SessionWork>,
     workdir: Option<serde_json::Value>,
+    /// Guest path the workdir is bound onto. An editor sends its project
+    /// directory so the agent's file paths resolve there.
+    #[serde(default)]
+    guest_workdir: Option<String>,
     env: Option<BTreeMap<String, String>>,
 }
 
@@ -423,6 +427,7 @@ async fn create_session(
         backend,
         work: body.work,
         workdir: body.workdir.as_ref().and_then(parse_workdir_spec),
+        guest_workdir: body.guest_workdir,
         env: body.env.unwrap_or_default(),
     };
     let record = match state.registry.begin_create(&mut spec) {
@@ -1057,6 +1062,7 @@ mod tests {
             backend: "nix".to_string(),
             work: None,
             workdir: None,
+            guest_workdir: None,
             env: Default::default(),
         };
         state.registry.begin_create(&mut spec).expect("create").id
@@ -1106,6 +1112,7 @@ mod tests {
             backend: "nix".to_string(),
             work: None,
             workdir: None,
+            guest_workdir: None,
             env: Default::default(),
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
@@ -1115,6 +1122,7 @@ mod tests {
         record.fs = Some(rig_runtime_core::session_fs::SessionFs {
             home_dir: home.to_string_lossy().into_owned(),
             workdir_host_path: workdir.to_string_lossy().into_owned(),
+            guest_workdir: rig_runtime_core::bwrap::GUEST_WORKDIR.to_string(),
             root_store_path: "/nix/store/does-not-exist".to_string(),
             nix_upper: None,
             nix_work: None,

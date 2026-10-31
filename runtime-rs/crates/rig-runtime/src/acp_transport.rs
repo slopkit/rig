@@ -354,6 +354,7 @@ fn build_agent(
                     backend: "nix".to_string(),
                     work: None,
                     workdir: None,
+                    guest_workdir: None,
                     env: Default::default(),
                 };
                 match registry.create(&mut spec).await {

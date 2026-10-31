@@ -273,6 +273,7 @@ impl Backend for NixBackend {
             &PrepareInput {
                 session_id: spec.id.clone(),
                 workdir: workdir.clone(),
+                guest_workdir: spec.guest_workdir.clone(),
                 root_store_path: outputs.root.clone(),
                 materialize_store_path: outputs.materialize.clone(),
                 clone_token,

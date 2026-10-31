@@ -236,6 +236,7 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
         root_store_path: fs.root_store_path.clone(),
         home_dir: fs.home_dir.clone(),
         workdir_host_path: fs.workdir_host_path.clone(),
+            guest_workdir: Some(fs.guest_workdir().to_string()),
         command: vec![shell, "--noprofile".into(), "--norc".into(), "-i".into()],
         clear_env: Some(true),
         env,

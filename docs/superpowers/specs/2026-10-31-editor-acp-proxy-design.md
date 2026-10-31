@@ -145,8 +145,9 @@ The session's guest workdir becomes the client's absolute `cwd`:
 - `/home/agent/workdir` becomes a `--symlink` to the guest path, so
   `CI_PROJECT_DIR` (`backends/nix.rs:186`), the worktrunk layer, and the flue layer
   keep working unchanged.
-- The `./x` rewrite (`bwrap.rs:230-234`) becomes guest-workdir relative instead of
-  `$HOME` relative.
+- The `./x` rewrite (`bwrap.rs:230-234`) stays `$HOME` relative. Service
+  commands such as `./harness/opencode/acp.sh` resolve against the agent home,
+  not the workdir, and changing that would break every stacked layer.
 - The shell PTY (`ws.rs:23,258`), the files virtual root
   (`session_files.rs:33-34,50`), and the ACP service `cwd` (`acp_work.rs:312`)
   follow the session value.

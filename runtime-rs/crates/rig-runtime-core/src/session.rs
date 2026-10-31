@@ -237,6 +237,9 @@ pub struct SessionSpec {
     pub backend: String,
     pub work: Option<SessionWork>,
     pub workdir: Option<WorkdirSpec>,
+    /// Guest path the workdir appears at inside the sandbox. Editors send their
+    /// project directory so the agent's file paths resolve in the editor.
+    pub guest_workdir: Option<String>,
     pub env: BTreeMap<String, String>,
 }
 
