@@ -147,6 +147,12 @@ const RESERVED_TOP_LEVEL: [&str; 14] = [
 /// the sandbox layout: never the agent home (which is bound separately) and
 /// never a top-level directory the sandbox itself needs.
 pub fn guest_workdir_error(path: &str) -> Option<String> {
+    // The default layout puts the workdir inside the home on purpose. Callers
+    // pass the session's resolved guest path here, so refusing this one refused
+    // every session that had no client path.
+    if path == GUEST_WORKDIR {
+        return None;
+    }
     if !path.starts_with('/') {
         return Some(format!("guest workdir must be absolute: {path}"));
     }
@@ -737,6 +743,30 @@ mod tests {
         assert_eq!(lines[3], "home-ok", "{stdout}");
         assert!(home.join("marker").exists(), "the home bind is writable");
         assert!(!root.join("home/dev").exists(), "the root is untouched");
+    }
+
+    /// The bug this guards: every consumer passes the resolved guest path to
+    /// `bwrap_enter_args`, and the default layout's path sits inside the home.
+    #[test]
+    fn the_default_layout_is_validated_as_allowed() {
+        assert!(
+            guest_workdir_error(GUEST_WORKDIR).is_none(),
+            "the default guest workdir is not a client path"
+        );
+        let opts = BwrapOpts {
+            guest_workdir: Some(GUEST_WORKDIR.to_string()),
+            ..session()
+        };
+        let argv = bwrap_enter_args(&opts).expect("the default layout must build");
+        assert!(argv
+            .windows(3)
+            .any(|w| w == ["--bind", "/host/project", "/home/agent/workdir"]));
+        assert!(argv
+            .windows(2)
+            .any(|w| w[0] == "--chdir" && w[1] == GUEST_WORKDIR));
+        // A nested path inside the home is still refused: it would land in the
+        // home bind rather than being a workdir of its own.
+        assert!(guest_workdir_error("/home/agent/nested").is_some());
     }
 
     #[test]

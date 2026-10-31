@@ -619,6 +619,18 @@ mod tests {
     }
 
     #[test]
+    fn echoing_the_default_guest_workdir_is_accepted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(dir.path().join("materialize")).unwrap();
+        let mut input = prepare(dir.path(), &workdir);
+        input.guest_workdir = Some(crate::bwrap::GUEST_WORKDIR.to_string());
+        let fs = prepare_session_fs(dir.path(), &input).expect("the default path is legal");
+        assert_eq!(fs.guest_workdir(), crate::bwrap::GUEST_WORKDIR);
+    }
+
+    #[test]
     fn an_unsafe_guest_workdir_is_refused_before_any_mount() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workdir = dir.path().join("workdir");
