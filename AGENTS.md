@@ -171,6 +171,20 @@ its rev, or when the pinned rust-overlay rev predates the pinned date. A new com
 into that script's list. See
 [`docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md`](./docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md).
 
+The `test` job's manifest loop is split so every `clippy --all-targets -- -D warnings` and
+`fmt --check` for `rig-cli` then `runtime-rs` runs before either `cargo test`. `set -euo pipefail`
+stops at the first failure, so the old single loop let a `rig-cli` lint kill the run before
+`runtime-rs` was ever compiled — that is how job 74974 hid these tests. Keep the two passes in that
+order; a `rig-cli` lint failure must stay a `rig-cli` verdict, and the job's log is the only place
+those tests are compiled on a machine with a C compiler.
+
+The repo-root devenv (Linux) carries `pkgs.stdenv.cc` next to the pinned `rust`, because
+`cargo check --workspace` builds host proc-macros and otherwise dies at the link step with
+`linker 'cc' not found`. It stays off darwin, where devenv already has the Apple toolchain and a
+nixpkgs `cc` would shadow it. This raises the ceiling for a developer checkout only: the `rig`
+session-root container has neither cargo nor a C compiler, so clippy and `cargo check` there remain
+CI-only, and inspection is not compilation.
+
 `set-version` and `commit-version` sit behind the same anchor, so a docs-only push to the default
 branch does not bump `VERSION`. A manual (web) pipeline has no push event, so GitLab evaluates
 `changes` as true and an operator can force a full run. Add a new source directory to the anchor
