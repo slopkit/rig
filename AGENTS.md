@@ -175,8 +175,8 @@ The `test` job's manifest loop is split so every `clippy --all-targets -- -D war
 `fmt --check` for `rig-cli` then `runtime-rs` runs before either `cargo test`. `set -euo pipefail`
 stops at the first failure, so the old single loop let a `rig-cli` lint kill the run before
 `runtime-rs` was ever compiled — that is how job 74974 hid these tests. Keep the two passes in that
-order; a `rig-cli` lint failure must stay a `rig-cli` verdict, and the job's log is the only place
-those tests are compiled on a machine with a C compiler.
+order; a `rig-cli` lint failure must stay a `rig-cli` verdict. The job adds `pkgs.gcc` to its own
+`nix shell`, so these tests do compile in CI — and the job's log is where a green run proves it.
 
 The repo-root devenv (Linux) carries `pkgs.stdenv.cc` next to the pinned `rust`, because
 `cargo check --workspace` builds host proc-macros and otherwise dies at the link step with
