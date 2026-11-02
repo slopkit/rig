@@ -304,10 +304,15 @@ test:
           cargo -V
           cargo clippy -V
           cargo fmt --version
+          # Every lint verdict lands before either test build, so a rig-cli lint
+          # failure cannot hide whether runtime-rs compiles (job 74974).
           for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml; do
-            echo "quality: $manifest"
+            echo "lint: $manifest"
             cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
             cargo fmt --manifest-path "$manifest" --all -- --check
+          done
+          for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml; do
+            echo "test: $manifest"
             cargo test --manifest-path "$manifest"
           done
         '

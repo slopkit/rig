@@ -49,6 +49,9 @@ in
     pkgs.openssh
     pkgs.curl
     rust
+    # Host C toolchain for build scripts and proc-macros: without it a local
+    # `cargo check` fails at the link step with `linker 'cc' not found`.
+    pkgs.stdenv.cc
   ];
 
   languages.javascript.bun.enable = true;
