@@ -59,13 +59,13 @@ in
 
   # Run the Rust CLI from source.
   scripts.rig.exec = ''
-    exec cargo run --quiet --manifest-path "$DEVENV_ROOT/rig-cli/Cargo.toml" -- "$@"
+    exec cargo run --quiet --manifest-path ${toString ./rig-cli/Cargo.toml} -- "$@"
   '';
   scripts.test-rig-vms.exec = ''
-    exec bash "$DEVENV_ROOT/scripts/test-rig-vms.sh" "$@"
+    exec bash ${toString ./scripts/test-rig-vms.sh} "$@"
   '';
   enterShell = ''
-    export RIG_ROOT="$DEVENV_ROOT"
+    export RIG_ROOT="${toString ./.}"
     ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
       export RIG_BWRAP="${lib.getExe pkgs.bubblewrap}"
       export RIG_VM_OVMF="${pkgs.qemu}/share/qemu/edk2-x86_64-code.fd"
