@@ -258,55 +258,6 @@ async fn agent_page(
     }
 }
 
-/// "Attach a file" on a session page: upload into `$HOME/uploads/` and hand back
-/// the guest path.
-///
-/// The chat composer belongs to the `@slopkit/chat` element, so this is the
-/// page-level control over the same endpoint: upload, copy the path, paste it.
-/// The file never lands in the workdir, so it cannot become part of a commit.
-fn attach_block(session_id: &str) -> String {
-    format!(
-        r##"<details class="connect-editor" id="attach-file">
-    <summary>Attach a file</summary>
-    <div class="connect-editor-body">
-      <p>Uploads into the session and gives you the path to paste into the chat. Uploads stay out of the workdir, so they cannot end up in a commit.</p>
-      <input type="file" id="attach-file-input" />
-      <pre id="attach-file-output" hidden></pre>
-    </div>
-  </details>
-  <script>
-    (() => {{
-      const sessionId = {session_id};
-      const input = document.getElementById("attach-file-input");
-      const output = document.getElementById("attach-file-output");
-      if (!input || !output) return;
-      input.addEventListener("change", async () => {{
-        const file = input.files && input.files[0];
-        if (!file) return;
-        const relative = "attachments/" + Date.now() + "-" + file.name;
-        try {{
-          const response = await fetch(
-            "/v1/sessions/" + encodeURIComponent(sessionId) + "/files?path=" + encodeURIComponent(relative),
-            {{ method: "POST", credentials: "same-origin", body: file }}
-          );
-          const body = await response.json().catch(() => ({{}}));
-          if (!response.ok) throw new Error(body.error || response.status + " " + response.statusText);
-          output.textContent = "Uploaded. Paste this into the chat:\n" + body.path;
-          output.hidden = false;
-          try {{ await navigator.clipboard.writeText(body.path); }} catch {{}}
-        }} catch (error) {{
-          output.textContent = String(error);
-          output.hidden = false;
-        }} finally {{
-          input.value = "";
-        }}
-      }});
-    }})();
-  </script>"##,
-        session_id = script_literal(session_id),
-    )
-}
-
 /// The agent card page: identity, what it declares, and the editor block.
 fn render_agent_page(agent: &StartAgentOption, token_state: &str) -> String {
     let valid = token_state == "valid";
@@ -1356,6 +1307,59 @@ fn connect_editor_block(agent: &str, session: Option<&str>) -> String {
     )
 }
 
+/// The "connect an editor" modal: same content as the agent card block, opened
+/// from the Process tab so it does not take space above the chat.
+fn connect_editor_modal(agent: &str, session: &str) -> String {
+    format!(
+        r##"<dialog class="connect-editor-modal" id="connect-editor-dialog">
+  <div class="connect-editor-body">
+    <div class="connect-editor-head">
+      <h2>Connect an editor</h2>
+      <button type="button" class="link-btn" data-close-connect-editor>Close</button>
+    </div>
+    <p>Run this in a terminal, or open the link. Both set the runtime and add the agent to your editor.</p>
+    <button type="button" class="link-btn" id="connect-editor-mint">Show command</button>
+    <pre id="connect-editor-output" hidden></pre>
+    <p class="connect-editor-note">Then start a thread in the editor and pick the entry rig added. A pinned session stays here for <code>rig acp --session</code>.</p>
+    <p class="connect-editor-note"><a href="/agents/{agent_path}">Agent card</a>: image, secrets, and a connect command without a session.</p>
+  </div>
+  <script>
+    (() => {{
+      const agent = {agent};
+      const session = {session};
+      const button = document.getElementById("connect-editor-mint");
+      const output = document.getElementById("connect-editor-output");
+      if (!button || !output) return;
+      button.addEventListener("click", async () => {{
+        button.disabled = true;
+        try {{
+          const response = await fetch("/v1/connect-tickets", {{ method: "POST", credentials: "same-origin" }});
+          if (!response.ok) throw new Error("the runtime refused to mint a ticket");
+          const {{ ticket }} = await response.json();
+          const runtime = location.origin;
+          const params = new URLSearchParams({{ runtime, agent, ticket }});
+          const link = "rig://acp?" + params.toString();
+          const lines = ["rig acp --link '" + link + "'"];
+          lines.push("");
+          lines.push("rig acp --runtime " + runtime + " --agent " + agent + " --session " + session);
+          output.textContent = lines.join("\n");
+          output.hidden = false;
+        }} catch (error) {{
+          output.textContent = String(error);
+          output.hidden = false;
+        }} finally {{
+          button.disabled = false;
+        }}
+      }});
+    }})();
+  </script>
+</dialog>"##,
+        agent_path = rig_core::core::url::encode_path_segment(agent),
+        agent = script_literal(agent),
+        session = script_literal(session),
+    )
+}
+
 fn stop_form(name: &str) -> String {
     format!(
         r##"<form class="stop-form" method="post" action="/sessions/{name}/stop">
@@ -1373,6 +1377,18 @@ fn page_scripts(extra: &str) -> String {
     document.querySelectorAll("[data-open-settings]").forEach((btn) => {{
       btn.addEventListener("click", () => settings?.show());
     }});
+    const connectDialog = document.getElementById("connect-editor-dialog");
+    document.querySelectorAll("[data-open-connect-editor]").forEach((btn) => {{
+      btn.addEventListener("click", () => connectDialog?.showModal());
+    }});
+    document.querySelectorAll("[data-close-connect-editor]").forEach((btn) => {{
+      btn.addEventListener("click", () => connectDialog?.close());
+    }});
+    if (connectDialog) {{
+      connectDialog.addEventListener("click", (event) => {{
+        if (event.target === connectDialog) connectDialog.close();
+      }});
+    }}
     document.querySelectorAll("form.stop-form").forEach((form) => {{
       form.addEventListener("submit", (event) => {{
         if (!window.confirm("Stop this session?")) event.preventDefault();
@@ -1434,6 +1450,16 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
     } else {
         String::new()
     };
+    let connect_button_mobile = if valid {
+        r#"<button type="button" class="nav-link nav-tab connect-editor-open" data-open-connect-editor>Connect editor</button>"#
+    } else {
+        ""
+    };
+    let connect_button_inline = if valid {
+        r#"<button type="button" class="tab-btn connect-editor-open" data-open-connect-editor>Connect editor</button>"#
+    } else {
+        ""
+    };
     // The same tabs and Stop ride in the site bar's mobile menu, so a phone
     // keeps one hamburger. The inline copy is the desktop layout.
     let nav_actions = format!(
@@ -1441,9 +1467,11 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
       <div class="tabs nav-tabs" role="tablist">
         <button type="button" class="nav-link nav-tab" role="tab" data-tab="session" aria-selected="true">Session</button>
         <button type="button" class="nav-link nav-tab" role="tab" data-tab="process" aria-selected="false">Process</button>
+        {connect_button_mobile}
       </div>
       {stop}
     </div>"##,
+        connect_button_mobile = connect_button_mobile,
         stop = stop,
     );
     format!(
@@ -1460,14 +1488,13 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
       <div class="tabs" role="tablist">
         <button type="button" class="tab-btn" role="tab" data-tab="session" aria-selected="true">Session</button>
         <button type="button" class="tab-btn" role="tab" data-tab="process" aria-selected="false">Process</button>
+        {connect_button_inline}
       </div>
       {stop}
     </div>
   </header>
   {failure}
   {auth_banner}
-  {connect_editor}
-  {attach_file}
   <div class="process-toolbar" id="process-toolbar" role="group" aria-label="Process categories">
     {categories}
   </div>
@@ -1483,6 +1510,7 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
     ></slopkit-chat>
     <pre id="pane-process" class="log-pane" role="tabpanel" data-stream="process"></pre>
   </div>
+  {connect_editor_modal}
   {settings}
   {scripts}
   {chat}
@@ -1498,13 +1526,9 @@ fn render_detail_page(view: &SessionDetailView, token_state: &str) -> String {
         readonly = readonly,
         failure = failure,
         auth_banner = auth_banner,
-        connect_editor = if valid {
-            connect_editor_block(&view.agent, Some(&view.name))
-        } else {
-            String::new()
-        },
-        attach_file = if valid {
-            attach_block(&view.id)
+        connect_button_inline = connect_button_inline,
+        connect_editor_modal = if valid {
+            connect_editor_modal(&view.agent, &view.name)
         } else {
             String::new()
         },
@@ -1730,12 +1754,17 @@ body.session-page { display: flex; flex-direction: column; height: 100vh; height
 .agent-card-list { margin: 0; padding-left: 1.1rem; color: var(--text-muted); }
 .agent-card-section h2 { margin: 0 0 0.3rem; font-size: 1rem; }
 .agent-card .connect-editor { margin: 0; }
-.attach-file input[type="file"] { font: inherit; color: var(--text); }
 .connect-editor { margin: 0.45rem 1rem; border: 1px solid var(--surface-border); border-radius: 0.65rem; padding: 0.5rem 0.75rem; background: var(--surface); }
 .connect-editor summary { cursor: pointer; font-weight: 600; }
 .connect-editor-body { display: flex; flex-direction: column; gap: 0.5rem; padding-top: 0.5rem; }
 .connect-editor-body p { margin: 0; color: var(--text-muted); }
 .connect-editor-body pre { margin: 0; padding: 0.5rem; border-radius: 0.5rem; background: #0e1016; overflow-x: auto; }
+.connect-editor-modal { position: fixed; inset: 0; margin: auto; width: min(34rem, calc(100% - 2rem)); max-height: calc(100vh - 4rem); overflow: auto; padding: 0; border: 1px solid var(--surface-border); border-radius: 1rem; background: var(--surface); color: var(--text); }
+.connect-editor-modal::backdrop { background: rgba(0, 0, 0, 0.65); }
+.connect-editor-modal .connect-editor-body { padding: 1rem 1.1rem; }
+.connect-editor-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.connect-editor-head h2 { margin: 0; font-family: var(--font-display); font-size: 1.1rem; }
+.connect-editor-open { white-space: nowrap; }
 .session-nav { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 0.5rem; padding: 0.45rem 1rem; border-bottom: 1px solid var(--surface-border); background: var(--surface); }
 .session-nav-center { grid-column: 2; display: flex; align-items: center; justify-content: center; gap: 0.5rem; min-width: 0; }
 .session-nav-actions { grid-column: 3; justify-self: end; display: flex; align-items: center; gap: 0.4rem; }
@@ -1953,6 +1982,41 @@ const CHAT_SCRIPT: &str = r##"<script type="module" id="chat-script">
     // Pass the whole client, not just its source: the element then owns the
     // prompt round trip and can finish the turn when `session/prompt` resolves.
     chat.connect(acp);
+
+    // The composer owns the attach-file button. Uploads land in
+    // `$HOME/uploads/` (never the workdir); the element turns the returned path
+    // into prompt text, so the agent reads the file without a `cd` or a paste.
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    fileInput.multiple = true;
+    fileInput.hidden = true;
+    document.body.appendChild(fileInput);
+    chat.addEventListener("file-request", () => fileInput.click());
+    fileInput.addEventListener("change", async () => {
+      const files = Array.from(fileInput.files || []);
+      fileInput.value = "";
+      for (const file of files) {
+        const safe = file.name.replace(/[^A-Za-z0-9._-]+/g, "_");
+        const relative = "attachments/" + Date.now() + "-" + safe;
+        try {
+          const response = await fetch(
+            "/v1/sessions/" + encodeURIComponent(sessionId) + "/files?path=" + encodeURIComponent(relative),
+            { method: "POST", credentials: "same-origin", body: file },
+          );
+          const body = await response.json().catch(() => ({}));
+          if (!response.ok) throw new Error(body.error || response.status + " " + response.statusText);
+          chat.addAttachment({
+            id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + "-" + safe,
+            kind: "file",
+            name: file.name,
+            path: body.path,
+            size: file.size,
+          });
+        } catch (error) {
+          console.error("upload failed", error);
+        }
+      }
+    });
   }
 </script>"##;
 
@@ -2109,6 +2173,15 @@ const PROCESS_SCRIPT: &str = r##"
           (status === "creating" ? " chip-creating" : "") +
           (status === "failed" ? " chip-failed" : "") +
           (status === "archived" || status === "stopped" || status === "recycled" ? " chip-muted" : "");
+        // The chat derives "running" from its local turn. If the ACP prompt
+        // response is lost, the idle session status is the only end-of-turn
+        // signal, so end the running turn here too. `finishTurn` is a no-op when
+        // the turn already finished.
+        const chatEl = document.getElementById("pane-session");
+        if (chatEl && status === "idle" && lastStatus === "running") {
+          chatEl.finishTurn?.();
+        }
+        chatEl?.setSession?.({ status });
         // A terminal status changes the whole page: it adds an error line,
         // hides Stop, or makes the composer readonly. A reload is the simplest
         // way to get the server-rendered state.
@@ -2819,19 +2892,19 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     }
 
     #[test]
-    fn the_session_page_offers_an_attachment_upload() {
+    fn the_session_page_wires_the_chat_file_upload() {
         let view = session_detail_fixture();
         let page = render_detail_page(&view, "valid");
-        assert!(page.contains("Attach a file"));
+        assert!(page.contains("file-request"));
         assert!(page.contains("/files?path="));
         assert!(page.contains("attachments/"));
-        assert!(page.contains("const sessionId = \""));
-        assert!(!render_detail_page(&view, "missing").contains("Attach a file"));
+        assert!(page.contains("Connect editor"));
+        assert!(!page.contains("Attach a file"));
     }
 
     #[test]
-    fn an_attachment_block_cannot_end_its_script() {
-        let block = attach_block("s1</script><script>alert(1)</script>");
+    fn the_connect_editor_modal_cannot_end_its_script() {
+        let block = connect_editor_modal("s1</script><script>alert(1)</script>", "s1");
         assert!(!block.contains("</script><script>alert(1)"), "{block}");
         assert!(block.contains("\\u003c/script>"));
     }
