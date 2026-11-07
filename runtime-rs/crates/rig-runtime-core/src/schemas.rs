@@ -13,6 +13,10 @@ pub enum WorkdirSpec {
         url: String,
         #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
         git_ref: Option<String>,
+        /// Clone depth. `0` fetches the full history; `None` falls back to
+        /// `RIG_CLONE_DEPTH` and then to a depth of 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u32>,
     },
     Persistent {
         name: String,
@@ -40,7 +44,16 @@ mod tests {
             parse_workdir_spec(&json!({"kind": "clone", "url": "https://x/y", "ref": "main"})),
             Some(WorkdirSpec::Clone {
                 url: "https://x/y".into(),
-                git_ref: Some("main".into())
+                git_ref: Some("main".into()),
+                depth: None
+            })
+        );
+        assert_eq!(
+            parse_workdir_spec(&json!({"kind": "clone", "url": "https://x/y", "depth": 0})),
+            Some(WorkdirSpec::Clone {
+                url: "https://x/y".into(),
+                git_ref: None,
+                depth: Some(0)
             })
         );
         assert_eq!(

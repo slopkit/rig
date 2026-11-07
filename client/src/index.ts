@@ -1,6 +1,12 @@
 export type WorkdirSpec =
   | { kind: "host"; path: string }
-  | { kind: "clone"; url: string; ref?: string }
+  | {
+      kind: "clone";
+      url: string;
+      ref?: string;
+      /** Clone depth. `0` fetches the full history; omitted leaves the runtime default (1). */
+      depth?: number;
+    }
   | { kind: "persistent"; name: string };
 
 export type RuntimeSession = {

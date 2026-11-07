@@ -119,7 +119,8 @@ runtime if needed. Connection details go to `$XDG_CONFIG_HOME/rig/runtime.json`
 # then deepwriter-alpha-alpha, deepwriter-alpha-bravo, …
 bun run rig -- session create --agent deepwriter --workdir-host "$PWD" --prompt "hello"
 # Alternatives:
-#   --workdir-clone https://example.com/project.git --workdir-ref main
+#   --workdir-clone https://example.com/project.git --workdir-ref main \
+#   --workdir-depth 0   # full history (default 1)
 #   --workdir-persistent deepwriter-project
 bun run rig -- session list
 

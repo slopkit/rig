@@ -14,6 +14,9 @@ pub enum WorkdirSpec {
         url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         r#ref: Option<String>,
+        /// `0` fetches the full history; absent leaves the runtime default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u32>,
     },
     Persistent {
         name: String,

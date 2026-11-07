@@ -142,7 +142,14 @@ pub fn workdir_from_query(query: &[(String, String)]) -> Option<WorkdirSpec> {
     }
     if let Some(url) = get("workdirClone") {
         let git_ref = get("workdirRef");
-        return Some(WorkdirSpec::Clone { url, git_ref });
+        // Same contract as the session API: 0 is the full history, absent
+        // leaves the runtime default (`RIG_CLONE_DEPTH`, then 1).
+        let depth = get("workdirDepth").and_then(|value| value.trim().parse().ok());
+        return Some(WorkdirSpec::Clone {
+            url,
+            git_ref,
+            depth,
+        });
     }
     get("workdir").map(|name| WorkdirSpec::Persistent { name })
 }

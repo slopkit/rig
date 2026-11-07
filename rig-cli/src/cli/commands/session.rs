@@ -113,6 +113,7 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
             workdir_clone,
             workdir_persistent,
             workdir_ref,
+            workdir_depth,
             runtime,
         } => create(
             out,
@@ -125,6 +126,7 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
                 workdir_clone: workdir_clone.as_deref(),
                 workdir_persistent: workdir_persistent.as_deref(),
                 workdir_ref: workdir_ref.as_deref(),
+                workdir_depth: workdir_depth.as_deref(),
                 runtime: runtime.as_deref(),
             },
         ),
@@ -140,6 +142,7 @@ struct CreateArgs<'a> {
     workdir_clone: Option<&'a str>,
     workdir_persistent: Option<&'a str>,
     workdir_ref: Option<&'a str>,
+    workdir_depth: Option<&'a str>,
     runtime: Option<&'a str>,
 }
 
@@ -160,6 +163,19 @@ fn workdir_for(args: &CreateArgs) -> Result<Option<WorkdirSpec>, RigError> {
     if args.workdir_ref.is_some() && args.workdir_clone.is_none() {
         return Err(RigError::new("--workdir-ref requires --workdir-clone"));
     }
+    if args.workdir_depth.is_some() && args.workdir_clone.is_none() {
+        return Err(RigError::new("--workdir-depth requires --workdir-clone"));
+    }
+    let depth = args
+        .workdir_depth
+        .map(|value| {
+            value.parse::<u32>().map_err(|_| {
+                RigError::new(format!(
+                    "--workdir-depth expects a number of commits (0 = full history), got {value:?}"
+                ))
+            })
+        })
+        .transpose()?;
     Ok(
         match (
             args.workdir_host,
@@ -172,6 +188,7 @@ fn workdir_for(args: &CreateArgs) -> Result<Option<WorkdirSpec>, RigError> {
             (_, Some(url), _) => Some(WorkdirSpec::Clone {
                 url: url.to_string(),
                 r#ref: args.workdir_ref.map(str::to_string),
+                depth,
             }),
             (_, _, Some(name)) => Some(WorkdirSpec::Persistent {
                 name: name.to_string(),

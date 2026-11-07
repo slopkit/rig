@@ -289,7 +289,22 @@ pub fn workdir_from_flags(
     persistent: Option<&str>,
     clone: Option<&str>,
     git_ref: Option<&str>,
+    depth: Option<&str>,
 ) -> Result<Option<WorkdirSpec>, crate::core::error::RigError> {
+    if depth.is_some() && clone.is_none() {
+        return Err(crate::core::error::RigError::new(
+            "--workdir-depth only applies to --workdir-clone",
+        ));
+    }
+    let depth = depth
+        .map(|value| {
+            value.parse::<u32>().map_err(|_| {
+                crate::core::error::RigError::new(format!(
+                    "--workdir-depth expects a number of commits (0 = full history), got {value:?}"
+                ))
+            })
+        })
+        .transpose()?;
     match (persistent, clone) {
         (Some(_), Some(_)) => Err(crate::core::error::RigError::new(
             "--workdir-persistent and --workdir-clone are mutually exclusive",
@@ -304,6 +319,7 @@ pub fn workdir_from_flags(
         (None, Some(url)) => Ok(Some(WorkdirSpec::Clone {
             url: url.to_string(),
             r#ref: git_ref.map(str::to_string),
+            depth,
         })),
     }
 }
@@ -314,22 +330,40 @@ mod tests {
 
     #[test]
     fn workdir_flags_map_to_one_kind() {
-        assert_eq!(workdir_from_flags(None, None, None).expect("none"), None);
         assert_eq!(
-            workdir_from_flags(Some("editor"), None, None).expect("persistent"),
+            workdir_from_flags(None, None, None, None).expect("none"),
+            None
+        );
+        assert_eq!(
+            workdir_from_flags(Some("editor"), None, None, None).expect("persistent"),
             Some(WorkdirSpec::Persistent {
                 name: "editor".to_string()
             })
         );
         assert_eq!(
-            workdir_from_flags(None, Some("https://git.example/app"), Some("main")).expect("clone"),
+            workdir_from_flags(None, Some("https://git.example/app"), Some("main"), None)
+                .expect("clone"),
             Some(WorkdirSpec::Clone {
                 url: "https://git.example/app".to_string(),
                 r#ref: Some("main".to_string()),
+                depth: None,
             })
         );
-        assert!(workdir_from_flags(Some("a"), Some("b"), None).is_err());
-        assert!(workdir_from_flags(None, None, Some("main")).is_err());
+        assert_eq!(
+            workdir_from_flags(None, Some("https://git.example/app"), None, Some("0"))
+                .expect("full clone"),
+            Some(WorkdirSpec::Clone {
+                url: "https://git.example/app".to_string(),
+                r#ref: None,
+                depth: Some(0),
+            })
+        );
+        assert!(workdir_from_flags(Some("a"), Some("b"), None, None).is_err());
+        assert!(workdir_from_flags(None, None, Some("main"), None).is_err());
+        assert!(
+            workdir_from_flags(None, Some("https://git.example/app"), None, Some("x")).is_err()
+        );
+        assert!(workdir_from_flags(Some("editor"), None, None, Some("0")).is_err());
     }
 
     #[test]

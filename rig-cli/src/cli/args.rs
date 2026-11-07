@@ -147,6 +147,9 @@ pub enum Command {
         /// Branch or tag for `--workdir-clone`.
         #[arg(long = "workdir-ref", value_name = "REF")]
         workdir_ref: Option<String>,
+        /// Clone depth for `--workdir-clone`; 0 fetches the full history.
+        #[arg(long = "workdir-depth", value_name = "N")]
+        workdir_depth: Option<String>,
         /// Runtime URL, or a name saved by `rig runtime use`.
         #[arg(long)]
         runtime: Option<String>,
@@ -302,6 +305,9 @@ pub enum SessionCmd {
         workdir_persistent: Option<String>,
         #[arg(long = "workdir-ref")]
         workdir_ref: Option<String>,
+        /// Clone depth for `--workdir-clone`; 0 fetches the full history.
+        #[arg(long = "workdir-depth")]
+        workdir_depth: Option<String>,
         #[arg(long)]
         runtime: Option<String>,
     },

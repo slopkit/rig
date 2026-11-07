@@ -291,6 +291,14 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// Clone depth for a workdir: the request wins, then `RIG_CLONE_DEPTH`, then
+/// one commit. `0` means the full history.
+fn clone_depth(requested: Option<u32>, env: Option<&str>) -> u32 {
+    requested
+        .or_else(|| env.and_then(|value| value.trim().parse().ok()))
+        .unwrap_or(1)
+}
+
 fn prepare_workdir(
     workdir: &WorkdirSpec,
     layout: &SessionFsLayout,
@@ -314,7 +322,11 @@ fn prepare_workdir(
             })?;
             Ok(workdir_host.to_string_lossy().into_owned())
         }
-        WorkdirSpec::Clone { url, git_ref } => {
+        WorkdirSpec::Clone {
+            url,
+            git_ref,
+            depth,
+        } => {
             assert_safe_clone_url(url)?;
             if let Some(git_ref) = git_ref {
                 assert_safe_clone_ref(git_ref)?;
@@ -325,8 +337,15 @@ fn prepare_workdir(
                     layout.workdir_dir.display()
                 ))
             })?;
+            let depth = clone_depth(*depth, std::env::var("RIG_CLONE_DEPTH").ok().as_deref());
             let mut cmd = Command::new("git");
-            cmd.arg("clone").args(["--depth", "1"]);
+            cmd.arg("clone");
+            // Depth 0 is the full history, which a reviewer needs for a merge
+            // base. The flag is omitted rather than passed as `--depth 0`,
+            // which git rejects.
+            if depth > 0 {
+                cmd.args(["--depth", &depth.to_string()]);
+            }
             if let Some(git_ref) = git_ref {
                 cmd.arg("--branch").arg(git_ref);
             }
@@ -548,6 +567,16 @@ mod tests {
                 "{bad} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn clone_depth_prefers_the_request_then_the_env() {
+        assert_eq!(clone_depth(Some(0), Some("1")), 0);
+        assert_eq!(clone_depth(Some(50), None), 50);
+        assert_eq!(clone_depth(None, Some("0")), 0);
+        assert_eq!(clone_depth(None, Some(" 25 ")), 25);
+        assert_eq!(clone_depth(None, Some("nope")), 1);
+        assert_eq!(clone_depth(None, None), 1);
     }
 
     #[test]

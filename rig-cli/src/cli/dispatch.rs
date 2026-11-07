@@ -101,6 +101,7 @@ pub fn run() -> i32 {
             workdir_persistent,
             workdir_clone,
             workdir_ref,
+            workdir_depth,
             runtime,
             ticket,
             editor,
@@ -126,6 +127,7 @@ pub fn run() -> i32 {
                     workdir_persistent.as_deref(),
                     workdir_clone.as_deref(),
                     workdir_ref.as_deref(),
+                    workdir_depth.as_deref(),
                 ) {
                     Ok(workdir) => workdir,
                     Err(err) => {
