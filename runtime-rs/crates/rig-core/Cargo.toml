@@ -33,3 +33,6 @@ secretspec = { version = "0.21", default-features = false, features = ["keyring"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 secretspec = { version = "0.21", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

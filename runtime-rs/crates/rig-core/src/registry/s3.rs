@@ -367,12 +367,15 @@ impl S3Client {
         })
     }
 
-    /// Send one signed request, retrying transient transport failures.
+    /// Send one signed request, retrying transient failures.
     ///
     /// An agent publish runs one thread per layer, so a burst of TLS handshakes
     /// to the S3 endpoint can drop one connection; a single dropped request must
-    /// not abort the whole publish. Every attempt is re-signed because the
-    /// `x-amz-date` may have advanced by the time it is retried.
+    /// not abort the whole publish. S3 also returns 5xx/429 for transient
+    /// pressure, which is just as retryable as a dropped socket. The first retry
+    /// is immediate, then the backoff stretches to three minutes so a server
+    /// that went down has time to come back. Every attempt is re-signed because
+    /// the `x-amz-date` may have advanced by the time it is retried.
     async fn send_with_retry(
         &self,
         method: reqwest::Method,
@@ -381,9 +384,8 @@ impl S3Client {
         extra: &[(&str, &str)],
         body: Option<&[u8]>,
     ) -> Result<reqwest::Response, RigError> {
-        const MAX_ATTEMPTS: u32 = 3;
         let mut last_error: Option<reqwest::Error> = None;
-        for attempt in 1..=MAX_ATTEMPTS {
+        for attempt in 1..=S3_MAX_ATTEMPTS {
             let prepared = self.prepare(method.as_str(), key, payload_hash, extra)?;
             let mut request = self.http.request(method.clone(), &prepared.url);
             if let Some(bytes) = body {
@@ -391,14 +393,33 @@ impl S3Client {
             }
             let request = apply_headers(request, &prepared.headers);
             match request.send().await {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    let status = response.status();
+                    if !retryable_status(status) || attempt == S3_MAX_ATTEMPTS {
+                        return Ok(response);
+                    }
+                    // Drain the error body before reusing the connection. The
+                    // caller would only read it if this were the last attempt.
+                    let _ = response.bytes().await;
+                    let delay = retry_delay(attempt);
+                    log_retry(
+                        method.as_str(),
+                        key,
+                        &format!("HTTP {status}"),
+                        attempt,
+                        delay,
+                    );
+                    tokio::time::sleep(delay).await;
+                }
                 Err(error) => {
                     let transient = error.is_timeout() || error.is_connect() || error.is_request();
-                    if !transient || attempt == MAX_ATTEMPTS {
+                    if !transient || attempt == S3_MAX_ATTEMPTS {
                         return Err(transport_error(method.as_str(), key, error));
                     }
+                    let delay = retry_delay(attempt);
+                    log_retry(method.as_str(), key, &error.to_string(), attempt, delay);
                     last_error = Some(error);
-                    tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+                    tokio::time::sleep(delay).await;
                 }
             }
         }
@@ -492,6 +513,45 @@ fn apply_headers(
         request = request.header(name.as_str(), value.as_str());
     }
     request
+}
+
+/// Attempts per S3 request: the first try, an immediate retry, then three
+/// slower retries.
+const S3_MAX_ATTEMPTS: u32 = 5;
+
+/// HTTP statuses that describe a temporary condition, not a decision about the
+/// object. 404 and 403 must stay visible to the caller; 408/425/429 and 5xx are
+/// worth another signed attempt.
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// The first retry is immediate (a dropped connection is usually a blip), then
+/// 30s, 60s and 90s, so the last retry lands three minutes after the first
+/// failure. A server that is simply down needs minutes, not 250ms.
+fn retry_delay(attempt: u32) -> Duration {
+    match attempt {
+        1 => Duration::ZERO,
+        2 => Duration::from_secs(30),
+        3 => Duration::from_secs(60),
+        _ => Duration::from_secs(90),
+    }
+}
+
+/// Retry feedback goes to stderr so a publish shows why it is waiting instead
+/// of looking hung.
+fn log_retry(method: &str, key: &str, detail: &str, attempt: u32, delay: Duration) {
+    let next = attempt + 1;
+    if delay.is_zero() {
+        eprintln!(
+            "rig: S3 {method} {key}: {detail}; retrying immediately (attempt {next}/{S3_MAX_ATTEMPTS})"
+        );
+    } else {
+        eprintln!(
+            "rig: S3 {method} {key}: {detail}; retrying in {}s (attempt {next}/{S3_MAX_ATTEMPTS})",
+            delay.as_secs()
+        );
+    }
 }
 
 fn transport_error(method: &str, key: &str, error: reqwest::Error) -> RigError {
@@ -770,5 +830,102 @@ mod tests {
         assert_eq!(resolved.url, "https://bucket.s3.amazonaws.com/nars/x.nar");
         assert_eq!(resolved.canonical_uri, "/nars/x.nar");
         assert_eq!(resolved.host, "bucket.s3.amazonaws.com");
+    }
+
+    #[test]
+    fn only_temporary_statuses_retry() {
+        for code in [408, 425, 429, 500, 502, 503, 504] {
+            assert!(
+                retryable_status(reqwest::StatusCode::from_u16(code).unwrap()),
+                "{code} should retry"
+            );
+        }
+        for code in [200, 301, 400, 401, 403, 404, 409, 501, 505] {
+            assert!(
+                !retryable_status(reqwest::StatusCode::from_u16(code).unwrap()),
+                "{code} should not retry"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_delay_backs_off_and_caps() {
+        assert_eq!(retry_delay(1), Duration::ZERO);
+        assert_eq!(retry_delay(2), Duration::from_secs(30));
+        assert_eq!(retry_delay(3), Duration::from_secs(60));
+        assert_eq!(retry_delay(4), Duration::from_secs(90));
+        assert_eq!(retry_delay(9), Duration::from_secs(90));
+    }
+
+    /// Read one complete request (headers plus `content-length` body) so the
+    /// client is not reset while it is still writing.
+    fn read_request(stream: &mut std::net::TcpStream) {
+        use std::io::Read;
+
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                return;
+            }
+            data.extend_from_slice(&buf[..n]);
+            if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head_end = pos + 4;
+                let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                while data.len() < head_end + len {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    data.extend_from_slice(&buf[..n]);
+                }
+                return;
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn put_retries_a_transient_5xx_then_succeeds() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for response in [
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                read_request(&mut stream);
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let client = S3Client {
+            // No request timeouts: `start_paused` would otherwise advance the
+            // virtual clock past the connect timeout before real I/O finishes.
+            http: reqwest::Client::new(),
+            creds: S3Credentials {
+                access_key_id: "a".into(),
+                secret_access_key: "b".into(),
+                ..Default::default()
+            },
+            bucket: "bucket".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: Some(format!("http://{addr}")),
+        };
+        client.put("key", b"x", "text/plain").await.unwrap();
+        server.join().unwrap();
     }
 }

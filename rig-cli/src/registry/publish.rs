@@ -227,10 +227,18 @@ impl CatalogFetch for S3CatalogFetch<'_> {
     fn fetch_public(&self, repo: &str) -> Result<Option<String>, RigError> {
         // The anonymous-HTTPS leg both loaders share: `rig-core` owns the
         // request and the parse, `rig-cli` adds the authenticated S3 fallback.
-        // Return the call directly: wrapping it in `Ok(..?)` re-wraps a value
-        // that is already this exact `Result`, which clippy rejects as
-        // `needless_question_mark` under `-D warnings`.
-        rig_core::registry::catalog::load_public_catalog_text(repo)
+        match rig_core::registry::catalog::load_public_catalog_text(repo) {
+            Ok(text) => Ok(text),
+            Err(error) => {
+                // The public leg is an optimization. A transient failure must
+                // not abort a publish before the authenticated S3 client —
+                // which retries with a three-minute backoff — gets a chance.
+                eprintln!(
+                    "rig: public catalog read failed ({error}); falling back to authenticated S3"
+                );
+                Ok(None)
+            }
+        }
     }
 
     fn read_key(&self, key: &str) -> Result<Option<String>, RigError> {
