@@ -97,7 +97,7 @@ rig card serve [--port N]
 rig session create --agent <ref> [--name N] [--backend nix|firecracker]
                      [--prompt TEXT]
                      [--workdir-host P | --workdir-clone U | --workdir-persistent N]
-                     [--workdir-ref R] [--runtime URL]
+                     [--workdir-ref R] [--workdir-depth N] [--runtime URL]
 rig session list|get|suspend|resume [<name|id>] [--runtime URL]
 rig attach <name|id> [--runtime URL]
 rig shell  <name|id> [--script 'cmd;…'] [--runtime URL] [--raw-secrets]
@@ -120,6 +120,14 @@ flake, via `nix eval`) and a `Pulled` section (from `rigdb.sqlite`). `--catalog`
 and `--pulled` narrow to one. Outside a workspace, the catalog section is
 omitted with a short note rather than erroring (the pulled section still works).
 JSON shape: `{ "catalog": [...], "pulled": [...] }`.
+
+**Workdir flags.** `--workdir-host`, `--workdir-clone`, and
+`--workdir-persistent` are mutually exclusive; `--workdir-ref` and
+`--workdir-depth` require `--workdir-clone`. `--workdir-depth` takes a commit
+count and rejects a non-number: `0` fetches the full history (a reviewer needs
+the merge base to diff an MR), and omitting it leaves the runtime default,
+`RIG_CLONE_DEPTH` and then 1. The runtime omits `--depth` entirely for 0,
+because git rejects `--depth 0`.
 
 **`publish` absorbs `push`.** `push`'s targets are folded in: an image ref
 publishes to its registry/S3, an explicit filesystem path publishes a

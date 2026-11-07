@@ -150,7 +150,7 @@ See [`../plans/2026-08-31-session-shell-root.md`](../plans/2026-08-31-session-sh
 
 | Topic | Resolution |
 |---|---|
-| Workdir on create | `workdir.kind` = `host` \| `clone` \| `persistent`; CLI flags `--workdir-host`, `--workdir-clone` (+ `--workdir-ref`), `--workdir-persistent`; default `{ kind: "persistent", name: "<session-id>" }` |
+| Workdir on create | `workdir.kind` = `host` \| `clone` \| `persistent`; CLI flags `--workdir-host`, `--workdir-clone` (+ `--workdir-ref`, `--workdir-depth`), `--workdir-persistent`; default `{ kind: "persistent", name: "<session-id>" }`. A clone is `git clone --depth 1` unless `depth` is set: `depth: 0` (or `RIG_CLONE_DEPTH=0`) fetches the full history, which a reviewer needs for a merge base |
 | Session FS record | `SessionRecord.fs` = `{ homeDir, workdirHostPath, rootStorePath }` |
 | On-disk layout | `$RIG_DATA_DIR/sessions/<id>/{home,workdir}` + `root-path` file (FC-isomorphic home volume) |
 | Enter | Shared `bwrapEnterArgs` for `rig shell`, `rig attach`, and in-root processes; `RIG_BWRAP` overrides bubblewrap binary |

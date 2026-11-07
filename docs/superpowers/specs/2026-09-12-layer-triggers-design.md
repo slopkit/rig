@@ -170,6 +170,7 @@ POST /v1/agents/:agent/<route>
 | `workdirHost` | Host bind path |
 | `workdirClone` | Git URL |
 | `workdirRef` | Clone ref |
+| `workdirDepth` | Clone depth; `0` fetches the full history, absent leaves the runtime default (`RIG_CLONE_DEPTH`, then 1) |
 
 GitLab/GitHub/Slack keep their native JSON body. Session/workdir ride on the query string so HMAC of the body stays valid.
 
