@@ -164,6 +164,15 @@ pinned `rust-toolchain.toml`, and `.gitlab-ci.yml` itself. A change that touches
 nothing. `publish-npm` uses its own narrower list (`client/**`, `package.json`, `bun.lock`,
 `.npmrc`, `.gitlab-ci.yml`).
 
+The `test` job lints before it tests. A first loop runs `cargo clippy --all-targets -- -D warnings`
+and `cargo fmt --all -- --check` for `rig-cli/Cargo.toml` and `runtime-rs/Cargo.toml`. A second
+loop then runs `cargo test` for both. Every lint verdict lands before either test build, so a
+`rig-cli` lint failure cannot hide whether `runtime-rs` compiles. Job 74974 was the first kind: it
+aborted on a lint before reaching the `runtime-rs` tests, which had never been compiled. Log lines
+read `lint: <manifest>` and `test: <manifest>`. It is still one job, so a `runtime-rs` lint failure
+still prevents the `rig-cli` test run. And `pkgs.stdenv.cc` in `devenv.nix` gives a developer
+checkout a linker, not an agent session root (see the root-devenv ADR above).
+
 Rust has one compiler. Every path that picks one uses the nightly date in the root
 `rust-toolchain.toml`, and `rust-toolchain-drift` (`scripts/check-rust-toolchain.sh`) fails when
 CI, the three release scripts, `devenv.nix`, or `layers/rust` disagree, when a remote flake loses
