@@ -147,6 +147,12 @@ behavior change to the picker itself.
 - If the sandbox gains a linker, `cargo check --workspace` succeeds locally;
   otherwise the missing-`cc` constraint is recorded as a known environment gap.
 
+The last item was decided by the landings below: the linker went into the
+**repo-root devenv**, which is monorepo DX only
+([`../../docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](../../docs/adr/2026-09-01-root-devenv-dx-only-adr.md)),
+so it is neither option — a developer checkout builds, a session root still
+does not. The gap stays open for the sandbox.
+
 ## Decisions
 
 - **Test-only change; no picker behavior.** The picker, the catalog fetch, and
@@ -171,6 +177,11 @@ behavior change to the picker itself.
   field that did not ship; `object_prefix`/`cache_url` `pub` with no external
   caller; `load_catalog`/`load_catalog_async` used only by their own tests).
   Worth a tidy-up, not part of the test-soundness fix.
-- Reordering the CI manifest loop to separate clippy from test (proposed in
-  (5), landed only if trivial).
+- Reordering the CI manifest loop to separate clippy from test — proposed in
+  (5) for a follow-up, but landed anyway in `80d2a62` (MR !44) because it is
+  nine lines. The `test` job now runs both clippy/fmt passes before either
+  `cargo test`, and `devenv.nix` carries `pkgs.stdenv.cc`. The record of what
+  that did and did not close is
+  [`../plans/tasks/test-job-proves-runtime-rs-tests/plan.md`](../plans/tasks/test-job-proves-runtime-rs-tests/plan.md)
+  § *As built*.
 - The operator agent itself and its publication.
