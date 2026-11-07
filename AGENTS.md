@@ -170,8 +170,10 @@ loop then runs `cargo test` for both. Every lint verdict lands before either tes
 `rig-cli` lint failure cannot hide whether `runtime-rs` compiles. Job 74974 was the first kind: it
 aborted on a lint before reaching the `runtime-rs` tests, which had never been compiled. Log lines
 read `lint: <manifest>` and `test: <manifest>`. It is still one job, so a `runtime-rs` lint failure
-still prevents the `rig-cli` test run. And `pkgs.stdenv.cc` in `devenv.nix` gives a developer
-checkout a linker, not an agent session root (see the root-devenv ADR above).
+still prevents the `rig-cli` test run.
+
+`pkgs.stdenv.cc` in `devenv.nix` gives a developer checkout a linker, not an agent session root
+([root devenv ADR](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md)).
 
 Rust has one compiler. Every path that picks one uses the nightly date in the root
 `rust-toolchain.toml`, and `rust-toolchain-drift` (`scripts/check-rust-toolchain.sh`) fails when
