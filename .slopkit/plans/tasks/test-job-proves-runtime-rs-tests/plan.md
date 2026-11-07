@@ -1,10 +1,12 @@
 ---
 title: The test job proves the runtime-rs tests, and local has a linker
-status: "status::draft"
+status: "status::done"
 kind: task
 spec: operator-select-test-integrity
 source_mr_iid: 39
 split_from_mr_iid: 39
+landed_mr_iid: 44
+landed_sha: 80d2a62218863a7049576afd11156a57287aaffc
 ---
 # Task: The test job proves the runtime-rs tests, and local has a linker
 
@@ -13,6 +15,13 @@ record of why this exists: the catalog-only test was never compiled by CI
 because a `rig-cli` lint aborted the `test` job before `runtime-rs` was built.
 This task closes the two items the spec deferred to delivery — the job's abort
 ordering and the local linker ceiling — and proves both with the pipeline.
+
+Landed as `80d2a62` (MR !44, `plan/test-job-proves-runtime-rs-tests`,
+2026-11-02); the plan steps below are kept as the record of intent. What shipped
+differs from the plan in one way, and it is worth naming: the plan's "Steps"
+warned the pinned nightly date and both flake revs in `devenv.nix` must not
+move, but by landing time the same file also carried `pkgs.stdenv.cc`. See
+[As built](#as-built-80d2a62).
 
 ## Goal
 
@@ -156,3 +165,40 @@ Do not redo these; re-read them and say so if either regressed:
 - **A pre-existing red test surfaces now that the half is visible.** That is the
   intended outcome. Report it; do not fix unrelated tests inside this MR unless
   the failure is the catalog-only test itself.
+
+## As built (80d2a62)
+
+Landed on `main` via MR !44. Two files, nine added lines:
+
+- **`.gitlab-ci.yml` `test` job.** One loop became two. The first runs
+  `cargo clippy --manifest-path <m> --all-targets -- -D warnings` and
+  `cargo fmt --manifest-path <m> --all -- --check` for `rig-cli/Cargo.toml` and
+  `runtime-rs/Cargo.toml`; the second runs `cargo test` for both. The per-iteration
+  log line changed from `quality: <manifest>` to `lint: <manifest>` and
+  `test: <manifest>`, so the quoted evidence the plan asks for is greppable. A
+  comment above the first loop names job 74974 as the reason.
+- **`devenv.nix`.** `pkgs.stdenv.cc` added inside the
+  `lib.optionals pkgs.stdenv.hostPlatform.isLinux [ … ]` block, below `rust`,
+  with a comment giving the failure it fixes (`linker 'cc' not found`).
+
+The job still aborts on the first failure and is still a single job: every lint
+verdict now lands before either test build, but a `runtime-rs` lint failure still
+prevents the `rig-cli` test run. Splitting the job was out of scope and stayed
+out.
+
+**What this does not close.** The agent session container still has neither
+`cargo` nor `nix`, so an agent sandbox cannot run `cargo check` even with the
+devenv fix in place; and the local ceiling for an agent was, and remains, no
+compile at all — `rustfmt` plus per-file `rustc` syntax checks. The devenv change
+helps a developer checkout, which is the repo-root devenv of
+[`../../../docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](../../../docs/adr/2026-09-01-root-devenv-dx-only-adr.md);
+it is not a session-root layer and does not change what an agent gets.
+
+### Docs still to update
+
+- `AGENTS.md` § *CI build triggers* describes the build/publish/deploy gate but
+  not the `test` job's lint-then-test ordering. A human may want one sentence
+  there: all clippy and fmt passes run before either `cargo test`, so a lint
+  failure never hides whether the other workspace compiles. `AGENTS.md` is
+  off-limits to this role.
+- No spec owns the `test` job, so this section is the only record of the reorder.
