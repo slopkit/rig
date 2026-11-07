@@ -97,46 +97,60 @@ fn prepare(paths: &Paths, port: Option<u16>, token: Option<String>) -> Result<Pr
     let token = token
         .or_else(|| crate::core::env::env_first(&["RIG_RUNTIME_TOKEN", "KIT_RUNTIME_TOKEN"]))
         .unwrap_or_else(|| "dev".to_string());
+    // A composed dev stack (pot, devenv) may run the runtime in plain HTTP and
+    // point the CLI at it with RIG_RUNTIME_URL. Keep the auto-start path
+    // consistent with that: plain means no certs and an http URL.
+    let plain = matches!(
+        crate::core::env::env_first(&["RIG_RUNTIME_PLAIN", "KIT_RUNTIME_PLAIN"]).as_deref(),
+        Some("1") | Some("true")
+    );
 
-    let cert_from_env = crate::core::env::env_first(&["RIG_TLS_CERT", "KIT_TLS_CERT"]);
-    let key_from_env = crate::core::env::env_first(&["RIG_TLS_KEY", "KIT_TLS_KEY"]);
-    let (cert, key) = match (cert_from_env, key_from_env) {
-        (Some(cert), Some(key)) => (cert, key),
-        _ => {
-            let generated = certs::generate_dev_certs(&paths.cert_dir(), false)?;
-            (
-                generated.cert.to_string_lossy().into_owned(),
-                generated.key.to_string_lossy().into_owned(),
-            )
-        }
-    };
+    let mut env = vec![
+        ("RIG_RUNTIME_TOKEN".into(), token.clone()),
+        ("RIG_RUNTIME_PORT".into(), port.to_string()),
+        ("KIT_RUNTIME_TOKEN".into(), token.clone()),
+        ("KIT_RUNTIME_PORT".into(), port.to_string()),
+    ];
 
-    let url = format!("https://127.0.0.1:{port}");
+    if !plain {
+        let cert_from_env = crate::core::env::env_first(&["RIG_TLS_CERT", "KIT_TLS_CERT"]);
+        let key_from_env = crate::core::env::env_first(&["RIG_TLS_KEY", "KIT_TLS_KEY"]);
+        let (cert, key) = match (cert_from_env, key_from_env) {
+            (Some(cert), Some(key)) => (cert, key),
+            _ => {
+                let generated = certs::generate_dev_certs(&paths.cert_dir(), false)?;
+                (
+                    generated.cert.to_string_lossy().into_owned(),
+                    generated.key.to_string_lossy().into_owned(),
+                )
+            }
+        };
+        env.push(("RIG_TLS_CERT".into(), cert.clone()));
+        env.push(("RIG_TLS_KEY".into(), key.clone()));
+        env.push(("KIT_TLS_CERT".into(), cert));
+        env.push(("KIT_TLS_KEY".into(), key));
+    } else {
+        env.push(("RIG_RUNTIME_PLAIN".into(), "1".into()));
+        env.push(("KIT_RUNTIME_PLAIN".into(), "1".into()));
+    }
+
+    let scheme = if plain { "http" } else { "https" };
+    let url = format!("{scheme}://127.0.0.1:{port}");
     let connect = RuntimeConnectFile {
         url: url.clone(),
         token: token.clone(),
-        insecure_tls: Some(true),
+        insecure_tls: if plain { None } else { Some(true) },
         port: Some(port),
     };
     let connect_path = paths.runtime_connect_path();
     connect::write(paths, &connect)
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", connect_path.display())))?;
 
-    let env = vec![
-        ("RIG_TLS_CERT".into(), cert.clone()),
-        ("RIG_TLS_KEY".into(), key.clone()),
-        ("RIG_RUNTIME_TOKEN".into(), token.clone()),
-        ("RIG_RUNTIME_PORT".into(), port.to_string()),
-        ("KIT_TLS_CERT".into(), cert),
-        ("KIT_TLS_KEY".into(), key),
-        ("KIT_RUNTIME_TOKEN".into(), token.clone()),
-        ("KIT_RUNTIME_PORT".into(), port.to_string()),
-    ];
     Ok(Prepared {
         endpoint: RuntimeEndpoint {
             base_url: url,
             token,
-            insecure_tls: true,
+            insecure_tls: !plain,
         },
         connect,
         connect_path,
@@ -249,6 +263,18 @@ pub fn background(
     port: Option<u16>,
     token: Option<String>,
 ) -> Result<EnsureResult, RigError> {
+    // A composed dev stack can pre-start the runtime and point the CLI at it
+    // with RIG_RUNTIME_URL. Probe that endpoint first: if it answers, it is the
+    // runtime this call would ensure, so never replace it or download another.
+    let resolved = endpoint::resolve(paths);
+    if endpoint::is_local_url(&resolved.base_url) && probe(&resolved).is_some() {
+        return Ok(EnsureResult {
+            started: false,
+            url: resolved.base_url,
+            connect_path: paths.runtime_connect_path(),
+        });
+    }
+
     let prepared = prepare(paths, port, token)?;
     let first = probe(&prepared.endpoint);
     if runtime_version_matches(&first, RUNTIME_VERSION) {
