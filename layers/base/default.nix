@@ -9,7 +9,7 @@ let
   '';
 in
 {
-    description = "Shared agent runtime: curl, jq, find, htop, grep, vi, nano, which, clear, CA certs, and agentfile conventions.";
+    description = "Shared agent runtime: curl, jq, find, htop, grep, sed, vi, nano, which, clear, CA certs, and agentfile conventions.";
     image = "repo.slopkit.dev/base:latest";
 
     skills = [
@@ -25,6 +25,7 @@ in
       pkgs.findutils
       pkgs.htop
       pkgs.gnugrep
+      pkgs.gnused
       busyboxVi
       pkgs.nano
       pkgs.which
