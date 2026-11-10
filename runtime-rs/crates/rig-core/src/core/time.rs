@@ -103,7 +103,10 @@ mod tests {
     fn rfc3339_millis_matches_javascript_to_iso_string() {
         assert_eq!(rfc3339_millis(0, 0), "1970-01-01T00:00:00.000Z");
         assert_eq!(rfc3339_millis(1_700_000_000, 0), "2023-11-14T22:13:20.000Z");
-        assert_eq!(rfc3339_millis(1_786_060_800, 123), "2026-08-07T00:00:00.123Z");
+        assert_eq!(
+            rfc3339_millis(1_786_060_800, 123),
+            "2026-08-07T00:00:00.123Z"
+        );
     }
 
     #[test]

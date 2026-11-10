@@ -27,9 +27,23 @@ pub fn svg_avatar(name: &str) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// The mark `rig publish` writes for the `deepwriter` example agent.
+    const EXPECTED_MARK: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 128 128\">\n  \
+<rect width=\"128\" height=\"128\" fill=\"#11100c\"/>\n  \
+<circle cx=\"64\" cy=\"64\" r=\"40\" fill=\"hsl(185 42% 42%)\"/>\n  \
+<rect x=\"28\" y=\"54\" width=\"72\" height=\"20\" rx=\"6\" fill=\"hsl(225 50% 62%)\"/>\n\
+</svg>";
+
     #[test]
     fn svg_avatar_is_deterministic() {
         assert_eq!(svg_avatar("deepwriter"), svg_avatar("deepwriter"));
         assert_ne!(svg_avatar("a"), svg_avatar("b"));
+    }
+
+    #[test]
+    fn svg_avatar_matches_the_published_mark() {
+        let rendered = String::from_utf8(svg_avatar("deepwriter")).unwrap();
+        assert_eq!(rendered, EXPECTED_MARK);
     }
 }
