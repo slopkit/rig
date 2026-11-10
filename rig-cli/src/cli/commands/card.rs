@@ -15,6 +15,7 @@ use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::root::require_kit_root;
 use crate::core::time::now_rfc3339_millis;
+use crate::core::url::percent_decode;
 use crate::nix::eval::{eval_catalog, Catalog};
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, empty_catalog, layer_ref,
@@ -321,33 +322,6 @@ fn safe_join(out_dir: &Path, rel: &str) -> Option<PathBuf> {
     Some(path)
 }
 
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
-                out.push(hi * 16 + lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn content_type(path: &Path) -> &'static str {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("html") | Some("htm") => "text/html; charset=utf-8",
@@ -528,6 +502,29 @@ mod tests {
         );
         assert!(resolve_file(&out_dir, "/nope").is_none());
         assert!(resolve_file(&out_dir, "/../secret").is_none());
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn resolve_file_decodes_before_it_splits() {
+        let out_dir = tmp("resolve-encoded");
+        write_file(&out_dir.join("layers/base@latest/card.json"), b"{}").unwrap();
+        write_file(&out_dir.join("plus+name.txt"), b"plus").unwrap();
+
+        // An encoded separator is a separator by the time `safe_join` sees it.
+        assert_eq!(
+            resolve_file(&out_dir, "/layers/base%2flatest/card.json").unwrap(),
+            out_dir.join("layers/base@latest/card.json")
+        );
+        // So an encoded traversal is refused, not read as one flat filename.
+        assert!(resolve_file(&out_dir, "/%2e%2e%2fsecret").is_none());
+        assert!(resolve_file(&out_dir, "/layers/%2E%2E/card.json").is_none());
+        // A `+` in a filename is a `+`, never a space.
+        assert_eq!(
+            resolve_file(&out_dir, "/plus+name.txt").unwrap(),
+            out_dir.join("plus+name.txt")
+        );
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }

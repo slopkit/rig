@@ -11,6 +11,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use rig_core::core::url::percent_decode;
 use rig_core::registry::local_images::{find_agent_materialize_path, open_rig_db};
 use rig_runtime_core::triggers::{
     auth::{verify_provider_auth, AuthContext},
@@ -274,16 +275,10 @@ fn parse_query(raw: Option<&str>) -> Vec<(String, String)> {
     raw.split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| match pair.split_once('=') {
-            Some((key, value)) => (decode_component(key), decode_component(value)),
-            None => (decode_component(pair), String::new()),
+            Some((key, value)) => (percent_decode(key), percent_decode(value)),
+            None => (percent_decode(pair), String::new()),
         })
         .collect()
-}
-
-fn decode_component(value: &str) -> String {
-    percent_encoding::percent_decode_str(value)
-        .decode_utf8_lossy()
-        .into_owned()
 }
 
 fn query_object(query: &[(String, String)]) -> Value {
