@@ -3264,6 +3264,7 @@ dependencies = [
  "flate2",
  "hex",
  "hmac 0.12.1",
+ "percent-encoding",
  "regex",
  "reqwest",
  "rnix",
