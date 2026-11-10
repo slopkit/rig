@@ -86,7 +86,6 @@ mod tests {
         assert_eq!(form_component("ren%C3%A9e"), "renée");
     }
 
-
     #[test]
     fn matches_encode_uri_component() {
         assert_eq!(encode_path_segment("review-mr-42"), "review-mr-42");
