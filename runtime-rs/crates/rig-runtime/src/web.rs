@@ -15,13 +15,14 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use rig_core::core::avatar::svg_avatar;
 use rig_core::core::image_ref::{is_session_image_ref, parse_image_ref, ImageKind};
 use rig_runtime_core::log::runtime_log;
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
 use rig_runtime_core::version::RUNTIME_VERSION;
 use rig_runtime_core::web::{
     directory_size_bytes, format_size, format_uptime_now, list_start_agent_options, read_cookie,
-    session_rss_bytes, svg_avatar, token_cookie_header, StartAgentOption, TOKEN_COOKIE,
+    session_rss_bytes, token_cookie_header, StartAgentOption, TOKEN_COOKIE,
 };
 
 use crate::AppState;

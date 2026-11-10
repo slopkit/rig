@@ -1,9 +1,10 @@
 //! Web helpers for the hosted UI: the token cookie, sizes, uptime, start-agent
-//! options, avatars, and per-session memory.
+//! options, and per-session memory.
 //!
-//! Credentials themselves live in [`crate::tokens`].
+//! Credentials themselves live in [`crate::tokens`]; the generated avatar mark
+//! lives in [`rig_core::core::avatar`].
 //!
-//! Ported from `runtime/src/web/*.ts` and `rig/src/lib/avatar.ts`.
+//! Ported from `runtime/src/web/*.ts`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -151,25 +152,6 @@ fn current_time_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-/// Deterministic geometric avatar when no generated PNG exists.
-pub fn svg_avatar(name: &str) -> Vec<u8> {
-    let mut h: i32 = 0;
-    for ch in name.encode_utf16() {
-        h = h.wrapping_mul(31).wrapping_add(ch as i32);
-    }
-    let hue = (h as i64).unsigned_abs() % 360;
-    let svg = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 128 128\">\n  \
-<rect width=\"128\" height=\"128\" fill=\"#11100c\"/>\n  \
-<circle cx=\"64\" cy=\"64\" r=\"40\" fill=\"hsl({hue} 42% 42%)\"/>\n  \
-<rect x=\"28\" y=\"54\" width=\"72\" height=\"20\" rx=\"6\" fill=\"hsl({} 50% 62%)\"/>\n\
-</svg>",
-        (hue + 40) % 360
-    );
-    svg.into_bytes()
 }
 
 /// Sum VmRSS of processes whose mount namespace binds `home_dir`.
@@ -468,12 +450,6 @@ mod tests {
             format_uptime("2026-10-03T00:00:00Z", created + 90_000),
             "1m"
         );
-    }
-
-    #[test]
-    fn svg_avatar_is_deterministic() {
-        assert_eq!(svg_avatar("deepwriter"), svg_avatar("deepwriter"));
-        assert_ne!(svg_avatar("a"), svg_avatar("b"));
     }
 
     // --- picker rows: local `images` union repository catalogs ---

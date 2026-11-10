@@ -2,12 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 
 use crate::core::error::RigError;
+use crate::core::time::now_amz_date;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -327,7 +328,7 @@ impl S3Client {
         extra: &[(&str, &str)],
     ) -> Result<PreparedRequest, RigError> {
         let target = self.resolve_url(key)?;
-        let amz_date = now_amz();
+        let amz_date = now_amz_date();
         let mut canonical_headers: Vec<(String, String)> = vec![
             ("host".to_string(), target.host.clone()),
             ("x-amz-content-sha256".to_string(), payload_hash.to_string()),
@@ -568,38 +569,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-/// Current UTC time as an AWS `x-amz-date` (`YYYYMMDDTHHMMSSZ`).
-fn now_amz() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
-/// Days since Unix epoch to civil (`proleptic Gregorian`) date.
-/// Howard Hinnant's `civil_from_days`.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,13 +763,6 @@ mod tests {
         assert_eq!(uri_encode("a b", false), "a%20b");
         assert_eq!(uri_encode("a/b", true), "a%2Fb");
         assert_eq!(uri_encode("AZaz09-._~", false), "AZaz09-._~");
-    }
-
-    #[test]
-    fn civil_from_days_handles_known_epochs() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
-        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
     }
 
     #[test]

@@ -14,10 +14,11 @@ use crate::core::card::{fake_pulls, CardVersion, RepoCatalog};
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::root::require_kit_root;
+use crate::core::time::now_rfc3339_millis;
 use crate::nix::eval::{eval_catalog, Catalog};
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, empty_catalog, layer_ref,
-    now_iso8601, upsert_catalog_entry, AgentCardOptions, LayerCardOptions,
+    upsert_catalog_entry, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
 use crate::registry::publish::avatar_file as avatar_asset;
@@ -83,7 +84,7 @@ pub fn generate_cards_from_catalog(
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", out_dir.display())))?;
 
     for (name, layer) in &nix_catalog.layers {
-        let published_at = now_iso8601();
+        let published_at = now_rfc3339_millis();
         let mut card = build_layer_card(LayerCardOptions {
             root,
             repo,
@@ -117,7 +118,7 @@ pub fn generate_cards_from_catalog(
     }
 
     for (name, agent) in &nix_catalog.agents {
-        let published_at = now_iso8601();
+        let published_at = now_rfc3339_millis();
         let layer_refs = agent
             .compose
             .iter()

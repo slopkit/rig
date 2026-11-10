@@ -9,7 +9,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 
@@ -20,6 +19,7 @@ use crate::core::card::{
 };
 use crate::core::image_ref::{format_image_ref, ImageKind, ImageRef};
 use crate::core::nix_system::{merge_card_systems, parse_nix_system, seed_systems, NixSystem};
+use crate::core::time::now_rfc3339_millis;
 use crate::nix::eval::{
     AgentMeta, Catalog, LayerMeta, McpServer, Models, Sandbox, SandboxRule, Skill,
 };
@@ -464,7 +464,7 @@ pub fn build_layer_card(opts: LayerCardOptions<'_>) -> ArtifactCard {
         size_mib: bytes_to_mib(opts.size_bytes),
         pulls: fake_pulls(&opts.layer.name, opts.tag),
         versions: opts.versions,
-        published_at: now_iso8601(),
+        published_at: now_rfc3339_millis(),
         pull_command: format!("rig pull {image}"),
         flake: opts.flake,
     }
@@ -686,7 +686,7 @@ pub fn build_agent_card(opts: AgentCardOptions<'_>) -> ArtifactCard {
         size_mib: bytes_to_mib(opts.size_bytes),
         pulls: fake_pulls(&opts.agent.name, opts.tag),
         versions: opts.versions,
-        published_at: now_iso8601(),
+        published_at: now_rfc3339_millis(),
         pull_command: format!("rig pull {image}"),
         flake: None,
     }
@@ -738,14 +738,14 @@ pub fn upsert_catalog_entry(catalog: &mut RepoCatalog, entry: RepoCatalogEntry) 
         None => list.push(entry),
     }
     list.sort_by(|a, b| a.name.cmp(&b.name));
-    catalog.updated_at = now_iso8601();
+    catalog.updated_at = now_rfc3339_millis();
 }
 
 /// A fresh catalog for a repository. `rig-core` owns the shape, so the runtime's
 /// anonymous reader and `rig publish` build the same empty catalog.
 pub fn empty_catalog(repo: &str) -> RepoCatalog {
     let mut catalog = rig_core::registry::catalog::empty_catalog(repo);
-    catalog.updated_at = now_iso8601();
+    catalog.updated_at = now_rfc3339_millis();
     catalog
 }
 
@@ -767,42 +767,6 @@ pub fn catalog_entry_from_card(card: &ArtifactCard) -> RepoCatalogEntry {
         packages: card.packages.clone(),
         mcp: Some(card.mcp.clone()),
     }
-}
-
-/// UTC now as `Date.prototype.toISOString()` (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
-pub fn now_iso8601() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    iso8601_from_millis(millis)
-}
-
-fn iso8601_from_millis(millis: u128) -> String {
-    let secs = (millis / 1000) as i64;
-    let millis = (millis % 1000) as u32;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 fn re_http() -> &'static Regex {
@@ -926,15 +890,6 @@ mod tests {
                     secret: false,
                 },
             ]
-        );
-    }
-
-    #[test]
-    fn iso8601_matches_to_iso_string_shape() {
-        assert_eq!(iso8601_from_millis(0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(
-            iso8601_from_millis(1_786_060_800_123),
-            "2026-08-07T00:00:00.123Z"
         );
     }
 
