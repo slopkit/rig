@@ -68,7 +68,7 @@ The decode works on bytes end to end — assemble a `Vec<u8>`, then decode it lo
 
 One named helper per input shape, no flag parameter. The cookie, the query, and the card path call the plain decoder. The form route keeps its pair split and sends each side through the form component, which is the only place the `+` rule can apply without reaching a query or a filename.
 
-**Supersedes one epic row:** the epic's library table names `form_urlencoded` for form bodies. The spec fixes `form_component(&str)` as the target, and once that helper exists, parsing the whole body again with `form_urlencoded` would be a second mechanism for one route — so the pair split stays and no crate beyond `percent-encoding` is added. What the epic wanted from the library, the `+` rule in one place instead of four, still holds. Confirmed with the human before implementation.
+**Supersedes one epic row:** the epic's library table names `form_urlencoded` for form bodies. The spec fixes `form_component(&str)` as the target, and once that helper exists, parsing the whole body again with `form_urlencoded` would be a second mechanism for one route — so the pair split stays and no crate beyond `percent-encoding` is added. What the epic wanted from the library, the `+` rule in one place instead of four, still holds. The human confirmed this on 2026-11-10, so implement it this way.
 
 Rejected: one helper with a `plus_is_space` argument. Two names make the call sites read correctly and keep the query and filename paths from being one boolean away from breaking.
 
@@ -97,4 +97,4 @@ Leave `percent_encode` in `rig-runtime-core` alone; the encoding half is out of 
 
 ## Open decisions
 
-- One question for the human: does the epic's `form_urlencoded` row survive, or does the per-component helper supersede it? Recommendation is to supersede it — only `percent-encoding` is added, the form route keeps its pair split, and the `+` rule still lives in one place. If the human prefers the library parse, the body goes through `form_urlencoded::parse` and the plan's proof for `%2B` and `DATA=a=b` is the same.
+None. The human answered the one question on 2026-11-10: the per-component helper supersedes the epic's `form_urlencoded` row, so only `percent-encoding` is added and the form route keeps its pair split. If the implementation ends up wanting the library parse after all, the behaviour to prove is unchanged (`%2B` stays a plus, `DATA=a=b` stays one value) and the deviation belongs in the MR.
