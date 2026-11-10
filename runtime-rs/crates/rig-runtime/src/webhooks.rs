@@ -315,6 +315,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_request_query_as_utf8_with_a_literal_plus() {
+        // The webhook query keeps a `+` as written — only a form body reads it
+        // as a space — and a UTF-8 escape decodes to the character escaped.
+        let query = parse_query(Some("name=ren%C3%A9e&expr=a+b&enc=a%2Bb&flag"));
+        assert_eq!(
+            query,
+            vec![
+                ("name".to_string(), "renée".to_string()),
+                ("expr".to_string(), "a+b".to_string()),
+                ("enc".to_string(), "a+b".to_string()),
+                ("flag".to_string(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
     fn strips_session_env_from_render_headers() {
         let mut headers = HeaderMap::new();
         headers.insert(SESSION_ENV_HEADER, HeaderValue::from_static("{}"));
