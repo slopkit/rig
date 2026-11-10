@@ -89,3 +89,27 @@ was checked locally:
   `session_update_notification`, `append_acp`, `load_session_updates`,
   `shared_logs`, `default_paths`, `not_implemented`), plus the crate-wide
   `#![allow(dead_code)]` in `rig-cli/src/main.rs` that hides them.
+
+## After the merge (documenter, 9ee630c)
+
+This landed on `main` as `ffa14e2` (merge) plus `9ee630c`
+`chore(release): 0.4.202 [skip ci]`. No source MR exists, so the merge itself
+carried no description.
+
+Docs inventory for the change: nothing to write. The two new modules carry their
+contracts in module docs (`core/time.rs` names the three wire shapes;
+`core/avatar.rs` states the mark is deterministic per name and pins it with a
+golden test). The only user-visible statements it touches are already in
+`AGENTS.md` "Learned User Preferences" — generated marks at
+`/avatars/<name>.svg`, `published_at`/`updated_at` in cards, S3 signing — and
+none of their wording changed. `docs/superpowers/specs/2026-09-16-rig-analytics-design.md`
+still calls the column "event timestamp", which stays accurate at millisecond
+precision, so it was left alone.
+
+The note's "no `VERSION` bump" line is superseded: the default-branch pipeline
+bumped `VERSION`, `package.json` and `client/package.json` to 0.4.202, which is
+what any code push on `main` does, independent of whether the HTTP/API contract
+moved.
+
+Follow-up still open: the seven `to_rfc3339_opts(Millis, true)` sites in
+`rig-runtime-core` and the unused `pub` helpers listed above.
