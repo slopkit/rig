@@ -23,6 +23,7 @@ rowan = "0.16"
 toml = "0.8"
 flate2 = "1"
 regex = "1"
+html-escape = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 # `keyring` pulls `security-framework`, which needs the macOS SDK to link. Keep
