@@ -3271,6 +3271,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "html-escape",
+ "percent-encoding",
  "regex",
  "reqwest",
  "rnix",

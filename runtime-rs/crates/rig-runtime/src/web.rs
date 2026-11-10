@@ -18,6 +18,7 @@ use axum::{
 use rig_core::core::avatar::svg_avatar;
 use rig_core::core::html::{esc, style_block, MARK_RIG};
 use rig_core::core::image_ref::{is_session_image_ref, parse_image_ref, ImageKind};
+use rig_core::core::url::form_component;
 use rig_runtime_core::log::runtime_log;
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
 use rig_runtime_core::version::RUNTIME_VERSION;
@@ -340,32 +341,19 @@ fn render_agent_page(agent: &StartAgentOption, token_state: &str) -> String {
     )
 }
 
+/// Split a form body into pairs, then decode each side as a form component.
+///
+/// The split comes first so a value holding a raw `=` keeps the rest of itself
+/// (`env=DATA=a=b` is one variable named `env`), and a `+` inside a value is a
+/// space while `%2B` stays a literal `+`.
 fn form_params(body: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for pair in body.split('&') {
         if let Some((key, value)) = pair.split_once('=') {
-            out.insert(percent_decode(key), percent_decode(value));
+            out.insert(form_component(key), form_component(value));
         }
     }
     out
-}
-
-fn percent_decode(raw: &str) -> String {
-    raw.replace('+', " ")
-        .split('%')
-        .enumerate()
-        .map(|(i, part)| {
-            if i == 0 {
-                return part.to_string();
-            }
-            if part.len() >= 2 {
-                if let Ok(byte) = u8::from_str_radix(&part[..2], 16) {
-                    return format!("{}{}", byte as char, &part[2..]);
-                }
-            }
-            format!("%{part}")
-        })
-        .collect()
 }
 
 /// Parse the start form's environment textarea: one `KEY=value` per line.
@@ -2185,6 +2173,37 @@ mod tests {
         ] {
             assert_eq!(kit_base_from(Some(raw)), DEFAULT_KIT_BASE, "{raw}");
         }
+    }
+
+    #[test]
+    fn form_params_decodes_utf8() {
+        // `%C3%A9` is one character, and stays one character: the mojibake this
+        // helper replaced stored `renÃ©e` and handed that to the harness.
+        let form = form_params("name=ren%C3%A9e&token=a%2Bb");
+        assert_eq!(form.get("name").map(String::as_str), Some("renée"));
+        assert_eq!(form.get("token").map(String::as_str), Some("a+b"));
+    }
+
+    #[test]
+    fn form_params_reads_plus_as_a_space() {
+        let form = form_params("prompt=caf%C3%A9+au+lait&prompt2=a%2Bb");
+        assert_eq!(form.get("prompt").map(String::as_str), Some("café au lait"));
+        assert_eq!(form.get("prompt2").map(String::as_str), Some("a+b"));
+    }
+
+    #[test]
+    fn form_params_splits_before_it_decodes() {
+        // A raw `=` stays in the value, and so does an encoded one.
+        let form = form_params("env=DATA=a=b&other=DATA%3Da%3Db");
+        assert_eq!(form.get("env").map(String::as_str), Some("DATA=a=b"));
+        assert_eq!(form.get("other").map(String::as_str), Some("DATA=a=b"));
+    }
+
+    #[test]
+    fn form_params_survives_a_malformed_escape() {
+        let form = form_params("prompt=%aé&raw=%zz");
+        assert_eq!(form.get("prompt").map(String::as_str), Some("%aé"));
+        assert_eq!(form.get("raw").map(String::as_str), Some("%zz"));
     }
 
     #[test]

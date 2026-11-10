@@ -11,6 +11,7 @@ use axum::{
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use rig_core::core::url::percent_decode;
 use rig_core::registry::local_images::{find_agent_materialize_path, open_rig_db};
 use rig_runtime_core::triggers::{
     auth::{verify_provider_auth, AuthContext},
@@ -274,16 +275,10 @@ fn parse_query(raw: Option<&str>) -> Vec<(String, String)> {
     raw.split('&')
         .filter(|pair| !pair.is_empty())
         .map(|pair| match pair.split_once('=') {
-            Some((key, value)) => (decode_component(key), decode_component(value)),
-            None => (decode_component(pair), String::new()),
+            Some((key, value)) => (percent_decode(key), percent_decode(value)),
+            None => (percent_decode(pair), String::new()),
         })
         .collect()
-}
-
-fn decode_component(value: &str) -> String {
-    percent_encoding::percent_decode_str(value)
-        .decode_utf8_lossy()
-        .into_owned()
 }
 
 fn query_object(query: &[(String, String)]) -> Value {
@@ -317,6 +312,22 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(SESSION_ENV_HEADER, HeaderValue::from_static("not json"));
         assert!(session_env_from_headers(&headers).is_empty());
+    }
+
+    #[test]
+    fn parses_the_request_query_as_utf8_with_a_literal_plus() {
+        // The webhook query keeps a `+` as written — only a form body reads it
+        // as a space — and a UTF-8 escape decodes to the character escaped.
+        let query = parse_query(Some("name=ren%C3%A9e&expr=a+b&enc=a%2Bb&flag"));
+        assert_eq!(
+            query,
+            vec![
+                ("name".to_string(), "renée".to_string()),
+                ("expr".to_string(), "a+b".to_string()),
+                ("enc".to_string(), "a+b".to_string()),
+                ("flag".to_string(), String::new()),
+            ]
+        );
     }
 
     #[test]
