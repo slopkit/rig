@@ -1,3 +1,6 @@
+---
+mr_iid: 62
+---
 # One source of truth for the pages rig renders
 
 Status: proposed (janitor survey, 2026-11-10)
