@@ -6,6 +6,7 @@ parent: shared-page-chrome
 spec: janitor-shared-ui-chrome
 source_mr_iid: 63
 split_from_mr_iid: 63
+mr_iid: 67
 ---
 # web.rs becomes routing, page modules, and script modules
 
