@@ -14,6 +14,7 @@ use regex::Regex;
 use serde_json::json;
 
 use crate::core::async_rt::block_on;
+use crate::core::avatar::svg_avatar;
 use crate::core::card::{
     ArtifactCard, CardFlake, CardSystemClosure, CardSystemLayer, CardVersion, RepoCatalog,
 };
@@ -23,14 +24,14 @@ use crate::core::nix_system::{
     host_nix_system, parse_nix_system, try_closure_for_system, NixSystem,
 };
 use crate::core::paths::Paths;
+use crate::core::time::now_rfc3339_millis;
 use crate::nix::bin::resolve_nix;
 use crate::nix::build::{build_out_path, flake_installable};
 use crate::nix::cache::{copy_to_cache, default_cache_dir};
 use crate::nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
 use crate::registry::card_build::{
-    build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, now_iso8601,
-    object_prefix, stamp_published_card, upsert_catalog_entry, website_url, AgentCardOptions,
-    LayerCardOptions,
+    build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, object_prefix,
+    stamp_published_card, upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
 use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
@@ -336,22 +337,10 @@ pub(crate) fn avatar_file(root: &Path, name: &str) -> AvatarFile {
         }
     }
     AvatarFile {
-        bytes: svg_avatar(name).into_bytes(),
+        bytes: svg_avatar(name),
         content_type: "image/svg+xml",
         file: "avatar.svg",
     }
-}
-
-fn svg_avatar(name: &str) -> String {
-    let mut h: i32 = 0;
-    for ch in name.encode_utf16() {
-        h = h.wrapping_mul(31).wrapping_add(ch as i32);
-    }
-    let hue = h.unsigned_abs() % 360;
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 128 128\">\n  <rect width=\"128\" height=\"128\" fill=\"#11100c\"/>\n  <circle cx=\"64\" cy=\"64\" r=\"40\" fill=\"hsl({hue} 42% 42%)\"/>\n  <rect x=\"28\" y=\"54\" width=\"72\" height=\"20\" rx=\"6\" fill=\"hsl({} 50% 62%)\"/>\n</svg>",
-        (hue + 40) % 360
-    )
 }
 
 fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Result<(), RigError> {
@@ -1328,7 +1317,7 @@ pub fn push_layer(
             registry: parsed.registry,
             name: parsed.name,
             tag: parsed.tag,
-            resolved_at: now_iso8601(),
+            resolved_at: now_rfc3339_millis(),
         },
     )?;
     Ok(dest_resolved)
@@ -1434,7 +1423,7 @@ fn publish_layer_image(
         size_bytes = local_closure_file_size(&default_cache_dir(), &store_path);
     }
 
-    let published_at = now_iso8601();
+    let published_at = now_rfc3339_millis();
     let new_versions: Vec<CardVersion> = tags
         .iter()
         .map(|tag| CardVersion {
@@ -1722,7 +1711,7 @@ fn publish_image_with_client(
         + home_push;
 
     let versions = versions_for(&catalog, ImageKind::Agent, &reference.name);
-    let published_at = now_iso8601();
+    let published_at = now_rfc3339_millis();
     let new_versions: Vec<CardVersion> = tags_to_write
         .iter()
         .map(|tag| CardVersion {
@@ -2155,7 +2144,7 @@ pub fn remove_repo_artifact(
             &mut catalog.layers
         };
         list.retain(|candidate| candidate.name != name);
-        catalog.updated_at = now_iso8601();
+        catalog.updated_at = now_rfc3339_millis();
         write_repo_home(client, root, &catalog)?;
     }
 

@@ -1,5 +1,6 @@
 pub mod async_rt;
 pub mod atomic;
+pub mod avatar;
 pub mod card;
 pub mod env;
 pub mod error;
@@ -7,5 +8,6 @@ pub mod http;
 pub mod image_ref;
 pub mod nix_system;
 pub mod paths;
+pub mod time;
 pub mod tls;
 pub mod url;

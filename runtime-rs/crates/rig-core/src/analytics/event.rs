@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::core::error::RigError;
+use crate::core::time::now_rfc3339_millis;
 
 use super::sanitize::{
     sanitize_agent_ref, sanitize_backend, sanitize_command, sanitize_runtime_location,
@@ -291,7 +292,7 @@ fn create_event(
         anonymous_id: anonymous_id.to_string(),
         name: name.to_string(),
         catalog_version: CATALOG_VERSION.to_string(),
-        timestamp: now_iso8601(),
+        timestamp: now_rfc3339_millis(),
         properties,
     })
 }
@@ -475,43 +476,6 @@ pub fn metrics_from_event(event: &AnalyticsEvent) -> Vec<MetricPoint> {
         });
     }
     points
-}
-
-/// Current time as the same ISO-8601 shape as JavaScript's
-/// `new Date().toISOString()` (`…Z`, millisecond precision).
-pub fn now_iso8601() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    format_unix(now.as_secs() as i64, now.subsec_millis())
-}
-
-fn format_unix(secs: i64, millis: u32) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-    let second = rem % 60;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
-}
-
-/// Howard Hinnant's `civil_from_days`.
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (
-        if month <= 2 { year + 1 } else { year },
-        month as u32,
-        day as u32,
-    )
 }
 
 // ---- session + trigger builders (runtime) ----
@@ -932,11 +896,5 @@ mod tests {
             event.properties[metric::RUNTIME_REQUEST_DURATION_MS],
             Value::from(10)
         );
-    }
-
-    #[test]
-    fn format_unix_matches_javascript_iso() {
-        assert_eq!(format_unix(1_700_000_000, 0), "2023-11-14T22:13:20.000Z");
-        assert_eq!(format_unix(0, 0), "1970-01-01T00:00:00.000Z");
     }
 }
