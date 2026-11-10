@@ -4,6 +4,7 @@ pub mod avatar;
 pub mod card;
 pub mod env;
 pub mod error;
+pub mod html;
 pub mod http;
 pub mod image_ref;
 pub mod nix_system;

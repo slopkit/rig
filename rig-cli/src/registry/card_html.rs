@@ -9,57 +9,13 @@ use std::fmt::Write as _;
 
 use crate::core::card::{ArtifactCard, CardLayerRef, CardRunCommand, CardSecret, CardSkill};
 use crate::core::card::{RepoCatalog, RepoCatalogEntry};
+use crate::core::html::{esc, style_block, MARK_SLOPKIT};
 use crate::core::image_ref::ImageRef;
 use crate::registry::card_build::{run_commands_for, website_url};
 
-const RIG_LIME: &str = "#84cc16";
-const RIG_LIME_DEEP: &str = "#4d7c0f";
-
-const SK_MARK: &str = r####"<span class="logo-mark" aria-hidden="true">
-  <svg viewBox="0 0 96 96" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <rect width="96" height="96" rx="22" fill="url(#brand-grad)"/>
-    <text x="48" y="50" text-anchor="middle" dominant-baseline="middle" fill="#fff" font-family="ui-sans-serif, system-ui, sans-serif" font-weight="800" font-size="38" letter-spacing="-0.08em">SK</text>
-    <circle cx="32" cy="74" r="3.5" fill="#84cc16"/>
-    <circle cx="48" cy="74" r="3.5" fill="#fff" fill-opacity="0.85"/>
-    <circle cx="64" cy="74" r="3.5" fill="#a855f7"/>
-    <defs>
-      <linearGradient id="brand-grad" x1="14" y1="10" x2="82" y2="86" gradientUnits="userSpaceOnUse">
-        <stop stop-color="#84cc16"/>
-        <stop offset="1" stop-color="#4d7c0f"/>
-      </linearGradient>
-    </defs>
-  </svg>
-</span>"####;
-
-const CSS: &str = r####"
-:root {
-  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
-  --rig-primary: #84cc16;
-  --rig-secondary: #4d7c0f;
-  --page-bg: #0a0c10;
-  --text: #e8e8ec;
-  --text-muted: #8b92a0;
-  --surface: #12151c;
-  --surface-border: #252a36;
-  --surface-divider: #1e232d;
-  --vk-color-primary: var(--rig-primary);
-  --vk-color-primary-hover: #a3e635;
-  --vk-color-accent: var(--rig-secondary);
-  --vk-gradient-brand-end: var(--rig-secondary);
-  color-scheme: dark;
-}
-*, *::before, *::after { box-sizing: border-box; }
-html, body { margin: 0; min-height: 100vh; }
-body {
-  font-family: ui-sans-serif, system-ui, sans-serif;
-  font-size: 1rem;
-  line-height: 1.5;
-  color: var(--text);
-  background:
-    radial-gradient(ellipse 80% 45% at 50% -5%, color-mix(in srgb, var(--rig-primary) 18%, transparent), transparent),
-    var(--page-bg);
-}
-a { color: inherit; text-decoration: none; }
+/// The card page's own rules. The `:root` tokens and the reset arrive from
+/// `rig_core::core::html` through `style_block`.
+const CSS: &str = r####"a { color: inherit; text-decoration: none; }
 code, pre {
   font-family: "Geist Mono", ui-monospace, monospace;
   font-size: 0.88em;
@@ -326,36 +282,17 @@ a.brand { color: inherit; }
 
 const REPO_HOME: &str = "../../index.html";
 
-/// Port of `Bun.escapeHTML`.
-pub fn escape_html(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
-fn esc(value: &str) -> String {
-    escape_html(value)
-}
-
 fn page(title: &str, body: &str) -> String {
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\" data-vk-theme=\"dark\">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n  <title>{title}</title>\n  <link rel=\"preconnect\" href=\"https://fonts.googleapis.com\" />\n  <link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin />\n  <link href=\"https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Geist+Mono:wght@400..600&display=swap\" rel=\"stylesheet\" />\n  <link rel=\"stylesheet\" href=\"https://ui.slopkit.dev/slopkit-ui.css\" />\n  <script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"https://ui.slopkit.dev/\"}}}}</script>\n  <style>{CSS}</style>\n</head>\n<body>\n  <div class=\"page-shell\">{body}</div>\n  <script type=\"module\">import '@slopkit/vk-all.js';</script>\n</body>\n</html>\n",
+        "<!DOCTYPE html>\n<html lang=\"en\" data-vk-theme=\"dark\">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n  <title>{title}</title>\n  <link rel=\"preconnect\" href=\"https://fonts.googleapis.com\" />\n  <link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin />\n  <link href=\"https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Geist+Mono:wght@400..600&display=swap\" rel=\"stylesheet\" />\n  <link rel=\"stylesheet\" href=\"https://ui.slopkit.dev/slopkit-ui.css\" />\n  <script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"https://ui.slopkit.dev/\"}}}}</script>\n  <style>{css}</style>\n</head>\n<body>\n  <div class=\"page-shell\">{body}</div>\n  <script type=\"module\">import '@slopkit/vk-all.js';</script>\n</body>\n</html>\n",
         title = esc(title),
+        css = style_block(CSS),
     )
 }
 
 fn site_header(tagline: &str, home_href: Option<&str>) -> String {
     let inner = format!(
-        "{SK_MARK}\n      <div class=\"brand-text\">\n        <h1 class=\"logo-text\">SlopKit</h1>\n        <p class=\"logo-tagline\">{}</p>\n      </div>",
+        "{MARK_SLOPKIT}\n      <div class=\"brand-text\">\n        <h1 class=\"logo-text\">SlopKit</h1>\n        <p class=\"logo-tagline\">{}</p>\n      </div>",
         esc(tagline)
     );
     let brand = match home_href {
@@ -893,27 +830,41 @@ pub fn render_repo_home(catalog: &RepoCatalog) -> String {
     page(&format!("SlopKit Rig · {}", catalog.repo), &body)
 }
 
-/// The `RIG_LIME` product color, exposed for callers that theme the family UI.
-pub const fn rig_lime() -> &'static str {
-    RIG_LIME
-}
-
-/// The deep `RIG_LIME` shade.
-pub const fn rig_lime_deep() -> &'static str {
-    RIG_LIME_DEEP
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::image_ref::ImageKind;
 
     #[test]
-    fn escape_html_matches_bun_entities() {
+    fn a_card_escapes_through_the_shared_escaper() {
+        // The card used to write `&#39;` from its own `Bun.escapeHTML` port; the
+        // runtime wrote `&#x27;`. One escaper, one rendering.
         assert_eq!(
-            escape_html("<a & \"b\" 'c'>"),
-            "&lt;a &amp; &quot;b&quot; &#39;c&#39;&gt;"
+            esc("<a & \"b\" 'c'>"),
+            "&lt;a &amp; &quot;b&quot; &#x27;c&#x27;&gt;"
         );
+    }
+
+    #[test]
+    fn a_card_carries_the_shared_chrome() {
+        let card = ArtifactCard {
+            kind: ImageKind::Agent,
+            name: "devops".to_string(),
+            tag: "latest".to_string(),
+            image: "https://repo.slopkit.dev/agents/devops@latest".to_string(),
+            description: "Runs the operator's runbook".to_string(),
+            published_at: "2026-10-02T00:00:00.000Z".to_string(),
+            ..ArtifactCard::default()
+        };
+        let html = render_artifact_card(&card);
+        // The chrome comes from the shared constants, not a local copy: a brand
+        // edit in `rig_core::core::html` reaches this page or this fails.
+        assert!(html.contains(crate::core::html::CHROME_CSS));
+        assert!(html.contains(crate::core::html::MARK_SLOPKIT));
+        assert_eq!(html.matches(":root {").count(), 1, "one token block");
+        assert_eq!(html.matches("<linearGradient").count(), 1, "one mark");
+        assert!(html.contains("Runs the operator&#x27;s runbook"));
+        assert!(!html.contains("&#39;"));
     }
 
     #[test]

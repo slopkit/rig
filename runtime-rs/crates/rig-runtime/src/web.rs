@@ -16,6 +16,7 @@ use axum::{
     Router,
 };
 use rig_core::core::avatar::svg_avatar;
+use rig_core::core::html::{esc, style_block, MARK_RIG};
 use rig_core::core::image_ref::{is_session_image_ref, parse_image_ref, ImageKind};
 use rig_core::core::url::form_component;
 use rig_runtime_core::log::runtime_log;
@@ -665,21 +666,6 @@ fn serve_transcript(dist: &Option<PathBuf>, rel: &str) -> Response {
 // Rendering (port of `web/page.ts`)
 // ---------------------------------------------------------------------------
 
-pub fn esc(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#x27;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 fn agent_initials(name: &str) -> String {
     let letters: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     let base = if !letters.is_empty() {
@@ -882,11 +868,12 @@ fn document_head(title: &str, extra_css: &str) -> String {
   <link rel="stylesheet" href="{base_attr}slopkit-ui.css" />
   <script>globalThis.__SLOPKIT_UI_BASE__ = {base_js};</script>
   <script type="importmap">{{"imports":{{"@slopkit/":"{base}","@slopkit/chat":"{base}chat/elements.js","@slopkit/chat/transport":"{base}chat/transport.js"}}}}</script>
-  <style>{css}{extra}</style>
+  <style>{css}</style>
 </head>"##,
         title = esc(title),
-        css = CSS,
-        extra = extra_css,
+        // Tokens and reset arrive from the shared module; this family's rules
+        // follow them, and a detail page's extra CSS follows those.
+        css = style_block(&format!("{CSS}{extra_css}")),
     )
 }
 
@@ -908,7 +895,7 @@ fn site_navbar(current: &str, extra: &str) -> String {
     <button type="button" class="nav-link" data-open-settings>Settings</button>
     {extra}
   </vk-navbar>"##,
-        mark = RIG_MARK,
+        mark = MARK_RIG,
         extra = extra,
     )
 }
@@ -1599,54 +1586,11 @@ fn process_script(view: &SessionDetailView, valid: bool) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Static assets (ported verbatim; lime colors inlined)
+// Page CSS. The `:root` tokens, the reset, and the navbar mark come from
+// `rig_core::core::html`, so an edit there repaints every rig page.
 // ---------------------------------------------------------------------------
 
-const RIG_MARK: &str = r##"<svg viewBox="0 0 80 80" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <rect width="80" height="80" rx="20" fill="url(#rig-nav)"/>
-  <rect x="38" y="16" width="4" height="48" rx="1.5" fill="#fff"/>
-  <rect x="20" y="24" width="40" height="3.5" rx="1.75" fill="#fff" fill-opacity="0.95"/>
-  <rect x="24" y="36" width="32" height="3.5" rx="1.75" fill="#fff" fill-opacity="0.8"/>
-  <rect x="28" y="48" width="24" height="3.5" rx="1.75" fill="#fff" fill-opacity="0.65"/>
-  <rect x="16" y="62" width="48" height="6" rx="2" fill="#fff" fill-opacity="0.92"/>
-  <defs>
-    <linearGradient id="rig-nav" x1="12" y1="10" x2="68" y2="70" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#84cc16"/>
-      <stop offset="1" stop-color="#4d7c0f"/>
-    </linearGradient>
-  </defs>
-</svg>"##;
-
-const CSS: &str = r##"
-:root {
-  --font-display: "Bricolage Grotesque", ui-sans-serif, system-ui, sans-serif;
-  --rig-primary: #84cc16;
-  --rig-secondary: #4d7c0f;
-  --page-bg: #0a0c10;
-  --text: #e8e8ec;
-  --text-muted: #8b92a0;
-  --surface: #12151c;
-  --surface-border: #252a36;
-  --surface-divider: #1e232d;
-  --vk-color-primary: var(--rig-primary);
-  --vk-color-primary-hover: #a3e635;
-  --vk-color-accent: var(--rig-secondary);
-  --vk-gradient-brand-end: var(--rig-secondary);
-  --vk-navbar-max-width: 80rem;
-  color-scheme: dark;
-}
-*, *::before, *::after { box-sizing: border-box; }
-html, body { margin: 0; min-height: 100vh; }
-body {
-  font-family: ui-sans-serif, system-ui, sans-serif;
-  font-size: 1rem;
-  line-height: 1.5;
-  color: var(--text);
-  background:
-    radial-gradient(ellipse 80% 45% at 50% -5%, color-mix(in srgb, var(--rig-primary) 18%, transparent), transparent),
-    var(--page-bg);
-}
-a { color: var(--rig-primary); text-decoration: none; }
+const CSS: &str = r##"a { color: var(--rig-primary); text-decoration: none; }
 a:hover { text-decoration: underline; }
 .brand-slot { display: inline-flex; align-items: center; gap: 0.7rem; font-family: var(--font-display); font-weight: 800; letter-spacing: -0.04em; }
 .brand-slot svg { width: 2.1rem; height: 2.1rem; display: block; filter: drop-shadow(0 8px 18px color-mix(in srgb, var(--rig-primary) 35%, transparent)); }
@@ -2382,6 +2326,34 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(head.contains(&format!("data-kit-base=\"{base}\"")));
         assert!(head.contains(&format!("\"@slopkit/\":\"{base}\"")));
         assert!(head.contains(&format!("globalThis.__SLOPKIT_UI_BASE__ = \"{base}\"")));
+    }
+
+    #[test]
+    fn a_page_carries_the_shared_chrome_and_its_own_rules_after_it() {
+        let page = render_detail_page(&session_detail_fixture(), "valid");
+        // The tokens, the reset and the navbar mark come from `rig_core`, so a
+        // brand edit there repaints this page instead of drifting from it.
+        assert!(page.contains(rig_core::core::html::CHROME_CSS));
+        assert!(page.contains(rig_core::core::html::MARK_RIG));
+        assert_eq!(page.matches(":root {").count(), 1, "one token block");
+        assert_eq!(page.matches("<linearGradient").count(), 1, "one mark");
+        // The page's own rules follow the shared reset, and the detail page's
+        // `html` override is the one that depends on that order.
+        let reset = page
+            .find("html, body { margin: 0; min-height: 100vh; }")
+            .expect("shared reset");
+        let detail = page
+            .find("html { height: 100%; min-height: 0; }")
+            .expect("detail html rule");
+        assert!(reset < detail);
+    }
+
+    #[test]
+    fn both_attributes_and_text_escape_through_the_shared_escaper() {
+        let page = render_error_page("bad \"quote\"", "it's fine", "valid");
+        assert!(page.contains("bad &quot;quote&quot;"));
+        assert!(page.contains("it&#x27;s fine"));
+        assert!(!page.contains("&#39;"));
     }
 
     /// The declarations of one CSS rule, without the surrounding braces.
