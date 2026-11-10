@@ -509,13 +509,13 @@ mod tests {
     #[test]
     fn resolve_file_decodes_before_it_splits() {
         let out_dir = tmp("resolve-encoded");
-        write_file(&out_dir.join("layers/base@latest/card.json"), b"{}").unwrap();
+        write_file(&out_dir.join("layers/base/latest/card.json"), b"{}").unwrap();
         write_file(&out_dir.join("plus+name.txt"), b"plus").unwrap();
 
         // An encoded separator is a separator by the time `safe_join` sees it.
         assert_eq!(
             resolve_file(&out_dir, "/layers/base%2flatest/card.json").unwrap(),
-            out_dir.join("layers/base@latest/card.json")
+            out_dir.join("layers/base/latest/card.json")
         );
         // So an encoded traversal is refused, not read as one flat filename.
         assert!(resolve_file(&out_dir, "/%2e%2e%2fsecret").is_none());
