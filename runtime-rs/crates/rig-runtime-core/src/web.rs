@@ -11,6 +11,7 @@ use std::path::Path;
 
 use rig_core::core::card::{CardSecret, RepoCatalogEntry};
 use rig_core::core::image_ref::ImageKind;
+use rig_core::core::url::percent_decode;
 use rig_core::registry::local_images::open_rig_db;
 
 pub const TOKEN_COOKIE: &str = "rig-runtime-token";
@@ -32,24 +33,6 @@ pub fn read_cookie(header: Option<&str>, name: &str) -> Option<String> {
         return Some(percent_decode(raw));
     }
     None
-}
-
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn percent_encode(value: &str) -> String {
@@ -437,6 +420,35 @@ mod tests {
         );
         let cleared = token_cookie_header("", false);
         assert!(cleared.contains("Max-Age=0"));
+    }
+
+    #[test]
+    fn reads_cookie_escapes_as_utf8() {
+        let header = |value: &str| format!("x=1; {TOKEN_COOKIE}={value}");
+        assert_eq!(
+            read_cookie(Some(&header("caf%C3%A9")), TOKEN_COOKIE),
+            Some("café".into())
+        );
+        // A `+` is a literal `+` in a cookie, not a space.
+        assert_eq!(
+            read_cookie(Some(&header("a+b")), TOKEN_COOKIE),
+            Some("a+b".into())
+        );
+        // Malformed escapes are left as written instead of slicing a `&str`
+        // mid-character, which is what killed the request before any
+        // credential check.
+        assert_eq!(
+            read_cookie(Some(&header("%aé")), TOKEN_COOKIE),
+            Some("%aé".into())
+        );
+        assert_eq!(
+            read_cookie(Some(&header("%zz")), TOKEN_COOKIE),
+            Some("%zz".into())
+        );
+        assert_eq!(
+            read_cookie(Some(&header("100%")), TOKEN_COOKIE),
+            Some("100%".into())
+        );
     }
 
     #[test]
