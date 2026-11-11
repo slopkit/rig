@@ -483,3 +483,70 @@ composer popover, the Files preview) are in `slopkit/ui` on
 
 Still open: the host-only pick/screenshot buttons, `/transcript` with no source,
 and failed sessions that accumulate until someone presses the new Stop button.
+
+### Fifth pass (shared chrome, split page modules)
+
+Two refactors landed after the fourth pass. Neither changes a route, a status
+code, a page's text, or a script body. `9dbe733` is
+`chore(release): 0.4.205 [skip ci]`: `set-version` raised the patch version
+because the code push touched the `.rig-code-paths` anchor, so its diff is
+`VERSION`, `package.json`, and `client/package.json` only.
+
+**`web.rs` is now a directory (`7c0d081`).** The 3101-line
+[`web.rs`](../../../runtime-rs/crates/rig-runtime/src/web.rs) became
+`runtime-rs/crates/rig-runtime/src/web/`:
+
+| File | Holds |
+|---|---|
+| `mod.rs` | router, middleware, handlers, view types, shared helpers, and the whole `mod tests` |
+| `shell.rs` | page CSS, `document_head`, the site bar, the settings modal, the shared page script, the Stop form |
+| `page_summary.rs`, `page_detail.rs`, `page_agent.rs`, `page_error.rs` | one page's markup each; `connect_editor_modal` moved with the detail page, its only caller |
+| `script_chat.rs`, `script_process.rs`, `script_start_agent.rs`, `script_summary_refresh.rs` | the four embedded script bodies |
+
+Every line of the old file belongs to exactly one module and the moved text is
+byte for byte; the only added lines are module doc comments, module declarations,
+and the `use` statements the new boundaries need. Items widen to `pub(super)`
+only where a sibling module or the test module reads across the boundary. The
+tests stayed in `web/mod.rs` as one module, so every test keeps its fully
+qualified name, its body, and its order, and reaches the moved shell and page
+items through four added `use` lines.
+
+Stale detail from earlier sections: the file paths at the top of this document
+and in `2026-10-05-session-lifecycle-archive-recycle-gc-design.md` (line numbers
+`web.rs:114-135`, `web.rs:248-260`, `web.rs:331-345`) were already historical
+anchors and are now directory paths. `render_summary_page`,
+`SUMMARY_REFRESH_SCRIPT`, and `render_detail_page` are the same functions under
+those new paths.
+
+**One escaper, one token block, one pair of marks (`668db77`, merge `94c3b4a`).**
+Both page families had drifted copies of the same chrome. `rig_core::core::html`
+in `runtime-rs/crates/rig-core/src/core/html.rs` now owns them, and both callers
+delete their copies:
+
+- `esc` delegates to `html_escape::encode_quoted_attribute`, so `'` renders as
+  `&#x27;` on an artifact card as well as on a session page. The
+  `encode_text` (leaves `"`) and `encode_safe` (escapes `/`) variants were the
+  wrong neighbours and are not used.
+- `CHROME_CSS` is the `:root` token block plus the reset, `--vk-navbar-max-width`
+  included. `style_block(page_css)` emits it before the page's own rules, which
+  is the order the detail page's `html` override depends on.
+- `MARK_RIG` and `MARK_SLOPKIT` keep their artwork and take their gradient stops
+  from one pair of brand hexes, written once through a `brand_assets!` macro
+  because a `const` cannot interpolate into another `&'static str`.
+
+Removed in the same commit: `web::esc`, `RIG_MARK`, and the `:root` block from
+the runtime `web` module; `escape_html`, the forwarding `esc`, `SK_MARK`,
+`RIG_LIME` / `RIG_LIME_DEEP`, and the `rig_lime()` / `rig_lime_deep()`
+accessors from `rig-cli/src/registry/card_html.rs`. Rendered pages are
+byte-identical to before except the card's `&#39;` becoming `&#x27;` and the
+moved token block. No test asserts the old card escape, and nothing under
+`docs/` quoted it.
+
+### Docs still to update
+
+- `AGENTS.md`: its "Learned User Preferences" web-UI entry is still accurate and
+  names no file. If a later edit needs a path, the pages are
+  `runtime-rs/crates/rig-runtime/src/web/` (`mod.rs`, `shell.rs`,
+  `page_*.rs`, `script_*.rs`) and the shared chrome is
+  `runtime-rs/crates/rig-core/src/core/html.rs`. This role does not edit that
+  file.
