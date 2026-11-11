@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use crate::core::card::{ArtifactCard, CardLayerRef, CardRunCommand, CardSecret, CardSkill};
 use crate::core::card::{RepoCatalog, RepoCatalogEntry};
-use crate::core::html::{esc, style_block, MARK_SLOPKIT};
+use crate::core::html::{self, esc};
 use crate::core::image_ref::ImageRef;
 use crate::registry::card_build::{run_commands_for, website_url};
 
@@ -282,24 +282,29 @@ a.brand { color: inherit; }
 
 const REPO_HOME: &str = "../../index.html";
 
+/// Where a published card loads the UI from. The head skeleton, the fonts, and
+/// the import map's encoding live in `rig_core::core::html`; a card passes this
+/// root and no kit hooks, so a published page carries no runtime globals.
+const UI_BASE: &str = "https://ui.slopkit.dev/";
+
 fn page(title: &str, body: &str) -> String {
+    let head = html::document_head(html::Head {
+        title,
+        base: html::UiBase::Static(UI_BASE),
+        page_css: CSS,
+        modules: &[("@slopkit/", UI_BASE)],
+    });
     format!(
-        "<!DOCTYPE html>\n<html lang=\"en\" data-vk-theme=\"dark\">\n<head>\n  <meta charset=\"utf-8\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n  <title>{title}</title>\n  <link rel=\"preconnect\" href=\"https://fonts.googleapis.com\" />\n  <link rel=\"preconnect\" href=\"https://fonts.gstatic.com\" crossorigin />\n  <link href=\"https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Geist+Mono:wght@400..600&display=swap\" rel=\"stylesheet\" />\n  <link rel=\"stylesheet\" href=\"https://ui.slopkit.dev/slopkit-ui.css\" />\n  <script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"https://ui.slopkit.dev/\"}}}}</script>\n  <style>{css}</style>\n</head>\n<body>\n  <div class=\"page-shell\">{body}</div>\n  <script type=\"module\">import '@slopkit/vk-all.js';</script>\n</body>\n</html>\n",
-        title = esc(title),
-        css = style_block(CSS),
+        "{head}\n<body>\n  <div class=\"page-shell\">{body}</div>\n  <script type=\"module\">import '@slopkit/vk-all.js';</script>\n</body>\n</html>\n"
     )
 }
 
 fn site_header(tagline: &str, home_href: Option<&str>) -> String {
-    let inner = format!(
-        "{MARK_SLOPKIT}\n      <div class=\"brand-text\">\n        <h1 class=\"logo-text\">SlopKit</h1>\n        <p class=\"logo-tagline\">{}</p>\n      </div>",
-        esc(tagline)
-    );
-    let brand = match home_href {
-        Some(href) => format!("<a class=\"brand\" href=\"{}\">{inner}</a>", esc(href)),
-        None => format!("<div class=\"brand\">{inner}</div>"),
-    };
-    format!("<header class=\"site-header\">{brand}</header>")
+    html::Header::Card {
+        tagline,
+        home: home_href,
+    }
+    .render()
 }
 
 fn format_day(iso: &str) -> String {
@@ -845,6 +850,39 @@ mod tests {
         );
     }
 
+    /// The head the shared builder produces for a card page. Built here from the
+    /// same inputs `page` passes, so a card that grows its own head fails.
+    fn shared_card_head(title: &str) -> String {
+        html::document_head(html::Head {
+            title,
+            base: html::UiBase::Static(UI_BASE),
+            page_css: CSS,
+            modules: &[("@slopkit/", UI_BASE)],
+        })
+    }
+
+    #[test]
+    fn a_card_head_is_the_shared_head_and_carries_no_runtime_hooks() {
+        let page = page("devops · SlopKit Rig", "<main></main>");
+        assert!(
+            page.starts_with(&shared_card_head("devops · SlopKit Rig")),
+            "the card head is the shared builder's, not a local copy"
+        );
+        // A published card is not a runtime page: none of the three kit hooks,
+        // and one import-map entry.
+        assert!(!page.contains("data-kit-base"));
+        assert!(!page.contains("slopkit-ui-base"));
+        assert!(!page.contains("__SLOPKIT_UI_BASE__"));
+        assert!(page.contains(&format!(
+            "<link rel=\"stylesheet\" href=\"{UI_BASE}slopkit-ui.css\" />"
+        )));
+        assert!(page.contains(&format!(
+            "<script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"{UI_BASE}\"}}}}</script>"
+        )));
+        // The body stays the card's own: the shared builder stops at `</head>`.
+        assert!(page.contains("</head>\n<body>\n  <div class=\"page-shell\"><main></main></div>"));
+    }
+
     #[test]
     fn a_card_carries_the_shared_chrome() {
         let card = ArtifactCard {
@@ -863,6 +901,19 @@ mod tests {
         assert!(html.contains(crate::core::html::MARK_SLOPKIT));
         assert_eq!(html.matches(":root {").count(), 1, "one token block");
         assert_eq!(html.matches("<linearGradient").count(), 1, "one mark");
+        assert!(
+            html.starts_with(&shared_card_head("devops · SlopKit Rig")),
+            "the card head comes from the shared builder"
+        );
+        // The header is the shared builder too: the brand, the tagline, and the
+        // link home are one owner.
+        assert!(html.contains(
+            &html::Header::Card {
+                tagline: "Rig · agent",
+                home: Some(REPO_HOME),
+            }
+            .render()
+        ));
         assert!(html.contains("Runs the operator&#x27;s runbook"));
         assert!(!html.contains("&#39;"));
     }
