@@ -29,7 +29,7 @@ argues for moving to 2026-10-09; the verdict is on the whole idea, not the date.
 | `rig-cli/rust-toolchain.toml` | `channel = "stable"`, no version, so rustup resolved 1.99.0 (b940084d7, 2026-09-28) at install time | the same pinned date |
 | CI `test` job | `nix shell nixpkgs#cargo #rustc #clippy #rustfmt` from the runner's channel, no pin in the repo. The repo's own nixpkgs rev (`d2f6794`, 2026-08-30) ships 1.97.1 | rust-overlay `rust-bin.nightly."2026-10-08"` at overlay rev `4ca2963`, runner nixpkgs rev `d2f6794` |
 | `scripts/build-rig-musl.sh`, `build-runtime-musl.sh`, `build-rig-darwin.sh` | `rust-bin.stable.latest.default` (1.99.0 today) from two unpinned flakes, so both refs re-resolved on every run | the pinned date, both flakes pinned to revs |
-| `devenv.nix` | `pkgs.rustc` and `pkgs.cargo` from devenv-nixpkgs rolling (rev `256551e4`, 2026-08-26), which moves with the lock | the pinned date, rust-overlay at rev `4ca2963` |
+| `devenv.nix` | `pkgs.rustc` and `pkgs.cargo` from devenv-nixpkgs rolling (rev `256551e4`, 2026-08-26), which moves with the lock; no C toolchain, so a local `cargo check` died at the link step | the pinned date, rust-overlay at rev `4ca2963`, plus `pkgs.stdenv.cc` on Linux for host proc-macro links |
 | `layers/rust/default.nix` | `pkgs.rustc`, `pkgs.cargo`, `pkgs.clippy`, `pkgs.rustfmt` from the engine nixpkgs, 1.97.1 at rev `d2f6794` | one nightly toolchain, so sessions and release builds agree |
 
 Two of the "before" rows follow a channel rather than a version, so no exact
@@ -49,13 +49,14 @@ an input through every consumer workspace.
 
 ## Drift check
 
-`scripts/check-rust-toolchain.sh` reads the date from the eight places above and
-fails when they disagree, when a place loses its pin, when a `builtins.getFlake`
-reference is not one of the two pinned revs, when a guarded file stops carrying
-the rust-overlay rev, or when that rev was cut before the pinned date. CI runs it
-as the `rust-toolchain-drift` job on every MR that touches build paths, before
-anything compiles. It checks `.gitlab-ci.yml` for its own invocation, so removing
-the wiring fails the job too.
+`scripts/check-rust-toolchain.sh` reads the date from its `places` list — eight files, the ones in
+the table above plus `layers/rust`, named by `layers/rust/default.nix` — and fails when they
+disagree, when a place loses its pin, when a `builtins.getFlake` reference is not one of the two
+pinned revs, when a guarded file stops carrying the rust-overlay rev, or when that rev was cut
+before the pinned date. It does not check which packages a shell contains, so the C toolchain
+added to `devenv.nix` is outside its reach. CI runs the script as the `rust-toolchain-drift` job
+on every MR that touches build paths, before anything compiles. It checks `.gitlab-ci.yml` for
+its own invocation, so removing the wiring fails the job too.
 
 Checked locally: the baseline passes, and a date edited out of line, a deleted
 pin, a stale flake rev and a rev cut before the date each fail with the offending

@@ -152,6 +152,9 @@ rig runtime stop
 Bare `devenv shell` / direnv is monorepo DX only (Bun, git, rig, bubblewrap) — no agent layers.
 Agent tools live in the session root: `rig build` then `rig shell` / `rig attach`.
 Inside devenv, `rig` is on PATH and runs the Rust CLI (`cargo run --manifest-path rig-cli/Cargo.toml --`).
+On Linux the shell also carries the pinned Rust nightly and `pkgs.stdenv.cc`, so `cargo check --workspace`,
+`cargo clippy` and `cargo test` run from the checkout. That is the only place a local compile is possible:
+a `rig` session root has no cargo and no C compiler, so clippy there is CI-only.
 
 ## Direnv
 
