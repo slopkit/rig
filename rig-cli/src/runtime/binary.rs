@@ -8,19 +8,10 @@ use crate::core::error::RigError;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeSource {
-    EnvOverride,
-    DevCheckout,
-    Cache,
-    Downloaded,
-}
-
 #[derive(Debug, Clone)]
 pub struct RuntimeLauncher {
     pub program: PathBuf,
     pub args: Vec<String>,
-    pub source: RuntimeSource,
 }
 
 #[derive(Debug, Clone)]
@@ -169,7 +160,6 @@ pub fn resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError> {
         return Ok(RuntimeLauncher {
             program: bin.clone(),
             args: vec![],
-            source: RuntimeSource::EnvOverride,
         });
     }
     let dev_server = cfg.cwd.join("runtime/src/server.ts");
@@ -177,7 +167,6 @@ pub fn resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError> {
         return Ok(RuntimeLauncher {
             program: PathBuf::from("bun"),
             args: vec!["run".into(), dev_server.to_string_lossy().into_owned()],
-            source: RuntimeSource::DevCheckout,
         });
     }
     let cached = cfg.cache_dir.join(&cfg.version).join(artifact_name());
@@ -185,7 +174,6 @@ pub fn resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError> {
         return Ok(RuntimeLauncher {
             program: cached,
             args: vec![],
-            source: RuntimeSource::Cache,
         });
     }
     Err(RigError::with_hint(
@@ -243,7 +231,7 @@ mod tests {
         };
         let launcher = resolve(&cfg).expect("resolve");
         assert_eq!(launcher.program, PathBuf::from("/opt/runtime"));
-        assert_eq!(launcher.source, RuntimeSource::EnvOverride);
+        assert!(launcher.args.is_empty());
     }
 
     #[test]
@@ -260,7 +248,7 @@ mod tests {
         };
         let launcher = resolve(&cfg).expect("resolve");
         assert_eq!(launcher.program, PathBuf::from("bun"));
-        assert_eq!(launcher.source, RuntimeSource::DevCheckout);
+        assert_eq!(launcher.args[0], "run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -280,7 +268,7 @@ mod tests {
         };
         let launcher = resolve(&cfg).expect("resolve");
         assert_eq!(launcher.program, bin);
-        assert_eq!(launcher.source, RuntimeSource::Cache);
+        assert!(launcher.args.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

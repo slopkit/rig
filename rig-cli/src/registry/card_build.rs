@@ -290,83 +290,6 @@ fn avatar_file(root: &Path, name: &str) -> String {
     }
 }
 
-fn is_repo_hosted_avatar(avatar_url: &str, repo: &str) -> bool {
-    let repo_url = if repo.starts_with("http") {
-        repo.to_string()
-    } else {
-        format!("https://{repo}")
-    };
-    match (url::Url::parse(avatar_url), url::Url::parse(&repo_url)) {
-        (Ok(avatar), Ok(repo)) => avatar.host_str() == repo.host_str(),
-        _ => false,
-    }
-}
-
-/// Copy a card onto another tag without leaving the source tag in `@latest` JSON.
-pub fn retarget_card(card: &ArtifactCard, tag: &str) -> ArtifactCard {
-    let reference = ImageRef {
-        repo: card.repo.clone(),
-        kind: card.kind,
-        name: card.name.clone(),
-        tag: tag.to_string(),
-    };
-    let image = format_image_ref(&reference);
-    let avatar_name = card
-        .avatar_url
-        .rsplit('/')
-        .next()
-        .filter(|part| !part.is_empty())
-        .unwrap_or("avatar.svg");
-    let avatar_url = if is_repo_hosted_avatar(&card.avatar_url, &card.repo) {
-        public_object_url(
-            &card.repo,
-            &format!("{}/{}", object_prefix(&reference), avatar_name),
-        )
-    } else {
-        card.avatar_url.clone()
-    };
-
-    let mut next = card.clone();
-    next.tag = tag.to_string();
-    next.image = image.clone();
-    next.avatar_url = avatar_url;
-    next.pull_command = format!("rig pull {image}");
-
-    if let Some(flake) = &card.flake {
-        let file = flake
-            .url
-            .rsplit('/')
-            .next()
-            .filter(|part| !part.is_empty())
-            .unwrap_or("");
-        next.flake = Some(CardFlake {
-            url: public_object_url(
-                &card.repo,
-                &format!("{}/{}", object_prefix(&reference), file),
-            ),
-            nar_hash: flake.nar_hash.clone(),
-        });
-    }
-
-    next.run_commands = card.run_commands.as_ref().map(|commands| {
-        commands
-            .iter()
-            .map(|command| {
-                if command.label == "Pull" {
-                    CardRunCommand {
-                        label: command.label.clone(),
-                        command: format!("rig pull {image}"),
-                    }
-                } else {
-                    command.clone()
-                }
-            })
-            .collect()
-    });
-
-    next
-}
-
 /// Options for [`build_layer_card`].
 pub struct LayerCardOptions<'a> {
     pub root: &'a Path,
@@ -1249,58 +1172,6 @@ mod tests {
     }
 
     #[test]
-    fn retarget_card_rewrites_latest_fields() {
-        let card = ArtifactCard {
-            kind: ImageKind::Agent,
-            name: "devops".to_string(),
-            tag: "1.2.0".to_string(),
-            repo: "https://repo.slopkit.dev".to_string(),
-            image: "https://repo.slopkit.dev/agents/devops@1.2.0".to_string(),
-            avatar_url: "https://repo.slopkit.dev/agents/devops@1.2.0/avatar.svg".to_string(),
-            pull_command: "rig pull https://repo.slopkit.dev/agents/devops@1.2.0".to_string(),
-            run_commands: Some(run_commands_for(
-                ImageKind::Agent,
-                "devops",
-                "https://repo.slopkit.dev/agents/devops@1.2.0",
-            )),
-            flake: Some(CardFlake {
-                url: "https://repo.slopkit.dev/agents/devops@1.2.0/flake.tar.gz".to_string(),
-                nar_hash: "sha256-x".to_string(),
-            }),
-            ..ArtifactCard::default()
-        };
-
-        let latest = retarget_card(&card, "latest");
-        assert_eq!(latest.tag, "latest");
-        assert_eq!(
-            latest.image,
-            "https://repo.slopkit.dev/agents/devops@latest"
-        );
-        assert_eq!(
-            latest.avatar_url,
-            "https://repo.slopkit.dev/agents/devops@latest/avatar.svg"
-        );
-        assert_eq!(
-            latest.pull_command,
-            "rig pull https://repo.slopkit.dev/agents/devops@latest"
-        );
-        assert_eq!(
-            latest.flake.as_ref().unwrap().url,
-            "https://repo.slopkit.dev/agents/devops@latest/flake.tar.gz"
-        );
-        assert_eq!(latest.flake.as_ref().unwrap().nar_hash, "sha256-x");
-        assert!(latest
-            .run_commands
-            .as_ref()
-            .unwrap()
-            .iter()
-            .all(|command| command.label != "Pull"
-                || command.command == "rig pull https://repo.slopkit.dev/agents/devops@latest"));
-        // The source tag is left untouched.
-        assert_eq!(card.tag, "1.2.0");
-    }
-
-    #[test]
     fn stamp_published_card_merges_systems_and_keeps_other_arch_top_level() {
         let previous = ArtifactCard {
             kind: ImageKind::Layer,
@@ -1472,22 +1343,6 @@ mod tests {
         assert_eq!(avatar_file(&dir, "png"), "avatar.png");
         assert_eq!(avatar_file(&dir, "missing"), "avatar.svg");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn repo_hosted_avatar_detects_host() {
-        assert!(is_repo_hosted_avatar(
-            "https://repo.slopkit.dev/agents/x@latest/avatar.svg",
-            "https://repo.slopkit.dev"
-        ));
-        assert!(!is_repo_hosted_avatar(
-            "https://agency.slopkit.dev/avatars/x.png",
-            "https://repo.slopkit.dev"
-        ));
-        assert!(!is_repo_hosted_avatar(
-            "https://repo.slopkit.dev/x",
-            "s3://bucket"
-        ));
     }
 
     #[test]

@@ -6,7 +6,6 @@ use crate::core::error::RigError;
 pub struct CertPaths {
     pub cert: PathBuf,
     pub key: PathBuf,
-    pub dir: PathBuf,
 }
 
 /// Write a self-signed localhost cert pair, reusing an existing pair unless `force`.
@@ -14,11 +13,7 @@ pub fn generate_dev_certs(dir: &Path, force: bool) -> Result<CertPaths, RigError
     let cert = dir.join("dev.crt");
     let key = dir.join("dev.key");
     if !force && cert.exists() && key.exists() {
-        return Ok(CertPaths {
-            cert,
-            key,
-            dir: dir.to_path_buf(),
-        });
+        return Ok(CertPaths { cert, key });
     }
     let names = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     let generated = rcgen::generate_simple_self_signed(names)
@@ -28,11 +23,7 @@ pub fn generate_dev_certs(dir: &Path, force: bool) -> Result<CertPaths, RigError
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", cert.display())))?;
     crate::core::atomic::write(&key, generated.key_pair.serialize_pem())
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", key.display())))?;
-    Ok(CertPaths {
-        cert,
-        key,
-        dir: dir.to_path_buf(),
-    })
+    Ok(CertPaths { cert, key })
 }
 
 #[cfg(test)]
