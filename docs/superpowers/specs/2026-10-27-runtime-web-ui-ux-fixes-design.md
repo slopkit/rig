@@ -547,26 +547,29 @@ moved token block. No test asserts the old card escape, and nothing under
 The fifth pass moved the escaper, the token block, and both marks into
 `rig_core::core::html`; this pass adds the two builders it left behind. The
 branch carried three commits (`c6926fb`, review fixes `1ebe952` and
-`19d10deb`; merge `cf0cb7c`, MR !66). The runtime's four pages and the artifact
-cards now emit the same head skeleton, the same font links, the same import-map
-encoding, and the same brand markup, so a font link, a preconnect, the
-stylesheet href pattern, the Sessions link, or the Settings button is one edit in
+`19d10deb`; merge `cf0cb7c`, MR !66). The runtime's four pages and the
+artifact cards now emit the same head skeleton, the same font links, the same
+import-map encoding, and brand markup from one builder, so a font link, a
+preconnect, the stylesheet href pattern, the Sessions link, or the Settings
+button is one edit in
 [`html.rs`](../../../runtime-rs/crates/rig-core/src/core/html.rs).
 
 **The base is a variant, not a flag.** `UiBase::Static(base)` is a published
-card: the stylesheet href and the import-map prefix, nothing else. `UiBase::Kit(base)`
-is a runtime page: the same base plus the three hooks (`data-kit-base`, the
-`slopkit-ui-base` meta, `globalThis.__SLOPKIT_UI_BASE__`). A boolean beside the
-base would let the two disagree, and a card carrying the hooks would stop being a
-published page.
+card: the stylesheet href and the import-map prefix, nothing else.
+`UiBase::Kit(base)` is a runtime page: the same base plus the three hooks
+(`data-kit-base`, the `slopkit-ui-base` meta,
+`globalThis.__SLOPKIT_UI_BASE__`). A boolean beside the base would let the
+two disagree, and a card carrying the hooks would stop being a published
+page.
 
-**`Head` holds the title, the base, the page CSS, and the modules, and stops at
-`</head>`.** The bodies differ — the session page puts `class="session-page"` on
-`<body>`, a card wraps it in `page-shell` and adds a module script — so the
-builder emits neither. `modules` is an ordered slice of pairs, not a map: the
-runtime's three entries are nested prefixes and the browser resolves the longest
-match first. `extra_head` waits for its first caller, because no page in either
-family injects head markup today.
+**`Head` holds the title, the base, the page CSS, and the modules, and stops
+at `</head>`.** The bodies differ — the detail page puts
+`class="session-page"` on `<body>` and the agent page `class="agent-page"`,
+a card wraps it in `page-shell` and adds a module script — so the builder
+emits neither. `modules` is an ordered slice of pairs, not a map: the
+runtime's three entries are nested prefixes and the browser resolves the
+longest match first. `extra_head` waits for its first caller, because no page
+in either family injects head markup today.
 
 **The title is escaped inside the builder**, so callers pass the raw name. A
 caller that escapes first renders `&amp;#x27;` and the page still loads, which
@@ -586,21 +589,26 @@ nothing else. The detail page used to pass `"session"`, a name that matched no
 item and marked nothing; it now passes `None` and renders the same markup. The
 session page's tabs and Stop still ride in `slots`, the mobile menu.
 
-**The callers map their inputs.** `web/shell.rs` keeps `document_head(title, extra_css)`
-and `site_navbar(...)` and delegates; a new `document_head_from(base, title, extra_css)`
-takes the base as an argument so a test can hand the head a value the process
-environment cannot. `card_html::page` passes `UiBase::Static(UI_BASE)` with
-`UI_BASE = "https://ui.slopkit.dev/"` and one map entry, and its `site_header`
-calls `Header::Card`.
+**The callers map their inputs.** `web/shell.rs` keeps
+`document_head(title, extra_css)` and `site_navbar(...)` and delegates; a new
+`document_head_from(base, title, extra_css)` takes the base as an argument so a
+test can hand the head a value the process environment cannot.
+`card_html::page` passes `UiBase::Static(UI_BASE)` with
+`UI_BASE = "https://ui.slopkit.dev/"` and one map entry, and its
+`site_header` calls `Header::Card`.
 
-**What renders differently: nothing, for any plausible input.** Two tests pin
-that: `the_runtime_head_is_pinned_byte_for_byte` and
+**Nothing differs for a plain base; one value reaches a `<script>` hardened.**
+A `https://…` base renders byte for byte what it rendered before, and two
+tests pin that: `the_runtime_head_is_pinned_byte_for_byte` and
 `the_card_head_is_pinned_byte_for_byte` compare the whole head with the token
-block replaced by `<CSS>`. At the edges the runtime import map now encodes each
-entry, so a `SLOPKIT_UI_BASE` containing `"` yields JSON the browser parses
-instead of a map that never loaded; and `globalThis.__SLOPKIT_UI_BASE__` writes
-`<` as `\u003c`, which a script could not have taken as a tag either way. No
-page text, route, status code, CSS rule, or script body moved.
+block replaced by `<CSS>`. The edges are where the inputs stop being plain.
+The runtime import map now encodes each entry, so a `SLOPKIT_UI_BASE`
+containing `"` yields JSON the browser parses instead of a map that never
+loaded. And `globalThis.__SLOPKIT_UI_BASE__` now goes through `script_json`,
+where the old code pasted `serde_json::to_string(&base)` into the script raw;
+`kit_base_from` only checks the scheme, so a base containing `</script>`
+closed the element. Writing `<` as `\u003c` is what stops it. No page text,
+route, status code, CSS rule, or script body moved.
 
 **The tests live beside the callers.**
 `every_runtime_page_carries_the_kit_hooks_and_the_three_modules`
