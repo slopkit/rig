@@ -214,7 +214,6 @@ impl SessionLogStore {
         inner.buckets.remove(session_id);
         inner.senders.remove(session_id);
     }
-
 }
 
 static SHARED: OnceLock<SessionLogStore> = OnceLock::new();

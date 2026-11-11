@@ -12,16 +12,21 @@ use std::path::Path;
 ///
 /// Best effort: a path that cannot be described or listed is skipped, and the
 /// caller removes whatever the walk managed to open. Only directories need the
-/// mode — removing a file needs write permission on its parent.
+/// mode — removing a file needs write permission on its parent. Links are
+/// skipped outright: they carry no mode of their own, and `set_permissions`
+/// follows them, so chmodding one would reach a store path outside the tree.
 #[cfg(unix)]
 pub fn chmod_tree_writable(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
 
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
-    let is_dir = std::fs::symlink_metadata(path)
-        .map(|metadata| metadata.is_dir())
-        .unwrap_or(false);
-    if !is_dir {
+    if !metadata.is_dir() {
         return;
     }
     let Ok(entries) = std::fs::read_dir(path) else {
@@ -55,5 +60,24 @@ mod tests {
         chmod_tree_writable(&root);
 
         assert!(std::fs::remove_dir_all(&root).is_ok());
+    }
+
+    #[test]
+    fn a_link_does_not_chmod_what_it_points_at() {
+        let root = std::env::temp_dir().join(format!("rig-fs-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target = root.join("target");
+        let staged = root.join("staged");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o500)).unwrap();
+        std::os::unix::fs::symlink(&target, staged.join("link")).unwrap();
+
+        chmod_tree_writable(&staged);
+
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o500);
+        let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

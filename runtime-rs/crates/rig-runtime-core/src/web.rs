@@ -11,6 +11,7 @@ use std::path::Path;
 
 use rig_core::core::card::{CardSecret, RepoCatalogEntry};
 use rig_core::core::image_ref::ImageKind;
+use rig_core::core::time::now_millis;
 use rig_core::core::url::percent_decode;
 use rig_core::registry::local_images::open_rig_db;
 
@@ -126,15 +127,7 @@ pub fn format_uptime(created_at: &str, now_ms: i64) -> String {
 }
 
 pub fn format_uptime_now(created_at: &str) -> String {
-    format_uptime(created_at, current_time_ms())
-}
-
-/// Wall clock in Unix milliseconds.
-fn current_time_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    format_uptime(created_at, now_millis())
 }
 
 /// Sum VmRSS of processes whose mount namespace binds `home_dir`.
