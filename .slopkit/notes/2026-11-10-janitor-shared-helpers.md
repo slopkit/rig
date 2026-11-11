@@ -78,6 +78,9 @@ was checked locally:
 
 ## Deliberately left alone
 
+`!70` closed both bullets below except the crate-wide dead-code allow; see
+"Follow-up closed" at the end.
+
 - `rig-runtime-core` keeps `chrono` for its own timestamps and for
   parsing/durations in `lifecycle.rs`; folding those onto the helper is a
   separate move. That includes the seven `to_rfc3339_opts(Millis, true)` sites
@@ -113,18 +116,31 @@ moved.
 
 ## Follow-up closed (documenter, !70)
 
-The two items under "Deliberately left alone" above landed in
+Both items under "Deliberately left alone" above mostly landed in
 `refactor: one clock, one read-only-tree walk, seven dead functions gone`
-(`!70`, merged as `7482ff5`).
+(`!70`, merged as `7482ff5`): the clock, the seven helpers, and the tree walk.
+The dead-code allow, one clause of the second item, did not.
 
 - `rig-runtime-core` no longer formats a timestamp by hand.
-  `rig_core::core::time::now_rfc3339_millis` covers the six
-  `to_rfc3339_opts(Millis, true)` sites and `sessions.rs`'s private wrapper, and
-  `now_millis` replaces the four "now in epoch millis" copies (`analytics.rs`,
-  `tokens.rs`, `web.rs`'s `current_time_ms`, and the bare
-  `timestamp_millis()` in `store.rs`). `chrono` stays for lifecycle parsing and
-  durations.
+  `rig_core::core::time::now_rfc3339_millis` replaces six of the seven
+  `to_rfc3339_opts(Millis, true)` sites the old line counted: the `Utc::now()`
+  calls in `acp.rs`, `session_logs.rs`, both backends, and two in `sessions.rs`,
+  the second being the body of the private `now_rfc3339()` wrapper. The seventh
+  stays at `sessions.rs:552`, in `run_lifecycle_pass`, where it formats a
+  `DateTime<Utc>` the reaper was handed instead of reading the clock — not a
+  copy of the clock, so the helper cannot absorb it. `now_millis` replaces the
+  four "now in epoch millis" copies (`analytics.rs`, `tokens.rs`, `web.rs`'s
+  `current_time_ms`, and the bare `timestamp_millis()` in `store.rs`). `chrono`
+  stays for lifecycle parsing and durations.
 - All seven unused `pub` helpers are gone.
+- The crate-wide `#![allow(dead_code)]` at the top of `rig-cli/src/main.rs` is
+  still there, and it is the part of the old bullet that stays open. `!70`
+  never touched it; it keeps its own comment, "Phase 0 scaffolds public API that
+  later phases consume … Silence dead-code until those callers exist", which has
+  nothing to do with the seven deleted helpers. Whether it still suppresses
+  anything is not verified here — this environment has no Rust toolchain, so
+  only a `cargo check` on a machine that has one can answer. Deleting it is a
+  code change, so it needs its own refactor MR, not this note.
 - `chmod_tree_writable` now has one owner, `rig-core/src/core/fs.rs`, and its
   module doc states why the walk exists and that it skips links. Two small
   behavior deltas came out of the merge: the walk no longer chmods a link's
