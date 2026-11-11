@@ -806,22 +806,6 @@ fn status_rank(status: &str) -> u8 {
     }
 }
 
-/// The "connect an editor" block, on a session page or an agent card.
-/// A string as a JavaScript literal that cannot end the enclosing script block.
-fn script_literal(value: &str) -> String {
-    serde_json::to_string(value)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace('<', "\\u003c")
-}
-
-/// JSON for an inline `<script>` body. `serde_json` escapes quotes but not
-/// `<`, so an agent ending in `</script>` would close the block.
-fn json_for_script(value: &str) -> String {
-    serde_json::to_string(value)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace('<', "\\u003c")
-}
-
 #[cfg(test)]
 mod tests {
     use super::page_detail::connect_editor_modal;

@@ -66,7 +66,7 @@ Blocked by the escaper, tokens, and marks task (MR !65). It lands `rig_core::cor
 
 Two things to read off !65 before starting: the mark constant names, and whether `html` is re-exported from `rig-cli/src/core/mod.rs`, which lists `rig_core::core` modules one by one, so cards cannot reach a module that is not on that list. This task uses the names it finds; it does not rename them.
 
-Nothing else can land first. The `web.rs` split follows this task.
+Order flipped in the event: the `web.rs` split (!67) merged first, so `document_head` and `site_navbar` now live in `web/shell.rs` and this task maps the callers there instead of in `web.rs`. The split itself moved template text without changing it, so the head and header this task replaces are the same bytes as when the plan was written.
 
 ## Approach
 

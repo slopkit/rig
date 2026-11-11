@@ -35,7 +35,7 @@ pub(super) fn document_head_from(base: &str, title: &str, extra_css: &str) -> St
 
 /// The site bar. `extra` joins the mobile menu only: the session page puts its
 /// tabs and Stop there, so a phone shows one hamburger instead of two.
-pub(super) fn site_navbar(current: &str, extra: &str) -> String {
+pub(super) fn site_navbar(current: Option<html::NavItem>, extra: &str) -> String {
     html::Header::SiteBar {
         current,
         slots: extra,

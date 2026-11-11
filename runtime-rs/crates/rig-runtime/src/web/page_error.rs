@@ -1,6 +1,6 @@
 //! The error page: a failed form or route still renders the site chrome.
 
-use rig_core::core::html::esc;
+use rig_core::core::html::{esc, NavItem};
 
 use super::shell::{document_head, page_scripts, settings_panel, site_navbar};
 
@@ -24,7 +24,7 @@ pub(super) fn render_error_page(title: &str, message: &str, token_state: &str) -
 </html>
 "##,
         head = document_head(title, ""),
-        navbar = site_navbar("sessions", ""),
+        navbar = site_navbar(Some(NavItem::Sessions), ""),
         title = esc(title),
         message = esc(message),
         settings = settings_panel(token_state),

@@ -1,7 +1,7 @@
 //! The session page: the tab bar, the stage, the failure line, the editor modal,
 //! and the two scripts it fills with this session's data.
 
-use rig_core::core::html::esc;
+use rig_core::core::html::{self, esc};
 
 use super::script_chat::CHAT_SCRIPT;
 use super::script_process::PROCESS_SCRIPT;
@@ -9,8 +9,8 @@ use super::shell::{
     document_head, page_scripts, settings_panel, site_navbar, stop_form, DETAIL_CSS,
 };
 use super::{
-    json_for_script, script_literal, status_chip_class, SessionDetailView, LOGS_WS_HEARTBEAT_MS,
-    LOGS_WS_RECONNECT_MS, LOGS_WS_STALE_MS, LOG_CATEGORIES,
+    status_chip_class, SessionDetailView, LOGS_WS_HEARTBEAT_MS, LOGS_WS_RECONNECT_MS,
+    LOGS_WS_STALE_MS, LOG_CATEGORIES,
 };
 
 /// The "connect an editor" modal: same content as the agent card block, opened
@@ -61,8 +61,8 @@ pub(super) fn connect_editor_modal(agent: &str, session: &str) -> String {
   </script>
 </dialog>"##,
         agent_path = rig_core::core::url::encode_path_segment(agent),
-        agent = script_literal(agent),
-        session = script_literal(session),
+        agent = html::script_json(agent),
+        session = html::script_json(session),
     )
 }
 
@@ -159,7 +159,7 @@ pub(super) fn render_detail_page(view: &SessionDetailView, token_state: &str) ->
 </html>
 "##,
         head = document_head(&format!("{} — SlopKit Rig", view.name), DETAIL_CSS,),
-        navbar = site_navbar("session", &nav_actions),
+        navbar = site_navbar(None, &nav_actions),
         avatar = view.avatar_src,
         avatar_fallback = view.avatar_fallback,
         name = esc(&view.name),
@@ -197,11 +197,11 @@ fn failure_line(view: &SessionDetailView) -> String {
 }
 
 fn chat_script(view: &SessionDetailView, valid: bool) -> String {
-    let session_id = json_for_script(&view.id);
-    let agent = json_for_script(&view.agent);
-    let uptime = json_for_script(&view.uptime);
-    let image = json_for_script(&view.image_url);
-    let status = json_for_script(&view.status);
+    let session_id = html::script_json(&view.id);
+    let agent = html::script_json(&view.agent);
+    let uptime = html::script_json(&view.uptime);
+    let image = html::script_json(&view.image_url);
+    let status = html::script_json(&view.status);
     let valid = if valid { "true" } else { "false" };
     CHAT_SCRIPT
         .replace("__SESSION_ID__", &session_id)
@@ -213,9 +213,9 @@ fn chat_script(view: &SessionDetailView, valid: bool) -> String {
 }
 
 fn process_script(view: &SessionDetailView, valid: bool) -> String {
-    let ws = json_for_script(&view.logs_ws_path);
-    let session_id = json_for_script(&view.id);
-    let status = json_for_script(&view.status);
+    let ws = html::script_json(&view.logs_ws_path);
+    let session_id = html::script_json(&view.id);
+    let status = html::script_json(&view.status);
     let categories = serde_json::to_string(&LOG_CATEGORIES).unwrap_or_else(|_| "[]".into());
     PROCESS_SCRIPT
         .replace("__CATEGORIES__", &categories)

@@ -242,6 +242,17 @@ pub fn document_head(head: Head<'_>) -> String {
     )
 }
 
+/// A nav item the site bar can mark as the page you are on.
+///
+/// Only the session list is a nav item. A session's own page marks nothing — the
+/// page you are on is not a destination in the bar — so its caller passes `None`
+/// instead of a name that happens to match no item and is silently ignored.
+#[derive(Clone, Copy)]
+pub enum NavItem {
+    /// The session list at `/`.
+    Sessions,
+}
+
 /// One site header.
 ///
 /// The two families do not render the same shape, so the shape is the value
@@ -252,11 +263,14 @@ pub fn document_head(head: Head<'_>) -> String {
 /// tagline, the nav items, the slot — is emitted here, so a nav or brand edit is
 /// one edit.
 pub enum Header<'a> {
-    /// The runtime's sticky bar. `current` names the nav item this page is, so
-    /// the bar can mark it; `slots` is the markup the page adds to the mobile
+    /// The runtime's sticky bar. `current` is the nav item this page is, if any,
+    /// so the bar can mark it; `slots` is the markup the page adds to the mobile
     /// menu (the session page puts its tabs and Stop there so a phone shows one
     /// hamburger instead of two).
-    SiteBar { current: &'a str, slots: &'a str },
+    SiteBar {
+        current: Option<NavItem>,
+        slots: &'a str,
+    },
     /// A published page's header — an artifact card or the repo home: the
     /// tagline under the name, and the link home when the page is not the home
     /// page itself.
@@ -270,7 +284,7 @@ impl Header<'_> {
     pub fn render(&self) -> String {
         match self {
             Header::SiteBar { current, slots } => {
-                let current = if *current == "sessions" {
+                let current = if matches!(current, Some(NavItem::Sessions)) {
                     " aria-current=\"page\""
                 } else {
                     ""
@@ -420,6 +434,56 @@ mod tests {
         assert!(head.ends_with("</head>"));
     }
 
+    /// The runtime head, pinned. The style body is replaced by `<CSS>` so the
+    /// fixture stays about the head's skeleton — the tokens have their own test.
+    /// Anything else changing here (a font link, a hook's position, the map's
+    /// order) fails this test rather than only showing up in a browser.
+    #[test]
+    fn the_runtime_head_is_pinned_byte_for_byte() {
+        let head = kit_head("t").replace(CHROME_CSS, "<CSS>");
+        assert_eq!(head, KIT_HEAD);
+    }
+
+    /// The card head, pinned the same way. Its whole point is what it does *not*
+    /// carry: no `data-kit-base`, no meta, no global, one entry.
+    #[test]
+    fn the_card_head_is_pinned_byte_for_byte() {
+        let head = card_head("t").replace(CHROME_CSS, "<CSS>");
+        assert_eq!(head, CARD_HEAD);
+    }
+
+    const KIT_HEAD: &str = r##"<!DOCTYPE html>
+<html lang="en" data-vk-theme="dark" data-kit-base="https://ui.slopkit.dev/">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="slopkit-ui-base" content="https://ui.slopkit.dev/" />
+  <title>t</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Geist+Mono:wght@400..600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://ui.slopkit.dev/slopkit-ui.css" />
+  <script>globalThis.__SLOPKIT_UI_BASE__ = "https://ui.slopkit.dev/";</script>
+  <script type="importmap">{"imports":{"@slopkit/":"https://ui.slopkit.dev/","@slopkit/chat":"https://ui.slopkit.dev/chat/elements.js","@slopkit/chat/transport":"https://ui.slopkit.dev/chat/transport.js"}}</script>
+  <style><CSS>
+.hero { margin: 0; }</style>
+</head>"##;
+
+    const CARD_HEAD: &str = r##"<!DOCTYPE html>
+<html lang="en" data-vk-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>t</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Geist+Mono:wght@400..600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://ui.slopkit.dev/slopkit-ui.css" />
+  <script type="importmap">{"imports":{"@slopkit/":"https://ui.slopkit.dev/"}}</script>
+  <style><CSS>
+.hero { margin: 0; }</style>
+</head>"##;
+
     #[test]
     fn a_card_head_carries_no_kit_hooks() {
         // A published card is not a runtime page: no attribute, no meta, no
@@ -472,7 +536,7 @@ mod tests {
     #[test]
     fn a_site_bar_keeps_its_links_and_adds_the_pages_slots() {
         let bar = Header::SiteBar {
-            current: "sessions",
+            current: Some(NavItem::Sessions),
             slots: "<p class=\"tabs\">tabs</p>",
         }
         .render();
@@ -488,7 +552,7 @@ mod tests {
         assert!(bar.contains("<p class=\"tabs\">tabs</p>"));
         assert!(bar.ends_with("</vk-navbar>"));
         assert!(!Header::SiteBar {
-            current: "session",
+            current: None,
             slots: "",
         }
         .render()

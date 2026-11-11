@@ -1,7 +1,7 @@
 //! The session list page: the catalog of sessions with its status chips, the
 //! start form, and the scripts that keep them live.
 
-use rig_core::core::html::esc;
+use rig_core::core::html::{esc, NavItem};
 use rig_runtime_core::version::RUNTIME_VERSION;
 use rig_runtime_core::web::StartAgentOption;
 
@@ -60,7 +60,7 @@ pub(super) fn render_summary_page(
 </html>
 "##,
         head = document_head("SlopKit Rig runtime", ""),
-        navbar = site_navbar("sessions", ""),
+        navbar = site_navbar(Some(NavItem::Sessions), ""),
         count = sessions.len(),
         version = esc(RUNTIME_VERSION),
         start_form = start_form(token_state, agents),
