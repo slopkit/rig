@@ -19,7 +19,7 @@
 - **Runtime-consumed contracts are unchanged:** `$XDG_CONFIG_HOME/rig` (`RIG_CONFIG_DIR`), `certs/`, `runtimes.json`, `runtime.json`, `runtime.pid`, `runtime.log`; `$XDG_DATA_HOME/rig` (`RIG_DATA_DIR`); `RIG_CACHE_DIR`; `RIG_RUNTIME_URL/TOKEN/INSECURE_TLS` and `KIT_*` aliases.
 - **Version recycle contract:** `GET /healthz` returns `{ ok, service, version }`; a background runtime is recycled when `version` ≠ the CLI's baked `RIG_RUNTIME_VERSION` (`runtime/package.json`). Bump `runtime/package.json` version to invalidate.
 - **Runtime stays TypeScript.** Spawn `bun run runtime/src/server.ts` in a checkout, else a downloaded `rig-runtime-<target>` binary. The supervisor execs a runtime launcher only; it never imports runtime code.
-- **Output:** global `--json` emits machine JSON; human output matches the current shape; errors `error: …` exit 1; usage errors exit 2. `#![allow(dead_code)]` stays for now.
+- **Output:** global `--json` emits machine JSON; human output matches the current shape; errors `error: …` exit 1; usage errors exit 2. `#![allow(dead_code)]` stays for now; the janitor removed it later (see the note on `2bcead7`).
 - **This plan continues on branch `rig-rust-rewrite`** at `.worktrees/rig-rust-rewrite`. Phase 0 is complete.
 - Environment note: host rustup `rustc`/`cargo-fmt` shims are broken; prepend `$HOME/.rustup/toolchains/stable-*/bin` to `PATH`.
 
@@ -714,7 +714,7 @@ git commit -m "feat(rig-cli): add runtime status over the healthz client"
 **Interfaces:**
 - Consumes: nothing (pure filesystem + rcgen).
 - Produces:
-  - `runtime::certs::CertPaths { cert: PathBuf, key: PathBuf, dir: PathBuf }`
+  - `runtime::certs::CertPaths { cert: PathBuf, key: PathBuf }`
   - `runtime::certs::generate_dev_certs(dir: &Path, force: bool) -> Result<CertPaths, RigError>` — writes `dev.crt`/`dev.key`, reuses them when both exist and `!force`.
 
 - [ ] **Step 1: Add dependency**
@@ -771,7 +771,6 @@ use crate::core::error::RigError;
 pub struct CertPaths {
     pub cert: PathBuf,
     pub key: PathBuf,
-    pub dir: PathBuf,
 }
 
 /// Write a self-signed localhost cert pair, reusing an existing pair unless `force`.
@@ -779,7 +778,7 @@ pub fn generate_dev_certs(dir: &Path, force: bool) -> Result<CertPaths, RigError
     let cert = dir.join("dev.crt");
     let key = dir.join("dev.key");
     if !force && cert.exists() && key.exists() {
-        return Ok(CertPaths { cert, key, dir: dir.to_path_buf() });
+        return Ok(CertPaths { cert, key });
     }
     std::fs::create_dir_all(dir)
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
@@ -792,7 +791,7 @@ pub fn generate_dev_certs(dir: &Path, force: bool) -> Result<CertPaths, RigError
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", cert.display())))?;
     std::fs::write(&key, generated.key_pair.serialize_pem())
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", key.display())))?;
-    Ok(CertPaths { cert, key, dir: dir.to_path_buf() })
+    Ok(CertPaths { cert, key })
 }
 ```
 
@@ -1225,8 +1224,7 @@ git commit -m "feat(rig-cli): add saved runtimes book, login/switch/list"
 - Consumes: `core::paths`, `core::env`, `core::error`, `core::async_rt` (for download).
 - Produces:
   - `runtime::binary::artifact_name() -> String` (e.g. `rig-runtime-linux-x64`)
-  - `runtime::binary::RuntimeLauncher { program: PathBuf, args: Vec<String>, source: RuntimeSource }`
-  - `runtime::binary::RuntimeSource { EnvOverride, DevCheckout, Cache }`
+  - `runtime::binary::RuntimeLauncher { program: PathBuf, args: Vec<String> }` — an earlier draft of this plan also carried `source: RuntimeSource`, a provenance enum nothing read; it was dropped before it shipped.
   - `runtime::binary::resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError>` with an explicit `ResolveConfig` for testability
   - `runtime::binary::default_download_base(version: &str) -> String`
   - `runtime::binary::download_url(base: &str, version: &str) -> String` (appends `/${artifact_name()}`)
@@ -1271,7 +1269,6 @@ mod tests {
         };
         let launcher = resolve(&cfg).expect("resolve");
         assert_eq!(launcher.program, PathBuf::from("/opt/runtime"));
-        assert_eq!(launcher.source, RuntimeSource::EnvOverride);
     }
 
     #[test]
@@ -1288,7 +1285,6 @@ mod tests {
         };
         let launcher = resolve(&cfg).expect("resolve");
         assert_eq!(launcher.program, PathBuf::from("bun"));
-        assert_eq!(launcher.source, RuntimeSource::DevCheckout);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1308,7 +1304,6 @@ mod tests {
         };
         let launcher = resolve(&cfg).expect("resolve");
         assert_eq!(launcher.program, bin);
-        assert_eq!(launcher.source, RuntimeSource::Cache);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1348,19 +1343,10 @@ use sha2::{Digest, Sha256};
 
 use crate::core::error::RigError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RuntimeSource {
-    EnvOverride,
-    DevCheckout,
-    Cache,
-    Downloaded,
-}
-
 #[derive(Debug, Clone)]
 pub struct RuntimeLauncher {
     pub program: PathBuf,
     pub args: Vec<String>,
-    pub source: RuntimeSource,
 }
 
 #[derive(Debug, Clone)]
@@ -1429,7 +1415,6 @@ pub fn resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError> {
         return Ok(RuntimeLauncher {
             program: bin.clone(),
             args: vec![],
-            source: RuntimeSource::EnvOverride,
         });
     }
     let dev_server = cfg.cwd.join("runtime/src/server.ts");
@@ -1437,7 +1422,6 @@ pub fn resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError> {
         return Ok(RuntimeLauncher {
             program: PathBuf::from("bun"),
             args: vec!["run".into(), dev_server.to_string_lossy().into_owned()],
-            source: RuntimeSource::DevCheckout,
         });
     }
     let cached = cfg
@@ -1448,7 +1432,6 @@ pub fn resolve(cfg: &ResolveConfig) -> Result<RuntimeLauncher, RigError> {
         return Ok(RuntimeLauncher {
             program: cached,
             args: vec![],
-            source: RuntimeSource::Cache,
         });
     }
     Err(RigError::with_hint(

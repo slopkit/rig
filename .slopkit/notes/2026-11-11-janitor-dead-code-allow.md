@@ -1,9 +1,10 @@
 # Janitor: the dead-code allow is gone
 
-Direct lane, `kit::refactor`. Commit `2bcead7` (`refactor: janitor-dead-code-allow`),
-merged into `main` as `e4bd871`. This note hangs off `691d6c6`
-`chore(release): 0.4.211 [skip ci]`, the pipeline's version bump that follows it.
-Neither commit has a source MR, so the note is the record.
+Direct lane, `kit::refactor`. Commit `2bcead7` (`refactor: janitor-dead-code-allow`)
+reached `main` through `e4bd871`, the merge of
+[!72](https://gitlab.techtailors.net/slopkit/rig/-/merge_requests/72). This note
+was first written on `691d6c6`, believing the change was a direct push; it names
+the MR now.
 
 ## What the refactor did
 
@@ -41,7 +42,9 @@ so `rig -v` prints what a plain run prints.
 
 ## Docs inventory
 
-Nothing to write, and no existing prose turns wrong.
+No new document, and no acceptance surface changes. The one thing that did turn
+wrong was three finished phase plans describing the deleted items as present;
+they are corrected below.
 
 - `AGENTS.md` already says a requested tag is authoritative and never mirrored to
   `@latest`. Deleting the dead `retarget_card` makes the code agree with that
@@ -52,8 +55,8 @@ Nothing to write, and no existing prose turns wrong.
   runtime page renders the connect link and `rig acp --link` redeems it. That is
   still what the CLI does. Only a CLI-side writer that was never called is gone,
   so the spec stays accurate.
-- `docs/adr/` and the other specs say nothing about the launcher's provenance
-  enum or about `rig -v`, so there was no stale sentence to fix.
+- `docs/adr/` and the specs say nothing about the launcher's provenance enum
+  or about `rig -v`, so there was nothing to fix there.
 - `CHANGELOG.md` records user-visible changes. A user sees nothing different
   here, so it gets no entry.
 
@@ -61,3 +64,22 @@ Nothing to write, and no existing prose turns wrong.
 
 `rig -v` is accepted and does nothing. That fact now sits where the field is
 declared. Making it print more is a feature with its own MR.
+
+## Plans corrected in the same pass
+
+Three phase plans under `docs/superpowers/plans/` were written before this
+cleanup and still described the removed items as present. The Phase 2 and Phase 5
+plans carry the same one-line “`#![allow(dead_code)]` stays” statement; it is a
+phase-progress marker, not an API claim, so it was left alone.
+
+- `2026-10-02-rust-rig-cli-phase-0-scaffold.md` showed `#![allow(dead_code)]`
+  in its sample `main.rs`.
+- `2026-10-02-rust-rig-cli-phase-1-runtime.md` listed `RuntimeSource` and the
+  `RuntimeLauncher::source` field, `CertPaths.dir`, and asserted on
+  `launcher.source` in three tests.
+- `2026-10-02-rust-rig-cli-phase-4-build-publish.md` said `retarget_card`
+  survives as an unused helper.
+
+Each now matches the shipped code and points at this note. The plans are the
+working record of finished phases, so the edits are corrections rather than
+history rewrites.

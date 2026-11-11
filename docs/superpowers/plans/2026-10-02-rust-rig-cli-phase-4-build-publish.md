@@ -27,7 +27,7 @@
 - **~~Tag mirroring~~ — superseded:** this plan originally mirrored a non-`latest` tag to `@latest`. The shipped contract is the reverse — a requested tag is authoritative, no publish implies `@latest`, and `--tag latest` moves the moving tag. The `@latest` mirroring in Tasks 4 and 6 (`retarget_card`, `write_card_objects`, `--all` "at `@latest`") is historical. See [`AGENTS.md`](../../../AGENTS.md#registry-addressing) and the [Rust rig CLI spec](../specs/2026-10-02-rust-rig-cli-design.md).
 - **Restore on failure:** `rig layer add` restores `flake.nix`/`flake.lock` if `nix flake update` fails.
 - **No S3 SDK**: implement SigV4 with `hmac`/`sha2` and `reqwest`; every write sets `acl: public-read` and the TS content type.
-- `#![allow(dead_code)]` stays. This plan continues on branch `rig-rust-rewrite` (Phase 2 complete at `d8394fb`).
+- `#![allow(dead_code)]` stays. This plan continues on branch `rig-rust-rewrite` (Phase 2 complete at `d8394fb`). It was removed later; see the note on `2bcead7`.
 
 ---
 
@@ -88,7 +88,7 @@
 
 **Files:** Create `rig-cli/src/registry/card_build.rs`; Test inline + a golden card test.
 
-**Interfaces:** `build_layer_card`, `build_agent_card`, `stamp_published_card`, `upsert_catalog_entry`, `empty_catalog` — ported from `card-build.ts`/`card.ts`, using `core::card` types. Do not port a `@latest` retarget step. `build_agent_card` takes the tag it writes, and `retarget_card` survives as an unused helper behind `#![allow(dead_code)]`.
+**Interfaces:** `build_layer_card`, `build_agent_card`, `stamp_published_card`, `upsert_catalog_entry`, `empty_catalog` — ported from `card-build.ts`/`card.ts`, using `core::card` types. Do not port a `@latest` retarget step. `build_agent_card` takes the tag it writes. An earlier draft kept `retarget_card` as an unused helper behind the crate-wide `#![allow(dead_code)]`; that helper and the allow were deleted later (see the note on `2bcead7`).
 
 - [ ] **Step 1: Failing tests** — a minimal agent card has the expected fields; the card built for a tag carries that tag in `tag`/`image`/`avatarUrl`/`pullCommand`/`flake.url`.
 - [ ] **Step 2: Run to verify failure.**

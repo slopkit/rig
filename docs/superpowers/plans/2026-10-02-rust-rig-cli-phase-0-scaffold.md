@@ -264,10 +264,6 @@ fn main() {
 `rig-cli/src/main.rs`:
 
 ```rust
-// Phase 0 scaffolds public API that later phases consume (verbose/quiet output,
-// color rules, error hints). Silence dead-code until those callers exist.
-#![allow(dead_code)]
-
 mod cli;
 mod core;
 
