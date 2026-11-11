@@ -111,5 +111,24 @@ bumped `VERSION`, `package.json` and `client/package.json` to 0.4.202, which is
 what any code push on `main` does, independent of whether the HTTP/API contract
 moved.
 
-Follow-up still open: the seven `to_rfc3339_opts(Millis, true)` sites in
-`rig-runtime-core` and the unused `pub` helpers listed above.
+## Follow-up closed (documenter, !70)
+
+The two items under "Deliberately left alone" above landed in
+`refactor: one clock, one read-only-tree walk, seven dead functions gone`
+(`!70`, merged as `7482ff5`).
+
+- `rig-runtime-core` no longer formats a timestamp by hand.
+  `rig_core::core::time::now_rfc3339_millis` covers the six
+  `to_rfc3339_opts(Millis, true)` sites and `sessions.rs`'s private wrapper, and
+  `now_millis` replaces the four "now in epoch millis" copies (`analytics.rs`,
+  `tokens.rs`, `web.rs`'s `current_time_ms`, and the bare
+  `timestamp_millis()` in `store.rs`). `chrono` stays for lifecycle parsing and
+  durations.
+- All seven unused `pub` helpers are gone.
+- `chmod_tree_writable` now has one owner, `rig-core/src/core/fs.rs`, and its
+  module doc states why the walk exists and that it skips links. Two small
+  behavior deltas came out of the merge: the walk no longer chmods a link's
+  target, which could reach a store path outside the tree being removed, and a
+  directory it cannot chmod no longer stops the descent. Both are inside a
+  best-effort helper, and `rig repo remove` and publish staging cleanup remove
+  the same trees as before.
