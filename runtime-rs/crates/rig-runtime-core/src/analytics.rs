@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rig_core::analytics::event::{
     session_completed, session_created, session_resumed, session_started, session_suspended,
@@ -14,6 +13,7 @@ use rig_core::analytics::event::{AnalyticsErrorCategory, AnalyticsEvent, Analyti
 use rig_core::analytics::install_id::load_silent as load_install_id;
 use rig_core::analytics::lifecycle::record_operation;
 use rig_core::analytics::sanitize::{sanitize_agent_ref, sanitize_runtime_url};
+use rig_core::core::time::now_millis;
 
 use crate::session::SessionRecord;
 use crate::version::RUNTIME_VERSION;
@@ -33,13 +33,6 @@ struct SessionStats {
 fn sessions() -> &'static Mutex<HashMap<String, SessionStats>> {
     static SESSIONS: OnceLock<Mutex<HashMap<String, SessionStats>>> = OnceLock::new();
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// Dispatch best-effort on a blocking thread: `record_operation` uses its own
@@ -84,7 +77,7 @@ pub fn begin_session(session: &SessionRecord) {
     if ref_of(&session.agent).is_none() {
         return;
     }
-    let now = now_ms();
+    let now = now_millis();
     sessions().lock().expect("analytics sessions").insert(
         session.id.clone(),
         SessionStats {
@@ -114,7 +107,7 @@ pub fn settle_session(session: &SessionRecord) {
             None => return,
         }
     };
-    let duration_ms = (now_ms() - created_at).max(1);
+    let duration_ms = (now_millis() - created_at).max(1);
     let failed = session.status == crate::session::SessionStatus::Failed;
     record(
         &session_created(&SessionCreatedInput {
@@ -158,7 +151,7 @@ pub fn settle_session(session: &SessionRecord) {
             .expect("analytics sessions")
             .get_mut(&session.id)
         {
-            stats.last_activity_at = now_ms();
+            stats.last_activity_at = now_millis();
         }
         return;
     }
@@ -184,7 +177,7 @@ pub fn complete_session(session: &SessionRecord) {
     if stats.completed {
         return;
     }
-    let now = now_ms();
+    let now = now_millis();
     let idle_ms = stats.idle_ms + (now - stats.last_activity_at).max(0);
     record(
         &session_completed(&SessionCompletedInput {
@@ -237,7 +230,7 @@ pub fn resume_session(session: &SessionRecord) {
         .expect("analytics sessions")
         .get_mut(&session.id)
     {
-        stats.last_activity_at = now_ms();
+        stats.last_activity_at = now_millis();
     }
     record(
         &session_resumed(&SessionSuspendedInput {
@@ -271,7 +264,7 @@ pub fn record_turn(session: &SessionRecord, turn: TurnStats) {
         .expect("analytics sessions")
         .get_mut(&session.id)
     {
-        let now = now_ms();
+        let now = now_millis();
         stats.idle_ms += (now - stats.last_activity_at - turn.response_duration_ms).max(0);
         stats.prompt_count += turn.prompt_count;
         stats.response_count += turn.response_count;

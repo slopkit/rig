@@ -4,10 +4,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rig_core::core::time::now_rfc3339_millis;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::session_part::{session_part_from_acp, SessionPartKind, SessionToolPart};
+use crate::session_part::{SessionPartKind, SessionToolPart};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -154,9 +155,7 @@ impl SessionLogStore {
             channel: frame.channel,
             category,
             text: std::mem::take(&mut frame.text),
-            at: frame.at.unwrap_or_else(|| {
-                chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-            }),
+            at: frame.at.unwrap_or_else(now_rfc3339_millis),
             kind: frame.kind,
             tool: frame.tool,
         };
@@ -216,22 +215,6 @@ impl SessionLogStore {
         inner.senders.remove(session_id);
     }
 
-    /// Append an ACP update as a `session` frame.
-    pub fn append_acp(&self, session_id: &str, update: &serde_json::Value) -> LogFrame {
-        let part = session_part_from_acp(update);
-        self.append(
-            session_id,
-            LogAppend {
-                stream: LogStream::Session,
-                channel: None,
-                category: None,
-                text: part.text,
-                at: None,
-                kind: Some(part.kind),
-                tool: part.tool,
-            },
-        )
-    }
 }
 
 static SHARED: OnceLock<SessionLogStore> = OnceLock::new();

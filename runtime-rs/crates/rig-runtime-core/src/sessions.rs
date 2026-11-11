@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rig_core::core::error::RigError;
+use rig_core::core::time::now_rfc3339_millis;
 use rig_core::registry::local_images::{all_referenced_store_paths, open_rig_db};
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
@@ -174,7 +175,7 @@ impl SessionRegistry {
             Some(name),
             spec.agent.clone(),
             spec.backend.clone(),
-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            now_rfc3339_millis(),
         );
         record.work = spec.work.clone();
         record.workdir = spec.workdir.clone();
@@ -246,7 +247,7 @@ impl SessionRegistry {
                     let lc = read_lifecycle(Path::new(&fs.home_dir), self.lifecycle_defaults);
                     record.lifecycle = Some(lc);
                 }
-                record.last_active_at = Some(now_rfc3339());
+                record.last_active_at = Some(now_rfc3339_millis());
                 if let Err(err) = self.db.upsert(&record) {
                     runtime_log(format!("session {label} persist failed: {}", err.message));
                 }
@@ -458,7 +459,7 @@ impl SessionRegistry {
         // by a trigger/prompt/resume is not immediately re-archived before its
         // next turn settles. The HTTP, trigger, and prompt resume paths all
         // share this method.
-        record.last_active_at = Some(now_rfc3339());
+        record.last_active_at = Some(now_rfc3339_millis());
         record.archived_at = None;
         self.db.upsert(&record)?;
         crate::analytics::resume_session(&record);
@@ -1268,13 +1269,9 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(), RigError> {
     Ok(())
 }
 
-fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
 fn touch_last_active(db: &SessionStore, id: &str) {
     if let Ok(Some(mut record)) = db.get(id) {
-        record.last_active_at = Some(now_rfc3339());
+        record.last_active_at = Some(now_rfc3339_millis());
         let _ = db.upsert(&record);
     }
 }

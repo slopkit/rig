@@ -299,14 +299,6 @@ pub fn remove(
     }
 }
 
-/// A short error used for `layer`/`agent` subcommands not yet ported.
-pub fn not_implemented(invoked: &str, out: &Output) -> i32 {
-    out.error(&RigError::new(format!(
-        "'rig {invoked}' is not implemented yet in the Rust CLI"
-    )));
-    1
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

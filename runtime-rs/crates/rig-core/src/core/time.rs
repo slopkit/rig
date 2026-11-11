@@ -27,6 +27,15 @@ pub fn now_amz_date() -> String {
     amz_date(unix_secs())
 }
 
+/// Current UTC time in milliseconds since the Unix epoch — the numeric clock
+/// behind token expiry, analytics durations, and store timestamps.
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Format an instant as `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 pub fn rfc3339_millis(secs: i64, millis: u32) -> String {
     let days = secs.div_euclid(SECONDS_PER_DAY);
