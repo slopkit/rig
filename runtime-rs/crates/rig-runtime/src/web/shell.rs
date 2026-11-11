@@ -2,58 +2,45 @@
 //! the settings dialog, the shared page script, and the Stop form. A page module
 //! composes these; it does not restate them.
 
-use rig_core::core::html::{esc, style_block, MARK_RIG};
+use rig_core::core::html::{self, esc};
 
 use super::kit_base;
 
+/// The head every runtime page shares. The skeleton, the fonts, and the base's
+/// encoding live in `rig_core::core::html`; this maps the runtime's inputs onto
+/// them, and the three kit hooks ride with the base so they cannot disagree.
 pub(super) fn document_head(title: &str, extra_css: &str) -> String {
-    let base = kit_base();
-    let base_attr = esc(&base);
-    let base_js = serde_json::to_string(&base).unwrap_or_else(|_| "\"/\"".to_string());
-    format!(
-        r##"<!DOCTYPE html>
-<html lang="en" data-vk-theme="dark" data-kit-base="{base_attr}">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="slopkit-ui-base" content="{base_attr}" />
-  <title>{title}</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400..800&family=Geist+Mono:wght@400..600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="{base_attr}slopkit-ui.css" />
-  <script>globalThis.__SLOPKIT_UI_BASE__ = {base_js};</script>
-  <script type="importmap">{{"imports":{{"@slopkit/":"{base}","@slopkit/chat":"{base}chat/elements.js","@slopkit/chat/transport":"{base}chat/transport.js"}}}}</script>
-  <style>{css}</style>
-</head>"##,
-        title = esc(title),
-        // Tokens and reset arrive from the shared module; this family's rules
-        // follow them, and a detail page's extra CSS follows those.
-        css = style_block(&format!("{CSS}{extra_css}")),
-    )
+    document_head_from(&kit_base(), title, extra_css)
+}
+
+/// The base is an argument because `SLOPKIT_UI_BASE` is process-wide state: a test
+/// has to be able to hand the head a value the environment cannot.
+pub(super) fn document_head_from(base: &str, title: &str, extra_css: &str) -> String {
+    let chat = format!("{base}chat/elements.js");
+    let transport = format!("{base}chat/transport.js");
+    // Tokens and reset arrive from the shared module; this family's rules follow
+    // them, and a detail page's extra CSS follows those.
+    let page_css = format!("{CSS}{extra_css}");
+    html::document_head(html::Head {
+        title,
+        base: html::UiBase::Kit(base),
+        page_css: &page_css,
+        modules: &[
+            ("@slopkit/", base),
+            ("@slopkit/chat", &chat),
+            ("@slopkit/chat/transport", &transport),
+        ],
+    })
 }
 
 /// The site bar. `extra` joins the mobile menu only: the session page puts its
 /// tabs and Stop there, so a phone shows one hamburger instead of two.
-pub(super) fn site_navbar(current: &str, extra: &str) -> String {
-    let sessions_current = if current == "sessions" {
-        " aria-current=\"page\""
-    } else {
-        ""
-    };
-    format!(
-        r##"<vk-navbar sticky brand-href="/">
-    <span slot="brand" class="brand-slot">
-      {mark}
-      Rig
-    </span>
-    <a class="nav-link" href="/"{sessions_current}>Sessions</a>
-    <button type="button" class="nav-link" data-open-settings>Settings</button>
-    {extra}
-  </vk-navbar>"##,
-        mark = MARK_RIG,
-        extra = extra,
-    )
+pub(super) fn site_navbar(current: Option<html::NavItem>, extra: &str) -> String {
+    html::Header::SiteBar {
+        current,
+        slots: extra,
+    }
+    .render()
 }
 
 pub(super) fn settings_panel(token_state: &str) -> String {

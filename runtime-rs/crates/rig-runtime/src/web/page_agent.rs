@@ -1,9 +1,8 @@
 //! The agent card: identity, what the agent declares, and the editor block.
 
-use rig_core::core::html::esc;
+use rig_core::core::html::{self, esc, NavItem};
 use rig_runtime_core::web::StartAgentOption;
 
-use super::script_literal;
 use super::shell::{document_head, page_scripts, settings_panel, site_navbar, DETAIL_CSS};
 
 /// The agent card page: identity, what it declares, and the editor block.
@@ -79,7 +78,7 @@ pub(super) fn render_agent_page(agent: &StartAgentOption, token_state: &str) -> 
 </html>
 "##,
         head = document_head(&format!("{} — SlopKit Rig", agent.name), DETAIL_CSS),
-        navbar = site_navbar("sessions", ""),
+        navbar = site_navbar(Some(NavItem::Sessions), ""),
         body = body,
         settings = settings_panel(token_state),
         scripts = page_scripts(""),
@@ -137,8 +136,8 @@ fn connect_editor_block(agent: &str, session: Option<&str>) -> String {
       }});
     }})();
   </script>"##,
-        agent = script_literal(agent),
-        session = script_literal(session.unwrap_or_default()),
+        agent = html::script_json(agent),
+        session = html::script_json(session.unwrap_or_default()),
         card = match session {
             Some(_) => format!(
                 r#"<p class="connect-editor-note"><a href="/agents/{}">Agent card</a>: image, secrets, and a connect command without a session.</p>"#,

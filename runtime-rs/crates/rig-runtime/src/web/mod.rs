@@ -806,27 +806,11 @@ fn status_rank(status: &str) -> u8 {
     }
 }
 
-/// The "connect an editor" block, on a session page or an agent card.
-/// A string as a JavaScript literal that cannot end the enclosing script block.
-fn script_literal(value: &str) -> String {
-    serde_json::to_string(value)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace('<', "\\u003c")
-}
-
-/// JSON for an inline `<script>` body. `serde_json` escapes quotes but not
-/// `<`, so an agent ending in `</script>` would close the block.
-fn json_for_script(value: &str) -> String {
-    serde_json::to_string(value)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace('<', "\\u003c")
-}
-
 #[cfg(test)]
 mod tests {
     use super::page_detail::connect_editor_modal;
     use super::page_summary::start_form;
-    use super::shell::{document_head, CSS, DETAIL_CSS};
+    use super::shell::{document_head, document_head_from, CSS, DETAIL_CSS};
     use super::*;
     use rig_core::core::card::CardSecret;
     use rig_runtime_core::web::StartAgentOption;
@@ -999,6 +983,63 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert_eq!(secrets[0]["name"], "GITLAB_TOKEN");
         assert_eq!(secrets[0]["secret"], true);
         assert_eq!(secrets[1]["default"], "gitlab.techtailors.net");
+    }
+
+    #[test]
+    fn every_runtime_page_carries_the_kit_hooks_and_the_three_modules() {
+        // One head, four pages: an error page, the list, the detail page, and an
+        // agent page all go through the shared builder, so all four carry the
+        // same skeleton, the same base, and `@slopkit/chat*` in that order.
+        let base = kit_base();
+        let hooks = [
+            format!("data-kit-base=\"{base}\""),
+            format!("<meta name=\"slopkit-ui-base\" content=\"{base}\" />"),
+            format!("globalThis.__SLOPKIT_UI_BASE__ = \"{base}\""),
+        ];
+        let map = format!(
+            "<script type=\"importmap\">{{\"imports\":{{\"@slopkit/\":\"{base}\",\"@slopkit/chat\":\"{base}chat/elements.js\",\"@slopkit/chat/transport\":\"{base}chat/transport.js\"}}}}</script>"
+        );
+        let pages = [
+            render_error_page("Not found", "no such session", "valid"),
+            render_summary_page(&[], "valid", &[], false),
+            render_detail_page(&session_detail_fixture(), "valid"),
+            render_agent_page(&start_agent_fixture("deepwriter", "latest", true), "valid"),
+        ];
+        for page in &pages {
+            for hook in &hooks {
+                assert!(page.contains(hook), "missing {hook}");
+            }
+            assert!(page.contains(&map), "missing the three-entry import map");
+        }
+    }
+
+    #[test]
+    fn a_base_with_a_quote_cannot_close_the_import_map() {
+        // `kit_base_from` only checks the scheme, so the base is an arbitrary
+        // string by the time it reaches the document. Each import-map entry is
+        // encoded, and the attribute stays HTML-escaped.
+        let base = "https://ui.example/\"><meta http-equiv=\"refresh\" ";
+        let head = document_head_from(base, "t", "");
+        let open = "<script type=\"importmap\">";
+        let start = head.find(open).expect("import map") + open.len();
+        let end = head[start..].find("</script>").expect("map end") + start;
+        let map: serde_json::Value =
+            serde_json::from_str(&head[start..end]).expect("the browser can parse this");
+        assert_eq!(map["imports"]["@slopkit/"], base);
+        assert!(head.contains("data-kit-base=\"https://ui.example/&quot;&gt;&lt;meta"));
+        assert!(!head.contains("</script><script>"));
+    }
+
+    #[test]
+    fn a_name_with_a_quote_and_a_bracket_is_escaped_once_in_the_title() {
+        // The builder escapes the title, so callers pass the raw name. A caller
+        // that escaped first would render `&amp;#x27;` and still "work".
+        let mut view = session_detail_fixture();
+        view.name = "o'brien<b>".to_string();
+        let page = render_detail_page(&view, "valid");
+        assert!(page.contains("<title>o&#x27;brien&lt;b&gt; — SlopKit Rig</title>"));
+        assert!(!page.contains("&amp;#x27;"));
+        assert!(!page.contains("&amp;lt;"));
     }
 
     #[test]
