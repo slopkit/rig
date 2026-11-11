@@ -80,6 +80,8 @@ phase-progress marker, not an API claim, so it was left alone.
 - `2026-10-02-rust-rig-cli-phase-4-build-publish.md` said `retarget_card`
   survives as an unused helper.
 
-Each now matches the shipped code and points at this note. The plans are the
-working record of finished phases, so the edits are corrections rather than
+All three now match the shipped code; the Phase 1 and Phase 4 plans also say in
+passing that the allow was removed later and point at this note. The Phase 0
+plan just drops the line, since its sample is a scaffold snapshot. The plans are
+the working record of finished phases, so the edits are corrections rather than
 history rewrites.
