@@ -12,6 +12,8 @@
 
 use std::collections::HashMap;
 
+use rig_core::core::time::now_millis;
+
 /// Scope names. Each one guards a group of routes.
 pub mod scope {
     /// Satisfies every check. Only the administrative token carries it.
@@ -171,7 +173,7 @@ impl TokenStore {
             expires_at: if spec.ttl_ms == 0 {
                 0
             } else {
-                now_ms() + spec.ttl_ms
+                now_millis() + spec.ttl_ms
             },
         };
         self.entries.lock().expect("token store").insert(
@@ -198,7 +200,7 @@ impl TokenStore {
         if entry.one_time {
             return None;
         }
-        if entry.record.is_expired(now_ms()) {
+        if entry.record.is_expired(now_millis()) {
             entries.remove(presented);
             return None;
         }
@@ -216,7 +218,7 @@ impl TokenStore {
             .lock()
             .expect("token store")
             .remove(presented)?;
-        (!entry.record.is_expired(now_ms())).then_some(entry.record)
+        (!entry.record.is_expired(now_millis())).then_some(entry.record)
     }
 
     /// Drop every token bound to `session_id`. Returns how many were removed.
@@ -244,13 +246,6 @@ impl TokenStore {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// Opaque bearer token. UUID v4 draws 122 bits from the OS CSPRNG; two of them

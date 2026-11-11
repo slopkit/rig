@@ -9,9 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::bwrap::{bwrap_enter_args, BwrapOpts};
 use crate::session_fs::SessionFs;
-use crate::session_logs::{
-    session_log_store, LogAppend, LogCategory, ProcessChannel, SessionLogStore,
-};
+use crate::session_logs::{LogAppend, LogCategory, ProcessChannel, SessionLogStore};
 
 pub const DEFAULT_HANDLER_TIMEOUT_MS: u64 = 10_000;
 const ENV_ALLOWLIST: [&str; 3] = ["PATH", "HOME", "TERM"];
@@ -249,10 +247,6 @@ fn handler_argv(handler: Option<&serde_json::Value>) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
-}
-
-pub fn shared_logs() -> SessionLogStore {
-    session_log_store().clone()
 }
 
 #[cfg(test)]

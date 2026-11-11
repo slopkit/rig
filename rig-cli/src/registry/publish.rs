@@ -19,11 +19,11 @@ use crate::core::card::{
     ArtifactCard, CardFlake, CardSystemClosure, CardSystemLayer, CardVersion, RepoCatalog,
 };
 use crate::core::error::RigError;
+use crate::core::fs::chmod_tree_writable;
 use crate::core::image_ref::{format_image_ref, parse_image_ref, ImageKind, ImageRef};
 use crate::core::nix_system::{
     host_nix_system, parse_nix_system, try_closure_for_system, NixSystem,
 };
-use crate::core::paths::Paths;
 use crate::core::time::now_rfc3339_millis;
 use crate::nix::bin::resolve_nix;
 use crate::nix::build::{build_out_path, flake_installable};
@@ -805,23 +805,6 @@ fn unique_staging(tag: &str) -> PathBuf {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     std::env::temp_dir().join(format!("rig-{tag}-{}-{n}", std::process::id()))
-}
-
-fn chmod_tree_writable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
-        return;
-    };
-    if !metadata.is_dir() {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        chmod_tree_writable(&entry.path());
-    }
 }
 
 /// Remove publish staging, tolerating Nix's read-only trees.
@@ -2161,11 +2144,6 @@ pub fn remove_repo_artifact(
 /// Load S3 credentials for a repo and build a client.
 pub fn s3_client_for_repo(repo: &str, creds: S3Credentials) -> Result<S3Client, RigError> {
     S3Client::for_repo(repo, creds)
-}
-
-/// Exposed for callers that need the default repo name.
-pub fn default_paths() -> Paths {
-    Paths::from_env()
 }
 
 #[cfg(test)]

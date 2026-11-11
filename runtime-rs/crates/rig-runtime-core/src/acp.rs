@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rig_core::core::time::now_rfc3339_millis;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
@@ -162,7 +163,7 @@ impl AcpBridge {
             let item = AcpUpdate {
                 session_id: session_id.to_string(),
                 update,
-                at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                at: now_rfc3339_millis(),
             };
             inner
                 .pending
@@ -308,14 +309,6 @@ pub fn acp_bridge() -> &'static AcpBridge {
     SHARED.get_or_init(|| AcpBridge::new(session_log_store().clone()))
 }
 
-pub fn session_update_notification(session_id: &str, update: &Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "method": "session/update",
-        "params": {"sessionId": session_id, "update": update},
-    })
-}
-
 /// Merge `_meta.turnId` into an update, preserving any other `_meta` keys.
 pub fn stamp_turn(update: &mut Value, turn_id: &str) {
     let Value::Object(map) = update else {
@@ -402,17 +395,6 @@ fn push_work_updates(
         chunk["_meta"] = json!({ ERROR_META_KEY: true });
     }
     bridge.push_update(session_id, chunk);
-}
-
-pub fn record_session_turn(
-    bridge: &AcpBridge,
-    session_id: &str,
-    prompt: &str,
-    output: &str,
-    updates: Option<&[Value]>,
-) {
-    begin_session_turn(bridge, session_id, prompt);
-    complete_session_turn(bridge, session_id, output, updates, false, false);
 }
 
 fn prompt_text(params: &Value) -> Option<String> {

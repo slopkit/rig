@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 use rig_core::core::error::RigError;
+use rig_core::core::time::now_rfc3339_millis;
 
 use crate::backends::{Backend, Capabilities};
 use crate::sandbox::apply_sandbox_policy;
@@ -45,7 +46,7 @@ impl Backend for FirecrackerBackend {
             spec.name.clone(),
             spec.agent.clone(),
             "firecracker".to_string(),
-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            now_rfc3339_millis(),
         );
         record.status = if kvm {
             SessionStatus::Running

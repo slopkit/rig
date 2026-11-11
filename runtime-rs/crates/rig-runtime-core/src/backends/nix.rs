@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use rig_core::core::error::RigError;
 use rig_core::core::image_ref::is_session_image_ref;
 use rig_core::core::nix_system::host_nix_system;
+use rig_core::core::time::now_rfc3339_millis;
 use rig_core::nix::build::build_out_path;
 use rig_core::nix::eval::eval_catalog;
 use rig_core::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
@@ -302,7 +303,7 @@ impl Backend for NixBackend {
             spec.name.clone(),
             spec.agent.clone(),
             "nix".to_string(),
-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            now_rfc3339_millis(),
         );
         // Processes are up but no turn is in flight: warm, so `idle` until work
         // arrives (the turn brackets `running` … `idle` itself).

@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rig_core::core::error::RigError;
+use rig_core::core::time::now_millis;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::session::{SessionRecord, SessionStatus};
@@ -186,7 +187,7 @@ impl SessionStore {
         self.lock()
             .execute(
                 "INSERT OR IGNORE INTO webhook_dedup (agent, kind, key, at) VALUES (?1, ?2, ?3, ?4)",
-                params![agent, kind, key, chrono::Utc::now().timestamp_millis()],
+                params![agent, kind, key, now_millis()],
             )
             .map_err(|e| RigError::new(format!("webhook dedup write failed: {e}")))?;
         Ok(())
@@ -208,29 +209,6 @@ impl SessionStore {
             )
             .map_err(|e| RigError::new(format!("cannot write session update: {e}")))?;
         Ok(())
-    }
-
-    /// Load one session's transcript in insertion order: `(at, update)`.
-    pub fn load_session_updates(
-        &self,
-        session_id: &str,
-    ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
-            )
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
-        let rows = stmt
-            .query_map(params![session_id], |row| {
-                let at: String = row.get(0)?;
-                let json: String = row.get(1)?;
-                let update = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
-                Ok((at, update))
-            })
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
     }
 
     /// Load every session's transcript for recovery: `(session_id, at, update)`.

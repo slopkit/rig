@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::core::card::ArtifactCard;
 use crate::core::error::RigError;
+use crate::core::fs::chmod_tree_writable;
 use crate::core::image_ref::{parse_image_ref, ImageKind};
 
 impl From<rusqlite::Error> for RigError {
@@ -381,29 +382,6 @@ pub fn all_referenced_store_paths(db: &Connection) -> Result<Vec<String>, RigErr
     }
     Ok(out)
 }
-
-#[cfg(unix)]
-fn chmod_tree_writable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).is_err() {
-        return;
-    }
-    let is_dir = std::fs::symlink_metadata(path)
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
-    if !is_dir {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        chmod_tree_writable(&entry.path());
-    }
-}
-
-#[cfg(not(unix))]
-fn chmod_tree_writable(_path: &Path) {}
 
 pub struct RemoveOptions<'a> {
     pub dest_store: PathBuf,
