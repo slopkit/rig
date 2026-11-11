@@ -542,11 +542,91 @@ byte-identical to before except the card's `&#39;` becoming `&#x27;` and the
 moved token block. No test asserts the old card escape, and nothing under
 `docs/` quoted it.
 
+### Sixth pass (one document head, one site header)
+
+The fifth pass moved the escaper, the token block, and both marks into
+`rig_core::core::html`; this pass adds the two builders it left behind. The
+branch carried three commits (`c6926fb`, review fixes `1ebe952` and
+`19d10deb`; merge `cf0cb7c`, MR !66). The runtime's four pages and the
+artifact cards now emit the same head skeleton, the same font links, the same
+import-map encoding, and brand markup from one builder, so a font link, a
+preconnect, the stylesheet href pattern, the Sessions link, or the Settings
+button is one edit in
+[`html.rs`](../../../runtime-rs/crates/rig-core/src/core/html.rs).
+
+**The base is a variant, not a flag.** `UiBase::Static(base)` is a published
+card: the stylesheet href and the import-map prefix, nothing else.
+`UiBase::Kit(base)` is a runtime page: the same base plus the three hooks
+(`data-kit-base`, the `slopkit-ui-base` meta,
+`globalThis.__SLOPKIT_UI_BASE__`). A boolean beside the base would let the
+two disagree, and a card carrying the hooks would stop being a published
+page.
+
+**`Head` holds the title, the base, the page CSS, and the modules, and stops
+at `</head>`.** The bodies differ — the detail page puts
+`class="session-page"` on `<body>` and the agent page `class="agent-page"`,
+a card wraps it in `page-shell` and adds a module script — so the builder
+emits neither. `modules` is an ordered slice of pairs, not a map: the
+runtime's three entries are nested prefixes and the browser resolves the
+longest match first. `extra_head` waits for its first caller, because no page
+in either family injects head markup today.
+
+**The title is escaped inside the builder**, so callers pass the raw name. A
+caller that escapes first renders `&amp;#x27;` and the page still loads, which
+is why only a rendered-page assertion catches that boundary being crossed twice.
+
+**`script_json` is the one inline-script encoder.** It is `serde_json` plus `<`
+written as `\u003c`. The runtime carried that function twice under two names,
+`script_literal` and `json_for_script`; both are gone, and
+`page_detail.rs` / `page_agent.rs` call the shared one.
+
+**The header shape is the value.** `Header::SiteBar { current, slots }` is the
+runtime's `vk-navbar`; `Header::Card { tagline, home }` is the published
+`site-header` whose brand links home. Normalizing them would change one family's
+markup. `NavItem` replaces the bare string: only the session list is a nav item,
+so the list, error, and agent pages pass `Some(NavItem::Sessions)` and mark
+nothing else. The detail page used to pass `"session"`, a name that matched no
+item and marked nothing; it now passes `None` and renders the same markup. The
+session page's tabs and Stop still ride in `slots`, the mobile menu.
+
+**The callers map their inputs.** `web/shell.rs` keeps
+`document_head(title, extra_css)` and `site_navbar(...)` and delegates; a new
+`document_head_from(base, title, extra_css)` takes the base as an argument so a
+test can hand the head a value the process environment cannot.
+`card_html::page` passes `UiBase::Static(UI_BASE)` with
+`UI_BASE = "https://ui.slopkit.dev/"` and one map entry, and its
+`site_header` calls `Header::Card`.
+
+**Nothing differs for a plain base; one value reaches a `<script>` hardened.**
+A `https://…` base renders byte for byte what it rendered before, and two
+tests pin that: `the_runtime_head_is_pinned_byte_for_byte` and
+`the_card_head_is_pinned_byte_for_byte` compare the whole head with the token
+block replaced by `<CSS>`. The edges are where the inputs stop being plain.
+The runtime import map now encodes each entry, so a `SLOPKIT_UI_BASE`
+containing `"` yields JSON the browser parses instead of a map that never
+loaded. And `globalThis.__SLOPKIT_UI_BASE__` now goes through `script_json`,
+where the old code pasted `serde_json::to_string(&base)` into the script raw;
+`kit_base_from` only checks the scheme, so a base containing `</script>`
+closed the element. Writing `<` as `\u003c` is what stops it. No page text,
+route, status code, CSS rule, or script body moved.
+
+**The tests live beside the callers.**
+`every_runtime_page_carries_the_kit_hooks_and_the_three_modules`
+(`web/mod.rs`) renders the error, list, detail, and agent pages and requires all
+three hooks and the three-entry map on each.
+`a_card_head_is_the_shared_head_and_carries_no_runtime_hooks` (`card_html.rs`)
+renders a card and requires none of them. The title checks are
+`the_head_escapes_the_title_once` and
+`a_name_with_a_quote_and_a_bracket_is_escaped_once_in_the_title`; the base
+checks are `a_base_with_a_quote_still_yields_a_parseable_import_map` and
+`a_base_with_a_quote_cannot_close_the_import_map`.
+
 ### Docs still to update
 
 - `AGENTS.md`: its "Learned User Preferences" web-UI entry is still accurate and
   names no file. If a later edit needs a path, the pages are
   `runtime-rs/crates/rig-runtime/src/web/` (`mod.rs`, `shell.rs`,
   `page_*.rs`, `script_*.rs`) and the shared chrome is
-  `runtime-rs/crates/rig-core/src/core/html.rs`. This role does not edit that
+  `runtime-rs/crates/rig-core/src/core/html.rs`, which since the sixth pass also
+  owns the document head and the site header. This role does not edit that
   file.
