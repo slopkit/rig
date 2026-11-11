@@ -25,15 +25,6 @@ pub trait SyncControl: Send + Sync {
     fn stopped(&self);
 }
 
-/// A [`SyncControl`] that does nothing, for a local runtime where the workdir is
-/// the editor's own directory.
-pub struct NoSync;
-
-impl SyncControl for NoSync {
-    fn session_started(&self, _session: &str, _local_path: &str, _remote_path: &str) {}
-    fn stopped(&self) {}
-}
-
 /// The group name for a session. Autobahn's own `status` shows this, so it has to
 /// be recognisable: the session name when there is one.
 pub fn group_name(session: &str, name: Option<&str>) -> String {

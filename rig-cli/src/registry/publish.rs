@@ -99,14 +99,6 @@ pub enum PublishAllArgs {
     },
 }
 
-impl PublishAllArgs {
-    pub fn system(&self) -> Option<NixSystem> {
-        match self {
-            PublishAllArgs::One { system, .. } | PublishAllArgs::All { system, .. } => *system,
-        }
-    }
-}
-
 /// Dedupe tags keeping order; empty → `["latest"]`.
 pub fn normalize_publish_tags(tags: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();

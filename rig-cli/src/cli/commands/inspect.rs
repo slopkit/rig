@@ -34,17 +34,9 @@ use crate::nix::eval::{
 };
 use crate::registry::local_images::{list_local_inspect_images, open_rig_db, LocalInspectImage};
 
-/// Where a resolved target came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TargetSource {
-    Local,
-    Pulled,
-}
-
 /// One resolved inspect target, mirroring the TypeScript `InspectTarget`.
 #[derive(Debug, Clone)]
 struct InspectTarget {
-    source: TargetSource,
     kind: ImageKind,
     name: String,
     tag: Option<String>,
@@ -254,7 +246,6 @@ fn resolve_inspect_target(
             ImageKind::Layer
         };
         return Ok(InspectTarget {
-            source: TargetSource::Local,
             kind,
             name,
             tag: None,
@@ -265,7 +256,6 @@ fn resolve_inspect_target(
 
     if let Some(layer) = catalog.layers.get(input) {
         return Ok(InspectTarget {
-            source: TargetSource::Local,
             kind: ImageKind::Layer,
             name: input.to_string(),
             tag: None,
@@ -275,7 +265,6 @@ fn resolve_inspect_target(
     }
     if catalog.agents.contains_key(input) {
         return Ok(InspectTarget {
-            source: TargetSource::Local,
             kind: ImageKind::Agent,
             name: input.to_string(),
             tag: None,
@@ -298,7 +287,6 @@ fn resolve_inspect_target(
             ImageKind::Agent
         };
         return Ok(InspectTarget {
-            source: TargetSource::Pulled,
             kind,
             name: item.name.clone(),
             tag: Some(item.tag.clone()),
@@ -516,7 +504,7 @@ mod tests {
         let target =
             resolve_inspect_target("deepwriter", Path::new("."), &empty_catalog(), &pulled)
                 .unwrap();
-        assert_eq!(target.source, TargetSource::Pulled);
+        assert!(target.pulled.is_some());
         assert_eq!(target.kind, ImageKind::Agent);
         assert_eq!(target.name, "deepwriter");
         assert_eq!(target.tag.as_deref(), Some("latest"));

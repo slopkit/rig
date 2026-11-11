@@ -15,6 +15,10 @@ pub struct Output {
     pub json: bool,
     pub color: bool,
     pub quiet: bool,
+    /// Carried from `-v`. Nothing reads it yet, so `rig -v` prints the same text
+    /// as a plain run; the field stays so the flag keeps a home when verbose
+    /// output lands.
+    #[allow(dead_code)]
     pub verbose: u8,
 }
 

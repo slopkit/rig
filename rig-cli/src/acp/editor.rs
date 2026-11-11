@@ -85,18 +85,6 @@ pub fn acp_command(agent: Option<&str>, runtime: &str) -> String {
     parts.join(" ")
 }
 
-/// The `rig://` link the runtime page renders. It carries a one-time ticket and
-/// never a token.
-pub fn connect_link(runtime: &str, agent: Option<&str>, ticket: &str) -> String {
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    serializer.append_pair("runtime", runtime);
-    if let Some(agent) = agent {
-        serializer.append_pair("agent", agent);
-    }
-    serializer.append_pair("ticket", ticket);
-    format!("rig://acp?{}", serializer.finish())
-}
-
 /// Parse a `rig://acp?runtime=…&agent=…&ticket=…` link.
 pub fn parse_connect_link(link: &str) -> Option<(String, Option<String>, String)> {
     let query = link.strip_prefix("rig://acp?")?;
@@ -167,12 +155,9 @@ mod tests {
 
     #[test]
     fn a_connect_link_round_trips() {
-        let link = connect_link("https://r.example", Some("deepwriter"), "t-1");
-        assert_eq!(
-            link,
-            "rig://acp?runtime=https%3A%2F%2Fr.example&agent=deepwriter&ticket=t-1"
-        );
-        let (runtime, agent, ticket) = parse_connect_link(&link).expect("parse");
+        // The runtime page builds this link (page_detail.rs); the CLI only reads it.
+        let link = "rig://acp?runtime=https%3A%2F%2Fr.example&agent=deepwriter&ticket=t-1";
+        let (runtime, agent, ticket) = parse_connect_link(link).expect("parse");
         assert_eq!(runtime, "https://r.example");
         assert_eq!(agent.as_deref(), Some("deepwriter"));
         assert_eq!(ticket, "t-1");
