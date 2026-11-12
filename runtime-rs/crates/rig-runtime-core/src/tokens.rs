@@ -14,6 +14,8 @@ use std::collections::HashMap;
 
 use rig_core::core::time::now_millis;
 
+use crate::constant_time;
+
 /// Scope names. Each one guards a group of routes.
 pub mod scope {
     /// Satisfies every check. Only the administrative token carries it.
@@ -192,7 +194,7 @@ impl TokenStore {
     ///
     /// [`redeem`]: TokenStore::redeem
     pub fn validate(&self, presented: &str) -> Option<Token> {
-        if constant_time_eq(&self.global, presented) {
+        if constant_time::eq(&self.global, presented) {
             return Some(Token::administrative());
         }
         let mut entries = self.entries.lock().expect("token store");
@@ -210,7 +212,7 @@ impl TokenStore {
     /// Consume a one-time credential. The entry is removed whether or not it had
     /// expired, so a replay cannot succeed later.
     pub fn redeem(&self, presented: &str) -> Option<Token> {
-        if constant_time_eq(&self.global, presented) {
+        if constant_time::eq(&self.global, presented) {
             return None;
         }
         let entry = self
@@ -256,16 +258,6 @@ fn random_token() -> String {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     )
-}
-
-/// Compare two secrets without leaking their length or the position of the first
-/// differing byte through timing.
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]

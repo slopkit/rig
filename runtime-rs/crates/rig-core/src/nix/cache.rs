@@ -123,7 +123,10 @@ fn file_cache_has_hash(cache_dir: &Path, hash: &str, seen: &mut BTreeSet<String>
     }
 }
 
-fn narinfo_value(text: &str, prefix: &str) -> Option<String> {
+/// Value of the first `prefix`-named field in a narinfo file: `"FileSize:"` →
+/// `"123"`. The prefix carries its colon, so a `URL:` read cannot match a
+/// `StorePath:` line.
+pub fn narinfo_value(text: &str, prefix: &str) -> Option<String> {
     text.lines()
         .find_map(|line| line.strip_prefix(prefix))
         .map(|value| value.trim().to_string())
