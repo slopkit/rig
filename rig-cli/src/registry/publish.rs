@@ -27,16 +27,17 @@ use crate::core::nix_system::{
 use crate::core::time::now_rfc3339_millis;
 use crate::nix::bin::resolve_nix;
 use crate::nix::build::{build_out_path, flake_installable};
-use crate::nix::cache::{copy_to_cache, default_cache_dir};
+use crate::nix::cache::{copy_to_cache, default_cache_dir, narinfo_value};
 use crate::nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
 use crate::registry::card_build::{
-    build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, object_prefix,
-    stamp_published_card, upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
+    build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
+    upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
 use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
 use crate::registry::pull::{
-    flake_metadata, parse_layer_ref, write_flake_ref, FlakeRefRecord, KitConfig,
+    cache_object_prefix, cache_url, flake_metadata, object_prefix, parse_layer_ref,
+    write_flake_ref, FlakeRefRecord, KitConfig,
 };
 use crate::registry::s3::{public_object_url, split_s3_repo, S3Client, S3Credentials};
 use crate::session::secrets_s3::load_s3_credentials;
@@ -185,19 +186,6 @@ pub fn repo_index_key(repo: &str) -> String {
     } else {
         format!("{}/index.html", split.bucket_prefix)
     }
-}
-
-pub fn cache_object_prefix(repo: &str) -> String {
-    let split = split_s3_repo(repo);
-    if split.bucket_prefix.is_empty() {
-        "cache".to_string()
-    } else {
-        format!("{}/cache", split.bucket_prefix)
-    }
-}
-
-pub fn cache_url(repo: &str) -> String {
-    public_object_url(repo, &cache_object_prefix(repo))
 }
 
 // ---------------------------------------------------------------------------
@@ -435,12 +423,6 @@ pub fn parse_narinfo(text: &str) -> NarinfoEntry {
         references,
         store_path,
     }
-}
-
-fn narinfo_value(text: &str, prefix: &str) -> Option<String> {
-    text.lines()
-        .find_map(|line| line.strip_prefix(prefix))
-        .map(|value| value.trim().to_string())
 }
 
 fn visit_local(

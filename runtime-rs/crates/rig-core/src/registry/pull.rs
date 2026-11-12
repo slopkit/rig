@@ -204,15 +204,19 @@ pub fn object_prefix(image_ref: &ImageRef) -> String {
     format!("{base}{kind_dir}/{}@{}", image_ref.name, image_ref.tag)
 }
 
-/// Public binary-cache URL for a repository (`<repo>/cache`).
-pub fn cache_url(repo: &str) -> String {
+/// Object key prefix of a repository's binary cache (`[bucketPrefix/]cache`).
+pub fn cache_object_prefix(repo: &str) -> String {
     let split = split_s3_repo(repo);
-    let prefix = if split.bucket_prefix.is_empty() {
+    if split.bucket_prefix.is_empty() {
         "cache".to_string()
     } else {
         format!("{}/cache", split.bucket_prefix)
-    };
-    public_object_url(repo, &prefix)
+    }
+}
+
+/// Public binary-cache URL for a repository (`<repo>/cache`).
+pub fn cache_url(repo: &str) -> String {
+    public_object_url(repo, &cache_object_prefix(repo))
 }
 
 /// Anonymous HTTPS GET, shared with the catalog reader. `None` on 404; an error

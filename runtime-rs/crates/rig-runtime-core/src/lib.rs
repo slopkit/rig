@@ -8,6 +8,7 @@ pub mod analytics;
 pub mod backends;
 pub mod bwrap;
 pub mod config;
+pub(crate) mod constant_time;
 pub mod gc;
 pub mod harness_runner;
 pub mod lifecycle;

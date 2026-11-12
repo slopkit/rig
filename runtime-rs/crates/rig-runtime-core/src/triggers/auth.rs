@@ -4,6 +4,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use super::catalog::TriggerProvider;
+use crate::constant_time;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -78,7 +79,7 @@ pub fn verify_hmac(provider: &TriggerProvider, secret: &str, ctx: &AuthContext) 
     };
     let message = interpolate_message(&hmac.message, ctx);
     let expected = format!("{}{}", hmac.prefix, hmac_sha256_hex(secret, &message));
-    constant_time_eq(header, &expected)
+    constant_time::eq(header, &expected)
 }
 
 pub fn verify_token(provider: &TriggerProvider, secret: &str, ctx: &AuthContext) -> bool {
@@ -88,7 +89,7 @@ pub fn verify_token(provider: &TriggerProvider, secret: &str, ctx: &AuthContext)
     let Some(header) = ctx.headers.get(&header_name.to_ascii_lowercase()) else {
         return false;
     };
-    constant_time_eq(header, secret)
+    constant_time::eq(header, secret)
 }
 
 /// Fail closed: no declared credential means the route is never open.
@@ -103,14 +104,6 @@ pub fn verify_provider_auth(provider: &TriggerProvider, secret: &str, ctx: &Auth
         return false;
     }
     true
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]

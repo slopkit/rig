@@ -23,7 +23,8 @@ use crate::core::time::now_rfc3339_millis;
 use crate::nix::eval::{
     AgentMeta, Catalog, LayerMeta, McpServer, Models, Sandbox, SandboxRule, Skill,
 };
-use crate::registry::s3::{public_object_url, split_s3_repo};
+use crate::registry::pull::object_prefix;
+use crate::registry::s3::public_object_url;
 
 /// Spec `agent.avatar` wins when it is an absolute http(s) URL.
 pub fn spec_avatar_url(avatar: Option<&str>) -> Option<String> {
@@ -256,21 +257,6 @@ fn uniq(items: &[String]) -> Vec<String> {
         }
     }
     out
-}
-
-/// The S3 object prefix for an artifact (`bucketPrefix/agents|layers/name@tag`).
-pub fn object_prefix(image_ref: &ImageRef) -> String {
-    let split = split_s3_repo(&image_ref.repo);
-    let kind_dir = match image_ref.kind {
-        ImageKind::Agent => "agents",
-        ImageKind::Layer => "layers",
-    };
-    let base = if split.bucket_prefix.is_empty() {
-        String::new()
-    } else {
-        format!("{}/", split.bucket_prefix)
-    };
-    format!("{base}{kind_dir}/{}@{}", image_ref.name, image_ref.tag)
 }
 
 /// Browser URL for the card (`formatImageRef` for https repos).
