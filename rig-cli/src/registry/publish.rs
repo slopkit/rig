@@ -1319,6 +1319,71 @@ struct PublishedLayer {
     unchanged: bool,
 }
 
+/// The `versions` list a card carries: every tag this publish writes first (in
+/// order, stamped with this run's size), then the older versions whose tag is
+/// not being rewritten. A new entry starts at zero pulls.
+fn next_card_versions(
+    tags: &[String],
+    previous: Vec<CardVersion>,
+    size_bytes: u64,
+) -> Vec<CardVersion> {
+    let published_at = now_rfc3339_millis();
+    let written: Vec<CardVersion> = tags
+        .iter()
+        .map(|tag| CardVersion {
+            tag: tag.clone(),
+            published_at: published_at.clone(),
+            size_bytes,
+            pulls: 0,
+        })
+        .collect();
+    written
+        .into_iter()
+        .chain(
+            previous
+                .into_iter()
+                .filter(|version| !tags.contains(&version.tag)),
+        )
+        .collect()
+}
+
+/// This publish's pull size for a layer, falling back to the size that layer's
+/// card carries when this publish has no cache figure for it.
+fn published_layer_size(sizes: &CardPullSizes, published: &PublishedLayer) -> u64 {
+    sizes
+        .size_by_name
+        .get(&published.reference.name)
+        .copied()
+        .unwrap_or(published.card.size_bytes)
+}
+
+/// What an agent publish uploaded, and which layers it names.
+struct PublishTotals {
+    uploaded: u64,
+    layers_published: Vec<String>,
+}
+
+/// Byte total and names of the layers this publish uploaded. A layer whose NARs
+/// were all already in the cache contributes its `0` to the total and stays out
+/// of the names. `publish_image`'s single-layer path is deliberately different:
+/// it names the layer it was asked to publish whether or not that layer
+/// uploaded anything.
+fn publish_totals(layer_results: &[PublishedLayer]) -> PublishTotals {
+    let uploaded: u64 = layer_results
+        .iter()
+        .map(|published| published.uploaded)
+        .sum();
+    let layers_published = layer_results
+        .iter()
+        .filter(|published| published.uploaded > 0)
+        .map(|published| published.reference.name.clone())
+        .collect();
+    PublishTotals {
+        uploaded,
+        layers_published,
+    }
+}
+
 fn versions_for(catalog: &RepoCatalog, kind: ImageKind, name: &str) -> Vec<CardVersion> {
     let list = if kind == ImageKind::Agent {
         &catalog.agents
@@ -1398,25 +1463,7 @@ fn publish_layer_image(
         size_bytes = local_closure_file_size(&default_cache_dir(), &store_path);
     }
 
-    let published_at = now_rfc3339_millis();
-    let new_versions: Vec<CardVersion> = tags
-        .iter()
-        .map(|tag| CardVersion {
-            tag: tag.clone(),
-            published_at: published_at.clone(),
-            size_bytes,
-            pulls: 0,
-        })
-        .collect();
-    let next_versions: Vec<CardVersion> = new_versions
-        .iter()
-        .cloned()
-        .chain(
-            versions
-                .into_iter()
-                .filter(|version| !tags.contains(&version.tag)),
-        )
-        .collect();
+    let next_versions = next_card_versions(tags, versions, size_bytes);
     let mut card: Option<ArtifactCard> = None;
     for tag in tags.iter() {
         let tag_ref = ImageRef {
@@ -1628,15 +1675,7 @@ fn publish_image_with_client(
             "agent {}: unchanged ({store_path})",
             reference.name
         ));
-        let layers_published: Vec<String> = layer_results
-            .iter()
-            .filter(|published| published.uploaded > 0)
-            .map(|published| published.reference.name.clone())
-            .collect();
-        let uploaded: u64 = layer_results
-            .iter()
-            .map(|published| published.uploaded)
-            .sum();
+        let totals = publish_totals(&layer_results);
         if layer_results.iter().any(|published| !published.unchanged) {
             log("writing catalog");
             write_repo_home(client, root, &catalog)?;
@@ -1646,8 +1685,8 @@ fn publish_image_with_client(
             website: website_url(reference),
             store_path,
             cache_url: substituter,
-            uploaded,
-            layers_published,
+            uploaded: totals.uploaded,
+            layers_published: totals.layers_published,
         });
     }
 
@@ -1678,33 +1717,14 @@ fn publish_image_with_client(
     let size_bytes = sizes.size_bytes;
     let home_size_bytes = sizes.home_size_bytes;
 
-    let uploaded: u64 = layer_results
-        .iter()
-        .map(|published| published.uploaded)
-        .sum::<u64>()
-        + root_push
-        + home_push;
+    let totals = publish_totals(&layer_results);
+    let uploaded = totals.uploaded + root_push + home_push;
 
-    let versions = versions_for(&catalog, ImageKind::Agent, &reference.name);
-    let published_at = now_rfc3339_millis();
-    let new_versions: Vec<CardVersion> = tags_to_write
-        .iter()
-        .map(|tag| CardVersion {
-            tag: tag.clone(),
-            published_at: published_at.clone(),
-            size_bytes,
-            pulls: 0,
-        })
-        .collect();
-    let next_versions: Vec<CardVersion> = new_versions
-        .iter()
-        .cloned()
-        .chain(
-            versions
-                .into_iter()
-                .filter(|version| !tags_to_write.contains(&version.tag)),
-        )
-        .collect();
+    let next_versions = next_card_versions(
+        &tags_to_write,
+        versions_for(&catalog, ImageKind::Agent, &reference.name),
+        size_bytes,
+    );
     let primary_tag = if tags_to_write.iter().any(|tag| tag == "latest") {
         "latest".to_string()
     } else {
@@ -1724,13 +1744,7 @@ fn publish_image_with_client(
                     &published.reference.name,
                     tag,
                     &published.store_path,
-                    Some(
-                        sizes
-                            .size_by_name
-                            .get(&published.reference.name)
-                            .copied()
-                            .unwrap_or(published.card.size_bytes),
-                    ),
+                    Some(published_layer_size(&sizes, published)),
                 )
             })
             .collect();
@@ -1757,13 +1771,7 @@ fn publish_image_with_client(
                     published.reference.name.clone(),
                     CardSystemLayer {
                         store_path: Some(published.store_path.clone()),
-                        size_bytes: Some(
-                            sizes
-                                .size_by_name
-                                .get(&published.reference.name)
-                                .copied()
-                                .unwrap_or(published.card.size_bytes),
-                        ),
+                        size_bytes: Some(published_layer_size(&sizes, published)),
                     },
                 )
             })
@@ -1801,11 +1809,7 @@ fn publish_image_with_client(
         store_path,
         cache_url: substituter,
         uploaded,
-        layers_published: layer_results
-            .iter()
-            .filter(|published| published.uploaded > 0)
-            .map(|published| published.reference.name.clone())
-            .collect(),
+        layers_published: totals.layers_published,
     })
 }
 
@@ -2382,6 +2386,85 @@ mod tests {
                 "https://repo.slopkit.dev/agents/devops@v1".to_string(),
             ]
         );
+    }
+
+    fn card_version(tag: &str, size_bytes: u64, pulls: u64) -> CardVersion {
+        CardVersion {
+            tag: tag.into(),
+            published_at: format!("2026-01-01T00:00:0{pulls}.000Z"),
+            size_bytes,
+            pulls,
+        }
+    }
+
+    fn published_layer(name: &str, uploaded: u64, card_size: u64) -> PublishedLayer {
+        PublishedLayer {
+            reference: ImageRef {
+                repo: "https://repo.slopkit.dev".into(),
+                kind: ImageKind::Layer,
+                name: name.into(),
+                tag: "v1".into(),
+            },
+            store_path: format!("/nix/store/{name}"),
+            uploaded,
+            card: ArtifactCard {
+                kind: ImageKind::Layer,
+                name: name.into(),
+                tag: "v1".into(),
+                size_bytes: card_size,
+                ..ArtifactCard::default()
+            },
+            unchanged: false,
+        }
+    }
+
+    #[test]
+    fn next_card_versions_rewrites_requested_tags_before_older_ones() {
+        let previous = vec![card_version("v1", 1, 9), card_version("v2", 2, 4)];
+
+        let next = next_card_versions(&["v1".to_string()], previous, 7);
+
+        // The written tag comes first with this run's size and a fresh pull
+        // count; the tag it replaced is gone rather than duplicated.
+        let tags: Vec<&str> = next.iter().map(|version| version.tag.as_str()).collect();
+        assert_eq!(tags, vec!["v1", "v2"]);
+        assert_eq!(next[0].size_bytes, 7);
+        assert_eq!(next[0].pulls, 0);
+        assert_eq!(next[1].size_bytes, 2);
+        assert_eq!(next[1].pulls, 4);
+    }
+
+    #[test]
+    fn next_card_versions_lists_every_requested_tag_in_order() {
+        let next = next_card_versions(&["v1".to_string(), "latest".to_string()], Vec::new(), 3);
+
+        let tags: Vec<&str> = next.iter().map(|version| version.tag.as_str()).collect();
+        assert_eq!(tags, vec!["v1", "latest"]);
+        assert!(next.iter().all(|version| version.size_bytes == 3));
+        // One stamp for the whole publish, not one per tag.
+        assert_eq!(next[0].published_at, next[1].published_at);
+    }
+
+    #[test]
+    fn publish_totals_sums_a_cached_layer_and_leaves_it_out_of_the_names() {
+        let cached = published_layer("base", 0, 100);
+        let fresh = published_layer("git", 10, 200);
+
+        let totals = publish_totals(&[cached, fresh]);
+
+        assert_eq!(totals.uploaded, 10);
+        assert_eq!(totals.layers_published, vec!["git".to_string()]);
+    }
+
+    #[test]
+    fn published_layer_size_prefers_the_fresh_figure_then_the_card() {
+        let mut sizes = CardPullSizes::default();
+        let layer = published_layer("base", 0, 100);
+
+        assert_eq!(published_layer_size(&sizes, &layer), 100);
+
+        sizes.size_by_name.insert("base".to_string(), 42);
+        assert_eq!(published_layer_size(&sizes, &layer), 42);
     }
 
     #[test]
