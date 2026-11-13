@@ -1,16 +1,8 @@
-use assert_cmd::Command;
-
 mod common;
-
-fn rig() -> Command {
-    let mut cmd = common::rig("session-create");
-    cmd.env_remove("RIG_RUNTIME_TOKEN");
-    cmd
-}
 
 #[test]
 fn workdir_flags_are_mutually_exclusive() {
-    let assert = rig()
+    let assert = common::rig("session-create-exclusive")
         .args([
             "session",
             "create",
@@ -35,7 +27,7 @@ fn workdir_flags_are_mutually_exclusive() {
 
 #[test]
 fn workdir_ref_requires_clone() {
-    let assert = rig()
+    let assert = common::rig("session-create-ref")
         .args([
             "session",
             "create",

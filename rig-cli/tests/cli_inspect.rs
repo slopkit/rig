@@ -1,27 +1,7 @@
-use assert_cmd::Command;
 use rusqlite::{params, Connection};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rig-inspect-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// A `rig` invocation hermetic to the temp dir: its own config/data, no
-/// inherited `RIG_ROOT`, and a cwd outside any workspace.
-fn rig(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("rig").unwrap();
-    cmd.env("RIG_CONFIG_DIR", dir.join("config"))
-        .env("RIG_DATA_DIR", dir.join("data"))
-        .env("RIG_CACHE_DIR", dir.join("cache"))
-        .env_remove("RIG_ROOT")
-        .env_remove("KIT_ROOT")
-        .env_remove("AGENTFILE_ROOT")
-        .current_dir(dir);
-    cmd
-}
+mod common;
 
 /// Insert one pulled image row into the temp `rigdb.sqlite`. Mirrors the
 /// `images` schema in `registry::local_images::open_rig_db`.
@@ -59,8 +39,8 @@ fn insert_pulled_agent(dir: &Path, name: &str, tag: &str) {
 
 #[test]
 fn inspect_absent_exits_one_with_unknown_error() {
-    let dir = temp_dir("absent");
-    let assert = rig(&dir)
+    let dir = common::temp_dir("inspect-absent");
+    let assert = common::rig_in(&dir)
         .args(["inspect", "nope"])
         .assert()
         .failure()
@@ -79,9 +59,12 @@ fn inspect_absent_exits_one_with_unknown_error() {
 
 #[test]
 fn inspect_pulled_agent_prints_card() {
-    let dir = temp_dir("pulled");
+    let dir = common::temp_dir("inspect-pulled");
     insert_pulled_agent(&dir, "deepwriter", "latest");
-    let assert = rig(&dir).args(["inspect", "deepwriter"]).assert().success();
+    let assert = common::rig_in(&dir)
+        .args(["inspect", "deepwriter"])
+        .assert()
+        .success();
     let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
     assert!(
         stdout.contains("=== agent: deepwriter ==="),

@@ -1,33 +1,11 @@
-use assert_cmd::Command;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rig-catalog-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// A `rig` invocation hermetic to the temp dir: its own config/data, no
-/// inherited `RIG_ROOT`, and a cwd outside any workspace so the catalog is not
-/// evaluated (that needs nix; only the pulled path is integration-tested).
-fn rig(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("rig").unwrap();
-    cmd.env("RIG_CONFIG_DIR", dir.join("config"))
-        .env("RIG_DATA_DIR", dir.join("data"))
-        .env("RIG_CACHE_DIR", dir.join("cache"))
-        .env_remove("RIG_ROOT")
-        .env_remove("KIT_ROOT")
-        .env_remove("AGENTFILE_ROOT")
-        .current_dir(dir);
-    cmd
-}
+mod common;
 
 #[test]
 fn layer_list_pulled_succeeds_outside_a_workspace() {
-    let dir = temp_dir("pulled");
-    let assert = rig(&dir)
+    let dir = common::temp_dir("catalog-pulled");
+    let assert = common::rig_in(&dir)
         .args(["layer", "list", "--pulled"])
         .assert()
         .success();
@@ -38,8 +16,8 @@ fn layer_list_pulled_succeeds_outside_a_workspace() {
 
 #[test]
 fn layer_list_json_has_catalog_and_pulled_arrays() {
-    let dir = temp_dir("json");
-    let assert = rig(&dir)
+    let dir = common::temp_dir("catalog-json");
+    let assert = common::rig_in(&dir)
         .args(["layer", "list", "--json"])
         .assert()
         .success();
@@ -53,8 +31,8 @@ fn layer_list_json_has_catalog_and_pulled_arrays() {
 
 #[test]
 fn layer_list_json_pulled_narrows_out_catalog() {
-    let dir = temp_dir("json-pulled");
-    let assert = rig(&dir)
+    let dir = common::temp_dir("catalog-json-pulled");
+    let assert = common::rig_in(&dir)
         .args(["layer", "list", "--pulled", "--json"])
         .assert()
         .success();
@@ -66,8 +44,8 @@ fn layer_list_json_pulled_narrows_out_catalog() {
 
 #[test]
 fn agent_list_pulled_succeeds_outside_a_workspace() {
-    let dir = temp_dir("agent-pulled");
-    let assert = rig(&dir)
+    let dir = common::temp_dir("catalog-agent-pulled");
+    let assert = common::rig_in(&dir)
         .args(["agent", "list", "--pulled"])
         .assert()
         .success();
