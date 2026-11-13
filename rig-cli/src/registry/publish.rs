@@ -27,8 +27,9 @@ use crate::core::nix_system::{
 use crate::core::time::now_rfc3339_millis;
 use crate::nix::bin::resolve_nix;
 use crate::nix::build::{build_out_path, flake_installable};
-use crate::nix::cache::{copy_to_cache, default_cache_dir, narinfo_value};
+use crate::nix::cache::{copy_to_cache, default_cache_dir};
 use crate::nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
+use crate::nix::narinfo::{parse_narinfo, store_path_hash, NarinfoEntry};
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
     upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
@@ -386,44 +387,6 @@ pub fn write_repo_home(
 // ---------------------------------------------------------------------------
 // narinfo sizes
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NarinfoEntry {
-    pub hash: String,
-    pub file_size: u64,
-    pub references: Vec<String>,
-    pub store_path: Option<String>,
-}
-
-pub fn store_path_hash(store_path: &str) -> String {
-    let base = store_path
-        .rsplit('/')
-        .find(|part| !part.is_empty())
-        .unwrap_or(store_path);
-    base.chars().take(32).collect()
-}
-
-pub fn parse_narinfo(text: &str) -> NarinfoEntry {
-    let store_path = narinfo_value(text, "StorePath:");
-    let file_size: u64 = narinfo_value(text, "FileSize:")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    let references: Vec<String> = narinfo_value(text, "References:")
-        .unwrap_or_default()
-        .split_whitespace()
-        .filter(|reference| !reference.is_empty())
-        .map(|reference| reference.chars().take(32).collect())
-        .collect();
-    NarinfoEntry {
-        hash: store_path
-            .as_deref()
-            .map(store_path_hash)
-            .unwrap_or_default(),
-        file_size,
-        references,
-        store_path,
-    }
-}
 
 fn visit_local(
     cache_dir: &Path,

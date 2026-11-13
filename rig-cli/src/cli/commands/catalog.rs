@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
-use crate::core::root::{is_workspace_root, resolve_root};
+use crate::core::root::{is_workspace_root, workspace_root};
 use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
 use crate::registry::local_images::{
     list_local_agents, list_local_layers, open_rig_db, remove_local_agent, remove_local_layer,
@@ -133,8 +133,7 @@ pub fn dispatch(kind: ArtifactKind, catalog: bool, pulled: bool, out: &Output) -
     let show_pulled = pulled || !catalog;
 
     let paths = Paths::from_env();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let root = resolve_root(&cwd);
+    let root = workspace_root();
     let in_workspace = is_workspace_root(&root);
 
     let mut catalog_text = String::new();

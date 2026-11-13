@@ -3,6 +3,21 @@ use std::path::{Path, PathBuf};
 use super::env::env_first;
 use super::error::RigError;
 
+/// The directory the process was started in, or `.` when the kernel will not say.
+///
+/// Every command that resolves a workspace or reads a relative path starts here.
+/// A CLI that cannot read its cwd should behave as if it were started in `.`, not
+/// panic, so the fallback belongs in one place instead of at each call site.
+pub fn cwd() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// The workspace root for a command that runs against the checkout it was started
+/// in.
+pub fn workspace_root() -> PathBuf {
+    resolve_root(&cwd())
+}
+
 pub fn is_workspace_root(dir: &Path) -> bool {
     match std::fs::read_to_string(dir.join("flake.nix")) {
         Ok(text) => crate::nix::source::flake_uses_workspace_api(&text),

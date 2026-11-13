@@ -8,7 +8,7 @@ use crate::cli::commands::inspect;
 use crate::cli::commands::new;
 use crate::cli::{completion, help};
 use crate::core::output::Output;
-use crate::core::root::resolve_root;
+use crate::core::root::{cwd, resolve_root, workspace_root};
 use crate::core::version::{format_version, BUILD_INFO};
 
 #[derive(serde::Serialize)]
@@ -65,7 +65,7 @@ pub fn run() -> i32 {
         }
         Some(Command::Workspace { cmd }) => match cmd {
             WorkspaceCmd::New { dir } => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let cwd = cwd();
                 new::run_workspace(&cwd, dir.as_deref(), &out)
             }
             WorkspaceCmd::Update {
@@ -73,7 +73,7 @@ pub fn run() -> i32 {
                 reference,
                 no_agents,
             } => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let cwd = cwd();
                 crate::cli::commands::workspace::run(
                     &cwd,
                     &crate::cli::commands::workspace::UpdateOpts {
@@ -88,8 +88,7 @@ pub fn run() -> i32 {
         Some(Command::Config { cmd }) => crate::cli::commands::config::dispatch(&cmd, &out),
         Some(Command::Secrets { cmd }) => match cmd {
             SecretsCmd::Check { agent } => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                let root = resolve_root(&cwd);
+                let root = workspace_root();
                 crate::cli::commands::secrets::run(&root, &agent, &out)
             }
         },
@@ -165,17 +164,16 @@ pub fn run() -> i32 {
             runtime.as_deref(),
         ),
         Some(Command::Inspect { reference }) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let cwd = cwd();
             let root = resolve_root(&cwd);
             inspect::run(&root, &reference, &cwd, &out)
         }
         Some(Command::Pull { reference }) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-            let root = resolve_root(&cwd);
+            let root = workspace_root();
             crate::cli::commands::pull::run(&root, &reference, &out)
         }
         Some(Command::Publish { args }) => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let cwd = cwd();
             let root = resolve_root(&cwd);
             crate::cli::commands::publish::run(&root, &cwd, &args, &out)
         }
@@ -185,21 +183,20 @@ pub fn run() -> i32 {
                 repo,
                 dry_run,
             } => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                let root = resolve_root(&cwd);
+                let root = workspace_root();
                 crate::cli::commands::repo::run(&root, &target, repo.as_deref(), dry_run, &out)
             }
         },
         Some(Command::Layer { cmd }) => match cmd {
             LayerCmd::New { name } => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let cwd = cwd();
                 new::run_artifact(&cwd, new::ArtifactKind::Layer, &name, &out)
             }
             LayerCmd::List { catalog, pulled } => {
                 catalog::dispatch(ArtifactKind::Layer, catalog, pulled, &out)
             }
             LayerCmd::Add { reference } => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let cwd = cwd();
                 crate::cli::commands::add::run(&cwd, &reference, &out)
             }
             LayerCmd::Remove {
@@ -216,7 +213,7 @@ pub fn run() -> i32 {
         },
         Some(Command::Agent { cmd }) => match cmd {
             AgentCmd::New { name } => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                let cwd = cwd();
                 new::run_artifact(&cwd, new::ArtifactKind::Agent, &name, &out)
             }
             AgentCmd::List { catalog, pulled } => {
@@ -227,8 +224,7 @@ pub fn run() -> i32 {
                 harness,
                 system,
             } => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                let root = resolve_root(&cwd);
+                let root = workspace_root();
                 crate::cli::commands::build::run(
                     &root,
                     &agent,
@@ -259,8 +255,7 @@ pub fn run() -> i32 {
         },
         Some(Command::Card { cmd }) => match cmd {
             CardCmd::Serve { port } => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                let root = resolve_root(&cwd);
+                let root = workspace_root();
                 crate::cli::commands::card::run(&root, port, &out)
             }
         },

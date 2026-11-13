@@ -9,7 +9,7 @@ use crate::core::async_rt::block_on;
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
-use crate::core::root::resolve_root;
+use crate::core::root::workspace_root;
 use crate::core::url::encode_path_segment;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::{is_local_url, resolve};
@@ -208,8 +208,7 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
     };
 
     let paths = Paths::from_env();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let root = resolve_root(&cwd);
+    let root = workspace_root();
 
     // Resolve the agent and check required secrets before creating a client,
     // so a bad `--agent` never auto-starts a runtime (TS index.ts:1083-1103).

@@ -9,6 +9,7 @@ use std::process::Command;
 
 use crate::core::error::RigError;
 use crate::nix::bin::resolve_nix;
+use crate::nix::narinfo::{narinfo_value, store_path_hash};
 use crate::nix::process::failure_detail;
 
 /// `$RIG_NIX_CACHE_DIR` → `$XDG_CACHE_HOME/rig/nix-cache` → `~/.cache/rig/nix-cache`.
@@ -100,10 +101,6 @@ pub fn file_cache_has_store_path(cache_dir: &Path, store_path: &str) -> bool {
     file_cache_has_hash(cache_dir, &hash, &mut BTreeSet::new())
 }
 
-fn store_path_hash(store_path: &str) -> String {
-    store_basename(store_path).chars().take(32).collect()
-}
-
 fn file_cache_has_hash(cache_dir: &Path, hash: &str, seen: &mut BTreeSet<String>) -> bool {
     if !seen.insert(hash.to_string()) {
         return true;
@@ -122,15 +119,6 @@ fn file_cache_has_hash(cache_dir: &Path, hash: &str, seen: &mut BTreeSet<String>
             .split_whitespace()
             .all(|reference| file_cache_has_hash(cache_dir, reference, seen)),
     }
-}
-
-/// Value of the first `prefix`-named field in a narinfo file: `"FileSize:"` →
-/// `"123"`. The prefix carries its colon, so a `URL:` read cannot match a
-/// `StorePath:` line.
-pub fn narinfo_value(text: &str, prefix: &str) -> Option<String> {
-    text.lines()
-        .find_map(|line| line.strip_prefix(prefix))
-        .map(|value| value.trim().to_string())
 }
 
 /// Copy `store_paths` into the local file cache (skips when already present).
