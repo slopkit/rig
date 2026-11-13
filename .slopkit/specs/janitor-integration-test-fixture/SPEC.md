@@ -3,120 +3,132 @@ mr_iid: 77
 ---
 # One fixture for the CLI integration tests
 
-## Problem
+## Problem statement
 
-`rig-cli/tests/common/mod.rs` is documented as the shared integration-test
-fixture: a private HOME/data/config/cache tree per spawned `rig`, analytics off,
-host env cleared. Half the suite does not use it.
+`rig-cli/tests/common/mod.rs` exists to give every spawned `rig` a private
+HOME, data, config and cache tree with analytics off. Half the suite ignores
+it.
 
-- 26 `tests/cli_*.rs` binaries (plus `scripts_syntax.rs`). 12 call
-  `common::rig`/`common::isolate`; 14 re-implement their own.
-- 16 files define a local `fn rig(...)`: `cli_add`, `cli_analytics`,
-  `cli_attach_info`, `cli_build`, `cli_card`, `cli_catalog_list`, `cli_config`,
-  `cli_inspect`, `cli_new`, `cli_publish`, `cli_pull`, `cli_remove`,
-  `cli_secrets`, `cli_session_basic`, `cli_session_create`, `cli_session_stub`.
-- 13 files define a local `fn temp_dir(tag)`.
-- The isolated env differs per file. `cli_add`, `cli_build`, `cli_card`,
-  `cli_new`, `cli_publish`, `cli_pull` clear `RIG_RUNTIME_URL` and
-  `RIG_RUNTIME_TOKEN`; `cli_catalog_list`, `cli_inspect` clear neither;
-  `cli_config` sets its own `RIG_USER_CONFIG`; `cli_analytics` builds a
-  counting-listener config and clears `COLLECTOR_*`; most set neither `HOME` nor
-  `RIG_USER_CONFIG`.
+- 26 `cli_*.rs` test binaries. 12 use the fixture. 16 declare their own
+  `fn rig(...)` and 13 their own `fn temp_dir(...)`.
+- Every local copy clears a different set of host variables. Six clear
+  `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN`. Six clear only `RIG_ROOT`,
+  `KIT_ROOT` and `AGENTFILE_ROOT`. Two set `RIG_USER_CONFIG` themselves. None
+  of the copies clears `RIG_CONFIG`, `KIT_CONFIG`,
+  `COLLECTOR_ANALYTICS_INGEST_URL` or `COLLECTOR_ANALYTICS_WRITE_KEY`.
+- Three suites that do use the fixture wrap it in a local `rig()` only to add
+  the `env_remove` calls the fixture is missing. The stricter list is written
+  twice, and the fixture's own users get the weaker one.
 
-The drift is already visible: three suites that *do* use `common` wrap it in a
-local `rig()` only to add the `env_remove` calls `common::isolate` does not make
-(`cli_attach_info`, `cli_session_basic`, `cli_session_create`). A host process
-with `RIG_RUNTIME_TOKEN` set changes what those tests exercise, and the file that
-wants the stricter list pays for it a second time.
+What that costs:
 
-## Why the current shape blocks change
+- A machine with `RIG_RUNTIME_TOKEN` exported changes what the session tests
+  exercise. They pass or fail on something other than the code under test.
+- Adding the next variable to the list means editing fourteen copies and
+  finding the ones that were skipped. A skipped copy passes on one machine and
+  fails on another, and review cannot see it: each copy is fifteen lines of
+  fluent builder that looks like its neighbours.
+- The copies never set `HOME`, so a suite whose `rig` touches user state
+  outside the `RIG_*` directories writes into the developer's real home.
 
-The list of variables that must not leak into a `rig` process is one piece of
-knowledge with fourteen owners. Adding a variable means editing every copy and
-finding the ones that were missed: `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN`
-reached some copies and not others. Changing the analytics kill switch, or
-moving `RIG_USER_CONFIG`, has the same cost. A test that fails on one machine and
-passes on another is what a skipped copy costs, and review cannot see it: each
-copy is 20 lines of fluent builder.
+## Solution
 
-## Target structure
+Every integration test asks one shared fixture for its `rig` command. The
+fixture owns the temp tree and the complete list of host variables a spawned
+`rig` must not inherit, so that list is written once. A suite that needs a
+different environment or a config file of its own asks for the helper that
+changes exactly that, and the diff shows it.
 
-`tests/common/mod.rs` is the only place a test spawns `rig`.
+## Delivery shape
 
-- `common::isolate(cmd, base)` clears the full list, including
-  `RIG_RUNTIME_URL`, `RIG_RUNTIME_TOKEN`, `RIG_CONFIG`, `KIT_CONFIG`,
-  `COLLECTOR_ANALYTICS_INGEST_URL`, `COLLECTOR_ANALYTICS_WRITE_KEY`, and keeps
-  pointing `RIG_USER_CONFIG` at an analytics-off file it writes itself.
-- `common::rig(tag) -> Command` keeps its signature: unique tree, isolated env.
-- `common::rig_at(base: &Path) -> Command` is new, for tests that need the
-  directory (a `flake.nix`, a cwd to assert on).
-- `common::rig_with_user_config(base, body) -> Command` is new, for the two
-  suites whose subject is the user config (`cli_analytics`, `cli_config`): it
-  writes `body` to the tree's user config and points `RIG_USER_CONFIG` at it.
-- `common::temp_dir(tag)` keeps its counter-based uniqueness; no test file
-  defines its own.
-- No `fn temp_dir(...)` and no isolation copy of `fn rig(...)` survives in
-  `tests/cli_*.rs`. Two suites build their own env on purpose because that env
-  is their subject: `cli_nuke` (it asserts on the paths it deletes) and
-  `cli_session_stub` (it plants `RIG_RUNTIME_TOKEN` and `RIG_ROOT` to reach a
-  stub). Both start from `common::temp_dir` and `common`'s clear list. Any other
-  suite sets one variable on the `Command` that `common` returns.
+- Size: small
+- Shape: single-task, one `kit::task` MR
+- Rationale: one mechanical sweep across the test binaries with a single proof
+  (`cargo test` on `rig-cli`). No CLI behaviour changes and no new tests, so a
+  task per suite would cost more agent loops than the sweep it removes.
 
-## Migration order
+## User stories
 
-1. Extend `common::isolate`'s clear list and add `rig_at` and
-   `rig_with_user_config`. This is the one commit that changes what every
-   `common` test spawns; run the suite and record which tests move.
-2. Drop the local `rig()` wrappers that only add `env_remove` calls
-   (`cli_attach_info`, `cli_session_basic`, `cli_session_create`): with step 1
-   they become unnecessary.
-3. Move the six suites that already clear the same list, one commit each:
-   `cli_add`, `cli_build`, `cli_card`, `cli_new`, `cli_publish`, `cli_pull`.
-   Their local helpers differ from `common` only in not setting `HOME`. Read the
-   assertions first: `cli_publish` and `cli_pull` assert on store paths and card
-   bytes, not on `$HOME`.
-4. Move the four that clear the smallest list: `cli_catalog_list`,
-   `cli_inspect`, `cli_remove`, `cli_secrets`.
-5. Move `cli_config` and `cli_analytics` onto `rig_with_user_config` last, since
-   their subject is the config they write.
-6. Delete `fn temp_dir` from every file as it moves; `cli_nuke` keeps its
-   hand-built env but takes `common::temp_dir`.
+1. As a test author, I want one place that decides what a spawned `rig`
+   inherits, so adding a variable is one edit instead of a search through
+   fourteen copies.
+2. As the person running the suite, I want identical isolation for every test,
+   so an exported token or collector URL in my shell cannot change what a test
+   exercises.
+3. As a reviewer, I want a migrated suite to read "take the fixture command,
+   set the one variable under test", so a suite that skipped the fixture is
+   visible in the diff.
 
-## Risks
+## Implementation decisions
 
-- Setting `HOME` for a suite that never had it can move a path a test asserts
-  on: `cli_nuke` prints the paths it removes, and anything touching keyring or
-  `~/.local/share` sees a different directory. Steps 3 and 4 keep each move
-  reviewable against the assertions in that one file.
-- `common::isolate` writes `user-config.toml` with analytics disabled. A suite
-  that reads the user config must use `rig_with_user_config`, not `rig`.
-- `cargo_bin("rig")` stays the only spawn path; the fixture must not change
-  which binary runs.
+- **One clear list.** The fixture's isolation helper removes the variables
+  that change where state lands or which endpoint a test reaches:
+  `RIG_DATA_DIR`/`KIT_DATA_DIR` and the config and cache equivalents are
+  overwritten, while `RIG_CONFIG`, `KIT_CONFIG`, `RIG_USER_CONFIG`,
+  `KIT_USER_CONFIG`, `RIG_ROOT`, `KIT_ROOT`, `AGENTFILE_ROOT`,
+  `RIG_RUNTIME_URL`, `RIG_RUNTIME_TOKEN`, `RIG_RUNTIME_INSECURE_TLS`,
+  `RIG_VERSION`, `COLLECTOR_ANALYTICS_INGEST_URL` and
+  `COLLECTOR_ANALYTICS_WRITE_KEY` are removed. `HOME` is set. Nothing else is
+  cleared: a variable the CLI does not read is not the fixture's business.
+- **Analytics off by default.** Isolation writes a user config with analytics
+  disabled inside the tree it owns and points `RIG_USER_CONFIG` at it. That
+  stays the default, because a test that spawns `rig` must not reach the
+  collector.
+- **The fixture can return the tree.** Two kinds of suite need more than a
+  command: one plants a `flake.nix` or a `config.toml`, the other asserts on
+  paths. One helper gives a `rig` command for a tree it created, another takes
+  a tree the test already has and returns an isolated command for it.
+- **Config-writing suites get their own helper.** A helper takes the tree and
+  an optional user-config body. A body is written and pointed at. No body means
+  the path exists in the tree but the file is absent, which one suite needs to
+  assert the default when no user config is present. Suites whose subject is
+  the config file pick this helper instead of hand-building a `Command`.
+- **Two suites keep a hand-built environment on purpose.** The nuke suite
+  asserts on the paths it deletes, and the session-stub suite plants a token
+  and a root to reach its stub. Both take the temp tree and the base isolation
+  from the fixture, then set the variables they assert on. Every other suite
+  sets at most one variable on the command the fixture returns.
+- **Uniqueness comes from one counter.** A per-process counter plus the pid,
+  not the pid alone, so two tests that share a tag in one binary cannot land in
+  the same directory.
+- **The spawn path does not change.** `assert_cmd`'s `cargo_bin("rig")` stays
+  the only way a test starts the binary.
 
-## Non-goals
+## Testing decisions
 
-- No new tests, no new coverage, no assertion changes. A test that fails after a
-  move is a fixture decision to revisit, not a bug to fix here.
-- No behaviour change in the `rig` CLI. The environment a test process sees is
-  the only thing that changes, and only where it was inconsistent before.
-- Not touching `rig-cli/tests/e2e` or `scripts/test-rig-vms.sh`.
+- No new tests and no new assertions. The suite itself is the proof, because
+  each migrated test still asserts what it asserted before.
+- The whole `rig-cli` suite runs green before the sweep and after it. A test
+  whose result changes is a fixture decision to revisit, named in the merge
+  request that changes it, not quietly loosened.
+- The isolation is also checked from the outside: run the suite once with
+  `RIG_RUNTIME_URL`, `RIG_RUNTIME_TOKEN`, `COLLECTOR_ANALYTICS_INGEST_URL` and
+  `COLLECTOR_ANALYTICS_WRITE_KEY` exported in the shell. A test that only
+  passed because the variable was absent fails there.
+- The fixture needs no test of its own: a broken clear list shows up as a suite
+  that reaches a real runtime or a real collector.
 
-## Acceptance criteria
+## Out of scope
 
-- `grep -l "fn temp_dir(" rig-cli/tests/*.rs` matches nothing outside
-  `tests/common/mod.rs`, and the same holds for `fn rig(` apart from the two
-  deliberate env builders named above.
-- The list of variables a spawned `rig` must not inherit is written once, in
-  `common::isolate`.
-- Every existing test keeps its assertions and passes, except any whose
-  isolation changed, which is called out in the commit that changes it.
-- `cargo test --manifest-path rig-cli/Cargo.toml` passes.
+- Any change in how the CLI behaves. Only the environment a test process sees
+  changes, and only where it was already inconsistent.
+- New coverage, new assertions, or a new test for the fixture.
+- The end-to-end harness that boots VMs and runs the built binary
+  ([`tests/e2e`](../../../tests/e2e) and
+  [`scripts/test-rig-vms.sh`](../../../scripts/test-rig-vms.sh)), and the
+  `runtime-rs` test suite.
+- A deny-list lint or CI grep that forbids local helpers. It cannot see a copy
+  that clears a different subset, which is the failure being removed here.
 
-## Proof
+## Further notes
 
-- `cargo test --manifest-path rig-cli/Cargo.toml` before and after each step,
-  with the tests that move in step 1 named in the merge request.
-- A `git diff --stat` that shows only deletions in `tests/cli_*.rs` plus the
-  additions in `tests/common/mod.rs`.
-- `grep -c "env_remove" rig-cli/tests/common/mod.rs` grows by the variables the
-  local copies were clearing.
+- Order matters in one place: widening the shared clear list changes what
+  every suite that already uses the fixture spawns, before any suite moves.
+  That change goes first, on its own, so a test that moves after it has one
+  candidate cause. The rest of the order is the plan's to choose.
+- The three wrapper suites exist because the fixture was weaker than they
+  needed. Once the list is complete the wrappers are pure noise, so they go
+  early and cheaply.
+- Risk worth naming before the sweep starts: setting `HOME` for a suite that
+  never had it can move a path a test prints or asserts on, and the nuke suite
+  prints the paths it deletes.
