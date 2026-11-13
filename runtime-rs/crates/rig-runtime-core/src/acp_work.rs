@@ -31,6 +31,26 @@ pub struct AcpWorkResult {
     pub streamed_updates: bool,
 }
 
+impl AcpWorkResult {
+    /// A turn that did not complete: `stop_reason` `error`, exit `code` 1, plus
+    /// what the harness said and the updates collected so far.
+    ///
+    /// The pair is one contract with two readers: `stop_reason` `error` is what
+    /// `complete_session_turn` records as a failed turn (and what marks the
+    /// analytics turn failed), while `code` is what `fill_empty_error_output`
+    /// names when the harness printed nothing and what the turn log reports. They
+    /// are written once here instead of at each failure in `prompt`.
+    fn failed(output: impl Into<String>, updates: Vec<Value>, streamed_updates: bool) -> Self {
+        Self {
+            code: 1,
+            stop_reason: "error".into(),
+            output: output.into(),
+            updates,
+            streamed_updates,
+        }
+    }
+}
+
 pub fn select_permission_option(options: &[Value]) -> Option<Value> {
     let find = |kind: &str| {
         options
@@ -191,13 +211,7 @@ impl AcpWorkClient {
                         }
                         self.write_line(&json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session_id}})).await;
                         let updates = self.take_updates();
-                        return AcpWorkResult {
-                            code: 1,
-                            stop_reason: "error".into(),
-                            output: "acp work timeout".into(),
-                            updates,
-                            streamed_updates: streamed,
-                        };
+                        return AcpWorkResult::failed("acp work timeout", updates, streamed);
                     }
                 }
             }
@@ -212,34 +226,19 @@ impl AcpWorkClient {
             .clear();
 
         let Some(response) = response else {
-            return AcpWorkResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: "ACP peer closed".into(),
-                updates,
-                streamed_updates: streamed,
-            };
+            return AcpWorkResult::failed("ACP peer closed", updates, streamed);
         };
         if response.get("error").is_some() {
-            return AcpWorkResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: response["error"]["message"]
+            return AcpWorkResult::failed(
+                response["error"]["message"]
                     .as_str()
-                    .unwrap_or("ACP prompt failed")
-                    .to_string(),
+                    .unwrap_or("ACP prompt failed"),
                 updates,
-                streamed_updates: streamed,
-            };
+                streamed,
+            );
         }
         if response["result"]["stopReason"].as_str() != Some("end_turn") {
-            return AcpWorkResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: String::new(),
-                updates,
-                streamed_updates: streamed,
-            };
+            return AcpWorkResult::failed(String::new(), updates, streamed);
         }
         AcpWorkResult {
             code: 0,

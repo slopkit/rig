@@ -30,6 +30,7 @@ use crate::nix::build::{build_out_path, flake_installable};
 use crate::nix::cache::{copy_to_cache, default_cache_dir};
 use crate::nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
 use crate::nix::narinfo::{parse_narinfo, store_path_hash, NarinfoEntry};
+use crate::nix::prefetch;
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
     upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
@@ -612,29 +613,6 @@ pub struct LayerFlakeArchive {
     pub file_name: String,
 }
 
-/// SRI lock from flake prefetch (`hash`) or path-info (array/CppNix map).
-pub fn lock_hash_from_nix_json(value: &serde_json::Value) -> Option<String> {
-    match value {
-        serde_json::Value::Array(items) => lock_hash_from_nix_json(items.first()?),
-        serde_json::Value::Object(map) => {
-            for key in ["hash", "narHash"] {
-                if let Some(found) = map.get(key).and_then(serde_json::Value::as_str) {
-                    if found.starts_with("sha256-") {
-                        return Some(found.to_string());
-                    }
-                }
-            }
-            for nested in map.values() {
-                if let Some(found) = lock_hash_from_nix_json(nested) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
 fn safe_layer_rel(path: &str) -> Result<String, RigError> {
     if path.is_empty()
         || Path::new(path).is_absolute()
@@ -820,24 +798,12 @@ pub fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeAr
             .map_err(|e| RigError::new(format!("cannot read archive: {e}")))?;
         let nix = resolve_nix()?;
         let source = std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
-        let prefetch = run_nix_json(
-            &[
-                nix.to_string_lossy().into_owned(),
-                "--extra-experimental-features".to_string(),
-                "nix-command".to_string(),
-                "--extra-experimental-features".to_string(),
-                "flakes".to_string(),
-                "flake".to_string(),
-                "prefetch".to_string(),
-                "--json".to_string(),
-                format!("path:{}", source.display()),
-            ],
-            &format!("could not lock layer '{name}'"),
-        )
-        .ok()
-        .and_then(|stdout| serde_json::from_slice::<serde_json::Value>(&stdout).ok())
-        .and_then(|value| lock_hash_from_nix_json(&value));
-        let nar_hash = match prefetch {
+        let argv = prefetch::argv(&nix, &format!("path:{}", source.display()));
+        let prefetched = run_nix_json(&argv, &format!("could not lock layer '{name}'"))
+            .ok()
+            .and_then(|stdout| prefetch::parse(&stdout).ok())
+            .and_then(|value| value.hash());
+        let nar_hash = match prefetched {
             Some(hash) => hash,
             None => {
                 let hashed = Command::new(&nix)
@@ -923,24 +889,10 @@ fn prefetch_locked_layer_input(root: &Path, name: &str) -> Option<PathBuf> {
     }
     let url = locked_input_url(locked)?;
     let nix = resolve_nix().ok()?;
-    let stdout = run_nix_json(
-        &[
-            nix.to_string_lossy().into_owned(),
-            "--extra-experimental-features".to_string(),
-            "nix-command".to_string(),
-            "--extra-experimental-features".to_string(),
-            "flakes".to_string(),
-            "flake".to_string(),
-            "prefetch".to_string(),
-            "--json".to_string(),
-            url,
-        ],
-        "nix flake prefetch failed",
-    )
-    .ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&stdout).ok()?;
-    let store_path = value.get("storePath").and_then(serde_json::Value::as_str)?;
-    let candidate = PathBuf::from(store_path);
+    let argv = prefetch::argv(&nix, &url);
+    let stdout = run_nix_json(&argv, "nix flake prefetch failed").ok()?;
+    let parsed = prefetch::parse(&stdout).ok()?;
+    let candidate = PathBuf::from(parsed.store_path?);
     candidate.join("flake.nix").exists().then_some(candidate)
 }
 
@@ -2658,16 +2610,6 @@ mod tests {
                 .message,
             "'dup' is both a layer and an agent; use layers/dup or agents/dup"
         );
-    }
-
-    #[test]
-    fn lock_hash_finds_nested_hash() {
-        let value = serde_json::json!({"a": [{"narHash": "sha256-abc"}]});
-        assert_eq!(
-            lock_hash_from_nix_json(&value).as_deref(),
-            Some("sha256-abc")
-        );
-        assert_eq!(lock_hash_from_nix_json(&serde_json::json!(1)), None);
     }
 
     #[test]

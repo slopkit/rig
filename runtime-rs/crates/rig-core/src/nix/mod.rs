@@ -8,5 +8,6 @@ pub mod build;
 pub mod cache;
 pub mod eval;
 pub mod narinfo;
+pub mod prefetch;
 pub mod process;
 pub mod source;

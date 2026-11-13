@@ -23,6 +23,7 @@ use crate::core::paths::Paths;
 use crate::core::time::now_rfc3339_secs;
 use crate::nix::bin::resolve_nix;
 use crate::nix::cache::copy_from_cache;
+use crate::nix::prefetch;
 use crate::nix::process::failure_detail;
 use crate::registry::catalog::fetch_public_text;
 use crate::registry::local_images::realized_store_path;
@@ -337,53 +338,35 @@ fn layer_flake_path() -> &'static Regex {
     })
 }
 
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-struct PrefetchOutput {
-    store_path: Option<String>,
-    hash: Option<String>,
-    nar_hash: Option<String>,
-}
-
 /// `nix flake prefetch` a layer archive, checking the card's `narHash`.
 pub fn prefetch_layer_flake(flake: &CardFlake) -> Result<String, RigError> {
     validate_card_flake_url(&flake.url)?;
     let nix = resolve_nix()?;
-    let argv = vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command".to_string(),
-        "--extra-experimental-features".to_string(),
-        "flakes".to_string(),
-        "flake".to_string(),
-        "prefetch".to_string(),
-        "--json".to_string(),
-        flake.url.clone(),
-    ];
+    let argv = prefetch::argv(&nix, &flake.url);
     let stdout = run_nix(
         &argv,
         &format!("could not prefetch layer flake {}", flake.url),
     )?;
-    let parsed: PrefetchOutput = serde_json::from_slice(&stdout).map_err(|e| {
+    let parsed = prefetch::parse(&stdout).map_err(|e| {
         RigError::new(format!(
             "could not prefetch layer flake {}: invalid JSON: {e}",
             flake.url
         ))
     })?;
-    let Some(store_path) = parsed.store_path else {
+    let Some(store_path) = parsed.store_path.as_deref() else {
         return Err(RigError::new(format!(
             "could not prefetch layer flake {}: no store path",
             flake.url
         )));
     };
-    let actual = parsed.hash.or(parsed.nar_hash).unwrap_or_default();
-    if actual != flake.nar_hash {
+    let actual = parsed.lock_hash().unwrap_or_default();
+    if actual != flake.nar_hash.as_str() {
         return Err(RigError::new(format!(
             "layer flake {} does not match the card lock ({} != {})",
             flake.url, actual, flake.nar_hash
         )));
     }
-    Ok(store_path)
+    Ok(store_path.to_string())
 }
 
 /// Realize a pulled image's store paths into `dest_store`, skipping present paths.
