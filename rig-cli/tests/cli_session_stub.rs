@@ -4,10 +4,8 @@
 //! compiled `rig` binary at it with `--runtime`, and checks the human output.
 //! The stub mirrors the runtime session API shapes (see `runtime/src`).
 
-use std::path::Path;
 use std::time::Duration;
 
-use assert_cmd::Command;
 use axum::extract::{Path as AxumPath, Request};
 use axum::http::{header, StatusCode};
 use axum::middleware::{self, Next};
@@ -15,6 +13,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+
+mod common;
 
 const TOKEN: &str = "stub-secret";
 
@@ -117,49 +117,16 @@ fn start_stub() -> (
     (format!("http://{addr}"), runtime, shutdown)
 }
 
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("rig-stub-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn rig(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("rig").expect("rig binary");
-    cmd.env("RIG_RUNTIME_TOKEN", TOKEN)
-        .env("RIG_ROOT", dir)
-        .env("RIG_DATA_DIR", dir)
-        .env("RIG_CONFIG_DIR", dir)
-        .env("RIG_CACHE_DIR", dir)
-        .env_remove("KIT_RUNTIME_URL")
-        .env_remove("KIT_RUNTIME_TOKEN")
-        .env_remove("RIG_RUNTIME_URL")
-        .env_remove("RIG_RUNTIME_INSECURE_TLS");
-    cmd
-}
-
 #[test]
 fn session_commands_round_trip_against_a_stub_runtime() {
     let (url, runtime, shutdown) = start_stub();
-    let dir = TempDir::new("session");
+    let dir = common::temp_dir("stub-session");
     std::thread::sleep(Duration::from_millis(50));
 
     // `session list` prints the row.
-    let list = rig(dir.path())
+    let list = common::rig_in(&dir)
+        .env("RIG_RUNTIME_TOKEN", TOKEN)
+        .env("RIG_ROOT", &dir)
         .args(["session", "list", "--runtime", &url])
         .assert()
         .success();
@@ -170,7 +137,9 @@ fn session_commands_round_trip_against_a_stub_runtime() {
     );
 
     // `session get one` falls back to by-name and prints the session JSON.
-    let get = rig(dir.path())
+    let get = common::rig_in(&dir)
+        .env("RIG_RUNTIME_TOKEN", TOKEN)
+        .env("RIG_ROOT", &dir)
         .args(["session", "get", "one", "--runtime", &url])
         .assert()
         .success();
@@ -180,7 +149,9 @@ fn session_commands_round_trip_against_a_stub_runtime() {
     assert_eq!(value["id"], "s1");
 
     // `session create` prints the 5-line summary with the login link.
-    let create = rig(dir.path())
+    let create = common::rig_in(&dir)
+        .env("RIG_RUNTIME_TOKEN", TOKEN)
+        .env("RIG_ROOT", &dir)
         .args([
             "session",
             "create",

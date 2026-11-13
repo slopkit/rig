@@ -1,28 +1,6 @@
-use assert_cmd::Command;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rig-secrets-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// A `rig` invocation hermetic to the temp dir: its own config/data, no
-/// inherited `RIG_ROOT`, and a cwd inside the temp dir.
-fn rig(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("rig").unwrap();
-    cmd.env("RIG_CONFIG_DIR", dir.join("config"))
-        .env("RIG_DATA_DIR", dir.join("data"))
-        .env("RIG_CACHE_DIR", dir.join("cache"))
-        .env_remove("RIG_ROOT")
-        .env_remove("KIT_ROOT")
-        .env_remove("AGENTFILE_ROOT")
-        .env_remove("RIG_RUNTIME_URL")
-        .env_remove("RIG_RUNTIME_TOKEN")
-        .current_dir(dir);
-    cmd
-}
+mod common;
 
 const AGENT_JSON: &str = r#"{
   "name": "demo",
@@ -49,7 +27,7 @@ const AGENT_JSON: &str = r#"{
 /// Write a workspace skeleton (`agents/` + `layers/` make `is_kit_root` true),
 /// an agent manifest, a `.env`, and a fake `nix` that returns `AGENT_JSON`.
 fn workspace(tag: &str) -> (PathBuf, PathBuf) {
-    let dir = temp_dir(tag);
+    let dir = common::temp_dir(&format!("secrets-{tag}"));
     std::fs::create_dir_all(dir.join("agents/demo")).unwrap();
     std::fs::create_dir_all(dir.join("layers")).unwrap();
     std::fs::write(
@@ -100,7 +78,7 @@ DEMO_GITLAB = { description = "gitlab", required = true }
 #[test]
 fn check_prints_found_and_missing_with_required_suffix() {
     let (dir, nix) = workspace("rows");
-    let assert = rig(&dir)
+    let assert = common::rig_in(&dir)
         .env("NIX", &nix)
         .args(["secrets", "check", "demo"])
         .assert()
@@ -130,7 +108,7 @@ fn check_unknown_agent_errors() {
         std::fs::set_permissions(&nix, perms).unwrap();
     }
 
-    let assert = rig(&dir)
+    let assert = common::rig_in(&dir)
         .env("NIX", &nix)
         .args(["secrets", "check", "ghost"])
         .assert()
@@ -146,8 +124,8 @@ fn check_unknown_agent_errors() {
 
 #[test]
 fn check_requires_a_workspace() {
-    let dir = temp_dir("nokit");
-    let assert = rig(&dir)
+    let dir = common::temp_dir("secrets-nokit");
+    let assert = common::rig_in(&dir)
         .args(["secrets", "check", "demo"])
         .assert()
         .failure()

@@ -1,27 +1,7 @@
-use assert_cmd::Command;
 use rusqlite::{params, Connection};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rig-remove-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-fn rig(dir: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("rig").unwrap();
-    cmd.env("RIG_CONFIG_DIR", dir.join("config"))
-        .env("RIG_DATA_DIR", dir.join("data"))
-        .env("RIG_CACHE_DIR", dir.join("cache"))
-        .env_remove("RIG_ROOT")
-        .env_remove("KIT_ROOT")
-        .env_remove("AGENTFILE_ROOT")
-        .env_remove("RIG_RUNTIME_URL")
-        .env_remove("RIG_RUNTIME_TOKEN")
-        .current_dir(dir);
-    cmd
-}
+mod common;
 
 fn insert_pulled_agent(dir: &Path, name: &str, tag: &str) {
     let data = dir.join("data");
@@ -66,9 +46,9 @@ fn image_count(dir: &Path) -> i64 {
 
 #[test]
 fn remove_force_deletes_and_reports() {
-    let dir = temp_dir("force");
+    let dir = common::temp_dir("remove-force");
     insert_pulled_agent(&dir, "deepwriter", "latest");
-    let assert = rig(&dir)
+    let assert = common::rig_in(&dir)
         .args([
             "agent",
             "remove",
@@ -91,9 +71,9 @@ fn remove_force_deletes_and_reports() {
 
 #[test]
 fn remove_without_force_requires_the_runtime() {
-    let dir = temp_dir("no-force");
+    let dir = common::temp_dir("remove-no-force");
     insert_pulled_agent(&dir, "deepwriter", "latest");
-    let assert = rig(&dir)
+    let assert = common::rig_in(&dir)
         .args([
             "agent",
             "remove",

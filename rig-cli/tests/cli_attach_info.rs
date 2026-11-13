@@ -1,17 +1,8 @@
-use assert_cmd::Command;
-
 mod common;
-
-fn rig() -> Command {
-    let mut cmd = common::rig("attach-info");
-    cmd.env_remove("RIG_RUNTIME_URL")
-        .env_remove("RIG_RUNTIME_TOKEN");
-    cmd
-}
 
 #[test]
 fn attach_unreachable_exits_one_not_a_stub() {
-    let assert = rig()
+    let assert = common::rig("attach-info")
         .args(["attach", "x", "--runtime", "https://127.0.0.1:1"])
         .assert()
         .failure()
@@ -22,7 +13,7 @@ fn attach_unreachable_exits_one_not_a_stub() {
 
 #[test]
 fn shell_unreachable_exits_one_not_a_stub() {
-    let assert = rig()
+    let assert = common::rig("attach-info-shell")
         .args(["shell", "x", "--runtime", "https://127.0.0.1:1"])
         .assert()
         .failure()

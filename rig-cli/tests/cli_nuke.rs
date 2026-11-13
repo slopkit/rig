@@ -2,12 +2,7 @@ use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rig-nuke-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+mod common;
 
 fn touch(path: &Path) {
     if let Some(parent) = path.parent() {
@@ -19,7 +14,7 @@ fn touch(path: &Path) {
 /// Disable analytics so the post-command install-id write cannot recreate a
 /// removed data dir.
 fn user_config(base: &Path) -> PathBuf {
-    let path = base.join("user-config.toml");
+    let path = base.join("nuke-user-config.toml");
     std::fs::write(&path, "[analytics]\nenabled = false\n").unwrap();
     path
 }
@@ -27,7 +22,7 @@ fn user_config(base: &Path) -> PathBuf {
 /// Analytics enabled with an unreachable collector: if `nuke` is correctly
 /// skipped, no install id is written back into the removed data dir.
 fn user_config_enabled(base: &Path) -> PathBuf {
-    let path = base.join("user-config-enabled.toml");
+    let path = base.join("nuke-user-config-enabled.toml");
     std::fs::write(
         &path,
         "[analytics]\nenabled = true\ningest_url = \"http://127.0.0.1:1\"\nwrite_key = \"test-key\"\n",
@@ -38,8 +33,7 @@ fn user_config_enabled(base: &Path) -> PathBuf {
 
 #[test]
 fn confirm_removes_isolated_rig_paths_and_prints_each() {
-    let base = temp_dir("confirm");
-    let home = base.join("home");
+    let base = common::temp_dir("nuke-confirm");
 
     let data = base.join("data");
     let config = base.join("config");
@@ -70,10 +64,12 @@ fn confirm_removes_isolated_rig_paths_and_prints_each() {
 
     let cfg = user_config(&base);
 
-    let output = Command::cargo_bin("rig")
-        .unwrap()
+    // `rig nuke` asserts on the paths it deletes, so the test names every one:
+    // the fixture supplies the tree, `HOME` and the clears, not these values.
+    let mut cmd = Command::cargo_bin("rig").unwrap();
+    common::isolate(&mut cmd, &base);
+    let output = cmd
         .args(["nuke", "--confirm"])
-        .env("HOME", &home)
         .env("RIG_DATA_DIR", &data)
         .env("RIG_CONFIG_DIR", &config)
         .env("XDG_CACHE_HOME", &xdg_cache)
@@ -84,9 +80,6 @@ fn confirm_removes_isolated_rig_paths_and_prints_each() {
         .env("RIG_CACHE_DIR", &rig_cache)
         .env("NP_LOCATION", &np)
         .env("RIG_USER_CONFIG", &cfg)
-        .env_remove("KIT_DATA_DIR")
-        .env_remove("KIT_CONFIG_DIR")
-        .env_remove("KIT_CACHE_DIR")
         .output()
         .unwrap();
 
@@ -124,7 +117,7 @@ fn confirm_removes_isolated_rig_paths_and_prints_each() {
 
 #[test]
 fn confirm_with_analytics_enabled_leaves_the_data_dir_absent() {
-    let base = temp_dir("analytics-enabled");
+    let base = common::temp_dir("nuke-analytics-enabled");
     let home = base.join("home");
     let data = base.join("data");
     let config = base.join("config");
@@ -134,10 +127,10 @@ fn confirm_with_analytics_enabled_leaves_the_data_dir_absent() {
     }
     let cfg = user_config_enabled(&base);
 
-    let output = Command::cargo_bin("rig")
-        .unwrap()
+    let mut cmd = Command::cargo_bin("rig").unwrap();
+    common::isolate(&mut cmd, &base);
+    let output = cmd
         .args(["nuke", "--confirm"])
-        .env("HOME", &home)
         .env("RIG_DATA_DIR", &data)
         .env("RIG_CONFIG_DIR", &config)
         .env("RIG_CACHE_DIR", &rig_cache)
@@ -148,9 +141,6 @@ fn confirm_with_analytics_enabled_leaves_the_data_dir_absent() {
         .env("NP_LOCATION", base.join("np"))
         .env("XDG_CACHE_HOME", base.join("xdg-cache"))
         .env("RIG_USER_CONFIG", &cfg)
-        .env_remove("KIT_DATA_DIR")
-        .env_remove("KIT_CONFIG_DIR")
-        .env_remove("KIT_CACHE_DIR")
         .output()
         .unwrap();
 
@@ -173,13 +163,14 @@ fn confirm_with_analytics_enabled_leaves_the_data_dir_absent() {
 
 #[test]
 fn without_confirm_errors_and_removes_nothing() {
-    let base = temp_dir("no-confirm");
+    let base = common::temp_dir("nuke-no-confirm");
     let data = base.join("data");
     std::fs::create_dir_all(&data).unwrap();
     let cfg = user_config(&base);
 
-    let output = Command::cargo_bin("rig")
-        .unwrap()
+    let mut cmd = Command::cargo_bin("rig").unwrap();
+    common::isolate(&mut cmd, &base);
+    let output = cmd
         .args(["nuke"])
         .env("RIG_DATA_DIR", &data)
         .env("RIG_USER_CONFIG", &cfg)
@@ -200,15 +191,15 @@ fn without_confirm_errors_and_removes_nothing() {
 
 #[test]
 fn refuses_system_paths() {
-    let base = temp_dir("system");
+    let base = common::temp_dir("nuke-system");
     let home = base.join("home");
     std::fs::create_dir_all(&home).unwrap();
     let cfg = user_config(&base);
 
-    let output = Command::cargo_bin("rig")
-        .unwrap()
+    let mut cmd = Command::cargo_bin("rig").unwrap();
+    common::isolate(&mut cmd, &base);
+    let output = cmd
         .args(["nuke", "--confirm"])
-        .env("HOME", &home)
         .env("RIG_DATA_DIR", "/nix")
         .env("RIG_CONFIG_DIR", "/usr")
         .env("RIG_CACHE_DIR", "/etc")
