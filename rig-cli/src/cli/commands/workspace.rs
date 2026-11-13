@@ -12,6 +12,7 @@ use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::root::resolve_root;
 use crate::nix::bin::resolve_nix;
+use crate::nix::process::failure_detail;
 
 /// Options for `rig workspace update`.
 pub struct UpdateOpts<'a> {
@@ -63,16 +64,10 @@ fn update(cwd: &Path, opts: &UpdateOpts, out: &Output) -> Result<(), RigError> {
             .output()
             .map_err(|e| RigError::new(format!("cannot run nix: {e}")))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stdout = String::from_utf8_lossy(&output.stdout);
             return Err(RigError::new(format!(
                 "nix flake update failed for '{}': {}",
                 flake.display(),
-                [stderr.trim(), stdout.trim()]
-                    .iter()
-                    .find(|part| !part.is_empty())
-                    .copied()
-                    .unwrap_or("(no output)")
+                failure_detail(&output)
             )));
         }
     }

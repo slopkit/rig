@@ -53,6 +53,12 @@ mod tests {
     }
 
     #[test]
+    fn stdout_alone_is_kept() {
+        let output = failed(1, "path '/nix/store/x' is not valid\n", "");
+        assert_eq!(failure_detail(&output), "path '/nix/store/x' is not valid");
+    }
+
+    #[test]
     fn a_silent_failure_names_the_exit_code() {
         assert_eq!(failure_detail(&failed(2, " \n", "")), "exit 2");
     }

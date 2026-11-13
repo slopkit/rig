@@ -138,6 +138,9 @@ async fn redeem_login_ticket(
         return next.run(request).await;
     };
     if state.tokens.redeem(&ticket).is_none() {
+        // Deliberately `"missing"`, not this request's token state: a browser
+        // holding a valid cookie must not get the settings panel on an expired
+        // login link. Do not route this page through `error_page`.
         return (
             StatusCode::UNAUTHORIZED,
             Html(render_error_page(
@@ -375,7 +378,8 @@ async fn create_from_form(
     let form = form_params(&body);
     let agent = form_value(&form, "agent");
     let prompt = form_value(&form, "prompt");
-    let name = Some(form_value(&form, "name")).filter(|name| !name.is_empty());
+    let name = form_value(&form, "name");
+    let name = (!name.is_empty()).then_some(name);
     let env = match parse_env_block(form.get("env").map(String::as_str).unwrap_or("")) {
         Ok(env) => env,
         Err(message) => {
