@@ -353,20 +353,20 @@ pub fn prefetch_layer_flake(flake: &CardFlake) -> Result<String, RigError> {
             flake.url
         ))
     })?;
-    let Some(store_path) = parsed.store_path else {
+    let Some(store_path) = parsed.store_path.as_deref() else {
         return Err(RigError::new(format!(
             "could not prefetch layer flake {}: no store path",
             flake.url
         )));
     };
-    let actual = parsed.hash.or(parsed.nar_hash).unwrap_or_default();
-    if actual != flake.nar_hash {
+    let actual = parsed.lock_hash().unwrap_or_default();
+    if actual != flake.nar_hash.as_str() {
         return Err(RigError::new(format!(
             "layer flake {} does not match the card lock ({} != {})",
             flake.url, actual, flake.nar_hash
         )));
     }
-    Ok(store_path)
+    Ok(store_path.to_string())
 }
 
 /// Realize a pulled image's store paths into `dest_store`, skipping present paths.

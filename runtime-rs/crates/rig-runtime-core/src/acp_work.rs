@@ -32,12 +32,14 @@ pub struct AcpWorkResult {
 }
 
 impl AcpWorkResult {
-    /// A turn that did not complete: `code` 1 with `stop_reason` `error`, carrying
+    /// A turn that did not complete: `stop_reason` `error`, exit `code` 1, plus
     /// what the harness said and the updates collected so far.
     ///
-    /// That pair of constants is the contract which decides whether the turn is
-    /// recorded at completion, so it is written once here instead of at each
-    /// failure in `prompt`.
+    /// The pair is one contract with two readers: `stop_reason` `error` is what
+    /// `complete_session_turn` records as a failed turn (and what marks the
+    /// analytics turn failed), while `code` is what `fill_empty_error_output`
+    /// names when the harness printed nothing and what the turn log reports. They
+    /// are written once here instead of at each failure in `prompt`.
     fn failed(output: impl Into<String>, updates: Vec<Value>, streamed_updates: bool) -> Self {
         Self {
             code: 1,

@@ -3,8 +3,9 @@
 //! Three call sites asked Nix to resolve a flake ref into a store path — a layer
 //! archive from a card, a locked input while publishing, and a local layer
 //! directory — and each spelled the flags itself and read the answer its own way.
-//! The flags and the shape live here, so a flag Nix starts requiring, or a field
-//! it renames, is one edit.
+//! The flags and the shape live here, so a flag `flake prefetch` starts requiring,
+//! or a field it renames, is one edit on both sides of the tree. The other Nix
+//! invocations (`nix hash path`, publish's fallback) still spell their own flags.
 
 use std::path::Path;
 
@@ -41,6 +42,16 @@ pub struct Prefetch {
 }
 
 impl Prefetch {
+    /// The lock as Nix printed it: `hash` when present, else `narHash`, whatever
+    /// the value looks like.
+    ///
+    /// `registry::pull` compares this against the card's own `narHash` and
+    /// reports both sides on a mismatch, so it must not reinterpret the value.
+    /// [`Prefetch::hash`] is the filtered read a publish needs.
+    pub fn lock_hash(&self) -> Option<&str> {
+        self.hash.as_deref().or(self.nar_hash.as_deref())
+    }
+
     /// The SRI lock this flake resolves to, from either spelling.
     ///
     /// A card's `narHash` must be a `sha256-…` value, so anything else reads as
@@ -87,10 +98,16 @@ mod tests {
 
     #[test]
     fn parse_reads_the_flat_fields() {
-        let parsed =
-            parse(br#"{"storePath":"/nix/store/x","hash":"sha256-abc"}"#).expect("parses");
+        let parsed = parse(br#"{"storePath":"/nix/store/x","hash":"sha256-abc"}"#).expect("parses");
         assert_eq!(parsed.store_path.as_deref(), Some("/nix/store/x"));
         assert_eq!(parsed.hash().as_deref(), Some("sha256-abc"));
+    }
+
+    #[test]
+    fn lock_hash_takes_hash_first_and_leaves_the_value_alone() {
+        let both = parse(br#"{"hash":"abc","narHash":"sha256-def"}"#).expect("parses");
+        assert_eq!(both.lock_hash(), Some("abc"));
+        assert_eq!(both.hash().as_deref(), Some("sha256-def"));
     }
 
     #[test]
