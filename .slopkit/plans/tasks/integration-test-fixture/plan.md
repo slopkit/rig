@@ -5,6 +5,7 @@ kind: task
 spec: janitor-integration-test-fixture
 source_mr_iid: 77
 split_from_mr_iid: 77
+mr_iid: 78
 ---
 # Every `rig-cli` integration test spawns `rig` through one fixture
 
