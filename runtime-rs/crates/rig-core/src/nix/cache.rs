@@ -9,6 +9,7 @@ use std::process::Command;
 
 use crate::core::error::RigError;
 use crate::nix::bin::resolve_nix;
+use crate::nix::process::failure_detail;
 
 /// `$RIG_NIX_CACHE_DIR` → `$XDG_CACHE_HOME/rig/nix-cache` → `~/.cache/rig/nix-cache`.
 pub fn default_cache_dir() -> PathBuf {
@@ -238,20 +239,10 @@ fn run_nix(argv: &[String], label: &str) -> Result<(), RigError> {
     if output.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let detail = [stderr.trim(), stdout.trim()]
-        .iter()
-        .filter(|part| !part.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n");
-    let detail = if detail.is_empty() {
-        format!("exit {}", output.status.code().unwrap_or(-1))
-    } else {
-        detail
-    };
-    Err(RigError::new(format!("{label} failed: {detail}")))
+    Err(RigError::new(format!(
+        "{label} failed: {}",
+        failure_detail(&output)
+    )))
 }
 
 #[cfg(test)]

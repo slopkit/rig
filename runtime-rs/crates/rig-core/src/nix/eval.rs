@@ -16,6 +16,7 @@ use serde::Deserialize;
 use crate::core::error::RigError;
 use crate::core::image_ref::ImageKind;
 use crate::nix::bin::resolve_nix;
+use crate::nix::process::failure_detail;
 
 /// A skill declaration collected onto a layer or agent.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -371,19 +372,7 @@ fn nix_eval_json_classified(
         .output()
         .map_err(|e| EvalFailure::Nix(RigError::new(format!("failed to run nix: {e}"))))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let joined = [stderr.trim(), stdout.trim()]
-            .iter()
-            .filter(|part| !part.is_empty())
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-        let detail = if joined.is_empty() {
-            format!("exit {}", output.status.code().unwrap_or(-1))
-        } else {
-            joined
-        };
+        let detail = failure_detail(&output);
         return Err(EvalFailure::Nix(RigError::new(map_nix_failure(
             &detail, &ctx,
         ))));

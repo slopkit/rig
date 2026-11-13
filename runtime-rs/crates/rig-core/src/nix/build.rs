@@ -9,6 +9,7 @@ use serde::Deserialize;
 use crate::core::error::RigError;
 use crate::core::nix_system::{host_nix_system, NixSystem};
 use crate::nix::bin::resolve_nix;
+use crate::nix::process::failure_detail;
 
 /// Result of materializing an agent.
 #[derive(Debug, Clone, Default)]
@@ -80,7 +81,7 @@ pub fn build_out_path(root: &Path, installable: &str) -> Result<String, RigError
     if !output.status.success() {
         return Err(RigError::new(format!(
             "nix build {installable} failed: {}",
-            nix_failure_detail(&output)
+            failure_detail(&output)
         )));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -111,7 +112,7 @@ pub fn materialize(
     if !output.status.success() {
         return Err(RigError::new(format!(
             "nix build {installable} failed: {}",
-            nix_failure_detail(&output)
+            failure_detail(&output)
         )));
     }
     let compose_path = out_dir.join("compose.json");
@@ -190,22 +191,6 @@ fn run_command(argv: &[String], cwd: Option<&Path>) -> Result<Output, RigError> 
     command
         .output()
         .map_err(|e| RigError::new(format!("failed to run nix: {e}")))
-}
-
-fn nix_failure_detail(output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let detail = [stderr.trim(), stdout.trim()]
-        .iter()
-        .filter(|part| !part.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n");
-    if detail.is_empty() {
-        format!("exit {}", output.status.code().unwrap_or(-1))
-    } else {
-        detail
-    }
 }
 
 #[cfg(test)]

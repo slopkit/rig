@@ -7,13 +7,14 @@
 //! the update fails.
 
 use std::path::Path;
-use std::process::{Command, Output as ProcessOutput};
+use std::process::Command;
 
 use crate::core::error::RigError;
 use crate::core::nix_system::host_nix_system;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::nix::bin::resolve_nix;
+use crate::nix::process::failure_detail;
 use crate::nix::source::declare_flake_input;
 use crate::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
 use crate::registry::pull::{
@@ -103,7 +104,7 @@ fn run_flake_update(workspace: &Path, name: &str) -> Result<(), RigError> {
     if !output.status.success() {
         return Err(RigError::new(format!(
             "could not add layer '{name}': {}",
-            nix_failure_detail(&output)
+            failure_detail(&output)
         )));
     }
     Ok(())
@@ -139,22 +140,6 @@ pub fn flake_update_argv(nix: &Path, name: &str) -> Vec<String> {
         "update".to_string(),
         name.to_string(),
     ]
-}
-
-fn nix_failure_detail(output: &ProcessOutput) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let detail = [stderr.trim(), stdout.trim()]
-        .iter()
-        .filter(|part| !part.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n");
-    if detail.is_empty() {
-        format!("exit {}", output.status.code().unwrap_or(-1))
-    } else {
-        detail
-    }
 }
 
 #[cfg(test)]

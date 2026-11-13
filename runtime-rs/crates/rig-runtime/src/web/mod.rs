@@ -138,6 +138,9 @@ async fn redeem_login_ticket(
         return next.run(request).await;
     };
     if state.tokens.redeem(&ticket).is_none() {
+        // Deliberately `"missing"`, not this request's token state: a browser
+        // holding a valid cookie must not get the settings panel on an expired
+        // login link. Do not route this page through `error_page`.
         return (
             StatusCode::UNAUTHORIZED,
             Html(render_error_page(
@@ -154,19 +157,7 @@ async fn redeem_login_ticket(
     } else {
         format!("{path}?{}", others.join("&"))
     };
-    let mut response = Redirect::to(&location).into_response();
-    let secure = request
-        .headers()
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        == Some("https");
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        token_cookie_header(&state.token, secure)
-            .parse()
-            .expect("valid cookie header"),
-    );
-    response
+    redirect_with_token_cookie(&location, &state.token, is_secure(request.headers()))
 }
 
 fn token_state(state: &AppState, headers: &HeaderMap) -> &'static str {
@@ -182,6 +173,57 @@ fn token_state(state: &AppState, headers: &HeaderMap) -> &'static str {
 
 fn token_ok(state: &AppState, headers: &HeaderMap) -> bool {
     token_state(state, headers) == "valid"
+}
+
+/// A route or form failed: render the error page with this request's token state.
+///
+/// The status and the token state always travel together — the page carries the
+/// settings panel, so it has to know whether this browser already has a token —
+/// so a handler names the status and the words, not the response tuple.
+fn error_page(
+    state: &AppState,
+    headers: &HeaderMap,
+    status: StatusCode,
+    title: &str,
+    message: &str,
+) -> Response {
+    let page = render_error_page(title, message, token_state(state, headers));
+    (status, Html(page)).into_response()
+}
+
+/// The POST routes answer a missing or stale cookie with a bare body: the caller
+/// is a form submit, and the page behind it is where signing in happens.
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response()
+}
+
+/// One trimmed form field. A field the form did not carry reads as `""`, so a
+/// route decides what an absent value means instead of matching on `Option`.
+fn form_value(form: &HashMap<String, String>, key: &str) -> String {
+    form.get(key)
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// `true` when TLS ended at the proxy in front of us.
+fn is_secure(headers: &HeaderMap) -> bool {
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok());
+    proto == Some("https")
+}
+
+/// A redirect that also plants (or clears, for an empty token) the runtime token
+/// cookie.
+fn redirect_with_token_cookie(location: &str, token: &str, secure: bool) -> Response {
+    let mut response = Redirect::to(location).into_response();
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        token_cookie_header(token, secure)
+            .parse()
+            .expect("valid cookie header"),
+    );
+    response
 }
 
 async fn summary(
@@ -229,15 +271,13 @@ async fn detail(
             token_state(&state, &headers),
         ))
         .into_response(),
-        _ => (
+        _ => error_page(
+            &state,
+            &headers,
             StatusCode::NOT_FOUND,
-            Html(render_error_page(
-                "Session not found",
-                &format!("No session named \"{name}\"."),
-                token_state(&state, &headers),
-            )),
-        )
-            .into_response(),
+            "Session not found",
+            &format!("No session named \"{name}\"."),
+        ),
     }
 }
 
@@ -266,15 +306,13 @@ async fn agent_page(
         Some(agent) => {
             Html(render_agent_page(&agent, token_state(&state, &headers))).into_response()
         }
-        None => (
+        None => error_page(
+            &state,
+            &headers,
             StatusCode::NOT_FOUND,
-            Html(render_error_page(
-                "Agent not found",
-                &format!("No agent named \"{name}\" is pulled or published."),
-                token_state(&state, &headers),
-            )),
-        )
-            .into_response(),
+            "Agent not found",
+            &format!("No agent named \"{name}\" is pulled or published."),
+        ),
     }
 }
 
@@ -335,37 +373,23 @@ async fn create_from_form(
     body: String,
 ) -> Response {
     if !token_ok(&state, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return unauthorized();
     }
     let form = form_params(&body);
-    let agent = form
-        .get("agent")
-        .cloned()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let prompt = form
-        .get("prompt")
-        .cloned()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let name = form
-        .get("name")
-        .map(|n| n.trim().to_string())
-        .filter(|n| !n.is_empty());
+    let agent = form_value(&form, "agent");
+    let prompt = form_value(&form, "prompt");
+    let name = form_value(&form, "name");
+    let name = (!name.is_empty()).then_some(name);
     let env = match parse_env_block(form.get("env").map(String::as_str).unwrap_or("")) {
         Ok(env) => env,
         Err(message) => {
-            return (
+            return error_page(
+                &state,
+                &headers,
                 StatusCode::BAD_REQUEST,
-                Html(render_error_page(
-                    "Cannot start the session",
-                    &message,
-                    token_state(&state, &headers),
-                )),
-            )
-                .into_response();
+                "Cannot start the session",
+                &message,
+            );
         }
     };
     let mut spec = rig_runtime_core::session::SessionSpec {
@@ -384,15 +408,13 @@ async fn create_from_form(
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
         Err(err) => {
-            return (
+            return error_page(
+                &state,
+                &headers,
                 StatusCode::BAD_REQUEST,
-                Html(render_error_page(
-                    "Cannot start the session",
-                    &err.message,
-                    token_state(&state, &headers),
-                )),
-            )
-                .into_response();
+                "Cannot start the session",
+                &err.message,
+            );
         }
     };
     let registry = state.registry.clone();
@@ -408,52 +430,41 @@ async fn prompt(
     body: String,
 ) -> Response {
     if !token_ok(&state, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return unauthorized();
     }
     let Ok(Some(session)) = state.registry.resolve(&name) else {
-        return (
+        return error_page(
+            &state,
+            &headers,
             StatusCode::NOT_FOUND,
-            Html(render_error_page(
-                "Session not found",
-                &format!("No session named \"{name}\"."),
-                token_state(&state, &headers),
-            )),
-        )
-            .into_response();
+            "Session not found",
+            &format!("No session named \"{name}\"."),
+        );
     };
-    let prompt = form_params(&body)
-        .get("prompt")
-        .cloned()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let prompt = form_value(&form_params(&body), "prompt");
     if prompt.is_empty() {
-        return (
+        return error_page(
+            &state,
+            &headers,
             StatusCode::BAD_REQUEST,
-            Html(render_error_page(
-                "Prompt is empty",
-                "Type a message before sending it.",
-                token_state(&state, &headers),
-            )),
-        )
-            .into_response();
+            "Prompt is empty",
+            "Type a message before sending it.",
+        );
     }
     if matches!(
         session.status,
         SessionStatus::Stopped | SessionStatus::Failed | SessionStatus::Suspended
     ) {
-        return (
+        return error_page(
+            &state,
+            &headers,
             StatusCode::CONFLICT,
-            Html(render_error_page(
-                "Session cannot take a prompt",
-                &format!(
-                    "The session is {}. Start a new session instead.",
-                    session.status.as_str()
-                ),
-                token_state(&state, &headers),
-            )),
-        )
-            .into_response();
+            "Session cannot take a prompt",
+            &format!(
+                "The session is {}. Start a new session instead.",
+                session.status.as_str()
+            ),
+        );
     }
     state
         .registry
@@ -474,22 +485,20 @@ async fn stop(
     headers: HeaderMap,
 ) -> Response {
     if !token_ok(&state, &headers) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return unauthorized();
     }
     match state.registry.stop(&name).await {
         Ok(session) => {
             state.tokens.revoke_session(&session.id);
             Redirect::to("/").into_response()
         }
-        Err(err) => (
+        Err(err) => error_page(
+            &state,
+            &headers,
             StatusCode::NOT_FOUND,
-            Html(render_error_page(
-                "Cannot stop the session",
-                &err.message,
-                token_state(&state, &headers),
-            )),
-        )
-            .into_response(),
+            "Cannot stop the session",
+            &err.message,
+        ),
     }
 }
 
@@ -508,12 +517,7 @@ fn referrer_path(referer: &str) -> &str {
 }
 
 async fn set_token(State(_state): State<AppState>, headers: HeaderMap, body: String) -> Response {
-    let token = form_params(&body)
-        .get("token")
-        .cloned()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let token = form_value(&form_params(&body), "token");
     let referer = headers
         .get(header::REFERER)
         .and_then(|v| v.to_str().ok())
@@ -524,18 +528,7 @@ async fn set_token(State(_state): State<AppState>, headers: HeaderMap, body: Str
     } else {
         "/".to_string()
     };
-    let secure = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        == Some("https");
-    let mut response = Redirect::to(&location).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        token_cookie_header(&token, secure)
-            .parse()
-            .expect("valid cookie header"),
-    );
-    response
+    redirect_with_token_cookie(&location, &token, is_secure(&headers))
 }
 
 async fn avatar(Path(file): Path<String>) -> Response {
@@ -871,6 +864,13 @@ mod tests {
         let form = form_params("prompt=%aé&raw=%zz");
         assert_eq!(form.get("prompt").map(String::as_str), Some("%aé"));
         assert_eq!(form.get("raw").map(String::as_str), Some("%zz"));
+    }
+
+    #[test]
+    fn form_value_trims_and_reads_a_missing_field_as_empty() {
+        let form = form_params("agent=%20deepwriter%20");
+        assert_eq!(form_value(&form, "agent"), "deepwriter");
+        assert_eq!(form_value(&form, "prompt"), "");
     }
 
     #[test]
