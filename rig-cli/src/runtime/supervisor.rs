@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crate::core::async_rt::block_on;
 use crate::core::error::RigError;
 use crate::core::paths::Paths;
+use crate::core::root::cwd;
 use crate::core::version::RUNTIME_VERSION;
 use crate::runtime::binary::{self, ResolveConfig};
 use crate::runtime::certs;
@@ -164,7 +165,7 @@ fn probe(endpoint: &RuntimeEndpoint) -> Option<Health> {
 }
 
 fn launcher(paths: &Paths) -> Result<binary::RuntimeLauncher, RigError> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = cwd();
     let cfg = ResolveConfig {
         env_bin: crate::core::env::env_first(&["RIG_RUNTIME_BIN"]).map(PathBuf::from),
         cwd: cwd.clone(),
