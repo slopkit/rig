@@ -1,1 +1,1 @@
-pub use rig_core::nix::{bin, build, cache, eval, source};
+pub use rig_core::nix::{bin, build, cache, eval, process, source};

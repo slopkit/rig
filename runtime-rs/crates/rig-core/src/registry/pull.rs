@@ -23,6 +23,7 @@ use crate::core::paths::Paths;
 use crate::core::time::now_rfc3339_secs;
 use crate::nix::bin::resolve_nix;
 use crate::nix::cache::copy_from_cache;
+use crate::nix::process::failure_detail;
 use crate::registry::catalog::fetch_public_text;
 use crate::registry::local_images::realized_store_path;
 use crate::registry::s3::{public_object_url, split_s3_repo};
@@ -760,20 +761,7 @@ fn run_nix(argv: &[String], label: &str) -> Result<Vec<u8>, RigError> {
     if output.status.success() {
         return Ok(output.stdout);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let detail = [stderr.trim(), stdout.trim()]
-        .iter()
-        .filter(|part| !part.is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n");
-    let detail = if detail.is_empty() {
-        format!("exit {}", output.status.code().unwrap_or(-1))
-    } else {
-        detail
-    };
-    Err(RigError::new(format!("{label}: {detail}")))
+    Err(RigError::new(format!("{label}: {}", failure_detail(&output))))
 }
 
 /// `$RIG_CACHE_DIR`/`$KIT_CACHE_DIR`, else `$XDG_CACHE_HOME/rig/layers`.
