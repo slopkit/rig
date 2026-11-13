@@ -239,7 +239,10 @@ fn run_nix(argv: &[String], label: &str) -> Result<(), RigError> {
     if output.status.success() {
         return Ok(());
     }
-    Err(RigError::new(format!("{label} failed: {}", failure_detail(&output))))
+    Err(RigError::new(format!(
+        "{label} failed: {}",
+        failure_detail(&output)
+    )))
 }
 
 #[cfg(test)]

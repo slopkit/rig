@@ -761,7 +761,10 @@ fn run_nix(argv: &[String], label: &str) -> Result<Vec<u8>, RigError> {
     if output.status.success() {
         return Ok(output.stdout);
     }
-    Err(RigError::new(format!("{label}: {}", failure_detail(&output))))
+    Err(RigError::new(format!(
+        "{label}: {}",
+        failure_detail(&output)
+    )))
 }
 
 /// `$RIG_CACHE_DIR`/`$KIT_CACHE_DIR`, else `$XDG_CACHE_HOME/rig/layers`.
