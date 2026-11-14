@@ -305,3 +305,70 @@ Each phase lands at feature parity for its commands, with tests.
   "Thin CLI — TypeScript" wording; update the Bun-compile/install.sh learned
   preferences; keep the runtime version-bump rule
   (`runtime/package.json` → `/healthz`).
+
+## 13. As built: nix invocation is `rig-nix` (5ebf7c2, merge `fef5963`)
+
+Section 5 assumed `nix/` would be a folder inside `rig-cli`, promotable to a crate
+"without changing call sites" later. It did not stay a folder, and it did not stay
+where it landed: nix left `rig-core` too. `runtime-rs/crates/rig-nix` is a member of
+the `runtime-rs` workspace, and `rig-core`, `rig-runtime-core`, and `rig-cli` each
+name it in their `Cargo.toml` (`rig-cli` by path into `../runtime-rs/crates/rig-nix`).
+
+The crate is 3,172 lines across twelve files in `runtime-rs/crates/rig-nix/src/`:
+
+| Module | Holds |
+|---|---|
+| `bin`, `build`, `cache`, `eval`, `narinfo`, `prefetch`, `process`, `source` | moved out of `rig-core/src/nix/` with their bodies intact — which binary, which argv, how a failure reads, how `nix eval` JSON becomes rig's catalog types, the binary-cache narinfo format, `rnix` source inspection |
+| `system` | the pure half of the old `rig-core/src/core/nix_system.rs`: `NIX_SYSTEMS`, `NixSystem`, `parse_nix_system`, `host_nix_system` |
+| `tls` | `pem_fragments` (the CA files and env anchors) and `apply_nix_tls` (the bundle a nix child is pointed at) |
+| `error` | `Error { message, hint }` with the same `format()` the CLI prints |
+
+Three things stayed in `rig-core`, because they name rig's model rather than nix:
+`merge_card_systems`, `seed_systems`, and `try_closure_for_system` in
+`core/nix_system.rs` (they are about `ArtifactCard`); the `CertificateDer` list in
+`core/tls.rs` that rustls consumes, built from `rig_nix::tls::pem_fragments`; and one
+`impl From<rig_nix::Error> for RigError` in `core/error.rs`, so a call site above the
+crate keeps `?` on a nix call without naming the crate's type.
+
+The dependency runs one way. `rig-nix` depends on `serde`, `serde_json`, `regex`,
+`rnix`, and `rowan`, and on no rig crate — changing a nix command line no longer
+means reasoning about `rig-core`'s dependency tree. In the other direction,
+`rig-runtime-core` now reads `rig_nix::system::host_nix_system` instead of
+`rig_core::core::nix_system::host_nix_system`, so the second crate that needs nix
+stops depending on the first crate's private module layout.
+
+No shim was kept. `rig-core/src/nix/` and `rig-cli/src/nix/mod.rs` (a re-export of
+eight modules, declared as `mod nix` in `rig-cli/src/main.rs`) are deleted, and every
+caller spells `rig_nix::…` — `rig_nix::bin::resolve_nix`, `rig_nix::eval::eval_agent`,
+`rig_nix::cache::copy_to_cache`, `rig_nix::source::declare_flake_input`. `grep -rn
+"crate::nix\|rig_core::nix" --include=*.rs .` returns no lines.
+
+**No output changed.** argv, the `error: …` / `hint: …` text, and the JSON rig reads
+are the same strings. The one place a type crossed the boundary is the flake-output
+kind: the crate answers the name it was given (`flake_output_kind` returns
+`Some("agent")` / `Some("layer")`) and `ImageKind::from_name` in
+`rig-core/src/core/image_ref.rs` maps it back, because the crate does not know rig's
+types. `eval_local_path` takes that name and refuses any other with
+`unknown flake output kind '<kind>' (expected agent or layer)` — a message only
+reachable from a caller that passes a name the CLI never builds, since `inspect`
+branches on `ImageKind` first. That is also why `CHANGELOG.md` gains no entry.
+
+### Stale references, left as written
+
+- Section 5 of this document (`nix/` under `rig-cli/src/`, "Single Cargo project at
+  the repo root") predates the two-workspace tree. The Rust code now lives in
+  `rig-cli/` and `runtime-rs/crates/{rig-core,rig-nix,rig-runtime-core,rig-runtime}`.
+- `2026-09-02-nix-binary-cache-images-design.md` line 64 links
+  `runtime-rs/crates/rig-core/src/nix/cache.rs`; that file is now
+  `runtime-rs/crates/rig-nix/src/cache.rs`.
+- `docs/superpowers/plans/2026-10-02-rust-rig-cli-phase-{2,4,5}-*.md` still create
+  `rig-cli/src/nix/*.rs` and `rig-cli/src/core/nix_system.rs`. Those are each plan's
+  own file list, not a description of the current tree.
+
+### Docs still to update
+
+`AGENTS.md` (not edited by this role): the "Repo layout (monorepo)" tree still shows
+`rig/` and `runtime/` with Bun, and the eval-path row and rule 1 name
+`rig/src/lib/nix-eval.ts` as the wrapper. The Rust wrapper for `nix eval` is
+`runtime-rs/crates/rig-nix/src/eval.rs`; the layer/agent declarations rule itself is
+unchanged.
