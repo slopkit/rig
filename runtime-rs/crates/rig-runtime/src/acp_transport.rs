@@ -134,7 +134,7 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
         request.headers(),
         request.uri().query().unwrap_or(""),
     ) else {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return crate::reject::unauthorized();
     };
     let router = build_router(
         state.registry.clone(),
@@ -1384,10 +1384,8 @@ mod tests {
             "rig.acp.first-message"
         );
 
-        let rejected = select_subprotocol(
-            (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response(),
-            Some("rig.acp.first-message"),
-        );
+        let rejected =
+            select_subprotocol(crate::reject::unauthorized(), Some("rig.acp.first-message"));
         assert!(rejected
             .headers()
             .get(header::SEC_WEBSOCKET_PROTOCOL)

@@ -1,6 +1,6 @@
-//! What every page emits: both style blocks, the document head, the site bar,
-//! the settings dialog, the shared page script, and the Stop form. A page module
-//! composes these; it does not restate them.
+//! What every page emits: the document skeleton, both style blocks, the document
+//! head, the site bar, the settings dialog, the shared page script, and the Stop
+//! form. A page module composes these; it does not restate them.
 
 use rig_core::core::html::{self, esc};
 
@@ -31,6 +31,59 @@ pub(super) fn document_head_from(base: &str, title: &str, extra_css: &str) -> St
             ("@slopkit/chat/transport", &transport),
         ],
     })
+}
+
+/// One page's inputs for [`page_document`].
+pub(super) struct Page<'a> {
+    /// The `<title>`, raw. [`page_document`] hands it to the shared head, which
+    /// escapes it once.
+    pub title: &'a str,
+    /// This page's own rules, emitted after the shared tokens and reset.
+    pub css: &'a str,
+    /// The `<body>` class, emitted into the attribute unescaped. It is
+    /// `'static` on purpose: only a page-module literal belongs here, never a
+    /// session name or anything else a request supplies.
+    pub body_class: &'static str,
+    /// The site bar, already rendered by [`site_navbar`]: that is where a page
+    /// decides what the mobile menu carries.
+    pub navbar: String,
+    /// Everything between the site bar and the settings dialog.
+    pub body: String,
+    /// The `rig-runtime-token` state the settings dialog renders from.
+    pub token_state: &'a str,
+    /// The page's scripts, already rendered: [`page_scripts`], plus whatever a
+    /// page needs after it.
+    pub scripts: String,
+}
+
+/// The document every runtime page emits: the shared head, the site bar, the
+/// page's own body, the settings dialog, and the page scripts.
+///
+/// The skeleton is here once. A page therefore supplies what differs and nothing
+/// else, and a fifth page cannot invent a second one — as the agent page did,
+/// nesting a whole document inside its `<head>`.
+pub(super) fn page_document(page: Page<'_>) -> String {
+    let body_class = if page.body_class.is_empty() {
+        String::new()
+    } else {
+        format!(" class=\"{}\"", page.body_class)
+    };
+    format!(
+        r##"{head}
+<body{body_class}>
+  {navbar}
+{body}
+  {settings}
+  {scripts}
+</body>
+</html>
+"##,
+        head = document_head(page.title, page.css),
+        navbar = page.navbar,
+        body = page.body,
+        settings = settings_panel(page.token_state),
+        scripts = page.scripts,
+    )
 }
 
 /// The site bar. `extra` joins the mobile menu only: the session page puts its

@@ -76,7 +76,7 @@ pub async fn webhook(
         body: body.clone(),
     };
     if !verify_provider_auth(provider, secret, &auth_ctx) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return crate::reject::unauthorized();
     }
 
     let content_type = headers

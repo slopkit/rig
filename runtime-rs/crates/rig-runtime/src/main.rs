@@ -25,6 +25,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 mod acp_transport;
+mod reject;
 mod web;
 mod webhooks;
 mod ws;
@@ -368,7 +369,7 @@ async fn require_bearer(
     if authorized_admin(&state, request.headers()) {
         next.run(request).await
     } else {
-        (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response()
+        reject::unauthorized()
     }
 }
 
@@ -436,7 +437,7 @@ async fn require_session_create(
     if allowed {
         next.run(request).await
     } else {
-        (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response()
+        reject::unauthorized()
     }
 }
 
@@ -831,7 +832,7 @@ async fn session_data_auth(
         .unwrap_or("")
         .to_string();
     if id.is_empty() {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return reject::unauthorized();
     }
     // Header/cookie first, then the query fallback the direct-mode embed uses.
     let presented = query_credential(request.uri().query().unwrap_or("")).map(str::to_string);
@@ -840,7 +841,7 @@ async fn session_data_auth(
         None => presented.and_then(|raw| state.tokens.validate(&raw)),
     };
     let Some(token) = token else {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return reject::unauthorized();
     };
     // Reading needs a read scope; writing an upload needs its own, so a token
     // handed to a file viewer cannot deposit files.
@@ -850,7 +851,7 @@ async fn session_data_auth(
         &[scope::CONTEXT, scope::GIT, scope::ACP]
     };
     if !token.admits(&id) || !token.allows_any(required) {
-        return (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return reject::unauthorized();
     }
     next.run(request).await
 }

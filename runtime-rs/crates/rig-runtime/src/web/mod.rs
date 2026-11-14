@@ -40,6 +40,7 @@ use rig_runtime_core::web::{
     session_rss_bytes, token_cookie_header, TOKEN_COOKIE,
 };
 
+use crate::reject::unauthorized;
 use crate::AppState;
 use page_agent::render_agent_page;
 use page_detail::render_detail_page;
@@ -189,12 +190,6 @@ fn error_page(
 ) -> Response {
     let page = render_error_page(title, message, token_state(state, headers));
     (status, Html(page)).into_response()
-}
-
-/// The POST routes answer a missing or stale cookie with a bare body: the caller
-/// is a form submit, and the page behind it is where signing in happens.
-fn unauthorized() -> Response {
-    (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response()
 }
 
 /// One trimmed form field. A field the form did not carry reads as `""`, so a
@@ -1010,6 +1005,19 @@ GITLAB_HOST=gitlab.techtailors.net\n",
                 assert!(page.contains(hook), "missing {hook}");
             }
             assert!(page.contains(&map), "missing the three-entry import map");
+            // The skeleton is emitted exactly once. `document_head` already opens
+            // the document, so a page that wraps it again answers with two
+            // doctypes: that is how `/agents/<name>` shipped a whole document
+            // nested inside its own `<head>`, and browsers quietly merged the two
+            // instead of failing. `contains` above cannot see it; counting can.
+            assert!(
+                page.starts_with("<!DOCTYPE html>"),
+                "the document must open with the doctype"
+            );
+            for tag in ["<!DOCTYPE html>", "<html", "<head>", "</html>"] {
+                let count = page.matches(tag).count();
+                assert_eq!(count, 1, "the skeleton emits {tag} once, not {count}");
+            }
         }
     }
 
