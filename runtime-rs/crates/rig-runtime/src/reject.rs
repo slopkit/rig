@@ -21,3 +21,33 @@ pub(crate) fn unauthorized() -> Response {
 pub(crate) fn session_not_found() -> Response {
     (StatusCode::NOT_FOUND, "session not found\n").into_response()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn status_and_body(response: Response) -> (StatusCode, String) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8(body.to_vec()).expect("utf-8"))
+    }
+
+    #[tokio::test]
+    async fn each_rejection_keeps_the_bytes_the_client_keys_off() {
+        // `rig attach` decides how to explain a failure from the status and the
+        // body (`connect_error_message` matches `401`/`unauthorized`), so these
+        // bytes are wire. Pinning them here makes the module doc a contract
+        // rather than a comment: a reworded body fails this test, not a user's
+        // attach.
+        assert_eq!(
+            status_and_body(unauthorized()).await,
+            (StatusCode::UNAUTHORIZED, "unauthorized\n".to_string())
+        );
+        assert_eq!(
+            status_and_body(session_not_found()).await,
+            (StatusCode::NOT_FOUND, "session not found\n".to_string())
+        );
+    }
+}

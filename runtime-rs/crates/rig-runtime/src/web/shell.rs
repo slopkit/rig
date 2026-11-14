@@ -40,8 +40,10 @@ pub(super) struct Page<'a> {
     pub title: &'a str,
     /// This page's own rules, emitted after the shared tokens and reset.
     pub css: &'a str,
-    /// The `<body>` class. Empty for a page that needs none.
-    pub body_class: &'a str,
+    /// The `<body>` class, emitted into the attribute unescaped. It is
+    /// `'static` on purpose: only a page-module literal belongs here, never a
+    /// session name or anything else a request supplies.
+    pub body_class: &'static str,
     /// The site bar, already rendered by [`site_navbar`]: that is where a page
     /// decides what the mobile menu carries.
     pub navbar: String,

@@ -1005,6 +1005,19 @@ GITLAB_HOST=gitlab.techtailors.net\n",
                 assert!(page.contains(hook), "missing {hook}");
             }
             assert!(page.contains(&map), "missing the three-entry import map");
+            // The skeleton is emitted exactly once. `document_head` already opens
+            // the document, so a page that wraps it again answers with two
+            // doctypes: that is how `/agents/<name>` shipped a whole document
+            // nested inside its own `<head>`, and browsers quietly merged the two
+            // instead of failing. `contains` above cannot see it; counting can.
+            assert!(
+                page.starts_with("<!DOCTYPE html>"),
+                "the document must open with the doctype"
+            );
+            for tag in ["<!DOCTYPE html>", "<html", "<head>", "</html>"] {
+                let count = page.matches(tag).count();
+                assert_eq!(count, 1, "the skeleton emits {tag} once, not {count}");
+            }
         }
     }
 
