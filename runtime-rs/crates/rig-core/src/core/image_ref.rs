@@ -20,6 +20,16 @@ impl ImageKind {
             ImageKind::Layer => "layer",
         }
     }
+
+    /// The kind a bare `agent`/`layer` name denotes — the spelling
+    /// [`rig_nix::source::flake_output_kind`] answers with.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "agent" => Some(ImageKind::Agent),
+            "layer" => Some(ImageKind::Layer),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

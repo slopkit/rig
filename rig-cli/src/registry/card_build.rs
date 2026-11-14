@@ -4,7 +4,7 @@
 //! A card is the JSON record the registry serves at `<prefix>/card.json`. It
 //! carries the composed capabilities (skills, MCP, packages, sandbox, …) plus
 //! the store paths and sizes pull needs. Nothing here reads Nix source: module
-//! data comes from `nix::eval` types.
+//! data comes from `rig_nix::eval` types.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -18,13 +18,15 @@ use crate::core::card::{
     CardSkill, CardVersion, RepoCatalog, RepoCatalogEntry,
 };
 use crate::core::image_ref::{format_image_ref, ImageKind, ImageRef};
-use crate::core::nix_system::{merge_card_systems, parse_nix_system, seed_systems, NixSystem};
+use rig_nix::system::{parse_nix_system, NixSystem};
+
+use crate::core::nix_system::{merge_card_systems, seed_systems};
 use crate::core::time::now_rfc3339_millis;
-use crate::nix::eval::{
-    AgentMeta, Catalog, LayerMeta, McpServer, Models, Sandbox, SandboxRule, Skill,
-};
 use crate::registry::pull::object_prefix;
 use crate::registry::s3::public_object_url;
+use rig_nix::eval::{
+    AgentMeta, Catalog, LayerMeta, McpServer, Models, Sandbox, SandboxRule, Skill,
+};
 
 /// Spec `agent.avatar` wins when it is an absolute http(s) URL.
 pub fn spec_avatar_url(avatar: Option<&str>) -> Option<String> {
@@ -697,8 +699,8 @@ fn re_store_hash() -> &'static Regex {
 mod tests {
     use super::*;
     use crate::core::card::{CardSystemLayer, CardSystems};
-    use crate::core::nix_system::NixSystem;
-    use crate::nix::eval::{FileSpec, Hook, ModelName, ModelProvider, Models, Script, Secret};
+    use rig_nix::eval::{FileSpec, Hook, ModelName, ModelProvider, Models, Script, Secret};
+    use rig_nix::system::NixSystem;
 
     fn layer(name: &str) -> LayerMeta {
         LayerMeta {

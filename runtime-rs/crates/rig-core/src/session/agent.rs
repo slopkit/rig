@@ -5,8 +5,8 @@ use std::path::Path;
 
 use crate::core::error::RigError;
 use crate::core::image_ref::is_session_image_ref;
-use crate::nix::eval::eval_catalog;
 use crate::registry::local_images::{find_local_agent, open_rig_db, LocalImage};
+use rig_nix::eval::eval_catalog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionSource {
@@ -67,7 +67,7 @@ pub fn resolve_session_agent(
             }
             Err(err) => match pulled {
                 Some(image) => return Ok(pulled_result(&image.image, trimmed)),
-                None => return Err(err),
+                None => return Err(err.into()),
             },
         }
     }

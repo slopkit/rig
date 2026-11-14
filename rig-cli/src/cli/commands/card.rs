@@ -16,13 +16,13 @@ use crate::core::output::Output;
 use crate::core::root::require_kit_root;
 use crate::core::time::now_rfc3339_millis;
 use crate::core::url::percent_decode;
-use crate::nix::eval::{eval_catalog, Catalog};
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, empty_catalog, layer_ref,
     upsert_catalog_entry, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
 use crate::registry::publish::avatar_file as avatar_asset;
+use rig_nix::eval::{eval_catalog, Catalog};
 
 /// Default preview repository, matching `generateLocalCards`.
 pub const DEFAULT_REPO: &str = "s3://kit-local/preview";
@@ -347,7 +347,7 @@ fn http_response(status: u16, reason: &str, content_type: &str, body: &[u8]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nix::eval::{AgentMeta, LayerMeta};
+    use rig_nix::eval::{AgentMeta, LayerMeta};
     use std::io::Read;
 
     fn tmp(tag: &str) -> PathBuf {

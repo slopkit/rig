@@ -9,8 +9,7 @@ use rnix::ast::{self, HasEntry};
 use rnix::Root;
 use rowan::ast::AstNode as _;
 
-use crate::core::error::RigError;
-use crate::core::image_ref::ImageKind;
+use crate::Error;
 
 /// Significant (non-trivia) tokens of Nix source: comments and whitespace are
 /// dropped, so a marker inside a comment does not count. String contents stay a
@@ -30,17 +29,18 @@ pub fn flake_uses_workspace_api(text: &str) -> bool {
         .any(|window| window == ["rig", ".", "lib", ".", "workspace"])
 }
 
-/// The artifact kind a top-level flake output declares, if any:
-/// `agent = …` or `layer = …`. Used by `rig push` source discovery.
-pub fn flake_output_kind(text: &str) -> Option<ImageKind> {
+/// The artifact kind a top-level flake output declares, if any: `"agent"` or
+/// `"layer"`. Used by `rig push` source discovery, which turns the name into the
+/// kind rig tracks.
+pub fn flake_output_kind(text: &str) -> Option<&'static str> {
     let tokens = significant_tokens(text);
     tokens.windows(2).find_map(|window| {
         if window[1] != "=" {
             return None;
         }
         match window[0] {
-            "agent" => Some(ImageKind::Agent),
-            "layer" => Some(ImageKind::Layer),
+            "agent" => Some("agent"),
+            "layer" => Some("layer"),
             _ => None,
         }
     })
@@ -118,23 +118,23 @@ fn is_safe_input_name(name: &str) -> bool {
 /// `rnix` locates the outer `{` and the existing `inputs` entries, so a `{`
 /// inside a string or comment cannot confuse it. Rejects a duplicate input and
 /// an unsafe name. Returns the edited text; the caller writes it.
-pub fn declare_flake_input(text: &str, name: &str, url: &str) -> Result<String, RigError> {
+pub fn declare_flake_input(text: &str, name: &str, url: &str) -> Result<String, Error> {
     if !is_safe_input_name(name) {
-        return Err(RigError::new(format!("unsafe layer input name '{name}'")));
+        return Err(Error::new(format!("unsafe layer input name '{name}'")));
     }
     let parsed = Root::parse(text);
     let root = parsed.tree();
     let attr_set = match root.expr() {
         Some(ast::Expr::AttrSet(attr_set)) => attr_set,
-        _ => return Err(RigError::new("workspace flake is invalid")),
+        _ => return Err(Error::new("workspace flake is invalid")),
     };
     if has_input(&attr_set, name) {
-        return Err(RigError::new(format!(
+        return Err(Error::new(format!(
             "layer input '{name}' is already declared"
         )));
     }
     let Some(l_curly) = attr_set.l_curly_token() else {
-        return Err(RigError::new("workspace flake is invalid"));
+        return Err(Error::new("workspace flake is invalid"));
     };
     let offset = usize::from(l_curly.text_range().end());
     let declaration = format!(
@@ -204,11 +204,11 @@ mod tests {
     fn detects_output_kind_from_bindings_not_strings_or_comments() {
         assert_eq!(
             flake_output_kind("outputs = { agent = { name = \"a\"; }; };"),
-            Some(ImageKind::Agent)
+            Some("agent")
         );
         assert_eq!(
             flake_output_kind("outputs = { layer = {}; };"),
-            Some(ImageKind::Layer)
+            Some("layer")
         );
         assert_eq!(flake_output_kind("outputs = { other = 1; };"), None);
         assert_eq!(flake_output_kind("# agent = 1\n{}"), None);

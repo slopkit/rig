@@ -1169,7 +1169,7 @@ fn closure_basenames(dest_store_root: &Path, roots: &HashSet<String>) -> Option<
     if !dest_store_root.join("nix/var/nix/db/db.sqlite").exists() {
         return None;
     }
-    let nix = rig_core::nix::bin::resolve_nix().ok()?;
+    let nix = rig_nix::bin::resolve_nix().ok()?;
     let mut argv = vec![
         nix.to_string_lossy().into_owned(),
         "--extra-experimental-features".to_string(),

@@ -20,7 +20,7 @@ pub fn workspace_root() -> PathBuf {
 
 pub fn is_workspace_root(dir: &Path) -> bool {
     match std::fs::read_to_string(dir.join("flake.nix")) {
-        Ok(text) => crate::nix::source::flake_uses_workspace_api(&text),
+        Ok(text) => rig_nix::source::flake_uses_workspace_api(&text),
         Err(_) => false,
     }
 }

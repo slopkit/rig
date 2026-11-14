@@ -30,6 +30,17 @@ impl RigError {
     }
 }
 
+/// The one conversion from `rig-nix`'s error into rig's. A call site above this
+/// crate keeps `?` on a nix call without naming the crate's type.
+impl From<rig_nix::Error> for RigError {
+    fn from(err: rig_nix::Error) -> Self {
+        Self {
+            message: err.message,
+            hint: err.hint,
+        }
+    }
+}
+
 impl fmt::Display for RigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.format())
