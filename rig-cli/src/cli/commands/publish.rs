@@ -85,7 +85,7 @@ fn publish_one(
     cwd: &Path,
     reference: &str,
     path: Option<&str>,
-    system: Option<crate::core::nix_system::NixSystem>,
+    system: Option<rig_nix::system::NixSystem>,
 ) -> Result<Published, RigError> {
     let config_path = find_kit_config(root).unwrap_or_else(|| root.join("rig.toml"));
     let cfg = load_kit_config(&config_path)?;

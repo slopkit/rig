@@ -3247,8 +3247,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rig-core",
- "rnix",
- "rowan",
+ "rig-nix",
  "rusqlite",
  "rustls",
  "secretspec",
@@ -3274,8 +3273,7 @@ dependencies = [
  "percent-encoding",
  "regex",
  "reqwest",
- "rnix",
- "rowan",
+ "rig-nix",
  "rusqlite",
  "rustls",
  "secretspec",
@@ -3288,6 +3286,17 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots 1.0.9",
+]
+
+[[package]]
+name = "rig-nix"
+version = "0.0.0"
+dependencies = [
+ "regex",
+ "rnix",
+ "rowan",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

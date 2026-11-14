@@ -2,7 +2,7 @@
 //!
 //! Port of `addLayer` in `rig/src/lib/add-layer.ts`: require a workspace
 //! `flake.nix`, pull the published layer, require its flake archive, realize
-//! and record it, declare the flake input with `nix::source::declare_flake_input`,
+//! and record it, declare the flake input with `rig_nix::source::declare_flake_input`,
 //! then lock it with `nix flake update`. Restores `flake.nix`/`flake.lock` when
 //! the update fails.
 
@@ -10,16 +10,16 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::core::error::RigError;
-use crate::core::nix_system::host_nix_system;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
-use crate::nix::bin::resolve_nix;
-use crate::nix::process::failure_detail;
-use crate::nix::source::declare_flake_input;
 use crate::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
 use crate::registry::pull::{
     find_kit_config, load_kit_config, pull_layer_image, realize_pulled_image,
 };
+use rig_nix::bin::resolve_nix;
+use rig_nix::process::failure_detail;
+use rig_nix::source::declare_flake_input;
+use rig_nix::system::host_nix_system;
 
 /// Run `rig layer add`. Returns the process exit code.
 pub fn run(cwd: &Path, reference: &str, out: &Output) -> i32 {

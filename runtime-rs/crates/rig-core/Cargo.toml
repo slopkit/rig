@@ -6,6 +6,7 @@ rust-version = "1.85"
 publish = false
 
 [dependencies]
+rig-nix = { path = "../rig-nix" }
 slopkit-analytics = { git = "https://gitlab.techtailors.net/slopkit/analytics.git", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -19,8 +20,7 @@ webpki-roots = "1"
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
-rnix = "0.14"
-rowan = "0.16"
+
 toml = "0.8"
 flate2 = "1"
 regex = "1"

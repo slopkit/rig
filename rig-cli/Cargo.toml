@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 rig-core = { path = "../runtime-rs/crates/rig-core" }
+rig-nix = { path = "../runtime-rs/crates/rig-nix" }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 serde = { version = "1", features = ["derive"] }
@@ -24,8 +25,7 @@ crossterm = "0.28"
 sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
-rnix = "0.14"
-rowan = "0.16"
+
 toml = "0.8"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

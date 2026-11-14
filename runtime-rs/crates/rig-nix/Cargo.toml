@@ -1,0 +1,16 @@
+[package]
+name = "rig-nix"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+# What rig knows about invoking nix. Deliberately depends on no rig crate: this
+# is the crate a change to a nix command line should be able to land in without
+# touching rig's model, state, or paths.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+rnix = "0.14"
+rowan = "0.16"

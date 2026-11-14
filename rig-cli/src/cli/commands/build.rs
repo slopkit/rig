@@ -11,11 +11,11 @@ use crate::analytics::event::{AnalyticsErrorCategory, AnalyticsResult};
 use crate::analytics::lifecycle::{self, BuildCompleted};
 use crate::analytics::sanitize::sanitize_agent_ref;
 use crate::core::error::RigError;
-use crate::core::nix_system::{host_nix_system, parse_nix_system};
 use crate::core::output::Output;
 use crate::core::root::require_kit_root;
-use crate::nix::build::{build_out_path, flake_installable, materialize};
-use crate::nix::eval::eval_agent;
+use rig_nix::build::{build_out_path, flake_installable, materialize};
+use rig_nix::eval::eval_agent;
+use rig_nix::system::{host_nix_system, parse_nix_system};
 
 /// Run `rig agent build`. Returns the process exit code.
 pub fn run(
@@ -60,6 +60,7 @@ fn build(
     let evaluated = match eval_agent(root, agent) {
         Ok(evaluated) => evaluated,
         Err(err) => {
+            let err = RigError::from(err);
             emit_build(agent, AnalyticsResult::Failure, Some(&err), started);
             return Err(err);
         }
@@ -74,6 +75,7 @@ fn build(
     let mat = match materialize(root, &evaluated.name, system) {
         Ok(mat) => mat,
         Err(err) => {
+            let err = RigError::from(err);
             emit_build(
                 &evaluated.name,
                 AnalyticsResult::Failure,
@@ -109,6 +111,7 @@ fn build(
     match build_out_path(root, &root_installable) {
         Ok(store_path) => out.human(&format!("  session root → {store_path} via nix build")),
         Err(err) => {
+            let err = RigError::from(err);
             emit_build(
                 &evaluated.name,
                 AnalyticsResult::Failure,

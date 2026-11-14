@@ -2,7 +2,6 @@ mod acp;
 mod analytics;
 mod cli;
 mod core;
-mod nix;
 mod registry;
 mod runtime;
 mod session;

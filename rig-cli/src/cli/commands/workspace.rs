@@ -11,8 +11,8 @@ use std::process::Command;
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::root::resolve_root;
-use crate::nix::bin::resolve_nix;
-use crate::nix::process::failure_detail;
+use rig_nix::bin::resolve_nix;
+use rig_nix::process::failure_detail;
 
 /// Options for `rig workspace update`.
 pub struct UpdateOpts<'a> {
