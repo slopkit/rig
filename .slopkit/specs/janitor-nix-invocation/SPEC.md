@@ -33,6 +33,17 @@ mentions certificates, and the reconstructed path is refused for any layer with
 packages, MCP servers, models, scripts, or triggers, which is most real layers.
 The same file's direct `nix hash path` call skips the env too.
 
+The code also sits in the wrong place. rig-core hosts the whole nix
+integration: nine modules and about 2,700 lines, plus the 400-line system table
+in `core`. rig-core calls nix itself from its registry, session, and card code,
+so the dependency has to run that way, and every other crate reaches the module
+through a one-line re-export the CLI keeps so its own imports can read
+`crate::nix::…`. The result is that the layer which talks to an external program
+is the hardest thing in the tree to depend on. runtime-core pulls all of rig-core
+to resolve a nix binary. rig-core carries `rnix`, `rowan` and its own copy of the
+eval schema whether the caller wanted them or not, and `rnix` in particular is
+there for one 300-line source inspector.
+
 Cost: the next person to add a nix feature flag, or a new nix call, edits 13
 literals and finds the missed one through a failure on a machine that is not
 theirs. The count only grows, because a new call is written by copying the
@@ -40,18 +51,21 @@ nearest one.
 
 ## Solution
 
-One module in rig-core owns how rig runs nix: the feature set it needs, the argv
-prefix every command starts with, and the spawn that carries the TLS env. A call
-site appends its subcommand and arguments, and nothing outside that module names
-the feature flags. Adding a flag becomes one edit the compiler has to accept.
-Publishing a layer over `git+https://` on a machine without a configured nix CA
-bundle starts working, and the failures that remain name nix and its output.
+A new crate, `rig-nix`, owns nix: how rig invokes it and everything shared about
+it. Inside that crate one module owns the command line rig hands nix, so a call
+site appends its subcommand and arguments and nothing else in the tree names the
+feature flags. rig-core becomes a consumer of the crate instead of its host.
+
+The visible outcomes: publishing a layer over `git+https://` on a machine
+without a configured nix CA bundle works, a failure that remains names nix and
+its output, and adding a flag or a nix call is one edit in one crate the
+compiler has to accept.
 
 ## Delivery shape
 
-- Size: tiny
-- Shape: single-task
-- Rationale: a mechanical move plus two decisions, with no state a user could ship in between, so one merge request carries the module and every call-site move.
+- Size: medium
+- Shape: epic+tasks
+- Rationale: the move is large but mechanical and changes no behaviour; the consolidation is small and does. Separate merge requests keep the move reviewable as a move.
 
 ## User stories
 
@@ -63,35 +77,60 @@ bundle starts working, and the failures that remain name nix and its output.
    so a remote layer fetch works or reports what actually failed.
 3. As a reviewer, I want every nix argv built by a function a test can call, so
    a spelling change shows up in a diff instead of in a CI log.
+4. As a maintainer changing something that concerns only nix, I want it in a
+   crate whose dependencies I can list, so I do not have to reason about rig-core
+   to change how a subprocess is spawned.
 
 ## Implementation decisions
 
-- rig-core owns it. The new module sits inside rig-core's existing nix
-  integration and reuses its failure-detail rule, so one crate holds the argv
-  prefix, the spawn, and the message. Both other crates already depend on
-  rig-core: the CLI re-exports its `core` and `nix` modules, and the runtime
-  calls into it for binary resolution.
-- One spelling, two tokens:
+- A new crate `rig-nix` in the Rust workspace, beside the other crates, listed
+  as a workspace member and added to the CLI's path dependencies. rig-core
+  depends on it; the CLI and the runtime may depend on it directly.
+- The direction is one-way and it is the whole reason for the crate. `rig-nix`
+  depends on std, serde, regex, and the two parsing crates the source inspector
+  already uses. It does not depend on rig-core. rig-core, the runtime crate, and the CLI
+  depend on `rig-nix`, because rig-core's registry, session, and card code call
+  nix and a crate above rig-core could not be reached from them.
+- What moves into it: nix binary resolution, the system table, the failure
+  detail rule, prefetch argv and its JSON, narinfo, the cache copy, the build and
+  materialize invocation with the output it reads, the eval call with the schema
+  types it deserializes, the nix source inspector, and the nix half of the TLS
+  helper (the CA bundle and the env that points nix at it).
+- What stays above: rig's own model and state. The rustls client config used for
+  HTTP, the error type, path and config resolution, and the OCI card format. The
+  crate takes the cache directory as an argument rather than reading rig's
+  config, and takes the image kind as the plain string the caller already has
+  rather than rig's enum. rig-core owns the single conversion from the crate's
+  error type, and from its flake output kind, into rig's own.
+- The PEM collection moves down with the bundle, so it exists once; rig-core's
+  rustls roots are built from the fragments the crate exposes.
+- No compatibility shim. After the move rig-core has no nix module and the CLI
+  has no nix re-export module; callers name the crate. Around 38 import lines
+  change, which is mechanical.
+- Inside the crate, one module owns the command line: one feature set, one argv
+  prefix, and one spawn that applies the TLS env. A call site appends its
+  subcommand and its arguments.
+- The feature set is spelled with two tokens:
   `--extra-experimental-features nix-command --extra-experimental-features flakes`.
   nix treats the one-token form the same, but two tokens keep the prefix a flat
-  list of `&str` that splices into any argv and greps as one string. Four sites
-  change bytes because of this: the runtime's store copy, the two `nix copy`
-  calls, and the `--print-out-paths` build.
+  list that splices into any argv and greps as one string. Four sites change
+  bytes because of this: the runtime's store copy, the two `nix copy` calls, and
+  the `--print-out-paths` build.
 - The prefix is the default, not the only option. A call that needs less says so
-  once, at the call, and the module doc records why. Two need less today, and
-  both keep their current bytes: `path-info` against a local store root, and
+  once, at the call, and the module doc records why. Two need less today and
+  keep their current bytes: `path-info` against a local store root, and
   `hash path` on a local path. Both are local-only commands that have never
   needed flakes.
 - Every spawn applies the TLS env. That is a change at seven sites. None of them
   can see the env today, and handing it to a local nix call changes nothing. The
   env has no opt-out: a caller that must run nix without it states the reason in
   the module doc, and none does today.
-- The runner hands back the child's output. Callers keep their own message
-  wording, their own label, and their own return types (stdout bytes, a value,
-  or unit), because those strings are user-facing and already asserted. One
-  wording change is deliberate: the publisher's runner reports the shared
-  failure detail (stderr, then stdout, then `exit N`) where today it reports
-  stderr alone. That only reaches users on a failing publish.
+- Publisher failures stop being swallowed. A network fetch that fails returns
+  its detail instead of turning into a rebuild from card metadata.
+- The runner hands back the child's output. Callers keep their own label and
+  return type (stdout bytes, a value, or unit). Wording may unify where two
+  callers differ only in punctuation, and any message that changes keeps the
+  operation it names. Failure text is allowed to change; nothing else is.
 - Every argv becomes a pure builder a test can call without spawning a process,
   including the five sites that build argv inline next to their spawn today.
 - Nix binary resolution stays as it is. The module takes the resolved path, it
@@ -99,47 +138,57 @@ bundle starts working, and the failures that remain name nix and its output.
 
 ## Testing decisions
 
+- Unit tests travel with the code they test. A test whose body changes during
+  the move is a bug in the move, except where its import path changed, so the
+  move diff should show renames rather than rewritten tests.
 - The existing argv tests are both the safety net and the seam: argv in, exact
   bytes out, no process. Nine assertions across the three crates already work
-  this way, and they are the reason this move is safe. Read them before moving
-  anything: three of them assert argv that this spec changes on purpose, so they
-  must be updated in the same change that changes the bytes, and a test that
-  looks like it passed because it was edited to match a mistake is the real risk
-  here.
+  this way. Read them before moving anything: three of them assert argv that the
+  consolidation changes on purpose, so they move in the change that changes the
+  bytes, not before it. The real risk here is a test edited to match a mistake
+  and then read as proof.
 - The five production sites that build argv inline at their spawn have no such
-  test. Each gets one when it moves, written the way the existing ones are.
-- The new module gets its own tests for the two things callers depend on: the
+  test. Each gets one when the consolidation reaches it, written the way the
+  existing ones are.
+- The command-line module gets tests for the two things callers depend on: the
   default prefix is the documented bytes, and an opt-out produces the shorter
   argv.
+- The CLI's integration tests are the outside-in check on the move. They drive
+  the binary, so any change they need means the move broke something.
 - No test spawns nix. Composition is already proven by the flake checks; this
-  change is about the command line rig hands to a binary that may not exist on
-  the test machine.
+  work is about the command line rig hands to a binary that may not exist on the
+  test machine.
+- The new crate is a workspace member, so the existing clippy and test loop
+  covers it without a new CI job.
 
 ## Out of scope
 
+- Splitting rig-core's own primitives (its error type, path and config
+  resolution) into a base crate so `rig-nix` could use them. That is a different
+  change with a much wider diff; the parameter passing above is the cheap
+  version.
 - No new nix capability, and no change to evaluation semantics.
-- No wrapper around `nix build` beyond argv and spawn. Materialize logic stays
-  where it is; this is not the place to move it.
+- No move of materialize logic. The crate calls `nix build` and reads what it
+  produced; the merge rules stay where they are.
 - The release and CI shell scripts also spell the flag (four scripts). They are
-  not rig invocations, the module cannot own them, and they stay.
-- No folding of the runners' return types into one. Only the spawn, the prefix,
-  and the failure detail are shared.
+  not rig invocations, the crate cannot own them, and they stay.
 - No capability probe or version check for the flags. rig keeps assuming a nix
   that has them.
 
 ## Further notes
 
 - Prior art, same tree: the failure-detail rule used to be five copies of one
-  sentence and became one module, argued the same way
-  ([`process.rs`](../../../runtime-rs/crates/rig-core/src/nix/process.rs)). The
-  shape of that change is worth checking against this one before the plan is
-  written.
+  sentence and became one module, argued the same way. That module moves as it
+  is, and checking this plan's shape against that change is the cheapest review
+  available.
 - Rejected: a proc macro or a builder type per subcommand. Thirteen call sites
   do not need a DSL, and a type hierarchy would add more surface than the six
   tokens it replaces.
-- Ordering is a readability matter only. The four one-token sites change bytes,
-  so converting them in one diff that does nothing else keeps their test updates
-  next to the change they belong to.
-- If there is a reason to leave the publisher's cert gap open, it did not turn
-  up while reading the code. Say so before the plan; that site's acceptance
-  changes with it.
+- Rejected: putting `rig-nix` above rig-core. rig-core's registry and session
+  code call nix, so that direction is a dependency cycle, and pretending
+  otherwise would mean moving registry code into the nix crate to break it.
+- Rejected: keeping `rig_core::nix` as a re-export after the move. It would cost
+  one line and keep every old import working, which is exactly why the old
+  imports would never be fixed.
+- The move must not edit the files it moves. Rename detection is what makes that
+  merge request readable, and the consolidation is the next one.
