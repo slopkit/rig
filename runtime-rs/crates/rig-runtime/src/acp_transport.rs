@@ -1384,10 +1384,8 @@ mod tests {
             "rig.acp.first-message"
         );
 
-        let rejected = select_subprotocol(
-            crate::reject::unauthorized(),
-            Some("rig.acp.first-message"),
-        );
+        let rejected =
+            select_subprotocol(crate::reject::unauthorized(), Some("rig.acp.first-message"));
         assert!(rejected
             .headers()
             .get(header::SEC_WEBSOCKET_PROTOCOL)
