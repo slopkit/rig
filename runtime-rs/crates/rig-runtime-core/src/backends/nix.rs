@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use rig_core::core::error::RigError;
 use rig_core::core::image_ref::is_session_image_ref;
-use rig_core::core::nix_system::host_nix_system;
 use rig_core::core::time::now_rfc3339_millis;
-use rig_core::nix::build::build_out_path;
-use rig_core::nix::eval::eval_catalog;
 use rig_core::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
 use rig_core::registry::pull::{
     load_user_repositories, pull_image, realize_pulled_image, KitConfig,
 };
+use rig_nix::build::build_out_path;
+use rig_nix::eval::eval_catalog;
+use rig_nix::system::host_nix_system;
 
 use crate::backends::{Backend, Capabilities};
 use crate::harness_runner::{context_env_from_context, session_secrets_for_root};
@@ -471,8 +471,8 @@ mod tests {
     #[test]
     fn a_catalog_ref_create_realizes_and_records_the_image() {
         use crate::test_support::{repo_config_lock, EnvVarGuard};
-        use rig_core::core::nix_system::host_nix_system;
         use rig_core::registry::local_images::open_rig_db;
+        use rig_nix::system::host_nix_system;
         let _lock = repo_config_lock();
         let dir = tempfile::tempdir().unwrap();
         let system = host_nix_system().expect("host system");

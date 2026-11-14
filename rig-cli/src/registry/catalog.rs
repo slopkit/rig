@@ -1,7 +1,7 @@
 //! Read the workspace catalog: layers and agents by name.
 //!
 //! Port of `rig/src/lib/catalog.ts`. Module data comes only from
-//! `nix::eval::eval_catalog` (which shells out to `nix eval .#rig.catalog`);
+//! `rig_nix::eval::eval_catalog` (which shells out to `nix eval .#rig.catalog`);
 //! this module never inspects `default.nix` or the workspace tree.
 
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::core::error::RigError;
-use crate::nix::eval::eval_catalog;
+use rig_nix::eval::eval_catalog;
 
 /// One layer declared by the workspace flake.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

@@ -13,10 +13,9 @@ use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-use crate::core::error::RigError;
-use crate::core::image_ref::ImageKind;
-use crate::nix::bin::resolve_nix;
-use crate::nix::process::failure_detail;
+use crate::bin::resolve_nix;
+use crate::process::failure_detail;
+use crate::Error;
 
 /// A skill declaration collected onto a layer or agent.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -338,13 +337,13 @@ pub fn clear_nix_eval_cache() {
 enum EvalFailure {
     /// `nix` itself failed (spawn error or non-zero exit). The attribute may be
     /// absent, so callers may map this to a "missing layer/agent" message.
-    Nix(RigError),
+    Nix(Error),
     /// `nix` exited 0 but its stdout was not a JSON value. Never a "missing"
     /// case: surfacing it avoids hiding a corrupt evaluator output.
-    InvalidJson(RigError),
+    InvalidJson(Error),
 }
 
-impl From<EvalFailure> for RigError {
+impl From<EvalFailure> for Error {
     fn from(failure: EvalFailure) -> Self {
         match failure {
             EvalFailure::Nix(err) | EvalFailure::InvalidJson(err) => err,
@@ -367,15 +366,13 @@ fn nix_eval_json_classified(
     let argv = eval_argv(&nix, installable, &ctx);
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).current_dir(root);
-    crate::core::tls::apply_nix_tls(&mut command);
+    crate::tls::apply_nix_tls(&mut command);
     let output = command
         .output()
-        .map_err(|e| EvalFailure::Nix(RigError::new(format!("failed to run nix: {e}"))))?;
+        .map_err(|e| EvalFailure::Nix(Error::new(format!("failed to run nix: {e}"))))?;
     if !output.status.success() {
         let detail = failure_detail(&output);
-        return Err(EvalFailure::Nix(RigError::new(map_nix_failure(
-            &detail, &ctx,
-        ))));
+        return Err(EvalFailure::Nix(Error::new(map_nix_failure(&detail, &ctx))));
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let value = parse_eval_stdout(&stdout).map_err(EvalFailure::InvalidJson)?;
@@ -389,15 +386,15 @@ pub fn nix_eval_json(
     root: &Path,
     installable: &str,
     ctx: EvalContext,
-) -> Result<serde_json::Value, RigError> {
-    nix_eval_json_classified(root, installable, ctx).map_err(RigError::from)
+) -> Result<serde_json::Value, Error> {
+    nix_eval_json_classified(root, installable, ctx).map_err(Error::from)
 }
 
 /// Parse `nix eval --json` stdout, matching the TS invalid-JSON message.
-fn parse_eval_stdout(stdout: &str) -> Result<serde_json::Value, RigError> {
+fn parse_eval_stdout(stdout: &str) -> Result<serde_json::Value, Error> {
     serde_json::from_str(stdout).map_err(|e| {
         let snippet: String = stdout.chars().take(500).collect();
-        RigError::new(format!("nix eval returned invalid JSON: {e}\n{snippet}"))
+        Error::new(format!("nix eval returned invalid JSON: {e}\n{snippet}"))
     })
 }
 
@@ -406,14 +403,14 @@ fn eval_typed<T: DeserializeOwned>(
     root: &Path,
     installable: &str,
     ctx: EvalContext,
-) -> Result<T, RigError> {
+) -> Result<T, Error> {
     let value = nix_eval_json(root, installable, ctx)?;
     serde_json::from_value(value)
-        .map_err(|e| RigError::new(format!("nix eval returned unexpected JSON: {e}")))
+        .map_err(|e| Error::new(format!("nix eval returned unexpected JSON: {e}")))
 }
 
 /// `.#rig.catalog` as a typed [`Catalog`].
-pub fn eval_catalog(root: &Path) -> Result<Catalog, RigError> {
+pub fn eval_catalog(root: &Path) -> Result<Catalog, Error> {
     let mut catalog: Catalog = eval_typed(
         root,
         ".#rig.catalog",
@@ -433,7 +430,7 @@ pub fn eval_catalog(root: &Path) -> Result<Catalog, RigError> {
 ///
 /// A failed eval maps to the missing-layer message; a successful eval whose
 /// JSON does not match [`LayerMeta`] is a distinct error naming the attribute.
-pub fn eval_layer(root: &Path, name: &str) -> Result<LayerMeta, RigError> {
+pub fn eval_layer(root: &Path, name: &str) -> Result<LayerMeta, Error> {
     let installable = format!(".#rig.catalog.layers.{}", nix_string(name));
     let ctx = EvalContext {
         command: "rig inspect".to_string(),
@@ -455,14 +452,14 @@ fn layer_from_eval(
     name: &str,
     installable: &str,
     result: Result<serde_json::Value, EvalFailure>,
-) -> Result<LayerMeta, RigError> {
+) -> Result<LayerMeta, Error> {
     let value = match result {
         Ok(value) => value,
         Err(EvalFailure::Nix(_)) => return Err(layer_missing(name)),
         Err(EvalFailure::InvalidJson(err)) => return Err(err),
     };
     let mut layer: LayerMeta = serde_json::from_value(value).map_err(|e| {
-        RigError::new(format!(
+        Error::new(format!(
             "nix eval of {installable} returned unexpected JSON: {e}"
         ))
     })?;
@@ -474,7 +471,7 @@ fn layer_from_eval(
 ///
 /// A failed eval maps to the missing-agent message; a successful eval whose
 /// JSON does not match [`AgentMeta`] is a distinct error naming the attribute.
-pub fn eval_agent(root: &Path, name: &str) -> Result<AgentMeta, RigError> {
+pub fn eval_agent(root: &Path, name: &str) -> Result<AgentMeta, Error> {
     let installable = format!(".#rig.catalog.agents.{}", nix_string(name));
     let ctx = EvalContext {
         command: "rig inspect".to_string(),
@@ -493,14 +490,14 @@ fn agent_from_eval(
     name: &str,
     installable: &str,
     result: Result<serde_json::Value, EvalFailure>,
-) -> Result<AgentMeta, RigError> {
+) -> Result<AgentMeta, Error> {
     let value = match result {
         Ok(value) => value,
         Err(EvalFailure::Nix(_)) => return Err(agent_missing(name)),
         Err(EvalFailure::InvalidJson(err)) => return Err(err),
     };
     serde_json::from_value(value).map_err(|e| {
-        RigError::new(format!(
+        Error::new(format!(
             "nix eval of {installable} returned unexpected JSON: {e}"
         ))
     })
@@ -514,9 +511,9 @@ fn agent_from_eval(
 pub fn eval_local_path(
     root: &Path,
     module_path: &str,
-    kind: ImageKind,
+    kind: &str,
     name: &str,
-) -> Result<LocalInspect, RigError> {
+) -> Result<LocalInspect, Error> {
     let apply = local_inspect_apply(module_path, kind, name);
     let ctx = || EvalContext {
         command: "rig inspect".to_string(),
@@ -526,36 +523,50 @@ pub fn eval_local_path(
         ..Default::default()
     };
     match kind {
-        ImageKind::Layer => {
+        "layer" => {
             let mut layer: LayerMeta = eval_typed(root, ".#rig.inspect", ctx())?;
             layer.normalize();
             Ok(LocalInspect::Layer(Box::new(layer)))
         }
-        ImageKind::Agent => {
+        "agent" => {
             let agent: AgentMeta = eval_typed(root, ".#rig.inspect", ctx())?;
             Ok(LocalInspect::Agent(Box::new(agent)))
         }
+        other => Err(unknown_kind(other)),
     }
 }
 
 /// The `--apply` template for `.#rig.inspect`, matching `evalLocalPath`.
-pub fn local_inspect_apply(module_path: &str, kind: ImageKind, name: &str) -> String {
+///
+/// `kind` arrives as the name the caller already holds (`"layer"`, `"agent"`)
+/// rather than as a rig type: this crate knows what a flake declares, not what
+/// rig does with it. An unrecognised name is refused by the caller that has to
+/// branch on it, not silently quoted into a nix expression.
+pub fn local_inspect_apply(module_path: &str, kind: &str, name: &str) -> String {
     format!(
         "inspect: inspect {{ path = builtins.toPath {}; kind = {}; name = {}; }}",
         nix_string(module_path),
-        nix_string(kind.as_str()),
+        nix_string(kind),
         nix_string(name)
     )
 }
 
-fn layer_missing(name: &str) -> RigError {
-    RigError::new(format!(
+/// A kind no `.#rig.inspect` call can answer. Worded here so the value the caller
+/// passed is in the message instead of a silently defaulted one.
+fn unknown_kind(kind: &str) -> Error {
+    Error::new(format!(
+        "unknown flake output kind '{kind}' (expected agent or layer)"
+    ))
+}
+
+fn layer_missing(name: &str) -> Error {
+    Error::new(format!(
         "layer '{name}' is not in this workspace\nor create it locally: rig new layer {name}"
     ))
 }
 
-fn agent_missing(name: &str) -> RigError {
-    RigError::new(format!(
+fn agent_missing(name: &str) -> Error {
+    Error::new(format!(
         "agent '{name}' not found (agents/{name}). Create it: rig new agent {name}"
     ))
 }
@@ -1084,7 +1095,7 @@ mod tests {
         let err = layer_from_eval(
             "bad",
             ".#rig.catalog.layers.\"bad\"",
-            Err(EvalFailure::InvalidJson(RigError::new(
+            Err(EvalFailure::InvalidJson(Error::new(
                 "nix eval returned invalid JSON: expected value at line 1",
             ))),
         )
@@ -1095,7 +1106,7 @@ mod tests {
         let err = agent_from_eval(
             "bad",
             ".#rig.catalog.agents.\"bad\"",
-            Err(EvalFailure::InvalidJson(RigError::new(
+            Err(EvalFailure::InvalidJson(Error::new(
                 "nix eval returned invalid JSON: expected value at line 1",
             ))),
         )
@@ -1109,7 +1120,7 @@ mod tests {
         let err = layer_from_eval(
             "nope",
             ".#rig.catalog.layers.\"nope\"",
-            Err(EvalFailure::Nix(RigError::new("attribute 'nope' missing"))),
+            Err(EvalFailure::Nix(Error::new("attribute 'nope' missing"))),
         )
         .unwrap_err();
         assert!(err.message.contains("is not in this workspace"));
@@ -1117,7 +1128,7 @@ mod tests {
         let err = agent_from_eval(
             "nope",
             ".#rig.catalog.agents.\"nope\"",
-            Err(EvalFailure::Nix(RigError::new("attribute 'nope' missing"))),
+            Err(EvalFailure::Nix(Error::new("attribute 'nope' missing"))),
         )
         .unwrap_err();
         assert!(err.message.contains("agent 'nope' not found (agents/nope)"));
@@ -1126,12 +1137,24 @@ mod tests {
     #[test]
     fn local_inspect_apply_matches_ts_template() {
         assert_eq!(
-            local_inspect_apply("/ws/layers/git/default.nix", ImageKind::Layer, "git"),
+            local_inspect_apply("/ws/layers/git/default.nix", "layer", "git"),
             "inspect: inspect { path = builtins.toPath \"/ws/layers/git/default.nix\"; kind = \"layer\"; name = \"git\"; }"
         );
         assert_eq!(
-            local_inspect_apply("/ws/agents/a/default.nix", ImageKind::Agent, "a"),
+            local_inspect_apply("/ws/agents/a/default.nix", "agent", "a"),
             "inspect: inspect { path = builtins.toPath \"/ws/agents/a/default.nix\"; kind = \"agent\"; name = \"a\"; }"
+        );
+    }
+
+    #[test]
+    fn an_unknown_kind_is_refused_by_name() {
+        let root = std::env::temp_dir().join(format!("rig-eval-kind-{}", std::process::id()));
+        // Refused before any eval: the kind is what picks the schema.
+        let err =
+            eval_local_path(&root, "/ws/layers/git/default.nix", "layerr", "git").unwrap_err();
+        assert_eq!(
+            err.message,
+            "unknown flake output kind 'layerr' (expected agent or layer)"
         );
     }
 

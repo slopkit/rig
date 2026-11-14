@@ -6,10 +6,10 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::core::error::RigError;
+use crate::Error;
 
 /// Resolve the Nix binary from the process environment and `PATH`.
-pub fn resolve_nix() -> Result<PathBuf, RigError> {
+pub fn resolve_nix() -> Result<PathBuf, Error> {
     resolve_nix_with(
         |key| std::env::var(key).ok().filter(|value| !value.is_empty()),
         which_on_path,
@@ -23,7 +23,7 @@ fn resolve_nix_with(
     env: impl Fn(&str) -> Option<String>,
     which: impl Fn(&str) -> Option<PathBuf>,
     exists: impl Fn(&Path) -> bool,
-) -> Result<PathBuf, RigError> {
+) -> Result<PathBuf, Error> {
     if let Some(nix) = env("NIX") {
         return Ok(PathBuf::from(nix));
     }
@@ -38,7 +38,7 @@ fn resolve_nix_with(
             return Ok(local);
         }
     }
-    Err(RigError::with_hint(
+    Err(Error::with_hint(
         "nix not found — install Nix and make sure it is on PATH",
         "run the SlopKit install script, or `rig update`",
     ))

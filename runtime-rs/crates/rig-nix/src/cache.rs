@@ -7,10 +7,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::core::error::RigError;
-use crate::nix::bin::resolve_nix;
-use crate::nix::narinfo::{narinfo_value, store_path_hash};
-use crate::nix::process::failure_detail;
+use crate::bin::resolve_nix;
+use crate::narinfo::{narinfo_value, store_path_hash};
+use crate::process::failure_detail;
+use crate::Error;
 
 /// `$RIG_NIX_CACHE_DIR` → `$XDG_CACHE_HOME/rig/nix-cache` → `~/.cache/rig/nix-cache`.
 pub fn default_cache_dir() -> PathBuf {
@@ -122,9 +122,9 @@ fn file_cache_has_hash(cache_dir: &Path, hash: &str, seen: &mut BTreeSet<String>
 }
 
 /// Copy `store_paths` into the local file cache (skips when already present).
-pub fn copy_to_cache(cache_dir: &Path, store_paths: &[String]) -> Result<(), RigError> {
+pub fn copy_to_cache(cache_dir: &Path, store_paths: &[String]) -> Result<(), Error> {
     std::fs::create_dir_all(cache_dir).map_err(|e| {
-        RigError::new(format!(
+        Error::new(format!(
             "failed to create cache dir {}: {e}",
             cache_dir.display()
         ))
@@ -178,12 +178,12 @@ pub fn copy_from_cache(
     substituter: &str,
     dest_store_root: &Path,
     store_paths: &[String],
-) -> Result<String, RigError> {
+) -> Result<String, Error> {
     if store_paths.is_empty() {
-        return Err(RigError::new("nix copy from cache: no store paths"));
+        return Err(Error::new("nix copy from cache: no store paths"));
     }
     std::fs::create_dir_all(dest_store_root).map_err(|e| {
-        RigError::new(format!(
+        Error::new(format!(
             "failed to create {}: {e}",
             dest_store_root.display()
         ))
@@ -217,17 +217,17 @@ fn store_basename(store_path: &str) -> String {
         .to_string()
 }
 
-fn run_nix(argv: &[String], label: &str) -> Result<(), RigError> {
+fn run_nix(argv: &[String], label: &str) -> Result<(), Error> {
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
-    crate::core::tls::apply_nix_tls(&mut command);
+    crate::tls::apply_nix_tls(&mut command);
     let output = command
         .output()
-        .map_err(|e| RigError::new(format!("failed to run nix: {e}")))?;
+        .map_err(|e| Error::new(format!("failed to run nix: {e}")))?;
     if output.status.success() {
         return Ok(());
     }
-    Err(RigError::new(format!(
+    Err(Error::new(format!(
         "{label} failed: {}",
         failure_detail(&output)
     )))

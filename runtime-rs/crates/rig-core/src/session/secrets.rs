@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use secretspec::Secrets;
 
 use crate::core::error::RigError;
-use crate::nix::eval::{eval_agent, AgentMeta};
 use crate::session::secretspec_util;
+use rig_nix::eval::{eval_agent, AgentMeta};
 
 #[derive(Debug, Clone, Default)]
 pub struct AgentSecrets {
@@ -322,7 +322,7 @@ pub fn format_missing_required(names: &[String], hints: &BTreeMap<String, String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nix::eval::LayerMeta;
+    use rig_nix::eval::LayerMeta;
 
     fn agent_with_layers() -> AgentMeta {
         let mut base = LayerMeta {
@@ -331,7 +331,7 @@ mod tests {
         };
         base.secrets.insert(
             "TOKEN".to_string(),
-            crate::nix::eval::Secret {
+            rig_nix::eval::Secret {
                 description: "tok".to_string(),
                 required: true,
                 ..Default::default()
@@ -339,7 +339,7 @@ mod tests {
         );
         base.secrets.insert(
             "OPT".to_string(),
-            crate::nix::eval::Secret {
+            rig_nix::eval::Secret {
                 description: "opt".to_string(),
                 required: false,
                 ..Default::default()
@@ -352,7 +352,7 @@ mod tests {
         // Same name as base: first occurrence (base) wins.
         git.secrets.insert(
             "TOKEN".to_string(),
-            crate::nix::eval::Secret {
+            rig_nix::eval::Secret {
                 description: "override".to_string(),
                 required: false,
                 ..Default::default()
@@ -360,7 +360,7 @@ mod tests {
         );
         git.secrets.insert(
             "GITLAB_TOKEN".to_string(),
-            crate::nix::eval::Secret {
+            rig_nix::eval::Secret {
                 description: "gl".to_string(),
                 required: true,
                 ..Default::default()

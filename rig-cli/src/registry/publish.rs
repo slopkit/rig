@@ -21,16 +21,10 @@ use crate::core::card::{
 use crate::core::error::RigError;
 use crate::core::fs::chmod_tree_writable;
 use crate::core::image_ref::{format_image_ref, parse_image_ref, ImageKind, ImageRef};
-use crate::core::nix_system::{
-    host_nix_system, parse_nix_system, try_closure_for_system, NixSystem,
-};
+use rig_nix::system::{host_nix_system, parse_nix_system, NixSystem};
+
+use crate::core::nix_system::try_closure_for_system;
 use crate::core::time::now_rfc3339_millis;
-use crate::nix::bin::resolve_nix;
-use crate::nix::build::{build_out_path, flake_installable};
-use crate::nix::cache::{copy_to_cache, default_cache_dir};
-use crate::nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
-use crate::nix::narinfo::{parse_narinfo, store_path_hash, NarinfoEntry};
-use crate::nix::prefetch;
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
     upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
@@ -43,6 +37,12 @@ use crate::registry::pull::{
 };
 use crate::registry::s3::{public_object_url, split_s3_repo, S3Client, S3Credentials};
 use crate::session::secrets_s3::load_s3_credentials;
+use rig_nix::bin::resolve_nix;
+use rig_nix::build::{build_out_path, flake_installable};
+use rig_nix::cache::{copy_to_cache, default_cache_dir};
+use rig_nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
+use rig_nix::narinfo::{parse_narinfo, store_path_hash, NarinfoEntry};
+use rig_nix::prefetch;
 
 /// Default repository for bare image refs.
 pub const DEFAULT_REPOSITORY: &str = "https://repo.slopkit.dev";
@@ -658,7 +658,7 @@ pub fn check_layer_imports(root: &Path, name: &str) -> Result<(), RigError> {
         }
         let body = std::fs::read_to_string(&file)
             .map_err(|e| RigError::new(format!("cannot read {}: {e}", file.display())))?;
-        for raw in crate::nix::source::import_targets(&body) {
+        for raw in rig_nix::source::import_targets(&body) {
             let base = file.parent().unwrap_or(Path::new("."));
             let target = normalize_lexical(&base.join(&raw));
             if target.strip_prefix(&root).is_err() {
@@ -2043,8 +2043,8 @@ pub fn s3_client_for_repo(repo: &str, creds: S3Credentials) -> Result<S3Client, 
 mod tests {
     use super::*;
     use crate::core::card::{CardSystemClosure, RepoCatalogEntry};
-    use crate::nix::eval::{Trigger, TriggerProvider};
     use crate::registry::pull::{RegistryDecl, RegistryLayers};
+    use rig_nix::eval::{Trigger, TriggerProvider};
 
     fn layer(name: &str, compose: &[&str], publish: bool) -> LayerInfo {
         LayerInfo {

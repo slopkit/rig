@@ -18,16 +18,18 @@ use crate::core::error::RigError;
 use crate::core::image_ref::{
     assert_safe_segment, format_image_ref, is_image_repo_ref, parse_image_ref, ImageKind, ImageRef,
 };
-use crate::core::nix_system::{apply_host_closure, NixSystem};
+use rig_nix::system::NixSystem;
+
+use crate::core::nix_system::apply_host_closure;
 use crate::core::paths::Paths;
 use crate::core::time::now_rfc3339_secs;
-use crate::nix::bin::resolve_nix;
-use crate::nix::cache::copy_from_cache;
-use crate::nix::prefetch;
-use crate::nix::process::failure_detail;
 use crate::registry::catalog::fetch_public_text;
 use crate::registry::local_images::realized_store_path;
 use crate::registry::s3::{public_object_url, split_s3_repo};
+use rig_nix::bin::resolve_nix;
+use rig_nix::cache::copy_from_cache;
+use rig_nix::prefetch;
+use rig_nix::process::failure_detail;
 
 /// Default repository for bare `name@tag` image pulls.
 pub const DEFAULT_IMAGE_REPOSITORY: &str = "https://repo.slopkit.dev";
@@ -737,7 +739,7 @@ pub fn flake_metadata(url: &str) -> Result<FlakeLockInfo, RigError> {
 fn run_nix(argv: &[String], label: &str) -> Result<Vec<u8>, RigError> {
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
-    crate::core::tls::apply_nix_tls(&mut command);
+    rig_nix::tls::apply_nix_tls(&mut command);
     let output = command
         .output()
         .map_err(|e| RigError::new(format!("failed to run nix: {e}")))?;

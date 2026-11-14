@@ -2,14 +2,14 @@
 //!
 //! Port of `rig/src/lib/push-source.ts`. When a path is omitted the current
 //! directory (then the workspace) is searched. Flake kind detection goes
-//! through `nix::source::flake_output_kind` (rnix) — never a text regex.
+//! through `rig_nix::source::flake_output_kind` (rnix) — never a text regex.
 
 use std::path::{Path, PathBuf};
 
 use crate::core::error::RigError;
 use crate::core::image_ref::{parse_image_ref, ImageKind, ImageRef};
 use crate::core::root::is_workspace_root;
-use crate::nix::source::flake_output_kind;
+use rig_nix::source::flake_output_kind;
 
 /// A discovered agent/layer source tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +69,7 @@ pub fn inspect_push_dir(dir: &Path, kit_root: &Path) -> Option<PushSource> {
     let mut kind = kind_from_workspace_path(kit_root, dir);
     if kind.is_none() {
         if let Some(text) = &flake {
-            kind = flake_output_kind(text);
+            kind = flake_output_kind(text).and_then(ImageKind::from_name);
         }
     }
     if kind.is_none() && default_nix.is_some() {

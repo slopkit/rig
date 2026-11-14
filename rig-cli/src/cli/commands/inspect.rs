@@ -29,10 +29,10 @@ use crate::core::image_ref::{is_image_repo_ref, ImageKind};
 use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::root::is_kit_root;
-use crate::nix::eval::{
+use crate::registry::local_images::{list_local_inspect_images, open_rig_db, LocalInspectImage};
+use rig_nix::eval::{
     eval_agent, eval_layer, eval_local_path, AgentMeta, Catalog, LayerMeta, LocalInspect,
 };
-use crate::registry::local_images::{list_local_inspect_images, open_rig_db, LocalInspectImage};
 
 /// One resolved inspect target, mirroring the TypeScript `InspectTarget`.
 #[derive(Debug, Clone)]
@@ -86,13 +86,11 @@ fn inspect(root: &Path, name: &str, cwd: &Path, out: &Output) -> Result<(), RigE
         let target = resolve_inspect_target(name, cwd, &catalog, &pulled)?;
         let path = target.path.clone().unwrap_or_default();
         match target.kind {
-            ImageKind::Layer => match eval_local_path(root, &path, ImageKind::Layer, &target.name)?
-            {
+            ImageKind::Layer => match eval_local_path(root, &path, "layer", &target.name)? {
                 LocalInspect::Layer(layer) => print_layer(&layer, out),
                 LocalInspect::Agent(_) => unreachable!("layer eval returned an agent"),
             },
-            ImageKind::Agent => match eval_local_path(root, &path, ImageKind::Agent, &target.name)?
-            {
+            ImageKind::Agent => match eval_local_path(root, &path, "agent", &target.name)? {
                 LocalInspect::Agent(agent) => print_agent(&agent, target.path.as_deref(), out),
                 LocalInspect::Layer(_) => unreachable!("agent eval returned a layer"),
             },

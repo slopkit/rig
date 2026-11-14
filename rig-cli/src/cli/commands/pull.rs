@@ -11,7 +11,6 @@ use crate::analytics::event::{AgentKind, AnalyticsErrorCategory, AnalyticsResult
 use crate::analytics::lifecycle::{self, PullCompleted};
 use crate::analytics::sanitize::sanitize_agent_ref;
 use crate::core::error::RigError;
-use crate::core::nix_system::host_nix_system;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
@@ -19,6 +18,7 @@ use crate::registry::pull::{
     find_kit_config, is_image_pull_ref, layer_cache_dir, load_kit_config, pull_image, pull_layer,
     realize_pulled_image, KitConfig,
 };
+use rig_nix::system::host_nix_system;
 
 pub fn run(root: &Path, reference: &str, out: &Output) -> i32 {
     let started = Instant::now();
@@ -41,6 +41,7 @@ fn pull_published_image(reference: &str, cfg: &KitConfig, out: &Output, started:
     let system = match host_nix_system() {
         Ok(system) => system,
         Err(err) => {
+            let err = RigError::from(err);
             emit_failure(reference, AgentKind::Agent, &err, started);
             out.error(&err);
             return 1;

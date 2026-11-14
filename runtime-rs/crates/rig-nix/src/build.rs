@@ -6,10 +6,10 @@ use std::process::{Command, Output};
 
 use serde::Deserialize;
 
-use crate::core::error::RigError;
-use crate::core::nix_system::{host_nix_system, NixSystem};
-use crate::nix::bin::resolve_nix;
-use crate::nix::process::failure_detail;
+use crate::bin::resolve_nix;
+use crate::process::failure_detail;
+use crate::system::{host_nix_system, NixSystem};
+use crate::Error;
 
 /// Result of materializing an agent.
 #[derive(Debug, Clone, Default)]
@@ -74,12 +74,12 @@ pub fn build_out_path_argv(nix: &Path, installable: &str) -> Vec<String> {
 }
 
 /// Build `installable` in `root` and return the first printed out path.
-pub fn build_out_path(root: &Path, installable: &str) -> Result<String, RigError> {
+pub fn build_out_path(root: &Path, installable: &str) -> Result<String, Error> {
     let nix = resolve_nix()?;
     let argv = build_out_path_argv(&nix, installable);
     let output = run_command(&argv, Some(root))?;
     if !output.status.success() {
-        return Err(RigError::new(format!(
+        return Err(Error::new(format!(
             "nix build {installable} failed: {}",
             failure_detail(&output)
         )));
@@ -87,7 +87,7 @@ pub fn build_out_path(root: &Path, installable: &str) -> Result<String, RigError
     let stdout = String::from_utf8_lossy(&output.stdout);
     let out = stdout.split_whitespace().next().unwrap_or("");
     if out.is_empty() {
-        return Err(RigError::new(format!(
+        return Err(Error::new(format!(
             "nix build {installable} produced no output"
         )));
     }
@@ -99,31 +99,31 @@ pub fn materialize(
     root: &Path,
     agent: &str,
     system: NixSystem,
-) -> Result<MaterializeResult, RigError> {
+) -> Result<MaterializeResult, Error> {
     let installable = flake_installable(".", &format!("agents-{agent}"), system);
     let out_dir = root.join(".agent");
     if out_dir.exists() {
         std::fs::remove_dir_all(&out_dir)
-            .map_err(|e| RigError::new(format!("failed to remove {}: {e}", out_dir.display())))?;
+            .map_err(|e| Error::new(format!("failed to remove {}: {e}", out_dir.display())))?;
     }
     let nix = resolve_nix()?;
     let argv = materialize_argv(&nix, &installable, &out_dir);
     let output = run_command(&argv, Some(root))?;
     if !output.status.success() {
-        return Err(RigError::new(format!(
+        return Err(Error::new(format!(
             "nix build {installable} failed: {}",
             failure_detail(&output)
         )));
     }
     let compose_path = out_dir.join("compose.json");
     if !compose_path.exists() {
-        return Err(RigError::new(format!(
+        return Err(Error::new(format!(
             "nix build {installable} -o {} produced no output",
             out_dir.display()
         )));
     }
     let store_path = std::fs::canonicalize(&out_dir)
-        .map_err(|e| RigError::new(format!("failed to resolve {}: {e}", out_dir.display())))?
+        .map_err(|e| Error::new(format!("failed to resolve {}: {e}", out_dir.display())))?
         .to_string_lossy()
         .into_owned();
     let compose = read_compose(&compose_path)?;
@@ -146,31 +146,31 @@ struct Compose {
     mcp_servers: Vec<String>,
 }
 
-fn read_compose(path: &Path) -> Result<Compose, RigError> {
+fn read_compose(path: &Path) -> Result<Compose, Error> {
     let bytes = std::fs::read(path)
-        .map_err(|e| RigError::new(format!("failed to read {}: {e}", path.display())))?;
+        .map_err(|e| Error::new(format!("failed to read {}: {e}", path.display())))?;
     serde_json::from_slice(&bytes)
-        .map_err(|e| RigError::new(format!("invalid compose.json at {}: {e}", path.display())))
+        .map_err(|e| Error::new(format!("invalid compose.json at {}: {e}", path.display())))
 }
 
 /// Every regular file under `dir`, as sorted `/`-joined relative paths.
-fn collect_files(dir: &Path) -> Result<Vec<String>, RigError> {
+fn collect_files(dir: &Path) -> Result<Vec<String>, Error> {
     let mut files = Vec::new();
     walk_files(dir, dir, &mut files)?;
     files.sort();
     Ok(files)
 }
 
-fn walk_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> Result<(), RigError> {
+fn walk_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> Result<(), Error> {
     let entries = std::fs::read_dir(dir)
-        .map_err(|e| RigError::new(format!("failed to read {}: {e}", dir.display())))?;
+        .map_err(|e| Error::new(format!("failed to read {}: {e}", dir.display())))?;
     for entry in entries {
         let entry =
-            entry.map_err(|e| RigError::new(format!("failed to read {}: {e}", dir.display())))?;
+            entry.map_err(|e| Error::new(format!("failed to read {}: {e}", dir.display())))?;
         let path = entry.path();
         let file_type = entry
             .file_type()
-            .map_err(|e| RigError::new(format!("failed to stat {}: {e}", path.display())))?;
+            .map_err(|e| Error::new(format!("failed to stat {}: {e}", path.display())))?;
         if file_type.is_dir() {
             walk_files(root, &path, files)?;
         } else {
@@ -181,22 +181,22 @@ fn walk_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> Result<(), Ri
     Ok(())
 }
 
-fn run_command(argv: &[String], cwd: Option<&Path>) -> Result<Output, RigError> {
+fn run_command(argv: &[String], cwd: Option<&Path>) -> Result<Output, Error> {
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     if let Some(dir) = cwd {
         command.current_dir(dir);
     }
-    crate::core::tls::apply_nix_tls(&mut command);
+    crate::tls::apply_nix_tls(&mut command);
     command
         .output()
-        .map_err(|e| RigError::new(format!("failed to run nix: {e}")))
+        .map_err(|e| Error::new(format!("failed to run nix: {e}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::nix_system::{host_nix_system, parse_nix_system, NIX_SYSTEMS};
+    use crate::system::{host_nix_system, parse_nix_system, NIX_SYSTEMS};
 
     fn other_system(host: NixSystem) -> NixSystem {
         NIX_SYSTEMS

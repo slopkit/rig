@@ -427,7 +427,7 @@ pub struct PrepareInput {
 /// Realize the runtime's `nix` into the shared store and return its
 /// `/nix/store/…/bin` dir. `None` on nix-portable or when the copy fails.
 fn ensure_store_nix(root_store_path: &str) -> Option<String> {
-    let nix = std::fs::canonicalize(rig_core::nix::bin::resolve_nix().ok()?).ok()?;
+    let nix = std::fs::canonicalize(rig_nix::bin::resolve_nix().ok()?).ok()?;
     let s = nix.to_string_lossy();
     let name = s
         .strip_prefix("/nix/store/")?
