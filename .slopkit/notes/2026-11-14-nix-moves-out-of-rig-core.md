@@ -1,7 +1,10 @@
 # Doc pass: nix moves out of `rig-core` into `rig-nix`
 
-Documenter pass over `3aa3512` (`chore(release): 0.4.231 [skip ci]`), which was
-pushed straight to `main` with no source MR, so this note is a commit comment.
+Documenter pass over `3aa3512` (`chore(release): 0.4.231 [skip ci]`). The release
+commit was pushed straight to `main` with no source MR in this session, so the
+pass opened as a commit comment; the merge note was then landed on the default
+branch as `e3cf5a7` (`docs: note the rig-nix move and repair the stale narinfo
+paths`) rather than kept as a commit-comment-only artifact.
 The release commit itself touches only `VERSION`, `package.json` and
 `client/package.json`. What it carries is the code landed just before it:
 `5ebf7c2` (`core: move nix invocation into the rig-nix crate`), merged as
@@ -71,6 +74,15 @@ reference the change needed, and it sits next to the code it governs.
 - `git diff --stat 0d7e094 fef5963`: `runtime-rs/crates/rig-nix/` added,
   `rig-core/src/nix/` and `rig-cli/src/nix/mod.rs` removed, callers rewritten to
   `rig_nix::…`.
-- `grep -rn "rig-core/src/nix" docs/` returns only the 2026-09-02 design record;
-  `grep -rn "rig-core/src/nix" .slopkit/notes/` returns only the note patched
-  here.
+- `grep -rn "rig-core/src/nix" docs/` returns two files, not one: the 2026-09-02
+  design record (its link target on line 64) and
+  `docs/superpowers/specs/2026-10-02-rust-rig-cli-design.md`, where section 13
+  added by `2f01ce2` quotes the old paths to say what moved and names them again
+  under "Stale references, left as written".
+- `grep -rn "rig-core/src/nix" .slopkit/notes/` returns this note and the patched
+  [`2026-11-13-one-narinfo-and-one-cwd.md`](./2026-11-13-one-narinfo-and-one-cwd.md),
+  whose line 29 keeps the old creation path on purpose — it records where the
+  module was born; the sentence after it carries the new path.
+- Still naming the old path outside those two: `.slopkit/plans/` (the epic and
+  task plans that specify the move) and `.slopkit/specs/runtime-privilege` and
+  `janitor-error-kind`, kept as approved inputs for the reasons above.
