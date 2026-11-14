@@ -6,8 +6,8 @@ parent: rig-nix-crate
 spec: janitor-nix-invocation
 source_mr_iid: 86
 split_from_mr_iid: 86
+mr_iid: 87
 ---
-
 # Task: nix lives in rig-nix, and every caller names the crate
 
 **Outcome:** `runtime-rs/crates/rig-nix` is a workspace member and a path dependency of the CLI, it holds what rig knows about invoking nix, it depends on no rig crate, and no `crate::nix::` or `rig_core::nix::` path compiles any more.
