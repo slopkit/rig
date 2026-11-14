@@ -10,6 +10,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use rig_core::core::error::RigError;
+use rig_nix::process::failure_detail;
 use serde::{Deserialize, Serialize};
 
 use crate::bwrap::nix_store_source;
@@ -424,8 +425,22 @@ pub struct PrepareInput {
     pub gitlab_host: Option<String>,
 }
 
+/// The exact `nix copy --to local?root=<root> <store-path>` argv.
+pub fn store_copy_argv(nix: &Path, package: &str, dest_root: &Path) -> Vec<String> {
+    let mut argv = rig_nix::command::prefix(nix);
+    argv.push("copy".to_string());
+    argv.push("--to".to_string());
+    argv.push(format!("local?root={}", dest_root.display()));
+    argv.push(package.to_string());
+    argv
+}
+
 /// Realize the runtime's `nix` into the shared store and return its
 /// `/nix/store/…/bin` dir. `None` on nix-portable or when the copy fails.
+///
+/// A failed copy is not a session failure: the session runs without the store's
+/// nix. The reason still reaches the runtime log, which is the diagnostic the
+/// inherited stderr used to carry.
 fn ensure_store_nix(root_store_path: &str) -> Option<String> {
     let nix = std::fs::canonicalize(rig_nix::bin::resolve_nix().ok()?).ok()?;
     let s = nix.to_string_lossy();
@@ -438,19 +453,23 @@ fn ensure_store_nix(root_store_path: &str) -> Option<String> {
     let root = Path::new(&store_dir).parent()?.parent()?;
     let pkg = format!("/nix/store/{name}");
     if !Path::new(&store_dir).join(&name).exists() {
-        let status = Command::new(&nix)
-            .args([
-                "--extra-experimental-features",
-                "nix-command flakes",
-                "copy",
-                "--to",
-                &format!("local?root={}", root.display()),
-                &pkg,
-            ])
-            .status()
-            .ok()?;
-        if !status.success() {
-            return None;
+        let argv = store_copy_argv(&nix, &pkg, root);
+        match rig_nix::command::run(&argv, &rig_nix::command::cache_dir(), None) {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                runtime_log(format!(
+                    "nix copy into the session store failed: {}",
+                    failure_detail(&output)
+                ));
+                return None;
+            }
+            Err(err) => {
+                runtime_log(format!(
+                    "nix copy into the session store failed: {}",
+                    err.message
+                ));
+                return None;
+            }
         }
     }
     Some(format!("/nix/store/{name}/bin"))
@@ -567,6 +586,32 @@ mod tests {
                 "{bad} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn store_copy_argv_carries_both_feature_tokens() {
+        assert_eq!(
+            store_copy_argv(
+                Path::new("/nix/store/abc-nix/bin/nix"),
+                "/nix/store/abc-nix",
+                Path::new("/data/store")
+            ),
+            {
+                let mut expected =
+                    rig_nix::command::prefix(Path::new("/nix/store/abc-nix/bin/nix"));
+                expected.extend(
+                    [
+                        "copy",
+                        "--to",
+                        "local?root=/data/store",
+                        "/nix/store/abc-nix",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+                expected
+            }
+        );
     }
 
     #[test]

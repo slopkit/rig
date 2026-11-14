@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use regex::Regex;
@@ -14,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::bin::resolve_nix;
+use crate::command;
 use crate::process::failure_detail;
 use crate::Error;
 
@@ -282,17 +282,11 @@ pub struct EvalContext {
 
 /// Build the exact `nix eval` argv. Pure so tests never spawn a process.
 pub fn eval_argv(nix: &Path, installable: &str, ctx: &EvalContext) -> Vec<String> {
-    let mut argv = vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command".to_string(),
-        "--extra-experimental-features".to_string(),
-        "flakes".to_string(),
-        "eval".to_string(),
-        "--json".to_string(),
-        "--no-update-lock-file".to_string(),
-        "--no-write-lock-file".to_string(),
-    ];
+    let mut argv = command::prefix(nix);
+    argv.push("eval".to_string());
+    argv.push("--json".to_string());
+    argv.push("--no-update-lock-file".to_string());
+    argv.push("--no-write-lock-file".to_string());
     if ctx.impure {
         argv.push("--impure".to_string());
     }
@@ -364,12 +358,8 @@ fn nix_eval_json_classified(
     }
     let nix = resolve_nix().map_err(EvalFailure::Nix)?;
     let argv = eval_argv(&nix, installable, &ctx);
-    let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]).current_dir(root);
-    crate::tls::apply_nix_tls(&mut command);
-    let output = command
-        .output()
-        .map_err(|e| EvalFailure::Nix(Error::new(format!("failed to run nix: {e}"))))?;
+    let output =
+        command::run(&argv, &command::cache_dir(), Some(root)).map_err(EvalFailure::Nix)?;
     if !output.status.success() {
         let detail = failure_detail(&output);
         return Err(EvalFailure::Nix(Error::new(map_nix_failure(&detail, &ctx))));
@@ -792,17 +782,20 @@ mod tests {
 
     #[test]
     fn builds_ts_equivalent_argv() {
-        let argv = eval_argv(Path::new("/nix/bin/nix"), ".#rig.catalog", &ctx());
-        assert_eq!(argv[0], "/nix/bin/nix");
-        assert!(argv
-            .windows(2)
-            .any(|w| w == ["--extra-experimental-features", "nix-command"]));
-        assert!(argv
-            .windows(2)
-            .any(|w| w == ["--extra-experimental-features", "flakes"]));
-        assert!(argv.contains(&"eval".to_string()));
-        assert!(argv.contains(&"--json".to_string()));
-        assert!(argv.last().unwrap() == ".#rig.catalog");
+        let nix = Path::new("/nix/bin/nix");
+        let mut expected = command::prefix(nix);
+        expected.extend(
+            [
+                "eval",
+                "--json",
+                "--no-update-lock-file",
+                "--no-write-lock-file",
+                ".#rig.catalog",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        assert_eq!(eval_argv(nix, ".#rig.catalog", &ctx()), expected);
     }
 
     #[test]

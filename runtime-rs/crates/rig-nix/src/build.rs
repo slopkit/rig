@@ -2,11 +2,12 @@
 //! an out path for publish. All argv is built by pure functions.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use serde::Deserialize;
 
 use crate::bin::resolve_nix;
+use crate::command;
 use crate::process::failure_detail;
 use crate::system::{host_nix_system, NixSystem};
 use crate::Error;
@@ -45,32 +46,24 @@ pub fn flake_installable_for(
 
 /// The exact materialize argv.
 pub fn materialize_argv(nix: &Path, installable: &str, out_dir: &Path) -> Vec<String> {
-    vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command".to_string(),
-        "--extra-experimental-features".to_string(),
-        "flakes".to_string(),
-        "build".to_string(),
-        "--no-update-lock-file".to_string(),
-        "--no-write-lock-file".to_string(),
-        installable.to_string(),
-        "-o".to_string(),
-        out_dir.to_string_lossy().into_owned(),
-    ]
+    let mut argv = command::prefix(nix);
+    argv.push("build".to_string());
+    argv.push("--no-update-lock-file".to_string());
+    argv.push("--no-write-lock-file".to_string());
+    argv.push(installable.to_string());
+    argv.push("-o".to_string());
+    argv.push(out_dir.to_string_lossy().into_owned());
+    argv
 }
 
 /// The exact `nix build --print-out-paths` argv.
 pub fn build_out_path_argv(nix: &Path, installable: &str) -> Vec<String> {
-    vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command flakes".to_string(),
-        "build".to_string(),
-        installable.to_string(),
-        "--print-out-paths".to_string(),
-        "--no-link".to_string(),
-    ]
+    let mut argv = command::prefix(nix);
+    argv.push("build".to_string());
+    argv.push(installable.to_string());
+    argv.push("--print-out-paths".to_string());
+    argv.push("--no-link".to_string());
+    argv
 }
 
 /// Build `installable` in `root` and return the first printed out path.
@@ -182,15 +175,7 @@ fn walk_files(root: &Path, dir: &Path, files: &mut Vec<String>) -> Result<(), Er
 }
 
 fn run_command(argv: &[String], cwd: Option<&Path>) -> Result<Output, Error> {
-    let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]);
-    if let Some(dir) = cwd {
-        command.current_dir(dir);
-    }
-    crate::tls::apply_nix_tls(&mut command);
-    command
-        .output()
-        .map_err(|e| Error::new(format!("failed to run nix: {e}")))
+    command::run(argv, &command::cache_dir(), cwd)
 }
 
 #[cfg(test)]
@@ -252,22 +237,22 @@ mod tests {
                 ".#agents-a",
                 Path::new("/ws/.agent")
             ),
-            vec![
-                "/nix/bin/nix",
-                "--extra-experimental-features",
-                "nix-command",
-                "--extra-experimental-features",
-                "flakes",
-                "build",
-                "--no-update-lock-file",
-                "--no-write-lock-file",
-                ".#agents-a",
-                "-o",
-                "/ws/.agent",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>()
+            {
+                let mut expected = command::prefix(Path::new("/nix/bin/nix"));
+                expected.extend(
+                    [
+                        "build",
+                        "--no-update-lock-file",
+                        "--no-write-lock-file",
+                        ".#agents-a",
+                        "-o",
+                        "/ws/.agent",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+                expected
+            },
         );
     }
 
@@ -275,18 +260,20 @@ mod tests {
     fn build_out_path_argv_matches_ts() {
         assert_eq!(
             build_out_path_argv(Path::new("/nix/bin/nix"), "/ws#agents-a-root"),
-            vec![
-                "/nix/bin/nix",
-                "--extra-experimental-features",
-                "nix-command flakes",
-                "build",
-                "/ws#agents-a-root",
-                "--print-out-paths",
-                "--no-link",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>()
+            {
+                let mut expected = command::prefix(Path::new("/nix/bin/nix"));
+                expected.extend(
+                    [
+                        "build",
+                        "/ws#agents-a-root",
+                        "--print-out-paths",
+                        "--no-link",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+                expected
+            },
         );
     }
 }

@@ -8,11 +8,15 @@
 //! inspects Nix source text (via `rnix`); `narinfo` owns the binary-cache metadata
 //! format the writer and the reader share; `process` is the one description of
 //! what a failed `nix` command tells the user; `system` is the pure half of the
-//! system table; `tls` collects the PEM fragments and points a nix child at them.
+//! system table; `tls` collects the PEM fragments and points a nix child at them;
+//! `command` is the one place a nix command line is spelled and the only place a
+//! nix child is started, so a new flag or a new call is one edit and no spawn can
+//! miss the CA bundle.
 
 pub mod bin;
 pub mod build;
 pub mod cache;
+pub mod command;
 pub mod error;
 pub mod eval;
 pub mod narinfo;
