@@ -499,7 +499,7 @@ because the code push touched the `.rig-code-paths` anchor, so its diff is
 | File | Holds |
 |---|---|
 | `mod.rs` | router, middleware, handlers, view types, shared helpers, and the whole `mod tests` |
-| `shell.rs` | page CSS, `document_head`, the site bar, the settings modal, the shared page script, the Stop form |
+| `shell.rs` | page CSS, `page_document` (the one document skeleton), `document_head`, the site bar, the settings modal, the shared page script, the Stop form |
 | `page_summary.rs`, `page_detail.rs`, `page_agent.rs`, `page_error.rs` | one page's markup each; `connect_editor_modal` moved with the detail page, its only caller |
 | `script_chat.rs`, `script_process.rs`, `script_start_agent.rs`, `script_summary_refresh.rs` | the four embedded script bodies |
 
@@ -620,6 +620,46 @@ renders a card and requires none of them. The title checks are
 `a_name_with_a_quote_and_a_bracket_is_escaped_once_in_the_title`; the base
 checks are `a_base_with_a_quote_still_yields_a_parseable_import_map` and
 `a_base_with_a_quote_cannot_close_the_import_map`.
+
+### Seventh pass: one document skeleton, one rejection body
+
+The sixth pass left the document open. `Head` stops at `</head>`, so each page
+closed the document itself. Three of the four copied the same wrapper, and the
+agent page put `document_head` output inside a second `<!doctype html><html>
+<head>`. That nested a whole document in its own `<head>`, and browsers merged
+the two quietly instead of failing. The janitor branch pinned the skeleton and
+split the rejection bodies out.
+
+**`page_document(Page { … })` is the only place the document opens and closes.**
+It emits the head, `<body>` with the page's class, the site bar, the
+page's own body, the settings dialog, and the page scripts. A page module
+supplies what differs and nothing else, so a fifth page cannot invent a second
+skeleton.
+
+**`body_class` is `&'static str`.** `page_document` writes it into a
+`<body class="…">` attribute unescaped, so only a page-module literal belongs
+there, never a session name or anything else a request supplies. The type is
+the guard: a `&str` from a request no longer compiles.
+
+**The page test counts, not just contains.**
+`every_runtime_page_carries_the_kit_hooks_and_the_three_modules` already
+rendered all four pages, but `contains` cannot see a doubled skeleton, which is
+why the agent page shipped one. It now asserts the page opens with
+`<!DOCTYPE html>` and that `<!DOCTYPE html>`, `<html`, `<head>`, and `</html>`
+each appear exactly once.
+
+**Rejection text is wire, and `reject.rs` is its one definition.**
+`unauthorized()` (`401`, `unauthorized\n`) and `session_not_found()` (`404`,
+`session not found\n`) replace the literals the auth middleware, the WebSocket
+routes, the webhook ingress, and the page POST routes each carried. All three
+`401` causes (no credential, a rejected credential, a missing scope) answer the
+same body, because which one failed is not the caller's business.
+`rig attach` keys its own error text off those bytes
+(`connect_error_message` matches `401`/`unauthorized`; see
+[`2026-10-31-editor-acp-proxy-design.md`](./2026-10-31-editor-acp-proxy-design.md)),
+so a reworded body would change a user-facing message. The module's test
+`each_rejection_keeps_the_bytes_the_client_keys_off` pins status and body of
+both helpers, which makes the module doc a contract instead of a comment.
 
 ### Docs still to update
 
