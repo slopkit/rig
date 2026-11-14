@@ -6,8 +6,8 @@ parent: rig-nix-crate
 spec: janitor-nix-invocation
 source_mr_iid: 86
 split_from_mr_iid: 86
+mr_iid: 88
 ---
-
 # Task: One nix command line, and the CA bundle on every spawn
 
 **Outcome:** one module in `rig-nix` owns the feature prefix, the argv prefix and the one spawn that applies the TLS env, so no call site names a flag, every nix invocation inherits the certificates rig trusts, and a publish whose remote prefetch fails reports the fetch and nix's output instead of rebuilding from card metadata.
