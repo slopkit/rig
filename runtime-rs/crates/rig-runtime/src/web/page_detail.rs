@@ -5,9 +5,7 @@ use rig_core::core::html::{self, esc};
 
 use super::script_chat::CHAT_SCRIPT;
 use super::script_process::PROCESS_SCRIPT;
-use super::shell::{
-    document_head, page_scripts, settings_panel, site_navbar, stop_form, DETAIL_CSS,
-};
+use super::shell::{page_document, page_scripts, site_navbar, stop_form, Page, DETAIL_CSS};
 use super::{
     status_chip_class, SessionDetailView, LOGS_WS_HEARTBEAT_MS, LOGS_WS_RECONNECT_MS,
     LOGS_WS_STALE_MS, LOG_CATEGORIES,
@@ -115,11 +113,8 @@ pub(super) fn render_detail_page(view: &SessionDetailView, token_state: &str) ->
         connect_button_mobile = connect_button_mobile,
         stop = stop,
     );
-    format!(
-        r##"{head}
-<body class="session-page">
-  {navbar}
-  <header class="session-nav">
+    let body = format!(
+        r##"  <header class="session-nav">
     <div class="session-nav-center">
       <img class="avatar avatar-sm" src="{avatar}" data-avatar-fallback="{avatar_fallback}" alt="" />
       <p class="session-id">{name}</p>
@@ -151,15 +146,7 @@ pub(super) fn render_detail_page(view: &SessionDetailView, token_state: &str) ->
     ></slopkit-chat>
     <pre id="pane-process" class="log-pane" role="tabpanel" data-stream="process"></pre>
   </div>
-  {connect_editor_modal}
-  {settings}
-  {scripts}
-  {chat}
-</body>
-</html>
-"##,
-        head = document_head(&format!("{} — SlopKit Rig", view.name), DETAIL_CSS,),
-        navbar = site_navbar(None, &nav_actions),
+  {connect_editor_modal}"##,
         avatar = view.avatar_src,
         avatar_fallback = view.avatar_fallback,
         name = esc(&view.name),
@@ -174,10 +161,22 @@ pub(super) fn render_detail_page(view: &SessionDetailView, token_state: &str) ->
             String::new()
         },
         stop = stop,
-        settings = settings_panel(token_state),
-        scripts = page_scripts(&process_script(view, valid)),
-        chat = chat_script(view, valid),
-    )
+    );
+    let scripts = format!(
+        "{}\n  {}",
+        page_scripts(&process_script(view, valid)),
+        chat_script(view, valid)
+    );
+    let title = format!("{} — SlopKit Rig", view.name);
+    page_document(Page {
+        title: &title,
+        css: DETAIL_CSS,
+        body_class: "session-page",
+        navbar: site_navbar(None, &nav_actions),
+        body,
+        token_state,
+        scripts,
+    })
 }
 
 /// The reason a session failed, shown on the session page. A session that is

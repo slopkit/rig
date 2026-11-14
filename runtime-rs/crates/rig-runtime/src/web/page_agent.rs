@@ -3,7 +3,7 @@
 use rig_core::core::html::{self, esc, NavItem};
 use rig_runtime_core::web::StartAgentOption;
 
-use super::shell::{document_head, page_scripts, settings_panel, site_navbar, DETAIL_CSS};
+use super::shell::{page_document, page_scripts, site_navbar, Page, DETAIL_CSS};
 
 /// The agent card page: identity, what it declares, and the editor block.
 pub(super) fn render_agent_page(agent: &StartAgentOption, token_state: &str) -> String {
@@ -63,26 +63,16 @@ pub(super) fn render_agent_page(agent: &StartAgentOption, token_state: &str) -> 
         },
         secrets = secrets,
     );
-    format!(
-        r##"<!doctype html>
-<html lang="en">
-<head>
-  {head}
-</head>
-<body class="agent-page">
-  {navbar}
-  {body}
-  {settings}
-  {scripts}
-</body>
-</html>
-"##,
-        head = document_head(&format!("{} — SlopKit Rig", agent.name), DETAIL_CSS),
-        navbar = site_navbar(Some(NavItem::Sessions), ""),
-        body = body,
-        settings = settings_panel(token_state),
-        scripts = page_scripts(""),
-    )
+    let title = format!("{} — SlopKit Rig", agent.name);
+    page_document(Page {
+        title: &title,
+        css: DETAIL_CSS,
+        body_class: "agent-page",
+        navbar: site_navbar(Some(NavItem::Sessions), ""),
+        body,
+        token_state,
+        scripts: page_scripts(""),
+    })
 }
 
 /// The "connect an editor" block, on a session page or an agent card.

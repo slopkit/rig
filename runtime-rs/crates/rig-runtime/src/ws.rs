@@ -75,10 +75,10 @@ pub async fn logs_ws(
     ws: WebSocketUpgrade,
 ) -> Response {
     if !ws_authorized(&state, &headers, &query) {
-        return (axum::http::StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return crate::reject::unauthorized();
     }
     let Ok(Some(session)) = state.registry.resolve(&id) else {
-        return (axum::http::StatusCode::NOT_FOUND, "session not found\n").into_response();
+        return crate::reject::session_not_found();
     };
     ws.on_upgrade(move |socket| logs_loop(socket, session.id))
 }
@@ -134,10 +134,10 @@ pub async fn attach_ws(
     ws: WebSocketUpgrade,
 ) -> Response {
     if !ws_authorized(&state, &headers, &query) {
-        return (axum::http::StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return crate::reject::unauthorized();
     }
     let Ok(Some(session)) = state.registry.resolve(&id) else {
-        return (axum::http::StatusCode::NOT_FOUND, "session not found\n").into_response();
+        return crate::reject::session_not_found();
     };
     if !session.status.is_live() || session.status == SessionStatus::Suspended {
         return (
@@ -198,10 +198,10 @@ pub async fn shell_ws(
     ws: WebSocketUpgrade,
 ) -> Response {
     if !ws_authorized(&state, &headers, &query) {
-        return (axum::http::StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return crate::reject::unauthorized();
     }
     let Ok(Some(session)) = state.registry.resolve(&id) else {
-        return (axum::http::StatusCode::NOT_FOUND, "session not found\n").into_response();
+        return crate::reject::session_not_found();
     };
     if matches!(
         session.status,
@@ -250,13 +250,13 @@ pub async fn exec_ws(
         .and_then(|presented| state.tokens.validate(presented))
         .or_else(|| crate::authenticate(&state, &headers))
     else {
-        return (axum::http::StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return crate::reject::unauthorized();
     };
     let Ok(Some(session)) = state.registry.resolve(&id) else {
-        return (axum::http::StatusCode::NOT_FOUND, "session not found\n").into_response();
+        return crate::reject::session_not_found();
     };
     if !(token.admits(&session.id) && token.allows(scope::ACP)) {
-        return (axum::http::StatusCode::UNAUTHORIZED, "unauthorized\n").into_response();
+        return crate::reject::unauthorized();
     }
     if matches!(
         session.status,

@@ -40,6 +40,7 @@ use rig_runtime_core::web::{
     session_rss_bytes, token_cookie_header, TOKEN_COOKIE,
 };
 
+use crate::reject::unauthorized;
 use crate::AppState;
 use page_agent::render_agent_page;
 use page_detail::render_detail_page;
@@ -189,12 +190,6 @@ fn error_page(
 ) -> Response {
     let page = render_error_page(title, message, token_state(state, headers));
     (status, Html(page)).into_response()
-}
-
-/// The POST routes answer a missing or stale cookie with a bare body: the caller
-/// is a form submit, and the page behind it is where signing in happens.
-fn unauthorized() -> Response {
-    (StatusCode::UNAUTHORIZED, "unauthorized\n").into_response()
 }
 
 /// One trimmed form field. A field the form did not carry reads as `""`, so a

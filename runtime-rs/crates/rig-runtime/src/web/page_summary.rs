@@ -7,7 +7,7 @@ use rig_runtime_core::web::StartAgentOption;
 
 use super::script_start_agent::START_AGENT_SCRIPT;
 use super::script_summary_refresh::SUMMARY_REFRESH_SCRIPT;
-use super::shell::{document_head, page_scripts, settings_panel, site_navbar, stop_form};
+use super::shell::{page_document, page_scripts, site_navbar, stop_form, Page};
 use super::{agent_initials, status_chip_class, status_rank, SessionSummaryView};
 
 pub(super) fn render_summary_page(
@@ -16,7 +16,7 @@ pub(super) fn render_summary_page(
     agents: &[StartAgentOption],
     show_archived: bool,
 ) -> String {
-    let body = if sessions.is_empty() {
+    let list_body = if sessions.is_empty() {
         r#"<p class="empty">No agents running</p>"#.to_string()
     } else {
         let mut ordered: Vec<&SessionSummaryView> = sessions.iter().collect();
@@ -28,17 +28,14 @@ pub(super) fn render_summary_page(
             .collect();
         format!(r#"<ul class="catalog-list">{rows}</ul>"#)
     };
-    let list = format!(r#"<div id="session-list">{body}</div>"#);
+    let list = format!(r#"<div id="session-list">{list_body}</div>"#);
     let archived_link = if show_archived {
         r#"<a class="chip" href="/">Hide archived</a>"#.to_string()
     } else {
         r#"<a class="chip" href="/?archived=1">Show archived</a>"#.to_string()
     };
-    format!(
-        r##"{head}
-<body>
-  {navbar}
-  <div class="page-shell">
+    let body = format!(
+        r##"  <div class="page-shell">
     <div class="hero-row">
       <div class="hero">
         <h1 class="hero-title">Sessions on this host</h1>
@@ -53,25 +50,25 @@ pub(super) fn render_summary_page(
     {start_form}
     {list}
     <footer class="site-footer">rig-runtime {version}</footer>
-  </div>
-  {settings}
-  {scripts}
-</body>
-</html>
-"##,
-        head = document_head("SlopKit Rig runtime", ""),
-        navbar = site_navbar(Some(NavItem::Sessions), ""),
+  </div>"##,
         count = sessions.len(),
         version = esc(RUNTIME_VERSION),
         start_form = start_form(token_state, agents),
         archived_link = archived_link,
-        settings = settings_panel(token_state),
-        scripts = page_scripts(&format!(
+    );
+    page_document(Page {
+        title: "SlopKit Rig runtime",
+        css: "",
+        body_class: "",
+        navbar: site_navbar(Some(NavItem::Sessions), ""),
+        body,
+        token_state,
+        scripts: page_scripts(&format!(
             "{}{}",
             start_agent_script(),
             SUMMARY_REFRESH_SCRIPT
         )),
-    )
+    })
 }
 
 fn session_row(session: &SessionSummaryView, token_valid: bool) -> String {
