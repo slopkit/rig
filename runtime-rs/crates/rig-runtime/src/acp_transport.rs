@@ -1211,12 +1211,10 @@ mod tests {
         run_two_prompts(&bridge).await;
         let live = replayed_frames(&bridge);
 
-        // The recovery loop `SessionRegistry::new` runs, into a fresh bridge.
+        // A fresh bridge after a restart replays the transcript when a client
+        // attaches, with no startup recovery loop feeding it.
         let restored = AcpBridge::new(SessionLogStore::new(1024));
-        for (session_id, at, update) in store.load_all_session_updates().expect("stored transcript")
-        {
-            restored.restore(&session_id, at, update);
-        }
+        restored.set_store(store.clone());
         let replayed = replayed_frames(&restored);
         assert_eq!(replayed, live);
         assert_eq!(replayed.len(), 6, "{replayed:?}");
