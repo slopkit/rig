@@ -3,15 +3,21 @@
 //! `nix` uses libcurl, not rustls, so the anchors rig trusts for its own HTTP
 //! requests have to be handed to the child as a file. This module collects the
 //! PEM fragments (the environment overrides, then the platform trust store), joins
-//! them into one bundle under rig's cache directory, and points a nix child at it.
+//! them into one bundle under a cache directory, and points a nix child at it.
 //!
 //! The fragments themselves are public because rig-core builds its rustls roots
 //! from the same collection, so the anchors are gathered in one place. This crate
 //! never parses a certificate; it reads and joins files.
+//!
+//! The cache directory is an argument, not a global. It has to arrive from the
+//! caller either way — this crate reads no rig config — and the bundle write is
+//! memoized **per directory**, so a process that uses two cache directories gets
+//! two bundles instead of the second caller silently reading the first one's.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 /// CA files read when no explicit bundle is configured. These cover the common
 /// Linux distributions, macOS, and multi-user Nix installs; together they hold
@@ -28,17 +34,66 @@ const SYSTEM_CA_FILES: &[&str] = &[
 /// Environment variables that name an extra CA bundle, in precedence order.
 const CA_ENV_VARS: &[&str] = &["SSL_CERT_FILE", "NIX_SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"];
 
-/// Point a `nix` child process at a combined CA bundle unless the user set the
-/// Nix-specific override. `nix` uses libcurl and does not see rustls' extra
-/// roots; the bundle already folds in any `SSL_CERT_FILE`.
-pub fn apply_nix_tls(command: &mut Command) {
-    if env_first(&["NIX_SSL_CERT_FILE"]).is_some() {
+/// Point a `nix` child process at a combined CA bundle under `cache_dir`, unless
+/// the user set the Nix-specific override. `nix` uses libcurl and does not see
+/// rustls' extra roots; the bundle already folds in any `SSL_CERT_FILE`.
+///
+/// Every nix child rig starts goes through this, via [`crate::command::run`]. A
+/// write that fails leaves both variables unset and the child still starts: a rig
+/// that cannot write its cache must still run nix.
+pub fn apply_nix_tls(command: &mut Command, cache_dir: &Path) {
+    apply_nix_tls_with(
+        command,
+        cache_dir,
+        pem_fragments(),
+        env_first(&["NIX_SSL_CERT_FILE"]),
+    );
+}
+
+/// [`apply_nix_tls`] with the fragments and the operator's override passed in.
+///
+/// The seam exists so the behaviour can be asserted on a host with no CA file of
+/// its own, and so two directories in one process can be proven apart, without
+/// touching the process environment or the once-per-process collection.
+fn apply_nix_tls_with(
+    command: &mut Command,
+    cache_dir: &Path,
+    fragments: &[Vec<u8>],
+    operator_override: Option<String>,
+) {
+    if operator_override.is_some() {
         return;
     }
-    if let Some(path) = nix_bundle_path() {
-        command.env("NIX_SSL_CERT_FILE", path);
-        command.env("SSL_CERT_FILE", path);
+    if let Some(path) = bundle_path(cache_dir, fragments) {
+        command.env("NIX_SSL_CERT_FILE", &path);
+        command.env("SSL_CERT_FILE", &path);
     }
+}
+
+/// The bundle for `cache_dir`, written once per directory per process.
+fn bundle_path(cache_dir: &Path, fragments: &[Vec<u8>]) -> Option<PathBuf> {
+    static BUNDLES: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+    let mut bundles = BUNDLES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()?;
+    if let Some(written) = bundles.get(cache_dir) {
+        return written.clone();
+    }
+    let written = write_bundle(cache_dir, fragments);
+    bundles.insert(cache_dir.to_path_buf(), written.clone());
+    written
+}
+
+/// Write `fragments` into `cache_dir/certs/ca-bundle.pem`. `None` when there is
+/// nothing to write or the write fails.
+fn write_bundle(cache_dir: &Path, fragments: &[Vec<u8>]) -> Option<PathBuf> {
+    if fragments.is_empty() {
+        return None;
+    }
+    let path = cache_dir.join("certs").join("ca-bundle.pem");
+    write_atomic(&path, &combine_pem(fragments)).ok()?;
+    Some(path)
 }
 
 /// The PEM fragments rig trusts, gathered once per process: the files named by
@@ -102,22 +157,6 @@ fn collect_macos_keychains(out: &mut Vec<Vec<u8>>) {
     }
 }
 
-/// A combined PEM bundle for `nix`, written once per process.
-fn nix_bundle_path() -> Option<&'static Path> {
-    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let sources = pem_fragments();
-        if sources.is_empty() {
-            return None;
-        }
-        let bundle = combine_pem(sources);
-        let path = cache_dir().join("certs").join("ca-bundle.pem");
-        write_atomic(&path, &bundle).ok()?;
-        Some(path)
-    })
-    .as_deref()
-}
-
 /// Join PEM fragments with a trailing newline between them, so the result is a
 /// valid concatenated bundle.
 fn combine_pem(sources: &[Vec<u8>]) -> Vec<u8> {
@@ -134,9 +173,9 @@ fn combine_pem(sources: &[Vec<u8>]) -> Vec<u8> {
 /// `$RIG_CACHE_DIR` → `$KIT_CACHE_DIR` → `$XDG_CACHE_HOME/rig` → `~/.cache/rig`.
 ///
 /// The same directory rig's own paths resolve to, spelled here because this crate
-/// takes no rig crate. A later change owns where the directory enters the spawn
-/// and whether this memo is keyed by it.
-fn cache_dir() -> PathBuf {
+/// takes no rig crate. A caller that carries its own cache directory passes that
+/// to [`apply_nix_tls`] instead of using this.
+pub fn default_cache_dir() -> PathBuf {
     cache_dir_from_env(|key| env_first(&[key]).map(PathBuf::from))
 }
 
@@ -202,11 +241,144 @@ mod tests {
 
     const ONE_CERT: &[u8] = b"-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n";
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rig-nix-tls-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The env value a configured `Command` carries, if any.
+    fn env_of(command: &Command, key: &str) -> Option<PathBuf> {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == std::ffi::OsStr::new(key))
+            .and_then(|(_, value)| value)
+            .map(PathBuf::from)
+    }
+
     #[test]
     fn detects_certificate_blocks() {
         assert!(pem_has_certificate(ONE_CERT));
         assert!(!pem_has_certificate(b"not a certificate"));
         assert!(!pem_has_certificate(b""));
+    }
+
+    #[test]
+    fn fragments_produce_both_variables_and_a_bundle_of_them() {
+        let dir = temp_dir("fragments");
+        let fragments = vec![ONE_CERT.to_vec()];
+        let mut command = Command::new("/nix/bin/nix");
+        apply_nix_tls_with(&mut command, &dir, &fragments, None);
+
+        let expected = dir.join("certs").join("ca-bundle.pem");
+        assert_eq!(
+            env_of(&command, "NIX_SSL_CERT_FILE"),
+            Some(expected.clone())
+        );
+        assert_eq!(env_of(&command, "SSL_CERT_FILE"), Some(expected.clone()));
+        assert_eq!(std::fs::read(&expected).unwrap(), ONE_CERT.to_vec());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_fragments_means_no_variables() {
+        let dir = temp_dir("none");
+        let mut command = Command::new("/nix/bin/nix");
+        apply_nix_tls_with(&mut command, &dir, &[], None);
+
+        assert_eq!(env_of(&command, "NIX_SSL_CERT_FILE"), None);
+        assert_eq!(env_of(&command, "SSL_CERT_FILE"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_operator_override_is_left_alone() {
+        let dir = temp_dir("override");
+        let fragments = vec![ONE_CERT.to_vec()];
+        let mut command = Command::new("/nix/bin/nix");
+        apply_nix_tls_with(
+            &mut command,
+            &dir,
+            &fragments,
+            Some("/etc/operator-ca.pem".to_string()),
+        );
+
+        assert_eq!(env_of(&command, "NIX_SSL_CERT_FILE"), None);
+        assert_eq!(env_of(&command, "SSL_CERT_FILE"), None);
+        assert!(!dir.join("certs").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unwritable_cache_leaves_the_child_usable() {
+        // A file where the cache directory should be: every write under it fails.
+        let dir = temp_dir("unwritable");
+        let blocker = dir.join("blocked");
+        std::fs::write(&blocker, b"x").unwrap();
+
+        let mut command = Command::new("/nix/bin/nix");
+        apply_nix_tls_with(&mut command, &blocker, &[ONE_CERT.to_vec()], None);
+
+        assert_eq!(env_of(&command, "NIX_SSL_CERT_FILE"), None);
+        assert_eq!(env_of(&command, "SSL_CERT_FILE"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_cache_directories_get_two_bundles() {
+        let first = temp_dir("dir-first");
+        let second = temp_dir("dir-second");
+        let first_pem = b"-----BEGIN CERTIFICATE-----\nZmlyc3Q=\n-----END CERTIFICATE-----\n";
+        let second_pem = b"-----BEGIN CERTIFICATE-----\nc2Vjb25k\n-----END CERTIFICATE-----\n";
+
+        let mut first_command = Command::new("/nix/bin/nix");
+        apply_nix_tls_with(&mut first_command, &first, &[first_pem.to_vec()], None);
+        let mut second_command = Command::new("/nix/bin/nix");
+        apply_nix_tls_with(&mut second_command, &second, &[second_pem.to_vec()], None);
+
+        let first_bundle = first.join("certs").join("ca-bundle.pem");
+        let second_bundle = second.join("certs").join("ca-bundle.pem");
+        assert_eq!(
+            env_of(&first_command, "NIX_SSL_CERT_FILE"),
+            Some(first_bundle.clone())
+        );
+        assert_eq!(
+            env_of(&second_command, "NIX_SSL_CERT_FILE"),
+            Some(second_bundle.clone())
+        );
+        assert_eq!(std::fs::read(&first_bundle).unwrap(), first_pem.to_vec());
+        assert_eq!(std::fs::read(&second_bundle).unwrap(), second_pem.to_vec());
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn a_bundle_is_written_once_per_directory() {
+        let dir = temp_dir("memo");
+        let first_pem = b"-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n";
+        let second_pem = b"-----BEGIN CERTIFICATE-----\nYg==\n-----END CERTIFICATE-----\n";
+
+        let mut first_command = Command::new("/nix/bin/nix");
+        apply_nix_tls_with(&mut first_command, &dir, &[first_pem.to_vec()], None);
+        let mut second_command = Command::new("/nix/bin/nix");
+        apply_nix_tls_with(&mut second_command, &dir, &[second_pem.to_vec()], None);
+
+        let bundle = dir.join("certs").join("ca-bundle.pem");
+        assert_eq!(std::fs::read(&bundle).unwrap(), first_pem.to_vec());
+        assert_eq!(
+            env_of(&second_command, "NIX_SSL_CERT_FILE"),
+            Some(bundle.clone())
+        );
+        assert_eq!(
+            env_of(&first_command, "NIX_SSL_CERT_FILE"),
+            Some(bundle.clone())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

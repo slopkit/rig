@@ -1170,22 +1170,8 @@ fn closure_basenames(dest_store_root: &Path, roots: &HashSet<String>) -> Option<
         return None;
     }
     let nix = rig_nix::bin::resolve_nix().ok()?;
-    let mut argv = vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command".to_string(),
-        "path-info".to_string(),
-        "--store".to_string(),
-        format!("local?root={}", dest_store_root.to_string_lossy()),
-        "--recursive".to_string(),
-    ];
-    for root in roots {
-        argv.push(format!("/nix/store/{root}"));
-    }
-    let output = std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .output()
-        .ok()?;
+    let argv = path_info_argv(&nix, dest_store_root, roots);
+    let output = rig_nix::command::run(&argv, &rig_nix::command::cache_dir(), None).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1198,6 +1184,23 @@ fn closure_basenames(dest_store_root: &Path, roots: &HashSet<String>) -> Option<
             .map(|line| store_basename(line).to_string())
             .collect(),
     )
+}
+
+/// The exact `nix path-info --store local?root=<dest> --recursive` argv.
+///
+/// A local-only query, so it asks for `nix-command` alone: it reads a store on
+/// this host and never touches a flake. `roots` is a set, so the order is the
+/// set's; the paths are a closure query, not an argument a caller depends on.
+pub fn path_info_argv(nix: &Path, dest_store_root: &Path, roots: &HashSet<String>) -> Vec<String> {
+    let mut argv = rig_nix::command::local_prefix(nix);
+    argv.push("path-info".to_string());
+    argv.push("--store".to_string());
+    argv.push(format!("local?root={}", dest_store_root.display()));
+    argv.push("--recursive".to_string());
+    for root in roots {
+        argv.push(format!("/nix/store/{root}"));
+    }
+    argv
 }
 
 /// Home-relative path for a keep entry, or `None` if it escapes `$HOME`.
@@ -1279,6 +1282,29 @@ fn touch_last_active(db: &SessionStore, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_info_argv_asks_for_nix_command_only() {
+        let roots: HashSet<String> = ["aaaa".to_string()].into_iter().collect();
+        assert_eq!(
+            path_info_argv(Path::new("/nix/bin/nix"), Path::new("/data/store"), &roots),
+            {
+                let mut expected = rig_nix::command::local_prefix(Path::new("/nix/bin/nix"));
+                expected.extend(
+                    [
+                        "path-info",
+                        "--store",
+                        "local?root=/data/store",
+                        "--recursive",
+                        "/nix/store/aaaa",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+                expected
+            }
+        );
+    }
 
     fn store() -> (tempfile::TempDir, SessionStore) {
         let dir = tempfile::tempdir().unwrap();

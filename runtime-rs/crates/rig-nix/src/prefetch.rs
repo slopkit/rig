@@ -5,25 +5,22 @@
 //! directory — and each spelled the flags itself and read the answer its own way.
 //! The flags and the shape live here, so a flag `flake prefetch` starts requiring,
 //! or a field it renames, is one edit on both sides of the tree. The other Nix
-//! invocations (`nix hash path`, publish's fallback) still spell their own flags.
+//! invocations build their argv from [`crate::command::prefix`] too.
 
 use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::command;
+
 /// The exact `nix flake prefetch --json <target>` argv.
 pub fn argv(nix: &Path, target: &str) -> Vec<String> {
-    vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command".to_string(),
-        "--extra-experimental-features".to_string(),
-        "flakes".to_string(),
-        "flake".to_string(),
-        "prefetch".to_string(),
-        "--json".to_string(),
-        target.to_string(),
-    ]
+    let mut argv = command::prefix(nix);
+    argv.push("flake".to_string());
+    argv.push("prefetch".to_string());
+    argv.push("--json".to_string());
+    argv.push(target.to_string());
+    argv
 }
 
 /// What `nix flake prefetch --json` prints, as far as rig reads it.
@@ -77,23 +74,15 @@ mod tests {
 
     #[test]
     fn argv_puts_the_target_last() {
-        assert_eq!(
-            argv(Path::new("/nix/bin/nix"), "path:/tmp/layer"),
-            vec![
-                "/nix/bin/nix",
-                "--extra-experimental-features",
-                "nix-command",
-                "--extra-experimental-features",
-                "flakes",
-                "flake",
-                "prefetch",
-                "--json",
-                "path:/tmp/layer",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>()
-        );
+        assert_eq!(argv(Path::new("/nix/bin/nix"), "path:/tmp/layer"), {
+            let mut expected = command::prefix(Path::new("/nix/bin/nix"));
+            expected.extend(
+                ["flake", "prefetch", "--json", "path:/tmp/layer"]
+                    .into_iter()
+                    .map(String::from),
+            );
+            expected
+        });
     }
 
     #[test]

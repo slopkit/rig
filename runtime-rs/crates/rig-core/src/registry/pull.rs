@@ -28,6 +28,7 @@ use crate::registry::local_images::realized_store_path;
 use crate::registry::s3::{public_object_url, split_s3_repo};
 use rig_nix::bin::resolve_nix;
 use rig_nix::cache::copy_from_cache;
+use rig_nix::command;
 use rig_nix::prefetch;
 use rig_nix::process::failure_detail;
 
@@ -700,20 +701,20 @@ struct NixRoot {
     locked: Option<FlakeLockInfo>,
 }
 
+/// The exact `nix flake metadata --json <url>` argv.
+pub fn flake_metadata_argv(nix: &Path, url: &str) -> Vec<String> {
+    let mut argv = command::prefix(nix);
+    argv.push("flake".to_string());
+    argv.push("metadata".to_string());
+    argv.push("--json".to_string());
+    argv.push(url.to_string());
+    argv
+}
+
 /// Run `nix flake metadata --json` and extract lock fields.
 pub fn flake_metadata(url: &str) -> Result<FlakeLockInfo, RigError> {
     let nix = resolve_nix()?;
-    let argv = vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command".to_string(),
-        "--extra-experimental-features".to_string(),
-        "flakes".to_string(),
-        "flake".to_string(),
-        "metadata".to_string(),
-        "--json".to_string(),
-        url.to_string(),
-    ];
+    let argv = flake_metadata_argv(&nix, url);
     let stdout = run_nix(&argv, &format!("nix flake metadata failed for {url}"))?;
     let meta: NixFlakeMeta = serde_json::from_slice(&stdout)
         .map_err(|e| RigError::new(format!("invalid nix flake metadata for {url}: {e}")))?;
@@ -737,12 +738,7 @@ pub fn flake_metadata(url: &str) -> Result<FlakeLockInfo, RigError> {
 }
 
 fn run_nix(argv: &[String], label: &str) -> Result<Vec<u8>, RigError> {
-    let mut command = std::process::Command::new(&argv[0]);
-    command.args(&argv[1..]);
-    rig_nix::tls::apply_nix_tls(&mut command);
-    let output = command
-        .output()
-        .map_err(|e| RigError::new(format!("failed to run nix: {e}")))?;
+    let output = command::run(argv, &command::cache_dir(), None)?;
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -763,6 +759,22 @@ pub fn layer_cache_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flake_metadata_argv_is_the_feature_prefix_then_the_ref() {
+        assert_eq!(
+            flake_metadata_argv(Path::new("/nix/bin/nix"), "git+https://example/rig"),
+            {
+                let mut expected = command::prefix(Path::new("/nix/bin/nix"));
+                expected.extend(
+                    ["flake", "metadata", "--json", "git+https://example/rig"]
+                        .into_iter()
+                        .map(String::from),
+                );
+                expected
+            }
+        );
+    }
 
     fn cfg(repositories: &[&str]) -> KitConfig {
         KitConfig {

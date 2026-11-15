@@ -7,7 +7,6 @@
 //! the update fails.
 
 use std::path::Path;
-use std::process::Command;
 
 use crate::core::error::RigError;
 use crate::core::output::Output;
@@ -17,6 +16,7 @@ use crate::registry::pull::{
     find_kit_config, load_kit_config, pull_layer_image, realize_pulled_image,
 };
 use rig_nix::bin::resolve_nix;
+use rig_nix::command;
 use rig_nix::process::failure_detail;
 use rig_nix::source::declare_flake_input;
 use rig_nix::system::host_nix_system;
@@ -95,12 +95,14 @@ fn add(cwd: &Path, reference: &str, out: &Output) -> Result<(), RigError> {
 /// Lock one input. Any failure leaves the caller to restore the workspace.
 fn run_flake_update(workspace: &Path, name: &str) -> Result<(), RigError> {
     let nix = resolve_nix()?;
-    let argv = flake_update_argv(&nix, name);
-    let output = Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(workspace)
-        .output()
-        .map_err(|e| RigError::new(format!("failed to run nix: {e}")))?;
+    let argv = command::flake_update_argv(
+        &nix,
+        &command::FlakeUpdate {
+            input: Some(name),
+            ..command::FlakeUpdate::default()
+        },
+    );
+    let output = command::run(&argv, &command::cache_dir(), Some(workspace))?;
     if !output.status.success() {
         return Err(RigError::new(format!(
             "could not add layer '{name}': {}",
@@ -125,44 +127,5 @@ fn restore_workspace(
         None => {
             let _ = std::fs::remove_file(lock);
         }
-    }
-}
-
-/// The exact `nix flake update <name>` argv.
-pub fn flake_update_argv(nix: &Path, name: &str) -> Vec<String> {
-    vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command".to_string(),
-        "--extra-experimental-features".to_string(),
-        "flakes".to_string(),
-        "flake".to_string(),
-        "update".to_string(),
-        name.to_string(),
-    ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn flake_update_argv_matches_ts() {
-        assert_eq!(
-            flake_update_argv(Path::new("/nix/bin/nix"), "gitlab"),
-            vec![
-                "/nix/bin/nix",
-                "--extra-experimental-features",
-                "nix-command",
-                "--extra-experimental-features",
-                "flakes",
-                "flake",
-                "update",
-                "gitlab",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>()
-        );
     }
 }

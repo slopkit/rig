@@ -40,9 +40,11 @@ use crate::session::secrets_s3::load_s3_credentials;
 use rig_nix::bin::resolve_nix;
 use rig_nix::build::{build_out_path, flake_installable};
 use rig_nix::cache::{copy_to_cache, default_cache_dir};
+use rig_nix::command;
 use rig_nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
 use rig_nix::narinfo::{parse_narinfo, store_path_hash, NarinfoEntry};
 use rig_nix::prefetch;
+use rig_nix::process::failure_detail;
 
 /// Default repository for bare image refs.
 pub const DEFAULT_REPOSITORY: &str = "https://repo.slopkit.dev";
@@ -675,6 +677,33 @@ pub fn check_layer_imports(root: &Path, name: &str) -> Result<(), RigError> {
     Ok(())
 }
 
+/// The exact `nix eval --impure --raw --expr <typeOf layer>` argv.
+pub fn layer_eval_argv(nix: &Path, source_dir: &Path) -> Vec<String> {
+    let expr = format!(
+        "builtins.typeOf ((builtins.getFlake \"path:{}\").layer)",
+        source_dir.display()
+    );
+    let mut argv = command::prefix(nix);
+    argv.push("eval".to_string());
+    argv.push("--impure".to_string());
+    argv.push("--raw".to_string());
+    argv.push("--expr".to_string());
+    argv.push(expr);
+    argv
+}
+
+/// The exact `nix hash path <local path>` argv.
+///
+/// A local-only command: it hashes a directory on this host and never touches a
+/// flake, so it asks for `nix-command` alone.
+pub fn hash_path_argv(nix: &Path, source: &Path) -> Vec<String> {
+    let mut argv = command::local_prefix(nix);
+    argv.push("hash".to_string());
+    argv.push("path".to_string());
+    argv.push(source.to_string_lossy().into_owned());
+    argv
+}
+
 /// Make sure the source tree is a self-contained, evaluable layer flake.
 pub fn validate_layer_flake(source_dir: &Path, name: &str) -> Result<(), RigError> {
     let root = normalize_lexical(
@@ -688,26 +717,8 @@ pub fn validate_layer_flake(source_dir: &Path, name: &str) -> Result<(), RigErro
     check_layer_imports(&root, name)?;
 
     let nix = resolve_nix()?;
-    let expr = format!(
-        "builtins.typeOf ((builtins.getFlake \"path:{}\").layer)",
-        root.display()
-    );
-    let argv = vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command".to_string(),
-        "--extra-experimental-features".to_string(),
-        "flakes".to_string(),
-        "eval".to_string(),
-        "--impure".to_string(),
-        "--raw".to_string(),
-        "--expr".to_string(),
-        expr,
-    ];
-    let output = Command::new(&argv[0])
-        .args(&argv[1..])
-        .output()
-        .map_err(|e| RigError::new(format!("failed to run nix: {e}")))?;
+    let argv = layer_eval_argv(&nix, &root);
+    let output = command::run(&argv, &command::cache_dir(), None)?;
     if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "lambda" {
         return Err(RigError::new(format!(
             "layer '{name}' cannot be published: flake has no evaluable layer output"
@@ -754,10 +765,7 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), RigError> {
 }
 
 fn run_nix_json(argv: &[String], label: &str) -> Result<Vec<u8>, RigError> {
-    let output = Command::new(&argv[0])
-        .args(&argv[1..])
-        .output()
-        .map_err(|e| RigError::new(format!("failed to run nix: {e}")))?;
+    let output = command::run(argv, &command::cache_dir(), None)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(RigError::new(format!("{label}: {}", stderr.trim())));
@@ -806,15 +814,8 @@ pub fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeAr
         let nar_hash = match prefetched {
             Some(hash) => hash,
             None => {
-                let hashed = Command::new(&nix)
-                    .args([
-                        "--extra-experimental-features",
-                        "nix-command",
-                        "hash",
-                        "path",
-                        source.to_string_lossy().as_ref(),
-                    ])
-                    .output()
+                let argv = hash_path_argv(&nix, &source);
+                let hashed = command::run(&argv, &command::cache_dir(), None)
                     .map_err(|e| RigError::new(format!("could not hash layer '{name}': {e}")))?;
                 let printed = String::from_utf8_lossy(&hashed.stdout).trim().to_string();
                 if hashed.status.success() && printed.starts_with("sha256-") {
@@ -871,29 +872,87 @@ fn locked_input_url(locked: &serde_json::Value) -> Option<String> {
     None
 }
 
-fn prefetch_locked_layer_input(root: &Path, name: &str) -> Option<PathBuf> {
+/// The source tree of a layer's locked input, fetched when the workspace has no
+/// copy of it.
+///
+/// The answer has two shapes, and they are not the same question:
+///
+/// - `Ok(None)` — there is nothing remote to fetch: no lock, no node for the
+///   layer, or a `path` node that is not on this disk. The caller falls through
+///   to publishing the layer from its eval export, as it always has.
+/// - `Err` — the lock names something to fetch and the fetch did not produce a
+///   usable tree: nix missing, a non-zero exit, output that is not the prefetch
+///   JSON, no store path in it, or a store path without a `flake.nix`. The
+///   operator can act on every one of those, and none of them is "the layer has
+///   no source".
+///
+/// Collapsing the second into `.ok()?` is what used to turn a certificate
+/// failure into "layer '<name>' source directory is missing; cannot publish a
+/// flake archive", with nix's own words dropped on the floor.
+fn prefetch_locked_layer_input(root: &Path, name: &str) -> Result<Option<PathBuf>, RigError> {
     let lock_path = root.join("flake.lock");
     if !lock_path.exists() {
-        return None;
+        return Ok(None);
     }
-    let lock: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&lock_path).ok()?).ok()?;
-    let locked = lock.get("nodes")?.get(name)?.get("locked")?;
+    let Ok(text) = std::fs::read_to_string(&lock_path) else {
+        return Ok(None);
+    };
+    let Ok(lock) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok(None);
+    };
+    let Some(locked) = lock
+        .get("nodes")
+        .and_then(|nodes| nodes.get(name))
+        .and_then(|node| node.get("locked"))
+    else {
+        return Ok(None);
+    };
     if locked.get("type").and_then(serde_json::Value::as_str) == Some("path") {
-        if let Some(path) = locked.get("path").and_then(serde_json::Value::as_str) {
-            let candidate = PathBuf::from(path);
-            if candidate.join("flake.nix").exists() {
-                return Some(candidate);
-            }
-        }
+        // A local path input: whatever is on disk is the answer, and its absence
+        // is the fall-through the caller has always taken.
+        return Ok(locked
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from)
+            .filter(|candidate| candidate.join("flake.nix").exists()));
     }
-    let url = locked_input_url(locked)?;
-    let nix = resolve_nix().ok()?;
+    let Some(url) = locked_input_url(locked) else {
+        return Ok(None);
+    };
+    let nix = resolve_nix().map_err(|err| locked_input_fetch_error(name, &url, &err.message))?;
     let argv = prefetch::argv(&nix, &url);
-    let stdout = run_nix_json(&argv, "nix flake prefetch failed").ok()?;
-    let parsed = prefetch::parse(&stdout).ok()?;
-    let candidate = PathBuf::from(parsed.store_path?);
-    candidate.join("flake.nix").exists().then_some(candidate)
+    let output = command::run(&argv, &command::cache_dir(), None)
+        .map_err(|err| locked_input_fetch_error(name, &url, &err.message))?;
+    if !output.status.success() {
+        return Err(locked_input_fetch_error(
+            name,
+            &url,
+            &failure_detail(&output),
+        ));
+    }
+    let parsed = prefetch::parse(&output.stdout).map_err(|err| {
+        locked_input_fetch_error(name, &url, &format!("unreadable prefetch output: {err}"))
+    })?;
+    let store_path = parsed
+        .store_path
+        .ok_or_else(|| locked_input_fetch_error(name, &url, "nix printed no store path"))?;
+    let candidate = PathBuf::from(&store_path);
+    if !candidate.join("flake.nix").exists() {
+        return Err(locked_input_fetch_error(
+            name,
+            &url,
+            &format!("the prefetched tree at {store_path} has no flake.nix"),
+        ));
+    }
+    Ok(Some(candidate))
+}
+
+/// Report a locked-input fetch that ran and failed, naming the layer, the ref as
+/// the lock holds it, and what nix said.
+fn locked_input_fetch_error(name: &str, url: &str, detail: &str) -> RigError {
+    RigError::new(format!(
+        "layer '{name}' cannot be published: could not fetch its locked input '{url}': {detail}"
+    ))
 }
 
 fn assert_reconstructable(layer: &LayerMeta) -> Result<(), RigError> {
@@ -1086,7 +1145,7 @@ fn resolve_layer_source(root: &Path, layer: &LayerMeta) -> Result<ResolvedLayerS
             ephemeral: false,
         });
     }
-    if let Some(dir) = prefetch_locked_layer_input(root, &layer.name) {
+    if let Some(dir) = prefetch_locked_layer_input(root, &layer.name)? {
         return Ok(ResolvedLayerSource {
             dir,
             ephemeral: false,
@@ -2043,6 +2102,44 @@ pub fn s3_client_for_repo(repo: &str, creds: S3Credentials) -> Result<S3Client, 
 mod tests {
     use super::*;
     use crate::core::card::{CardSystemClosure, RepoCatalogEntry};
+
+    #[test]
+    fn layer_eval_argv_asks_for_the_layer_output() {
+        assert_eq!(
+            layer_eval_argv(Path::new("/nix/bin/nix"), Path::new("/w/layers/x")),
+            {
+                let mut expected = command::prefix(Path::new("/nix/bin/nix"));
+                expected.extend(
+                    [
+                        "eval",
+                        "--impure",
+                        "--raw",
+                        "--expr",
+                        "builtins.typeOf ((builtins.getFlake \"path:/w/layers/x\").layer)",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+                expected
+            }
+        );
+    }
+
+    #[test]
+    fn hash_path_argv_asks_for_nix_command_only() {
+        assert_eq!(
+            hash_path_argv(Path::new("/nix/bin/nix"), Path::new("/w/layers/x")),
+            {
+                let mut expected = command::local_prefix(Path::new("/nix/bin/nix"));
+                expected.extend(
+                    ["hash", "path", "/w/layers/x"]
+                        .into_iter()
+                        .map(String::from),
+                );
+                expected
+            }
+        );
+    }
     use crate::registry::pull::{RegistryDecl, RegistryLayers};
     use rig_nix::eval::{Trigger, TriggerProvider};
 

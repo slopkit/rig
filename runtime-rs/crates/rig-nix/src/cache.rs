@@ -5,9 +5,9 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::bin::resolve_nix;
+use crate::command;
 use crate::narinfo::{narinfo_value, store_path_hash};
 use crate::process::failure_detail;
 use crate::Error;
@@ -41,14 +41,10 @@ fn default_cache_dir_from(
 
 /// The exact `nix copy --to file://<cacheDir>` argv.
 pub fn copy_to_cache_argv(nix: &Path, cache_dir: &Path, store_paths: &[String]) -> Vec<String> {
-    let mut argv = vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command flakes".to_string(),
-        "copy".to_string(),
-        "--to".to_string(),
-        format!("file://{}", cache_dir.to_string_lossy()),
-    ];
+    let mut argv = command::prefix(nix);
+    argv.push("copy".to_string());
+    argv.push("--to".to_string());
+    argv.push(format!("file://{}", cache_dir.to_string_lossy()));
     argv.extend(store_paths.iter().cloned());
     argv
 }
@@ -60,22 +56,18 @@ pub fn copy_from_cache_argv(
     dest_store_root: &Path,
     store_paths: &[String],
 ) -> Vec<String> {
-    let mut argv = vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command flakes".to_string(),
-        "--log-format".to_string(),
-        "internal-json".to_string(),
-        "-v".to_string(),
-        "copy".to_string(),
-        "--option".to_string(),
-        "require-sigs".to_string(),
-        "false".to_string(),
-        "--from".to_string(),
-        substituter.to_string(),
-        "--to".to_string(),
-        format!("local?root={}", dest_store_root.to_string_lossy()),
-    ];
+    let mut argv = command::prefix(nix);
+    argv.push("--log-format".to_string());
+    argv.push("internal-json".to_string());
+    argv.push("-v".to_string());
+    argv.push("copy".to_string());
+    argv.push("--option".to_string());
+    argv.push("require-sigs".to_string());
+    argv.push("false".to_string());
+    argv.push("--from".to_string());
+    argv.push(substituter.to_string());
+    argv.push("--to".to_string());
+    argv.push(format!("local?root={}", dest_store_root.to_string_lossy()));
     argv.extend(store_paths.iter().cloned());
     argv
 }
@@ -218,12 +210,7 @@ fn store_basename(store_path: &str) -> String {
 }
 
 fn run_nix(argv: &[String], label: &str) -> Result<(), Error> {
-    let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]);
-    crate::tls::apply_nix_tls(&mut command);
-    let output = command
-        .output()
-        .map_err(|e| Error::new(format!("failed to run nix: {e}")))?;
+    let output = command::run(argv, &command::cache_dir(), None)?;
     if output.status.success() {
         return Ok(());
     }
@@ -271,19 +258,17 @@ mod tests {
                 Path::new("/cache"),
                 &s(&["/nix/store/a", "/nix/store/b"])
             ),
-            vec![
-                "/nix/bin/nix",
-                "--extra-experimental-features",
-                "nix-command flakes",
-                "copy",
-                "--to",
-                "file:///cache",
-                "/nix/store/a",
-                "/nix/store/b",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>()
+            {
+                let mut expected = command::prefix(Path::new("/nix/bin/nix"));
+                expected.extend(s(&[
+                    "copy",
+                    "--to",
+                    "file:///cache",
+                    "/nix/store/a",
+                    "/nix/store/b",
+                ]));
+                expected
+            }
         );
     }
 
@@ -296,26 +281,24 @@ mod tests {
                 Path::new("/data/store"),
                 &s(&["/nix/store/a"])
             ),
-            vec![
-                "/nix/bin/nix",
-                "--extra-experimental-features",
-                "nix-command flakes",
-                "--log-format",
-                "internal-json",
-                "-v",
-                "copy",
-                "--option",
-                "require-sigs",
-                "false",
-                "--from",
-                "https://repo.slopkit.dev/cache",
-                "--to",
-                "local?root=/data/store",
-                "/nix/store/a",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect::<Vec<_>>()
+            {
+                let mut expected = command::prefix(Path::new("/nix/bin/nix"));
+                expected.extend(s(&[
+                    "--log-format",
+                    "internal-json",
+                    "-v",
+                    "copy",
+                    "--option",
+                    "require-sigs",
+                    "false",
+                    "--from",
+                    "https://repo.slopkit.dev/cache",
+                    "--to",
+                    "local?root=/data/store",
+                    "/nix/store/a",
+                ]));
+                expected
+            }
         );
     }
 

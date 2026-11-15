@@ -6,12 +6,12 @@
 //! new ref with `--input <name> --ref <ref>`.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::root::resolve_root;
 use rig_nix::bin::resolve_nix;
+use rig_nix::command;
 use rig_nix::process::failure_detail;
 
 /// Options for `rig workspace update`.
@@ -58,11 +58,15 @@ fn update(cwd: &Path, opts: &UpdateOpts, out: &Output) -> Result<(), RigError> {
             }
         }
         out.human(&format!("update {}", flake.display()));
-        let argv = flake_update_argv(&nix, &flake, opts.input, opts.reference);
-        let output = Command::new(&argv[0])
-            .args(&argv[1..])
-            .output()
-            .map_err(|e| RigError::new(format!("cannot run nix: {e}")))?;
+        let argv = command::flake_update_argv(
+            &nix,
+            &command::FlakeUpdate {
+                target: Some(flake.as_path()),
+                input: opts.input,
+                reference: opts.reference,
+            },
+        );
+        let output = command::run(&argv, &command::cache_dir(), None)?;
         if !output.status.success() {
             return Err(RigError::new(format!(
                 "nix flake update failed for '{}': {}",
@@ -105,88 +109,9 @@ fn flake_declares_input(flake: &Path, name: &str) -> bool {
         .is_some()
 }
 
-/// The `nix flake update|lock` argv for one flake.
-fn flake_update_argv(
-    nix: &Path,
-    flake: &Path,
-    input: Option<&str>,
-    reference: Option<&str>,
-) -> Vec<String> {
-    let mut argv = vec![
-        nix.to_string_lossy().into_owned(),
-        "--extra-experimental-features".to_string(),
-        "nix-command".to_string(),
-        "--extra-experimental-features".to_string(),
-        "flakes".to_string(),
-        "flake".to_string(),
-    ];
-    match input {
-        None => {
-            argv.push("update".to_string());
-            argv.push(flake.to_string_lossy().into_owned());
-        }
-        Some(name) => {
-            argv.push("lock".to_string());
-            argv.push(flake.to_string_lossy().into_owned());
-            if let Some(reference) = reference {
-                argv.push("--override-input".to_string());
-                argv.push(name.to_string());
-                argv.push(reference.to_string());
-            }
-            argv.push("--update-input".to_string());
-            argv.push(name.to_string());
-        }
-    }
-    argv
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn update_all_inputs_argv() {
-        assert_eq!(
-            flake_update_argv(Path::new("/nix/bin/nix"), Path::new("/w"), None, None),
-            vec![
-                "/nix/bin/nix",
-                "--extra-experimental-features",
-                "nix-command",
-                "--extra-experimental-features",
-                "flakes",
-                "flake",
-                "update",
-                "/w",
-            ]
-        );
-    }
-
-    #[test]
-    fn update_one_input_argv() {
-        assert_eq!(
-            flake_update_argv(
-                Path::new("/nix/bin/nix"),
-                Path::new("/w/agents/x"),
-                Some("kit"),
-                Some("git+https://example/rig?ref=main"),
-            ),
-            vec![
-                "/nix/bin/nix",
-                "--extra-experimental-features",
-                "nix-command",
-                "--extra-experimental-features",
-                "flakes",
-                "flake",
-                "lock",
-                "/w/agents/x",
-                "--override-input",
-                "kit",
-                "git+https://example/rig?ref=main",
-                "--update-input",
-                "kit",
-            ]
-        );
-    }
 
     #[test]
     fn finds_nested_agent_flakes() {
