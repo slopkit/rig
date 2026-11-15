@@ -31,7 +31,7 @@ OpenCode is also not a layer today. The CLI is a package on `deepseek`. `modules
 
 - Claude as a layer or session service.
 - Moving Flue’s `services.json` into `layers/flue` (same collect later).
-- ~~`session/load` on OpenCode after a crash.~~ *Superseded:* the runtime now records the conversation in `acp-session.json` and asks for `session/load` when the harness advertises it (see **ACP client**, and [`2026-11-15-runtime-restart-without-losing-work-design.md`](./2026-11-15-runtime-restart-without-losing-work-design.md)). Resuming an OpenCode conversation works when OpenCode loads one, and falls back to a fresh session when it does not.
+- `session/load` after a crash was a non-goal of this design. It landed later: the runtime records the conversation in `acp-session.json` and asks for `session/load` when the harness advertises it (see **ACP client**, and [`2026-11-15-runtime-restart-without-losing-work-design.md`](./2026-11-15-runtime-restart-without-losing-work-design.md)). A conversation resumes when OpenCode loads one and falls back to a fresh session when it does not.
 - Client `fs` / `terminal` ACP methods.
 - OpenCode TUI on `rig attach`.
 - Fancy Session-tab UI for `plan` / `usage_update`.
