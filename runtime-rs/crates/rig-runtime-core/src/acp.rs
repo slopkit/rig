@@ -101,6 +101,8 @@ pub struct AcpUpdate {
 struct Inner {
     pending: HashMap<String, Vec<AcpUpdate>>,
     history: HashMap<String, Vec<AcpUpdate>>,
+    /// Sessions whose stored transcript has been pulled into `history`.
+    loaded: HashSet<String>,
     subscribers: HashMap<String, broadcast::Sender<Value>>,
     work_replayed: HashSet<String>,
     /// The turn currently running for a session, used to stamp `_meta.turnId`
@@ -121,6 +123,7 @@ impl AcpBridge {
             inner: Arc::new(Mutex::new(Inner {
                 pending: HashMap::new(),
                 history: HashMap::new(),
+                loaded: HashSet::new(),
                 subscribers: HashMap::new(),
                 work_replayed: HashSet::new(),
                 active_turns: HashMap::new(),
@@ -135,19 +138,36 @@ impl AcpBridge {
         self.inner.lock().expect("acp bridge").store = Some(store);
     }
 
-    /// Restore a persisted update into the in-memory transcript (recovery).
-    pub fn restore(&self, session_id: &str, at: String, update: Value) {
-        let update = normalize_tool_update(update);
-        let mut inner = self.inner.lock().expect("acp bridge");
-        inner
-            .history
-            .entry(session_id.to_string())
-            .or_default()
-            .push(AcpUpdate {
+    /// Pull `session_id`'s stored transcript into `history`, once.
+    ///
+    /// The runtime used to replay every session's transcript at startup, which
+    /// cost the whole `session_updates` table in RAM (multi-GB on a busy
+    /// runtime) for sessions nothing would ever attach to. A transcript is read
+    /// when a client asks for it instead, through the
+    /// `idx_session_updates_session` index.
+    fn ensure_transcript_loaded(inner: &mut Inner, session_id: &str) {
+        if inner.loaded.contains(session_id) {
+            return;
+        }
+        let Some(store) = inner.store.clone() else {
+            inner.loaded.insert(session_id.to_string());
+            return;
+        };
+        let Ok(stored) = store.session_updates(session_id) else {
+            // Stay unloaded so the next attach retries instead of replaying a
+            // transcript that silently stopped where the read failed.
+            return;
+        };
+        let history = inner.history.entry(session_id.to_string()).or_default();
+        history.reserve(stored.len());
+        for (at, update) in stored {
+            history.push(AcpUpdate {
                 session_id: session_id.to_string(),
-                update,
+                update: normalize_tool_update(update),
                 at,
             });
+        }
+        inner.loaded.insert(session_id.to_string());
     }
 
     pub fn push_update(&self, session_id: &str, update: Value) {
@@ -157,6 +177,11 @@ impl AcpBridge {
         // existing `turnId` (e.g. replayed from the harness) is preserved.
         let (sender, logs, store, item) = {
             let mut inner = self.inner.lock().expect("acp bridge");
+            if inner.store.is_none() {
+                // Nothing to read back later, so the in-memory transcript is
+                // the only record of this session.
+                inner.loaded.insert(session_id.to_string());
+            }
             if let Some(turn_id) = inner.active_turns.get(session_id).cloned() {
                 stamp_turn(&mut update, &turn_id);
             }
@@ -170,11 +195,17 @@ impl AcpBridge {
                 .entry(session_id.to_string())
                 .or_default()
                 .push(item.clone());
-            inner
-                .history
-                .entry(session_id.to_string())
-                .or_default()
-                .push(item.clone());
+            // A session that has not been read yet will read this update back
+            // from the store when a client attaches, so it is not kept here as
+            // well. An attached session keeps appending, so its next snapshot
+            // includes the update.
+            if inner.loaded.contains(session_id) {
+                inner
+                    .history
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .push(item.clone());
+            }
             (
                 inner.subscribers.get(session_id).cloned(),
                 inner.logs.clone(),
@@ -249,13 +280,20 @@ impl AcpBridge {
     }
 
     pub fn transcript(&self, session_id: &str) -> Vec<AcpUpdate> {
-        self.inner
-            .lock()
-            .expect("acp bridge")
-            .history
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default()
+        let mut inner = self.inner.lock().expect("acp bridge");
+        Self::ensure_transcript_loaded(&mut inner, session_id);
+        inner.history.get(session_id).cloned().unwrap_or_default()
+    }
+
+    /// Drop a deleted session's transcript, so freeing the row frees the memory.
+    pub fn clear(&self, session_id: &str) {
+        let mut inner = self.inner.lock().expect("acp bridge");
+        inner.history.remove(session_id);
+        inner.loaded.remove(session_id);
+        inner.pending.remove(session_id);
+        inner.subscribers.remove(session_id);
+        inner.active_turns.remove(session_id);
+        inner.work_replayed.remove(session_id);
     }
 
     pub fn subscribe(&self, session_id: &str) -> broadcast::Receiver<Value> {
@@ -282,6 +320,7 @@ impl AcpBridge {
             .entry(session_id.to_string())
             .or_insert_with(|| broadcast::channel(1024).0)
             .subscribe();
+        Self::ensure_transcript_loaded(&mut inner, session_id);
         let history = inner.history.get(session_id).cloned().unwrap_or_default();
         (rx, history)
     }
@@ -539,6 +578,52 @@ fn replay_session_work(bridge: &AcpBridge, session: &SessionRecord) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unattached_session_keeps_no_transcript_and_attaching_reloads_it_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::SessionStore::open(dir.path()).unwrap();
+        let bridge = AcpBridge::new(SessionLogStore::new(1024));
+        bridge.set_store(store);
+        for text in ["one", "two"] {
+            bridge.push_update(
+                "s1",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
+            );
+        }
+        // Nobody attached, so the transcript lives only in the store.
+        assert!(bridge.inner.lock().unwrap().history.is_empty());
+
+        let texts: Vec<String> = bridge
+            .transcript("s1")
+            .into_iter()
+            .map(|update| {
+                update.update["content"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(texts, ["one", "two"]);
+
+        // Once attached, later turns append to the snapshot instead of waiting
+        // for the next restart to read them back.
+        bridge.push_update(
+            "s1",
+            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "three"}}),
+        );
+        let texts: Vec<String> = bridge
+            .transcript("s1")
+            .into_iter()
+            .map(|update| {
+                update.update["content"]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(texts, ["one", "two", "three"]);
+    }
 
     #[test]
     fn push_records_history_and_drains() {

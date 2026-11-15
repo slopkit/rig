@@ -1,7 +1,7 @@
 //! Per-session ring buffers for ACP (session) and process stdout/stderr.
 //! Ported from `runtime/src/session-logs.ts`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rig_core::core::time::now_rfc3339_millis;
@@ -100,6 +100,8 @@ struct Bucket {
 struct Inner {
     max_bytes: usize,
     buckets: HashMap<String, Bucket>,
+    /// Sessions whose stored frames have been pulled into `buckets`.
+    loaded: HashSet<String>,
     senders: HashMap<String, broadcast::Sender<LogFrame>>,
     store: Option<crate::store::SessionStore>,
 }
@@ -121,6 +123,7 @@ impl SessionLogStore {
             inner: Arc::new(Mutex::new(Inner {
                 max_bytes,
                 buckets: HashMap::new(),
+                loaded: HashSet::new(),
                 senders: HashMap::new(),
                 store: None,
             })),
@@ -132,16 +135,44 @@ impl SessionLogStore {
         self.inner.lock().expect("session log store").store = Some(store);
     }
 
-    /// Restore a persisted frame into the in-memory ring buffer (recovery).
-    pub fn restore(&self, session_id: &str, frame: LogFrame) {
-        let mut inner = self.inner.lock().expect("session log store");
-        let max_bytes = inner.max_bytes;
-        let bucket = inner.buckets.entry(session_id.to_string()).or_default();
+    /// Append a frame to a session's ring, dropping the oldest frames past the
+    /// byte budget.
+    fn push_trimmed(bucket: &mut Bucket, max_bytes: usize, frame: LogFrame) {
         bucket.bytes += frame.text.len();
         bucket.frames.push(frame);
         while bucket.bytes > max_bytes && !bucket.frames.is_empty() {
             let dropped = bucket.frames.remove(0);
             bucket.bytes = bucket.bytes.saturating_sub(dropped.text.len());
+        }
+    }
+
+    /// Pull a session's stored frames into its ring, once.
+    ///
+    /// The runtime used to replay every session's logs at startup, which read
+    /// the whole `session_logs` table into memory (and into one intermediate
+    /// `Vec`) before the per-session budget trimmed it. Frames are streamed in
+    /// when a client attaches instead, through the `idx_session_logs_session`
+    /// index, so the read costs the ring rather than the session's history.
+    fn ensure_loaded(inner: &mut Inner, session_id: &str) {
+        if inner.loaded.contains(session_id) {
+            return;
+        }
+        let Some(store) = inner.store.clone() else {
+            inner.loaded.insert(session_id.to_string());
+            return;
+        };
+        let max_bytes = inner.max_bytes;
+        let mut bucket = inner.buckets.remove(session_id).unwrap_or_default();
+        let read = store.each_session_log_frame(session_id, |frame| {
+            Self::push_trimmed(&mut bucket, max_bytes, frame);
+        });
+        let read = read.is_ok();
+        inner.buckets.insert(session_id.to_string(), bucket);
+        // A failed read leaves the session unloaded (and drops whatever it
+        // managed to stream) so the next attach retries instead of serving a
+        // log that silently stopped where the read failed.
+        if read {
+            inner.loaded.insert(session_id.to_string());
         }
     }
 
@@ -161,14 +192,11 @@ impl SessionLogStore {
         };
         let store = {
             let mut inner = self.inner.lock().expect("session log store");
+            // Persisted frames first, so the ring stays in append order.
+            Self::ensure_loaded(&mut inner, session_id);
             let max_bytes = inner.max_bytes;
             let bucket = inner.buckets.entry(session_id.to_string()).or_default();
-            bucket.bytes += item.text.len();
-            bucket.frames.push(item.clone());
-            while bucket.bytes > max_bytes && !bucket.frames.is_empty() {
-                let dropped = bucket.frames.remove(0);
-                bucket.bytes = bucket.bytes.saturating_sub(dropped.text.len());
-            }
+            Self::push_trimmed(bucket, max_bytes, item.clone());
             if let Some(sender) = inner.senders.get(session_id) {
                 let _ = sender.send(item.clone());
             }
@@ -184,7 +212,8 @@ impl SessionLogStore {
     }
 
     pub fn backlog(&self, session_id: &str, stream: Option<LogStream>) -> Vec<LogFrame> {
-        let inner = self.inner.lock().expect("session log store");
+        let mut inner = self.inner.lock().expect("session log store");
+        Self::ensure_loaded(&mut inner, session_id);
         let frames = inner
             .buckets
             .get(session_id)
@@ -202,6 +231,7 @@ impl SessionLogStore {
 
     pub fn subscribe(&self, session_id: &str) -> broadcast::Receiver<LogFrame> {
         let mut inner = self.inner.lock().expect("session log store");
+        Self::ensure_loaded(&mut inner, session_id);
         inner
             .senders
             .entry(session_id.to_string())
@@ -212,6 +242,7 @@ impl SessionLogStore {
     pub fn clear(&self, session_id: &str) {
         let mut inner = self.inner.lock().expect("session log store");
         inner.buckets.remove(session_id);
+        inner.loaded.remove(session_id);
         inner.senders.remove(session_id);
     }
 }
@@ -244,5 +275,56 @@ mod tests {
         let frames = store.backlog("s1", None);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].text, "abcde");
+    }
+
+    #[test]
+    fn a_restarted_store_reads_a_sessions_frames_on_first_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::SessionStore::open(dir.path()).unwrap();
+        let before = SessionLogStore::new(1024);
+        before.set_store(db.clone());
+        before.append("s1", LogAppend::process(ProcessChannel::Stdout, "one\n"));
+        before.append("s1", LogAppend::process(ProcessChannel::Stdout, "two\n"));
+        before.append("s2", LogAppend::process(ProcessChannel::Stdout, "other\n"));
+
+        // A fresh store starts empty: nothing replays at startup.
+        let after = SessionLogStore::new(1024);
+        after.set_store(db.clone());
+
+        let frames = after.backlog("s1", None);
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0].text, "one\n");
+        assert_eq!(frames[1].text, "two\n");
+        // Only the attached session was read.
+        assert!(after.inner.lock().unwrap().loaded.contains("s1"));
+        assert!(!after.inner.lock().unwrap().loaded.contains("s2"));
+
+        // A frame appended after the load lands behind the persisted ones.
+        after.append("s1", LogAppend::process(ProcessChannel::Stdout, "three\n"));
+        let texts: Vec<String> = after
+            .backlog("s1", Some(LogStream::Process))
+            .into_iter()
+            .map(|frame| frame.text)
+            .collect();
+        assert_eq!(texts, ["one\n", "two\n", "three\n"]);
+    }
+
+    #[test]
+    fn clearing_a_session_forgets_that_it_was_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::SessionStore::open(dir.path()).unwrap();
+        let store = SessionLogStore::new(1024);
+        store.set_store(db);
+        store.append("s1", LogAppend::process(ProcessChannel::Stdout, "kept\n"));
+        assert!(store.inner.lock().unwrap().loaded.contains("s1"));
+
+        store.clear("s1");
+        let inner = store.inner.lock().unwrap();
+        assert!(!inner.loaded.contains("s1"));
+        assert!(!inner.buckets.contains_key("s1"));
+        drop(inner);
+
+        // The next attach re-reads instead of trusting a stale "already loaded".
+        assert_eq!(store.backlog("s1", None).len(), 1);
     }
 }

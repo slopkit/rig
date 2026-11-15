@@ -211,21 +211,26 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Load every session's transcript for recovery: `(session_id, at, update)`.
-    pub fn load_all_session_updates(
+    /// One session's stored transcript: `(at, update)` in append order.
+    ///
+    /// Read on demand — a session's transcript is only worth holding when
+    /// something attaches to it, so nothing loads the whole table.
+    pub fn session_updates(
         &self,
-    ) -> Result<Vec<(String, String, serde_json::Value)>, RigError> {
+        session_id: &str,
+    ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
         let conn = self.lock();
         let mut stmt = conn
-            .prepare("SELECT session_id, at, update_json FROM session_updates ORDER BY rowid")
+            .prepare(
+                "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
+            )
             .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
         let rows = stmt
-            .query_map([], |row| {
-                let session_id: String = row.get(0)?;
-                let at: String = row.get(1)?;
-                let json: String = row.get(2)?;
+            .query_map(params![session_id], |row| {
+                let at: String = row.get(0)?;
+                let json: String = row.get(1)?;
                 let update = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
-                Ok((session_id, at, update))
+                Ok((at, update))
             })
             .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -253,33 +258,42 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Load every session's process logs for recovery: `(session_id, frame)`.
-    pub fn load_all_log_frames(
+    /// Stream one session's stored log frames in append order.
+    ///
+    /// The caller trims them to its ring as they arrive, so attaching to a
+    /// session with a large history costs the ring, not the whole table row set.
+    pub fn each_session_log_frame(
         &self,
-    ) -> Result<Vec<(String, crate::session_logs::LogFrame)>, RigError> {
+        session_id: &str,
+        mut visit: impl FnMut(crate::session_logs::LogFrame),
+    ) -> Result<(), RigError> {
         let conn = self.lock();
         let mut stmt = conn
-            .prepare("SELECT session_id, frame_json FROM session_logs ORDER BY rowid")
+            .prepare("SELECT frame_json FROM session_logs WHERE session_id = ?1 ORDER BY rowid")
             .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let session_id: String = row.get(0)?;
-                let json: String = row.get(1)?;
-                let frame =
-                    serde_json::from_str(&json).unwrap_or_else(|_| crate::session_logs::LogFrame {
-                        stream: crate::session_logs::LogStream::Process,
-                        channel: None,
-                        category: None,
-                        text: String::new(),
-                        at: String::new(),
-                        kind: None,
-                        tool: None,
-                    });
-                Ok((session_id, frame))
-            })
+        let mut rows = stmt
+            .query(params![session_id])
             .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?
+        {
+            let json: String = row
+                .get(0)
+                .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
+            visit(
+                serde_json::from_str(&json).unwrap_or_else(|_| crate::session_logs::LogFrame {
+                    stream: crate::session_logs::LogStream::Process,
+                    channel: None,
+                    category: None,
+                    text: String::new(),
+                    at: String::new(),
+                    kind: None,
+                    tool: None,
+                }),
+            );
+        }
+        Ok(())
     }
 
     fn query_one(
