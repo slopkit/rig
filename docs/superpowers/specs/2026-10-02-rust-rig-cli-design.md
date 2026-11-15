@@ -314,13 +314,16 @@ where it landed: nix left `rig-core` too. `runtime-rs/crates/rig-nix` is a membe
 the `runtime-rs` workspace, and `rig-core`, `rig-runtime-core`, and `rig-cli` each
 name it in their `Cargo.toml` (`rig-cli` by path into `../runtime-rs/crates/rig-nix`).
 
-The crate is 3,172 lines across twelve files in `runtime-rs/crates/rig-nix/src/`:
+The crate is thirteen files under `runtime-rs/crates/rig-nix/src/`. After the
+task described under [One command line](#one-command-line-71ab9f1-merge-88) it is
+3,635 lines:
 
 | Module | Holds |
 |---|---|
 | `bin`, `build`, `cache`, `eval`, `narinfo`, `prefetch`, `process`, `source` | moved out of `rig-core/src/nix/` with their bodies intact — which binary, which argv, how a failure reads, how `nix eval` JSON becomes rig's catalog types, the binary-cache narinfo format, `rnix` source inspection |
 | `system` | the pure half of the old `rig-core/src/core/nix_system.rs`: `NIX_SYSTEMS`, `NixSystem`, `parse_nix_system`, `host_nix_system` |
-| `tls` | `pem_fragments` (the CA files and env anchors) and `apply_nix_tls` (the bundle a nix child is pointed at) |
+| `tls` | `pem_fragments` (the CA files and env anchors) and `apply_nix_tls` (the bundle a nix child is pointed at, keyed by the cache directory it writes under) |
+| `command` | the one spelling of a nix command line (`prefix`, `local_prefix`) and the one spawn (`run`, `configure`) — see below |
 | `error` | `Error { message, hint }` with the same `format()` the CLI prints |
 
 Three things stayed in `rig-core`, because they name rig's model rather than nix:
@@ -352,6 +355,38 @@ types. `eval_local_path` takes that name and refuses any other with
 `unknown flake output kind '<kind>' (expected agent or layer)` — a message only
 reachable from a caller that passes a name the CLI never builds, since `inspect`
 branches on `ImageKind` first. That is also why `CHANGELOG.md` gains no entry.
+
+### One command line (71ab9f1, merge !88)
+
+Thirteen call sites spelled the experimental-feature sentence in three shapes and
+eleven built their own `Command`, so four inherited the CA bundle rig hands nix
+and seven did not. `command` replaced both:
+
+- `prefix(nix)` — the binary, then `--extra-experimental-features nix-command
+  --extra-experimental-features flakes`, two flag tokens per sentence so the
+  prefix is a flat list that splices into any argv. Nix treats two tokens and one
+  `"nix-command flakes"` token the same; the bytes moved, the behaviour did not.
+- `local_prefix(nix)` — the same with `nix-command` alone. Only `path-info`
+  against a local store root and `hash path` on a local path qualify; the
+  narrower form is a named export so it reads as a decision.
+- `run(argv, cache_dir, cwd)` — the one spawn, and the only place
+  `tls::apply_nix_tls` is applied. `configure` builds the child unstarted for a
+  caller that pipes to it.
+
+A call site appends its subcommand to a prefix and hands the result to `run`;
+nothing else in the tree names a flag. Every argv is a pure builder a test calls
+without a process.
+
+Two behaviour notes ride with it. The bundle write is memoized per cache
+directory, so a process holding two directories gets one bundle each instead of
+the second reading the first; an operator's non-empty `NIX_SSL_CERT_FILE` still
+wins, and an unwritable bundle leaves the variables unset rather than stopping the
+child. And publish's locked-input prefetch now returns `Result<Option<PathBuf>>`:
+`Ok(None)` is "nothing remote to fetch" and still falls through to the eval
+export, while a fetch that ran and failed reports the layer, the ref as the lock
+holds it, and nix's output. Collapsing the second into `.ok()?` is what used to
+turn a certificate failure into "layer '<name>' source directory is missing;
+cannot publish a flake archive".
 
 ### Stale references, left as written
 
