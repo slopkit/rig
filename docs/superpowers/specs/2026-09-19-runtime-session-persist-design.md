@@ -135,7 +135,7 @@ Only an HTTP work turn the service opts into is replayable. `work.replay = true`
 
 Before delivering such a turn, the runtime writes `pendingTurn` (`key`, `work`, optional `receipt`) to the session record, sends the key as `idempotencyKey`, and stores the receipt the service streams early. `run_and_settle` clears `pendingTurn` when the turn settles and keeps it when the transport dropped or timed out (`transient`), because the service may still be running the work. `resume_pending_turn` replays it from boot recovery and before the next work delivery for that session, with the same key. Flue derives the same submission id from the key, so its `read()` attaches to the admitted submission instead of admitting a duplicate. A redeploy mid-turn therefore costs a re-attach, not a second run.
 
-Replay resumes the pending prompt, not the harness conversation. The ACP work client connects with `initialize` + `session/new`, so a replayed turn runs in a new harness session and the previous history is gone. The runtime answers `session/load` only for clients that attach to a rig session (root `AGENTS.md`, Layer processes). ACP work is never persisted as pending: with no `session/load` a replay would run the prompt again.
+Replay resumes the pending prompt. The ACP work client used to connect with `initialize` + `session/new`, so a replayed turn ran in a new harness session and the previous history was gone. It now sends `session/load` for the id in the session home's `acp-session.json` and falls back to `session/new` only when the harness cannot load it — see [runtime restart](./2026-11-15-runtime-restart-without-losing-work-design.md). ACP work is still never persisted as pending: a replay would run the prompt again.
 
 Replay is one attempt. A settled turn clears `pendingTurn` and leaves the session `idle` if services are up, including a turn the service answered `ok: false`. A turn that dies with the process keeps its `pendingTurn`, and the next boot or work delivery tries again.
 
@@ -143,7 +143,9 @@ Replay is one attempt. A settled turn clears `pendingTurn` and leaves the sessio
 
 Do not `stop()` live sessions on SIGTERM. That would persist them as `stopped` and they would not come back. Writes are already sync; exit. The next process resumes from SQLite and replays a `pendingTurn`.
 
-SIGTERM/SIGINT does drain processes. The runtime SIGTERMs every tracked session service and MCP server, waits `RIG_SHUTDOWN_GRACE_MS` (default `25000`; keep it under the k8s `terminationGracePeriodSeconds`) for them to exit, then SIGKILLs what is left. A Flue service finishes its accepted work at the turn boundary, so a rollout lands between turns instead of killing one. Status is untouched, so the sessions come back as they were.
+SIGTERM/SIGINT drains turns before processes. The runtime sets `draining`, so `enqueue_turn` and `run_turn_and_wait` refuse new work (triggers answer `503`, the web form says the runtime is restarting) and the wait converges. It then waits up to `RIG_SHUTDOWN_TURN_GRACE_MS` (default `60000`) for no session to be `running`, SIGTERMs every tracked session service and MCP server, and gives them `RIG_SHUTDOWN_GRACE_MS` (default `25000`) to exit before SIGKILL. Keep `turn_grace + service_grace` under the k8s `terminationGracePeriodSeconds` (`deploy.nix` sets 120 s). A turn that outlives the budget is replayed (`pendingTurn`) or resumes its harness conversation, so the drain is a courtesy, not the durable guarantee. Status is untouched, so the sessions come back as they were.
+
+See [runtime restart](./2026-11-15-runtime-restart-without-losing-work-design.md).
 
 ## Errors
 
