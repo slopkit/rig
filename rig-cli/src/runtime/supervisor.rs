@@ -264,6 +264,17 @@ pub fn background(
     port: Option<u16>,
     token: Option<String>,
 ) -> Result<EnsureResult, RigError> {
+    background_with(paths, port, token, false)
+}
+
+/// As [`background`], but `force` recycles a runtime that still has sessions
+/// running. That is what an explicit `rig runtime restart` asks for.
+pub fn background_with(
+    paths: &Paths,
+    port: Option<u16>,
+    token: Option<String>,
+    force: bool,
+) -> Result<EnsureResult, RigError> {
     // A composed dev stack can pre-start the runtime and point the CLI at it
     // with RIG_RUNTIME_URL. Probe that endpoint first: if it answers, it is the
     // runtime this call would ensure, so never replace it or download another.
@@ -286,13 +297,38 @@ pub fn background(
         });
     }
     if let Some(health) = &first {
-        eprintln!(
-            "rig: background runtime version {} ≠ {} — restarting it",
-            health.version.as_deref().unwrap_or("(none)"),
-            RUNTIME_VERSION
-        );
-        let _ = stop(paths);
-        wait_unhealthy(&prepared.endpoint, Duration::from_secs(5));
+        let busy = if force {
+            0
+        } else {
+            live_session_count(&prepared.endpoint)
+        };
+        match recycle_decision(&first, RUNTIME_VERSION, busy, force) {
+            Recycle::Keep => {}
+            Recycle::Busy => {
+                // Recycling kills whatever is running in that runtime. A
+                // version mismatch is not a reason to interrupt an agent
+                // mid-task: keep the old runtime and let the operator decide.
+                eprintln!(
+                    "rig: background runtime version {} ≠ {} — {busy} session(s) still running; \
+                     leaving it alone (rig runtime restart to force)",
+                    health.version.as_deref().unwrap_or("(none)"),
+                    RUNTIME_VERSION
+                );
+                return Ok(EnsureResult {
+                    started: false,
+                    url: prepared.connect.url,
+                    connect_path: prepared.connect_path,
+                });
+            }
+            Recycle::Restart => {
+                eprintln!(
+                    "rig: background runtime version {} ≠ {} — restarting it",
+                    health.version.as_deref().unwrap_or("(none)"),
+                    RUNTIME_VERSION
+                );
+                stop_and_wait(paths, &prepared.endpoint);
+            }
+        }
     }
     if runtime_version_matches(&probe(&prepared.endpoint), RUNTIME_VERSION) {
         return Ok(EnsureResult {
@@ -304,7 +340,7 @@ pub fn background(
     let launcher = launcher(paths)?;
     let mut child = spawn(paths, &launcher, &prepared, false)?;
     write_pid(paths, child.id(), &launcher.program);
-    let health = wait_healthy(&prepared.endpoint, Duration::from_secs(12));
+    let health = wait_healthy(&prepared.endpoint, Duration::from_secs(20));
     if !runtime_version_matches(&health, RUNTIME_VERSION) {
         let _ = child.kill();
         let _ = child.wait();
@@ -321,42 +357,122 @@ pub fn background(
     })
 }
 
-/// Block (bounded) until the endpoint stops answering `/healthz`.
-fn wait_unhealthy(endpoint: &RuntimeEndpoint, timeout: Duration) {
+/// Block (bounded) until the endpoint stops answering `/healthz`. Returns
+/// whether it went away inside the budget.
+fn wait_unhealthy(endpoint: &RuntimeEndpoint, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if probe(endpoint).is_none() {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    probe(endpoint).is_none()
 }
 
 pub fn restart_background(paths: &Paths, port: Option<u16>) -> Result<EnsureResult, RigError> {
     let existing = endpoint::resolve(paths);
-    let _ = stop(paths);
-    wait_unhealthy(&existing, Duration::from_secs(5));
-    background(paths, port, None)
+    stop_and_wait(paths, &existing);
+    background_with(paths, port, None, true)
 }
 
-pub fn stop(paths: &Paths) -> Result<(), RigError> {
-    let path = paths.runtime_pid_path();
-    let pid_text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(_) => return Ok(()),
-    };
-    if let Some((pid, program)) = parse_pid_file(&pid_text) {
-        if pid > 0 {
-            let kill = match &program {
-                Some(program) => pid_identity_matches(pid, program),
-                None => true,
-            };
-            if kill {
-                let _ = Command::new("kill").arg(pid.to_string()).status();
-            }
+/// Stop the recorded runtime and wait for it to actually exit.
+///
+/// `SIGTERM` starts a drain that can take `RIG_SHUTDOWN_TURN_GRACE_MS` plus
+/// `RIG_SHUTDOWN_GRACE_MS` (85s by default). Spawning a replacement after a
+/// fixed 5s loses the bind to the old process and leaves an unmanaged runtime
+/// behind, so wait out the drain, then SIGKILL whatever ignored it.
+pub fn stop_and_wait(paths: &Paths, endpoint: &RuntimeEndpoint) {
+    // `stop` removes the pid file, so remember the process it names first: the
+    // SIGKILL fallback below has nothing else to go on.
+    let recorded = pid_record(paths);
+    let _ = stop(paths);
+    let timeout = stop_timeout();
+    if !wait_unhealthy(endpoint, timeout) {
+        eprintln!(
+            "rig: background runtime did not exit within {}s — killing it",
+            timeout.as_secs()
+        );
+        if let Some((pid, program)) = recorded {
+            signal(pid, program.as_deref(), "-9");
         }
+        let _ = wait_unhealthy(endpoint, Duration::from_secs(5));
     }
-    let _ = std::fs::remove_file(&path);
+}
+
+/// The pid file's `(pid, program)` when it parses.
+fn pid_record(paths: &Paths) -> Option<(i32, Option<String>)> {
+    std::fs::read_to_string(paths.runtime_pid_path())
+        .ok()
+        .and_then(|text| parse_pid_file(&text))
+        .filter(|(pid, _)| *pid > 0)
+}
+
+/// `kill <signal> <pid>`, refusing a pid whose `/proc` entry no longer names the
+/// recorded program (a recycled pid must not be killed).
+fn signal(pid: i32, program: Option<&str>, signal: &str) {
+    let identity_ok = match program {
+        Some(program) => pid_identity_matches(pid, program),
+        None => true,
+    };
+    if identity_ok {
+        let _ = Command::new("kill")
+            .args([signal, &pid.to_string()])
+            .status();
+    }
+}
+
+fn stop_timeout() -> Duration {
+    let ms = crate::core::env::env_first(&["RIG_STOP_TIMEOUT_MS"])
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(90_000);
+    Duration::from_millis(ms)
+}
+
+/// What to do with a runtime that is already answering `/healthz`.
+#[derive(Debug, PartialEq, Eq)]
+enum Recycle {
+    /// It is the runtime this CLI expects.
+    Keep,
+    /// A different version with nothing running: replace it.
+    Restart,
+    /// A different version, but sessions are running: keep it.
+    Busy,
+}
+
+fn recycle_decision(health: &Option<Health>, want: &str, busy: usize, force: bool) -> Recycle {
+    if runtime_version_matches(health, want) {
+        return Recycle::Keep;
+    }
+    if busy > 0 && !force {
+        return Recycle::Busy;
+    }
+    Recycle::Restart
+}
+
+/// Sessions this runtime reports as `running` or `creating`. A recycle would
+/// kill them mid-turn.
+fn live_session_count(endpoint: &RuntimeEndpoint) -> usize {
+    let Ok(client) = RuntimeClient::new(endpoint.clone()) else {
+        return 0;
+    };
+    match block_on(client.list()) {
+        Ok(sessions) => sessions
+            .iter()
+            .filter(|session| matches!(session.status.as_str(), "running" | "creating"))
+            .count(),
+        Err(_) => 0,
+    }
+}
+
+/// SIGTERM the recorded runtime and drop the pid file. The drain it starts can
+/// outlive this call; [`stop_and_wait`] is what waits for it.
+pub fn stop(paths: &Paths) -> Result<(), RigError> {
+    if let Some((pid, program)) = pid_record(paths) {
+        signal(pid, program.as_deref(), "-TERM");
+    }
+    let _ = std::fs::remove_file(paths.runtime_pid_path());
     Ok(())
 }
 
@@ -421,6 +537,38 @@ mod tests {
         let cmdline = "/usr/bin/bun\0run\0/app/runtime/src/server.ts\0";
         assert!(cmdline_contains_program(cmdline, "/usr/local/bin/bun"));
         assert!(!cmdline_contains_program(cmdline, "/usr/bin/node"));
+    }
+
+    #[test]
+    fn keeps_a_matching_runtime_and_recycles_a_mismatched_one() {
+        let want = "0.4.50";
+        let matching = Some(Health {
+            ok: true,
+            service: Some("rig-runtime".into()),
+            version: Some(want.into()),
+        });
+        let mismatched = Some(Health {
+            ok: true,
+            service: Some("rig-runtime".into()),
+            version: Some("0.4.49".into()),
+        });
+        assert_eq!(recycle_decision(&matching, want, 3, false), Recycle::Keep);
+        assert_eq!(recycle_decision(&None, want, 0, false), Recycle::Restart);
+        assert_eq!(
+            recycle_decision(&mismatched, want, 0, false),
+            Recycle::Restart
+        );
+        // A busy runtime is left alone unless the operator forces it.
+        assert_eq!(recycle_decision(&mismatched, want, 2, false), Recycle::Busy);
+        assert_eq!(
+            recycle_decision(&mismatched, want, 2, true),
+            Recycle::Restart
+        );
+    }
+
+    #[test]
+    fn stop_timeout_defaults_to_cover_a_full_drain() {
+        assert_eq!(stop_timeout(), Duration::from_millis(90_000));
     }
 
     #[test]

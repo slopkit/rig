@@ -128,10 +128,14 @@ fn restart(out: &Output) -> i32 {
 
 fn stop(out: &Output) -> i32 {
     let paths = Paths::from_env();
+    let endpoint = crate::runtime::endpoint::resolve(&paths);
     match crate::runtime::supervisor::stop(&paths) {
         Ok(()) => {
+            // Wait out the drain instead of returning while the runtime is
+            // still shutting its sessions down.
+            crate::runtime::supervisor::stop_and_wait(&paths, &endpoint);
             out.human(&format!(
-                "runtime stop requested (pid file {})",
+                "runtime stopped (pid file {})",
                 paths.runtime_pid_path().display()
             ));
             0
