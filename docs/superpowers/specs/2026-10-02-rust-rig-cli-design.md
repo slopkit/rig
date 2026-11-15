@@ -416,14 +416,22 @@ sites spelled the feature sentence in three shapes, and eleven of them built the
 own child, so four inherited the CA bundle rig hands nix and seven did not.
 
 `runtime-rs/crates/rig-nix/src/command.rs` owns all of it — the crate is now
-thirteen files and 3,635 lines. Three exports, and a call site appends its
-subcommand and arguments to one of them and hands the result to the spawn:
+thirteen files and 3,635 lines. It exposes seven public items, and a call site
+appends its subcommand and arguments to a prefix and hands the result to the spawn:
 
-| Export | Holds |
+| Item | Holds |
 |---|---|
 | `prefix` | the binary, then `--extra-experimental-features nix-command --extra-experimental-features flakes` |
-| `local_prefix` | the same for a command that has never needed the flake machinery |
-| `run` / `configure` | the one child, with `tls::apply_nix_tls` applied before it starts; `configure` returns it unstarted so a caller can pipe to it |
+| `local_prefix` | the same with `nix-command` alone, for a command that has never needed the flake machinery |
+| `cache_dir` | the directory the CA bundle is written under: `$RIG_CACHE_DIR`, else `$KIT_CACHE_DIR`, else `$XDG_CACHE_HOME/rig`, else `~/.cache/rig` — the same directory `Paths::from_env().cache_dir()` gives |
+| `run` | the one spawn: `configure`, an optional working directory, then `output()`. A failure to start nix is this crate's error; a non-zero exit is the caller's to word, from `process::failure_detail` |
+| `configure` | the child before it starts, TLS env already applied. `run` is its only production caller; the tests build it to read the child's environment, so a caller that wants a pipe starts here rather than at `run` |
+| `flake_update_argv` / `FlakeUpdate` | the one `nix flake update`/`lock` builder. `FlakeUpdate`'s `target`, `input` and `reference` select among the shapes the CLI used to spell at its call sites: `update` with no argument, `update <input>`, `update <flake-path>`, and `lock <flake-path> [--override-input <input> <ref>] --update-input <input>` |
+
+The builders are pure functions: they take a nix binary path and return argv, so
+their tests need no nix binary. Every call site in the tree passes
+`command::cache_dir()` to `run`; a caller carrying its own directory passes that
+instead.
 
 `grep -rn "extra-experimental-features" --include=*.rs rig-cli/src runtime-rs/crates`
 returns 17 lines, all of them in `command.rs`; the four `scripts/` hits are shell, not
@@ -439,11 +447,21 @@ prefix a flat list that splices into any argv and greps as one string. The other
 seven invocations keep their bytes.
 
 **The TLS env has no opt-out.** `apply_nix_tls` takes the cache directory as an
-argument instead of reading one, and the bundle write is memoized per directory, so a
-process that uses two cache directories gets one bundle each rather than the second
-caller reading the first one's. An operator's non-empty `NIX_SSL_CERT_FILE` wins and
-the child is left alone; a bundle that cannot be written leaves both variables unset
-and the child still starts.
+argument instead of reading one, and the directory is read inside this crate:
+`command::cache_dir()` resolves `$RIG_CACHE_DIR` → `$KIT_CACHE_DIR` →
+`$XDG_CACHE_HOME/rig` → `~/.cache/rig`, and every call site passes the result in.
+The bundle write is memoized per directory, so a process that uses two cache
+directories gets one bundle each rather than the second caller reading the first
+one's. An operator's non-empty `NIX_SSL_CERT_FILE` wins and the child is left
+alone; a bundle that cannot be written leaves both variables unset and the child
+still starts.
+
+**A captured child still says what went wrong.** `run` captures the child's output
+instead of inheriting stderr, so the runtime's store copy — which used to let nix
+write to the operator's terminal — logs the failure itself:
+`nix copy into the session store failed: <detail>` from `ensure_store_nix` in
+`rig-runtime-core/src/session_fs.rs`, with the detail coming from either a non-zero
+exit's stderr/stdout or a failure to start nix.
 
 **Publish stopped swallowing.** `prefetch_locked_layer_input` answers
 `Result<Option<PathBuf>>`, and the two arms answer different questions. `Ok(None)` —
@@ -452,9 +470,12 @@ through to publishing the layer from its eval export, as before. `Err` — nix m
 a non-zero exit, output that is not the prefetch JSON, no store path, a store path
 without a `flake.nix` — is a fetch that ran and failed, and reads
 `layer '<name>' cannot be published: could not fetch its locked input '<url>': <detail>`
-with nix's own output in `<detail>`. The old `.ok()?` turned every one of those into
-`source directory is missing; cannot publish a flake archive`, which is how a
-certificate failure got read as a layer with no source.
+with nix's own output in `<detail>`. The quoted value is the lock node's `url`, or
+`github:<owner>/<repo>/<rev>` assembled from the node's three fields when it has
+none — not a ref. Such a URL can embed a token, and that text reaches the operator's
+stderr only: never a card, an archive, or a request. The old `.ok()?` turned every
+one of those into `source directory is missing; cannot publish a flake archive`,
+which is how a certificate failure got read as a layer with no source.
 
 `CHANGELOG.md` gains two entries for this one, because both outcomes are visible to an
 operator; section 13's "no output changed" described the move, not this.
