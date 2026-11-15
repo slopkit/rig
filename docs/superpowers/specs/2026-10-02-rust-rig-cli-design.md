@@ -407,3 +407,54 @@ cannot publish a flake archive".
 `rig/src/lib/nix-eval.ts` as the wrapper. The Rust wrapper for `nix eval` is
 `runtime-rs/crates/rig-nix/src/eval.rs`; the layer/agent declarations rule itself is
 unchanged.
+
+## 14. As built: one command line for nix (71ab9f1, merge `93e73d1`)
+
+Section 13 records the move out of `rig-core`. This one records what the crate does
+about the command line itself, which the move left where it found it: thirteen call
+sites spelled the feature sentence in three shapes, and eleven of them built their
+own child, so four inherited the CA bundle rig hands nix and seven did not.
+
+`runtime-rs/crates/rig-nix/src/command.rs` owns all of it — the crate is now
+thirteen files and 3,635 lines. Three exports, and a call site appends its
+subcommand and arguments to one of them and hands the result to the spawn:
+
+| Export | Holds |
+|---|---|
+| `prefix` | the binary, then `--extra-experimental-features nix-command --extra-experimental-features flakes` |
+| `local_prefix` | the same for a command that has never needed the flake machinery |
+| `run` / `configure` | the one child, with `tls::apply_nix_tls` applied before it starts; `configure` returns it unstarted so a caller can pipe to it |
+
+`grep -rn "extra-experimental-features" --include=*.rs rig-cli/src runtime-rs/crates`
+returns 17 lines, all of them in `command.rs`; the four `scripts/` hits are shell, not
+rig. `path-info` against a local store root (`rig-runtime-core/src/sessions.rs`) and
+`hash path` on a local path (`rig-cli/src/registry/publish.rs`) take `local_prefix`,
+so the narrower spelling is a decision a reader finds rather than a flag list
+assembled at the call.
+
+**Bytes changed in four argv, and only those.** `build_out_path`, `copy_to_cache`,
+`copy_from_cache`, and the runtime's store copy passed `"nix-command flakes"` as one
+token and now pass two. Nix treats the two spellings the same; the second keeps the
+prefix a flat list that splices into any argv and greps as one string. The other
+seven invocations keep their bytes.
+
+**The TLS env has no opt-out.** `apply_nix_tls` takes the cache directory as an
+argument instead of reading one, and the bundle write is memoized per directory, so a
+process that uses two cache directories gets one bundle each rather than the second
+caller reading the first one's. An operator's non-empty `NIX_SSL_CERT_FILE` wins and
+the child is left alone; a bundle that cannot be written leaves both variables unset
+and the child still starts.
+
+**Publish stopped swallowing.** `prefetch_locked_layer_input` answers
+`Result<Option<PathBuf>>`, and the two arms answer different questions. `Ok(None)` —
+no lock, no node for this layer, a `path` node that is not on this disk — falls
+through to publishing the layer from its eval export, as before. `Err` — nix missing,
+a non-zero exit, output that is not the prefetch JSON, no store path, a store path
+without a `flake.nix` — is a fetch that ran and failed, and reads
+`layer '<name>' cannot be published: could not fetch its locked input '<url>': <detail>`
+with nix's own output in `<detail>`. The old `.ok()?` turned every one of those into
+`source directory is missing; cannot publish a flake archive`, which is how a
+certificate failure got read as a layer with no source.
+
+`CHANGELOG.md` gains two entries for this one, because both outcomes are visible to an
+operator; section 13's "no output changed" described the move, not this.
