@@ -13,11 +13,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
-- Fixed the deploy rollout never converging on a single-replica runtime with a read-write-once volume: the SlopKit Push deploy component recreates the pod instead of waiting for a surge that cannot mount the volume, and keeps wide probe budgets (`timeoutSeconds: 10` liveness, `5` readiness) so a busy runtime is not a liveness kill, which is a `SIGKILL` with no drain at all.
 - Fixed the runtime pages storing and showing accented characters from form input as mojibake, so a session named `renée`, an env value, or a prompt keeps the characters that were typed.
 - Fixed the runtime pages failing a request when a cookie carried a percent escape whose following bytes were not ASCII. The escape now decodes as far as it can and stays literal where it cannot.
 - Fixed a runtime restart dropping work in flight: `SIGTERM` now refuses new turns, waits for running ones to settle, and only then stops session services and MCP servers.
 - Fixed an ACP harness starting a fresh conversation after every restart. The session home records its conversation in `acp-session.json`, and the runtime reloads it with `session/load` when the harness supports it, falling back to `session/new`.
-- Fixed `deploy` reporting success while the pod kept running an older image: the runtime build is now reproducible and `runtime-reproducible` fails a build that differs, so the image tag the gate compares is one the cluster can actually be running.
+- Fixed the runtime build not being reproducible: `runtime-reproducible` fails a rebuild that differs on MR pipelines, so the byte tag the deploy gate compares stands for one set of runtime bytes.
+- Fixed the deploy rollout never converging on a single-replica runtime with a read-write-once volume: the SlopKit Push deploy component recreates the pod instead of waiting for a surge that cannot mount the volume, and keeps wide probe budgets (`timeoutSeconds: 10` liveness, `5` readiness) so a busy runtime is not a liveness kill, which is a `SIGKILL` with no drain at all.
 
 [Unreleased]: https://gitlab.techtailors.net/slopkit/rig/-/commits/main
