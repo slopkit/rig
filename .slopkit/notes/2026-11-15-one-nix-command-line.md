@@ -81,10 +81,11 @@ Not touched, and why:
 - `docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md` shows a
   one-token sentence in a benchmark command a human runs by hand. It is a
   measurement record, not rig's argv.
-- The four hand-run build scripts (`build-rig-darwin.sh`, `build-rig-musl.sh`,
-  `build-runtime-musl.sh`, `measure-rust-toolchains.sh`) spell their own
-  one-token `"nix-command flakes"` sentence in a `nix shell` line. They are
-  operator commands, not rig's argv, so the spec narrows its claim to Rust code
-  rather than rewriting them.
+- The four hand-run build scripts (`scripts/build-rig-darwin.sh`,
+  `scripts/build-rig-musl.sh`, `scripts/build-runtime-musl.sh`,
+  `scripts/measure-rust-toolchains.sh`) spell their own one-token
+  `"nix-command flakes"` sentence in a `nix shell` line. They are operator
+  commands, not rig's argv, so the spec narrows its claim to Rust code rather
+  than rewriting them.
 - `CHANGELOG.md` does get an entry: the publish failure text changed when a
   locked input cannot be fetched, which an operator can see.

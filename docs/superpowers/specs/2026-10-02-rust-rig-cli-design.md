@@ -376,10 +376,11 @@ and seven did not. `command` replaced both:
 
 A call site appends its subcommand to a prefix and hands the result to `run`;
 no other Rust code names a flag. The four hand-run build scripts
-(`build-rig-darwin.sh`, `build-rig-musl.sh`, `build-runtime-musl.sh`,
-`measure-rust-toolchains.sh`) still spell a one-token `"nix-command flakes"`
-sentence in their own `nix shell` line, which is not rig's argv. Every argv is a
-pure builder a test calls without a process.
+(`scripts/build-rig-darwin.sh`, `scripts/build-rig-musl.sh`,
+`scripts/build-runtime-musl.sh`, `scripts/measure-rust-toolchains.sh`) still
+spell a one-token `"nix-command flakes"` sentence in their own `nix shell` line,
+which is not rig's argv. Every argv is a pure builder a test calls without a
+process.
 
 Two behaviour notes ride with it. The bundle write is memoized per cache
 directory, so a process holding two directories gets one bundle each instead of
