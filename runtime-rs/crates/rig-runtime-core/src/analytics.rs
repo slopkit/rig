@@ -16,7 +16,7 @@ use rig_core::analytics::sanitize::{sanitize_agent_ref, sanitize_runtime_url};
 use rig_core::core::time::now_millis;
 
 use crate::session::SessionRecord;
-use crate::version::RUNTIME_VERSION;
+use crate::version::runtime_version;
 
 #[derive(Debug, Clone)]
 struct SessionStats {
@@ -115,7 +115,7 @@ pub fn settle_session(session: &SessionRecord) {
             agent_name: agent_name.clone(),
             agent_tag: agent_tag.clone(),
             backend: session.backend.clone(),
-            runtime_version: RUNTIME_VERSION.to_string(),
+            runtime_version: runtime_version().to_string(),
             result: if failed {
                 AnalyticsResult::Failure
             } else {
@@ -140,7 +140,7 @@ pub fn settle_session(session: &SessionRecord) {
                 agent_name,
                 agent_tag,
                 backend: session.backend.clone(),
-                runtime_version: RUNTIME_VERSION.to_string(),
+                runtime_version: runtime_version().to_string(),
                 result: AnalyticsResult::Success,
                 start_duration_ms: duration_ms,
             })
@@ -185,7 +185,7 @@ pub fn complete_session(session: &SessionRecord) {
             agent_name,
             agent_tag,
             backend: session.backend.clone(),
-            runtime_version: RUNTIME_VERSION.to_string(),
+            runtime_version: runtime_version().to_string(),
             runtime_location: runtime_location(),
             status: session.status.as_str().to_string(),
             run_duration_ms: (now - stats.created_at).max(1),
@@ -212,7 +212,7 @@ pub fn suspend_session(session: &SessionRecord) {
             agent_name,
             agent_tag,
             backend: session.backend.clone(),
-            runtime_version: RUNTIME_VERSION.to_string(),
+            runtime_version: runtime_version().to_string(),
         })
         .unwrap_or_else(|_| unreachable!()),
     );
@@ -238,7 +238,7 @@ pub fn resume_session(session: &SessionRecord) {
             agent_name,
             agent_tag,
             backend: session.backend.clone(),
-            runtime_version: RUNTIME_VERSION.to_string(),
+            runtime_version: runtime_version().to_string(),
         })
         .unwrap_or_else(|_| unreachable!()),
     );

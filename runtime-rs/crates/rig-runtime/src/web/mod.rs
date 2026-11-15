@@ -461,7 +461,7 @@ async fn prompt(
             ),
         );
     }
-    state
+    if let Err(err) = state
         .registry
         .enqueue_turn(
             session.clone(),
@@ -470,7 +470,19 @@ async fn prompt(
                 context: None,
             },
         )
-        .await;
+        .await
+    {
+        return error_page(
+            &state,
+            &headers,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Runtime is restarting",
+            &format!(
+                "The prompt was not sent: {}. Send it again in a moment.",
+                err.message
+            ),
+        );
+    }
     Redirect::to(&format!("/sessions/{}", session.address())).into_response()
 }
 

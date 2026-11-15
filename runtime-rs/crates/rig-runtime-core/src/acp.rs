@@ -452,7 +452,7 @@ where
                 },
                 "agentInfo": {
                     "name": "rig-runtime",
-                    "version": crate::version::RUNTIME_VERSION,
+                    "version": crate::version::runtime_version(),
                     "sessionId": session.id,
                     "agent": session.agent,
                     "backend": session.backend,

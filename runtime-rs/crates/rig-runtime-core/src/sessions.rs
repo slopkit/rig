@@ -6,7 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_rfc3339_millis;
@@ -38,6 +40,14 @@ pub struct LifecycleDefaults {
     pub recycle_after_ms: u64,
 }
 
+/// Budget for a graceful exit: how long turns already running may finish, then
+/// how long session processes get to exit before they are SIGKILLed.
+#[derive(Debug, Clone, Copy)]
+pub struct ShutdownBudget {
+    pub turn_grace: Duration,
+    pub service_grace: Duration,
+}
+
 pub struct SessionRegistry {
     backends: HashMap<&'static str, Box<dyn Backend>>,
     db: SessionStore,
@@ -48,6 +58,9 @@ pub struct SessionRegistry {
     /// Serializes runtime start/stop for a session so a work turn never races a
     /// recovery/resume that is still bringing the service up.
     runtime_locks: std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Set by `shutdown` before it drains. No new turn starts after this, so
+    /// the drain converges instead of chasing work that arrived behind it.
+    draining: AtomicBool,
 }
 
 impl SessionRegistry {
@@ -89,6 +102,7 @@ impl SessionRegistry {
             lifecycle_defaults,
             create_locks: std::sync::Mutex::new(HashMap::new()),
             runtime_locks: std::sync::Mutex::new(HashMap::new()),
+            draining: AtomicBool::new(false),
         }))
     }
 
@@ -257,7 +271,12 @@ impl SessionRegistry {
                 ));
                 crate::analytics::settle_session(&record);
                 if let Some(work) = record.work.clone().filter(|w| w.prompt.is_some()) {
-                    self.enqueue_turn(record.clone(), work).await;
+                    if let Err(err) = self.enqueue_turn(record.clone(), work).await {
+                        runtime_log(format!(
+                            "session {label} initial work not started: {}",
+                            err.message
+                        ));
+                    }
                 }
                 record
             }
@@ -333,6 +352,15 @@ impl SessionRegistry {
             prompt: Some(prompt),
             context: None,
         };
+        if let Err(err) = self.refuse_when_draining(&session, "prompt") {
+            return crate::harness_runner::HarnessRunResult {
+                code: 1,
+                stop_reason: "error".into(),
+                output: err.message,
+                transient: true,
+                ..Default::default()
+            };
+        }
         let mut session = session;
         // `POST /v1/sessions` returns before the create finishes, so a prompt
         // can arrive while the session is still `creating` and has no
@@ -395,7 +423,15 @@ impl SessionRegistry {
         .await
     }
 
-    pub async fn enqueue_turn(&self, mut record: SessionRecord, work: SessionWork) {
+    /// Queue a turn. `Err` means the runtime is draining and refused it, so the
+    /// caller must answer the sender with a retryable error instead of
+    /// acknowledging work that will never run.
+    pub async fn enqueue_turn(
+        &self,
+        mut record: SessionRecord,
+        work: SessionWork,
+    ) -> Result<(), RigError> {
+        self.refuse_when_draining(&record, "turn")?;
         // Bring the service up if a redeploy/crash killed it, so the turn does
         // not POST to a dead loopback port.
         self.ensure_session_runtime(&mut record).await;
@@ -408,6 +444,7 @@ impl SessionRegistry {
             record.id.clone(),
             work,
         ));
+        Ok(())
     }
 
     /// Replay a turn a restart interrupted, using its persisted idempotency
@@ -911,10 +948,71 @@ impl SessionRegistry {
         }
     }
 
-    /// Graceful shutdown: SIGTERM every session's services and MCP servers,
-    /// give them up to `grace` to exit (a Flue service drains its accepted work
-    /// at the turn boundary), then SIGKILL whatever is left.
-    pub async fn shutdown(&self, grace: std::time::Duration) {
+    /// Refuse every new turn from now on. Idempotent; called by `shutdown`
+    /// before it waits, and by tests that model a draining runtime.
+    pub fn begin_drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Refuse work delivered while the runtime is draining. A turn started now
+    /// would be killed by the shutdown already in flight.
+    fn refuse_when_draining(&self, session: &SessionRecord, what: &str) -> Result<(), RigError> {
+        if !self.draining.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        runtime_log(format!(
+            "session {} {what} refused: the runtime is shutting down",
+            session.id
+        ));
+        Err(RigError::new("runtime is shutting down; retry"))
+    }
+
+    /// Wait (bounded) for the turns that were already running to settle.
+    /// Returns how many were still running when the budget ran out.
+    ///
+    /// A turn that outlives the budget is not lost: an HTTP work turn keeps its
+    /// `pendingTurn` and the runtime replays it after the restart, and an ACP
+    /// turn resumes its harness conversation through `session/load`. No new
+    /// turn starts while this waits, so the set only shrinks.
+    pub async fn wait_for_turns(&self, grace: Duration) -> usize {
+        let deadline = Instant::now() + grace;
+        loop {
+            let running: Vec<String> = self
+                .db
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|session| session.status == SessionStatus::Running)
+                .map(|session| session.address().to_string())
+                .collect();
+            if running.is_empty() {
+                return 0;
+            }
+            if Instant::now() >= deadline {
+                runtime_log(format!(
+                    "shutdown: {} session(s) still running after {}ms: {}",
+                    running.len(),
+                    grace.as_millis(),
+                    running.join(", ")
+                ));
+                return running.len();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Graceful shutdown: refuse new turns, let the running ones settle, then
+    /// SIGTERM every session's services and MCP servers, give them up to
+    /// `service_grace` to exit (a Flue service drains its accepted work at the
+    /// turn boundary), then SIGKILL whatever is left.
+    pub async fn shutdown(&self, budget: ShutdownBudget) {
+        self.begin_drain();
+        self.wait_for_turns(budget.turn_grace).await;
+        let grace = budget.service_grace;
         let sessions = self.db.list().unwrap_or_default();
         let mut pids: Vec<u32> = crate::session_services::tracked_pids();
         pids.extend(crate::session_processes::tracked_pids());
@@ -1304,6 +1402,79 @@ mod tests {
                 expected
             }
         );
+    }
+
+    fn registry() -> (tempfile::TempDir, Arc<SessionRegistry>) {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 0,
+                recycle_after_ms: 0,
+            },
+        )
+        .unwrap();
+        (dir, registry)
+    }
+
+    fn running_session(registry: &SessionRegistry, id: &str) -> SessionRecord {
+        let mut record = SessionRecord::new(id.into(), None, "a".into(), "nix".into(), "t".into());
+        record.status = SessionStatus::Running;
+        registry.db.upsert(&record).unwrap();
+        record
+    }
+
+    #[tokio::test]
+    async fn drain_refuses_new_work_and_waits_for_running_turns() {
+        let (_dir, registry) = registry();
+        running_session(&registry, "s1");
+        assert_eq!(registry.wait_for_turns(Duration::from_millis(50)).await, 1);
+
+        let settle = {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let mut record = registry.db.get("s1").unwrap().unwrap();
+                record.status = SessionStatus::Idle;
+                registry.db.upsert(&record).unwrap();
+            })
+        };
+        let started = Instant::now();
+        let left = registry.wait_for_turns(Duration::from_secs(2)).await;
+        assert_eq!(left, 0, "the turn settled inside the budget");
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "the drain waited for the turn instead of returning at once"
+        );
+        settle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_accepting_turns_before_it_drains() {
+        let (_dir, registry) = registry();
+        let record = running_session(&registry, "s1");
+        registry.begin_drain();
+        assert!(registry.is_draining());
+        let work = SessionWork {
+            prompt: Some("hello".into()),
+            context: None,
+        };
+        let err = registry
+            .enqueue_turn(record, work)
+            .await
+            .expect_err("a draining runtime refuses work");
+        assert!(err.message.contains("shutting down"), "{}", err.message);
+
+        // A turn that never settles does not hold the process past its budget.
+        let started = Instant::now();
+        registry
+            .shutdown(ShutdownBudget {
+                turn_grace: Duration::from_millis(100),
+                service_grace: Duration::from_millis(10),
+            })
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     fn store() -> (tempfile::TempDir, SessionStore) {

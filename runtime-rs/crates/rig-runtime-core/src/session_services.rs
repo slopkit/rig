@@ -153,6 +153,37 @@ pub fn write_services_json(home_dir: &str, file: &ServicesFile) -> Result<(), Ri
         .map_err(|e| RigError::new(format!("services.json: {e}")))
 }
 
+/// File the runtime keeps in the session home with the ACP conversation its
+/// work service created.
+pub const ACP_SESSION_FILE: &str = "acp-session.json";
+
+/// The ACP conversation a session's work service created.
+///
+/// Persisted in the session *home*, not the process: the home outlives a stop,
+/// a crash and a redeploy, so a restarted harness can `session/load` this id and
+/// continue the agent's conversation instead of starting a new one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSessionFile {
+    /// Work service that created the conversation.
+    pub service: String,
+    /// ACP session id the harness answered with.
+    pub session_id: String,
+}
+
+pub fn read_acp_session(home_dir: &str) -> Option<AcpSessionFile> {
+    let text = std::fs::read_to_string(Path::new(home_dir).join(ACP_SESSION_FILE)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn write_acp_session(home_dir: &str, file: &AcpSessionFile) -> Result<(), RigError> {
+    let path = Path::new(home_dir).join(ACP_SESSION_FILE);
+    let json = serde_json::to_string_pretty(file)
+        .map_err(|e| RigError::new(format!("{ACP_SESSION_FILE}: {e}")))?;
+    rig_core::core::atomic::write(&path, format!("{json}\n"))
+        .map_err(|e| RigError::new(format!("{ACP_SESSION_FILE}: {e}")))
+}
+
 pub fn primary_work_service(services: &ServicesFile) -> Option<&SessionService> {
     services
         .services
@@ -510,9 +541,34 @@ async fn start_each(
                     "ACP service '{name}' requires piped stdin and stdout"
                 )));
             };
-            let client =
-                connect_acp_work(stdin, stdout, opts.acp_handshake_timeout_ms, &guest_workdir)
-                    .await?;
+            // Resume the conversation this service created in a previous
+            // process, when the harness can load one. Without this a redeploy
+            // or crash makes the agent start over with no memory of the turn it
+            // was in the middle of.
+            let resume = read_acp_session(&fs.home_dir)
+                .filter(|saved| saved.service == *name)
+                .map(|saved| saved.session_id);
+            let client = connect_acp_work(
+                stdin,
+                stdout,
+                opts.acp_handshake_timeout_ms,
+                &guest_workdir,
+                resume.as_deref(),
+            )
+            .await?;
+            let session_id = client.session_id();
+            if !session_id.is_empty() {
+                let record = AcpSessionFile {
+                    service: name.clone(),
+                    session_id,
+                };
+                if let Err(err) = write_acp_session(&fs.home_dir, &record) {
+                    runtime_log(format!(
+                        "session {label} cannot record the ACP session: {}",
+                        err.message
+                    ));
+                }
+            }
             register_acp_work(&session.id, client);
         }
     }
@@ -569,6 +625,32 @@ fn stop_pids(pids: &[u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_session_file_round_trips_in_the_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_string_lossy().into_owned();
+        assert!(read_acp_session(&home).is_none());
+
+        write_acp_session(
+            &home,
+            &AcpSessionFile {
+                service: "opencode".into(),
+                session_id: "ses_123".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            read_acp_session(&home),
+            Some(AcpSessionFile {
+                service: "opencode".into(),
+                session_id: "ses_123".into(),
+            })
+        );
+        // A corrupt file must not make a session fail to start.
+        std::fs::write(dir.path().join(ACP_SESSION_FILE), "{not json").unwrap();
+        assert!(read_acp_session(&home).is_none());
+    }
 
     #[test]
     fn http_work_replay_defaults_false_and_parses_true() {

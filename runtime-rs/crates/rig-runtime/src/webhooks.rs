@@ -222,6 +222,21 @@ pub async fn webhook(
         );
         return (StatusCode::CONFLICT, "session is not running\n").into_response();
     }
+    if delivery.status == 503 {
+        // The runtime is draining for a restart. Answer retryably so the
+        // sender re-delivers instead of treating the turn as accepted.
+        rig_runtime_core::analytics::record_trigger(
+            &provider.id,
+            &trigger_kind,
+            rig_core::analytics::event::AnalyticsResult::Failure,
+            rig_core::analytics::event::AnalyticsErrorCategory::Timeout,
+        );
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "runtime is restarting; retry\n",
+        )
+            .into_response();
+    }
     rig_runtime_core::analytics::record_trigger(
         &provider.id,
         &trigger_kind,
