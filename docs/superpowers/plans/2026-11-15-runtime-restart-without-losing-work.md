@@ -61,8 +61,9 @@ compares. `deploy.nix` sets the drain budget and the grace period.
 ## 6. Push: probes and rollout shape
 
 In `slopkit/push`: `deploy.terminationGracePeriodSeconds` (default 30), probe
-`timeoutSeconds: 3` with `failureThreshold: 6`, and `strategy` defaulting to
-`null` so a single-replica storage app derives `recreate`.
+`timeoutSeconds: 10` (liveness) / `5` (readiness) with `failureThreshold: 6`,
+and `strategy` defaulting to `null` so a single-replica storage app derives
+`recreate`.
 
 **Tests:** `test/eval-manifests.sh` gains a fixture that asserts the derived
 `Recreate`, the grace period, and the probe budget.

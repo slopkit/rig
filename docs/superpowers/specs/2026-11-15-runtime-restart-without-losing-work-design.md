@@ -97,10 +97,11 @@ the gate decides.
 
 ### 5. Make the probes and the rollout shape non-lethal
 
-The Push component sets `timeoutSeconds: 3` and `failureThreshold: 6` on both
-probes (the old template took the 1 s API default), and derives `recreate` for a
-single-replica app with storage instead of waiting for a surge that can never
-mount the volume.
+The Push component keeps the wide probe budgets (`timeoutSeconds: 10` liveness,
+`5` readiness, `failureThreshold: 6`) so only a wedged process recreates — the
+deployed `slopkit-rig` pod still carried the 1 s API default, which is what made
+a busy runtime look dead. It also derives `recreate` for a single-replica app
+with storage instead of waiting for a surge that can never mount the volume.
 
 ## Out of scope
 
