@@ -69,7 +69,7 @@ in
       # Turn drain (60s) + service drain (25s) must fit inside the pod's grace
       # window, or kubelet SIGKILLs the runtime before it finishes draining and
       # an in-flight turn dies with no replay.
-      terminationGracePeriodSeconds = 120;
+      deploy.terminationGracePeriodSeconds = 120;
     };
   };
 }
