@@ -1060,8 +1060,9 @@ async fn enqueue_with_drain(
     let Ok(Some(mut fresh)) = db.get(&session_id) else {
         return;
     };
-    // Only an HTTP work service can replay idempotently; ACP has no resume, so
-    // its turn carries no key and is never persisted as pending.
+    // Only an HTTP work service can replay idempotently, so an ACP turn carries
+    // no key and is never persisted as pending. ACP survives a restart by
+    // resuming its conversation (see `acp-session.json`), not by re-delivery.
     let resumable = crate::harness_runner::session_work_is_resumable(&fresh);
     let key = if resumable {
         uuid::Uuid::new_v4().to_string()
