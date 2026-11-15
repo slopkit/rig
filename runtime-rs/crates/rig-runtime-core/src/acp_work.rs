@@ -16,7 +16,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::oneshot;
 
-use crate::version::RUNTIME_VERSION;
+use crate::log::runtime_log;
+use crate::version::runtime_version;
 
 pub const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 
@@ -161,6 +162,34 @@ impl AcpWorkClient {
         }
     }
 
+    /// Ask the harness to resume a conversation it created earlier. `Ok(Some)`
+    /// is the session id now in effect (`result.sessionId` when the harness
+    /// answers with one, else the id we asked for); `Ok(None)` means only the
+    /// caller's fallback can still proceed.
+    async fn load_session(
+        &self,
+        previous: &str,
+        guest_workdir: &str,
+        timeout: u64,
+    ) -> Result<Option<String>, RigError> {
+        let (_id, rx) = self
+            .request(
+                "session/load",
+                json!({"sessionId": previous, "cwd": guest_workdir, "mcpServers": []}),
+            )
+            .await;
+        let loaded = AcpWorkClient::await_response(rx, timeout).await?;
+        if loaded.get("error").is_some() {
+            return Ok(None);
+        }
+        let id = loaded["result"]["sessionId"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| previous.to_string());
+        runtime_log(format!("ACP session/load resumed {id}"));
+        Ok(Some(id))
+    }
+
     /// Send a prompt and collect updates until the agent ends the turn.
     pub async fn prompt(
         &self,
@@ -261,11 +290,19 @@ impl AcpWorkClient {
 }
 
 /// Handshake with an ACP agent service and return a client.
+///
+/// `resume` is the ACP session id a previous harness process for this session
+/// created. When the harness advertises `loadSession`, the runtime asks it to
+/// `session/load` that conversation instead of starting a new one, so a
+/// restarted harness (deploy, crash, resume) continues the agent's context
+/// rather than silently beginning a new conversation. A harness without the
+/// capability, or a load the harness refuses, falls back to `session/new`.
 pub async fn connect_acp_work(
     stdin: ChildStdin,
     stdout: ChildStdout,
     handshake_timeout_ms: Option<u64>,
     guest_workdir: &str,
+    resume: Option<&str>,
 ) -> Result<AcpWorkClient, RigError> {
     let inner = Arc::new(Inner {
         stdin: tokio::sync::Mutex::new(Some(stdin)),
@@ -285,7 +322,7 @@ pub async fn connect_acp_work(
     let (_id, rx) = client
         .request(
             "initialize",
-            json!({"protocolVersion": 1, "clientInfo": {"name": "rig-runtime", "version": RUNTIME_VERSION}}),
+            json!({"protocolVersion": 1, "clientInfo": {"name": "rig-runtime", "version": runtime_version()}}),
         )
         .await;
     let initialize = match AcpWorkClient::await_response(rx, timeout).await {
@@ -304,6 +341,33 @@ pub async fn connect_acp_work(
                 .as_str()
                 .unwrap_or("ACP initialize failed"),
         ));
+    }
+
+    let can_load = initialize["result"]["agentCapabilities"]["loadSession"]
+        .as_bool()
+        .unwrap_or(false);
+    let resumed = match resume.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(previous) if can_load => client
+            .load_session(previous, guest_workdir, timeout)
+            .await
+            .unwrap_or_else(|err| {
+                runtime_log(format!(
+                    "ACP session/load {previous} failed ({}); starting a new conversation",
+                    err.message
+                ));
+                None
+            }),
+        Some(previous) => {
+            runtime_log(format!(
+                "ACP harness cannot load session {previous}; starting a new conversation"
+            ));
+            None
+        }
+        None => None,
+    };
+    if let Some(previous) = resumed {
+        *client.inner.session_id.lock().expect("acp session id") = previous;
+        return Ok(client);
     }
 
     let (_id, rx) = client
@@ -467,6 +531,87 @@ mod tests {
             json!("r")
         );
         assert!(select_permission_option(&[]).is_none());
+    }
+
+    /// One ACP agent on a real child process: it answers `initialize`, then
+    /// either `session/load` or `session/new` depending on `script`.
+    async fn connect(script: &str, resume: Option<&str>) -> (AcpWorkClient, tokio::process::Child) {
+        let mut child = tokio::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn stub ACP agent");
+        let stdin = child.stdin.take().expect("stub stdin");
+        let stdout = child.stdout.take().expect("stub stdout");
+        let client = connect_acp_work(stdin, stdout, Some(5_000), "/home/agent/workdir", resume)
+            .await
+            .expect("connect");
+        (client, child)
+    }
+
+    /// Every stub answers with the request's own id, so the client's pending
+    /// map finds it however many requests it made first.
+    const AGENT_CAN_LOAD: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
+    *'"method":"session/load"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"resumed"}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh"}}\n' "$id" ;;
+  esac
+done
+"#;
+
+    const AGENT_CANNOT_LOAD: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh"}}\n' "$id" ;;
+  esac
+done
+"#;
+
+    const AGENT_REFUSES_LOAD: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
+    *'"method":"session/load"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"unknown session"}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh"}}\n' "$id" ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn resumes_the_stored_conversation_when_the_harness_can_load() {
+        let (client, _child) = connect(AGENT_CAN_LOAD, Some("previous-1")).await;
+        assert_eq!(client.session_id(), "resumed");
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn starts_a_new_conversation_without_a_stored_id() {
+        let (client, _child) = connect(AGENT_CAN_LOAD, None).await;
+        assert_eq!(client.session_id(), "fresh");
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn starts_a_new_conversation_when_the_harness_cannot_load() {
+        let (client, _child) = connect(AGENT_CANNOT_LOAD, Some("previous-1")).await;
+        assert_eq!(client.session_id(), "fresh");
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_a_new_conversation_when_load_is_refused() {
+        let (client, _child) = connect(AGENT_REFUSES_LOAD, Some("previous-1")).await;
+        assert_eq!(client.session_id(), "fresh");
+        client.close();
     }
 
     #[test]

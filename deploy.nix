@@ -16,6 +16,14 @@ in
       RIG_RUNTIME_PORT = "80";
       RIG_RUNTIME_TOKEN = variables.RIG_RUNTIME_TOKEN;
       RIG_DATA_DIR = "/data";
+      # Reported by `/healthz` instead of a version baked into the binary, so a
+      # release bump alone does not change the image (see `scripts/deploy-gate.sh`).
+      RIG_RELEASE_VERSION = variables.RIG_RELEASE_VERSION or "dev";
+      # Drain budget, smaller than the pod's terminationGracePeriodSeconds:
+      # turns already running may finish for this long, then session processes
+      # get the service window to exit before SIGKILL.
+      RIG_SHUTDOWN_TURN_GRACE_MS = "60000";
+      RIG_SHUTDOWN_GRACE_MS = "25000";
       GITLAB_HOST = "gitlab.techtailors.net";
       DEEPSEEK_API_KEY = variables.DEEPSEEK_API_KEY;
       SLACK_SIGNING_SECRET = variables.SLACK_SIGNING_SECRET;
@@ -58,6 +66,10 @@ in
       storage.enable = true;
       storage.size = storageSize;
       storage.path = "/data";
+      # Turn drain (60s) + service drain (25s) must fit inside the pod's grace
+      # window, or kubelet SIGKILLs the runtime before it finishes draining and
+      # an in-flight turn dies with no replay.
+      deploy.terminationGracePeriodSeconds = 120;
     };
   };
 }

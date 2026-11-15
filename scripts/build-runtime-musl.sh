@@ -40,6 +40,13 @@ mkdir -p "$(dirname "$out")"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cache/rig-cargo/home}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rig-cargo/$target}"
 
+# Reproducible output: rustc embeds the checkout and cache paths it compiled
+# from (panic locations, `Location` strings in dependencies), so the same source
+# on a different runner or cache dir would produce different bytes. The deploy
+# gate keys the runtime image on those bytes (`scripts/deploy-gate.sh`), and CI
+# checks two clean builds are identical (`runtime-reproducible`).
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$CARGO_TARGET_DIR=/target"
+
 exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
 let
   overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");

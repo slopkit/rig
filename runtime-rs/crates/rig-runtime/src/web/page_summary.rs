@@ -2,7 +2,7 @@
 //! start form, and the scripts that keep them live.
 
 use rig_core::core::html::{esc, NavItem};
-use rig_runtime_core::version::RUNTIME_VERSION;
+use rig_runtime_core::version::runtime_version;
 use rig_runtime_core::web::StartAgentOption;
 
 use super::script_start_agent::START_AGENT_SCRIPT;
@@ -52,7 +52,7 @@ pub(super) fn render_summary_page(
     <footer class="site-footer">rig-runtime {version}</footer>
   </div>"##,
         count = sessions.len(),
-        version = esc(RUNTIME_VERSION),
+        version = esc(runtime_version()),
         start_form = start_form(token_state, agents),
         archived_link = archived_link,
     );

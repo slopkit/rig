@@ -199,7 +199,8 @@ build-linux-x64:
       bin=dist/rig-runtime-linux-x64
       bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl "$bin"
       sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
-      gzip -9 "$bin"
+      # `-n`: no timestamp in the gzip header, so identical input gives identical bytes
+      gzip -9 -n "$bin"
   artifacts:
     paths:
       - dist/rig-linux-x64
@@ -215,7 +216,8 @@ build-linux-arm64:
       bin=dist/rig-runtime-linux-arm64
       bash scripts/build-runtime-musl.sh aarch64-unknown-linux-musl "$bin"
       sha256sum "$bin" | awk '{print $1}' > "$bin.gz.sha256"
-      gzip -9 "$bin"
+      # `-n`: no timestamp in the gzip header, so identical input gives identical bytes
+      gzip -9 -n "$bin"
   artifacts:
     paths:
       - dist/rig-linux-arm64
@@ -396,6 +398,33 @@ rig-cli-mr-artifact-darwin:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
 
+# The deploy gate keys the runtime image on its bytes, which only works when the
+# build is reproducible. Rebuild the artifact the rest of the pipeline ships, in
+# a different persistent target dir (paths are remapped, so the two builds must
+# agree byte for byte), and compare. The dir stays warm on the runner.
+runtime-reproducible:
+  stage: package
+  tags:
+    - nix
+  needs:
+    - job: rig-runtime-mr-artifact
+  script:
+    - |
+      set -euo pipefail
+      export CARGO_HOME="$HOME/.cache/rig-cargo/home"
+      CARGO_TARGET_DIR="$HOME/.cache/rig-cargo/repro" \
+        bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl dist/repro-x64
+      nix shell nixpkgs#gzip nixpkgs#diffutils nixpkgs#coreutils -c bash -c '
+        set -euo pipefail
+        gunzip -c dist/rig-runtime-linux-x64.gz > dist/shipped-x64
+        sha256sum dist/shipped-x64 dist/repro-x64
+        cmp dist/shipped-x64 dist/repro-x64
+        echo "runtime build is reproducible"
+      '
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
+
 # Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
 # so an MR CLI pulls the runtime built from the same commit.
 rig-runtime-mr-artifact:
@@ -413,7 +442,8 @@ rig-runtime-mr-artifact:
       # *uncompressed* binary, which is what the CLI verifies.
       for bin in dist/rig-runtime-linux-x64 dist/rig-runtime-linux-arm64; do
         sha256sum "$bin" | awk '{print $1}' > "${bin}.gz.sha256"
-        gzip -9 "$bin"
+        # `-n`: no timestamp in the gzip header, so identical input gives identical bytes
+      gzip -9 -n "$bin"
       done
       ls -lh dist
     - |
@@ -504,12 +534,22 @@ publish-images:
 
 deploy:
   extends: .push:deploy
-  # Wait for the patch bump so the image embeds the same release version, and
+  # Wait for the patch bump so the image reports the same release version, and
   # for the prebuilt runtime the Dockerfile copies in. Do not wait on
   # publish-images (catalog push is slow).
   needs:
     - set-version
     - build-linux-x64
+  # Skip the rollout when the runtime image is byte-identical to the one that is
+  # already running: a docs, CLI, layer or release-only commit must not restart
+  # a session. `deploy-gate.sh` exports the content-addressed image tag and the
+  # skip flag the `wait` job reads.
+  before_script:
+    - !reference [.push:ci-before, before_script]
+    - bash scripts/deploy-gate.sh
+  artifacts:
+    reports:
+      dotenv: deploy-image.env
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: *rig_code_changes
@@ -525,6 +565,13 @@ wait:
   needs:
     - job: deploy
       optional: true
+  script:
+    - |
+      if [ "${RIG_DEPLOY_SKIPPED:-0}" = "1" ]; then
+        echo "wait: the runtime image did not change; nothing to roll out"
+        exit 0
+      fi
+    - !reference [.push:wait, script]
   rules:
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -548,6 +595,8 @@ deploy_review:
         exit 1
       fi
       export RIG_RUNTIME_TOKEN
+      # Preview pods report the MR they were built from, not a release.
+      export RIG_RELEASE_VERSION="preview-${CI_COMMIT_SHORT_SHA}"
   environment:
     name: review/$CI_COMMIT_REF_SLUG
     url: $PUSH_ENVIRONMENT_URL

@@ -392,7 +392,7 @@ pub async fn deliver_trigger_prompts(
         );
         runtime_log(&message);
         append_trigger(registry, &session.id, &format!("{message}\n"));
-        registry
+        if let Err(err) = registry
             .enqueue_turn(
                 session.clone(),
                 SessionWork {
@@ -400,7 +400,20 @@ pub async fn deliver_trigger_prompts(
                     context,
                 },
             )
-            .await;
+            .await
+        {
+            // The runtime is draining for a restart: the sender must retry
+            // instead of believing the payload was accepted.
+            runtime_log(format!(
+                "trigger prompt refused session={}: {}",
+                session.address(),
+                err.message
+            ));
+            return ResolvedTriggerSession {
+                status: 503,
+                session: Some(session),
+            };
+        }
     }
     ResolvedTriggerSession {
         status: 202,

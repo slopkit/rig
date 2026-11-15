@@ -13,13 +13,14 @@ use axum::{
 };
 use rig_core::core::error::RigError;
 use rig_core::registry::pull::load_user_repositories;
+use rig_runtime_core::sessions::ShutdownBudget;
 use rig_runtime_core::tokens::{scope, Token, TokenSpec, TokenStore};
 use rig_runtime_core::{
     config::RuntimeConfig,
     schemas::parse_workdir_spec,
     session::{SessionRecord, SessionSpec, SessionStatus, SessionWork},
     sessions::SessionRegistry,
-    version::{RUNTIME_VERSION, SERVICE},
+    version::{runtime_version, SERVICE},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -88,7 +89,7 @@ async fn main() {
     tracing::info!(
         "{} {} listening on :{} (plain={})",
         SERVICE,
-        RUNTIME_VERSION,
+        runtime_version(),
         config.port,
         config.plain
     );
@@ -170,7 +171,10 @@ async fn main() {
     let shutdown_state = state.clone();
     let app = router(state);
 
-    let grace = shutdown_grace();
+    let budget = ShutdownBudget {
+        turn_grace: shutdown_turn_grace(),
+        service_grace: shutdown_grace(),
+    };
     let addr = SocketAddr::from(([0, 0, 0, 0], config.port));
     let result = if config.plain {
         match tokio::net::TcpListener::bind(addr).await {
@@ -180,7 +184,7 @@ async fn main() {
                     .with_graceful_shutdown(async move {
                         wait_for_signal().await;
                         tracing::info!("shutdown signal received; draining sessions");
-                        state.registry.shutdown(grace).await;
+                        state.registry.shutdown(budget).await;
                     })
                     .await
                     .map_err(|e| e.to_string())
@@ -194,7 +198,7 @@ async fn main() {
             config.tls_key.as_deref(),
             app,
             shutdown_state,
-            grace,
+            budget,
         )
         .await
     };
@@ -203,9 +207,21 @@ async fn main() {
     }
 }
 
-/// Drain window for session services on SIGTERM. Keep it below the k8s
-/// `terminationGracePeriodSeconds` (30s default) so the runtime exits before
-/// the SIGKILL.
+/// How long turns already running may finish after SIGTERM, before their
+/// services are stopped. A turn that outlives it is replayed after the restart
+/// (HTTP `pendingTurn`) or resumes its harness conversation (`session/load`).
+fn shutdown_turn_grace() -> std::time::Duration {
+    let ms = std::env::var("RIG_SHUTDOWN_TURN_GRACE_MS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(60_000);
+    std::time::Duration::from_millis(ms)
+}
+
+/// Drain window for session services on SIGTERM. `turn_grace + service_grace`
+/// must stay below the pod's `terminationGracePeriodSeconds`, or k8s SIGKILLs
+/// the runtime before it finishes draining.
 fn shutdown_grace() -> std::time::Duration {
     let ms = std::env::var("RIG_SHUTDOWN_GRACE_MS")
         .ok()
@@ -244,7 +260,7 @@ async fn serve_tls(
     key: Option<&std::path::Path>,
     app: Router,
     state: AppState,
-    grace: std::time::Duration,
+    budget: ShutdownBudget,
 ) -> Result<(), String> {
     let (cert, key) = match (cert, key) {
         (Some(cert), Some(key)) => (cert, key),
@@ -258,7 +274,7 @@ async fn serve_tls(
     tokio::spawn(async move {
         wait_for_signal().await;
         tracing::info!("shutdown signal received; draining sessions");
-        state.registry.shutdown(grace).await;
+        state.registry.shutdown(budget).await;
         shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(2)));
     });
     axum_server::bind_rustls(addr, tls)
@@ -335,7 +351,7 @@ fn router(state: AppState) -> Router {
 }
 
 async fn healthz() -> impl IntoResponse {
-    Json(json!({ "ok": true, "service": SERVICE, "version": RUNTIME_VERSION }))
+    Json(json!({ "ok": true, "service": SERVICE, "version": runtime_version() }))
 }
 
 async fn run_gc(State(state): State<AppState>) -> Response {
