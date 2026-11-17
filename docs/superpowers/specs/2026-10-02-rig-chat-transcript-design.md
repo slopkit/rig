@@ -168,7 +168,7 @@ no longer looks for the stream-status wrap rule.
 
 The bridge normalizes tool labels. `normalize_tool_update` in
 [`acp.rs`](../../../runtime-rs/crates/rig-runtime-core/src/acp.rs) runs in `push_update`
-and in `restore`, so a replayed update goes through it too. For `tool_call` and
+and in `ensure_transcript_loaded`, so a stored update goes through it too. For `tool_call` and
 `tool_call_update` only, it sets `name` from a known alias (`read_file`, `view`, `cat` to
 `read`; `write`, `apply_patch`, `multiedit` to `edit`; `shell`, `run`, `execute` to
 `bash`; `search` to `grep`; `ls` to `glob`), else from `kind` (`execute` to `bash`,

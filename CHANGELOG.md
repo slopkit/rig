@@ -13,6 +13,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Fixed the runtime replaying every session's transcript and logs at startup, which reached 18 GB of RSS on a 4.2 GB `session_updates` table, outlived the liveness grace, and restart-looped on agentix. A transcript and a log ring are now read per session when a client attaches, through the per-session indexes.
 - Fixed the runtime pages storing and showing accented characters from form input as mojibake, so a session named `renée`, an env value, or a prompt keeps the characters that were typed.
 - Fixed the runtime pages failing a request when a cookie carried a percent escape whose following bytes were not ASCII. The escape now decodes as far as it can and stays literal where it cannot.
 - Fixed a runtime restart dropping work in flight: `SIGTERM` now refuses new turns, waits for running ones to settle, and only then stops session services and MCP servers.

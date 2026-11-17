@@ -103,6 +103,30 @@ deployed `slopkit-rig` pod still carried the 1 s API default, which is what made
 a busy runtime look dead. It also derives `recreate` for a single-replica app
 with storage instead of waiting for a surge that can never mount the volume.
 
+### 6. Read a transcript when a client attaches
+
+Every guarantee above assumes a runtime that reaches a serving state. Reaching
+it was itself the problem: `SessionRegistry::new` replayed every persisted ACP
+update and log frame into memory before listening. On agentix `session_updates`
+held 4.2 GB, which `serde_json::Value` inflates several-fold, so the pod reached
+18 GB of RSS, could not answer `/healthz` inside the liveness grace, and
+restart-looped. Nothing in this design could run on a runtime that never came up.
+
+A transcript or a log ring is now read when a client attaches to that session,
+through `idx_session_updates_session` / `idx_session_logs_session`. Nothing is
+hydrated at boot. `AcpBridge` and the log store keep a `loaded` set;
+`ensure_transcript_loaded` (`acp.rs`) and `ensure_loaded` (`session_logs.rs`)
+pull that one session's rows once, and a failed read leaves the session
+unloaded so the next attach retries instead of serving a transcript that
+silently stops where the read failed. `subscribe_with_snapshot` subscribes and
+takes the snapshot under one lock, so no update is both replayed and streamed.
+A deleted session's `clear` drops the `loaded` entry with its history.
+
+The trade is that the memory a runtime holds grows with the sessions attached
+to it, not with the size of the database. That is what makes a restart, and
+therefore every drain and resume path in this design, reachable on a runtime
+with real history.
+
 ## Out of scope
 
 - Firecracker memory snapshots; this design is the `nix` backend.
