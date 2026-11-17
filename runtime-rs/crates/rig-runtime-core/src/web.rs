@@ -9,10 +9,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use rig_core::core::avatar::avatar_path;
 use rig_core::core::card::{CardSecret, RepoCatalogEntry};
 use rig_core::core::image_ref::ImageKind;
 use rig_core::core::time::now_millis;
-use rig_core::core::url::percent_decode;
+use rig_core::core::url::{encode_cookie_value, percent_decode};
 use rig_core::registry::local_images::open_rig_db;
 
 pub const TOKEN_COOKIE: &str = "rig-runtime-token";
@@ -36,18 +37,6 @@ pub fn read_cookie(header: Option<&str>, name: &str) -> Option<String> {
     None
 }
 
-fn percent_encode(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
 /// HttpOnly Set-Cookie for the page API token. Empty token clears the cookie.
 pub fn token_cookie_header(token: &str, secure: bool) -> String {
     let mut flags = vec!["Path=/", "HttpOnly", "SameSite=Lax"];
@@ -59,7 +48,7 @@ pub fn token_cookie_header(token: &str, secure: bool) -> String {
     } else {
         format!(
             "{TOKEN_COOKIE}={}; {}; Max-Age=31536000",
-            percent_encode(token),
+            encode_cookie_value(token),
             flags.join("; ")
         )
     }
@@ -67,10 +56,10 @@ pub fn token_cookie_header(token: &str, secure: bool) -> String {
 
 /// Apparent file size of a tree. Skips symlinks so nix store links are not followed.
 pub fn directory_size_bytes(dir: &Path) -> Option<u64> {
-    let meta = std::fs::symlink_metadata(dir).ok()?;
+    // A path that is not there has no size; what it is does not matter.
+    std::fs::symlink_metadata(dir).ok()?;
     let mut total = 0u64;
     walk_size(dir, &mut total);
-    let _ = meta;
     Some(total)
 }
 
@@ -296,7 +285,7 @@ fn read_pulled_agent_rows(data_dir: &Path) -> Vec<AgentRow> {
 
 fn option_from_row(row: AgentRow) -> StartAgentOption {
     let (name, tag, image, _, avatar, description, secrets) = row;
-    let avatar_src = agent_avatar_src(&name, &image, avatar.as_deref());
+    let avatar_src = agent_avatar_src(&name, avatar.as_deref());
     StartAgentOption {
         avatar_src,
         // An avatar off the card's `avatarUrl` is the local truth; a derived
@@ -315,7 +304,6 @@ fn option_from_catalog(entry: &RepoCatalogEntry) -> StartAgentOption {
     let image = catalog_image_ref(entry);
     let avatar_src = agent_avatar_src(
         &entry.name,
-        &image,
         Some(entry.avatar_url.as_str()).filter(|url| !url.is_empty()),
     );
     StartAgentOption {
@@ -347,11 +335,7 @@ fn catalog_image_ref(entry: &RepoCatalogEntry) -> String {
 /// the catalog's avatar when its own card carried none.
 fn fill_from_catalog(existing: &mut StartAgentOption, entry: &RepoCatalogEntry) {
     if !existing.avatar_from_card && !entry.avatar_url.is_empty() {
-        existing.avatar_src = agent_avatar_src(
-            &existing.name,
-            &existing.image,
-            Some(entry.avatar_url.as_str()),
-        );
+        existing.avatar_src = agent_avatar_src(&existing.name, Some(entry.avatar_url.as_str()));
         existing.avatar_from_card = true;
     }
     if existing.description.is_empty() {
@@ -380,12 +364,14 @@ fn latest_pulled_agent_rows(agents: Vec<AgentRow>) -> Vec<AgentRow> {
     picked
 }
 
-pub fn agent_avatar_src(name: &str, _image: &str, avatar_url: Option<&str>) -> String {
+/// The avatar a start-form row or a card shows: the supplied URL when it is
+/// absolute or rooted, else the generated mark for `name`.
+fn agent_avatar_src(name: &str, avatar_url: Option<&str>) -> String {
     let spec = avatar_url.unwrap_or("").trim();
     if spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with('/') {
         return spec.to_string();
     }
-    format!("/avatars/{}.svg", percent_encode(name))
+    avatar_path(name)
 }
 
 #[cfg(test)]

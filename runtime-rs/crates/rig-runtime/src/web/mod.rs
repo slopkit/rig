@@ -29,7 +29,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use rig_core::core::avatar::svg_avatar;
+use rig_core::core::avatar::{avatar_path, svg_avatar};
 use rig_core::core::html::esc;
 use rig_core::core::image_ref::{is_session_image_ref, parse_image_ref, ImageKind};
 use rig_core::core::url::form_component;
@@ -670,10 +670,7 @@ fn avatar_href(agent: &str, avatar_url: Option<&str>) -> String {
     if spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with('/') {
         return esc(spec);
     }
-    format!(
-        "/avatars/{}.svg",
-        rig_core::core::url::encode_path_segment(&avatar_seed(agent))
-    )
+    avatar_path(&avatar_seed(agent))
 }
 
 fn avatar_src(session: &SessionRecord) -> String {
