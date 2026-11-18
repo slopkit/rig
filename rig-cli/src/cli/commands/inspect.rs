@@ -17,7 +17,7 @@
 //! Human text is the contract; `--json` emits the resolved target (or the full
 //! card for a pulled image).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -27,7 +27,7 @@ use crate::core::card::ArtifactCard;
 use crate::core::error::RigError;
 use crate::core::image_ref::{is_image_repo_ref, ImageKind};
 use crate::core::output::Output;
-use crate::core::paths::Paths;
+use crate::core::paths::{normalize_lexical, Paths};
 use crate::core::root::is_kit_root;
 use crate::registry::local_images::{list_local_inspect_images, open_rig_db, LocalInspectImage};
 use rig_nix::eval::{
@@ -207,7 +207,7 @@ fn resolve_inspect_target(
     let input = raw.trim();
 
     if is_explicit_inspect_path(input) {
-        let resolved = normalize_path(&cwd.join(input));
+        let resolved = normalize_lexical(&cwd.join(input));
         if !resolved.exists() {
             return Err(RigError::new(format!("no layer or agent at {input}")));
         }
@@ -294,21 +294,6 @@ fn resolve_inspect_target(
     }
 
     Err(RigError::new(format!("unknown layer or agent '{raw}'")))
-}
-
-/// Lexically normalize a path (drop `.`, apply `..`), as `path.resolve` does.
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// Render a pulled business card, matching `formatPulledInspect`.
