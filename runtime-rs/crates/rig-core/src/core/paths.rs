@@ -1,4 +1,11 @@
-use std::path::{Path, PathBuf};
+//! Where rig keeps its state, and the lexical path arithmetic that goes with it.
+//!
+//! [`Paths`] resolves a location from the environment. [`normalize_lexical`] is
+//! the same kind of decision made purely on the spelling of a path: it is what
+//! `rig publish` uses to prove a layer's imports stay inside the layer, and what
+//! `rig workspace new` uses to turn a typed target into an absolute one.
+
+use std::path::{Component, Path, PathBuf};
 
 use super::env::env_first;
 
@@ -95,6 +102,42 @@ pub fn paths() -> Paths {
     Paths::from_env()
 }
 
+/// Resolve `.` and `..` lexically, the way Node's `path.resolve` does, without
+/// touching the filesystem.
+///
+/// Absolute components reset the result and `..` never walks above the root
+/// (`/a/..` is `/`, `/..` is `/`); a leading `..` on a relative path stays, and a
+/// path that normalizes away entirely is `.`. Nothing is resolved through links:
+/// the caller gets a spelling it can compare with, which is what containment
+/// checks need.
+///
+/// This is the one normalizer: `rig publish` compares a layer import against the
+/// layer root with it, and `rig workspace new` turns a typed target into an
+/// absolute path with it. A second copy would let the two disagree about where a
+/// path points.
+pub fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Clamp at the filesystem root (`/a/..` → `/`), but keep a
+                // leading `..` for a relative path, matching `path.resolve`.
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,5 +170,36 @@ mod tests {
             p.analytics_install_id_path(),
             std::path::Path::new("/data/analytics-install-id")
         );
+    }
+
+    #[test]
+    fn lexical_normalization_resolves_dot_and_dotdot() {
+        assert_eq!(
+            normalize_lexical(Path::new("/a/b/../c/./d")),
+            PathBuf::from("/a/c/d")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("/a/b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("/a/./b")),
+            PathBuf::from("/a/b")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(normalize_lexical(Path::new("../x")), PathBuf::from("../x"));
+        // `..` never escapes the filesystem root.
+        assert_eq!(normalize_lexical(Path::new("/..")), PathBuf::from("/"));
+        assert_eq!(normalize_lexical(Path::new("/a/..")), PathBuf::from("/"));
+        assert_eq!(
+            normalize_lexical(Path::new("/a/b/../../..")),
+            PathBuf::from("/")
+        );
+        // A path that normalizes away entirely is the current directory.
+        assert_eq!(normalize_lexical(Path::new("")), PathBuf::from("."));
+        assert_eq!(normalize_lexical(Path::new("a/..")), PathBuf::from("."));
     }
 }

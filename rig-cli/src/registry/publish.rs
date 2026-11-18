@@ -24,6 +24,7 @@ use crate::core::image_ref::{format_image_ref, parse_image_ref, ImageKind, Image
 use rig_nix::system::{host_nix_system, parse_nix_system, NixSystem};
 
 use crate::core::nix_system::try_closure_for_system;
+use crate::core::paths::normalize_lexical;
 use crate::core::time::now_rfc3339_millis;
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
@@ -623,26 +624,6 @@ fn safe_layer_rel(path: &str) -> Result<String, RigError> {
         return Err(RigError::new(format!("unsafe layer path '{path}'")));
     }
     Ok(path.to_string())
-}
-
-/// Lexically normalize a path: drop `.`, resolve `..` by popping the previous
-/// component. Never touches the filesystem. Mirrors `path.resolve`, so
-/// `root/sub/../common.nix` becomes `root/common.nix` and can be containment
-/// checked against `root` even though the original spelling had a `..`.
-pub fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 /// Reject layer imports that escape the layer root. Pure, filesystem-read only
@@ -2720,19 +2701,6 @@ mod tests {
     #[test]
     fn card_system_closure_default_is_empty() {
         assert_eq!(CardSystemClosure::default().store_path, None);
-    }
-
-    #[test]
-    fn normalize_lexical_resolves_dot_and_dotdot() {
-        assert_eq!(
-            normalize_lexical(Path::new("/a/b/../c/./d")),
-            PathBuf::from("/a/c/d")
-        );
-        assert_eq!(
-            normalize_lexical(Path::new("a/../../b")),
-            PathBuf::from("../b")
-        );
-        assert_eq!(normalize_lexical(Path::new("/a/..")), PathBuf::from("/"));
     }
 
     struct ImportTemp(PathBuf);

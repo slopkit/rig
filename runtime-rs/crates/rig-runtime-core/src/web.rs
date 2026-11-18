@@ -13,7 +13,7 @@ use rig_core::core::card::{CardSecret, RepoCatalogEntry};
 use rig_core::core::image_ref::ImageKind;
 use rig_core::core::time::now_millis;
 use rig_core::core::url::percent_decode;
-use rig_core::registry::local_images::open_rig_db;
+use rig_core::registry::local_images::{list_pulled_agent_versions, PulledAgentVersion};
 
 pub const TOKEN_COOKIE: &str = "rig-runtime-token";
 
@@ -199,17 +199,6 @@ pub struct StartAgentOption {
     pub secrets: Vec<CardSecret>,
 }
 
-/// `(name, tag, image, pulled_at, avatar_url, description, secrets_json)`.
-type AgentRow = (
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Vec<CardSecret>,
-);
-
 /// The picker's rows: locally pulled agents unioned with the agents the
 /// configured repositories publish. A pulled row wins on the same name (it is
 /// what actually starts) and the catalog only fills in an avatar or a
@@ -221,7 +210,7 @@ pub fn list_start_agent_options(
     catalog_agents: &[RepoCatalogEntry],
 ) -> Vec<StartAgentOption> {
     let mut by_name: HashMap<String, StartAgentOption> = HashMap::new();
-    for row in latest_pulled_agent_rows(read_pulled_agent_rows(data_dir)) {
+    for row in latest_pulled_agent_rows(list_pulled_agent_versions(data_dir)) {
         let option = option_from_row(row);
         by_name.insert(option.name.clone(), option);
     }
@@ -242,72 +231,19 @@ pub fn list_start_agent_options(
     options
 }
 
-fn read_pulled_agent_rows(data_dir: &Path) -> Vec<AgentRow> {
-    let Ok(db) = open_rig_db(data_dir) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) = db
-        .prepare("SELECT name, tag, image, card_json, pulled_at FROM images WHERE kind = 'agent'")
-    else {
-        return Vec::new();
-    };
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, String>(4)?,
-        ))
-    });
-    let Ok(rows) = rows else {
-        return Vec::new();
-    };
-    let mut agents: Vec<AgentRow> = Vec::new();
-    for row in rows.flatten() {
-        let card: Option<serde_json::Value> = serde_json::from_str(&row.3).ok();
-        let text = |key: &str| {
-            card.as_ref()
-                .and_then(|card| card.get(key))
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-                .filter(|value| !value.is_empty())
-        };
-        // The card's `secrets` carry name, required, description, default and
-        // the secret flag. An older card without the new fields still parses
-        // (they default), it just pre-fills nothing.
-        let secrets: Vec<CardSecret> = card
-            .as_ref()
-            .and_then(|card| card.get("secrets"))
-            .and_then(|value| serde_json::from_value(value.clone()).ok())
-            .unwrap_or_default();
-        agents.push((
-            row.0,
-            row.1,
-            row.2,
-            row.4,
-            text("avatarUrl"),
-            text("description"),
-            secrets,
-        ));
-    }
-    agents
-}
-
-fn option_from_row(row: AgentRow) -> StartAgentOption {
-    let (name, tag, image, _, avatar, description, secrets) = row;
-    let avatar_src = agent_avatar_src(&name, &image, avatar.as_deref());
+fn option_from_row(row: PulledAgentVersion) -> StartAgentOption {
+    let avatar_src = agent_avatar_src(&row.name, &row.image, row.avatar_url.as_deref());
     StartAgentOption {
         avatar_src,
         // An avatar off the card's `avatarUrl` is the local truth; a derived
         // `/avatars/<name>.svg` is the placeholder a catalog may replace.
-        avatar_from_card: avatar.is_some(),
-        name,
-        tag,
-        image,
-        description: description.unwrap_or_default(),
+        avatar_from_card: row.avatar_url.is_some(),
+        name: row.name,
+        tag: row.tag,
+        image: row.image,
+        description: row.description.unwrap_or_default(),
         pulled: true,
-        secrets,
+        secrets: row.secrets,
     }
 }
 
@@ -359,24 +295,24 @@ fn fill_from_catalog(existing: &mut StartAgentOption, entry: &RepoCatalogEntry) 
     }
 }
 
-fn latest_pulled_agent_rows(agents: Vec<AgentRow>) -> Vec<AgentRow> {
-    let mut by_name: HashMap<String, Vec<AgentRow>> = HashMap::new();
+fn latest_pulled_agent_rows(agents: Vec<PulledAgentVersion>) -> Vec<PulledAgentVersion> {
+    let mut by_name: HashMap<String, Vec<PulledAgentVersion>> = HashMap::new();
     for agent in agents {
-        by_name.entry(agent.0.clone()).or_default().push(agent);
+        by_name.entry(agent.name.clone()).or_default().push(agent);
     }
-    let mut picked: Vec<AgentRow> = by_name
+    let mut picked: Vec<PulledAgentVersion> = by_name
         .into_values()
         .map(|versions| {
-            if let Some(latest) = versions.iter().find(|v| v.1 == "latest") {
+            if let Some(latest) = versions.iter().find(|v| v.tag == "latest") {
                 return latest.clone();
             }
             versions
                 .into_iter()
-                .max_by(|a, b| a.3.cmp(&b.3))
+                .max_by(|a, b| a.pulled_at.cmp(&b.pulled_at))
                 .expect("non-empty")
         })
         .collect();
-    picked.sort_by(|a, b| a.0.cmp(&b.0));
+    picked.sort_by(|a, b| a.name.cmp(&b.name));
     picked
 }
 
