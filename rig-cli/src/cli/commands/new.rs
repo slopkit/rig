@@ -6,10 +6,11 @@
 //! TypeScript source. Workspace discovery reuses the rnix-based
 //! `core::root::is_workspace_root`.
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::core::error::RigError;
 use crate::core::output::Output;
+use crate::core::paths::normalize_lexical;
 use crate::core::root::is_workspace_root;
 
 /// Exact `EMPTY_WORKSPACE_TEMPLATE` from `rig/src/lib/workspace.ts`.
@@ -201,31 +202,6 @@ fn read_dir_len(dir: &Path) -> Result<usize, RigError> {
     Ok(entries.count())
 }
 
-/// Resolve `..` and `.` lexically (like Node's `path.resolve`) without touching
-/// the filesystem. Absolute components reset the result.
-pub fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                // Clamp at the filesystem root (`/a/..` → `/`), but keep a
-                // leading `..` for a relative path, matching `path.resolve`.
-                if !out.pop() && !out.has_root() {
-                    out.push("..");
-                }
-            }
-            Component::Normal(part) => out.push(part),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push(".");
-    }
-    out
-}
-
 /// `rig workspace new [dir]`. Returns the process exit code.
 pub fn run_workspace(cwd: &Path, dir: Option<&str>, out: &Output) -> i32 {
     match workspace_target(cwd, dir) {
@@ -326,25 +302,6 @@ mod tests {
         assert_eq!(
             module_template(ArtifactKind::Agent, "demo", &layers),
             "{ layers, ... }:\n{\n  name = \"demo\";\n  description = \"\";\n  compose = [ layers.alpha layers.zebra ];\n}\n"
-        );
-    }
-
-    #[test]
-    fn lexical_normalization_resolves_parent() {
-        assert_eq!(
-            normalize_lexical(Path::new("/a/b/../c")),
-            PathBuf::from("/a/c")
-        );
-        assert_eq!(
-            normalize_lexical(Path::new("/a/./b")),
-            PathBuf::from("/a/b")
-        );
-        assert_eq!(normalize_lexical(Path::new("../x")), PathBuf::from("../x"));
-        // `..` never escapes the filesystem root.
-        assert_eq!(normalize_lexical(Path::new("/..")), PathBuf::from("/"));
-        assert_eq!(
-            normalize_lexical(Path::new("/a/b/../../..")),
-            PathBuf::from("/")
         );
     }
 

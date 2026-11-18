@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::core::card::ArtifactCard;
+use crate::core::card::{ArtifactCard, CardSecret};
 use crate::core::error::RigError;
 use crate::core::fs::chmod_tree_writable;
 use crate::core::image_ref::{parse_image_ref, ImageKind};
@@ -237,6 +237,82 @@ pub fn list_local_agents(db: &Connection) -> Result<Vec<LocalAgent>, RigError> {
         })
     })?;
     collect_rows(rows)
+}
+
+/// One pulled agent version, as the runtime's start form needs it: the ref that
+/// would start it, and the card fields the form pre-fills.
+///
+/// One row per `(name, tag)`, not one per name — choosing the tag to offer is
+/// the caller's job. A card that is missing, unreadable, or older than the
+/// fields below answers an empty value rather than dropping the row, so a stale
+/// entry still lists the agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PulledAgentVersion {
+    pub name: String,
+    pub tag: String,
+    pub image: String,
+    pub pulled_at: String,
+    pub avatar_url: Option<String>,
+    pub description: Option<String>,
+    pub secrets: Vec<CardSecret>,
+}
+
+/// Every pulled agent version in the local index.
+///
+/// This is the only reader of the `images` table outside this module: the
+/// hosted start form. The query lives here so a schema or card-field change
+/// lands in one file, and so a runtime that cannot open the index answers an
+/// empty list instead of failing a page.
+pub fn list_pulled_agent_versions(data_dir: &Path) -> Vec<PulledAgentVersion> {
+    let Ok(db) = open_rig_db(data_dir) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = db
+        .prepare("SELECT name, tag, image, card_json, pulled_at FROM images WHERE kind = 'agent'")
+    else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    });
+    let Ok(rows) = rows else {
+        return Vec::new();
+    };
+    let mut agents: Vec<PulledAgentVersion> = Vec::new();
+    for row in rows.flatten() {
+        let card: Option<Value> = serde_json::from_str(&row.3).ok();
+        let text = |key: &str| {
+            card.as_ref()
+                .and_then(|card| card.get(key))
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .filter(|value| !value.is_empty())
+        };
+        // The card's `secrets` carry name, required, description, default and
+        // the secret flag. An older card without the new fields still parses
+        // (they default), it just pre-fills nothing.
+        let secrets: Vec<CardSecret> = card
+            .as_ref()
+            .and_then(|card| card.get("secrets"))
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+            .unwrap_or_default();
+        agents.push(PulledAgentVersion {
+            name: row.0,
+            tag: row.1,
+            image: row.2,
+            pulled_at: row.4,
+            avatar_url: text("avatarUrl"),
+            description: text("description"),
+            secrets,
+        });
+    }
+    agents
 }
 
 fn compose_from_card(card_json: &str) -> Vec<String> {
