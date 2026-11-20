@@ -105,9 +105,16 @@ nothing talks to. The gap is recorded in [Not in scope](#not-in-scope).
   editor can enumerate what it did not create. Zed's thread import and any sidebar
   use it.
 - **`--session <name>`** pins the proxy to one existing session. `session/new`
-  returns that id without creating anything, then the stored transcript streams as
-  `session/update` notifications. This is the only path that lets the runtime hand a
-  session back to an editor, because neither T3 nor Zed accepts a link that opens a
+  resolves the name (or id) against the runtime and answers with the session's own
+  id without creating anything, then the stored transcript streams as
+  `session/update` notifications. A name the runtime does not have fails
+  `session/new` with that name in the error, because answering with an id no prompt
+  can reach only hides the problem until the first turn. The runtime resolves a
+  name wherever ACP takes a session id (`session/load`, `session/prompt`,
+  `session/cancel`), so a token scoped to one session — which cannot read sessions
+  over HTTP — still drives its session by name. This is the only path that lets the
+  runtime hand a session back to an editor, because neither T3 nor Zed accepts a
+  link that opens a
   thread by session id today.
 
 ### Prompt content

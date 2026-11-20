@@ -12,19 +12,11 @@ use crate::core::paths::Paths;
 use crate::core::root::workspace_root;
 use crate::core::url::encode_path_segment;
 use crate::runtime::client::RuntimeClient;
-use crate::runtime::endpoint::{is_local_url, resolve};
+use crate::runtime::endpoint::{is_local_url, resolve_flag};
 use crate::runtime::session::{CreateSession, RuntimeSession, WorkdirSpec};
 use crate::runtime::supervisor;
 use crate::session::agent::{resolve_session_agent, SessionSource};
 use crate::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
-
-/// Apply a `--runtime URL` flag by overriding the env the endpoint resolver reads.
-pub fn apply_runtime_flag(url: Option<&str>) {
-    if let Some(url) = url {
-        std::env::set_var("RIG_RUNTIME_URL", url);
-        std::env::set_var("KIT_RUNTIME_URL", url);
-    }
-}
 
 /// One row per session, matching `formatSessionRows` in the TypeScript CLI.
 pub fn format_session_rows(sessions: &[RuntimeSession]) -> String {
@@ -56,9 +48,16 @@ pub fn format_session_rows(sessions: &[RuntimeSession]) -> String {
 /// Resolve a client, auto-starting a local background runtime when the target is
 /// local and `--runtime` was not given.
 fn client(out: &Output, runtime: Option<&str>) -> Result<RuntimeClient, i32> {
-    apply_runtime_flag(runtime);
     let paths = Paths::from_env();
-    let endpoint = resolve(&paths);
+    // `--runtime` takes a URL or a name saved by `rig runtime use`, the same way
+    // `rig acp --runtime` does.
+    let endpoint = match resolve_flag(&paths, runtime) {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            out.error(&err);
+            return Err(1);
+        }
+    };
     if runtime.is_none() && is_local_url(&endpoint.base_url) {
         if let Err(err) = supervisor::background(&paths, None, None) {
             out.error(&err);

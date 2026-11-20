@@ -67,7 +67,6 @@ struct Relay {
 
 struct RelayOptionsOwned {
     agent: Option<String>,
-    session: Option<String>,
     workdir: Option<Value>,
     sync: Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>>,
     version: String,
@@ -78,7 +77,6 @@ impl Relay {
         Self {
             options: RelayOptionsOwned {
                 agent: options.agent.map(str::to_string),
-                session: options.session.map(str::to_string),
                 workdir: options.workdir.clone(),
                 sync: options.sync.clone(),
                 version: options.version.to_string(),
@@ -151,13 +149,15 @@ impl Relay {
 
     /// Pinned mode serves one existing session, so the proxy answers
     /// `session/new` itself instead of asking the runtime to create anything.
-    fn pinned_new_response(&mut self, frame: &Value) -> Value {
-        let pinned = self.options.session.clone().unwrap_or_default();
-        self.pinned_id = Some(pinned.clone());
+    ///
+    /// `session` is the runtime's own id, resolved from the name `--session`
+    /// pinned (see [`pinned_session`]).
+    fn pinned_new_response(&mut self, frame: &Value, session: &str) -> Value {
+        self.pinned_id = Some(session.to_string());
         json!({
             "jsonrpc": "2.0",
             "id": frame.get("id").cloned().unwrap_or(Value::Null),
-            "result": { "sessionId": pinned },
+            "result": { "sessionId": session },
         })
     }
 
@@ -356,14 +356,32 @@ where
                 // Pinned mode answers `session/new` itself, then asks the
                 // runtime for the transcript. The editor learns the id from the
                 // answer, so the replay has to come after it.
-                if frame.get("method").and_then(Value::as_str) == Some("session/new")
-                    && pinned.is_some()
-                {
-                    let response = relay.pinned_new_response(&frame);
-                    write_frame(&mut output, &response).await?;
-                    if let Some(session) = relay.pinned_id.clone() {
-                        let request = relay.pinned_replay_request(&session);
-                        send(&outbound, &request).await?;
+                let pinned_new = pinned.is_some()
+                    && frame.get("method").and_then(Value::as_str) == Some("session/new");
+                if pinned_new {
+                    let pinned = pinned.clone().unwrap_or_default();
+                    match pinned_session(&client, &pinned).await {
+                        Ok(session) => {
+                            let response = relay.pinned_new_response(&frame, &session);
+                            write_frame(&mut output, &response).await?;
+                            if let Some(session) = relay.pinned_id.clone() {
+                                let request = relay.pinned_replay_request(&session);
+                                send(&outbound, &request).await?;
+                            }
+                        }
+                        Err(err) => {
+                            // A pinned session that cannot be opened must fail
+                            // the editor's `session/new`; answering with an id
+                            // that no prompt can reach only hides the problem
+                            // until the first turn.
+                            eprintln!("rig acp: {err}");
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": frame.get("id").cloned().unwrap_or(Value::Null),
+                                "error": { "code": -32602, "message": err.message },
+                            });
+                            write_frame(&mut output, &reply).await?;
+                        }
                     }
                     continue;
                 }
@@ -424,6 +442,34 @@ where
         sync.stopped();
     }
     Ok(())
+}
+
+/// The runtime id of the session `--session` pinned.
+///
+/// `--session` takes a name (`review-mr-42`) or an id. Answering with the id
+/// keeps the editor's thread keyed the way `session/list` reports it, and a
+/// name the runtime does not have fails here, at `session/new`, where the
+/// editor can show it, instead of at the first prompt.
+///
+/// A token scoped to a single session cannot read sessions over HTTP. The
+/// runtime resolves a name on `session/load` and `session/prompt` itself, so
+/// that token keeps the name it was given.
+async fn pinned_session(client: &RuntimeClient, pinned: &str) -> Result<String, RigError> {
+    match client.find(pinned).await {
+        Ok(Some(record)) => {
+            if record.status == "recycled" {
+                return Err(RigError::new(format!(
+                    "session {pinned} was recycled and cannot be resumed"
+                )));
+            }
+            Ok(record.id)
+        }
+        Ok(None) => Err(RigError::new(format!(
+            "no session named '{pinned}' on the runtime; \
+             check the name with `rig session list`"
+        ))),
+        Err(_) => Ok(pinned.to_string()),
+    }
 }
 
 /// Ask the runtime where the session keeps its files, and hand both paths to the
@@ -777,18 +823,21 @@ mod tests {
     }
 
     #[test]
-    fn a_pinned_session_new_is_answered_without_creating_one() {
+    fn a_pinned_session_new_is_answered_with_the_resolved_id() {
         let mut relay = relay(Some("review-mr-42"));
-        let response = relay.pinned_new_response(&json!({
-            "jsonrpc": "2.0",
-            "id": 5,
-            "method": "session/new",
-            "params": { "cwd": "/home/dev/project", "mcpServers": [] },
-        }));
+        let response = relay.pinned_new_response(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "session/new",
+                "params": { "cwd": "/home/dev/project", "mcpServers": [] },
+            }),
+            "s1",
+        );
         assert_eq!(response["id"], json!(5));
-        assert_eq!(response["result"]["sessionId"], json!("review-mr-42"));
+        assert_eq!(response["result"]["sessionId"], json!("s1"));
         assert_eq!(response.get("method"), None);
-        assert_eq!(relay.pinned_id.as_deref(), Some("review-mr-42"));
+        assert_eq!(relay.pinned_id.as_deref(), Some("s1"));
     }
 
     /// Drive the relay against a stub runtime over a real WebSocket and an
@@ -910,6 +959,61 @@ mod tests {
                     "text": "Image attached by the editor: /home/agent/uploads/images/shot.png",
                 })
             );
+            server.abort();
+        });
+    }
+
+    /// `--session` names a session, and the runtime answers with ids. A name
+    /// the runtime does not have must fail here, not at the first prompt.
+    #[test]
+    fn a_pinned_name_resolves_to_the_runtime_id_and_an_unknown_name_fails() {
+        use axum::{routing::get, Router};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new()
+                .route(
+                    "/v1/sessions/s1",
+                    get(|| async { axum::Json(json!({ "id": "s1", "status": "stopped" })) }),
+                )
+                .route(
+                    "/v1/sessions/by-name/review-mr-42",
+                    get(|| async { axum::Json(json!({ "id": "s1", "status": "stopped" })) }),
+                )
+                .route(
+                    "/v1/sessions/by-name/recycled",
+                    get(|| async { axum::Json(json!({ "id": "s2", "status": "recycled" })) }),
+                );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let client = RuntimeClient::new(RuntimeEndpoint {
+                base_url: format!("http://{address}"),
+                token: "t".to_string(),
+                insecure_tls: false,
+            })
+            .expect("client");
+
+            assert_eq!(
+                pinned_session(&client, "review-mr-42").await.expect("name"),
+                "s1"
+            );
+            assert_eq!(pinned_session(&client, "s1").await.expect("id"), "s1");
+
+            let err = pinned_session(&client, "missing")
+                .await
+                .expect_err("an unknown name is an error");
+            assert!(err.message.contains("missing"), "{}", err.message);
+
+            let err = pinned_session(&client, "recycled")
+                .await
+                .expect_err("a recycled session cannot be reopened");
+            assert!(err.message.contains("recycled"), "{}", err.message);
+
             server.abort();
         });
     }
@@ -1281,8 +1385,9 @@ mod tests {
     #[test]
     fn the_pinned_replay_is_an_internal_request_whose_answer_is_swallowed() {
         let mut relay = relay(Some("review-mr-42"));
-        let request = relay.pinned_replay_request("review-mr-42");
+        let request = relay.pinned_replay_request("s1");
         assert_eq!(request["method"], json!("session/load"));
+        assert_eq!(request["params"]["sessionId"], json!("s1"));
         let id = request["id"].as_str().expect("id").to_string();
         assert!(relay.internal_requests.contains_key(&id));
         assert!(

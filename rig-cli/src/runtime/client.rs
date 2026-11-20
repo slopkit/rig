@@ -160,6 +160,40 @@ impl RuntimeClient {
         self.get_by_name(id_or_name).await
     }
 
+    /// `GET /v1/sessions/:id`, falling back to `by-name`, with a session that
+    /// does not exist reported as `None` instead of an error.
+    ///
+    /// A token scoped to one session cannot read sessions at all, so it gets an
+    /// error here; callers that only need the name the runtime will resolve
+    /// themselves treat that as "not my business".
+    pub async fn find(&self, id_or_name: &str) -> Result<Option<RuntimeSession>, RigError> {
+        for path in [
+            format!("/v1/sessions/{}", encode(id_or_name)),
+            format!("/v1/sessions/by-name/{}", encode(id_or_name)),
+        ] {
+            let response = self
+                .authed(reqwest::Method::GET, &path)
+                .send()
+                .await
+                .map_err(connect_error)?;
+            if response.status().is_success() {
+                return response
+                    .json::<RuntimeSession>()
+                    .await
+                    .map(Some)
+                    .map_err(|e| RigError::new(format!("invalid session response: {e}")));
+            }
+            if response.status() != reqwest::StatusCode::NOT_FOUND {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                return Err(RigError::new(format!(
+                    "get session failed: {status} {body}"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn create_session(&self, body: &CreateSession) -> Result<RuntimeSession, RigError> {
         let response = self
             .authed(reqwest::Method::POST, "/v1/sessions")

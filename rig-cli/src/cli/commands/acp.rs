@@ -6,7 +6,6 @@
 
 use crate::acp::editor::Editor;
 use crate::acp::relay::{self, RelayOptions};
-use crate::cli::commands::session::apply_runtime_flag;
 use crate::core::async_rt::block_on;
 
 use crate::core::output::Output;
@@ -71,34 +70,12 @@ pub fn run(
     }
 }
 
-/// `--runtime` is a URL or a saved name. A bare word that is not a saved runtime
-/// probably means the user mistyped a name, so say which names exist.
+/// `--runtime` is a URL or a saved name, resolved like every other command's.
 fn resolve_endpoint(
     paths: &Paths,
     runtime: Option<&str>,
 ) -> Result<RuntimeEndpoint, crate::core::error::RigError> {
-    let Some(value) = runtime else {
-        return Ok(endpoint::resolve(paths));
-    };
-    if value.contains("://") {
-        apply_runtime_flag(Some(value));
-        return Ok(endpoint::resolve(paths));
-    }
-    if let Some(endpoint) = endpoint::saved(paths, value) {
-        return Ok(endpoint);
-    }
-    let mut names = endpoint::saved_names(paths);
-    names.sort();
-    if names.is_empty() {
-        return Err(crate::core::error::RigError::new(format!(
-            "no runtime named '{value}', and none are saved; pass a URL or run \
-             `rig runtime use <url>`"
-        )));
-    }
-    Err(crate::core::error::RigError::new(format!(
-        "no runtime named '{value}'; saved: {}",
-        names.join(", ")
-    )))
+    endpoint::resolve_flag(paths, runtime)
 }
 
 /// `rig acp --ticket`: the step a `rig://acp?…` link performs. Redeem the ticket,
@@ -415,21 +392,5 @@ mod tests {
     fn a_url_runtime_wins_over_saved_names() {
         let value = "https://rig-runtime.example";
         assert!(value.contains("://"));
-    }
-
-    #[test]
-    fn an_unknown_runtime_name_names_the_saved_ones() {
-        let paths = Paths::from_env();
-        let err = resolve_endpoint(&paths, Some("definitely-not-saved")).expect_err("unknown name");
-        assert!(
-            err.message.contains("definitely-not-saved"),
-            "{}",
-            err.message
-        );
-        assert!(
-            err.message.contains("saved") || err.message.contains("rig runtime use"),
-            "{}",
-            err.message
-        );
     }
 }

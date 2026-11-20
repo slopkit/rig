@@ -243,24 +243,72 @@ fn allowed_session(shared: &SharedScope) -> Result<Option<String>, agent_client_
     match &*shared.lock().expect("acp scope") {
         AcpScope::Global => Ok(None),
         AcpScope::Session(session) => Ok(Some(session.clone())),
-        AcpScope::FirstMessage => Err(agent_client_protocol::Error::invalid_params()
-            .data("authorize with a session token in initialize._meta before any session call")),
+        AcpScope::FirstMessage => Err(invalid_params(
+            "authorize with a session token in initialize._meta before any session call",
+        )),
     }
 }
 
-fn check_session(
-    shared: &SharedScope,
-    session: &SessionId,
+/// An `invalid params` error whose message names the problem.
+///
+/// JSON-RPC fixes the message for `-32602` as "Invalid params" and puts the
+/// detail in `data`; an editor that renders only `message` (T3 Code does) would
+/// otherwise show "Provider error: Invalid params" and nothing else. The detail
+/// goes in both fields.
+fn invalid_params(detail: impl Into<String>) -> agent_client_protocol::Error {
+    let detail = detail.into();
+    agent_client_protocol::Error::new(-32602, detail.clone()).data(detail)
+}
+
+/// The session an ACP request names, by id or by name.
+///
+/// ACP calls it a session id, but a name is a first-class address here:
+/// `rig acp --session review-mr-42` pins a name, and the editor keeps speaking
+/// that same string for every later request. Resolving it to the record lets a
+/// name drive a prompt, a load, and a cancel exactly like an id.
+fn resolve_session(
+    registry: &SessionRegistry,
+    requested: &SessionId,
+) -> Result<Option<SessionRecord>, agent_client_protocol::Error> {
+    registry
+        .resolve(&requested.to_string())
+        .map_err(|err| agent_client_protocol::Error::internal_error().data(err.message))
+}
+
+/// A scoped connection may only touch its own session. The record is the
+/// authority, because the client may have asked by name.
+///
+/// A name or id that does not resolve to the allowed session is the same scope
+/// error whether or not that session exists, so a token cannot probe names.
+fn check_scope(
+    allowed: Option<&str>,
+    requested: &SessionId,
+    resolved: Option<&SessionRecord>,
 ) -> Result<(), agent_client_protocol::Error> {
-    let requested = session.to_string();
-    match allowed_session(shared)? {
-        Some(allowed) if allowed != requested => {
-            Err(agent_client_protocol::Error::invalid_params().data(format!(
-                "session token is scoped to {allowed}, not {requested}"
-            )))
-        }
-        _ => Ok(()),
+    let Some(allowed) = allowed else {
+        return Ok(());
+    };
+    let own =
+        resolved.is_some_and(|record| record.id == allowed) || requested.to_string() == allowed;
+    if own {
+        Ok(())
+    } else {
+        Err(invalid_params(format!(
+            "session token is scoped to {allowed}, not {requested}"
+        )))
     }
+}
+
+/// The session a request names, once the connection is allowed to name it.
+fn authorized_session(
+    shared: &SharedScope,
+    registry: &SessionRegistry,
+    requested: &SessionId,
+) -> Result<SessionRecord, agent_client_protocol::Error> {
+    let allowed = allowed_session(shared)?;
+    let resolved = resolve_session(registry, requested)?;
+    check_scope(allowed.as_deref(), requested, resolved.as_ref())?;
+    resolved.ok_or_else(|| invalid_params(format!("unknown session {requested}")))
 }
 
 fn build_agent(
@@ -286,6 +334,7 @@ fn build_agent(
     let load_live = live_sessions.clone();
     let prompt_live = live_sessions.clone();
     let cancel_scope = scope.clone();
+    let cancel_registry = registry.clone();
     let cancels = TurnRegistry::default();
     let prompt_cancels = cancels.clone();
     let cancel_cancels = cancels.clone();
@@ -307,8 +356,7 @@ fn build_agent(
                         .and_then(|meta| meta.get(META_SESSION_TOKEN))
                         .and_then(|value| value.as_str());
                     let Some(token) = token else {
-                        return Err(agent_client_protocol::Error::invalid_params()
-                            .data("initialize must carry _meta.sessionToken"));
+                        return Err(invalid_params("initialize must carry _meta.sessionToken"));
                     };
                     match initialize_tokens.validate(token) {
                         Some(session) if session.allows(scope::ACP) => match session.session_id {
@@ -317,17 +365,16 @@ fn build_agent(
                                     AcpScope::Session(session_id);
                             }
                             None => {
-                                return Err(agent_client_protocol::Error::invalid_params()
-                                    .data("ticket must be redeeming into a session token"));
+                                return Err(invalid_params(
+                                    "ticket must be redeeming into a session token",
+                                ));
                             }
                         },
                         Some(_) => {
-                            return Err(agent_client_protocol::Error::invalid_params()
-                                .data("session token is missing the acp scope"));
+                            return Err(invalid_params("session token is missing the acp scope"));
                         }
                         None => {
-                            return Err(agent_client_protocol::Error::invalid_params()
-                                .data("invalid or expired session token"));
+                            return Err(invalid_params("invalid or expired session token"));
                         }
                     }
                 }
@@ -347,8 +394,7 @@ fn build_agent(
                 match allowed_session(&new_scope) {
                     Ok(None) => {}
                     Ok(Some(_)) => {
-                        return Err(agent_client_protocol::Error::invalid_params()
-                            .data("session token cannot create sessions"));
+                        return Err(invalid_params("session token cannot create sessions"));
                     }
                     Err(err) => return Err(err),
                 }
@@ -368,16 +414,14 @@ fn build_agent(
         )
         .on_receive_request(
             async move |req: LoadSessionRequest, responder, cx| {
-                check_session(&load_scope, &req.session_id)?;
                 let registry = load_registry.clone();
-                let id = req.session_id.to_string();
-                let Some(mut session) = registry.get(&id).ok().flatten() else {
-                    return Err(agent_client_protocol::Error::invalid_params()
-                        .data(format!("unknown session {id}")));
-                };
+                let requested = req.session_id.clone();
+                let mut session = authorized_session(&load_scope, &registry, &requested)?;
+                let id = session.id.clone();
                 if session.status == SessionStatus::Recycled {
-                    return Err(agent_client_protocol::Error::invalid_params()
-                        .data(format!("session {id} was recycled and cannot be resumed")));
+                    return Err(invalid_params(format!(
+                        "session {id} was recycled and cannot be resumed"
+                    )));
                 }
                 // An editor reopens a thread long after the session settled.
                 // Attaching to a dead session would answer prompts into
@@ -396,7 +440,7 @@ fn build_agent(
                 // it is live, and nothing is sent twice or lost in between.
                 let bridge = registry.bridge().clone();
                 let (updates, history) = bridge.subscribe_with_snapshot(&id);
-                for notification in transcript_notifications(&req.session_id, &history) {
+                for notification in transcript_notifications(&requested, &history) {
                     let _ = cx.send_notification(notification);
                 }
                 // Push the session data tabs (Context/Files/Git/Diff) their
@@ -416,7 +460,9 @@ fn build_agent(
                 };
                 if first_attach {
                     let relay = cx.clone();
-                    let session_id = req.session_id.clone();
+                    // The transcript keeps the client's own session id, which
+                    // may be the name it pinned.
+                    let session_id = requested;
                     cx.spawn(
                         async move { relay_session_updates(relay, session_id, updates).await },
                     )?;
@@ -445,13 +491,9 @@ fn build_agent(
         )
         .on_receive_request(
             async move |req: PromptRequest, responder, cx| {
-                check_session(&prompt_scope, &req.session_id)?;
                 let registry = prompt_registry.clone();
-                let id = req.session_id.to_string();
-                let Some(session) = registry.get(&id).ok().flatten() else {
-                    return Err(agent_client_protocol::Error::invalid_params()
-                        .data(format!("unknown session {id}")));
-                };
+                let requested = req.session_id.clone();
+                let session = authorized_session(&prompt_scope, &registry, &requested)?;
                 let prompt = prompt_text(&req);
                 let turn_id = uuid::Uuid::new_v4().to_string();
                 let cancellation = responder.cancellation();
@@ -466,8 +508,8 @@ fn build_agent(
                         registry,
                         cancels,
                         cx_task,
-                        id,
                         session,
+                        requested,
                         prompt,
                         turn_id,
                         responder,
@@ -483,14 +525,17 @@ fn build_agent(
         .on_receive_notification(
             async move |notif: CancelNotification, _cx| {
                 // A scoped connection may only cancel its own session; a
-                // cross-session cancel is dropped rather than surfaced.
-                if check_session(&cancel_scope, &notif.session_id).is_ok() {
-                    let session_id = notif.session_id.to_string();
-                    if let Some(turn_id) = cancel_bridge.active_turn(&session_id) {
-                        // Only the active turn is cancelled; queued prompts keep
-                        // their place and still run.
-                        cancel_cancels.cancel(&turn_id);
-                    }
+                // cross-session cancel is dropped rather than surfaced. The
+                // client may name the session instead of using its id.
+                let Ok(session) =
+                    authorized_session(&cancel_scope, &cancel_registry, &notif.session_id)
+                else {
+                    return Ok::<(), agent_client_protocol::Error>(());
+                };
+                if let Some(turn_id) = cancel_bridge.active_turn(&session.id) {
+                    // Only the active turn is cancelled; queued prompts keep
+                    // their place and still run.
+                    cancel_cancels.cancel(&turn_id);
                 }
                 Ok::<(), agent_client_protocol::Error>(())
             },
@@ -510,20 +555,20 @@ fn new_session_spec(
     data_dir: &std::path::Path,
 ) -> Result<SessionSpec, agent_client_protocol::Error> {
     let Some(agent) = rig.agent.clone() else {
-        return Err(agent_client_protocol::Error::invalid_params().data(format!(
+        return Err(invalid_params(format!(
             "session/new needs _meta.rig.agent; {}",
             available_agents(data_dir)
         )));
     };
     if let Some(reason) = rig_runtime_core::bwrap::guest_workdir_error(&req.cwd.to_string_lossy()) {
-        return Err(agent_client_protocol::Error::invalid_params().data(reason));
+        return Err(invalid_params(reason));
     }
     let cwd = req.cwd.to_string_lossy().into_owned();
     let workdir = match rig.workdir.clone() {
         Some(workdir) => Some(workdir),
         None => {
             if !std::path::Path::new(&cwd).is_dir() {
-                return Err(agent_client_protocol::Error::invalid_params().data(format!(
+                return Err(invalid_params(format!(
                     "cwd {cwd} does not exist on the runtime host; pass _meta.rig.workdir \
                      to clone it or use a persistent workdir"
                 )));
@@ -590,9 +635,8 @@ fn rig_meta(meta: &Option<Meta>) -> Result<RigMeta, agent_client_protocol::Error
     let Some(value) = meta.as_ref().and_then(|meta| meta.get("rig")) else {
         return Ok(RigMeta::default());
     };
-    serde_json::from_value(value.clone()).map_err(|err| {
-        agent_client_protocol::Error::invalid_params().data(format!("invalid _meta.rig: {err}"))
-    })
+    serde_json::from_value(value.clone())
+        .map_err(|err| invalid_params(format!("invalid _meta.rig: {err}")))
 }
 
 /// `deepwriter` and `repo.slopkit.dev/deepwriter@latest` are the same agent.
@@ -795,14 +839,18 @@ async fn run_prompt_turn(
     registry: Arc<SessionRegistry>,
     cancels: TurnRegistry,
     cx: ConnectionTo<Client>,
-    session_id: String,
     session: SessionRecord,
+    client_session: SessionId,
     prompt: String,
     turn_id: String,
     responder: Responder<PromptResponse>,
     cancellation: RequestCancellation,
     live_sessions: Arc<Mutex<HashSet<String>>>,
 ) -> Result<(), agent_client_protocol::Error> {
+    // The runtime keys turns, transcripts, and cancellations by the session's
+    // id. Notifications carry whatever id the client speaks, which may be the
+    // name it pinned.
+    let session_id = session.id.clone();
     let bridge = registry.bridge().clone();
     // A connection that loaded this session already forwards every update
     // through its relay; sending here too would duplicate each chunk.
@@ -819,7 +867,7 @@ async fn run_prompt_turn(
     let mut updates_open = true;
     let mut cancel_open = true;
 
-    let notification_session = SessionId::from(session_id.clone());
+    let notification_session = client_session;
     let send_update = |update: Value| {
         if relayed {
             return;
@@ -1417,17 +1465,85 @@ mod tests {
         }
     }
 
+    fn session_record(id: &str, name: Option<&str>) -> SessionRecord {
+        SessionRecord::new(
+            id.to_string(),
+            name.map(str::to_string),
+            "deepwriter".to_string(),
+            "nix".to_string(),
+            "2026-11-20T00:00:00.000Z".to_string(),
+        )
+    }
+
     #[test]
-    fn check_session_allows_own_session_only() {
-        let scoped: SharedScope = Arc::new(Mutex::new(AcpScope::Session("s1".into())));
-        assert!(check_session(&scoped, &SessionId::from("s1".to_string())).is_ok());
-        assert!(check_session(&scoped, &SessionId::from("s2".to_string())).is_err());
+    fn check_scope_allows_own_session_only() {
+        let mine = session_record("s1", Some("review-mr-42"));
+        let other = session_record("s2", None);
+        let id = SessionId::from("s1".to_string());
+        let name = SessionId::from("review-mr-42".to_string());
+        assert!(check_scope(Some("s1"), &id, Some(&mine)).is_ok());
+        assert!(
+            check_scope(Some("s1"), &name, Some(&mine)).is_ok(),
+            "the name of the allowed session is allowed"
+        );
+        assert!(check_scope(Some("s1"), &SessionId::from("s2".to_string()), Some(&other)).is_err());
+        // A name the token may not use gets the same answer whether or not it
+        // exists, so a token cannot probe names.
+        assert!(check_scope(Some("s1"), &SessionId::from("other".to_string()), None).is_err());
+        assert!(check_scope(
+            Some("s1"),
+            &SessionId::from("other".to_string()),
+            Some(&other)
+        )
+        .is_err());
+        assert!(check_scope(None, &SessionId::from("anything".to_string()), None).is_ok());
+    }
 
-        let global: SharedScope = Arc::new(Mutex::new(AcpScope::Global));
-        assert!(check_session(&global, &SessionId::from("anything".to_string())).is_ok());
+    #[test]
+    fn invalid_params_names_the_problem_in_the_message() {
+        // T3 Code renders only `error.message`, so a canonical "Invalid params"
+        // tells a user nothing. The detail belongs in the message too.
+        let error = invalid_params("unknown session review-mr-42");
+        assert_eq!(i32::from(error.code), -32602);
+        assert_eq!(error.message, "unknown session review-mr-42");
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!("unknown session review-mr-42"))
+        );
+    }
 
-        let unbound: SharedScope = Arc::new(Mutex::new(AcpScope::FirstMessage));
-        assert!(check_session(&unbound, &SessionId::from("s1".to_string())).is_err());
+    /// A pinned name (`rig acp --session review-mr-42`) must drive a load and a
+    /// prompt exactly like the id, because the client keeps speaking the name.
+    #[test]
+    fn a_session_name_resolves_like_an_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            rig_runtime_core::sessions::LifecycleDefaults {
+                idle_timeout_ms: 0,
+                recycle_after_ms: 0,
+            },
+        )
+        .expect("registry");
+        SessionStore::open(dir.path())
+            .expect("store")
+            .upsert(&session_record("s1", Some("review-mr-42")))
+            .expect("seed");
+
+        let by_id = resolve_session(&registry, &SessionId::from("s1".to_string()))
+            .expect("id lookup")
+            .expect("found");
+        assert_eq!(by_id.id, "s1");
+        let by_name = resolve_session(&registry, &SessionId::from("review-mr-42".to_string()))
+            .expect("name lookup")
+            .expect("found");
+        assert_eq!(by_name.id, "s1", "the name resolves to the same record");
+        assert!(
+            resolve_session(&registry, &SessionId::from("missing".to_string()))
+                .expect("lookup")
+                .is_none()
+        );
     }
 
     #[tokio::test]
