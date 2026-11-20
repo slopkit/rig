@@ -518,11 +518,12 @@ where
                 if let Some(ready) = relay.inbound(frame) {
                     write_frame(&mut output, &ready).await?;
                 }
-                if let Some((session, cwd, fs)) = created {
-                    match fs {
-                        Some(fs) => start_sync_with(&sync, &session, &cwd, &fs),
-                        None => start_sync(&sync, &client, &session, &cwd).await,
-                    }
+                // A `session/new` answer carries no paths: the create runs
+                // after it answered, and the `_rig/session_fs` notification
+                // brings them. Reading the session here would fail for the
+                // session-scoped token an `rig acp --link` run holds.
+                if let Some((session, cwd, Some(fs))) = created {
+                    start_sync_with(&sync, &session, &cwd, &fs);
                 }
             }
         }
@@ -649,28 +650,7 @@ async fn pinned_session(
     }
 }
 
-/// Ask the runtime where the session keeps its files, and hand both paths to the
-/// sync engine. A failure here is reported and does not stop the session: the
-/// agent still works, the editor just does not see the files move.
-async fn start_sync(
-    sync: &Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>>,
-    client: &RuntimeClient,
-    session: &str,
-    client_cwd: &str,
-) {
-    let Some(sync) = sync else { return };
-    match client.get(session).await {
-        Ok(record) => {
-            let Some(fs) = record.fs else {
-                eprintln!("rig acp: session {session} has no filesystem to sync");
-                return;
-            };
-            sync.session_started(session, client_cwd, &fs.workdir_host_path);
-        }
-        Err(err) => eprintln!("rig acp: cannot read session {session} for sync: {err}"),
-    }
-}
-
+/// Hand a frame to the runtime.
 async fn send(
     outbound: &tokio::sync::mpsc::Sender<Message>,
     frame: &Value,
