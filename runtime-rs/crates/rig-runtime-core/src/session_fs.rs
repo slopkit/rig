@@ -302,7 +302,7 @@ fn clone_depth(requested: Option<u32>, env: Option<&str>) -> u32 {
 
 /// A persistent workdir name is one directory under
 /// `$RIG_DATA_DIR/workdirs`, so it must not be able to reach outside it.
-fn assert_safe_workdir_name(name: &str) -> Result<(), RigError> {
+pub fn validate_workdir_name(name: &str) -> Result<(), RigError> {
     let unsafe_name = name.is_empty()
         || name == "."
         || name == ".."
@@ -334,7 +334,7 @@ fn prepare_workdir(
             Ok(path.clone())
         }
         WorkdirSpec::Persistent { name } => {
-            assert_safe_workdir_name(name)?;
+            validate_workdir_name(name)?;
             let workdir_host = data_dir.join("workdirs").join(name);
             std::fs::create_dir_all(&workdir_host).map_err(|e| {
                 RigError::new(format!("cannot create {}: {e}", workdir_host.display()))
@@ -760,15 +760,15 @@ mod tests {
     #[test]
     fn a_persistent_workdir_name_is_one_safe_segment() {
         for bad in ["", ".", "..", "a/b", "../escape", "a\\b"] {
-            let err = assert_safe_workdir_name(bad).expect_err(bad);
+            let err = validate_workdir_name(bad).expect_err(bad);
             assert!(
                 err.message.contains("one path segment"),
                 "{bad}: {}",
                 err.message
             );
         }
-        assert!(assert_safe_workdir_name("editor").is_ok());
-        assert!(assert_safe_workdir_name("t3 slopkit-rig").is_ok());
+        assert!(validate_workdir_name("editor").is_ok());
+        assert!(validate_workdir_name("t3 slopkit-rig").is_ok());
     }
 
     #[test]

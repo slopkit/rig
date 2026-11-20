@@ -17,11 +17,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{
-    AgentCapabilities, AgentNotification, CancelNotification, ExtNotification, InitializeRequest,
-    InitializeResponse, ListSessionsRequest, ListSessionsResponse, LoadSessionRequest,
-    LoadSessionResponse, Meta, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, SessionCapabilities, SessionId, SessionInfo, SessionListCapabilities,
-    SessionNotification, SessionUpdate, StopReason,
+    AgentCapabilities, AgentNotification, CancelNotification, CloseSessionRequest,
+    CloseSessionResponse, ExtNotification, InitializeRequest, InitializeResponse,
+    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, Meta,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionCapabilities,
+    SessionCloseCapabilities, SessionId, SessionInfo, SessionListCapabilities, SessionNotification,
+    SessionUpdate, StopReason,
 };
 use agent_client_protocol::{
     on_receive_request, Agent, Client, ConnectTo, ConnectionTo, RequestCancellation, Responder,
@@ -360,6 +361,8 @@ fn build_agent(
     let prompt_live = live_sessions.clone();
     let cancel_scope = scope.clone();
     let cancel_registry = registry.clone();
+    let close_registry = registry.clone();
+    let close_scope = scope.clone();
     let cancels = TurnRegistry::default();
     let prompt_cancels = cancels.clone();
     let cancel_cancels = cancels.clone();
@@ -404,8 +407,11 @@ fn build_agent(
                     }
                 }
                 let mut capabilities = AgentCapabilities::new().load_session(true);
-                capabilities.session_capabilities =
-                    SessionCapabilities::new().list(SessionListCapabilities::new());
+                capabilities.session_capabilities = SessionCapabilities::new()
+                    .list(SessionListCapabilities::new())
+                    // Closing stops the session's processes and keeps it
+                    // loadable, which is what an editor's thread teardown wants.
+                    .close(SessionCloseCapabilities::new());
                 responder.respond(
                     InitializeResponse::new(req.protocol_version).agent_capabilities(capabilities),
                 )
@@ -413,7 +419,7 @@ fn build_agent(
             on_receive_request!(),
         )
         .on_receive_request(
-            async move |req: NewSessionRequest, responder, _cx| {
+            async move |req: NewSessionRequest, responder, cx| {
                 // A session token is bound to an existing session; it may not
                 // create new sessions.
                 match allowed_session(&new_scope) {
@@ -426,22 +432,41 @@ fn build_agent(
                 let registry = new_registry.clone();
                 let rig = rig_meta(&req.meta)?;
                 let mut spec = new_session_spec(&req, &rig, &new_data_dir)?;
-                match registry.create(&mut spec).await {
-                    // A create that failed still produced a record. Failing
-                    // `session/new` here names the reason the editor can show,
-                    // instead of handing out an id no turn can use.
-                    Ok(record) if record.status == SessionStatus::Failed => {
-                        Err(internal_error(record.error.clone().unwrap_or_else(|| {
-                            format!("session {} could not be created", record.id)
-                        })))
-                    }
-                    Ok(record) => {
-                        let response = NewSessionResponse::new(SessionId::from(record.id.clone()))
-                            .meta(rig_fs_meta(&record));
-                        responder.respond(response)
-                    }
-                    Err(err) => Err(internal_error(err.message)),
-                }
+                // An editor's `session/new` must not wait for an image pull or
+                // a build. The record exists as `creating` right away; the first
+                // prompt waits for it to settle, and the paths arrive as a
+                // `_rig/session_fs` notification once they exist.
+                let record = registry
+                    .begin_create(&mut spec)
+                    .map_err(|err| internal_error(err.message))?;
+                let id = record.id.clone();
+                let registry_for_create = registry.clone();
+                tokio::spawn(async move {
+                    registry_for_create.run_create(spec).await;
+                });
+                responder.respond(NewSessionResponse::new(SessionId::from(id.clone())))?;
+                let watcher = cx.clone();
+                cx.spawn(async move {
+                    watch_session_fs(registry, watcher, id).await;
+                    Ok::<(), agent_client_protocol::Error>(())
+                })?;
+                Ok(())
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: CloseSessionRequest, responder, _cx| {
+                let registry = close_registry.clone();
+                let requested = req.session_id.clone();
+                let session = authorized_session(&close_scope, &registry, &requested)?;
+                // Closing stops the processes and keeps the session loadable:
+                // the editor's thread is gone, its work is not.
+                registry
+                    .stop(&session.id)
+                    .await
+                    .map_err(|err| internal_error(err.message))?;
+                responder.respond(CloseSessionResponse::new())?;
+                Ok(())
             },
             on_receive_request!(),
         )
@@ -568,14 +593,42 @@ fn build_agent(
                     return Ok::<(), agent_client_protocol::Error>(());
                 };
                 if let Some(turn_id) = cancel_bridge.active_turn(&session.id) {
-                    // Only the active turn is cancelled; queued prompts keep
-                    // their place and still run.
                     cancel_cancels.cancel(&turn_id);
                 }
+                // A prompt queued behind the running turn belongs to the same
+                // request to stop, so it settles as cancelled instead of
+                // running after the editor moved on.
+                cancel_cancels.cancel_session(&session.id);
                 Ok::<(), agent_client_protocol::Error>(())
             },
             agent_client_protocol::on_receive_notification!(),
         )
+}
+
+/// How often the fs watcher checks whether a create settled, and for how long.
+const FS_WATCH_INTERVAL_MS: u64 = 5_000;
+const FS_WATCH_TICKS: u32 = 720;
+
+/// Tell the client where a session's files are once its create settled.
+///
+/// `session/new` answers before the create runs, so the paths cannot ride the
+/// answer. An editor proxy needs them for file sync; a create that failed has
+/// none, and its first prompt reports the reason.
+async fn watch_session_fs(registry: Arc<SessionRegistry>, cx: ConnectionTo<Client>, id: String) {
+    for _ in 0..FS_WATCH_TICKS {
+        let record = registry.when_settled(&id, FS_WATCH_INTERVAL_MS).await;
+        if record.status == SessionStatus::Creating {
+            continue;
+        }
+        if let Some(meta) = rig_fs_meta(&record) {
+            if let Some(rig) = meta.get("rig") {
+                let mut params = rig.clone();
+                params["sessionId"] = json!(id);
+                send_ext(&cx, "_rig/session_fs", params);
+            }
+        }
+        return;
+    }
 }
 
 /// Build the session a `session/new` asks for.
@@ -597,6 +650,12 @@ fn new_session_spec(
     };
     if let Some(reason) = rig_runtime_core::bwrap::guest_workdir_error(&req.cwd.to_string_lossy()) {
         return Err(invalid_params(reason));
+    }
+    // Name mistakes are the client's, so they fail `session/new` instead of
+    // surfacing as a create failure on the first turn.
+    if let Some(WorkdirSpec::Persistent { name }) = rig.workdir.as_ref() {
+        rig_runtime_core::session_fs::validate_workdir_name(name)
+            .map_err(|err| invalid_params(err.message))?;
     }
     let cwd = req.cwd.to_string_lossy().into_owned();
     let workdir = match rig.workdir.clone() {
@@ -718,20 +777,23 @@ fn prompt_text(req: &PromptRequest) -> String {
     out
 }
 
-/// Live cancel signals for in-flight prompt turns, keyed by turn id so
-/// `session/cancel` reaches the active turn without touching queued prompts.
+/// One registered turn: the session it belongs to, and its cancel signal.
+type TurnEntry = (String, watch::Sender<bool>);
+
+/// Live cancel signals for prompt turns, keyed by turn id.
 #[derive(Clone, Default)]
 struct TurnRegistry {
-    inner: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    /// Turn id → [`TurnEntry`].
+    inner: Arc<Mutex<HashMap<String, TurnEntry>>>,
 }
 
 impl TurnRegistry {
-    fn register(&self, turn_id: &str) -> watch::Receiver<bool> {
+    fn register(&self, session_id: &str, turn_id: &str) -> watch::Receiver<bool> {
         let (tx, rx) = watch::channel(false);
         self.inner
             .lock()
             .expect("turn registry")
-            .insert(turn_id.to_string(), tx);
+            .insert(turn_id.to_string(), (session_id.to_string(), tx));
         rx
     }
 
@@ -740,8 +802,23 @@ impl TurnRegistry {
             .lock()
             .expect("turn registry")
             .get(turn_id)
-            .map(|tx| tx.send(true).is_ok())
+            .map(|(_, tx)| tx.send(true).is_ok())
             .unwrap_or(false)
+    }
+
+    /// `session/cancel` means "stop what I asked for", including a prompt that
+    /// is still queued behind the running turn. The queued turn sees the signal
+    /// while it waits for the per-session lock and settles as cancelled without
+    /// running.
+    fn cancel_session(&self, session_id: &str) -> bool {
+        let inner = self.inner.lock().expect("turn registry");
+        let mut cancelled = false;
+        for (session, tx) in inner.values() {
+            if session == session_id && tx.send(true).is_ok() {
+                cancelled = true;
+            }
+        }
+        cancelled
     }
 
     fn clear(&self, turn_id: &str) {
@@ -898,7 +975,7 @@ async fn run_prompt_turn(
     // Drop any stale queued updates; this turn's arrive through the live
     // subscription above.
     let _ = bridge.drain_updates(&session_id);
-    let mut cancel_rx = cancels.register(&turn_id);
+    let mut cancel_rx = cancels.register(&session_id, &turn_id);
     let mut updates_open = true;
     let mut cancel_open = true;
 
@@ -1620,15 +1697,33 @@ mod tests {
     #[tokio::test]
     async fn turn_registry_cancels_only_the_targeted_turn() {
         let registry = TurnRegistry::default();
-        let mut first = registry.register("turn-1");
-        let second = registry.register("turn-2");
+        let mut first = registry.register("s1", "turn-1");
+        let second = registry.register("s1", "turn-2");
         assert!(!*first.borrow());
         assert!(registry.cancel("turn-1"));
         first.changed().await.expect("changed");
         assert!(*first.borrow());
-        // The other turn is untouched: a queued prompt must keep running.
+        // The other turn is untouched by a single-turn cancel.
         assert!(!*second.borrow());
         registry.clear("turn-1");
         assert!(!registry.cancel("turn-1"));
+    }
+
+    #[tokio::test]
+    async fn a_session_cancel_reaches_a_queued_turn() {
+        let registry = TurnRegistry::default();
+        let mut first = registry.register("s1", "turn-1");
+        let mut second = registry.register("s1", "turn-2");
+        let other = registry.register("s2", "turn-3");
+
+        assert!(registry.cancel_session("s1"));
+        first.changed().await.expect("changed");
+        second.changed().await.expect("changed");
+        assert!(*first.borrow(), "the running turn stops");
+        assert!(
+            *second.borrow(),
+            "a prompt still queued behind it stops too, instead of running after the editor moved on"
+        );
+        assert!(!*other.borrow(), "another session is untouched");
     }
 }

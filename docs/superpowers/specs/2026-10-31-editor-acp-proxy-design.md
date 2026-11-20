@@ -96,10 +96,19 @@ with `cwd` intact. The runtime honors both:
   listing the catalog.
 - `_meta.rig.backend` defaults to the runtime's configured default backend.
 
-The `session/new` and `session/load` answers carry `_meta.rig = { homeDir,
-workdirHostPath, guestWorkdir }`, so a client knows where the runtime put the files
-without reading the session over HTTP — which a token scoped to one session cannot
-do.
+`session/new` answers as soon as the `creating` record exists, so an image pull or
+build never blocks a thread start. The first prompt waits for the create to settle
+(the failure reaches the editor there), and the paths arrive afterwards as an
+`_rig/session_fs` notification carrying `{ sessionId, homeDir, workdirHostPath,
+guestWorkdir }`. `session/load` answers carry the same paths in
+`_meta.rig` because its session already exists. Either way a client knows where the
+runtime put the files without reading the session over HTTP — which a token scoped to
+one session cannot do.
+
+The agent advertises `session/close`; closing stops the session's processes and
+leaves it loadable, which is what an editor calls when its thread goes away.
+`session/cancel` cancels the running turn and every prompt still queued behind it,
+so a prompt admitted before the cancel does not run afterwards.
 
 `mcpServers` is ignored with one stderr line. rig's MCP declarations do not reach a
 harness today (`session_processes.rs:105-107` spawns each server with null stdio and

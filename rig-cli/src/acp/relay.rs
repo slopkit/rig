@@ -67,6 +67,9 @@ struct Relay {
     /// session: request id (as JSON text) → the editor's cwd. Keyed because a
     /// workspace can create two threads at once.
     pending_new: HashMap<String, String>,
+    /// Session id → the editor cwd it was opened for, so the paths a runtime
+    /// reports later can start file sync.
+    session_cwd: HashMap<String, String>,
     /// Whether the pinned transcript was requested already.
     pinned_replayed: bool,
 }
@@ -95,6 +98,7 @@ impl Relay {
             pending_pinned_sync: None,
             pinned_id: None,
             pending_new: HashMap::new(),
+            session_cwd: HashMap::new(),
             pinned_replayed: false,
         }
     }
@@ -116,7 +120,8 @@ impl Relay {
             // before it will attach an image at all, so leaving it out hides
             // that path.
             "promptCapabilities": { "image": true },
-            "sessionCapabilities": { "list": {} },
+            // Closing stops the session on the runtime and keeps it loadable.
+            "sessionCapabilities": { "list": {}, "close": {} },
         });
         json!({
             "jsonrpc": "2.0",
@@ -264,6 +269,7 @@ impl Relay {
             .and_then(Value::as_str)?
             .to_string();
         let fs = rig_fs_from(frame.get("result"));
+        self.session_cwd.insert(session.clone(), cwd.clone());
         Some((session, cwd, fs))
     }
 
@@ -412,6 +418,9 @@ where
                                 .map(str::to_string);
                             let response = relay.pinned_new_response(&frame, &session);
                             write_frame(&mut output, &response).await?;
+                            if let Some(cwd) = cwd.as_deref() {
+                                relay.session_cwd.insert(session.clone(), cwd.to_string());
+                            }
                             match (fs, cwd) {
                                 // A runtime that answered over HTTP already told
                                 // us where the files are.
@@ -488,6 +497,13 @@ where
                         return Err(RigError::new(format!("acp: runtime: {message}")));
                     }
                     continue;
+                }
+                // A create that finished after `session/new` answered reports
+                // where the files went; that is what sync needs.
+                if let Some((session, fs)) = session_fs_update(&frame) {
+                    if let Some(cwd) = relay.session_cwd.get(session) {
+                        start_sync_with(&sync, session, cwd, &fs);
+                    }
                 }
                 // Answers to requests the proxy made for itself never reach the
                 // editor. A pinned replay is where a scoped token learns the
@@ -566,6 +582,17 @@ fn project_workdir_name(cwd: &str) -> String {
 /// session over HTTP — which a session-scoped token cannot do.
 fn rig_fs_from(result: Option<&Value>) -> Option<SessionFs> {
     serde_json::from_value(result?.get("_meta")?.get("rig")?.clone()).ok()
+}
+
+/// The `_rig/session_fs` notification a runtime sends when a create settles.
+fn session_fs_update(frame: &Value) -> Option<(&str, SessionFs)> {
+    if frame.get("method").and_then(Value::as_str) != Some("_rig/session_fs") {
+        return None;
+    }
+    let params = frame.get("params")?;
+    let session = params.get("sessionId").and_then(Value::as_str)?;
+    let fs: SessionFs = serde_json::from_value(params.clone()).ok()?;
+    Some((session, fs))
 }
 
 /// Keep a session's files in step with the editor's project, from paths the
@@ -842,6 +869,10 @@ mod tests {
             "T3 refuses to attach an image unless the agent advertises this"
         );
         assert!(response["result"]["agentCapabilities"]["sessionCapabilities"]["list"].is_object());
+        assert!(
+            response["result"]["agentCapabilities"]["sessionCapabilities"]["close"].is_object(),
+            "T3 only closes a session on teardown when the agent advertises it"
+        );
         assert_eq!(
             response["result"]["agentInfo"]["name"],
             json!("rig deepwriter")
@@ -1660,6 +1691,27 @@ mod tests {
             }))
             .expect("first");
         assert_eq!((first.as_str(), cwd.as_str()), ("s1", "/home/dev/one"));
+    }
+
+    #[test]
+    fn a_created_session_reports_its_paths_after_the_answer() {
+        // `session/new` answers before the create runs, so the paths arrive as a
+        // notification; sync needs the editor's cwd, which the relay kept.
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": "_rig/session_fs",
+            "params": {
+                "sessionId": "s1",
+                "homeDir": "/data/sessions/s1/home",
+                "workdirHostPath": "/data/sessions/s1/workdir",
+                "guestWorkdir": "/home/dev/project",
+            },
+        });
+        let (session, fs) = session_fs_update(&frame).expect("paths");
+        assert_eq!(session, "s1");
+        assert_eq!(fs.workdir_host_path, "/data/sessions/s1/workdir");
+        assert_eq!(fs.guest_workdir.as_deref(), Some("/home/dev/project"));
+        assert!(session_fs_update(&json!({ "method": "session/update", "params": {} })).is_none());
     }
 
     #[test]
