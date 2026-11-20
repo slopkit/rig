@@ -104,6 +104,11 @@ impl Relay {
         }
         let capabilities = json!({
             "loadSession": true,
+            // The proxy accepts an image block and turns it into an uploaded
+            // file path (see `prompt_blocks`). An editor checks this flag
+            // before it will attach an image at all, so leaving it out hides
+            // that path.
+            "promptCapabilities": { "image": true },
             "sessionCapabilities": { "list": {} },
         });
         json!({
@@ -666,6 +671,11 @@ mod tests {
         assert_eq!(
             response["result"]["agentCapabilities"]["loadSession"],
             json!(true)
+        );
+        assert_eq!(
+            response["result"]["agentCapabilities"]["promptCapabilities"]["image"],
+            json!(true),
+            "T3 refuses to attach an image unless the agent advertises this"
         );
         assert!(response["result"]["agentCapabilities"]["sessionCapabilities"]["list"].is_object());
         assert_eq!(
