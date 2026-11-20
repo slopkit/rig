@@ -157,7 +157,7 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 
 ## Rust compilation cache (mr boxington)
 
-CI compiles `rig-cli` and `runtime-rs` through [mr boxington](https://mr-boxington.jdx.dev/) (`mbx`), a compiler-level cache for Cargo. Outputs travel through the self-hosted cache server on omega (`https://mbx-cache.techtailors.net`, `nix-configs` `kubenix/services/mbx-cache.nix`; filesystem blobs on a PVC, metadata in PostgreSQL, no backup) in namespace `slopkit/rig`. Merge requests get the masked `RIG_MBX_TOKEN` (read-only), protected branches also get `RIG_MBX_WRITE_TOKEN`, so only they publish. `scripts/install-mbx.sh` pins the client (static musl — a glibc binary cannot start on NixOS); `scripts/build-*-musl.sh` use `mbx build` when it is on `PATH` and plain `cargo build` otherwise, with `MBX_SHARE_OUT_DIR=0` so the shipped bytes do not depend on the cache location. `runtime-reproducible` builds with an empty cache directory and no remote, or the comparison proves nothing. Design: [`docs/superpowers/specs/2026-11-20-rust-compilation-cache-design.md`](./docs/superpowers/specs/2026-11-20-rust-compilation-cache-design.md).
+CI compiles `rig-cli` and `runtime-rs` through [mr boxington](https://mr-boxington.jdx.dev/) (`mbx`), a compiler-level cache for Cargo. Outputs travel through the self-hosted cache server on omega (`https://mbx-cache.techtailors.net`, `nix-configs` `kubenix/services/mbx-cache.nix`; filesystem blobs on a PVC, metadata in PostgreSQL, no backup) in namespace `slopkit/rig`. Merge requests get the masked `RIG_MBX_TOKEN` (read-only), protected branches also get `RIG_MBX_WRITE_TOKEN`, so only they publish. `scripts/install-mbx.sh` pins the client (static musl — a glibc binary cannot start on NixOS); `scripts/build-*-musl.sh` use `mbx build` when it is on `PATH` and plain `cargo build` otherwise, with `MBX_SHARE_OUT_DIR=0` so the shipped bytes do not depend on the cache location. Design: [`docs/superpowers/specs/2026-11-20-rust-compilation-cache-design.md`](./docs/superpowers/specs/2026-11-20-rust-compilation-cache-design.md).
 
 ## CI build triggers
 
@@ -175,9 +175,10 @@ exports that as the image tag (`GIT_COMMIT`, which the Push component appends to
 `deploy-image.env` carries `RIG_DEPLOY_SKIPPED` so `wait` skips its rollout check. Docs, CLI,
 layer and release-only commits therefore deploy nothing and restart no session — automatically.
 That only works because the runtime build is reproducible: `scripts/build-runtime-musl.sh`
-remaps the checkout/cargo/target paths, CI gzips with `-n`, `runtime-reproducible` builds twice
-and compares, and the release version comes from `RIG_RELEASE_VERSION` at runtime instead of
-being compiled in.
+remaps the checkout/cargo/target paths, CI gzips with `-n`, and the release version comes from
+`RIG_RELEASE_VERSION` at runtime instead of being compiled in. Nothing in CI rebuilds and compares
+the artifact, so a change that breaks byte identity (a new embedded path, a non-deterministic
+build) reaches the deploy gate as a changed tag and rolls the runtime out.
 
 The `test` job lints before it tests. A first loop runs `cargo clippy --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` for `rig-cli/Cargo.toml` and `runtime-rs/Cargo.toml`. A second

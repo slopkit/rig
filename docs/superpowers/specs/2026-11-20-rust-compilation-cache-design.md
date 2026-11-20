@@ -79,9 +79,6 @@ them.
   rustc an `OUT_DIR` under its cache directory, and a crate that embeds that
   path would make the shipped bytes depend on where the cache lives. Cargo's own
   `OUT_DIR` sits under `CARGO_TARGET_DIR`, which the scripts already remap.
-- `runtime-reproducible` builds with its own empty `MBX_CACHE_DIR` and no
-  remote. Restoring the shipped build's outputs would compare a build with
-  itself.
 - Native links are not cached for these builds: `mbx` caches links only for the
   host, and both musl scripts pass an explicit `--target`.
 

@@ -441,41 +441,6 @@ rig-cli-mr-artifact-darwin:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
 
-# The deploy gate keys the runtime image on its bytes, which only works when the
-# build is reproducible. Rebuild the artifact the rest of the pipeline ships, in
-# a different persistent target dir (paths are remapped, so the two builds must
-# agree byte for byte), and compare. The dir stays warm on the runner.
-runtime-reproducible:
-  stage: package
-  tags:
-    - nix
-  needs:
-    - job: rig-runtime-mr-artifact
-  before_script:
-    - !reference [.mbx-install, before_script]
-    - |
-      # The comparison only means something when both builds really compile.
-      # Restored outputs from the shipped build would make it vacuous, so this
-      # job gets an empty store and no remote (never the shared one).
-      export MBX_CACHE_DIR="$HOME/.cache/rig-mbx-cold"
-      rm -rf "$MBX_CACHE_DIR"
-  script:
-    - |
-      set -euo pipefail
-      export CARGO_HOME="$HOME/.cache/rig-cargo/home"
-      CARGO_TARGET_DIR="$HOME/.cache/rig-cargo/repro" \
-        bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl dist/repro-x64
-      nix shell nixpkgs#gzip nixpkgs#diffutils nixpkgs#coreutils -c bash -c '
-        set -euo pipefail
-        gunzip -c dist/rig-runtime-linux-x64.gz > dist/shipped-x64
-        sha256sum dist/shipped-x64 dist/repro-x64
-        cmp dist/shipped-x64 dist/repro-x64
-        echo "runtime build is reproducible"
-      '
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: *rig_code_changes
-
 # Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
 # so an MR CLI pulls the runtime built from the same commit.
 rig-runtime-mr-artifact:

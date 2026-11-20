@@ -59,8 +59,7 @@ echo "compilation cache: $cargo_build"
 # Reproducible output: rustc embeds the checkout and cache paths it compiled
 # from (panic locations, `Location` strings in dependencies), so the same source
 # on a different runner or cache dir would produce different bytes. The deploy
-# gate keys the runtime image on those bytes (`scripts/deploy-gate.sh`), and CI
-# checks two clean builds are identical (`runtime-reproducible`).
+# gate keys the runtime image on those bytes (`scripts/deploy-gate.sh`).
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$CARGO_TARGET_DIR=/target"
 
 exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
