@@ -268,6 +268,23 @@ fn internal_error(detail: impl Into<String>) -> agent_client_protocol::Error {
     agent_client_protocol::Error::new(-32603, detail.clone()).data(detail)
 }
 
+/// The `_meta.rig` a client reads for a session's files.
+///
+/// The editor proxy starts its file sync from these paths, so it never has to
+/// read the session over HTTP — which a token scoped to one session cannot do.
+/// The values are host paths on the runtime; the guest path is where the
+/// client finds them inside the sandbox.
+fn rig_fs_meta(session: &SessionRecord) -> Option<Meta> {
+    let fs = session.fs.as_ref()?;
+    let mut rig = serde_json::Map::new();
+    rig.insert("homeDir".to_string(), json!(fs.home_dir));
+    rig.insert("workdirHostPath".to_string(), json!(fs.workdir_host_path));
+    rig.insert("guestWorkdir".to_string(), json!(fs.guest_workdir()));
+    let mut meta = Meta::new();
+    meta.insert("rig".to_string(), Value::Object(rig));
+    Some(meta)
+}
+
 /// The session an ACP request names, by id or by name.
 ///
 /// ACP calls it a session id, but a name is a first-class address here:
@@ -419,7 +436,9 @@ fn build_agent(
                         })))
                     }
                     Ok(record) => {
-                        responder.respond(NewSessionResponse::new(SessionId::from(record.id)))
+                        let response = NewSessionResponse::new(SessionId::from(record.id.clone()))
+                            .meta(rig_fs_meta(&record));
+                        responder.respond(response)
                     }
                     Err(err) => Err(internal_error(err.message)),
                 }
@@ -462,7 +481,7 @@ fn build_agent(
                 // Push the session data tabs (Context/Files/Git/Diff) their
                 // initial state when the transcript attaches.
                 send_rig_notifications(&cx, &session);
-                responder.respond(LoadSessionResponse::new())?;
+                responder.respond(LoadSessionResponse::new().meta(rig_fs_meta(&session)))?;
 
                 // A browser refresh drops the connection mid-turn. Without a
                 // relay the new connection only sees the replay snapshot and
@@ -1538,6 +1557,30 @@ mod tests {
             error.data,
             Some(serde_json::json!("service 'flue' exited with code 1"))
         );
+    }
+
+    #[test]
+    fn a_session_response_carries_the_paths_a_client_syncs_from() {
+        let mut record = session_record("s1", Some("review-mr-42"));
+        assert!(
+            rig_fs_meta(&record).is_none(),
+            "a session without files has none"
+        );
+        record.fs = Some(rig_runtime_core::session_fs::SessionFs {
+            home_dir: "/data/sessions/s1/home".to_string(),
+            workdir_host_path: "/data/sessions/s1/workdir".to_string(),
+            guest_workdir: "/home/dev/project".to_string(),
+            root_store_path: "/nix/store/root".to_string(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+        });
+        let meta = rig_fs_meta(&record).expect("paths");
+        let rig = meta.get("rig").expect("rig key");
+        assert_eq!(rig["homeDir"], json!("/data/sessions/s1/home"));
+        assert_eq!(rig["workdirHostPath"], json!("/data/sessions/s1/workdir"));
+        assert_eq!(rig["guestWorkdir"], json!("/home/dev/project"));
     }
 
     /// A pinned name (`rig acp --session review-mr-42`) must drive a load and a

@@ -86,10 +86,20 @@ with `cwd` intact. The runtime honors both:
 
 - `cwd` becomes the session's guest workdir and, on a local runtime, the host bind
   source.
+- When the runtime is on another machine it cannot see the editor's paths at all,
+  so the proxy adds `_meta.rig.workdir = { kind: "persistent", name: "t3-<project>-<hash>" }`
+  unless the editor or `--workdir-*` chose one. The name is one safe path segment,
+  stable for the same editor project (so reopening it reuses the synced files) and
+  unique per absolute path.
 - `_meta.rig.agent` is required. The current `deepwriter` fallback
   (`acp_transport.rs:341-343`) is removed, and a missing agent returns an error
   listing the catalog.
 - `_meta.rig.backend` defaults to the runtime's configured default backend.
+
+The `session/new` and `session/load` answers carry `_meta.rig = { homeDir,
+workdirHostPath, guestWorkdir }`, so a client knows where the runtime put the files
+without reading the session over HTTP — which a token scoped to one session cannot
+do.
 
 `mcpServers` is ignored with one stderr line. rig's MCP declarations do not reach a
 harness today (`session_processes.rs:105-107` spawns each server with null stdio and
@@ -275,10 +285,14 @@ and the shim forwards the trailing command to the exec channel. Nothing listens 
 SSH. No key material is added. The authority is the session's own, behind the same
 token as the ACP connection.
 
-The relay learns the session's host workdir from `GET /v1/sessions/{id}` the first
-time a `session/new` answer arrives, because only the runtime knows where it put the
-files. A missing `autobahn` binary is reported and the session carries on: file sync
-is an improvement, not a precondition.
+The relay learns the session's host workdir from the `_meta.rig` paths in the
+`session/new` or `session/load` answer, because only the runtime knows where it put
+the files. An older runtime that does not send them falls back to
+`GET /v1/sessions/{id}`, which needs the administrative token. A pinned session
+syncs only when its `guestWorkdir` is the editor's own `cwd`; a session whose files
+live somewhere else is reported and left alone. A missing `autobahn` binary is
+reported and the session carries on: file sync is an improvement, not a
+precondition.
 
 The session root needs `sh` and coreutils for that install script. Both are already
 in the devenv root. `gzip` is optional: its absence makes autobahn resend the agent

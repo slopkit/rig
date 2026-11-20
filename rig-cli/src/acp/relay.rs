@@ -25,6 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::runtime::attach::connect_ws_path;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::RuntimeEndpoint;
+use crate::runtime::session::SessionFs;
 
 /// The proxy runs one agent, so it names itself in `agentInfo`.
 const AGENT_NAME: &str = "rig";
@@ -57,10 +58,15 @@ struct Relay {
     /// responses are not forwarded as if the editor had asked.
     internal_requests: HashMap<String, ()>,
     next_internal_id: u64,
+    /// The pinned session id and editor cwd while the replay answer, which
+    /// carries the runtime paths, is outstanding.
+    pending_pinned_sync: Option<(String, String)>,
     /// The pinned session id, once the runtime has answered for it.
     pinned_id: Option<String>,
-    /// A forwarded `session/new`, waiting for the runtime to name the session.
-    pending_new: Option<(String, String)>,
+    /// Forwarded `session/new` requests, waiting for the runtime to name their
+    /// session: request id (as JSON text) → the editor's cwd. Keyed because a
+    /// workspace can create two threads at once.
+    pending_new: HashMap<String, String>,
     /// Whether the pinned transcript was requested already.
     pinned_replayed: bool,
 }
@@ -86,8 +92,9 @@ impl Relay {
             next_relay_id: 1,
             internal_requests: HashMap::new(),
             next_internal_id: 1,
+            pending_pinned_sync: None,
             pinned_id: None,
-            pending_new: None,
+            pending_new: HashMap::new(),
             pinned_replayed: false,
         }
     }
@@ -139,10 +146,6 @@ impl Relay {
                 rewritten["id"] = original;
                 return Some(rewritten);
             }
-            // A response to one of our internal requests: swallow it.
-            if self.internal_requests.remove(id).is_some() {
-                return None;
-            }
             return Some(frame.clone());
         }
 
@@ -150,6 +153,28 @@ impl Relay {
             Some("session/new") => Some(self.outbound_new_session(frame)),
             _ => Some(frame.clone()),
         }
+    }
+
+    /// Whether this frame answers a request the proxy made for itself.
+    ///
+    /// Those answers never reach the editor: it never sent the request, so an
+    /// unknown id is all it would see.
+    fn answers_internal_request(&mut self, frame: &Value) -> bool {
+        frame
+            .get("id")
+            .and_then(Value::as_str)
+            .map(|id| self.internal_requests.remove(id).is_some())
+            .unwrap_or(false)
+    }
+
+    /// The session, editor cwd, and runtime filesystem a pinned replay carried.
+    ///
+    /// A pinned session's `session/load` answer is where a token that cannot
+    /// read sessions learns where the files live.
+    fn pinned_sync_from(&mut self, frame: &Value) -> Option<(String, String, SessionFs)> {
+        let (session, cwd) = self.pending_pinned_sync.take()?;
+        let fs = rig_fs_from(frame.get("result"))?;
+        Some((session, cwd, fs))
     }
 
     /// Pinned mode serves one existing session, so the proxy answers
@@ -169,7 +194,22 @@ impl Relay {
     fn outbound_new_session(&mut self, frame: &Value) -> Value {
         let mut outbound = frame.clone();
         let agent = self.options.agent.clone();
-        let workdir = self.options.workdir.clone();
+        let cwd = outbound
+            .pointer("/params/cwd")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        // A runtime on another machine cannot see this machine's paths, so it
+        // gets a persistent workdir per project and Autobahn keeps that
+        // directory in step with the editor's copy. A local runtime binds the
+        // path in place, which keeps edits where the editor expects them.
+        let workdir = self.options.workdir.clone().or_else(|| {
+            if self.options.sync.is_some() && !cwd.is_empty() {
+                Some(default_workdir(&cwd))
+            } else {
+                None
+            }
+        });
         if agent.is_none() && workdir.is_none() {
             return outbound;
         }
@@ -207,25 +247,24 @@ impl Relay {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        self.pending_new = Some((id.to_string(), cwd));
+        self.pending_new.insert(id.to_string(), cwd);
     }
 
-    /// The session id a `session/new` answer names, if this is that answer.
-    fn take_new_session(&mut self, frame: &Value) -> Option<(String, String)> {
+    /// The session id a `session/new` answer names, if this is that answer,
+    /// with the runtime filesystem the answer carries.
+    fn take_new_session(&mut self, frame: &Value) -> Option<(String, String, Option<SessionFs>)> {
         if frame.get("method").is_some() {
             return None;
         }
-        let (pending_id, cwd) = self.pending_new.clone()?;
-        if frame.get("id").map(Value::to_string) != Some(pending_id) {
-            return None;
-        }
+        let id = frame.get("id")?;
+        let cwd = self.pending_new.remove(&id.to_string())?;
         let session = frame
             .get("result")
             .and_then(|result| result.get("sessionId"))
             .and_then(Value::as_str)?
             .to_string();
-        self.pending_new = None;
-        Some((session, cwd))
+        let fs = rig_fs_from(frame.get("result"));
+        Some((session, cwd, fs))
     }
 
     /// A frame from the runtime, ready for the editor.
@@ -366,9 +405,26 @@ where
                 if pinned_new {
                     let pinned = pinned.clone().unwrap_or_default();
                     match pinned_session(&client, &pinned).await {
-                        Ok(session) => {
+                        Ok((session, fs)) => {
+                            let cwd = frame
+                                .pointer("/params/cwd")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
                             let response = relay.pinned_new_response(&frame, &session);
                             write_frame(&mut output, &response).await?;
+                            match (fs, cwd) {
+                                // A runtime that answered over HTTP already told
+                                // us where the files are.
+                                (Some(fs), Some(cwd)) => {
+                                    start_sync_with(&sync, &session, &cwd, &fs)
+                                }
+                                // A session-scoped token cannot read sessions;
+                                // the replay answer carries the paths instead.
+                                (None, Some(cwd)) => {
+                                    relay.pending_pinned_sync = Some((session.clone(), cwd))
+                                }
+                                _ => {}
+                            }
                             if let Some(session) = relay.pinned_id.clone() {
                                 let request = relay.pinned_replay_request(&session);
                                 send(&outbound, &request).await?;
@@ -433,12 +489,24 @@ where
                     }
                     continue;
                 }
+                // Answers to requests the proxy made for itself never reach the
+                // editor. A pinned replay is where a scoped token learns the
+                // session's paths.
+                if relay.answers_internal_request(&frame) {
+                    if let Some((session, cwd, fs)) = relay.pinned_sync_from(&frame) {
+                        start_sync_with(&sync, &session, &cwd, &fs);
+                    }
+                    continue;
+                }
                 let created = relay.take_new_session(&frame);
                 if let Some(ready) = relay.inbound(frame) {
                     write_frame(&mut output, &ready).await?;
                 }
-                if let Some((session, cwd)) = created {
-                    start_sync(&sync, &client, &session, &cwd).await;
+                if let Some((session, cwd, fs)) = created {
+                    match fs {
+                        Some(fs) => start_sync_with(&sync, &session, &cwd, &fs),
+                        None => start_sync(&sync, &client, &session, &cwd).await,
+                    }
                 }
             }
         }
@@ -449,7 +517,80 @@ where
     Ok(())
 }
 
-/// The runtime id of the session `--session` pinned.
+/// A persistent workdir for an editor project on a runtime that cannot see the
+/// editor's paths.
+fn default_workdir(cwd: &str) -> Value {
+    json!({ "kind": "persistent", "name": project_workdir_name(cwd) })
+}
+
+/// A stable, single-segment workdir name for an editor project.
+///
+/// Stable so reopening the same project reuses the files Autobahn already
+/// synced, and unique per absolute path so two projects named the same do not
+/// share a directory. The hash is FNV-1a rather than `DefaultHasher`, whose key
+/// is not guaranteed across builds.
+fn project_workdir_name(cwd: &str) -> String {
+    let path = cwd.trim_end_matches('/');
+    let base = path
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("project");
+    let mut cleaned = String::new();
+    for character in base.chars() {
+        if cleaned.len() >= 32 {
+            break;
+        }
+        if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+            cleaned.push(character.to_ascii_lowercase());
+        } else if !cleaned.ends_with('-') {
+            cleaned.push('-');
+        }
+    }
+    let cleaned = cleaned.trim_matches('-');
+    let base = if cleaned.is_empty() {
+        "project"
+    } else {
+        cleaned
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("t3-{base}-{:08x}", hash as u32)
+}
+
+/// The filesystem a runtime answered with, carried in `_meta.rig`.
+///
+/// The proxy starts its file sync from this, so it never has to read the
+/// session over HTTP — which a session-scoped token cannot do.
+fn rig_fs_from(result: Option<&Value>) -> Option<SessionFs> {
+    serde_json::from_value(result?.get("_meta")?.get("rig")?.clone()).ok()
+}
+
+/// Keep a session's files in step with the editor's project, from paths the
+/// runtime already reported.
+///
+/// A session whose guest path is somewhere else has its own idea of the files,
+/// and mirroring a project into it would be a surprise, so that case is left
+/// alone with one line.
+fn start_sync_with(
+    sync: &Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>>,
+    session: &str,
+    client_cwd: &str,
+    fs: &SessionFs,
+) {
+    let Some(sync) = sync else { return };
+    match fs.guest_workdir.as_deref() {
+        Some(guest) if guest != client_cwd => eprintln!(
+            "rig acp: session {session} keeps its files at {guest}, not {client_cwd}; not syncing"
+        ),
+        _ => sync.session_started(session, client_cwd, &fs.workdir_host_path),
+    }
+}
+
+/// The runtime id of the session `--session` pinned, with its filesystem when
+/// the runtime will tell this token about it.
 ///
 /// `--session` takes a name (`review-mr-42`) or an id. Answering with the id
 /// keeps the editor's thread keyed the way `session/list` reports it, and a
@@ -458,8 +599,12 @@ where
 ///
 /// A token scoped to a single session cannot read sessions over HTTP. The
 /// runtime resolves a name on `session/load` and `session/prompt` itself, so
-/// that token keeps the name it was given.
-async fn pinned_session(client: &RuntimeClient, pinned: &str) -> Result<String, RigError> {
+/// that token keeps the name it was given; the filesystem then arrives in the
+/// load answer's `_meta.rig`.
+async fn pinned_session(
+    client: &RuntimeClient,
+    pinned: &str,
+) -> Result<(String, Option<SessionFs>), RigError> {
     match client.find(pinned).await {
         Ok(Some(record)) => {
             if record.status == "recycled" {
@@ -467,13 +612,13 @@ async fn pinned_session(client: &RuntimeClient, pinned: &str) -> Result<String, 
                     "session {pinned} was recycled and cannot be resumed"
                 )));
             }
-            Ok(record.id)
+            Ok((record.id, record.fs))
         }
         Ok(None) => Err(RigError::new(format!(
             "no session named '{pinned}' on the runtime; \
              check the name with `rig session list`"
         ))),
-        Err(_) => Ok(pinned.to_string()),
+        Err(_) => Ok((pinned.to_string(), None)),
     }
 }
 
@@ -654,6 +799,25 @@ mod tests {
             session,
             workdir: None,
             sync: None,
+            version: "1.2.3",
+        })
+    }
+
+    /// A relay for a runtime on another machine: `sync` is set exactly when the
+    /// endpoint is remote.
+    struct NoSync;
+
+    impl crate::acp::sync::SyncControl for NoSync {
+        fn session_started(&self, _session: &str, _local: &str, _remote: &str) {}
+        fn stopped(&self) {}
+    }
+
+    fn remote_relay(workdir: Option<Value>) -> Relay {
+        Relay::new(RelayOptions {
+            agent: Some("deepwriter"),
+            session: None,
+            workdir,
+            sync: Some(std::sync::Arc::new(NoSync)),
             version: "1.2.3",
         })
     }
@@ -1009,10 +1173,13 @@ mod tests {
             .expect("client");
 
             assert_eq!(
-                pinned_session(&client, "review-mr-42").await.expect("name"),
+                pinned_session(&client, "review-mr-42")
+                    .await
+                    .expect("name")
+                    .0,
                 "s1"
             );
-            assert_eq!(pinned_session(&client, "s1").await.expect("id"), "s1");
+            assert_eq!(pinned_session(&client, "s1").await.expect("id").0, "s1");
 
             let err = pinned_session(&client, "missing")
                 .await
@@ -1399,12 +1566,207 @@ mod tests {
         assert_eq!(request["method"], json!("session/load"));
         assert_eq!(request["params"]["sessionId"], json!("s1"));
         let id = request["id"].as_str().expect("id").to_string();
-        assert!(relay.internal_requests.contains_key(&id));
         assert!(
-            relay
-                .outbound(&json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
-                .is_none(),
+            relay.answers_internal_request(&json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             "the editor never asked for this"
         );
+        assert!(
+            !relay
+                .answers_internal_request(&json!({ "jsonrpc": "2.0", "id": "else", "result": {} })),
+            "an answer the editor is waiting for stays"
+        );
+    }
+
+    #[test]
+    fn a_pinned_replay_answer_carries_the_paths_a_scoped_token_cannot_read() {
+        let mut relay = relay(Some("review-mr-42"));
+        relay.pending_pinned_sync = Some(("s1".to_string(), "/home/dev/project".to_string()));
+        let request = relay.pinned_replay_request("s1");
+        let id = request["id"].as_str().expect("id").to_string();
+        let answer = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "_meta": { "rig": {
+                    "homeDir": "/data/sessions/s1/home",
+                    "workdirHostPath": "/data/sessions/s1/workdir",
+                    "guestWorkdir": "/home/dev/project",
+                } },
+            },
+        });
+        assert!(relay.answers_internal_request(&answer));
+        let (session, cwd, fs) = relay.pinned_sync_from(&answer).expect("paths");
+        assert_eq!(session, "s1");
+        assert_eq!(cwd, "/home/dev/project");
+        assert_eq!(fs.workdir_host_path, "/data/sessions/s1/workdir");
+        assert_eq!(fs.guest_workdir.as_deref(), Some("/home/dev/project"));
+        assert!(relay.pinned_sync_from(&answer).is_none(), "taken once");
+    }
+
+    #[test]
+    fn a_new_session_answer_carries_the_runtime_paths() {
+        let mut relay = relay(None);
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": "/home/dev/project", "mcpServers": [] },
+        });
+        let forwarded = relay.outbound(&request).expect("forwarded");
+        relay.note_new_session(&request, &forwarded);
+        let answer = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "sessionId": "s1",
+                "_meta": { "rig": {
+                    "homeDir": "/data/sessions/s1/home",
+                    "workdirHostPath": "/data/sessions/s1/workdir",
+                } },
+            },
+        });
+        let (session, cwd, fs) = relay.take_new_session(&answer).expect("created");
+        assert_eq!(session, "s1");
+        assert_eq!(cwd, "/home/dev/project");
+        assert_eq!(
+            fs.expect("paths").workdir_host_path,
+            "/data/sessions/s1/workdir"
+        );
+    }
+
+    #[test]
+    fn two_creations_in_flight_each_keep_their_own_cwd() {
+        let mut relay = relay(None);
+        for (id, cwd) in [(1, "/home/dev/one"), (2, "/home/dev/two")] {
+            let request = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/new",
+                "params": { "cwd": cwd, "mcpServers": [] },
+            });
+            let forwarded = relay.outbound(&request).expect("forwarded");
+            relay.note_new_session(&request, &forwarded);
+        }
+        // The second answer arrives first, which used to overwrite the first.
+        let (second, cwd, _) = relay
+            .take_new_session(&json!({
+                "jsonrpc": "2.0", "id": 2, "result": { "sessionId": "s2" },
+            }))
+            .expect("second");
+        assert_eq!((second.as_str(), cwd.as_str()), ("s2", "/home/dev/two"));
+        let (first, cwd, _) = relay
+            .take_new_session(&json!({
+                "jsonrpc": "2.0", "id": 1, "result": { "sessionId": "s1" },
+            }))
+            .expect("first");
+        assert_eq!((first.as_str(), cwd.as_str()), ("s1", "/home/dev/one"));
+    }
+
+    #[test]
+    fn a_remote_session_defaults_to_a_persistent_workdir() {
+        let mut relay = remote_relay(None);
+        let outbound = relay
+            .outbound(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": { "cwd": "/home/dev/My Project", "mcpServers": [] },
+            }))
+            .expect("forwarded");
+        let workdir = &outbound["params"]["_meta"]["rig"]["workdir"];
+        assert_eq!(workdir["kind"], json!("persistent"));
+        let name = workdir["name"].as_str().expect("name");
+        assert_eq!(name, project_workdir_name("/home/dev/My Project"));
+        assert!(!name.contains('/') && name != "." && name != "..");
+
+        // The same project keeps its directory; another project does not.
+        let again = relay
+            .outbound(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": { "cwd": "/home/dev/My Project/", "mcpServers": [] },
+            }))
+            .expect("forwarded");
+        assert_eq!(
+            again["params"]["_meta"]["rig"]["workdir"]["name"],
+            json!(name)
+        );
+        let other = relay
+            .outbound(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/new",
+                "params": { "cwd": "/home/other/My Project", "mcpServers": [] },
+            }))
+            .expect("forwarded");
+        assert_ne!(
+            other["params"]["_meta"]["rig"]["workdir"]["name"],
+            json!(name)
+        );
+
+        // What the editor chose still wins over the default.
+        let chosen = relay
+            .outbound(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/new",
+                "params": {
+                    "cwd": "/home/dev/My Project",
+                    "mcpServers": [],
+                    "_meta": { "rig": { "workdir": { "kind": "persistent", "name": "mine" } } },
+                },
+            }))
+            .expect("forwarded");
+        assert_eq!(
+            chosen["params"]["_meta"]["rig"]["workdir"]["name"],
+            json!("mine")
+        );
+    }
+
+    #[test]
+    fn a_local_session_binds_the_editor_path_without_a_workdir_override() {
+        // `sync == None` is the local runtime: the editor's path is the bind.
+        let mut relay = relay(None);
+        let outbound = relay
+            .outbound(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "session/new",
+                "params": { "cwd": "/home/dev/project", "mcpServers": [] },
+            }))
+            .expect("forwarded");
+        assert_eq!(
+            outbound["params"]["_meta"]["rig"].get("workdir"),
+            None,
+            "a local runtime needs no workdir override"
+        );
+    }
+
+    #[test]
+    fn a_project_workdir_name_is_one_safe_stable_segment() {
+        assert_eq!(
+            project_workdir_name("/home/dev/project"),
+            project_workdir_name("/home/dev/project")
+        );
+        assert_ne!(
+            project_workdir_name("/home/dev/project"),
+            project_workdir_name("/srv/project")
+        );
+        for path in [
+            "/",
+            "/home/dev/",
+            "/home/dev/..",
+            "/home/dev/My Project (v2)",
+        ] {
+            let name = project_workdir_name(path);
+            assert!(!name.is_empty(), "{path}");
+            assert!(
+                !name.contains('/') && !name.contains('\\'),
+                "{path}: {name}"
+            );
+            assert!(name != "." && name != "..", "{path}: {name}");
+            assert!(name.starts_with("t3-"), "{path}: {name}");
+        }
     }
 }
