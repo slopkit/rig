@@ -260,6 +260,14 @@ fn invalid_params(detail: impl Into<String>) -> agent_client_protocol::Error {
     agent_client_protocol::Error::new(-32602, detail.clone()).data(detail)
 }
 
+/// An `internal error` that names the problem, for the same reason as
+/// [`invalid_params`]. A turn that fails reports why in `data`, and an editor
+/// that renders only `message` would otherwise show "Internal error".
+fn internal_error(detail: impl Into<String>) -> agent_client_protocol::Error {
+    let detail = detail.into();
+    agent_client_protocol::Error::new(-32603, detail.clone()).data(detail)
+}
+
 /// The session an ACP request names, by id or by name.
 ///
 /// ACP calls it a session id, but a name is a first-class address here:
@@ -272,7 +280,7 @@ fn resolve_session(
 ) -> Result<Option<SessionRecord>, agent_client_protocol::Error> {
     registry
         .resolve(&requested.to_string())
-        .map_err(|err| agent_client_protocol::Error::internal_error().data(err.message))
+        .map_err(|err| internal_error(err.message))
 }
 
 /// A scoped connection may only touch its own session. The record is the
@@ -402,12 +410,18 @@ fn build_agent(
                 let rig = rig_meta(&req.meta)?;
                 let mut spec = new_session_spec(&req, &rig, &new_data_dir)?;
                 match registry.create(&mut spec).await {
+                    // A create that failed still produced a record. Failing
+                    // `session/new` here names the reason the editor can show,
+                    // instead of handing out an id no turn can use.
+                    Ok(record) if record.status == SessionStatus::Failed => {
+                        Err(internal_error(record.error.clone().unwrap_or_else(|| {
+                            format!("session {} could not be created", record.id)
+                        })))
+                    }
                     Ok(record) => {
                         responder.respond(NewSessionResponse::new(SessionId::from(record.id)))
                     }
-                    Err(err) => {
-                        Err(agent_client_protocol::Error::internal_error().data(err.message))
-                    }
+                    Err(err) => Err(internal_error(err.message)),
                 }
             },
             on_receive_request!(),
@@ -430,8 +444,10 @@ fn build_agent(
                     match registry.resume(&id).await {
                         Ok(resumed) => session = resumed,
                         Err(err) => {
-                            return Err(agent_client_protocol::Error::internal_error()
-                                .data(format!("cannot resume session {id}: {}", err.message)));
+                            return Err(internal_error(format!(
+                                "cannot resume session {id}: {}",
+                                err.message
+                            )));
                         }
                     }
                 }
@@ -478,9 +494,9 @@ fn build_agent(
                     .cwd
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned());
-                let sessions = list_registry.list().map_err(|err| {
-                    agent_client_protocol::Error::internal_error().data(err.message)
-                })?;
+                let sessions = list_registry
+                    .list()
+                    .map_err(|err| internal_error(err.message))?;
                 responder.respond(ListSessionsResponse::new(list_infos(
                     sessions,
                     cwd.as_deref(),
@@ -937,9 +953,9 @@ async fn run_prompt_turn(
     }
 
     match outcome {
-        Outcome::Done(result) if result.stop_reason == "error" => responder.respond_with_result(
-            Err(agent_client_protocol::Error::internal_error().data(result.output)),
-        ),
+        Outcome::Done(result) if result.stop_reason == "error" => {
+            responder.respond_with_result(Err(internal_error(result.output)))
+        }
         Outcome::Done(result) => responder
             .respond_with_result(Ok(
                 PromptResponse::new(stop_reason(&result.stop_reason)).meta(turn_meta(&turn_id))
@@ -1509,6 +1525,18 @@ mod tests {
         assert_eq!(
             error.data,
             Some(serde_json::json!("unknown session review-mr-42"))
+        );
+    }
+
+    #[test]
+    fn internal_error_names_the_problem_in_the_message() {
+        // A failed turn's output used to reach T3 as "Internal error" alone.
+        let error = internal_error("service 'flue' exited with code 1");
+        assert_eq!(i32::from(error.code), -32603);
+        assert_eq!(error.message, "service 'flue' exited with code 1");
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!("service 'flue' exited with code 1"))
         );
     }
 

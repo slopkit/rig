@@ -392,6 +392,20 @@ impl SessionRegistry {
             }
         }
         self.ensure_session_runtime(&mut session).await;
+        // A create that failed before the session got a filesystem can never
+        // run a turn. Report why the create failed; "has no filesystem" hides
+        // the cause and reads like a runtime bug.
+        if session.fs.is_none() && session.status == SessionStatus::Failed {
+            return crate::harness_runner::HarnessRunResult {
+                code: 1,
+                stop_reason: "error".into(),
+                output: session
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "session creation failed".to_string()),
+                ..Default::default()
+            };
+        }
         // Drain an orphaned in-flight turn first so the conversation keeps its
         // admitted order and the old outcome is recorded.
         let _ = self.resume_pending_turn(&session).await;
@@ -1422,6 +1436,28 @@ mod tests {
         record.status = SessionStatus::Running;
         registry.db.upsert(&record).unwrap();
         record
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_reports_its_reason_instead_of_a_missing_filesystem() {
+        let (_dir, registry) = registry();
+        let mut record =
+            SessionRecord::new("s1".into(), None, "a".into(), "nix".into(), "t".into());
+        record.status = SessionStatus::Failed;
+        record.error = Some(
+            "service 'flue' exited with code 1: bwrap: Can't make symlink at \
+             /home/agent/workdir"
+                .to_string(),
+        );
+        registry.db.upsert(&record).unwrap();
+
+        let result = registry.run_turn_and_wait(record, "hello".into()).await;
+        assert_eq!(result.stop_reason, "error");
+        assert!(
+            result.output.contains("bwrap"),
+            "the create failure must be what the editor sees: {}",
+            result.output
+        );
     }
 
     #[tokio::test]

@@ -269,13 +269,60 @@ pub struct BwrapOpts {
 
 /// Full `bwrap ...` argv for entering a session root.
 pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
-    if let Some(guest) = opts.guest_workdir.as_deref() {
+    let guest_workdir = opts.guest_workdir.as_deref();
+    if let Some(guest) = guest_workdir {
         if let Some(reason) = guest_workdir_error(guest) {
             return Err(RigError::new(reason));
+        }
+        // Every spawn needs `/home/agent/workdir` to point at the client path,
+        // and the home is a writable bind, so the link is a host-side fact.
+        // bwrap's own `--symlink` cannot do this: what it creates inside the
+        // home stays there, and the next spawn fails on the existing entry.
+        let home = std::path::Path::new(&opts.home_dir);
+        if !opts.home_dir.is_empty() && home.is_dir() {
+            ensure_workdir_link(home, guest)?;
         }
     }
     let bwrap = resolve_bwrap()?;
     Ok(build_argv(&bwrap, bwrap_keep_host_env(), opts))
+}
+
+/// Point `$HOME/workdir` at the guest path for a session whose workdir is bound
+/// somewhere else.
+///
+/// The link only has to resolve *inside* the sandbox, where the guest path is
+/// bound, so an absolute target is right. Creating it once, idempotently, keeps
+/// it independent of bwrap's version and of mount order.
+///
+/// `guest_workdir == GUEST_WORKDIR` keeps the default layout: a real directory
+/// the workdir host path is bound onto, with no link.
+pub fn ensure_workdir_link(
+    home_dir: &std::path::Path,
+    guest_workdir: &str,
+) -> Result<(), RigError> {
+    if guest_workdir == GUEST_WORKDIR {
+        return Ok(());
+    }
+    let link = home_dir.join("workdir");
+    let context = format!("cannot point {} at {guest_workdir}", link.display());
+    match std::fs::read_link(&link) {
+        Ok(target) if target == std::path::Path::new(guest_workdir) => return Ok(()),
+        Ok(_) => {
+            std::fs::remove_file(&link).map_err(|e| RigError::new(format!("{context}: {e}")))?
+        }
+        // Not a link: the default layout's empty placeholder (or an agent file
+        // that put something there). The mount owns this name.
+        Err(_) => match std::fs::symlink_metadata(&link) {
+            Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&link)
+                .map_err(|e| RigError::new(format!("{context}: {e}")))?,
+            Ok(_) => {
+                std::fs::remove_file(&link).map_err(|e| RigError::new(format!("{context}: {e}")))?
+            }
+            Err(_) => {}
+        },
+    }
+    std::os::unix::fs::symlink(guest_workdir, &link)
+        .map_err(|e| RigError::new(format!("{context}: {e}")))
 }
 
 fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String> {
@@ -402,9 +449,9 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
 /// home is rebuilt under that tmpfs so `/home/agent` still exists.
 ///
 /// `guest_workdir == GUEST_WORKDIR` keeps the original layout, where the workdir
-/// is a real directory inside the home. Any other path becomes a bind, with
-/// `/home/agent/workdir` symlinked to it so layers and `CI_PROJECT_DIR` keep
-/// resolving.
+/// is a real directory inside the home. Any other path becomes a bind, and
+/// `$HOME/workdir` is a link to it that [`ensure_workdir_link`] already put in
+/// place, so layers and `CI_PROJECT_DIR` keep resolving.
 fn push_workdir_mounts(argv: &mut Vec<String>, guest_workdir: &str, opts: &BwrapOpts) {
     fn dir(argv: &mut Vec<String>, value: &str) {
         argv.push("--dir".to_string());
@@ -451,8 +498,6 @@ fn push_workdir_mounts(argv: &mut Vec<String>, guest_workdir: &str, opts: &Bwrap
         dir(argv, &current);
     }
     mount(argv, "--bind", &opts.workdir_host_path, guest_workdir);
-    // `--symlink SRC DEST`: DEST points at the client path.
-    mount(argv, "--symlink", guest_workdir, GUEST_WORKDIR);
 }
 
 fn which(name: &str) -> Option<String> {
@@ -557,7 +602,7 @@ mod tests {
         };
         let argv = build_argv("/bwrap", false, &opts);
 
-        let tail: Vec<String> = vec![
+        let tail: Vec<String> = [
             "--tmpfs",
             "/home",
             "--dir",
@@ -572,9 +617,6 @@ mod tests {
             "--bind",
             "/host/project",
             "/home/wito/Projects/foo",
-            "--symlink",
-            "/home/wito/Projects/foo",
-            "/home/agent/workdir",
             "--dev",
             "/dev",
             "--proc",
@@ -582,16 +624,15 @@ mod tests {
             "--chdir",
             "/home/wito/Projects/foo",
         ]
-        .iter()
-        .map(|value| value.to_string())
-        .collect();
+        .map(String::from)
+        .to_vec();
         assert!(
             argv.windows(tail.len())
                 .any(|window| window == tail.as_slice()),
             "{argv:?}"
         );
-        // The default layout's `--dir /home/agent/workdir` must not appear: the
-        // path is a symlink now.
+        // Neither the default layout's `--dir /home/agent/workdir` nor a
+        // `--symlink` appear: the link is a host-side fact the mount relies on.
         assert!(!argv
             .windows(2)
             .any(|w| w[0] == "--dir" && w[1] == "/home/agent/workdir"));
@@ -604,7 +645,7 @@ mod tests {
             ..session()
         };
         let argv = build_argv("/bwrap", false, &opts);
-        let tail: Vec<String> = vec![
+        let tail: Vec<String> = [
             "--tmpfs",
             "/srv",
             "--bind",
@@ -615,15 +656,11 @@ mod tests {
             "--bind",
             "/host/project",
             "/srv/app/nested",
-            "--symlink",
-            "/srv/app/nested",
-            "/home/agent/workdir",
             "--dev",
             "/dev",
         ]
-        .iter()
-        .map(|value| value.to_string())
-        .collect();
+        .map(String::from)
+        .to_vec();
         assert!(
             argv.windows(tail.len())
                 .any(|window| window == tail.as_slice()),
@@ -742,6 +779,19 @@ mod tests {
         assert_eq!(lines[2], "/home/dev/project", "{stdout}");
         assert_eq!(lines[3], "home-ok", "{stdout}");
         assert!(home.join("marker").exists(), "the home bind is writable");
+
+        // A second spawn must work. The link used to be created by bwrap's own
+        // `--symlink`, which writes it into the writable home, so every later
+        // spawn failed with "destination exists and is not a symlink".
+        let again = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .expect("run bwrap again");
+        assert!(
+            again.status.success(),
+            "{}",
+            String::from_utf8_lossy(&again.stderr)
+        );
         assert!(!root.join("home/dev").exists(), "the root is untouched");
     }
 

@@ -300,6 +300,23 @@ fn clone_depth(requested: Option<u32>, env: Option<&str>) -> u32 {
         .unwrap_or(1)
 }
 
+/// A persistent workdir name is one directory under
+/// `$RIG_DATA_DIR/workdirs`, so it must not be able to reach outside it.
+fn assert_safe_workdir_name(name: &str) -> Result<(), RigError> {
+    let unsafe_name = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0');
+    if unsafe_name {
+        return Err(RigError::new(format!(
+            "persistent workdir name must be one path segment, got {name:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn prepare_workdir(
     workdir: &WorkdirSpec,
     layout: &SessionFsLayout,
@@ -317,6 +334,7 @@ fn prepare_workdir(
             Ok(path.clone())
         }
         WorkdirSpec::Persistent { name } => {
+            assert_safe_workdir_name(name)?;
             let workdir_host = data_dir.join("workdirs").join(name);
             std::fs::create_dir_all(&workdir_host).map_err(|e| {
                 RigError::new(format!("cannot create {}: {e}", workdir_host.display()))
@@ -511,6 +529,12 @@ pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<Sessi
     apply_home_copies(&layout.home_dir, &input.root_store_path)?;
     make_writable(&layout.home_dir)
         .map_err(|e| RigError::new(format!("cannot make home writable: {e}")))?;
+    // The client-path layout points `$HOME/workdir` at the guest path. bwrap
+    // cannot create that link: `/home/agent` is a writable bind of this home, so
+    // what bwrap symlinks there persists, and the next spawn fails with
+    // "destination exists and is not a symlink". Create it here, where the link
+    // is a host-side fact the mounts can rely on.
+    crate::bwrap::ensure_workdir_link(&layout.home_dir, &guest_workdir)?;
     std::fs::write(&layout.root_path_file, &input.root_store_path)
         .map_err(|e| RigError::new(format!("cannot write root-path: {e}")))?;
 
@@ -667,16 +691,84 @@ mod tests {
         let workdir = dir.path().join("workdir");
         std::fs::create_dir_all(&workdir).unwrap();
         std::fs::create_dir_all(dir.path().join("materialize")).unwrap();
+        // The materialized tree always carries the default layout's workdir.
+        std::fs::create_dir_all(dir.path().join("materialize/workdir")).unwrap();
 
         let fs = prepare_session_fs(dir.path(), &prepare(dir.path(), &workdir)).expect("prepare");
         assert_eq!(fs.guest_workdir(), "/home/dev/project");
         assert_eq!(fs.workdir_host_path, workdir.to_string_lossy());
+        assert_eq!(
+            std::fs::read_link(dir.path().join("sessions/s1/home/workdir")).unwrap(),
+            std::path::Path::new("/home/dev/project"),
+            "the client-path layout points $HOME/workdir at the guest path"
+        );
 
         let meta: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.path().join("sessions/s1/meta.json")).unwrap(),
         )
         .expect("meta json");
         assert_eq!(meta["guestWorkdir"], "/home/dev/project");
+    }
+
+    #[test]
+    fn the_default_layout_keeps_the_workdir_placeholder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::create_dir_all(dir.path().join("materialize/workdir")).unwrap();
+        let mut input = prepare(dir.path(), &workdir);
+        input.guest_workdir = None;
+
+        prepare_session_fs(dir.path(), &input).expect("prepare");
+        let home_workdir = dir.path().join("sessions/s1/home/workdir");
+        assert!(home_workdir.is_dir());
+        assert!(
+            std::fs::symlink_metadata(&home_workdir)
+                .unwrap()
+                .file_type()
+                .is_dir(),
+            "the default layout binds onto a real directory, not a link"
+        );
+    }
+
+    #[test]
+    fn the_workdir_link_is_idempotent_and_replaces_a_placeholder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("workdir")).unwrap();
+
+        crate::bwrap::ensure_workdir_link(&home, "/home/dev/one").expect("replace the dir");
+        assert_eq!(
+            std::fs::read_link(home.join("workdir")).unwrap(),
+            std::path::Path::new("/home/dev/one")
+        );
+        // Every spawn calls this; an unchanged link must not be touched.
+        crate::bwrap::ensure_workdir_link(&home, "/home/dev/one").expect("idempotent");
+        crate::bwrap::ensure_workdir_link(&home, "/home/dev/two").expect("replace the link");
+        assert_eq!(
+            std::fs::read_link(home.join("workdir")).unwrap(),
+            std::path::Path::new("/home/dev/two")
+        );
+        // The default layout keeps the directory.
+        let default_home = dir.path().join("default");
+        std::fs::create_dir_all(default_home.join("workdir")).unwrap();
+        crate::bwrap::ensure_workdir_link(&default_home, crate::bwrap::GUEST_WORKDIR)
+            .expect("default");
+        assert!(default_home.join("workdir").is_dir());
+    }
+
+    #[test]
+    fn a_persistent_workdir_name_is_one_safe_segment() {
+        for bad in ["", ".", "..", "a/b", "../escape", "a\\b"] {
+            let err = assert_safe_workdir_name(bad).expect_err(bad);
+            assert!(
+                err.message.contains("one path segment"),
+                "{bad}: {}",
+                err.message
+            );
+        }
+        assert!(assert_safe_workdir_name("editor").is_ok());
+        assert!(assert_safe_workdir_name("t3 slopkit-rig").is_ok());
     }
 
     #[test]
