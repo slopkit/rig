@@ -294,14 +294,15 @@ and the shim forwards the trailing command to the exec channel. Nothing listens 
 SSH. No key material is added. The authority is the session's own, behind the same
 token as the ACP connection.
 
-The relay learns the session's host workdir from the `_meta.rig` paths in the
-`session/new` or `session/load` answer, because only the runtime knows where it put
-the files. An older runtime that does not send them falls back to
-`GET /v1/sessions/{id}`, which needs the administrative token. A pinned session
-syncs only when its `guestWorkdir` is the editor's own `cwd`; a session whose files
-live somewhere else is reported and left alone. A missing `autobahn` binary is
-reported and the session carries on: file sync is an improvement, not a
-precondition.
+The relay learns the session's host workdir from the paths the runtime reports, and
+never from a read of the session, because only the runtime knows where it put the
+files. A `session/new` answer carries none of them — the create it started runs
+after the answer — so a new session's paths arrive as the `_rig/session_fs`
+notification that follows, and `session/load` answers carry them in `_meta.rig`. A
+pinned session syncs only when its `guestWorkdir` is the editor's own `cwd`; a
+session whose files live somewhere else is reported and left alone. A missing
+`autobahn` binary is reported and the session carries on: file sync is an
+improvement, not a precondition.
 
 The session root needs `sh` and coreutils for that install script. Both are already
 in the devenv root. `gzip` is optional: its absence makes autobahn resend the agent
