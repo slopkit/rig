@@ -295,9 +295,10 @@ SSH. No key material is added. The authority is the session's own, behind the sa
 token as the ACP connection.
 
 The relay learns the session's host workdir from the `_meta.rig` paths in the
-`session/new` or `session/load` answer, because only the runtime knows where it put
-the files. An older runtime that does not send them falls back to
-`GET /v1/sessions/{id}`, which needs the administrative token. A pinned session
+`session/load` answer, and from the `_rig/session_fs` notification that follows a
+`session/new`, because only the runtime knows where it put the files. It never asks
+the session over HTTP for them: that read needs a scope a session-scoped token does
+not carry, and an `rig acp --link` run holds exactly that token. A pinned session
 syncs only when its `guestWorkdir` is the editor's own `cwd`; a session whose files
 live somewhere else is reported and left alone. A missing `autobahn` binary is
 reported and the session carries on: file sync is an improvement, not a
