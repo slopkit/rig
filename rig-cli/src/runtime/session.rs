@@ -29,7 +29,11 @@ pub enum WorkdirSpec {
 pub struct SessionFs {
     pub home_dir: String,
     pub workdir_host_path: String,
+    #[serde(default)]
     pub root_store_path: String,
+    /// Where the workdir appears inside the sandbox; older runtimes omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_workdir: Option<String>,
 }
 
 /// A runtime session, as returned by the session HTTP routes.

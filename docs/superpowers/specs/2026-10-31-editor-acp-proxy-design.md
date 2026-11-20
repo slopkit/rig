@@ -86,10 +86,29 @@ with `cwd` intact. The runtime honors both:
 
 - `cwd` becomes the session's guest workdir and, on a local runtime, the host bind
   source.
+- When the runtime is on another machine it cannot see the editor's paths at all,
+  so the proxy adds `_meta.rig.workdir = { kind: "persistent", name: "t3-<project>-<hash>" }`
+  unless the editor or `--workdir-*` chose one. The name is one safe path segment,
+  stable for the same editor project (so reopening it reuses the synced files) and
+  unique per absolute path.
 - `_meta.rig.agent` is required. The current `deepwriter` fallback
   (`acp_transport.rs:341-343`) is removed, and a missing agent returns an error
   listing the catalog.
 - `_meta.rig.backend` defaults to the runtime's configured default backend.
+
+`session/new` answers as soon as the `creating` record exists, so an image pull or
+build never blocks a thread start. The first prompt waits for the create to settle
+(the failure reaches the editor there), and the paths arrive afterwards as an
+`_rig/session_fs` notification carrying `{ sessionId, homeDir, workdirHostPath,
+guestWorkdir }`. `session/load` answers carry the same paths in
+`_meta.rig` because its session already exists. Either way a client knows where the
+runtime put the files without reading the session over HTTP — which a token scoped to
+one session cannot do.
+
+The agent advertises `session/close`; closing stops the session's processes and
+leaves it loadable, which is what an editor calls when its thread goes away.
+`session/cancel` cancels the running turn and every prompt still queued behind it,
+so a prompt admitted before the cancel does not run afterwards.
 
 `mcpServers` is ignored with one stderr line. rig's MCP declarations do not reach a
 harness today (`session_processes.rs:105-107` spawns each server with null stdio and
@@ -105,9 +124,16 @@ nothing talks to. The gap is recorded in [Not in scope](#not-in-scope).
   editor can enumerate what it did not create. Zed's thread import and any sidebar
   use it.
 - **`--session <name>`** pins the proxy to one existing session. `session/new`
-  returns that id without creating anything, then the stored transcript streams as
-  `session/update` notifications. This is the only path that lets the runtime hand a
-  session back to an editor, because neither T3 nor Zed accepts a link that opens a
+  resolves the name (or id) against the runtime and answers with the session's own
+  id without creating anything, then the stored transcript streams as
+  `session/update` notifications. A name the runtime does not have fails
+  `session/new` with that name in the error, because answering with an id no prompt
+  can reach only hides the problem until the first turn. The runtime resolves a
+  name wherever ACP takes a session id (`session/load`, `session/prompt`,
+  `session/cancel`), so a token scoped to one session — which cannot read sessions
+  over HTTP — still drives its session by name. This is the only path that lets the
+  runtime hand a session back to an editor, because neither T3 nor Zed accepts a
+  link that opens a
   thread by session id today.
 
 ### Prompt content
@@ -142,9 +168,14 @@ The session's guest workdir becomes the client's absolute `cwd`:
   request carry it.
 - `bwrap_enter_args` binds the host workdir at that path, creates ancestor
   directories above the read-only root, and passes `--chdir` to it.
-- `/home/agent/workdir` becomes a `--symlink` to the guest path, so
+- `/home/agent/workdir` becomes a symlink to the guest path, so
   `CI_PROJECT_DIR` (`backends/nix.rs:186`), the worktrunk layer, and the flue layer
-  keep working unchanged.
+  keep working unchanged. The runtime writes that link itself, into the session
+  home, and replaces the default layout's empty `workdir/` with it. bwrap cannot
+  create it: `/home/agent` is a writable bind of the home, so a link bwrap writes
+  there persists, and the next spawn fails with `destination exists and is not a
+  symlink`. Without the host-side link, every editor session fails at the `flue`
+  service start.
 - The `./x` rewrite (`bwrap.rs:230-234`) stays `$HOME` relative. Service
   commands such as `./harness/opencode/acp.sh` resolve against the agent home,
   not the workdir, and changing that would break every stacked layer.
@@ -263,10 +294,14 @@ and the shim forwards the trailing command to the exec channel. Nothing listens 
 SSH. No key material is added. The authority is the session's own, behind the same
 token as the ACP connection.
 
-The relay learns the session's host workdir from `GET /v1/sessions/{id}` the first
-time a `session/new` answer arrives, because only the runtime knows where it put the
-files. A missing `autobahn` binary is reported and the session carries on: file sync
-is an improvement, not a precondition.
+The relay learns the session's host workdir from the `_meta.rig` paths in the
+`session/new` or `session/load` answer, because only the runtime knows where it put
+the files. An older runtime that does not send them falls back to
+`GET /v1/sessions/{id}`, which needs the administrative token. A pinned session
+syncs only when its `guestWorkdir` is the editor's own `cwd`; a session whose files
+live somewhere else is reported and left alone. A missing `autobahn` binary is
+reported and the session carries on: file sync is an improvement, not a
+precondition.
 
 The session root needs `sh` and coreutils for that install script. Both are already
 in the devenv root. `gzip` is optional: its absence makes autobahn resend the agent

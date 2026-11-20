@@ -1,4 +1,5 @@
 use crate::core::env::env_first;
+use crate::core::error::RigError;
 use crate::core::paths::Paths;
 pub use crate::core::url::is_local_url;
 
@@ -55,6 +56,42 @@ fn resolution(inputs: &ResolveInputs, default_url: &str) -> RuntimeEndpoint {
 pub fn saved(paths: &Paths, name: &str) -> Option<RuntimeEndpoint> {
     let book = crate::runtime::book::load(paths);
     saved_from_book(&book, name)
+}
+
+/// Set the env the resolver reads, for a `--runtime` flag that names a URL.
+pub fn apply_flag(url: &str) {
+    std::env::set_var("RIG_RUNTIME_URL", url);
+    std::env::set_var("KIT_RUNTIME_URL", url);
+}
+
+/// The endpoint a `--runtime` flag names: a URL, or a name saved by
+/// `rig runtime use`. `None` resolves the default, so one flag answers for
+/// `rig acp` and for `rig session list|get|suspend|resume`.
+pub fn resolve_flag(paths: &Paths, runtime: Option<&str>) -> Result<RuntimeEndpoint, RigError> {
+    let Some(value) = runtime else {
+        return Ok(resolve(paths));
+    };
+    if value.contains("://") {
+        apply_flag(value);
+        return Ok(resolve(paths));
+    }
+    if let Some(endpoint) = saved(paths, value) {
+        return Ok(endpoint);
+    }
+    // A bare word that is not a saved runtime probably means the user mistyped
+    // a name, so say which names exist.
+    let mut names = saved_names(paths);
+    names.sort();
+    if names.is_empty() {
+        return Err(RigError::new(format!(
+            "no runtime named '{value}', and none are saved; pass a URL or run \
+             `rig runtime use <url>`"
+        )));
+    }
+    Err(RigError::new(format!(
+        "no runtime named '{value}'; saved: {}",
+        names.join(", ")
+    )))
 }
 
 fn saved_from_book(
@@ -129,6 +166,22 @@ mod tests {
         assert!(local.insecure_tls, "localhost credentials are self-signed");
 
         assert!(saved_from_book(&book, "nope").is_none());
+    }
+
+    #[test]
+    fn an_unknown_runtime_name_names_the_saved_ones() {
+        let paths = Paths::from_env();
+        let err = resolve_flag(&paths, Some("definitely-not-saved")).expect_err("unknown name");
+        assert!(
+            err.message.contains("definitely-not-saved"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("saved") || err.message.contains("rig runtime use"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]
