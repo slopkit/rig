@@ -43,6 +43,18 @@ mkdir -p "$(dirname "$out")"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cache/rig-cargo/home}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rig-cargo/$target}"
 
+# mr boxington (`mbx`) restores compiler outputs keyed by their inputs, so a
+# dependency compiled by one job is not compiled again by the next. CI points it
+# at the shared S3 bucket (scripts/install-mbx.sh, .gitlab-ci.yml); without mbx
+# on PATH the build is a plain cargo build. `share_out_dir` stays off so rustc
+# keeps Cargo's OUT_DIR instead of one under mbx's cache directory.
+export MBX_SHARE_OUT_DIR=0
+cargo_build="cargo build"
+if command -v mbx >/dev/null 2>&1; then
+  cargo_build="mbx build"
+fi
+echo "compilation cache: $cargo_build"
+
 exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
 let
   overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
@@ -60,6 +72,6 @@ in [
   set -euo pipefail
   export $cc_env=$cc
   export $linker_env=$cc
-  cargo build --manifest-path '$root/rig-cli/Cargo.toml' --release --target '$target'
+  $cargo_build --manifest-path '$root/rig-cli/Cargo.toml' --release --target '$target'
   install -m 0755 '$CARGO_TARGET_DIR/$target/release/rig' '$out'
 "
