@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- Changed `session/new` on an editor's ACP connection to answer as soon as the session record exists, so starting a thread no longer waits for an image pull or build; the first prompt waits for the create to settle and reports its failure, and the session's paths arrive afterwards as an `_rig/session_fs` notification.
+- Changed `rig acp --session <name>` to resolve the name (or id) against the runtime and answer `session/new` with that session's id, so a pinned name drives its session and an unknown name fails `session/new` naming it, instead of failing every prompt with "Provider error: Invalid params".
+- Changed ACP requests that take a session id to accept a session name too — `session/load`, `session/prompt` and `session/cancel` — so a token scoped to one session drives it without HTTP read access.
+- Changed the ACP agent to advertise `session/close` and to stop the session's processes when an editor closes its thread, leaving the session loadable.
+- Changed `session/cancel` to cancel the prompts still queued behind the running turn as well as the running one, so a prompt admitted before the cancel does not run afterwards.
+- Changed the ACP agent to advertise `promptCapabilities.image`, so an editor offers attaching an image to a prompt instead of refusing it.
+- Changed `--runtime <name>` to resolve a saved runtime for the session commands too, not only for `rig acp`.
 - Changed `rig workspace update` to report a `nix flake update` failure that prints nothing as `exit N` instead of `(no output)`, matching how `rig add` words the same failure.
 - Changed `rig publish` to report a locked input it could not fetch, naming the layer, the ref as the lock holds it, and nix's own output, instead of the misleading "source directory is missing; cannot publish a flake archive".
 - Changed deployment to key the runtime image on its bytes instead of the commit, so a docs, CLI, layer or release-only push deploys nothing and restarts no session.
@@ -13,6 +20,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Fixed every editor session on a runtime the editor is not running on: the `flue` service died at start with `bwrap: Can't make symlink at /home/agent/workdir: destination exists and is not a symlink`, and a link bwrap did write persisted into the session home and broke the next spawn. The runtime now writes the link into the home when it prepares the session and before each spawn, replacing the default layout's empty `workdir/`.
+- Fixed `rig acp` against a remote runtime refusing `session/new` with "cwd … does not exist on the runtime host" unless `--workdir-persistent` was passed; the proxy now asks for a persistent workdir named `t3-<project>-<hash>` when neither the editor nor `--workdir-*` chose one, named per absolute project path so reopening a thread reuses its files, while a local runtime still binds the editor's path in place.
+- Fixed file sync never starting for a session opened from a connect link, whose session-scoped token cannot read the session over HTTP: `session/new` and `session/load` now carry the session's paths in `_meta.rig` and the relay syncs from them, falling back to the HTTP read for an older runtime.
+- Fixed a turn on a session whose create failed reporting that the session "has no filesystem"; it now reports the stored create failure, and ACP errors name the problem in the JSON-RPC `message` as well as `data`, which is the part an editor renders.
+- Fixed `--workdir-persistent` accepting an empty name, `.`, `..`, or a name containing a separator, which could point at or escape the shared workdir directory. The name must now be one path segment.
 - Fixed the runtime replaying every session's transcript and logs at startup, which reached 18 GB of RSS on a 4.2 GB `session_updates` table, outlived the liveness grace, and restart-looped on agentix. A transcript and a log ring are now read per session when a client attaches, through the per-session indexes.
 - Fixed the runtime pages storing and showing accented characters from form input as mojibake, so a session named `renée`, an env value, or a prompt keeps the characters that were typed.
 - Fixed the runtime pages failing a request when a cookie carried a percent escape whose following bytes were not ASCII. The escape now decodes as far as it can and stays literal where it cannot.
