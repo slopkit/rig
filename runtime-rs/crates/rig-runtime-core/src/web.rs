@@ -9,11 +9,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rig_core::core::avatar::avatar_path;
 use rig_core::core::card::{CardSecret, RepoCatalogEntry};
 use rig_core::core::image_ref::ImageKind;
 use rig_core::core::time::now_millis;
-use rig_core::core::url::{encode_cookie_value, percent_decode};
+use rig_core::core::url::percent_decode;
 use rig_core::registry::local_images::open_rig_db;
 
 pub const TOKEN_COOKIE: &str = "rig-runtime-token";
@@ -48,7 +47,7 @@ pub fn token_cookie_header(token: &str, secure: bool) -> String {
     } else {
         format!(
             "{TOKEN_COOKIE}={}; {}; Max-Age=31536000",
-            encode_cookie_value(token),
+            rig_core::core::url::encode_cookie_value(token),
             flags.join("; ")
         )
     }
@@ -285,7 +284,7 @@ fn read_pulled_agent_rows(data_dir: &Path) -> Vec<AgentRow> {
 
 fn option_from_row(row: AgentRow) -> StartAgentOption {
     let (name, tag, image, _, avatar, description, secrets) = row;
-    let avatar_src = agent_avatar_src(&name, avatar.as_deref());
+    let avatar_src = agent_avatar_src(&name, &image, avatar.as_deref());
     StartAgentOption {
         avatar_src,
         // An avatar off the card's `avatarUrl` is the local truth; a derived
@@ -304,6 +303,7 @@ fn option_from_catalog(entry: &RepoCatalogEntry) -> StartAgentOption {
     let image = catalog_image_ref(entry);
     let avatar_src = agent_avatar_src(
         &entry.name,
+        &image,
         Some(entry.avatar_url.as_str()).filter(|url| !url.is_empty()),
     );
     StartAgentOption {
@@ -335,7 +335,11 @@ fn catalog_image_ref(entry: &RepoCatalogEntry) -> String {
 /// the catalog's avatar when its own card carried none.
 fn fill_from_catalog(existing: &mut StartAgentOption, entry: &RepoCatalogEntry) {
     if !existing.avatar_from_card && !entry.avatar_url.is_empty() {
-        existing.avatar_src = agent_avatar_src(&existing.name, Some(entry.avatar_url.as_str()));
+        existing.avatar_src = agent_avatar_src(
+            &existing.name,
+            &existing.image,
+            Some(entry.avatar_url.as_str()),
+        );
         existing.avatar_from_card = true;
     }
     if existing.description.is_empty() {
@@ -366,12 +370,12 @@ fn latest_pulled_agent_rows(agents: Vec<AgentRow>) -> Vec<AgentRow> {
 
 /// The avatar a start-form row or a card shows: the supplied URL when it is
 /// absolute or rooted, else the generated mark for `name`.
-fn agent_avatar_src(name: &str, avatar_url: Option<&str>) -> String {
+pub fn agent_avatar_src(name: &str, _image: &str, avatar_url: Option<&str>) -> String {
     let spec = avatar_url.unwrap_or("").trim();
     if spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with('/') {
         return spec.to_string();
     }
-    avatar_path(name)
+    rig_core::core::avatar::avatar_path(name)
 }
 
 #[cfg(test)]
