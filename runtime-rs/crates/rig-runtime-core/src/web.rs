@@ -36,18 +36,6 @@ pub fn read_cookie(header: Option<&str>, name: &str) -> Option<String> {
     None
 }
 
-fn percent_encode(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
 /// HttpOnly Set-Cookie for the page API token. Empty token clears the cookie.
 pub fn token_cookie_header(token: &str, secure: bool) -> String {
     let mut flags = vec!["Path=/", "HttpOnly", "SameSite=Lax"];
@@ -59,7 +47,7 @@ pub fn token_cookie_header(token: &str, secure: bool) -> String {
     } else {
         format!(
             "{TOKEN_COOKIE}={}; {}; Max-Age=31536000",
-            percent_encode(token),
+            rig_core::core::url::encode_cookie_value(token),
             flags.join("; ")
         )
     }
@@ -67,10 +55,10 @@ pub fn token_cookie_header(token: &str, secure: bool) -> String {
 
 /// Apparent file size of a tree. Skips symlinks so nix store links are not followed.
 pub fn directory_size_bytes(dir: &Path) -> Option<u64> {
-    let meta = std::fs::symlink_metadata(dir).ok()?;
+    // A path that is not there has no size; what it is does not matter.
+    std::fs::symlink_metadata(dir).ok()?;
     let mut total = 0u64;
     walk_size(dir, &mut total);
-    let _ = meta;
     Some(total)
 }
 
@@ -316,12 +304,14 @@ fn latest_pulled_agent_rows(agents: Vec<PulledAgentVersion>) -> Vec<PulledAgentV
     picked
 }
 
+/// The avatar a start-form row or a card shows: the supplied URL when it is
+/// absolute or rooted, else the generated mark for `name`.
 pub fn agent_avatar_src(name: &str, _image: &str, avatar_url: Option<&str>) -> String {
     let spec = avatar_url.unwrap_or("").trim();
     if spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with('/') {
         return spec.to_string();
     }
-    format!("/avatars/{}.svg", percent_encode(name))
+    rig_core::core::avatar::avatar_path(name)
 }
 
 #[cfg(test)]
