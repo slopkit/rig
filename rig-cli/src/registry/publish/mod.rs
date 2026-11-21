@@ -46,7 +46,6 @@ mod layer_source;
 // still. A binary crate cannot see a re-export from outside, so rustc reports
 // each one nothing inside uses as an unused import; the allow is the price of
 // the promise, not a leftover.
-use self::cache_sync::push_paths_to_cache;
 #[allow(unused_imports)]
 pub use self::cache_sync::{
     agent_publish_pull_units, assign_incremental, card_pull_sizes, closure_file_size,
@@ -58,6 +57,10 @@ pub use self::layer_source::{
     archive_layer_flake, check_layer_imports, hash_path_argv, layer_eval_argv,
     remove_publish_staging, validate_layer_flake, LayerFlakeArchive,
 };
+
+// The two crossings the split allows itself: `push_layer` copies a tree with the
+// archive's helper, and the publish flow asks each child for its entry point.
+use self::cache_sync::push_paths_to_cache;
 use self::layer_source::{archive_resolved_layer, copy_dir_all};
 
 /// Default repository for bare image refs.
