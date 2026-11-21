@@ -8,13 +8,9 @@
 //! Two copies of the "is there a PNG?" test used to decide this separately — the
 //! card named `avatar.png` when the file existed, publish named `avatar.svg`
 //! when it could not read it — so a card could point at an avatar no upload
-//! wrote. [`avatar_file`] is that one decision.
-//!
-//! [`AvatarFile`] keeps the bytes beside the name they belong to, so a writer
-//! uploads one name's bytes under that name. A caller that needs only the name
-//! calls [`avatar_file`] and drops the rest; the card is built before the upload
-//! starts, so both see the same workspace unless a PNG appears or disappears in
-//! between.
+//! wrote. [`avatar_file`] is that one decision: it answers with the file name
+//! and the bytes that go under it, so a publisher writes exactly what its card
+//! promised.
 
 use std::path::Path;
 
@@ -30,6 +26,9 @@ pub struct AvatarFile {
 
 /// The avatar for `name`: the workspace's own PNG when it exists and can be
 /// read, else the generated SVG mark.
+///
+/// Readability, not existence, decides: a path that exists but cannot be read
+/// is not an avatar this will upload.
 pub fn avatar_file(root: &Path, name: &str) -> AvatarFile {
     let png = root
         .join("assets")
@@ -69,13 +68,22 @@ mod tests {
         assert_eq!(generated.file, "avatar.svg");
         assert_eq!(generated.bytes, svg_avatar("missing"));
 
-        // The case the old tests disagreed on: a path that exists but cannot be
-        // read. `exists()` reports a directory and `fs::read` fails on it, so
-        // only the read decides this one the way the upload does.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn avatar_file_falls_back_when_the_png_cannot_be_read() {
+        // A directory passes `exists()` and always fails `fs::read` — the one
+        // case the old `card_build` and `publish` copies disagreed on, so the
+        // card named an `avatar.png` that publish never uploaded.
+        let dir = std::env::temp_dir().join(format!("rig-avatar-dir-{}", std::process::id()));
+        let avatars = dir.join("assets").join("avatars");
         std::fs::create_dir_all(avatars.join("avatar-dir.png")).unwrap();
+
         let unreadable = avatar_file(&dir, "dir");
         assert_eq!(unreadable.file, "avatar.svg");
         assert_eq!(unreadable.content_type, "image/svg+xml");
+        assert_eq!(unreadable.bytes, svg_avatar("dir"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

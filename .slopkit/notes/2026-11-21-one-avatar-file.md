@@ -80,30 +80,30 @@ commands as the `test` job:
   `runtime-rs` green except the pre-existing `acp_transport` test above.
 - `bun test client/tests` — 13 pass (no TypeScript in this diff).
 
-## After review
+## Review round 1 (2026-11-21)
 
-Round one of review (2026-11-21) raised one mandatory finding and four
-optional ones. What changed:
+`kit-reviewer` asked for one mandatory fix and four optional ones; all five landed.
 
-- **Mandatory — the test could not catch the bug it fixes.** `avatar.rs`'s test
-  now also covers a path that exists but cannot be read, a directory named
-  `avatar-dir.png`, which `fs::read` always fails on and `exists()` always
-  reports. Swapping the shipped `fs::read` back to `exists()` fails that
-  assertion (`avatar.png` vs `avatar.svg`), so it is the witness of the drift.
-- **Optional — `rig card` kept throwing a spec avatar away.** The preview now
-  keeps the spec's absolute URL, as the published card does, and only the
-  generated arm takes the local file name. A layer card has no spec avatar; its
-  override stays, now with the reason written down.
-- **Optional — `AvatarFile`'s doc promised more than the code holds.** It said a
-  caller could not take the name without the bytes; `card_build` takes `.file`
-  alone, and `publish` calls `avatar_file` a second time for the bytes. The doc
-  now says what happens: one decision, the bytes beside their name, and card and
-  upload seen apart but from the same workspace. Uniting them would mean
-  threading one `AvatarFile` through `AgentCardOptions` / `LayerCardOptions` and
-  twelve construction sites for a race only a mid-publish edit can reach.
-- **Optional — record-keeping.** The count is corrected above. `7e01758` has no
-  body and the commits API cannot rewrite it without a force-push, so this
-  note's problem-and-change paragraphs are the record for that commit.
-- **Optional — `CHANGELOG.md`.** A card that links an avatar no upload wrote is
-  user-visible, so the lane adds an `### Fixed` line, as do the other
-  user-visible fixes in that file.
+- **Mandatory — the witness.** `avatar_file_falls_back_when_the_png_cannot_be_read`
+  puts a *directory* at `assets/avatars/avatar-dir.png`, which `exists()` reports
+  and `fs::read` always fails, and asserts the generated `avatar.svg`. That is
+  the case the two old copies split on; the earlier test only covered the two
+  cases they agreed on.
+- **`rig card serve` keeps a spec avatar.** The preview used to overwrite
+  `card.avatar_url` with the generated file name unconditionally, so an agent
+  whose spec sets `avatar` previewed `avatar.svg` while `publish` wrote the spec
+  URL into the published card — and the preview's `catalog.json` named a file
+  `publish` never writes. The override now applies only when the card has no spec
+  avatar; the catalog entry follows the card.
+- **One `AvatarFile` per artifact in `publish`.** `write_card_objects` takes the
+  caller's `&AvatarFile` instead of re-deciding, so the bytes written under each
+  tag are the bytes the card named. The `AvatarFile` doc no longer claims a
+  caller cannot take the name without the bytes — `card_build` legitimately takes
+  only `.file`.
+- **Record-keeping.** The call-site count is corrected above. `7e01758` cannot
+  gain a body without rewriting the branch's history, so the paragraphs live
+  here and in the follow-up commit.
+- **CHANGELOG convention.** A refactor that changes what a user sees gets a line
+  under `## [Unreleased]`; this lane's card-that-promised-an-unwritten-avatar is
+  such a change, so it has one under `### Fixed`. A refactor that changes nothing
+  a user can observe does not.
