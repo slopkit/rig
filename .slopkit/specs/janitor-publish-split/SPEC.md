@@ -1,3 +1,6 @@
+---
+mr_iid: 102
+---
 # A publish module per reason to change
 
 Status: draft (`kit::spec`). Scope: `rig-cli/src/registry/publish.rs` only. Split
