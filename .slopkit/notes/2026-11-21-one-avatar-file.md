@@ -38,7 +38,8 @@ message said it "can be tidied once main lands".
   card promises is the name an upload writes.
 - `card_build::build_agent_card` drops the dead `avatar` binding and asks
   `avatar_file(...).file` inside the no-spec-avatar arm only, as before.
-- `agent_avatar_src` loses `_image`; its four call sites lose the argument.
+- `agent_avatar_src` loses `_image`; its three call sites lose the argument
+  (`runtime-rs/crates/rig-runtime-core/src/web.rs:223`, `:240`, `:273`).
 - `crate::analytics::*` and `crate::session::*` imports now name
   `rig_core::analytics::*` / `rig_core::session::*`; both re-export modules are
   deleted. `crate::core` drops its now-unused `avatar` re-export.
@@ -78,3 +79,31 @@ commands as the `test` job:
 - `cargo test` — `rig-cli` green (166 unit tests, all integration binaries);
   `runtime-rs` green except the pre-existing `acp_transport` test above.
 - `bun test client/tests` — 13 pass (no TypeScript in this diff).
+
+## Review round 1 (2026-11-21)
+
+`kit-reviewer` asked for one mandatory fix and four optional ones; all five landed.
+
+- **Mandatory — the witness.** `avatar_file_falls_back_when_the_png_cannot_be_read`
+  puts a *directory* at `assets/avatars/avatar-dir.png`, which `exists()` reports
+  and `fs::read` always fails, and asserts the generated `avatar.svg`. That is
+  the case the two old copies split on; the earlier test only covered the two
+  cases they agreed on.
+- **`rig card serve` keeps a spec avatar.** The preview used to overwrite
+  `card.avatar_url` with the generated file name unconditionally, so an agent
+  whose spec sets `avatar` previewed `avatar.svg` while `publish` wrote the spec
+  URL into the published card — and the preview's `catalog.json` named a file
+  `publish` never writes. The override now applies only when the card has no spec
+  avatar; the catalog entry follows the card.
+- **One `AvatarFile` per artifact in `publish`.** `write_card_objects` takes the
+  caller's `&AvatarFile` instead of re-deciding, so the bytes written under each
+  tag are the bytes the card named. The `AvatarFile` doc no longer claims a
+  caller cannot take the name without the bytes — `card_build` legitimately takes
+  only `.file`.
+- **Record-keeping.** The call-site count is corrected above. `7e01758` cannot
+  gain a body without rewriting the branch's history, so the paragraphs live
+  here and in the follow-up commit.
+- **CHANGELOG convention.** A refactor that changes what a user sees gets a line
+  under `## [Unreleased]`; this lane's card-that-promised-an-unwritten-avatar is
+  such a change, so it has one under `### Fixed`. A refactor that changes nothing
+  a user can observe does not.

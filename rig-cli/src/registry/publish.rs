@@ -25,7 +25,7 @@ use rig_nix::system::{host_nix_system, parse_nix_system, NixSystem};
 use crate::core::nix_system::try_closure_for_system;
 use crate::core::paths::normalize_lexical;
 use crate::core::time::now_rfc3339_millis;
-use crate::registry::avatar::avatar_file;
+use crate::registry::avatar::{avatar_file, AvatarFile};
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
     upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
@@ -308,11 +308,15 @@ fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Res
 /// Write `card.json`, the HTML page, and the avatar for one tag. Tags are
 /// authoritative: publishing `@v1` never writes `@latest` — pass `--tag latest`
 /// (or a ref tagged `latest`) to move the moving tag.
+///
+/// `avatar` is the caller's one [`AvatarFile`] for this artifact, so the bytes
+/// written under a tag are the bytes the card named — a second look at the
+/// workspace could answer differently.
 fn write_card_objects(
     client: &S3Client,
-    root: &Path,
     image_ref: &ImageRef,
     card: &ArtifactCard,
+    avatar: &AvatarFile,
 ) -> Result<(), RigError> {
     let prefix = object_prefix(image_ref);
     let html = render_artifact_card(card);
@@ -325,7 +329,6 @@ fn write_card_objects(
         "application/json",
     )?;
     put_text(client, &prefix, &html, "text/html; charset=utf-8")?;
-    let avatar = avatar_file(root, &image_ref.name);
     let key = format!("{prefix}/{}", avatar.file);
     block_on(client.put(&key, &avatar.bytes, avatar.content_type))?;
     Ok(())
@@ -1373,6 +1376,10 @@ fn publish_layer_image(
         size_bytes = local_closure_file_size(&default_cache_dir(), &store_path);
     }
 
+    // One decision for the whole artifact: the file name the card promises and
+    // the bytes written under each tag come from this.
+    let avatar = avatar_file(root, name);
+
     let next_versions = next_card_versions(tags, versions, size_bytes);
     let mut card: Option<ArtifactCard> = None;
     for tag in tags.iter() {
@@ -1408,7 +1415,7 @@ fn publish_layer_image(
         log(&format!("layer {name}: writing card @{tag}"));
         let archive_key = format!("{}/{}", object_prefix(&tag_ref), archive.file_name);
         block_on(client.put(&archive_key, &archive.bytes, "application/gzip"))?;
-        write_card_objects(client, root, &tag_ref, &stamped)?;
+        write_card_objects(client, &tag_ref, &stamped, &avatar)?;
         card = Some(stamped);
     }
     let card = card.expect("at least one tag");
@@ -1630,6 +1637,7 @@ fn publish_image_with_client(
     let totals = publish_totals(&layer_results);
     let uploaded = totals.uploaded + root_push + home_push;
 
+    let avatar = avatar_file(root, &reference.name);
     let next_versions = next_card_versions(
         &tags_to_write,
         versions_for(&catalog, ImageKind::Agent, &reference.name),
@@ -1699,7 +1707,7 @@ fn publish_image_with_client(
             tag: tag.clone(),
             ..reference.clone()
         };
-        write_card_objects(client, root, &tag_ref, &stamped)?;
+        write_card_objects(client, &tag_ref, &stamped, &avatar)?;
         card = Some(stamped);
     }
     let card = card.expect("at least one tag");
