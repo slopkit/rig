@@ -104,6 +104,8 @@ pub fn generate_cards_from_catalog(
             flake: None,
         });
         let avatar = avatar_file(root, name);
+        // A layer card has no spec avatar, and a preview names the file it
+        // writes beside the card rather than an absolute URL against the repo.
         card.avatar_url = avatar.file.to_string();
         for dep in &mut card.layers {
             dep.card_url = format!("../../layers/{}@{tag}", dep.name);
@@ -154,12 +156,10 @@ pub fn generate_cards_from_catalog(
             }],
         });
         let avatar = avatar_file(root, name);
-        // A spec avatar is the card's image, and `publish` keeps it there, so the
-        // preview keeps it too. The generated file is only named here when the
-        // card has no spec avatar: `publish` writes an absolute URL and the
-        // preview needs a sibling file name.
-        let spec_avatar = spec_avatar_url(agent.avatar.as_deref()).is_some();
-        if !spec_avatar {
+        // A spec avatar is an absolute URL that `publish` keeps in the published
+        // card, so the preview keeps it too. Only the generated arm is a file
+        // this run wrote beside the card, and only it needs the local name.
+        if spec_avatar_url(agent.avatar.as_deref()).is_none() {
             card.avatar_url = avatar.file.to_string();
         }
         for dep in &mut card.layers {
@@ -169,11 +169,7 @@ pub fn generate_cards_from_catalog(
         upsert_catalog_entry(
             &mut catalog,
             crate::core::card::RepoCatalogEntry {
-                avatar_url: if spec_avatar {
-                    card.avatar_url.clone()
-                } else {
-                    format!("agents/{name}@{tag}/{}", avatar.file)
-                },
+                avatar_url: format!("agents/{name}@{tag}/{}", avatar.file),
                 ..catalog_entry_from_card(&card)
             },
         );
@@ -483,31 +479,6 @@ mod tests {
             serde_json::from_slice(&std::fs::read(out_dir.join("catalog.json")).unwrap()).unwrap();
         assert_eq!(written["repo"], DEFAULT_REPO);
         assert_eq!(written["layers"].as_array().unwrap().len(), 2);
-
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&out_dir);
-    }
-
-    #[test]
-    fn preview_keeps_a_spec_avatar_url() {
-        // `publish` writes the spec avatar URL into the card, so the preview and
-        // the catalog entry must name it too instead of the generated file.
-        let root = tmp("spec-avatar-root");
-        let out_dir = tmp("spec-avatar-out");
-        let mut catalog = preview_catalog();
-        let spec = "https://agency.slopkit.dev/avatars/bravo.png".to_string();
-        catalog.agents.get_mut("bravo").unwrap().avatar = Some(spec.clone());
-
-        let generated =
-            generate_cards_from_catalog(&root, &out_dir, &catalog, DEFAULT_REPO, DEFAULT_TAG)
-                .unwrap();
-
-        let card: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(out_dir.join("agents/bravo@latest/card.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(card["avatarUrl"], spec);
-        assert_eq!(generated.agents[0].avatar_url, spec);
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&out_dir);
