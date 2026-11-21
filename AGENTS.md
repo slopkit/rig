@@ -155,6 +155,10 @@ Backends are a **first-class seam**. The **runtime** project never assumes one V
 
 **When the runtime HTTP/API/attach contract changes, bump the shared release version (root `VERSION`).** A default-branch push that changes code does this automatically (see [CI build triggers](#ci-build-triggers)): `set-version` runs `scripts/bump-version.ts patch`, `commit-version` pushes `chore(release): <version> [skip ci]`, and the pipeline publishes the runtime binaries to the generic package `rig-runtime/<version>`. That is how already-running background processes get replaced. Do not reintroduce capability negotiation.
 
+## Rust compilation cache (mr boxington)
+
+CI compiles `rig-cli` and `runtime-rs` through [mr boxington](https://mr-boxington.jdx.dev/) (`mbx`), a compiler-level cache for Cargo. Outputs travel through the self-hosted cache server on omega (`https://mbx-cache.techtailors.net`, `nix-configs` `kubenix/services/mbx-cache.nix`; filesystem blobs on a PVC, metadata in PostgreSQL, no backup) in namespace `slopkit/rig`. Merge requests get the masked `RIG_MBX_TOKEN` (read-only), protected branches also get `RIG_MBX_WRITE_TOKEN`, so only they publish. `scripts/install-mbx.sh` pins the client (static musl — a glibc binary cannot start on NixOS); `scripts/build-*-musl.sh` use `mbx build` when it is on `PATH` and plain `cargo build` otherwise, with `MBX_SHARE_OUT_DIR=0` so the shipped bytes do not depend on the cache location. Design: [`docs/superpowers/specs/2026-11-20-rust-compilation-cache-design.md`](./docs/superpowers/specs/2026-11-20-rust-compilation-cache-design.md).
+
 ## CI build triggers
 
 Build, publish, and deploy jobs run only when one of the paths in the `.rig-code-paths` anchor
@@ -171,9 +175,10 @@ exports that as the image tag (`GIT_COMMIT`, which the Push component appends to
 `deploy-image.env` carries `RIG_DEPLOY_SKIPPED` so `wait` skips its rollout check. Docs, CLI,
 layer and release-only commits therefore deploy nothing and restart no session — automatically.
 That only works because the runtime build is reproducible: `scripts/build-runtime-musl.sh`
-remaps the checkout/cargo/target paths, CI gzips with `-n`, `runtime-reproducible` builds twice
-and compares, and the release version comes from `RIG_RELEASE_VERSION` at runtime instead of
-being compiled in.
+remaps the checkout/cargo/target paths, CI gzips with `-n`, and the release version comes from
+`RIG_RELEASE_VERSION` at runtime instead of being compiled in. Nothing in CI rebuilds and compares
+the artifact, so a change that breaks byte identity (a new embedded path, a non-deterministic
+build) reaches the deploy gate as a changed tag and rolls the runtime out.
 
 The `test` job lints before it tests. A first loop runs `cargo clippy --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` for `rig-cli/Cargo.toml` and `runtime-rs/Cargo.toml`. A second
@@ -474,6 +479,7 @@ Fetching layers from a **named registry** is required from day one (not deferred
 | [`docs/superpowers/specs/2026-10-27-runtime-web-ui-ux-fixes-design.md`](./docs/superpowers/specs/2026-10-27-runtime-web-ui-ux-fixes-design.md) | Runtime web UI fixes (session list, start form, chat) |
 | [`docs/superpowers/specs/2026-10-31-editor-acp-proxy-design.md`](./docs/superpowers/specs/2026-10-31-editor-acp-proxy-design.md) | Editor ACP proxy (`rig acp`), guest path identity, uploads, remote sync |
 | [`docs/superpowers/specs/2026-11-15-runtime-restart-without-losing-work-design.md`](./docs/superpowers/specs/2026-11-15-runtime-restart-without-losing-work-design.md) | Restarts that drain turns, resume ACP conversations, and deploy only real image changes |
+| [`docs/superpowers/specs/2026-11-20-rust-compilation-cache-design.md`](./docs/superpowers/specs/2026-11-20-rust-compilation-cache-design.md) | `mbx` compilation cache on the `mbx-cache` server |
 | `docs/superpowers/roadmap.md` | Deferred / unlocked features |
 | `docs/superpowers/research/` | Protocol, suspend, MicroVM notes |
 

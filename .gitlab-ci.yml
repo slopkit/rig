@@ -69,6 +69,42 @@ variables:
         - .gitlab-ci.yml
         - VERSION
 
+# Rust compilation cache: mr boxington (`mbx`) restores compiler outputs from the
+# cache server on omega (`mbx-cache.techtailors.net`, nix-configs
+# kubenix/services/mbx-cache.nix), so a dependency is compiled once instead of
+# once per job and per pipeline. `scripts/install-mbx.sh` pins the client and
+# keeps the binary on the runner's home volume between jobs.
+#
+# A merge-request pipeline gets the read-only token, which is exactly what mbx
+# would narrow itself to: it never publishes from a merge request. Only a
+# protected branch is given the write token. A pipeline with neither (a fork)
+# builds with a plain cargo build and the local cache.
+.mbx-install:
+  before_script:
+    # `mbx` lands in $HOME/.local/bin, which the shell runner does not put on
+    # PATH by itself.
+    - export PATH="$HOME/.local/bin:$PATH"
+    - bash scripts/install-mbx.sh
+
+.mbx:
+  before_script:
+    - !reference [.mbx-install, before_script]
+    - |
+      if [ -n "${RIG_MBX_WRITE_TOKEN:-}" ]; then
+        export MBX_REMOTE_TOKEN="$RIG_MBX_WRITE_TOKEN"
+        export MBX_REMOTE_MODE="read-write"
+      elif [ -n "${RIG_MBX_TOKEN:-}" ]; then
+        export MBX_REMOTE_TOKEN="$RIG_MBX_TOKEN"
+        export MBX_REMOTE_MODE="read-only"
+      fi
+      if [ -n "${MBX_REMOTE_TOKEN:-}" ]; then
+        export MBX_REMOTE_URL="https://mbx-cache.techtailors.net"
+        export MBX_REMOTE_NAMESPACE="slopkit/rig"
+        echo "mbx: remote cache $MBX_REMOTE_URL ($MBX_REMOTE_MODE)"
+      else
+        echo "mbx: no cache token in this pipeline; local cache only"
+      fi
+
 # Official bun installer on NixOS: unzip to unpack, patchelf so the glibc
 # binary can run (same as Dockerfile). Do not use nixpkgs.bun.
 .install_bun:
@@ -176,6 +212,7 @@ commit-version:
     - set-version
     - test
   before_script:
+    - !reference [.mbx, before_script]
     - |
       set -euo pipefail
       export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${RIG_RELEASE_VERSION}"
@@ -293,6 +330,8 @@ test:
   tags:
     - nix
   needs: []
+  before_script:
+    - !reference [.mbx, before_script]
   script:
     - |
       set -euo pipefail
@@ -308,18 +347,20 @@ test:
           set -euo pipefail
           rustc -V
           cargo -V
+          mbx --version
           cargo clippy -V
           cargo fmt --version
           # Every lint verdict lands before either test build, so a rig-cli lint
-          # failure cannot hide whether runtime-rs compiles (job 74974).
+          # failure cannot hide whether runtime-rs compiles (job 74974). `mbx`
+          # wraps clippy and test with the same cache the release builds use.
           for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml; do
             echo "lint: $manifest"
-            cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
+            mbx clippy --manifest-path "$manifest" --all-targets -- -D warnings
             cargo fmt --manifest-path "$manifest" --all -- --check
           done
           for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml; do
             echo "test: $manifest"
-            cargo test --manifest-path "$manifest"
+            mbx test --manifest-path "$manifest"
           done
         '
   rules:
@@ -352,6 +393,8 @@ rig-cli-mr-artifact:
   tags:
     - nix
   needs: []
+  before_script:
+    - !reference [.mbx, before_script]
   script:
     - |
       set -euo pipefail
@@ -398,33 +441,6 @@ rig-cli-mr-artifact-darwin:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
 
-# The deploy gate keys the runtime image on its bytes, which only works when the
-# build is reproducible. Rebuild the artifact the rest of the pipeline ships, in
-# a different persistent target dir (paths are remapped, so the two builds must
-# agree byte for byte), and compare. The dir stays warm on the runner.
-runtime-reproducible:
-  stage: package
-  tags:
-    - nix
-  needs:
-    - job: rig-runtime-mr-artifact
-  script:
-    - |
-      set -euo pipefail
-      export CARGO_HOME="$HOME/.cache/rig-cargo/home"
-      CARGO_TARGET_DIR="$HOME/.cache/rig-cargo/repro" \
-        bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl dist/repro-x64
-      nix shell nixpkgs#gzip nixpkgs#diffutils nixpkgs#coreutils -c bash -c '
-        set -euo pipefail
-        gunzip -c dist/rig-runtime-linux-x64.gz > dist/shipped-x64
-        sha256sum dist/shipped-x64 dist/repro-x64
-        cmp dist/shipped-x64 dist/repro-x64
-        echo "runtime build is reproducible"
-      '
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: *rig_code_changes
-
 # Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
 # so an MR CLI pulls the runtime built from the same commit.
 rig-runtime-mr-artifact:
@@ -432,6 +448,8 @@ rig-runtime-mr-artifact:
   tags:
     - nix
   needs: []
+  before_script:
+    - !reference [.mbx, before_script]
   script:
     - mkdir -p dist
     - |

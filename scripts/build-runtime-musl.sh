@@ -40,11 +40,26 @@ mkdir -p "$(dirname "$out")"
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cache/rig-cargo/home}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rig-cargo/$target}"
 
+# mr boxington (`mbx`) restores compiler outputs keyed by their inputs, so a
+# dependency compiled by one job is not compiled again by the next. CI points it
+# at the shared S3 bucket (scripts/install-mbx.sh, .gitlab-ci.yml); without mbx
+# on PATH the build is a plain cargo build.
+#
+# `share_out_dir` stays off: mbx would otherwise hand rustc an OUT_DIR under its
+# cache directory, and a crate that embeds that path would make the shipped
+# bytes depend on the cache location. The RUSTFLAGS remap below already covers
+# Cargo's own OUT_DIR, which is what the deploy gate's byte identity relies on.
+export MBX_SHARE_OUT_DIR=0
+cargo_build="cargo build"
+if command -v mbx >/dev/null 2>&1; then
+  cargo_build="mbx build"
+fi
+echo "compilation cache: $cargo_build"
+
 # Reproducible output: rustc embeds the checkout and cache paths it compiled
 # from (panic locations, `Location` strings in dependencies), so the same source
 # on a different runner or cache dir would produce different bytes. The deploy
-# gate keys the runtime image on those bytes (`scripts/deploy-gate.sh`), and CI
-# checks two clean builds are identical (`runtime-reproducible`).
+# gate keys the runtime image on those bytes (`scripts/deploy-gate.sh`).
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$CARGO_TARGET_DIR=/target"
 
 exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
@@ -64,6 +79,6 @@ in [
   set -euo pipefail
   export $cc_env=$cc
   export $linker_env=$cc
-  cargo build --manifest-path '$root/runtime-rs/Cargo.toml' --release -p rig-runtime --target '$target'
+  $cargo_build --manifest-path '$root/runtime-rs/Cargo.toml' --release -p rig-runtime --target '$target'
   install -m 0755 '$CARGO_TARGET_DIR/$target/release/rig-runtime' '$out'
 "
