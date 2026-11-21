@@ -795,6 +795,22 @@ mod tests {
         tmp.write("files/a.txt", "a\n");
 
         let first = archive_layer_flake(tmp.path(), "demo").unwrap();
+
+        // Tar records whole seconds and `copy_dir_all` stamps the staged copy
+        // with the wall clock, so two archives taken inside one second are
+        // byte-identical even with `--mtime=@0` gone — the assertion below would
+        // pass for the wrong reason. Cross the next second boundary so the
+        // second archive is stamped later than the first, and matching bytes can
+        // only come from the flag.
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        std::thread::sleep(
+            std::time::Duration::from_secs(1)
+                - std::time::Duration::from_nanos(since_epoch.subsec_nanos().into())
+                + std::time::Duration::from_millis(50),
+        );
+
         let second = archive_layer_flake(tmp.path(), "demo").unwrap();
 
         // A republish of an unchanged tree must not move the cache bytes.
