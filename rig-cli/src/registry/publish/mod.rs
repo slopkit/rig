@@ -818,6 +818,7 @@ pub fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeAr
     result
 }
 
+#[derive(Debug)]
 struct ResolvedLayerSource {
     dir: PathBuf,
     ephemeral: bool,
@@ -2810,5 +2811,287 @@ mod tests {
             "got: {}",
             err.message
         );
+    }
+
+    fn catalog_layer(name: &str, dir: &str) -> LayerMeta {
+        LayerMeta {
+            name: name.to_string(),
+            dir: dir.to_string(),
+            ..LayerMeta::default()
+        }
+    }
+
+    fn write_lock_node(root: &Path, name: &str, locked: serde_json::Value) {
+        let lock = serde_json::json!({ "nodes": { name: { "locked": locked } } });
+        std::fs::write(root.join("flake.lock"), lock.to_string()).unwrap();
+    }
+
+    #[test]
+    fn resolve_layer_source_prefers_the_eval_exported_dir() {
+        let tmp = ImportTemp::new("resolve-exported");
+        tmp.write("layers/demo/flake.nix", "{ }\n");
+        tmp.write("elsewhere/demo/flake.nix", "{ }\n");
+
+        // The catalog's `dir` is where the composed layer came from.
+        let resolved = resolve_layer_source(
+            tmp.path(),
+            &catalog_layer("demo", tmp.path().join("elsewhere/demo").to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("elsewhere/demo"));
+        assert!(!resolved.ephemeral);
+
+        // A stale export falls back to the workspace checkout.
+        let resolved = resolve_layer_source(
+            tmp.path(),
+            &catalog_layer("demo", tmp.path().join("gone/demo").to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("layers/demo"));
+        assert!(!resolved.ephemeral);
+    }
+
+    #[test]
+    fn resolve_layer_source_prefers_the_workspace_copy_over_the_locked_input() {
+        let tmp = ImportTemp::new("resolve-workspace");
+        tmp.write("layers/demo/flake.nix", "{ }\n");
+        tmp.write("vendor/demo/flake.nix", "{ }\n");
+        write_lock_node(
+            tmp.path(),
+            "demo",
+            serde_json::json!({
+                "type": "path",
+                "path": tmp.path().join("vendor/demo").to_str().unwrap(),
+            }),
+        );
+
+        let resolved = resolve_layer_source(tmp.path(), &catalog_layer("demo", "")).unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("layers/demo"));
+        assert!(!resolved.ephemeral);
+    }
+
+    #[test]
+    fn resolve_layer_source_falls_back_to_the_locked_input() {
+        let tmp = ImportTemp::new("resolve-locked");
+        tmp.write("vendor/demo/flake.nix", "{ }\n");
+        write_lock_node(
+            tmp.path(),
+            "demo",
+            serde_json::json!({
+                "type": "path",
+                "path": tmp.path().join("vendor/demo").to_str().unwrap(),
+            }),
+        );
+
+        let resolved = resolve_layer_source(tmp.path(), &catalog_layer("demo", "")).unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("vendor/demo"));
+        assert!(!resolved.ephemeral);
+    }
+
+    #[test]
+    fn resolve_layer_source_synthesizes_a_flake_for_a_skill_only_layer() {
+        let tmp = ImportTemp::new("resolve-synth");
+
+        let resolved = resolve_layer_source(tmp.path(), &catalog_layer("skills-only", "")).unwrap();
+
+        assert!(resolved.ephemeral);
+        assert!(resolved.dir.join("flake.nix").is_file());
+        assert!(resolved.dir.join("default.nix").is_file());
+        let spec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(resolved.dir.join("spec.json")).unwrap())
+                .unwrap();
+        assert_eq!(spec["skills"], serde_json::json!([]));
+        assert_eq!(spec["files"], serde_json::json!({}));
+
+        // The synthesized tree is publish staging: it does not outlive the run.
+        remove_publish_staging(&resolved.dir);
+        assert!(!resolved.dir.exists());
+    }
+
+    #[test]
+    fn a_layer_with_packages_and_no_source_is_not_synthesized() {
+        let tmp = ImportTemp::new("resolve-blocked");
+        let layer = LayerMeta {
+            name: "git".into(),
+            packages: vec!["git".into()],
+            ..LayerMeta::default()
+        };
+
+        let err = resolve_layer_source(tmp.path(), &layer).unwrap_err();
+
+        assert_eq!(
+            err.message,
+            "layer 'git' source directory is missing; cannot publish a flake archive"
+        );
+    }
+
+    /// A fake S3 endpoint: `HEAD` answers 200 for a key the test seeded and 404
+    /// otherwise, `PUT` records the key and answers 200. Real `S3Client` code
+    /// drives it, so the sync's upload/skip decision is observed, not restated.
+    struct FakeS3 {
+        endpoint: String,
+        puts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl FakeS3 {
+        fn start(existing: &[&str]) -> Self {
+            use std::io::Write;
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let present: std::collections::HashSet<String> =
+                existing.iter().map(|key| key.to_string()).collect();
+            let puts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = std::sync::Arc::clone(&puts);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let Some((method, path)) = read_request(&mut stream) else {
+                        continue;
+                    };
+                    let response = match method.as_str() {
+                        "HEAD" if present.contains(&path) => "200 OK",
+                        "HEAD" => "404 Not Found",
+                        "PUT" => {
+                            recorded.lock().unwrap().push(path);
+                            "200 OK"
+                        }
+                        _ => "405 Method Not Allowed",
+                    };
+                    let _ = stream.write_all(
+                        format!(
+                            "HTTP/1.1 {response}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    );
+                }
+            });
+            Self { endpoint, puts }
+        }
+
+        fn client(&self) -> S3Client {
+            S3Client::for_repo(
+                "s3://bucket",
+                S3Credentials {
+                    endpoint: Some(self.endpoint.clone()),
+                    ..S3Credentials::default()
+                },
+            )
+            .unwrap()
+        }
+
+        fn puts(&self) -> Vec<String> {
+            self.puts.lock().unwrap().clone()
+        }
+    }
+
+    /// Read one request off `stream` and drain its body; the sync answers on
+    /// `connection: close`, so each request gets its own socket.
+    fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
+        use std::io::Read;
+
+        let mut buf = Vec::new();
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let mut chunk = [0u8; 4096];
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut lines = head.split("\r\n");
+        let mut request = lines.next()?.split(' ');
+        let method = request.next()?.to_string();
+        let path = request.next()?.to_string();
+        let body_len = lines
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut have = buf.len() - header_end;
+        while have < body_len {
+            let mut chunk = [0u8; 4096];
+            let read = stream.read(&mut chunk).ok()?;
+            if read == 0 {
+                break;
+            }
+            have += read;
+        }
+        Some((method, path))
+    }
+
+    #[test]
+    fn cache_sync_rewrites_metadata_and_skips_a_nar_already_uploaded() {
+        let dir = std::env::temp_dir().join(format!("rig-cache-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nar")).unwrap();
+        std::fs::write(dir.join("nix-cache-info"), "StoreDir: /nix/store\n").unwrap();
+        std::fs::write(dir.join("abc.narinfo"), "StorePath: /nix/store/abc-x\n").unwrap();
+        std::fs::write(dir.join("nar/abc.nar.xz"), b"nar bytes").unwrap();
+
+        // The remote already holds every object. A narinfo that points at a
+        // missing NAR is the break a skip would preserve, so the two metadata
+        // files are rewritten and only the content-addressed NAR is skipped.
+        let remote = FakeS3::start(&[
+            "/bucket/cache/nix-cache-info",
+            "/bucket/cache/abc.narinfo",
+            "/bucket/cache/nar/abc.nar.xz",
+        ]);
+        let counts = sync_binary_cache_to_s3(&remote.client(), "s3://bucket", &dir).unwrap();
+        assert_eq!(counts, (2, 1));
+        assert_eq!(
+            remote.puts(),
+            vec![
+                "/bucket/cache/abc.narinfo".to_string(),
+                "/bucket/cache/nix-cache-info".to_string(),
+            ]
+        );
+
+        // An empty remote takes the whole cache, once.
+        let empty = FakeS3::start(&[]);
+        let counts = sync_binary_cache_to_s3(&empty.client(), "s3://bucket", &dir).unwrap();
+        assert_eq!(counts, (3, 0));
+        assert_eq!(
+            empty.puts(),
+            vec![
+                "/bucket/cache/abc.narinfo".to_string(),
+                "/bucket/cache/nar/abc.nar.xz".to_string(),
+                "/bucket/cache/nix-cache-info".to_string(),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_layer_flake_is_stable_for_the_same_tree() {
+        if resolve_nix().is_err() {
+            eprintln!("skipping archive_layer_flake_is_stable_for_the_same_tree: no nix on PATH");
+            return;
+        }
+        let tmp = ImportTemp::new("archive");
+        tmp.write(
+            "flake.nix",
+            "{ outputs = { self, ... }: { layer = import ./default.nix; }; }\n",
+        );
+        tmp.write(
+            "default.nix",
+            "{ lib, layers, ... }: { description = \"demo\"; }\n",
+        );
+        tmp.write("files/b.txt", "b\n");
+        tmp.write("files/a.txt", "a\n");
+
+        let first = archive_layer_flake(tmp.path(), "demo").unwrap();
+        let second = archive_layer_flake(tmp.path(), "demo").unwrap();
+
+        // A republish of an unchanged tree must not move the cache bytes.
+        assert_eq!(first.nar_hash, second.nar_hash);
+        assert_eq!(first.bytes, second.bytes);
+        assert_eq!(first.file_name, "flake.tar.gz");
+        assert!(first.nar_hash.starts_with("sha256-"));
     }
 }
