@@ -3,160 +3,124 @@ mr_iid: 102
 ---
 # A publish module per reason to change
 
-Status: draft (`kit::spec`). Scope: `rig-cli/src/registry/publish.rs` only. Split
-the file along the section boundaries it already carries, so a change to how a
-layer's source tree is obtained stops sharing a file with a change to how a card
-is shaped. No new crate, no behavior change, no rename of anything a CLI user or
-a card consumer sees.
+## Problem Statement
 
-## Problem
+[`rig-cli/src/registry/publish.rs`](../../../rig-cli/src/registry/publish.rs) is
+2814 lines, 733 of them tests, and it carries four unrelated reasons to change
+behind `// ---` banners: publish argument and tag parsing, repo catalog and card
+writing, binary-cache sizes and upload, and layer-flake archiving. It changed 30
+times in three months, so every publish review opens the whole file — a tag-rule
+change arrives in the same diff as the section that shells out to `tar` and
+`nix`.
 
-`rig-cli/src/registry/publish.rs` is 2787 lines, 733 of them tests, and it is
-one of the five hottest files in the tree: 30 commits in the last three months.
-It holds four unrelated reasons to change, already marked off with `// ---`
-banners:
+The layer-source section is where that costs most. Choosing a layer's source (a
+sibling workspace directory, a locked flake input, or a synthesized skill-only
+flake), validating it, and archiving it deterministically for the cache are
+about 540 lines with no direct test. They are proved only through `push_layer`'s
+three rejection cases, so someone changing the archive cannot see what it
+promises, and a regression in its determinism or staging cleanup surfaces as a
+republish that churns the cache instead of as a failing test. The cache-sync
+block has the metadata-overwrite rule tested and the upload path untested.
 
-| Lines | Concern | Fed by |
-|---|---|---|
-| 57–178 | publish line, argument parsing, tag normalization | `cli/commands/publish.rs` |
-| 179–363 | repo catalog, remote cards, card objects, repo home | `publish_image`, `rig card` |
-| 364–580 | narinfo sizes, pull units, local binary cache → S3 | `publish_layer_image` |
-| 581–1122 | layer flake archive: find, prefetch, synthesize, validate, hash | `push_layer`, `publish_layer_image` |
-| 1123–1210 | filesystem `rig.toml` registry push | `cli/commands/publish.rs` |
-| 1211–1857 | publish orchestration (`publish_image_with_client` alone is 275 lines) | `cli/commands/publish.rs` |
-| 1858–2054 | `rig repo remove` | `cli/commands/repo.rs` |
-| 2055–2787 | one `mod tests` pot for all of the above | — |
+The banners are the only signal that line ~900 and line ~1700 are different
+programs, which is how duplicate helpers take root here: `avatar_file` exists
+both in this file and in `card_build.rs` today.
 
-Publishing has five exports — `parse_publish_args`, `format_publish_line`,
-`publish_image`, `publish_all`, `push_layer`, with their option/result types —
-and `repo remove` has six (`load_catalog`, `remove_repo_artifact`,
-`resolve_repo_remove_target`, `s3_client_for_repo`, `S3CatalogFetch`,
-`DEFAULT_REPOSITORY`). That is the whole outward surface. Everything inside the two
-largest blocks is module-private: no file outside `publish.rs` names
-`archive_layer_flake`, `check_layer_imports`, `layer_eval_argv`,
-`hash_path_argv`, `validate_layer_flake`, `resolve_layer_source`,
-`materialize_layer_source`, `prefetch_locked_layer_input`, `unique_staging`,
-`remove_publish_staging`, `sync_binary_cache_to_s3`, `walk_local_closure`,
-`card_pull_sizes` or `assign_incremental`. The seam exists; it is just not a file
-boundary.
+## Solution
 
-**Why the current shape blocks change.**
+`registry/publish` becomes a directory where each reason to change has a file:
+the command-facing surface plus orchestration, the layer source and its archive,
+the binary-cache sync, card/catalog writing, and `repo remove`. Nothing moves
+address — code outside imports exactly the names it imports today. The
+layer-source block and the cache upload gain direct tests for the decisions they
+make, so a later change has evidence that names the block instead of a rejection
+case three layers up.
 
-- The two largest blocks are the two with no direct tests.
-  `archive_layer_flake` (731), `materialize_layer_source` (931),
-  `prefetch_locked_layer_input` (846), `resolve_layer_source` (1095) and
-  `sync_binary_cache_to_s3` (520) are 540 lines of filesystem, `tar`, `nix` and
-  S3 behavior proved only through `push_layer`'s three rejection cases. A reader
-  who changes one cannot ask "what does this block promise" — there is no block.
-- A tagging change and a nix-fetch change land in the same file, so every
-  publish review opens 2787 lines. Reviewers page past the nix prefetch to find
-  the card change and vice versa; the recent history is exactly this
-  (tag-authority work, card ref shape, `--all` selection) interleaved.
-- `publish.rs` is where a copied helper hides. `avatar_file` lived here as well
-  as in `card_build.rs` until [!101](https://gitlab.techtailors.net/slopkit/rig/-/merge_requests/101),
-  and the section banners are the only signal that line 900 and line 1700 are
-  different programs.
+## Delivery shape
 
-## Target structure
+- Size: tiny
+- Shape: single-task
+- Rationale: one mechanical split with no behavior change, one crate, one
+  reviewable change; the sequencing lives in the task's commits, not in extra
+  MRs.
 
-Three modules in `rig-cli/src/registry/publish/`, plus the one that stays:
+## User Stories
 
-| Module | Holds | Public surface |
-|---|---|---|
-| `publish.rs` (unchanged address) | `parse_publish_args`, `format_publish_line`, tag normalization, `publish_image`, `publish_all`, `BulkPublishSelection`, repo remove | what `cli/commands/publish.rs` and `cli/commands/repo.rs` already import |
-| `publish/layer_source.rs` | current 581–1122: `LayerFlakeArchive`, `archive_layer_flake`, `validate_layer_flake`, `check_layer_imports`, `safe_layer_rel`, `layer_eval_argv`, `hash_path_argv`, `resolve_layer_source`, `existing_layer_source`, `prefetch_locked_layer_input`, `materialize_layer_source`, `assert_reconstructable`, `unique_staging`, `remove_publish_staging` | `archive_layer_flake`, `resolve_layer_source`, `validate_layer_flake`, `check_layer_imports` — the four the orchestrator calls |
-| `publish/cache_sync.rs` | current 364–580: narinfo walk, `assign_incremental`, `CardPullUnit`/`CardPullSizes`, `sync_binary_cache_to_s3`, `cache_content_type`, `cache_file_overwrites` | whatever `publish_layer_image` and the card sizes need |
+1. As a maintainer changing how a layer's source is chosen or archived, I want
+   that code in its own file with its tests beside it, so I can read what it
+   promises before I change it.
+2. As a reviewer of a publish change, I want the diff to open only the concern
+   that changed, so a tag rule does not arrive wrapped in a nix fetch and an S3
+   upload.
+3. As the person fixing a cache or archive bug, I want a test that fails when
+   that block's behavior changes, so `push_layer`'s rejection cases are not the
+   only evidence.
+4. As someone adding a publish helper, I want one obvious home per concern, so I
+   do not copy a helper that already lives in another section.
 
-The address of every exported name stays `crate::registry::publish::*`, so this
-is a `mod` split with `pub use` in the parent, not a rename.
+## Implementation Decisions
 
-Card writing (179–363) stays where it is until a second caller wants it: it is
-one concern today and moving it would be taste, not structure. Repo removal
-(1858–2054) also stays.
+- **Directory module, same import address.** `publish` keeps what the CLI calls:
+  publish argument and tag parsing/formatting, `publish_image` / `publish_all` /
+  bulk selection, card and repo-catalog writing, and `repo remove`. Two child
+  modules take the two blocks that are today banners: layer source (find a
+  workspace directory or locked input, synthesize a skill-only flake, validate
+  it, archive it, own the publish staging) and cache sync (closure walk,
+  incremental sizes, upload with the overwrite rule).
+- **No behavior change.** Error text stays byte-identical (the tests assert
+  exact strings), and tag normalization, card fields, CLI flags and the archive's
+  determinism are unchanged: system `tar` with sorted names and zeroed
+  mtime/owner, then store-path hashing.
+- **Surface stays the same, not larger.** The parent re-exports what outside code
+  already imports. Names used only inside a child stop being reachable through
+  the parent, so the split does not widen the module's public surface as a side
+  effect.
+- **One staging owner.** The staging helpers used by both the archive and the
+  synthesized source move with the archive; `push_layer` imports them from there
+  rather than keeping a copy.
+- **Tests travel with their block.** The single test module becomes one per
+  module. Test fixtures are built where they are needed, not exported across the
+  crate.
 
-## Migration order
+## Testing Decisions
 
-Each step is its own `kit::refactor` MR, green on its own.
+- Tests stay unit tests in the same crate, beside the code they describe. No new
+  integration harness.
+- The three decisions this split must protect: which source a layer resolves to
+  (workspace dir, locked input, synthesized flake), the archive being stable for
+  the same tree (same hash twice, staging removed either way), and the upload
+  rule (`.narinfo` and `nix-cache-info` rewritten, an existing NAR skipped).
+  These characterize today's behavior, not intent.
+- Prefer the seam the code already has: module functions, temp directories, and
+  the S3 client and catalog fetch passed in today. If the upload path cannot be
+  observed without a new trait, that is a question for the task, not a new
+  abstraction in this spec.
+- The existing 27 tests keep passing; only their module paths change, and
+  `push_layer`'s rejection cases stay exactly as they are.
 
-1. **Give the file a directory.** `mkdir rig-cli/src/registry/publish/`, move
-   `publish.rs` to `publish/mod.rs`, run the checks. Nothing else. This lands the
-   conflict-prone step alone so active publish work rebases once.
-2. **Characterize the untested half.** Add tests for `resolve_layer_source`'s
-   three outcomes (workspace copy, locked input, synthesized skill-only flake),
-   for `archive_layer_flake`'s determinism (same tree → same `narHash`, staging
-   removed), and for `sync_binary_cache_to_s3`'s overwrite rule. Assertion of
-   current behavior, not of intent.
-3. **Extract `layer_source.rs`.** Move the block with its tests; keep every
-   exported name reachable through `publish::`; update the two callers in
-   `publish/mod.rs` in the same commit.
-4. **Extract `cache_sync.rs`.** Same shape, smaller block.
-5. **Split the test module** to follow the code, so each module's tests sit
-   beside it.
+## Out of Scope
 
-## Risks
+- Behavior, message, tag-rule, card-field or flag changes.
+- Rewriting the content of the blocks: orchestration, card writing and
+  `repo remove` are not restructured, and `repo remove` does not get its own
+  module until a second caller wants one.
+- Any new crate, package, dependency, or test-only trait layer.
+- Deduplicating the `avatar_file` copies; [!101](https://gitlab.techtailors.net/slopkit/rig/-/merge_requests/101)
+  owns the tidy in this area.
+- `runtime-rs`, `rig-core` and the registry client.
+- Changing how a layer's source is decided or when a synthesized flake is
+  allowed.
 
-- **Error text is a contract here.** `push_layer_rejects_unknown_http_and_non_flake_sources`
-  asserts exact strings, and so do the "layer '…' source directory is missing"
-  paths. The split must not reword any of them; a step that has to touch one is
-  out of scope.
-- **Staging is shared state.** `unique_staging` / `remove_publish_staging` are
-  used by both the archive and the synthesized layer source, and by `push_layer`.
-  They move to `layer_source.rs`; anything else that needs them imports from
-  there rather than copying.
-- **Determinism must survive the move.** `archive_layer_flake` runs system `tar`
-  with `--sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner` and then
-  `nix hash path`; `scripts/deploy-gate.sh` does not look at flake archives, but
-  a republished layer whose bytes move would still churn the cache. Step 2's
-  determinism test is the guard.
-- **Rebase cost.** `publish.rs` changed 30 times in three months. Step 1 is
-  separate exactly so the move collides once, with an empty diff.
-- **`pub use` can hide a cycle.** `layer_source.rs` needs `RigError`,
-  `resolve_nix`, `command::run` and `prefetch::*`; if it starts needing
-  `publish/mod.rs` internals, the boundary is wrong and the step should stop
-  there rather than grow a shared `util` module.
+## Further Notes
 
-## Non-goals
-
-- No behavior change, no new flag, no card field, no rewrite of
-  `publish_image_with_client`'s 275 lines.
-- No new crate or package. Every module here builds with the same dependencies
-  and ships in the same binary.
-- No change to `layer_source`'s decisions: what counts as a layer's source, and
-  when a synthesized flake is allowed, are already documented and stay.
-- No touching `runtime-rs` or the registry client in `rig_core`.
-
-## Acceptance criteria
-
-- `registry/publish.rs` is gone in favor of `registry/publish/mod.rs` plus at
-  most two child modules. Measured in code lines (the file's 733 test lines
-  excluded, 2054 today), the two extractions leave `publish/mod.rs` at about
-  1295 lines — down from 2054, with the untested 540-line block in a file that
-  can be read in one sitting.
-- The set of names reachable as `crate::registry::publish::*` is unchanged, in a
-  `git grep` inventory taken before and after.
-- `resolve_layer_source`, `archive_layer_flake` and `sync_binary_cache_to_s3`
-  each have direct tests that fail if their behavior changes.
-- No error message, card field, tag rule or CLI flag differs.
-
-## Proof
-
-In the project's own shell (`devenv --secretspec-provider dotenv shell --
-<command>`; plain `devenv shell` stops first because the root secretspec profile
-has no provider configured), per step:
-
-- `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings`
-  clean for `rig-cli`.
-- `cargo test --manifest-path rig-cli/Cargo.toml` green, including the
-  integration binaries under `rig-cli/tests/` that drive `rig publish` against a
-  stub repo.
-- The name inventory in Acceptance criteria compared before and after, and
-  `git grep` for each moved `fn` showing only the new module and its callers.
-- For step 2: the new tests red on the parent commit when the behavior they
-  describe is inverted, so they are characterization and not decoration.
-
-## Prior art in this repo
-
-The same shape has landed twice: `runtime-rs/crates/rig-runtime/src/web.rs` was
-split into `web/mod.rs` + `page_*` + `script_*` + `shell.rs` (commit `7c0d081`),
-and the shared chrome became `rig_core::core::html`. The lesson from both: move
-with the addresses unchanged, one block per MR, tests beside the code.
+- Prior art in this repository: the runtime web module was split into a directory
+  with page/script modules, and shared chrome moved to `rig_core`. The lesson
+  both times: move with addresses unchanged, one block per change, tests beside
+  the code.
+- Rejected: one MR per extraction step (directory move, then characterization
+  tests, then each block). That only helps while another publish change is open,
+  and step 1's value is a rebase nobody is waiting on; a single task with ordered
+  commits gives the same readable sequence for one agent round trip. If you want
+  the stepped shape, say so before the task starts.
+- The direct tidy of this file is !101 and lands separately. This split does not
+  depend on it beyond the duplicate avatar helper.
