@@ -235,9 +235,9 @@ pub fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeAr
 }
 
 #[derive(Debug)]
-pub(super) struct ResolvedLayerSource {
-    pub(super) dir: PathBuf,
-    pub(super) ephemeral: bool,
+struct ResolvedLayerSource {
+    dir: PathBuf,
+    ephemeral: bool,
 }
 
 fn existing_layer_source(root: &Path, layer: &LayerMeta) -> Option<PathBuf> {
@@ -353,7 +353,7 @@ fn locked_input_fetch_error(name: &str, url: &str, detail: &str) -> RigError {
     ))
 }
 
-pub(super) fn assert_reconstructable(layer: &LayerMeta) -> Result<(), RigError> {
+fn assert_reconstructable(layer: &LayerMeta) -> Result<(), RigError> {
     let blocked = !layer.packages.is_empty()
         || !layer.mcp.is_empty()
         || !layer.models.providers.is_empty()
@@ -536,10 +536,7 @@ in
 }
 
 /// Source tree for the published flake. Never skip the archive.
-pub(super) fn resolve_layer_source(
-    root: &Path,
-    layer: &LayerMeta,
-) -> Result<ResolvedLayerSource, RigError> {
+fn resolve_layer_source(root: &Path, layer: &LayerMeta) -> Result<ResolvedLayerSource, RigError> {
     if let Some(dir) = existing_layer_source(root, layer) {
         return Ok(ResolvedLayerSource {
             dir,
@@ -568,4 +565,242 @@ pub(super) fn archive_resolved_layer(
         remove_publish_staging(&source.dir);
     }
     result
+}
+#[cfg(test)]
+mod tests {
+    use super::super::tests::ImportTemp;
+    use super::*;
+    use rig_nix::bin::resolve_nix;
+    use rig_nix::command;
+    use rig_nix::eval::{LayerMeta, Trigger, TriggerProvider};
+
+    #[test]
+    fn layer_eval_argv_asks_for_the_layer_output() {
+        assert_eq!(
+            layer_eval_argv(Path::new("/nix/bin/nix"), Path::new("/w/layers/x")),
+            {
+                let mut expected = command::prefix(Path::new("/nix/bin/nix"));
+                expected.extend(
+                    [
+                        "eval",
+                        "--impure",
+                        "--raw",
+                        "--expr",
+                        "builtins.typeOf ((builtins.getFlake \"path:/w/layers/x\").layer)",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+                expected
+            }
+        );
+    }
+
+    #[test]
+    fn hash_path_argv_asks_for_nix_command_only() {
+        assert_eq!(
+            hash_path_argv(Path::new("/nix/bin/nix"), Path::new("/w/layers/x")),
+            {
+                let mut expected = command::local_prefix(Path::new("/nix/bin/nix"));
+                expected.extend(
+                    ["hash", "path", "/w/layers/x"]
+                        .into_iter()
+                        .map(String::from),
+                );
+                expected
+            }
+        );
+    }
+
+    #[test]
+    fn reconstructable_rejects_layers_with_triggers() {
+        let mut triggers = LayerMeta {
+            name: "webhook".into(),
+            ..LayerMeta::default()
+        };
+        triggers
+            .triggers
+            .insert("mention".into(), Trigger::default());
+        assert!(assert_reconstructable(&triggers).is_err());
+
+        let provider = LayerMeta {
+            name: "webhook".into(),
+            trigger_provider: Some(TriggerProvider::default()),
+            ..LayerMeta::default()
+        };
+        assert!(assert_reconstructable(&provider).is_err());
+
+        // A skill-only layer is still reconstructable.
+        let skills_only = LayerMeta {
+            name: "skills-only".into(),
+            ..LayerMeta::default()
+        };
+        assert!(assert_reconstructable(&skills_only).is_ok());
+    }
+
+    #[test]
+    fn transitive_dotdot_import_inside_root_is_accepted() {
+        let tmp = ImportTemp::new("inside");
+        tmp.write("flake.nix", "import ./sub/x.nix\n");
+        tmp.write("sub/x.nix", "import ../common.nix\n");
+        tmp.write("common.nix", "{ }\n");
+        assert!(check_layer_imports(tmp.path(), "inside").is_ok());
+    }
+
+    #[test]
+    fn dotdot_import_escaping_root_is_rejected() {
+        // `outside.nix` sits next to (not inside) the layer root.
+        let parent = ImportTemp::new("outside");
+        parent.write("outside.nix", "{ }\n");
+        let root = parent.path().join("layer");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("flake.nix"), "import ./sub/x.nix\n").unwrap();
+        std::fs::write(root.join("sub/x.nix"), "import ../../outside.nix\n").unwrap();
+        let err = check_layer_imports(&root, "escape").unwrap_err();
+        assert!(
+            err.message.contains("imports a path outside the layer"),
+            "got: {}",
+            err.message
+        );
+    }
+
+    fn catalog_layer(name: &str, dir: &str) -> LayerMeta {
+        LayerMeta {
+            name: name.to_string(),
+            dir: dir.to_string(),
+            ..LayerMeta::default()
+        }
+    }
+
+    fn write_lock_node(root: &Path, name: &str, locked: serde_json::Value) {
+        let lock = serde_json::json!({ "nodes": { name: { "locked": locked } } });
+        std::fs::write(root.join("flake.lock"), lock.to_string()).unwrap();
+    }
+
+    #[test]
+    fn resolve_layer_source_prefers_the_eval_exported_dir() {
+        let tmp = ImportTemp::new("resolve-exported");
+        tmp.write("layers/demo/flake.nix", "{ }\n");
+        tmp.write("elsewhere/demo/flake.nix", "{ }\n");
+
+        // The catalog's `dir` is where the composed layer came from.
+        let resolved = resolve_layer_source(
+            tmp.path(),
+            &catalog_layer("demo", tmp.path().join("elsewhere/demo").to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("elsewhere/demo"));
+        assert!(!resolved.ephemeral);
+
+        // A stale export falls back to the workspace checkout.
+        let resolved = resolve_layer_source(
+            tmp.path(),
+            &catalog_layer("demo", tmp.path().join("gone/demo").to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("layers/demo"));
+        assert!(!resolved.ephemeral);
+    }
+
+    #[test]
+    fn resolve_layer_source_prefers_the_workspace_copy_over_the_locked_input() {
+        let tmp = ImportTemp::new("resolve-workspace");
+        tmp.write("layers/demo/flake.nix", "{ }\n");
+        tmp.write("vendor/demo/flake.nix", "{ }\n");
+        write_lock_node(
+            tmp.path(),
+            "demo",
+            serde_json::json!({
+                "type": "path",
+                "path": tmp.path().join("vendor/demo").to_str().unwrap(),
+            }),
+        );
+
+        let resolved = resolve_layer_source(tmp.path(), &catalog_layer("demo", "")).unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("layers/demo"));
+        assert!(!resolved.ephemeral);
+    }
+
+    #[test]
+    fn resolve_layer_source_falls_back_to_the_locked_input() {
+        let tmp = ImportTemp::new("resolve-locked");
+        tmp.write("vendor/demo/flake.nix", "{ }\n");
+        write_lock_node(
+            tmp.path(),
+            "demo",
+            serde_json::json!({
+                "type": "path",
+                "path": tmp.path().join("vendor/demo").to_str().unwrap(),
+            }),
+        );
+
+        let resolved = resolve_layer_source(tmp.path(), &catalog_layer("demo", "")).unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("vendor/demo"));
+        assert!(!resolved.ephemeral);
+    }
+
+    #[test]
+    fn resolve_layer_source_synthesizes_a_flake_for_a_skill_only_layer() {
+        let tmp = ImportTemp::new("resolve-synth");
+
+        let resolved = resolve_layer_source(tmp.path(), &catalog_layer("skills-only", "")).unwrap();
+
+        assert!(resolved.ephemeral);
+        assert!(resolved.dir.join("flake.nix").is_file());
+        assert!(resolved.dir.join("default.nix").is_file());
+        let spec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(resolved.dir.join("spec.json")).unwrap())
+                .unwrap();
+        assert_eq!(spec["skills"], serde_json::json!([]));
+        assert_eq!(spec["files"], serde_json::json!({}));
+
+        // The synthesized tree is publish staging: it does not outlive the run.
+        remove_publish_staging(&resolved.dir);
+        assert!(!resolved.dir.exists());
+    }
+
+    #[test]
+    fn a_layer_with_packages_and_no_source_is_not_synthesized() {
+        let tmp = ImportTemp::new("resolve-blocked");
+        let layer = LayerMeta {
+            name: "git".into(),
+            packages: vec!["git".into()],
+            ..LayerMeta::default()
+        };
+
+        let err = resolve_layer_source(tmp.path(), &layer).unwrap_err();
+
+        assert_eq!(
+            err.message,
+            "layer 'git' source directory is missing; cannot publish a flake archive"
+        );
+    }
+
+    #[test]
+    fn archive_layer_flake_is_stable_for_the_same_tree() {
+        if resolve_nix().is_err() {
+            eprintln!("skipping archive_layer_flake_is_stable_for_the_same_tree: no nix on PATH");
+            return;
+        }
+        let tmp = ImportTemp::new("archive");
+        tmp.write(
+            "flake.nix",
+            "{ outputs = { self, ... }: { layer = import ./default.nix; }; }\n",
+        );
+        tmp.write(
+            "default.nix",
+            "{ lib, layers, ... }: { description = \"demo\"; }\n",
+        );
+        tmp.write("files/b.txt", "b\n");
+        tmp.write("files/a.txt", "a\n");
+
+        let first = archive_layer_flake(tmp.path(), "demo").unwrap();
+        let second = archive_layer_flake(tmp.path(), "demo").unwrap();
+
+        // A republish of an unchanged tree must not move the cache bytes.
+        assert_eq!(first.nar_hash, second.nar_hash);
+        assert_eq!(first.bytes, second.bytes);
+        assert_eq!(first.file_name, "flake.tar.gz");
+        assert!(first.nar_hash.starts_with("sha256-"));
+    }
 }
