@@ -10,7 +10,7 @@ use std::path::Path;
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::root::require_kit_root;
-use crate::session::secrets;
+use rig_core::session::secrets;
 
 /// Run `rig secrets check`. Returns the process exit code.
 pub fn run(root: &Path, agent: &str, out: &Output) -> i32 {

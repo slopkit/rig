@@ -14,7 +14,6 @@ use regex::Regex;
 use serde_json::json;
 
 use crate::core::async_rt::block_on;
-use crate::core::avatar::svg_avatar;
 use crate::core::card::{
     ArtifactCard, CardFlake, CardSystemClosure, CardSystemLayer, CardVersion, RepoCatalog,
 };
@@ -26,6 +25,7 @@ use rig_nix::system::{host_nix_system, parse_nix_system, NixSystem};
 use crate::core::nix_system::try_closure_for_system;
 use crate::core::paths::normalize_lexical;
 use crate::core::time::now_rfc3339_millis;
+use crate::registry::avatar::avatar_file;
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
     upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
@@ -37,7 +37,7 @@ use crate::registry::pull::{
     write_flake_ref, FlakeRefRecord, KitConfig,
 };
 use crate::registry::s3::{public_object_url, split_s3_repo, S3Client, S3Credentials};
-use crate::session::secrets_s3::load_s3_credentials;
+use rig_core::session::secrets_s3::load_s3_credentials;
 use rig_nix::bin::resolve_nix;
 use rig_nix::build::{build_out_path, flake_installable};
 use rig_nix::cache::{copy_to_cache, default_cache_dir};
@@ -299,33 +299,6 @@ pub fn same_published_store(
         return existing.materialize_store_path.as_deref().unwrap_or("") == materialize;
     }
     true
-}
-
-pub(crate) struct AvatarFile {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) content_type: &'static str,
-    pub(crate) file: &'static str,
-}
-
-pub(crate) fn avatar_file(root: &Path, name: &str) -> AvatarFile {
-    let png = root
-        .join("assets")
-        .join("avatars")
-        .join(format!("avatar-{name}.png"));
-    if png.exists() {
-        if let Ok(bytes) = std::fs::read(&png) {
-            return AvatarFile {
-                bytes,
-                content_type: "image/png",
-                file: "avatar.png",
-            };
-        }
-    }
-    AvatarFile {
-        bytes: svg_avatar(name),
-        content_type: "image/svg+xml",
-        file: "avatar.svg",
-    }
 }
 
 fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Result<(), RigError> {

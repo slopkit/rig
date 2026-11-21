@@ -16,12 +16,12 @@ use crate::core::output::Output;
 use crate::core::root::require_kit_root;
 use crate::core::time::now_rfc3339_millis;
 use crate::core::url::percent_decode;
+use crate::registry::avatar::{avatar_file, AvatarFile};
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, empty_catalog, layer_ref,
     upsert_catalog_entry, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
-use crate::registry::publish::avatar_file as avatar_asset;
 use rig_nix::eval::{eval_catalog, Catalog};
 
 /// Default preview repository, matching `generateLocalCards`.
@@ -103,7 +103,7 @@ pub fn generate_cards_from_catalog(
             }],
             flake: None,
         });
-        let avatar = avatar_asset(root, name);
+        let avatar = avatar_file(root, name);
         card.avatar_url = avatar.file.to_string();
         for dep in &mut card.layers {
             dep.card_url = format!("../../layers/{}@{tag}", dep.name);
@@ -153,7 +153,7 @@ pub fn generate_cards_from_catalog(
                 pulls: fake_pulls(name, tag),
             }],
         });
-        let avatar = avatar_asset(root, name);
+        let avatar = avatar_file(root, name);
         card.avatar_url = avatar.file.to_string();
         for dep in &mut card.layers {
             dep.card_url = format!("../../layers/{}@{tag}", dep.name);
@@ -175,7 +175,7 @@ pub fn generate_cards_from_catalog(
         &out_dir.join("index.html"),
         render_repo_home(&catalog).as_bytes(),
     )?;
-    let repo_avatar = avatar_asset(root, "repo");
+    let repo_avatar = avatar_file(root, "repo");
     write_file(&out_dir.join(repo_avatar.file), &repo_avatar.bytes)?;
 
     Ok(catalog)
@@ -187,7 +187,7 @@ fn write_artifact(
     name: &str,
     tag: &str,
     card: &crate::core::card::ArtifactCard,
-    avatar: &crate::registry::publish::AvatarFile,
+    avatar: &AvatarFile,
 ) -> Result<(), RigError> {
     let dir = out_dir.join(kind_dir).join(format!("{name}@{tag}"));
     let json = serde_json::to_string_pretty(card)
