@@ -156,6 +156,11 @@ On Linux the shell also carries the pinned Rust nightly and `pkgs.stdenv.cc`, so
 `cargo clippy` and `cargo test` run from the checkout. That is the only place a local compile is possible:
 a `rig` session root has no cargo and no C compiler, so clippy there is CI-only.
 
+The compile cache is opt-in: `bash scripts/install-mbx.sh` installs the pinned
+[`mbx`](https://mr-boxington.jdx.dev/) client into `~/.local/bin`, and
+`mbx build --manifest-path rig-cli/Cargo.toml` reuses it. Without `MBX_REMOTE_*`
+the store stays local under `~/.cache/mbx`.
+
 ## Direnv
 
 [`.envrc`](./.envrc) loads the **project** devenv when you `cd` into the repo

@@ -54,9 +54,10 @@ after the budget. `rig runtime stop` waits too.
 `scripts/deploy-gate.sh` hashes the runtime artifact + `Dockerfile` +
 `deploy.nix`, exports the tag as `GIT_COMMIT`, and skips the deploy when the
 live deployment already runs it. `deploy-image.env` lets `wait` skip too.
-Reproducible output: `--remap-path-prefix` in `scripts/build-runtime-musl.sh`,
-`gzip -9 -n` in CI, and a `runtime-reproducible` job that builds twice and
-compares. `deploy.nix` sets the drain budget and the grace period.
+Reproducible output: `--remap-path-prefix` in `scripts/build-runtime-musl.sh`
+and `gzip -9 -n` in CI. A `runtime-reproducible` job built twice and compared;
+it was dropped, because the gate shows byte drift as a changed tag rather than
+as a red job. `deploy.nix` sets the drain budget and the grace period.
 
 ## 6. Push: probes and rollout shape
 
