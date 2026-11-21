@@ -266,9 +266,9 @@ remaps the checkout/cargo/target paths, CI gzips with `-n`, and the release vers
 the artifact, so a change that breaks byte identity (a new embedded path, a non-deterministic
 build) reaches the deploy gate as a changed tag and rolls the runtime out.
 
-The `test` job lints before it tests. A first loop runs `mbx clippy --all-targets -- -D warnings`
+The `test` job lints before it tests. A first loop runs `cargo clippy --all-targets -- -D warnings`
 and `cargo fmt --all -- --check` for `rig-cli/Cargo.toml` and `runtime-rs/Cargo.toml`. A second
-loop then runs `mbx test` for both, so a build and a lint reuse the compilation cache. Every lint verdict lands before either test build, so a
+loop then runs `cargo test` for both. Every lint verdict lands before either test build, so a
 `rig-cli` lint failure cannot hide whether `runtime-rs` compiles. Job 74974 was the first kind: it
 aborted on a lint before reaching the `runtime-rs` tests, which had never been compiled. Log lines
 read `lint: <manifest>` and `test: <manifest>`. It is still one job, so a `runtime-rs` lint failure
