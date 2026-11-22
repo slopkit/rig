@@ -75,10 +75,11 @@ variables:
 # once per job and per pipeline. `scripts/install-mbx.sh` pins the client and
 # keeps the binary on the runner's home volume between jobs.
 #
-# A merge-request pipeline gets the read-only token, which is exactly what mbx
-# would narrow itself to: it never publishes from a merge request. Only a
-# protected branch is given the write token. A pipeline with neither (a fork)
-# builds with a plain cargo build and the local cache.
+# A merge-request pipeline inherits the read-only `slopkit` group variable,
+# which is exactly what mbx would narrow itself to: it never publishes from a
+# merge request. Only a protected branch gets this project's write token. A
+# pipeline with neither (a fork) builds with a plain cargo build and the local
+# cache.
 .mbx-install:
   before_script:
     # `mbx` lands in $HOME/.local/bin, which the shell runner does not put on
@@ -90,11 +91,11 @@ variables:
   before_script:
     - !reference [.mbx-install, before_script]
     - |
-      if [ -n "${RIG_MBX_WRITE_TOKEN:-}" ]; then
-        export MBX_REMOTE_TOKEN="$RIG_MBX_WRITE_TOKEN"
+      if [ -n "${MBX_CACHE_WRITE_TOKEN:-}" ]; then
+        export MBX_REMOTE_TOKEN="$MBX_CACHE_WRITE_TOKEN"
         export MBX_REMOTE_MODE="read-write"
-      elif [ -n "${RIG_MBX_TOKEN:-}" ]; then
-        export MBX_REMOTE_TOKEN="$RIG_MBX_TOKEN"
+      elif [ -n "${MBX_CACHE_TOKEN:-}" ]; then
+        export MBX_REMOTE_TOKEN="$MBX_CACHE_TOKEN"
         export MBX_REMOTE_MODE="read-only"
       fi
       if [ -n "${MBX_REMOTE_TOKEN:-}" ]; then
