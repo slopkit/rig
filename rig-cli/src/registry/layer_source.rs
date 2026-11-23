@@ -1,13 +1,9 @@
-//! Layer flake sources: find a layer's tree, validate it, and archive it.
+//! A layer's flake source: find it, validate it, archive it.
 //!
-//! A layer is published as a self-contained flake, and its tree comes from one
-//! of three places: the directory the catalog export names, a sibling
-//! `layers/<name>` checkout in the workspace, or a locked flake input. A
-//! skill-only layer with none of those is synthesized from its eval export.
-//! Whatever comes out is validated, then archived deterministically for the
-//! binary cache.
-//!
-//! Nothing here knows about cards, closure sizes, tags or the publish flow.
+//! Ported from `rig/src/lib/publish.ts`. Publishing a layer ships that layer's
+//! own source tree. This module answers which directory the layer is and what
+//! bytes its archive carries. Tags, cards, sizes, and the binary cache belong to
+//! `publish`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -26,7 +22,7 @@ use rig_nix::prefetch;
 use rig_nix::process::failure_detail;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayerFlakeArchive {
+pub(crate) struct LayerFlakeArchive {
     pub bytes: Vec<u8>,
     pub nar_hash: String,
     pub file_name: String,
@@ -44,7 +40,7 @@ fn safe_layer_rel(path: &str) -> Result<String, RigError> {
 
 /// Reject layer imports that escape the layer root. Pure, filesystem-read only
 /// (no `nix`), so it is directly testable. `root` must already be absolute.
-pub fn check_layer_imports(root: &Path, name: &str) -> Result<(), RigError> {
+fn check_layer_imports(root: &Path, name: &str) -> Result<(), RigError> {
     let root = normalize_lexical(root);
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut queue = vec![root.join("flake.nix")];
@@ -75,7 +71,7 @@ pub fn check_layer_imports(root: &Path, name: &str) -> Result<(), RigError> {
 }
 
 /// The exact `nix eval --impure --raw --expr <typeOf layer>` argv.
-pub fn layer_eval_argv(nix: &Path, source_dir: &Path) -> Vec<String> {
+fn layer_eval_argv(nix: &Path, source_dir: &Path) -> Vec<String> {
     let expr = format!(
         "builtins.typeOf ((builtins.getFlake \"path:{}\").layer)",
         source_dir.display()
@@ -93,7 +89,7 @@ pub fn layer_eval_argv(nix: &Path, source_dir: &Path) -> Vec<String> {
 ///
 /// A local-only command: it hashes a directory on this host and never touches a
 /// flake, so it asks for `nix-command` alone.
-pub fn hash_path_argv(nix: &Path, source: &Path) -> Vec<String> {
+fn hash_path_argv(nix: &Path, source: &Path) -> Vec<String> {
     let mut argv = command::local_prefix(nix);
     argv.push("hash".to_string());
     argv.push("path".to_string());
@@ -102,7 +98,7 @@ pub fn hash_path_argv(nix: &Path, source: &Path) -> Vec<String> {
 }
 
 /// Make sure the source tree is a self-contained, evaluable layer flake.
-pub fn validate_layer_flake(source_dir: &Path, name: &str) -> Result<(), RigError> {
+fn validate_layer_flake(source_dir: &Path, name: &str) -> Result<(), RigError> {
     let root = normalize_lexical(
         &std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf()),
     );
@@ -131,7 +127,7 @@ fn unique_staging(tag: &str) -> PathBuf {
 }
 
 /// Remove publish staging, tolerating Nix's read-only trees.
-pub fn remove_publish_staging(path: &Path) {
+fn remove_publish_staging(path: &Path) {
     if !path.exists() {
         return;
     }
@@ -139,7 +135,7 @@ pub fn remove_publish_staging(path: &Path) {
     let _ = std::fs::remove_dir_all(path);
 }
 
-pub(super) fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), RigError> {
+pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), RigError> {
     std::fs::create_dir_all(dst)
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", dst.display())))?;
     for entry in std::fs::read_dir(src)
@@ -171,7 +167,7 @@ fn run_nix_json(argv: &[String], label: &str) -> Result<Vec<u8>, RigError> {
 }
 
 /// Deterministic gzip archive of a layer flake plus its content lock.
-pub fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeArchive, RigError> {
+fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeArchive, RigError> {
     validate_layer_flake(source_dir, name)?;
     let staging = unique_staging("layer");
     let archive = staging.join("flake.tar.gz");
@@ -555,7 +551,7 @@ fn resolve_layer_source(root: &Path, layer: &LayerMeta) -> Result<ResolvedLayerS
     })
 }
 
-pub(super) fn archive_resolved_layer(
+pub(crate) fn archive_resolved_layer(
     root: &Path,
     layer: &LayerMeta,
 ) -> Result<LayerFlakeArchive, RigError> {
@@ -566,13 +562,12 @@ pub(super) fn archive_resolved_layer(
     }
     result
 }
+
 #[cfg(test)]
 mod tests {
-    use super::super::tests::ImportTemp;
     use super::*;
-    use rig_nix::bin::resolve_nix;
-    use rig_nix::command;
-    use rig_nix::eval::{LayerMeta, Trigger, TriggerProvider};
+    use crate::registry::test_support::TempTree;
+    use rig_nix::eval::{Trigger, TriggerProvider};
 
     #[test]
     fn layer_eval_argv_asks_for_the_layer_output() {
@@ -640,7 +635,7 @@ mod tests {
 
     #[test]
     fn transitive_dotdot_import_inside_root_is_accepted() {
-        let tmp = ImportTemp::new("inside");
+        let tmp = TempTree::new("inside");
         tmp.write("flake.nix", "import ./sub/x.nix\n");
         tmp.write("sub/x.nix", "import ../common.nix\n");
         tmp.write("common.nix", "{ }\n");
@@ -650,7 +645,7 @@ mod tests {
     #[test]
     fn dotdot_import_escaping_root_is_rejected() {
         // `outside.nix` sits next to (not inside) the layer root.
-        let parent = ImportTemp::new("outside");
+        let parent = TempTree::new("outside");
         parent.write("outside.nix", "{ }\n");
         let root = parent.path().join("layer");
         std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -679,7 +674,7 @@ mod tests {
 
     #[test]
     fn resolve_layer_source_prefers_the_eval_exported_dir() {
-        let tmp = ImportTemp::new("resolve-exported");
+        let tmp = TempTree::new("resolve-exported");
         tmp.write("layers/demo/flake.nix", "{ }\n");
         tmp.write("elsewhere/demo/flake.nix", "{ }\n");
 
@@ -704,7 +699,7 @@ mod tests {
 
     #[test]
     fn resolve_layer_source_prefers_the_workspace_copy_over_the_locked_input() {
-        let tmp = ImportTemp::new("resolve-workspace");
+        let tmp = TempTree::new("resolve-workspace");
         tmp.write("layers/demo/flake.nix", "{ }\n");
         tmp.write("vendor/demo/flake.nix", "{ }\n");
         write_lock_node(
@@ -723,7 +718,7 @@ mod tests {
 
     #[test]
     fn resolve_layer_source_falls_back_to_the_locked_input() {
-        let tmp = ImportTemp::new("resolve-locked");
+        let tmp = TempTree::new("resolve-locked");
         tmp.write("vendor/demo/flake.nix", "{ }\n");
         write_lock_node(
             tmp.path(),
@@ -741,7 +736,7 @@ mod tests {
 
     #[test]
     fn resolve_layer_source_synthesizes_a_flake_for_a_skill_only_layer() {
-        let tmp = ImportTemp::new("resolve-synth");
+        let tmp = TempTree::new("resolve-synth");
 
         let resolved = resolve_layer_source(tmp.path(), &catalog_layer("skills-only", "")).unwrap();
 
@@ -761,7 +756,7 @@ mod tests {
 
     #[test]
     fn a_layer_with_packages_and_no_source_is_not_synthesized() {
-        let tmp = ImportTemp::new("resolve-blocked");
+        let tmp = TempTree::new("resolve-blocked");
         let layer = LayerMeta {
             name: "git".into(),
             packages: vec!["git".into()],
@@ -782,7 +777,7 @@ mod tests {
             eprintln!("skipping archive_layer_flake_is_stable_for_the_same_tree: no nix on PATH");
             return;
         }
-        let tmp = ImportTemp::new("archive");
+        let tmp = TempTree::new("archive");
         tmp.write(
             "flake.nix",
             "{ outputs = { self, ... }: { layer = import ./default.nix; }; }\n",

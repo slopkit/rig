@@ -22,12 +22,17 @@ use rig_nix::system::{host_nix_system, parse_nix_system, NixSystem};
 
 use crate::core::nix_system::try_closure_for_system;
 use crate::core::time::now_rfc3339_millis;
+use crate::registry::cache_sync::{
+    agent_publish_pull_units, card_pull_sizes, local_closure_file_size, push_paths_to_cache,
+    CardPullSizes,
+};
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
     upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
 use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
+use crate::registry::layer_source::{archive_resolved_layer, copy_dir_all};
 use crate::registry::pull::{
     cache_url, flake_metadata, object_prefix, parse_layer_ref, write_flake_ref, FlakeRefRecord,
     KitConfig,
@@ -38,35 +43,10 @@ use rig_nix::build::{build_out_path, flake_installable};
 use rig_nix::cache::default_cache_dir;
 use rig_nix::eval::{eval_agent, eval_catalog, eval_layer};
 
-mod cache_sync;
-mod layer_source;
-
-// The split keeps the addresses still: everything reachable as
-// `publish::<name>` before the module became a directory is reachable there
-// still. A binary crate cannot see a re-export from outside, so rustc reports
-// each one nothing inside uses as an unused import; the allow is the price of
-// the promise, not a leftover.
-#[allow(unused_imports)]
-pub use self::cache_sync::{
-    agent_publish_pull_units, assign_incremental, card_pull_sizes, closure_file_size,
-    local_closure_file_size, sync_binary_cache_to_s3, walk_local_closure, CardPullSizes,
-    CardPullUnit,
-};
-#[allow(unused_imports)]
-pub use self::layer_source::{
-    archive_layer_flake, check_layer_imports, hash_path_argv, layer_eval_argv,
-    remove_publish_staging, validate_layer_flake, LayerFlakeArchive,
-};
-
-// The two crossings the split allows itself: `push_layer` copies a tree with the
-// archive's helper, and the publish flow asks each child for its entry point.
-use self::cache_sync::push_paths_to_cache;
-use self::layer_source::{archive_resolved_layer, copy_dir_all};
-
 /// Default repository for bare image refs.
 pub const DEFAULT_REPOSITORY: &str = "https://repo.slopkit.dev";
 
-fn log(message: &str) {
+pub(crate) fn log(message: &str) {
     eprintln!("rig: {message}");
 }
 
@@ -1340,7 +1320,9 @@ pub fn s3_client_for_repo(repo: &str, creds: S3Credentials) -> Result<S3Client, 
 mod tests {
     use super::*;
     use crate::core::card::{CardSystemClosure, RepoCatalogEntry};
+
     use crate::registry::pull::{RegistryDecl, RegistryLayers};
+    use crate::registry::test_support::TempTree;
 
     fn layer(name: &str, compose: &[&str], publish: bool) -> LayerInfo {
         LayerInfo {
@@ -1874,42 +1856,9 @@ mod tests {
         assert_eq!(CardSystemClosure::default().store_path, None);
     }
 
-    /// A scratch directory a test owns. Defined once: `push_layer`'s rejection
-    /// cases stay in this module and the layer-source tests in `layer_source`
-    /// borrow it, so a second copy is not welcome.
-    pub(super) struct ImportTemp(PathBuf);
-
-    impl ImportTemp {
-        pub(super) fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("rig-layer-imports-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        pub(super) fn write(&self, rel: &str, body: &str) {
-            let path = self.0.join(rel);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(path, body).unwrap();
-        }
-
-        pub(super) fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for ImportTemp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn push_layer_rejects_unknown_http_and_non_flake_sources() {
-        let tmp = ImportTemp::new("push-layer");
+        let tmp = TempTree::new("push-layer");
         tmp.write("src/default.nix", "{ ... }: { }\n");
 
         let err = push_layer(

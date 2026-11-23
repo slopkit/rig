@@ -42,15 +42,16 @@ proxy in front of `slopkit.dev`) caps request bodies at 100 MB.
 | Blobs | filesystem, PVC `mbx-cache-data` on `slow-disposable`, 100 GiB |
 | Metadata | PostgreSQL through `db-operator`, secret `mbx-cache-db` |
 | Tokens | `MBX_CACHE_TOKENS_JSON` in the `mbx-cache-tokens` secret from `nix-secrets/omega/mbx-cache.yaml` |
-| Namespace | `slopkit/rig` |
+| Namespaces | `slopkit/rig`, `slopkit/cram` |
 | Backup | none — the namespace's own `mbx-cache` Schedule takes it out of k8up's automatic daily backup |
 
-Two tokens are granted: a read-only one for `slopkit/*` and a read-write one for
-`slopkit/rig`. CI receives the read token in a masked, unprotected variable
-(`RIG_MBX_TOKEN`) so merge-request pipelines can restore outputs, and the write
-token in a masked, **protected** variable (`RIG_MBX_WRITE_TOKEN`) so only a
-protected-branch pipeline publishes. The server also enforces the split: a read
-token cannot write even outside `mbx`.
+Three tokens are granted: a read-only one for `slopkit/*`, and a read-write one per
+project (`slopkit/rig`, `slopkit/cram`). CI receives the read token as a masked,
+unprotected `slopkit` group variable (`MBX_CACHE_TOKEN`) so merge-request
+pipelines can restore outputs, and a project's write token as a masked,
+**protected** variable (`MBX_CACHE_WRITE_TOKEN`) so only a protected-branch
+pipeline publishes. The server also enforces the split: a read token cannot write
+even outside `mbx`.
 
 ## Where CI uses it
 
