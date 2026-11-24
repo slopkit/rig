@@ -22,6 +22,7 @@ use rig_nix::system::{parse_nix_system, NixSystem};
 
 use crate::core::nix_system::{merge_card_systems, seed_systems};
 use crate::core::time::now_rfc3339_millis;
+use crate::registry::avatar::avatar_file;
 use crate::registry::pull::object_prefix;
 use crate::registry::s3::public_object_url;
 use rig_nix::eval::{
@@ -266,18 +267,6 @@ pub fn website_url(image_ref: &ImageRef) -> String {
     public_object_url(&image_ref.repo, &object_prefix(image_ref))
 }
 
-fn avatar_file(root: &Path, name: &str) -> String {
-    let png = root
-        .join("assets")
-        .join("avatars")
-        .join(format!("avatar-{name}.png"));
-    if png.exists() {
-        "avatar.png".to_string()
-    } else {
-        "avatar.svg".to_string()
-    }
-}
-
 /// Options for [`build_layer_card`].
 pub struct LayerCardOptions<'a> {
     pub root: &'a Path,
@@ -302,7 +291,7 @@ pub fn build_layer_card(opts: LayerCardOptions<'_>) -> ArtifactCard {
     };
     let image = format_image_ref(&reference);
     let prefix = object_prefix(&reference);
-    let avatar = avatar_file(opts.root, &opts.layer.name);
+    let avatar = avatar_file(opts.root, &opts.layer.name).file.to_string();
     let secrets = layer_secrets(opts.layer);
     let skills: Vec<CardSkill> = opts.layer.skills.iter().map(card_skill).collect();
     let mcp = card_mcp(&opts.layer.mcp);
@@ -409,11 +398,6 @@ pub fn build_agent_card(opts: AgentCardOptions<'_>) -> ArtifactCard {
     let image = format_image_ref(&reference);
     let prefix = object_prefix(&reference);
     let spec_avatar = spec_avatar_url(opts.agent.avatar.as_deref());
-    let avatar = if spec_avatar.is_some() {
-        "avatar.png".to_string()
-    } else {
-        avatar_file(opts.root, &opts.agent.name)
-    };
 
     let layers: Vec<CardLayerRef> = opts
         .layer_refs
@@ -552,9 +536,15 @@ pub fn build_agent_card(opts: AgentCardOptions<'_>) -> ArtifactCard {
         ),
     };
 
-    let avatar_url = spec_avatar
-        .clone()
-        .unwrap_or_else(|| public_object_url(opts.repo, &format!("{prefix}/{avatar}")));
+    // A spec avatar is the card's image; otherwise the card names the file
+    // `publish` uploads, asked of the one function that picks it.
+    let avatar_url = match &spec_avatar {
+        Some(url) => url.clone(),
+        None => public_object_url(
+            opts.repo,
+            &format!("{prefix}/{}", avatar_file(opts.root, &opts.agent.name).file),
+        ),
+    };
 
     ArtifactCard {
         kind: ImageKind::Agent,
@@ -1320,17 +1310,6 @@ mod tests {
             detail_from_layer(Path::new("/tmp"), reference.clone(), None),
             reference
         );
-    }
-
-    #[test]
-    fn avatar_file_prefers_generated_png() {
-        let dir = std::env::temp_dir().join(format!("rig-card-avatar-{}", std::process::id()));
-        let avatars = dir.join("assets").join("avatars");
-        std::fs::create_dir_all(&avatars).unwrap();
-        std::fs::write(avatars.join("avatar-png.png"), b"x").unwrap();
-        assert_eq!(avatar_file(&dir, "png"), "avatar.png");
-        assert_eq!(avatar_file(&dir, "missing"), "avatar.svg");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3,10 +3,10 @@
 //! Ports `runConfigCommand` in `analytics-config.ts`. This command must not pay
 //! tokio startup: it only touches the config file.
 
-use crate::analytics::config as analytics_config;
 use crate::cli::args::ConfigCmd;
 use crate::core::error::RigError;
 use crate::core::output::Output;
+use rig_core::analytics::config as analytics_config;
 
 const USAGE: &str = "usage: rig config analytics [on|off]";
 

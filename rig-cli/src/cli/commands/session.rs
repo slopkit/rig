@@ -2,8 +2,6 @@
 
 use std::time::Instant;
 
-use crate::analytics::lifecycle::{self, RuntimeConnected};
-use crate::analytics::sanitize::sanitize_agent_ref;
 use crate::cli::args::SessionCmd;
 use crate::core::async_rt::block_on;
 use crate::core::error::RigError;
@@ -15,8 +13,10 @@ use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::{is_local_url, resolve_flag};
 use crate::runtime::session::{CreateSession, RuntimeSession, WorkdirSpec};
 use crate::runtime::supervisor;
-use crate::session::agent::{resolve_session_agent, SessionSource};
-use crate::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
+use rig_core::analytics::lifecycle::{self, RuntimeConnected};
+use rig_core::analytics::sanitize::sanitize_agent_ref;
+use rig_core::session::agent::{resolve_session_agent, SessionSource};
+use rig_core::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
 
 /// One row per session, matching `formatSessionRows` in the TypeScript CLI.
 pub fn format_session_rows(sessions: &[RuntimeSession]) -> String {

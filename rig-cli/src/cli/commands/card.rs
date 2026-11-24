@@ -16,12 +16,12 @@ use crate::core::output::Output;
 use crate::core::root::require_kit_root;
 use crate::core::time::now_rfc3339_millis;
 use crate::core::url::percent_decode;
+use crate::registry::avatar::{avatar_file, AvatarFile};
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, empty_catalog, layer_ref,
-    upsert_catalog_entry, AgentCardOptions, LayerCardOptions,
+    spec_avatar_url, upsert_catalog_entry, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
-use crate::registry::publish::avatar_file as avatar_asset;
 use rig_nix::eval::{eval_catalog, Catalog};
 
 /// Default preview repository, matching `generateLocalCards`.
@@ -103,7 +103,7 @@ pub fn generate_cards_from_catalog(
             }],
             flake: None,
         });
-        let avatar = avatar_asset(root, name);
+        let avatar = avatar_file(root, name);
         card.avatar_url = avatar.file.to_string();
         for dep in &mut card.layers {
             dep.card_url = format!("../../layers/{}@{tag}", dep.name);
@@ -153,8 +153,15 @@ pub fn generate_cards_from_catalog(
                 pulls: fake_pulls(name, tag),
             }],
         });
-        let avatar = avatar_asset(root, name);
-        card.avatar_url = avatar.file.to_string();
+        let avatar = avatar_file(root, name);
+        // A spec avatar is the card's image, and `publish` keeps it there, so the
+        // preview keeps it too. The generated file is only named here when the
+        // card has no spec avatar: `publish` writes an absolute URL and the
+        // preview needs a sibling file name.
+        let spec_avatar = spec_avatar_url(agent.avatar.as_deref()).is_some();
+        if !spec_avatar {
+            card.avatar_url = avatar.file.to_string();
+        }
         for dep in &mut card.layers {
             dep.card_url = format!("../../layers/{}@{tag}", dep.name);
         }
@@ -162,7 +169,11 @@ pub fn generate_cards_from_catalog(
         upsert_catalog_entry(
             &mut catalog,
             crate::core::card::RepoCatalogEntry {
-                avatar_url: format!("agents/{name}@{tag}/{}", avatar.file),
+                avatar_url: if spec_avatar {
+                    card.avatar_url.clone()
+                } else {
+                    format!("agents/{name}@{tag}/{}", avatar.file)
+                },
                 ..catalog_entry_from_card(&card)
             },
         );
@@ -175,7 +186,7 @@ pub fn generate_cards_from_catalog(
         &out_dir.join("index.html"),
         render_repo_home(&catalog).as_bytes(),
     )?;
-    let repo_avatar = avatar_asset(root, "repo");
+    let repo_avatar = avatar_file(root, "repo");
     write_file(&out_dir.join(repo_avatar.file), &repo_avatar.bytes)?;
 
     Ok(catalog)
@@ -187,7 +198,7 @@ fn write_artifact(
     name: &str,
     tag: &str,
     card: &crate::core::card::ArtifactCard,
-    avatar: &crate::registry::publish::AvatarFile,
+    avatar: &AvatarFile,
 ) -> Result<(), RigError> {
     let dir = out_dir.join(kind_dir).join(format!("{name}@{tag}"));
     let json = serde_json::to_string_pretty(card)
@@ -472,6 +483,31 @@ mod tests {
             serde_json::from_slice(&std::fs::read(out_dir.join("catalog.json")).unwrap()).unwrap();
         assert_eq!(written["repo"], DEFAULT_REPO);
         assert_eq!(written["layers"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn preview_keeps_a_spec_avatar_url() {
+        // `publish` writes the spec avatar URL into the card, so the preview and
+        // the catalog entry must name it too instead of the generated file.
+        let root = tmp("spec-avatar-root");
+        let out_dir = tmp("spec-avatar-out");
+        let mut catalog = preview_catalog();
+        let spec = "https://agency.slopkit.dev/avatars/bravo.png".to_string();
+        catalog.agents.get_mut("bravo").unwrap().avatar = Some(spec.clone());
+
+        let generated =
+            generate_cards_from_catalog(&root, &out_dir, &catalog, DEFAULT_REPO, DEFAULT_TAG)
+                .unwrap();
+
+        let card: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out_dir.join("agents/bravo@latest/card.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(card["avatarUrl"], spec);
+        assert_eq!(generated.agents[0].avatar_url, spec);
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&out_dir);

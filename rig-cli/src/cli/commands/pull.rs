@@ -7,9 +7,6 @@
 use std::path::Path;
 use std::time::Instant;
 
-use crate::analytics::event::{AgentKind, AnalyticsErrorCategory, AnalyticsResult};
-use crate::analytics::lifecycle::{self, PullCompleted};
-use crate::analytics::sanitize::sanitize_agent_ref;
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
@@ -18,6 +15,9 @@ use crate::registry::pull::{
     find_kit_config, is_image_pull_ref, layer_cache_dir, load_kit_config, pull_image, pull_layer,
     realize_pulled_image, KitConfig,
 };
+use rig_core::analytics::event::{AgentKind, AnalyticsErrorCategory, AnalyticsResult};
+use rig_core::analytics::lifecycle::{self, PullCompleted};
+use rig_core::analytics::sanitize::sanitize_agent_ref;
 use rig_nix::system::host_nix_system;
 
 pub fn run(root: &Path, reference: &str, out: &Output) -> i32 {
