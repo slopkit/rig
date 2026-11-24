@@ -206,15 +206,9 @@ fn ws_scope(tokens: &TokenStore, headers: &HeaderMap, query: &str) -> Option<Acp
             }
         }
     }
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
-        if key == "access_token" || key == "token" {
-            return session_scope(tokens, value);
-        }
-    }
-    None
+    // The `?access_token=`/`?token=` scan is `query_credential`'s job; this
+    // surface only decides what an offered token has to carry.
+    crate::query_credential(query).and_then(|token| session_scope(tokens, token))
 }
 
 fn session_scope(tokens: &TokenStore, token: &str) -> Option<AcpScope> {

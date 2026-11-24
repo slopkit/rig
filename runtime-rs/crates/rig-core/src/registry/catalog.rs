@@ -79,19 +79,13 @@ pub fn empty_catalog(repo: &str) -> RepoCatalog {
 /// Fetch `<repo>/catalog.json` anonymously. A 404 or an empty body is an empty
 /// catalog, not an error: the caller's local list then stands alone.
 ///
-/// Sync entry point for callers that own a thread (`rig-cli`). An async caller
-/// must use [`load_catalog_async`] instead: this one drives the shared runtime
-/// with `block_on`, which panics inside a tokio runtime.
+/// Sync entry point for callers that own a thread. An async caller must use
+/// [`load_catalog_async`] instead: this one drives the shared runtime with
+/// `block_on`, which panics inside a tokio runtime.
 pub fn load_catalog(repo: &str) -> Result<RepoCatalog, RigError> {
     let client = catalog_client()?;
-    load_catalog_with(repo, &client)
-}
-
-/// [`load_catalog`] on a caller-supplied client, so a refresh over several
-/// repositories reuses one TLS pool instead of building a client per repo.
-pub fn load_catalog_with(repo: &str, client: &reqwest::Client) -> Result<RepoCatalog, RigError> {
     let url = catalog_url(repo);
-    let body: Option<String> = crate::core::async_rt::block_on(fetch_public_text(client, &url))?;
+    let body: Option<String> = crate::core::async_rt::block_on(fetch_public_text(&client, &url))?;
     match body.filter(|raw| !raw.is_empty()) {
         Some(raw) => parse_catalog(repo, &raw),
         None => Ok(empty_catalog(repo)),
@@ -210,46 +204,17 @@ impl CatalogCache {
         &self,
         repos: &[String],
         now: Instant,
-        mut on_error: impl FnMut(&str, &RigError),
+        on_error: impl FnMut(&str, &RigError),
     ) -> Vec<RepoCatalogEntry> {
-        let mut out = Vec::new();
-        let mut stale: Vec<&String> = Vec::new();
-        for repo in repos {
-            match self.fresh_agents(repo, now) {
-                Some(agents) => out.extend(agents),
-                None => stale.push(repo),
-            }
-        }
-        if stale.is_empty() {
-            return out;
-        }
-        // One client for every repo that needs a fetch, mirroring the async path.
-        let client = match catalog_client() {
-            Ok(client) => client,
-            Err(err) => {
-                for repo in stale {
-                    on_error(repo, &err);
-                    self.store_agents(repo, now, &[]);
-                }
-                return out;
-            }
-        };
-        for repo in stale {
-            let agents = match load_catalog_with(repo, &client) {
-                Ok(catalog) => agent_entries(&catalog),
-                Err(err) => {
-                    on_error(repo, &err);
-                    Vec::new()
-                }
-            };
-            self.store_agents(repo, now, &agents);
-            out.extend(agents);
-        }
-        out
+        crate::core::async_rt::block_on(self.refresh_at_async(repos, now, on_error))
     }
 
     /// Async [`Self::refresh_at`]: awaits each fetch instead of driving a second
     /// runtime. Used by axum handlers, which already run on a tokio worker.
+    ///
+    /// One implementation for both entry points: the sync one blocks on this.
+    /// The two used to carry a copy each, so the TTL window, the shared client,
+    /// and the failure fan-out could drift apart while both test suites passed.
     pub async fn refresh_at_async(
         &self,
         repos: &[String],
@@ -269,6 +234,7 @@ impl CatalogCache {
         if stale.is_empty() {
             return out;
         }
+        // One client for every repo that needs a fetch.
         let client = match catalog_client() {
             Ok(client) => client,
             Err(err) => {

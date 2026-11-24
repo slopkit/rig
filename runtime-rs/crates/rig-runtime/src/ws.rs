@@ -38,10 +38,9 @@ const SHELL_EXITED: &str = "[rig-runtime] shell exited\n";
 const ATTACH_READY: &str = "[rig-runtime] attach ready\n";
 
 fn query_token(query: &HashMap<String, String>) -> Option<&str> {
-    query
-        .get("access_token")
-        .or_else(|| query.get("token"))
-        .map(String::as_str)
+    crate::CREDENTIAL_QUERY_KEYS
+        .iter()
+        .find_map(|key| query.get(*key).map(String::as_str))
 }
 
 pub(crate) fn ws_authorized(

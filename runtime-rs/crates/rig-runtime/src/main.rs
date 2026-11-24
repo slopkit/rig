@@ -404,13 +404,18 @@ fn presented_credential(headers: &HeaderMap) -> Option<String> {
     rig_runtime_core::web::read_cookie(Some(cookie), rig_runtime_core::web::TOKEN_COOKIE)
 }
 
-/// Read a `access_token`/`token` value out of a query string.
+/// The query-string keys a credential may arrive on. A WebSocket upgrade and a
+/// browser navigation cannot set an `Authorization` header, so both take the
+/// token in the URL; the list lives here so no surface guesses at it.
+pub(crate) const CREDENTIAL_QUERY_KEYS: [&str; 2] = ["access_token", "token"];
+
+/// Read a credential out of a raw query string.
 pub(crate) fn query_credential(query: &str) -> Option<&str> {
     for pair in query.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
-        if key == "access_token" || key == "token" {
+        if CREDENTIAL_QUERY_KEYS.contains(&key) {
             return Some(value);
         }
     }
