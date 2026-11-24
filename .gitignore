@@ -22,3 +22,5 @@ result-*
 .worktrees/
 .superpowers/
 .cram-src/
+# Written by scripts/deploy-gate.sh in the deploy job.
+deploy-image.env
