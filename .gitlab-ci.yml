@@ -387,6 +387,24 @@ rust-toolchain-drift:
     - if: $CI_COMMIT_BRANCH
       changes: *rig_code_changes
 
+# The deploy gate decides whether a push restarts the production runtime, and
+# its verdict only counts when the content-addressed tag reaches the Push
+# component. When that handoff broke, every push tagged the image with the commit
+# SHA and the gate could never skip, so each pipeline restarted the runtime. The
+# check needs no cluster and no nix; a stub `kubectl` stands in for production.
+deploy-gate:
+  stage: package
+  tags:
+    - nix
+  needs: []
+  script:
+    - bash scripts/test-deploy-gate.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
+    - if: $CI_COMMIT_BRANCH
+      changes: *rig_code_changes
+
 # Rust `rig` for hands-on testing. Exposed as an MR artifact link
 # (rig-linux-x64), so a reviewer can download and run it directly.
 rig-cli-mr-artifact:
@@ -565,7 +583,18 @@ deploy:
   # skip flag the `wait` job reads.
   before_script:
     - !reference [.push:ci-before, before_script]
-    - bash scripts/deploy-gate.sh
+    # A child process cannot export into this shell, so the gate writes the
+    # content-addressed tag to `deploy-image.env` and we source it here. Without
+    # the source the Push component tags the image with the commit SHA, the live
+    # tag never equals the gate's fingerprint, and every push restarts the
+    # runtime.
+    - |
+      bash scripts/deploy-gate.sh
+      set -a
+      # shellcheck disable=SC1091
+      . ./deploy-image.env
+      set +a
+      echo "deploy-gate: image tag GIT_COMMIT=${GIT_COMMIT:-<commit>}"
   artifacts:
     reports:
       dotenv: deploy-image.env

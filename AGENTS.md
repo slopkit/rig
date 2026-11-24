@@ -170,10 +170,16 @@ nothing. `publish-npm` uses its own narrower list (`client/**`, `package.json`, 
 
 `deploy` still runs on every code-path push, but `scripts/deploy-gate.sh` decides whether the
 *runtime image* changed: it hashes `dist/rig-runtime-linux-x64.gz` + `Dockerfile` + `deploy.nix`,
-exports that as the image tag (`GIT_COMMIT`, which the Push component appends to
+names the tag `img-<hash>` (`GIT_COMMIT`, which the Push component appends to
 `$CI_REGISTRY_IMAGE/$app/$component:`), and exits 0 when the live deployment already runs it.
-`deploy-image.env` carries `RIG_DEPLOY_SKIPPED` so `wait` skips its rollout check. Docs, CLI,
-layer and release-only commits therefore deploy nothing and restart no session — automatically.
+The gate runs as a child process, so it cannot export into the job shell: it writes
+`deploy-image.env`, and `deploy` sources that file with `set -a` before the Push component builds
+the image. Drop the source and the image is tagged with the commit SHA again, the live tag never
+equals `img-<hash>`, the skip never fires, and every push (including a CLI-only or layer-only one)
+restarts the runtime. `deploy-image.env` also carries `RIG_DEPLOY_SKIPPED` so `wait` skips its
+rollout check. `scripts/test-deploy-gate.sh` guards that handoff with a stub `kubectl`; the
+`deploy-gate` job runs it. Docs, CLI, layer and release-only commits therefore deploy nothing and
+restart no session — automatically.
 That only works because the runtime build is reproducible: `scripts/build-runtime-musl.sh`
 remaps the checkout/cargo/target paths, CI gzips with `-n`, and the release version comes from
 `RIG_RELEASE_VERSION` at runtime instead of being compiled in. Nothing in CI rebuilds and compares
