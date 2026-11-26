@@ -755,7 +755,14 @@ mod tests {
 
     fn git(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
-            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
             .args(args)
             .current_dir(dir)
             .status()
@@ -787,7 +794,10 @@ mod tests {
 
         let input = clone_input(dir.path(), format!("file://{}", origin.display()));
         let (fs, clone) = prepare_session_fs_deferred(dir.path(), &input).expect("prepare");
-        clone.expect("a clone workdir hands back its clone").wait().expect("clone");
+        clone
+            .expect("a clone workdir hands back its clone")
+            .wait()
+            .expect("clone");
         assert_eq!(
             std::fs::read_to_string(Path::new(&fs.workdir_host_path).join("README.md")).unwrap(),
             "hi"
