@@ -4,8 +4,8 @@
 #
 # Mirrors `build-rig-musl.sh`: the host rustc from nixpkgs has no musl std, so
 # this uses a rust-overlay toolchain with the musl targets plus the musl cross
-# linker, and a host `cc` for build scripts / proc-macros. Same pinned nightly
-# date and rev-pinned flakes as the other build scripts
+# linker, and a host `cc` for build scripts / proc-macros. Same pinned stable
+# release and rev-pinned flakes as the other build scripts
 # (scripts/check-rust-toolchain.sh).
 #
 # Usage: scripts/build-runtime-musl.sh [target] [out]
@@ -64,9 +64,9 @@ export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src --remap-path-pre
 
 exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
 let
-  overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
+  overlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
   pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
-  rust = pkgs.rust-bin.nightly."2026-10-08".default.override {
+  rust = pkgs.rust-bin.stable."1.99.1".default.override {
     targets = [ "x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl" ];
   };
 in [

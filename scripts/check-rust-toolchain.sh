@@ -1,37 +1,31 @@
 #!/usr/bin/env bash
 #
-# Fail when the pinned Rust nightly date drifts between the places that pick a
-# compiler, when a remote flake is unpinned or pinned to a different rev, or when
-# the pinned rust-overlay rev is older than the pinned date.
+# Fail when the pinned stable Rust release drifts between the places that pick a
+# compiler, when a place asks for an unpinned channel (`nightly`, `stable.latest`,
+# a bare `stable`), or when a remote flake is unpinned or pinned to a different
+# rev.
 #
-# Nightly is published every day, so a pin has to be a date, and Nix, YAML and
-# TOML cannot read the date out of one shared file. It is repeated instead, and
-# this script is the guard. CI runs it as the `rust-toolchain-drift` job, before
-# anything is compiled:
+# Nix, YAML and TOML cannot read the release out of one shared file, so it is
+# repeated, and this script is the guard. CI runs it as the
+# `rust-toolchain-drift` job, before anything is compiled:
 #
 #   bash scripts/check-rust-toolchain.sh
-#
-# See docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-# The revs every file below has to carry, and the day each was cut. Bumping one
-# means bumping every file at once, which is the point: rust-overlay publishes
-# one manifest per nightly (`manifests/nightly/<year>/<date>.nix`), so a rev cut
-# before the pinned date cannot resolve it, and that failure shows up as a
-# missing attribute in the middle of an unrelated build. The ordering check below
-# is what catches a date moved past the rev.
-overlay_rev="4ca2963243427cb86bd6b4d9ca6010db0162a619" # 2026-10-09
-overlay_cut="2026-10-09"
+# The revs every file below has to carry. rust-overlay publishes one manifest
+# per release, so the rev must be cut after the pinned release ships; bumping
+# the release means bumping this rev in every file at once.
+overlay_rev="67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56" # 2026-11-15
 nixpkgs_rev="d2f67949798825fe853f7c5d0492b8bf016d3f88" # 2026-08-29
 
 overlay_ref="github:oxalica/rust-overlay/$overlay_rev"
 nixpkgs_ref="github:NixOS/nixpkgs/$nixpkgs_rev"
 
-# Every place that names the compiler. A half-pinned tree, one date moved and the
-# rest left behind, is exactly what this list exists to catch.
+# Every place that names the compiler. A half-pinned tree, one release moved and
+# the rest left behind, is exactly what this list exists to catch.
 places=(
   rust-toolchain.toml
   rig-cli/rust-toolchain.toml
@@ -45,8 +39,7 @@ places=(
 
 # Files whose remote flake references must be one of the two revs above. A branch
 # name re-resolves on every run, so the toolchain and the cross linker can move
-# under a build; a stale rev elsewhere leaves the toolchains disagreeing, which is
-# what the date check is meant to prevent.
+# under a build; a stale rev elsewhere leaves the toolchains disagreeing.
 flake_files=(
   .gitlab-ci.yml
   scripts/build-rig-musl.sh
@@ -57,45 +50,38 @@ flake_files=(
 
 status=0
 rows=()
-dup=0
-seen_date=""
 
 for place in "${places[@]}"; do
   if [[ ! -f "$place" ]]; then
-    printf 'FAIL %s: missing; it must pin the nightly toolchain\n' "$place" >&2
+    printf 'FAIL %s: missing; it must pin the stable toolchain\n' "$place" >&2
     status=1
     continue
   fi
 
-  dates=()
-  # Both spellings name the same channel: `nightly-2026-10-08` in a toolchain
-  # file and `rust-bin.nightly."2026-10-08"` in Nix.
-  while IFS= read -r match; do
-    [[ -n "$match" ]] || continue
-    date="${match//[^0-9-]/}" # drop 'nightly', '.', '"'
-    date="${date#-}"          # drop the separator
-    dup=0
-    for seen_date in "${dates[@]}"; do
-      if [[ "$seen_date" == "nightly-$date" ]]; then
-        dup=1
-        break
-      fi
-    done
-    if (( ! dup )); then
-      dates+=("nightly-$date")
-    fi
-  done < <(grep -oE 'nightly[-.]["]?[0-9]{4}-[0-9]{2}-[0-9]{2}' "$place" | sort -u)
+  # An unpinned channel re-resolves on every run.
+  if grep -nE 'rust-bin\.(nightly|beta)|rust-bin\.stable\.latest|channel = "(stable|beta|nightly[^"]*)"' "$place" >&2; then
+    printf 'FAIL %s: asks for an unpinned channel; pin the stable release\n' "$place" >&2
+    status=1
+  fi
 
-  case "${#dates[@]}" in
+  # Both spellings name the same release: `channel = "1.99.1"` in a toolchain
+  # file and `rust-bin.stable."1.99.1"` in Nix.
+  versions=()
+  while IFS= read -r version; do
+    [[ -n "$version" ]] && versions+=("$version")
+  done < <(grep -oE 'channel = "[0-9]+\.[0-9]+\.[0-9]+"|rust-bin\.stable\."[0-9]+\.[0-9]+\.[0-9]+"' "$place" \
+    | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u)
+
+  case "${#versions[@]}" in
     0)
-      printf 'FAIL %s: no nightly-<date> pin\n' "$place" >&2
+      printf 'FAIL %s: no stable release pin\n' "$place" >&2
       status=1
       ;;
     1)
-      rows+=("$place|${dates[0]}")
+      rows+=("$place|${versions[0]}")
       ;;
     *)
-      printf 'FAIL %s: pins %d different dates (%s)\n' "$place" "${#dates[@]}" "${dates[*]}" >&2
+      printf 'FAIL %s: pins %d different releases (%s)\n' "$place" "${#versions[@]}" "${versions[*]}" >&2
       status=1
       ;;
   esac
@@ -108,9 +94,9 @@ fi
 
 for row in "${rows[@]}"; do
   place="${row%%|*}"
-  date="${row##*|}"
-  if [[ "$date" != "$canonical" ]]; then
-    printf 'FAIL %s: %s; expected %s\n' "$place" "$date" "$canonical" >&2
+  version="${row##*|}"
+  if [[ "$version" != "$canonical" ]]; then
+    printf 'FAIL %s: %s; expected %s\n' "$place" "$version" "$canonical" >&2
     status=1
   fi
 done
@@ -148,13 +134,6 @@ for file in "${flake_files[@]}"; do
   fi
 done
 
-# rust-overlay has to be at least as new as the date it is asked for.
-if [[ -n "$canonical" && "$overlay_cut" < "${canonical#nightly-}" ]]; then
-  printf 'FAIL rust-overlay is cut %s, before the pinned %s: bump overlay_rev and overlay_cut\n' \
-    "$overlay_cut" "$canonical" >&2
-  status=1
-fi
-
 # The guard has to be wired into CI, or it only runs when someone remembers.
 if ! grep -q 'scripts/check-rust-toolchain.sh' .gitlab-ci.yml; then
   printf 'FAIL .gitlab-ci.yml: nothing runs scripts/check-rust-toolchain.sh\n' >&2
@@ -166,10 +145,10 @@ if (( status != 0 )); then
   exit 1
 fi
 
-printf 'pinned Rust nightly: %s (%d places)\n' "$canonical" "${#rows[@]}"
+printf 'pinned stable Rust: %s (%d places)\n' "$canonical" "${#rows[@]}"
 for row in "${rows[@]}"; do
   printf '  %-32s %s\n' "${row%%|*}" "${row##*|}"
 done
 printf 'rev-pinned remote flakes: %s\n' "${flake_files[*]}"
-printf '  rust-overlay %s (cut %s), nixpkgs %s\n' "$overlay_rev" "$overlay_cut" "$nixpkgs_rev"
+printf '  rust-overlay %s, nixpkgs %s\n' "$overlay_rev" "$nixpkgs_rev"
 printf 'rust toolchain drift: OK\n'

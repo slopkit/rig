@@ -4,15 +4,16 @@
 # for one Rust toolchain, and summarize several runs side by side. The protocol
 # wants the same host for both toolchains, so run both here, one after the other:
 #
-#   scripts/measure-rust-toolchains.sh --toolchain current-stable > /tmp/stable.tsv
-#   scripts/measure-rust-toolchains.sh --toolchain nightly        > /tmp/nightly.tsv
-#   scripts/measure-rust-toolchains.sh --summarize /tmp/stable.tsv /tmp/nightly.tsv
+#   scripts/measure-rust-toolchains.sh --toolchain pinned               > /tmp/pinned.tsv
+#   scripts/measure-rust-toolchains.sh --toolchain nightly-2026-11-20   > /tmp/nightly.tsv
+#   scripts/measure-rust-toolchains.sh --summarize /tmp/pinned.tsv /tmp/nightly.tsv
 #
-# `--toolchain nightly` reads the date out of rust-toolchain.toml, so a
-# measurement cannot be labelled with a date the repo does not pin.
-# `--toolchain current-stable` measures the pre-change toolchain (rust-overlay
-# `stable.latest`), and both runs take the same rev-pinned flakes as
-# scripts/build-*.sh, so only the compiler differs between the two.
+# `--toolchain pinned` reads the channel out of rust-toolchain.toml, so a
+# measurement cannot be labelled with a release the repo does not pin. Any other
+# channel is named the way rust-toolchain.toml names one (`1.99.1`,
+# `nightly-<date>`), and `current-stable` is rust-overlay's `stable.latest`. All
+# runs take the same rev-pinned flakes as scripts/build-*.sh, so only the
+# compiler differs between them.
 #
 # Rows, per workspace: a cold and a warm `cargo build --release`, `cargo clippy
 # --all-targets -- -D warnings`, and `cargo test --no-run` (the SPEC stops at the
@@ -20,8 +21,8 @@
 # primed one whose workspace sources are touched before each run; CARGO_HOME
 # stays warm in both. `--rows all` adds the three cross builds CI ships, run
 # through scripts/build-*.sh, and prints the binary metrics. Those only run for
-# `--toolchain nightly`: the scripts are pinned to that date, so the previous
-# toolchain's cross numbers come from the pre-change commit, measured with
+# `--toolchain pinned`: the scripts are pinned to that release, so another
+# toolchain's cross numbers come from a commit that pins it, measured with
 # `--cross-only --scripts-dir <pre-change worktree>`.#
 # Output is TSV on stdout — label, row, rep, seconds — so it tee's into a file.
 # Everything else (cargo progress, the host header, metrics) goes to stderr.
@@ -39,17 +40,19 @@ usage() {
 Measure a Rust toolchain against the SPEC compile-time protocol.
 
 Usage:
-  bash scripts/measure-rust-toolchains.sh --toolchain current-stable|nightly [--rows host|all] [--reps N] [--label NAME]
+  bash scripts/measure-rust-toolchains.sh --toolchain pinned|current-stable|CHANNEL [--rows host|all] [--reps N] [--label NAME]
   bash scripts/measure-rust-toolchains.sh --cross-only --scripts-dir DIR --label NAME
   bash scripts/measure-rust-toolchains.sh --summarize FILE.tsv [FILE.tsv ...]
 
-  --toolchain    compiler to measure: current-stable or nightly (required)
+  --toolchain    compiler to measure (required): pinned (rust-toolchain.toml),
+                 current-stable (rust-overlay stable.latest), or a channel such
+                 as 1.99.1 or nightly-2026-11-20
   --rows         host (default), or all for host plus the three cross builds
   --cross-only   run only the three cross builds, using the scripts in
                  --scripts-dir and whatever toolchain those scripts pick
   --scripts-dir  tree holding scripts/build-*.sh (default: this repo)
   --reps         runs per row (default 3, or $REPS)
-  --label        TSV label; defaults to current-stable or the pinned date
+  --label        TSV label; defaults to the channel measured
   --summarize    print n, median, min and max per label/row from TSV files
 
 Cross rows run once each by default ($CROSS_REPS): a toolchain download plus a
@@ -66,8 +69,18 @@ now_ms() {
   esac
 }
 
-pinned_nightly() {
-  grep -oE 'nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}' "$root/rust-toolchain.toml" | head -n1
+pinned_channel() {
+  sed -nE 's/^channel = "([^"]+)"/\1/p' "$root/rust-toolchain.toml" | head -n1
+}
+
+# The rust-overlay attribute for a channel as rust-toolchain.toml spells it.
+rust_attr_for() {
+  case "$1" in
+    current-stable) printf 'pkgs.rust-bin.stable.latest.default' ;;
+    nightly-[0-9]*) printf 'pkgs.rust-bin.nightly."%s".default' "${1#nightly-}" ;;
+    [0-9]*.[0-9]*.[0-9]*) printf 'pkgs.rust-bin.stable."%s".default' "$1" ;;
+    *) return 1 ;;
+  esac
 }
 
 # Touch every .rs file under a workspace so the recorded run recompiles the
@@ -207,7 +220,7 @@ summarize_rows() {
 }
 
 main() {
-  local toolchain="" rows="host" label="" nightly_date="" scripts_dir="$root"
+  local toolchain="" rows="host" label="" channel="" rust_attr="" scripts_dir="$root"
   local in_shell=0 do_summarize=0 cross_only=0
   local -a files=()
   # Host rows default to three runs, the shape the SPEC asks for. Cross rows are
@@ -277,8 +290,7 @@ main() {
   esac
 
   # Cross-only rows run the build scripts straight, using whatever toolchain the
-  # scripts in --scripts-dir pick (the pinned nightly here, stable before the
-  # pin). No nix shell of our own: the scripts open one each.
+  # scripts in --scripts-dir pick (the pinned release of that tree). No nix shell of our own: the scripts open one each.
   if (( cross_only )); then
     if [[ ! -d "$scripts_dir" ]]; then
       printf 'error: --scripts-dir is not a directory: %s\n' "$scripts_dir" >&2
@@ -292,23 +304,21 @@ main() {
   fi
 
   case "$toolchain" in
-    nightly)
-      nightly_date="$(pinned_nightly)"
-      if [[ -z "$nightly_date" ]]; then
-        printf 'error: rust-toolchain.toml pins no nightly-<date>\n' >&2
+    pinned)
+      channel="$(pinned_channel)"
+      if [[ -z "$channel" ]]; then
+        printf 'error: rust-toolchain.toml pins no channel\n' >&2
         return 2
       fi
-      label="${label:-$nightly_date}"
       ;;
-    current-stable)
-      label="${label:-current-stable}"
-      ;;
-    *)
-      printf 'error: --toolchain must be current-stable or nightly\n\n' >&2
-      usage >&2
-      return 2
-      ;;
+    *) channel="$toolchain" ;;
   esac
+  if ! rust_attr="$(rust_attr_for "$channel")"; then
+    printf 'error: --toolchain must be pinned, current-stable, 1.x.y or nightly-<date>, got: %s\n\n' "$toolchain" >&2
+    usage >&2
+    return 2
+  fi
+  label="${label:-$channel}"
 
   case "$rows" in
     host | all) ;;
@@ -328,15 +338,9 @@ main() {
   # Re-enter inside the toolchain's nix shell, the same way the release scripts
   # do, unless we are already there.
   if (( ! in_shell )); then
-    local rust_attr
-    if [[ "$toolchain" == nightly ]]; then
-      rust_attr="pkgs.rust-bin.nightly.\"${nightly_date#nightly-}\".default"
-    else
-      rust_attr='pkgs.rust-bin.stable.latest.default'
-    fi
     exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
       let
-        overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
+        overlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
         pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
       in [ '"$rust_attr"' pkgs.gcc pkgs.hyperfine ]
     ' -c bash "$script" --in-shell --toolchain "$toolchain" --label "$label" --rows "$rows" --reps "$reps"
@@ -346,12 +350,12 @@ main() {
   measure_host_rows
 
   if [[ "$rows" == all ]]; then
-    if [[ "$toolchain" == nightly ]]; then
+    if [[ "$channel" == "$(pinned_channel)" ]]; then
       measure_cross_rows "$root"
     else
-      printf 'note: skipped the cross rows; scripts/build-*.sh pin %s.\n' "$(pinned_nightly)" 1>&2
-      printf 'note: measure current-stable cross rows from the pre-change commit:\n' 1>&2
-      printf 'note:   bash scripts/measure-rust-toolchains.sh --cross-only --scripts-dir <worktree> --label current-stable\n' 1>&2
+      printf 'note: skipped the cross rows; scripts/build-*.sh pin %s.\n' "$(pinned_channel)" 1>&2
+      printf 'note: measure %s cross rows from a commit that pins it:\n' "$channel" 1>&2
+      printf 'note:   bash scripts/measure-rust-toolchains.sh --cross-only --scripts-dir <worktree> --label %s\n' "$channel" 1>&2
     fi
   fi
 
