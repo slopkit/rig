@@ -57,7 +57,7 @@ pub(super) fn render_agent_page(agent: &StartAgentOption, token_state: &str) -> 
         image = esc(&agent.image),
         pull_note = pull_note,
         connect = if valid {
-            connect_editor_block(&agent.image, None)
+            connect_editor_block(&agent.image)
         } else {
             "<p class=\"agent-card-note\">Set an API token in Settings to mint a connect ticket.</p>"
                 .to_string()
@@ -78,7 +78,7 @@ pub(super) fn render_agent_page(agent: &StartAgentOption, token_state: &str) -> 
 
 /// The agent card frames the shared block in a disclosure; the frame is the only
 /// thing this page owns.
-fn connect_editor_block(agent: &str, session: Option<&str>) -> String {
+fn connect_editor_block(agent: &str) -> String {
     format!(
         r#"<details class="connect-editor" id="connect-editor">
     <summary>Connect an editor</summary>
@@ -86,6 +86,6 @@ fn connect_editor_block(agent: &str, session: Option<&str>) -> String {
 {}
     </div>
   </details>"#,
-        connect_editor(agent, session)
+        connect_editor(agent, None)
     )
 }
