@@ -26,7 +26,7 @@ use crate::sandbox::apply_sandbox_policy;
 use crate::schemas::WorkdirSpec;
 use crate::secret_guard::stop_secret_guard_socket;
 use crate::session::{SessionRecord, SessionSpec, SessionStatus};
-use crate::session_fs::{prepare_session_fs, PrepareInput, SessionFs};
+use crate::session_fs::{prepare_session_fs_deferred, PrepareInput, SessionFs};
 use crate::session_logs::{session_log_store, LogAppend, LogCategory, ProcessChannel};
 use crate::session_processes::{
     session_has_processes, start_session_processes, stop_session_processes,
@@ -274,7 +274,9 @@ impl Backend for NixBackend {
             .find(|(key, _)| key == "GITLAB_HOST")
             .map(|(_, value)| value.clone());
 
-        let fs: SessionFs = prepare_session_fs(
+        // A clone workdir keeps cloning while the home is copied and the agent
+        // server boots; it is joined below, before the session is returned.
+        let (fs, clone): (SessionFs, _) = prepare_session_fs_deferred(
             &self.data_dir,
             &PrepareInput {
                 session_id: spec.id.clone(),
@@ -317,7 +319,26 @@ impl Backend for NixBackend {
         record.avatar_url = outputs.avatar_url.clone();
         record.sandbox = Some(apply_sandbox_policy(&self.workspace_root, "nix"));
 
-        self.start_runtime(&record).await?;
+        if let Err(err) = self.start_runtime(&record).await {
+            if let Some(clone) = clone {
+                clone.abort();
+            }
+            return Err(err);
+        }
+        if let Some(clone) = clone {
+            let cloned = tokio::task::spawn_blocking(move || clone.wait())
+                .await
+                .map_err(|e| RigError::new(format!("git clone failed: {e}")))
+                .and_then(|result| result);
+            if let Err(err) = cloned {
+                // The server is up over a workdir it can never use.
+                stop_session_processes(&record);
+                stop_session_services(&record).await;
+                stop_secret_guard_socket(&record.id);
+                return Err(err);
+            }
+        }
+        runtime_log(format!("session {label} workdir ready"));
         Ok(record)
     }
 
