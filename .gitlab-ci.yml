@@ -320,12 +320,12 @@ publish-cli:
 # Native Rust checks for the rig CLI plus its path dependencies. The release
 # binaries are built (and measured) by the `build-cli-*` / `build-runtime-*`
 # jobs; this job only compiles for tests/lints.
-# Rust toolchain on the NixOS runner: rust-overlay's prebuilt nightly, pinned by
-# date and by flake rev (nixpkgs ships stable only, and the rustup `sh`
-# installer's `rustup-init` cannot run on NixOS — stub-ld). One date covers this
-# job, `rust-toolchain.toml`, scripts/build-*.sh, devenv.nix and layers/rust;
-# `rust-toolchain-drift` below fails when they disagree. The job prints the
-# versions it used, which is the per-path "after" row of the MR table.
+# Rust toolchain on the NixOS runner: rust-overlay's prebuilt stable release,
+# pinned by version and by flake rev (nixpkgs' rustc moves with the nixpkgs rev,
+# and the rustup `sh` installer's `rustup-init` cannot run on NixOS — stub-ld).
+# One release covers this job, `rust-toolchain.toml`, scripts/build-*.sh,
+# devenv.nix and layers/rust; `rust-toolchain-drift` below fails when they
+# disagree. The job prints the versions it used.
 test:
   stage: package
   tags:
@@ -341,9 +341,9 @@ test:
       export CARGO_TARGET_DIR="$HOME/.cache/rig-cargo/host"
       nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
         let
-          overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
+          overlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
           pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
-        in [ pkgs.rust-bin.nightly."2026-10-08".default pkgs.gcc ]
+        in [ pkgs.rust-bin.stable."1.99.1".default pkgs.gcc ]
       ' -c bash -c '
           set -euo pipefail
           rustc -V
@@ -370,7 +370,7 @@ test:
     - if: $CI_COMMIT_BRANCH
       changes: *rig_code_changes
 
-# The one nightly date has to hold in eight places (see
+# The one stable release has to hold in eight places (see
 # scripts/check-rust-toolchain.sh), and every remote flake in a build script has
 # to carry a rev. Cheap, no nix, no cargo: it runs before anything compiles so a
 # drift shows up as its own red job.

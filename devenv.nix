@@ -1,11 +1,15 @@
-{ pkgs, lib, ... }:
+{ pkgs, lib, inputs, ... }:
 let
-  # One pinned Rust nightly for the CLI and runtime builds. devenv cannot read
-  # the repo-root rust-toolchain.toml, so the date and the flake revs are
+  # mbx comes from devenv.yaml. `or null` keeps the module importable from a
+  # project that does not declare the input (a stack that imports this repo).
+  mbx = inputs.mbx.packages.${pkgs.stdenv.hostPlatform.system}.default or null;
+
+  # One pinned stable Rust for the CLI and runtime builds. devenv cannot read
+  # the repo-root rust-toolchain.toml, so the release and the flake revs are
   # repeated here — the same ones .gitlab-ci.yml and scripts/build-*.sh use.
-  # scripts/check-rust-toolchain.sh fails when the dates drift.
-  rustOverlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
-  rust = (pkgs.extend rustOverlay).rust-bin.nightly."2026-10-08".default;
+  # scripts/check-rust-toolchain.sh fails when they drift.
+  rustOverlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
+  rust = (pkgs.extend rustOverlay).rust-bin.stable."1.99.1".default;
 
   # Pin to the Bun this repo is developed against (Cloud Agent / local: 1.4.0).
   # devenv-nixpkgs rolling still ships 1.3.13; override the official release zips.
@@ -52,20 +56,32 @@ in
     # Host C toolchain for build scripts and proc-macros: without it a local
     # `cargo check` fails at the link step with `linker 'cc' not found`.
     pkgs.stdenv.cc
-  ];
+  ] ++ lib.optional (mbx != null) mbx;
 
   languages.javascript.bun.enable = true;
   languages.javascript.bun.package = bun;
 
   # Run the Rust CLI from source.
   scripts.rig.exec = ''
-    exec cargo run --quiet --manifest-path ${toString ./rig-cli/Cargo.toml} -- "$@"
+    exec ${if mbx != null then "mbx" else "cargo"} run --quiet --manifest-path ${toString ./rig-cli/Cargo.toml} -- "$@"
   '';
   scripts.test-rig-vms.exec = ''
     exec bash ${toString ./scripts/test-rig-vms.sh} "$@"
   '';
   enterShell = ''
     export RIG_ROOT="${toString ./.}"
+    # `mbx build|clippy|test` reads compiler outputs other checkouts and CI
+    # already produced from the shared cache on omega (namespace slopkit/rig).
+    # A local shell only reads; only a protected CI branch publishes.
+    # The cache server answers reads only with a bearer token, so point mbx at it
+    # only when one is exported (MBX_REMOTE_TOKEN, the `slopkit` group read
+    # token). Without one, mbx keeps to the local cache in ~/.cache/mbx instead of
+    # logging a 401 per compiler action.
+    if [ -n "''${MBX_REMOTE_TOKEN:-}" ]; then
+      export MBX_REMOTE_URL="''${MBX_REMOTE_URL:-https://mbx-cache.techtailors.net}"
+      export MBX_REMOTE_NAMESPACE="''${MBX_REMOTE_NAMESPACE:-slopkit/rig}"
+      export MBX_REMOTE_MODE="''${MBX_REMOTE_MODE:-read-only}"
+    fi
     ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
       export RIG_BWRAP="${lib.getExe pkgs.bubblewrap}"
       export RIG_VM_OVMF="${pkgs.qemu}/share/qemu/edk2-x86_64-code.fd"
