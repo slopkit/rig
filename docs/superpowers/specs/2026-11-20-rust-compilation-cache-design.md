@@ -128,8 +128,21 @@ were on `slow-disposable`, the spinning-disk pool (22 TB, 96 % full), while the
 - `kubenix/services/mbx-cache.nix` moves the volume to `fast-disposable`. The
   PVC is named `mbx-cache-data-fast` because `storageClassName` is immutable and
   a rename lets `reload-service.sh` create the new volume; the old
-  `mbx-cache-data` PVC stays bound and unused until someone deletes it. The
-  cache is rebuildable, so the move costs one cold build.
+  `mbx-cache-data` PVC stays bound and unused until it is deleted. The cache is
+  rebuildable, so the move costs one cold build.
 - `.mbx` raises the client's attempt timeout and write-stall budget to 120 s, so
   a large blob on a busy runner is not aborted while the server is still writing
   it, and one aborted attempt no longer exhausts the job's whole upload budget.
+
+Wiping one side of the cache is not enough, and the first attempt at the move
+proved it. The metadata row is what makes a blob visible, so with the old rows
+and the new empty volume every read of a visible blob missed storage, made the
+server forget the row, and paid a write for it. A cold burst of those held all
+32 pool connections past the 30 s acquire timeout (`database pool exhausted`,
+`503`), so the warm-up that should have refilled the cache never ran.
+
+The service now owns `mbx-cache-fast` (secret `mbx-cache-db-fast`) next to the
+fresh volume, so row and file start empty together. The old `mbx-cache`
+database, its `mbx-cache-db` secret and the `mbx-cache-data` PVC stay until they
+are removed; the Database is `deletionProtected`, so removing it is a deliberate
+two-step.
