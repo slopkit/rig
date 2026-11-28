@@ -169,12 +169,13 @@ bubblewrap 0.11, which reaches the EROFS.
 The cache sync uploads the closure a publish copied, not the whole local cache
 ([`rig-cli/src/registry/publish.rs`](../../../rig-cli/src/registry/publish.rs)).
 
-`sync_binary_cache_to_s3` walked the whole local `file://` cache dir. That dir keeps every
-image ever built on the machine, so publishing one agent re-PUT thousands of narinfos
-belonging to images it never touched, and every `.narinfo` / `nix-cache-info` was PUT
-unconditionally on each call. A `rig publish --all` synced the same closure again for each
-layer and for every agent composing it, because a layer publish and the agent publish each
-walked the dir: 2k-18k small uploads per publish, which truncated the 4 MB CI job log.
+`sync_binary_cache_to_s3` walked the whole local `file://` cache dir. That dir keeps
+every image ever built on the machine, so publishing one agent re-PUT thousands of
+narinfos belonging to images it never touched, and every `.narinfo` / `nix-cache-info`
+was PUT unconditionally on each call. A `rig publish --all` synced the same closure
+again for each layer and for every agent composing it, because a layer publish and the
+agent publish each walked the dir: 2k-18k small uploads per publish, which truncated the
+4 MB CI job log.
 
 - `sync_binary_cache_to_s3` now takes the store paths the caller just copied and uploads
   that closure only: each `<hash>.narinfo`, the `URL:` NAR beside it, and `nix-cache-info`.
@@ -195,5 +196,10 @@ walked the dir: 2k-18k small uploads per publish, which truncated the 4 MB CI jo
   second image's narinfo in the same dir stays untouched), and `relative_cache_path` by
   `a_narinfo_url_must_stay_inside_the_cache`; `a_narinfo_without_its_nar_is_not_published`
   and `synced_cache_skips_a_key_until_its_size_changes` cover the two skips.
+  `sync_uploads_the_closure_once_and_replaces_only_what_differs` runs the sync against a
+  stub S3 on a local port: the first publish writes 5 objects, the run's own bookkeeping
+  answers a second unit with 0 uploads, a fresh run against the same remote uploads
+  nothing, a longer repaired narinfo is replaced, and a NAR deleted from the remote comes
+  back without a narinfo PUT.
 - The `uploaded` figure in a `published …` line now counts the files this image actually
   added, so it drops to the real work instead of tracking the size of the local cache.

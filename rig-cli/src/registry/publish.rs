@@ -2281,4 +2281,126 @@ mod tests {
         let err = push_layer(&tmp.path().join("src"), "fs/git@v1", &fs).unwrap_err();
         assert!(err.message.contains("missing flake.nix"));
     }
+
+    /// The sync against a stub S3: one object map, answered by HEAD, written by
+    /// PUT. Proves what actually leaves the machine, which the file-list unit
+    /// tests cannot.
+    #[test]
+    fn sync_uploads_the_closure_once_and_replaces_only_what_differs() {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::{Method, StatusCode, Uri};
+        use axum::response::{IntoResponse, Response};
+        use axum::Router;
+
+        type Objects = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+        async fn serve(
+            State(objects): State<Objects>,
+            method: Method,
+            uri: Uri,
+            body: axum::body::Bytes,
+        ) -> Response {
+            let path = uri.path().to_string();
+            match method {
+                Method::HEAD => match objects.lock().unwrap().get(&path) {
+                    Some(bytes) => Response::new(Body::from(bytes.clone())),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                },
+                Method::PUT => {
+                    objects.lock().unwrap().insert(path, body.to_vec());
+                    StatusCode::OK.into_response()
+                }
+                _ => StatusCode::NOT_IMPLEMENTED.into_response(),
+            }
+        }
+
+        let objects: Objects = Objects::default();
+        let (address, server) = block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new().fallback(serve).with_state(objects.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (address, server)
+        });
+
+        let cache = TempTree::new("sync-s3");
+        let root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let dep = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let unrelated = "cccccccccccccccccccccccccccccccc";
+        let root_narinfo = format!(
+            "StorePath: /nix/store/{root}-root\nFileSize: 4\nReferences: {dep}\nURL: nar/root.nar.xz\n"
+        );
+        cache.write(&format!("{root}.narinfo"), &root_narinfo);
+        cache.write("nar/root.nar.xz", "root");
+        cache.write(
+            &format!("{dep}.narinfo"),
+            &format!("StorePath: /nix/store/{dep}-dep\nFileSize: 3\nURL: nar/dep.nar.xz\n"),
+        );
+        cache.write("nar/dep.nar.xz", "dep");
+        cache.write("nix-cache-info", "StoreDir: /nix/store\n");
+        cache.write(
+            &format!("{unrelated}.narinfo"),
+            "URL: nar/unrelated.nar.xz\n",
+        );
+        cache.write("nar/unrelated.nar.xz", "x");
+
+        let client = S3Client::new(
+            S3Credentials {
+                access_key_id: "key".to_string(),
+                secret_access_key: "secret".to_string(),
+                session_token: None,
+                region: None,
+                endpoint: None,
+            },
+            "repo",
+            "garage",
+            Some(format!("http://{address}")),
+        )
+        .unwrap();
+        let store_paths = vec![format!("/nix/store/{root}-root")];
+        let sync = |synced: &SyncedCache| {
+            sync_binary_cache_to_s3(
+                &client,
+                "https://repo.test",
+                cache.path(),
+                &store_paths,
+                synced,
+            )
+            .unwrap()
+        };
+
+        // The first publish writes the two narinfos, their NARs, and the cache
+        // info. The unrelated image in the same dir stays out of it.
+        let synced = SyncedCache::default();
+        assert_eq!(sync(&synced), (5, 0));
+        let keys: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys.len(), 5);
+        assert!(keys.iter().all(|key| !key.contains(unrelated)));
+
+        // The run's own bookkeeping answers a second unit for the same closure.
+        assert_eq!(sync(&synced), (0, 5));
+
+        // A fresh run probes the remote instead: everything matches, so nothing
+        // is uploaded again.
+        assert_eq!(sync(&SyncedCache::default()), (0, 5));
+
+        // A narinfo rewritten by a repair differs in size, so it is replaced.
+        cache.write(
+            &format!("{root}.narinfo"),
+            &format!("{root_narinfo}NarHash: sha256-repaired\n"),
+        );
+        assert_eq!(sync(&SyncedCache::default()), (1, 4));
+
+        // A NAR lost from the remote comes back without a narinfo PUT.
+        objects
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.ends_with("nar/dep.nar.xz"));
+        assert_eq!(sync(&SyncedCache::default()), (1, 4));
+
+        server.abort();
+    }
 }
