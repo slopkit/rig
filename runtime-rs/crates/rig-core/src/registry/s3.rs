@@ -475,19 +475,34 @@ impl S3Client {
         Ok(Some(bytes.to_vec()))
     }
 
-    /// True when the object exists.
-    pub async fn head(&self, key: &str) -> Result<bool, RigError> {
+    /// Size of an existing object in bytes, `None` when the key is missing.
+    ///
+    /// A server that answers without `Content-Length` reports `u64::MAX`, so a
+    /// caller comparing sizes never mistakes "unknown" for "the same bytes".
+    pub async fn head_size(&self, key: &str) -> Result<Option<u64>, RigError> {
         let response = self
             .send_with_retry(reqwest::Method::HEAD, key, EMPTY_SHA256, &[], None)
             .await?;
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(false);
+            return Ok(None);
         }
-        if status.is_success() {
-            return Ok(true);
+        if !status.is_success() {
+            return Err(RigError::new(format!("S3 HEAD {key} failed: {status}")));
         }
-        Err(RigError::new(format!("S3 HEAD {key} failed: {status}")))
+        Ok(Some(
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(u64::MAX),
+        ))
+    }
+
+    /// True when the object exists.
+    pub async fn head(&self, key: &str) -> Result<bool, RigError> {
+        Ok(self.head_size(key).await?.is_some())
     }
 
     /// Delete an object (idempotent; a missing key is not an error).

@@ -14,7 +14,7 @@ use crate::core::output::Output;
 use crate::core::root::require_kit_root;
 use crate::registry::publish::{
     format_publish_line, parse_publish_args, publish_all, publish_image, push_layer,
-    PublishAllArgs, PublishOpts, DEFAULT_REPOSITORY,
+    PublishAllArgs, PublishOpts, SyncedCache, DEFAULT_REPOSITORY,
 };
 use crate::registry::pull::{find_kit_config, load_kit_config, parse_layer_ref};
 use crate::registry::push_source::{find_push_source, resolve_push_image};
@@ -109,6 +109,7 @@ fn publish_one(
             root,
             &format_image_ref(&image_ref),
             PublishOpts { tags: None, system },
+            &SyncedCache::default(),
         )?;
         return Ok(Published {
             line: format_publish_line(&result),
@@ -136,6 +137,7 @@ fn publish_one(
         root,
         &format_image_ref(&image_ref),
         PublishOpts { tags: None, system },
+        &SyncedCache::default(),
     )?;
     Ok(Published {
         line: format_publish_line(&result),

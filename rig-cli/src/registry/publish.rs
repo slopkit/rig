@@ -5,9 +5,9 @@
 //! sync that cache to S3, write each requested tag's business card, and upsert
 //! the repo catalog. Sizes come from the local cache's `narinfo` files.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use regex::Regex;
 
@@ -385,16 +385,21 @@ fn visit_local(
     }
 }
 
+/// Unique narinfo closure for several store paths, read from a local `file://`
+/// cache. A reference the units share is visited once, so a layer closure that
+/// an agent closure also contains is not walked twice.
+pub fn walk_local_closures(cache_dir: &Path, store_paths: &[String]) -> Vec<NarinfoEntry> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for store_path in store_paths {
+        visit_local(cache_dir, &store_path_hash(store_path), &mut seen, &mut out);
+    }
+    out
+}
+
 /// Unique narinfo closure from a local `file://` cache.
 pub fn walk_local_closure(cache_dir: &Path, store_path: &str) -> Vec<NarinfoEntry> {
-    let mut out = Vec::new();
-    visit_local(
-        cache_dir,
-        &store_path_hash(store_path),
-        &mut HashSet::new(),
-        &mut out,
-    );
-    out
+    walk_local_closures(cache_dir, &[store_path.to_string()])
 }
 
 pub fn closure_file_size(entries: &[NarinfoEntry]) -> u64 {
@@ -485,38 +490,101 @@ pub fn card_pull_sizes(cache_dir: &Path, units: &[CardPullUnit]) -> CardPullSize
 // Binary-cache sync
 // ---------------------------------------------------------------------------
 
-fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RigError> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| RigError::new(format!("cannot read {}: {e}", dir.display())))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| RigError::new(format!("cannot read {}: {e}", dir.display())))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|e| RigError::new(format!("cannot stat {}: {e}", path.display())))?;
-        if file_type.is_dir() {
-            walk_files(&path, out)?;
-        } else {
-            out.push(path);
+/// The cache files a pull of `store_paths` reads: every narinfo in their
+/// closure, the NAR each narinfo names, and `nix-cache-info`.
+///
+/// A publish used to walk the whole local cache directory, which keeps every
+/// image ever built on the machine, so publishing one agent re-PUT thousands of
+/// narinfos for images it never touched.
+fn closure_cache_files(cache_dir: &Path, store_paths: &[String]) -> Vec<(String, PathBuf)> {
+    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in walk_local_closures(cache_dir, store_paths) {
+        if entry.hash.is_empty() {
+            continue;
         }
+        // A narinfo is only publishable with the NAR beside it; uploading the
+        // narinfo alone is exactly the dangling entry a pull cannot realize.
+        let Some(url) = entry.url.as_deref().filter(|url| relative_cache_path(url)) else {
+            continue;
+        };
+        let nar = cache_dir.join(url);
+        if !nar.is_file() {
+            continue;
+        }
+        files.insert(url.to_string(), nar);
+        files.insert(
+            format!("{}.narinfo", entry.hash),
+            cache_dir.join(format!("{}.narinfo", entry.hash)),
+        );
     }
-    Ok(())
+    let info = cache_dir.join("nix-cache-info");
+    if info.is_file() {
+        files.insert("nix-cache-info".to_string(), info);
+    }
+    files.into_iter().collect()
 }
 
-/// Metadata files are tiny and must win over a stale remote copy: a narinfo
-/// that points at a missing NAR is exactly the break this repairs, and skipping
-/// it because the key already exists would preserve the break forever.
-fn cache_file_overwrites(rel: &str) -> bool {
+/// A narinfo `URL:` names a file inside the cache (`nar/<hash>.nar.xz`).
+/// Anything else — an absolute URL, an escape — is not a file this publish can
+/// upload.
+fn relative_cache_path(url: &str) -> bool {
+    !url.is_empty()
+        && !url.contains("://")
+        && !url.contains('\\')
+        && !url.starts_with('/')
+        && url
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Metadata files a pull reads before any content, so they must win over a
+/// stale remote copy: a narinfo that points at a missing NAR is exactly the
+/// break the repair fixes, and trusting the key's existence would preserve it
+/// forever. They are compared by size and replaced only when they differ, which
+/// is the only case that repairs anything.
+fn cache_metadata_file(rel: &str) -> bool {
     rel.ends_with(".narinfo") || rel == "nix-cache-info"
 }
 
-/// Upload every file in a local binary cache once. Content-addressed files that
-/// already exist remotely are skipped.
+/// What one `rig publish` run has already ensured is in the remote cache.
+///
+/// One run publishes the layers and then every agent that composes them, so the
+/// same closure is asked for several times. Recording each key with the local
+/// size that was ensured skips the probe; a file rewritten in the meantime (a
+/// repair) changes size and is uploaded again.
+#[derive(Debug, Default)]
+pub struct SyncedCache {
+    keys: Mutex<HashMap<String, u64>>,
+}
+
+impl SyncedCache {
+    fn contains(&self, key: &str, size: u64) -> bool {
+        self.lock().get(key) == Some(&size)
+    }
+
+    fn remember(&self, key: &str, size: u64) {
+        self.lock().insert(key.to_string(), size);
+    }
+
+    /// Layer publishes run on their own threads; a thread that panicked while
+    /// holding the map does not make the other threads' bookkeeping wrong.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Upload the cache files a pull of `store_paths` needs. Content-addressed NARs
+/// that already exist remotely are skipped, and so is metadata the remote copy
+/// already matches, so republishing an unchanged closure uploads nothing while a
+/// stale narinfo is still replaced.
 pub fn sync_binary_cache_to_s3(
     client: &S3Client,
     repo: &str,
     local_dir: &Path,
+    store_paths: &[String],
+    synced: &SyncedCache,
 ) -> Result<(u64, u64), RigError> {
     if !local_dir.exists() {
         return Err(RigError::new(format!(
@@ -525,19 +593,24 @@ pub fn sync_binary_cache_to_s3(
         )));
     }
     let prefix = cache_object_prefix(repo);
-    let mut files = Vec::new();
-    walk_files(local_dir, &mut files)?;
-    files.sort();
     let mut uploaded = 0u64;
     let mut skipped = 0u64;
-    for file in files {
-        let rel = file
-            .strip_prefix(local_dir)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (rel, file) in closure_cache_files(local_dir, store_paths) {
         let key = format!("{prefix}/{rel}");
-        if !cache_file_overwrites(&rel) && block_on(client.head(&key))? {
+        let size = std::fs::metadata(&file)
+            .map_err(|e| RigError::new(format!("cannot stat {}: {e}", file.display())))?
+            .len();
+        if synced.contains(&key, size) {
+            skipped += 1;
+            continue;
+        }
+        let present = if cache_metadata_file(&rel) {
+            block_on(client.head_size(&key))? == Some(size)
+        } else {
+            block_on(client.head(&key))?
+        };
+        if present {
+            synced.remember(&key, size);
             skipped += 1;
             continue;
         }
@@ -545,6 +618,7 @@ pub fn sync_binary_cache_to_s3(
             .map_err(|e| RigError::new(format!("cannot read {}: {e}", file.display())))?;
         log(&format!("cache {rel}: uploading ({} B)", bytes.len()));
         block_on(client.put(&key, &bytes, cache_content_type(&rel)))?;
+        synced.remember(&key, size);
         uploaded += 1;
     }
     log(&format!(
@@ -567,10 +641,12 @@ fn push_paths_to_cache(
     client: &S3Client,
     repo: &str,
     store_paths: &[String],
+    synced: &SyncedCache,
 ) -> Result<u64, RigError> {
     let cache_dir = default_cache_dir();
     copy_to_cache(&cache_dir, store_paths)?;
-    let (uploaded, _skipped) = sync_binary_cache_to_s3(client, repo, &cache_dir)?;
+    let (uploaded, _skipped) =
+        sync_binary_cache_to_s3(client, repo, &cache_dir, store_paths, synced)?;
     Ok(uploaded)
 }
 
@@ -770,6 +846,7 @@ fn publish_layer_image(
     tags: &[String],
     catalog: &RepoCatalog,
     system: NixSystem,
+    synced: &SyncedCache,
 ) -> Result<PublishedLayer, RigError> {
     log(&format!("layer {name}: evaluating"));
     let layer = eval_layer(root, name)?;
@@ -823,7 +900,7 @@ fn publish_layer_image(
     let archive = archive_resolved_layer(root, &layer)?;
 
     if !layer.packages.is_empty() {
-        uploaded = push_paths_to_cache(client, repo, std::slice::from_ref(&store_path))?;
+        uploaded = push_paths_to_cache(client, repo, std::slice::from_ref(&store_path), synced)?;
         size_bytes = local_closure_file_size(&default_cache_dir(), &store_path);
     }
 
@@ -895,10 +972,14 @@ fn layer_closure(store_path: &str, size_bytes: u64) -> CardSystemClosure {
 }
 
 /// Publish one image (parsed from `image`) to its repository.
+///
+/// `synced` is shared by every image one command publishes, so a path an image
+/// already uploaded is not probed again by the next.
 pub fn publish_image(
     root: &Path,
     image: &str,
     opts: PublishOpts,
+    synced: &SyncedCache,
 ) -> Result<PublishResult, RigError> {
     let reference = parse_image_ref(image, None, ImageKind::Agent)?;
     let system = match opts.system {
@@ -909,7 +990,7 @@ pub fn publish_image(
     log("loading S3 credentials");
     let creds = load_s3_credentials(root)?;
     let client = S3Client::for_repo(&reference.repo, creds)?;
-    publish_image_with_client(root, &reference, &client, opts, system)
+    publish_image_with_client(root, &reference, &client, opts, system, synced)
 }
 
 fn publish_image_with_client(
@@ -918,6 +999,7 @@ fn publish_image_with_client(
     client: &S3Client,
     opts: PublishOpts,
     system: NixSystem,
+    synced: &SyncedCache,
 ) -> Result<PublishResult, RigError> {
     let tags_to_write = normalize_publish_tags(
         opts.tags
@@ -938,6 +1020,7 @@ fn publish_image_with_client(
             &tags_to_write,
             &catalog,
             system,
+            synced,
         )?;
         if !published.unchanged {
             upsert_catalog_entry(&mut catalog, catalog_entry_from_card(&published.card));
@@ -983,6 +1066,7 @@ fn publish_image_with_client(
                         tags_ref,
                         catalog_ref,
                         system,
+                        synced,
                     )
                 })
             })
@@ -1058,12 +1142,17 @@ fn publish_image_with_client(
         });
     }
 
-    let root_push =
-        push_paths_to_cache(client, &reference.repo, std::slice::from_ref(&store_path))?;
+    let root_push = push_paths_to_cache(
+        client,
+        &reference.repo,
+        std::slice::from_ref(&store_path),
+        synced,
+    )?;
     let home_push = push_paths_to_cache(
         client,
         &reference.repo,
         std::slice::from_ref(&materialize_path),
+        synced,
     )?;
 
     let cache_dir = default_cache_dir();
@@ -1213,6 +1302,7 @@ pub fn publish_all(
         .unwrap_or_else(|| "latest".to_string());
     let images = catalog_publish_images(repo, &selection.layers, &selection.agents, &primary);
     let mut results = Vec::new();
+    let synced = SyncedCache::default();
     for image in images {
         results.push(publish_image(
             root,
@@ -1221,6 +1311,7 @@ pub fn publish_all(
                 tags: Some(publish_tags.clone()),
                 system: opts.system,
             },
+            &synced,
         )?);
     }
     Ok(results)
@@ -1625,11 +1716,77 @@ mod tests {
     }
 
     #[test]
-    fn cache_metadata_is_always_overwritten() {
-        assert!(cache_file_overwrites("abc.narinfo"));
-        assert!(cache_file_overwrites("nix-cache-info"));
-        assert!(!cache_file_overwrites("nar/abc.nar.xz"));
-        assert!(!cache_file_overwrites("nar/abc.nar.zst"));
+    fn cache_metadata_is_compared_not_trusted() {
+        assert!(cache_metadata_file("abc.narinfo"));
+        assert!(cache_metadata_file("nix-cache-info"));
+        assert!(!cache_metadata_file("nar/abc.nar.xz"));
+        assert!(!cache_metadata_file("nar/abc.nar.zst"));
+    }
+
+    #[test]
+    fn sync_covers_the_closure_not_the_whole_cache() {
+        let tree = TempTree::new("sync-closure");
+        let root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let dep = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let unrelated = "cccccccccccccccccccccccccccccccc";
+        // The root's reference is what puts the dependency in the closure.
+        tree.write(
+            &format!("{root}.narinfo"),
+            &format!("URL: nar/root.nar.xz\nReferences: {dep}\n"),
+        );
+        tree.write("nar/root.nar.xz", "x");
+        tree.write(&format!("{dep}.narinfo"), "URL: nar/dep.nar.xz\n");
+        tree.write("nar/dep.nar.xz", "x");
+        // Another image's narinfo sits in the same cache dir. It is not in this
+        // closure, so this publish must not touch it.
+        tree.write(
+            &format!("{unrelated}.narinfo"),
+            "URL: nar/unrelated.nar.xz\n",
+        );
+        tree.write("nar/unrelated.nar.xz", "x");
+        tree.write("nix-cache-info", "StoreDir: /nix/store\n");
+
+        let files = closure_cache_files(tree.path(), &[format!("/nix/store/{root}-root")]);
+        let rels: Vec<String> = files.into_iter().map(|(rel, _)| rel).collect();
+        assert_eq!(
+            rels,
+            vec![
+                format!("{root}.narinfo"),
+                format!("{dep}.narinfo"),
+                "nar/dep.nar.xz".to_string(),
+                "nar/root.nar.xz".to_string(),
+                "nix-cache-info".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_narinfo_without_its_nar_is_not_published() {
+        let tree = TempTree::new("sync-dangling");
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        tree.write(&format!("{hash}.narinfo"), "URL: nar/missing.nar.xz\n");
+        let files = closure_cache_files(tree.path(), &[format!("/nix/store/{hash}-x")]);
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn a_narinfo_url_must_stay_inside_the_cache() {
+        assert!(relative_cache_path("nar/abc.nar.xz"));
+        assert!(!relative_cache_path("../abc.nar.xz"));
+        assert!(!relative_cache_path("nar/../../etc/passwd"));
+        assert!(!relative_cache_path("/nix/store/abc.nar.xz"));
+        assert!(!relative_cache_path("https://example.test/abc.nar.xz"));
+        assert!(!relative_cache_path(""));
+    }
+
+    #[test]
+    fn synced_cache_skips_a_key_until_its_size_changes() {
+        let synced = SyncedCache::default();
+        assert!(!synced.contains("cache/abc.narinfo", 10));
+        synced.remember("cache/abc.narinfo", 10);
+        assert!(synced.contains("cache/abc.narinfo", 10));
+        // A repair rewrites the narinfo; the new size must be probed again.
+        assert!(!synced.contains("cache/abc.narinfo", 11));
     }
 
     fn cfg_with_layer_registry(registry: &str, base_url: &str) -> KitConfig {

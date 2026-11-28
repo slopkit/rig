@@ -36,7 +36,8 @@ pub fn narinfo_value(text: &str, prefix: &str) -> Option<String> {
         .map(|value| value.trim().to_string())
 }
 
-/// One narinfo file's fields, as publish needs them for sizes.
+/// One narinfo file's fields, as publish needs them: sizes from
+/// `FileSize:`, and the NAR a cache has to carry from `URL:`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NarinfoEntry {
     /// Hash of the store path this file describes (`""` when the file names none).
@@ -47,6 +48,8 @@ pub struct NarinfoEntry {
     pub references: Vec<String>,
     /// `StorePath:`, absent in a hand-written or truncated file.
     pub store_path: Option<String>,
+    /// `URL:`, the NAR file beside the narinfo (`nar/<hash>.nar.xz`).
+    pub url: Option<String>,
 }
 
 /// Read a narinfo file's text into the fields publish counts.
@@ -69,6 +72,7 @@ pub fn parse_narinfo(text: &str) -> NarinfoEntry {
         file_size,
         references,
         store_path,
+        url: narinfo_value(text, "URL:"),
     }
 }
 
@@ -90,11 +94,13 @@ mod tests {
     fn fields_are_read_by_prefix() {
         let text = "StorePath: /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-x\n\
                     FileSize: 20\n\
-                    References: cccccccccccccccccccccccccccccccc\n";
+                    References: cccccccccccccccccccccccccccccccc\n\
+                    URL: nar/0123456789abcdef.nar.xz\n";
         let entry = parse_narinfo(text);
         assert_eq!(entry.hash, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         assert_eq!(entry.file_size, 20);
         assert_eq!(entry.references, vec!["cccccccccccccccccccccccccccccccc"]);
+        assert_eq!(entry.url.as_deref(), Some("nar/0123456789abcdef.nar.xz"));
         assert_eq!(
             entry.store_path.as_deref(),
             Some("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-x")
