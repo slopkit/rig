@@ -3,6 +3,7 @@
 
 use rig_core::core::html::{self, esc};
 
+use super::connect_editor::connect_editor;
 use super::script_chat::CHAT_SCRIPT;
 use super::script_process::PROCESS_SCRIPT;
 use super::shell::{page_document, page_scripts, site_navbar, stop_form, Page, DETAIL_CSS};
@@ -11,8 +12,8 @@ use super::{
     LOGS_WS_STALE_MS, LOG_CATEGORIES,
 };
 
-/// The "connect an editor" modal: same content as the agent card block, opened
-/// from the Process tab so it does not take space above the chat.
+/// The session page frames the shared block in a modal, opened from the Process
+/// tab so it does not take space above the chat.
 pub(super) fn connect_editor_modal(agent: &str, session: &str) -> String {
     format!(
         r##"<dialog class="connect-editor-modal" id="connect-editor-dialog">
@@ -21,46 +22,10 @@ pub(super) fn connect_editor_modal(agent: &str, session: &str) -> String {
       <h2>Connect an editor</h2>
       <button type="button" class="link-btn" data-close-connect-editor>Close</button>
     </div>
-    <p>Run this in a terminal, or open the link. Both set the runtime and add the agent to your editor.</p>
-    <button type="button" class="link-btn" id="connect-editor-mint">Show command</button>
-    <pre id="connect-editor-output" hidden></pre>
-    <p class="connect-editor-note">Then start a thread in the editor and pick the entry rig added. A pinned session stays here for <code>rig acp --session</code>.</p>
-    <p class="connect-editor-note"><a href="/agents/{agent_path}">Agent card</a>: image, secrets, and a connect command without a session.</p>
+{}
   </div>
-  <script>
-    (() => {{
-      const agent = {agent};
-      const session = {session};
-      const button = document.getElementById("connect-editor-mint");
-      const output = document.getElementById("connect-editor-output");
-      if (!button || !output) return;
-      button.addEventListener("click", async () => {{
-        button.disabled = true;
-        try {{
-          const response = await fetch("/v1/connect-tickets", {{ method: "POST", credentials: "same-origin" }});
-          if (!response.ok) throw new Error("the runtime refused to mint a ticket");
-          const {{ ticket }} = await response.json();
-          const runtime = location.origin;
-          const params = new URLSearchParams({{ runtime, agent, ticket }});
-          const link = "rig://acp?" + params.toString();
-          const lines = ["rig acp --link '" + link + "'"];
-          lines.push("");
-          lines.push("rig acp --runtime " + runtime + " --agent " + agent + " --session " + session);
-          output.textContent = lines.join("\n");
-          output.hidden = false;
-        }} catch (error) {{
-          output.textContent = String(error);
-          output.hidden = false;
-        }} finally {{
-          button.disabled = false;
-        }}
-      }});
-    }})();
-  </script>
 </dialog>"##,
-        agent_path = rig_core::core::url::encode_path_segment(agent),
-        agent = html::script_json(agent),
-        session = html::script_json(session),
+        connect_editor(agent, Some(session))
     )
 }
 
