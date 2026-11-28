@@ -6,8 +6,10 @@
 //!
 //! This file keeps the router, the middleware, the handlers, and the view types
 //! the handlers fill. A page's markup lives in `page_<name>`, an embedded script
-//! body in `script_<name>`, and the furniture every page composes in `shell`.
+//! body in `script_<name>`, the furniture every page composes in `shell`, and a
+//! block two pages show in its own module (`connect_editor`).
 
+mod connect_editor;
 mod page_agent;
 mod page_detail;
 mod page_error;

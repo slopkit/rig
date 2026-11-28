@@ -152,14 +152,17 @@ rig runtime stop
 Bare `devenv shell` / direnv is monorepo DX only (Bun, git, rig, bubblewrap) — no agent layers.
 Agent tools live in the session root: `rig build` then `rig shell` / `rig attach`.
 Inside devenv, `rig` is on PATH and runs the Rust CLI (`cargo run --manifest-path rig-cli/Cargo.toml --`).
-On Linux the shell also carries the pinned Rust nightly and `pkgs.stdenv.cc`, so `cargo check --workspace`,
+On Linux the shell also carries the pinned stable Rust (`1.99.1`), `mbx`, and `pkgs.stdenv.cc`, so `cargo check --workspace`,
 `cargo clippy` and `cargo test` run from the checkout. That is the only place a local compile is possible:
 a `rig` session root has no cargo and no C compiler, so clippy there is CI-only.
 
-The compile cache is opt-in: `bash scripts/install-mbx.sh` installs the pinned
-[`mbx`](https://mr-boxington.jdx.dev/) client into `~/.local/bin`, and
-`mbx build --manifest-path rig-cli/Cargo.toml` reuses it. Without `MBX_REMOTE_*`
-the store stays local under `~/.cache/mbx`.
+The dev shell carries the pinned [`mbx`](https://mr-boxington.jdx.dev/)
+compilation cache: run `mbx build|clippy|test --manifest-path rig-cli/Cargo.toml`
+instead of `cargo`, and the `rig` script already does. Export `MBX_REMOTE_TOKEN`
+(the `slopkit` group read token) before entering the shell to read what CI
+compiled from `mbx-cache.techtailors.net`; without it the store stays local under
+`~/.cache/mbx`. Outside devenv, `bash scripts/install-mbx.sh` installs the same
+release into `~/.local/bin`.
 
 ## Direnv
 

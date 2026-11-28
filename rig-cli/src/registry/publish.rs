@@ -12,7 +12,6 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::core::async_rt::block_on;
-use crate::core::avatar::svg_avatar;
 use crate::core::card::{
     ArtifactCard, CardFlake, CardSystemClosure, CardSystemLayer, CardVersion, RepoCatalog,
 };
@@ -22,9 +21,10 @@ use rig_nix::system::{host_nix_system, parse_nix_system, NixSystem};
 
 use crate::core::nix_system::try_closure_for_system;
 use crate::core::time::now_rfc3339_millis;
+use crate::registry::avatar::{avatar_file, AvatarFile};
 use crate::registry::cache_sync::{
     agent_publish_pull_units, card_pull_sizes, local_closure_file_size, push_paths_to_cache,
-    CardPullSizes,
+    CardPullSizes, SyncedCache,
 };
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
@@ -38,7 +38,7 @@ use crate::registry::pull::{
     KitConfig,
 };
 use crate::registry::s3::{public_object_url, split_s3_repo, S3Client, S3Credentials};
-use crate::session::secrets_s3::load_s3_credentials;
+use rig_core::session::secrets_s3::load_s3_credentials;
 use rig_nix::build::{build_out_path, flake_installable};
 use rig_nix::cache::default_cache_dir;
 use rig_nix::eval::{eval_agent, eval_catalog, eval_layer};
@@ -297,33 +297,6 @@ pub fn same_published_store(
     true
 }
 
-pub(crate) struct AvatarFile {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) content_type: &'static str,
-    pub(crate) file: &'static str,
-}
-
-pub(crate) fn avatar_file(root: &Path, name: &str) -> AvatarFile {
-    let png = root
-        .join("assets")
-        .join("avatars")
-        .join(format!("avatar-{name}.png"));
-    if png.exists() {
-        if let Ok(bytes) = std::fs::read(&png) {
-            return AvatarFile {
-                bytes,
-                content_type: "image/png",
-                file: "avatar.png",
-            };
-        }
-    }
-    AvatarFile {
-        bytes: svg_avatar(name),
-        content_type: "image/svg+xml",
-        file: "avatar.svg",
-    }
-}
-
 fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Result<(), RigError> {
     block_on(client.put(key, text.as_bytes(), content_type))
 }
@@ -331,11 +304,15 @@ fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Res
 /// Write `card.json`, the HTML page, and the avatar for one tag. Tags are
 /// authoritative: publishing `@v1` never writes `@latest` — pass `--tag latest`
 /// (or a ref tagged `latest`) to move the moving tag.
+///
+/// `avatar` is the caller's one [`AvatarFile`] for this artifact, so the bytes
+/// written under a tag are the bytes the card named — a second look at the
+/// workspace could answer differently.
 fn write_card_objects(
     client: &S3Client,
-    root: &Path,
     image_ref: &ImageRef,
     card: &ArtifactCard,
+    avatar: &AvatarFile,
 ) -> Result<(), RigError> {
     let prefix = object_prefix(image_ref);
     let html = render_artifact_card(card);
@@ -348,7 +325,6 @@ fn write_card_objects(
         "application/json",
     )?;
     put_text(client, &prefix, &html, "text/html; charset=utf-8")?;
-    let avatar = avatar_file(root, &image_ref.name);
     let key = format!("{prefix}/{}", avatar.file);
     block_on(client.put(&key, &avatar.bytes, avatar.content_type))?;
     Ok(())
@@ -580,6 +556,7 @@ fn publish_layer_image(
     tags: &[String],
     catalog: &RepoCatalog,
     system: NixSystem,
+    synced: &SyncedCache,
 ) -> Result<PublishedLayer, RigError> {
     log(&format!("layer {name}: evaluating"));
     let layer = eval_layer(root, name)?;
@@ -633,9 +610,13 @@ fn publish_layer_image(
     let archive = archive_resolved_layer(root, &layer)?;
 
     if !layer.packages.is_empty() {
-        uploaded = push_paths_to_cache(client, repo, std::slice::from_ref(&store_path))?;
+        uploaded = push_paths_to_cache(client, repo, std::slice::from_ref(&store_path), synced)?;
         size_bytes = local_closure_file_size(&default_cache_dir(), &store_path);
     }
+
+    // One decision for the whole artifact: the file name the card promises and
+    // the bytes written under each tag come from this.
+    let avatar = avatar_file(root, name);
 
     let next_versions = next_card_versions(tags, versions, size_bytes);
     let mut card: Option<ArtifactCard> = None;
@@ -672,7 +653,7 @@ fn publish_layer_image(
         log(&format!("layer {name}: writing card @{tag}"));
         let archive_key = format!("{}/{}", object_prefix(&tag_ref), archive.file_name);
         block_on(client.put(&archive_key, &archive.bytes, "application/gzip"))?;
-        write_card_objects(client, root, &tag_ref, &stamped)?;
+        write_card_objects(client, &tag_ref, &stamped, &avatar)?;
         card = Some(stamped);
     }
     let card = card.expect("at least one tag");
@@ -701,10 +682,14 @@ fn layer_closure(store_path: &str, size_bytes: u64) -> CardSystemClosure {
 }
 
 /// Publish one image (parsed from `image`) to its repository.
+///
+/// `synced` is shared by every image one command publishes, so a path an image
+/// already uploaded is not probed again by the next.
 pub fn publish_image(
     root: &Path,
     image: &str,
     opts: PublishOpts,
+    synced: &SyncedCache,
 ) -> Result<PublishResult, RigError> {
     let reference = parse_image_ref(image, None, ImageKind::Agent)?;
     let system = match opts.system {
@@ -715,7 +700,7 @@ pub fn publish_image(
     log("loading S3 credentials");
     let creds = load_s3_credentials(root)?;
     let client = S3Client::for_repo(&reference.repo, creds)?;
-    publish_image_with_client(root, &reference, &client, opts, system)
+    publish_image_with_client(root, &reference, &client, opts, system, synced)
 }
 
 fn publish_image_with_client(
@@ -724,6 +709,7 @@ fn publish_image_with_client(
     client: &S3Client,
     opts: PublishOpts,
     system: NixSystem,
+    synced: &SyncedCache,
 ) -> Result<PublishResult, RigError> {
     let tags_to_write = normalize_publish_tags(
         opts.tags
@@ -744,6 +730,7 @@ fn publish_image_with_client(
             &tags_to_write,
             &catalog,
             system,
+            synced,
         )?;
         if !published.unchanged {
             upsert_catalog_entry(&mut catalog, catalog_entry_from_card(&published.card));
@@ -789,6 +776,7 @@ fn publish_image_with_client(
                         tags_ref,
                         catalog_ref,
                         system,
+                        synced,
                     )
                 })
             })
@@ -864,12 +852,17 @@ fn publish_image_with_client(
         });
     }
 
-    let root_push =
-        push_paths_to_cache(client, &reference.repo, std::slice::from_ref(&store_path))?;
+    let root_push = push_paths_to_cache(
+        client,
+        &reference.repo,
+        std::slice::from_ref(&store_path),
+        synced,
+    )?;
     let home_push = push_paths_to_cache(
         client,
         &reference.repo,
         std::slice::from_ref(&materialize_path),
+        synced,
     )?;
 
     let cache_dir = default_cache_dir();
@@ -894,6 +887,7 @@ fn publish_image_with_client(
     let totals = publish_totals(&layer_results);
     let uploaded = totals.uploaded + root_push + home_push;
 
+    let avatar = avatar_file(root, &reference.name);
     let next_versions = next_card_versions(
         &tags_to_write,
         versions_for(&catalog, ImageKind::Agent, &reference.name),
@@ -963,7 +957,7 @@ fn publish_image_with_client(
             tag: tag.clone(),
             ..reference.clone()
         };
-        write_card_objects(client, root, &tag_ref, &stamped)?;
+        write_card_objects(client, &tag_ref, &stamped, &avatar)?;
         card = Some(stamped);
     }
     let card = card.expect("at least one tag");
@@ -1018,6 +1012,7 @@ pub fn publish_all(
         .unwrap_or_else(|| "latest".to_string());
     let images = catalog_publish_images(repo, &selection.layers, &selection.agents, &primary);
     let mut results = Vec::new();
+    let synced = SyncedCache::default();
     for image in images {
         results.push(publish_image(
             root,
@@ -1026,6 +1021,7 @@ pub fn publish_all(
                 tags: Some(publish_tags.clone()),
                 system: opts.system,
             },
+            &synced,
         )?);
     }
     Ok(results)

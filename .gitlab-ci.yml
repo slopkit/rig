@@ -101,6 +101,14 @@ variables:
       if [ -n "${MBX_REMOTE_TOKEN:-}" ]; then
         export MBX_REMOTE_URL="https://mbx-cache.techtailors.net"
         export MBX_REMOTE_NAMESPACE="slopkit/rig"
+        # A compiler-cache blob runs to 62 MB and the runner is busy compiling
+        # while it uploads, so the default 30 s attempt timeout aborts uploads
+        # the server would have finished — and one such abort spends the whole
+        # default write-stall budget, so every later blob in the job skips the
+        # remote. Give an attempt 120 s and keep the "a cache that is down costs
+        # about one timeout" bound by raising the budget with it.
+        export MBX_HTTP_TIMEOUT=120
+        export MBX_HTTP_WRITE_STALL_BUDGET=120
         echo "mbx: remote cache $MBX_REMOTE_URL ($MBX_REMOTE_MODE)"
       else
         echo "mbx: no cache token in this pipeline; local cache only"
@@ -320,12 +328,12 @@ publish-cli:
 # Native Rust checks for the rig CLI plus its path dependencies. The release
 # binaries are built (and measured) by the `build-cli-*` / `build-runtime-*`
 # jobs; this job only compiles for tests/lints.
-# Rust toolchain on the NixOS runner: rust-overlay's prebuilt nightly, pinned by
-# date and by flake rev (nixpkgs ships stable only, and the rustup `sh`
-# installer's `rustup-init` cannot run on NixOS — stub-ld). One date covers this
-# job, `rust-toolchain.toml`, scripts/build-*.sh, devenv.nix and layers/rust;
-# `rust-toolchain-drift` below fails when they disagree. The job prints the
-# versions it used, which is the per-path "after" row of the MR table.
+# Rust toolchain on the NixOS runner: rust-overlay's prebuilt stable release,
+# pinned by version and by flake rev (nixpkgs' rustc moves with the nixpkgs rev,
+# and the rustup `sh` installer's `rustup-init` cannot run on NixOS — stub-ld).
+# One release covers this job, `rust-toolchain.toml`, scripts/build-*.sh,
+# devenv.nix and layers/rust; `rust-toolchain-drift` below fails when they
+# disagree. The job prints the versions it used.
 test:
   stage: package
   tags:
@@ -341,9 +349,9 @@ test:
       export CARGO_TARGET_DIR="$HOME/.cache/rig-cargo/host"
       nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
         let
-          overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
+          overlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
           pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
-        in [ pkgs.rust-bin.nightly."2026-10-08".default pkgs.gcc ]
+        in [ pkgs.rust-bin.stable."1.99.1".default pkgs.gcc ]
       ' -c bash -c '
           set -euo pipefail
           rustc -V
@@ -370,7 +378,7 @@ test:
     - if: $CI_COMMIT_BRANCH
       changes: *rig_code_changes
 
-# The one nightly date has to hold in eight places (see
+# The one stable release has to hold in eight places (see
 # scripts/check-rust-toolchain.sh), and every remote flake in a build script has
 # to carry a rev. Cheap, no nix, no cargo: it runs before anything compiles so a
 # drift shows up as its own red job.
@@ -381,6 +389,24 @@ rust-toolchain-drift:
   needs: []
   script:
     - bash scripts/check-rust-toolchain.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
+    - if: $CI_COMMIT_BRANCH
+      changes: *rig_code_changes
+
+# The deploy gate decides whether a push restarts the production runtime, and
+# its verdict only counts when the content-addressed tag reaches the Push
+# component. When that handoff broke, every push tagged the image with the commit
+# SHA and the gate could never skip, so each pipeline restarted the runtime. The
+# check needs no cluster and no nix; a stub `kubectl` stands in for production.
+deploy-gate:
+  stage: package
+  tags:
+    - nix
+  needs: []
+  script:
+    - bash scripts/test-deploy-gate.sh
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
@@ -565,7 +591,18 @@ deploy:
   # skip flag the `wait` job reads.
   before_script:
     - !reference [.push:ci-before, before_script]
-    - bash scripts/deploy-gate.sh
+    # A child process cannot export into this shell, so the gate writes the
+    # content-addressed tag to `deploy-image.env` and we source it here. Without
+    # the source the Push component tags the image with the commit SHA, the live
+    # tag never equals the gate's fingerprint, and every push restarts the
+    # runtime.
+    - |
+      bash scripts/deploy-gate.sh
+      set -a
+      # shellcheck disable=SC1091
+      . ./deploy-image.env
+      set +a
+      echo "deploy-gate: image tag GIT_COMMIT=${GIT_COMMIT:-<commit>}"
   artifacts:
     reports:
       dotenv: deploy-image.env

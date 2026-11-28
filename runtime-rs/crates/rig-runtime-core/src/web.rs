@@ -220,7 +220,7 @@ pub fn list_start_agent_options(
 }
 
 fn option_from_row(row: PulledAgentVersion) -> StartAgentOption {
-    let avatar_src = agent_avatar_src(&row.name, &row.image, row.avatar_url.as_deref());
+    let avatar_src = agent_avatar_src(&row.name, row.avatar_url.as_deref());
     StartAgentOption {
         avatar_src,
         // An avatar off the card's `avatarUrl` is the local truth; a derived
@@ -239,7 +239,6 @@ fn option_from_catalog(entry: &RepoCatalogEntry) -> StartAgentOption {
     let image = catalog_image_ref(entry);
     let avatar_src = agent_avatar_src(
         &entry.name,
-        &image,
         Some(entry.avatar_url.as_str()).filter(|url| !url.is_empty()),
     );
     StartAgentOption {
@@ -271,11 +270,7 @@ fn catalog_image_ref(entry: &RepoCatalogEntry) -> String {
 /// the catalog's avatar when its own card carried none.
 fn fill_from_catalog(existing: &mut StartAgentOption, entry: &RepoCatalogEntry) {
     if !existing.avatar_from_card && !entry.avatar_url.is_empty() {
-        existing.avatar_src = agent_avatar_src(
-            &existing.name,
-            &existing.image,
-            Some(entry.avatar_url.as_str()),
-        );
+        existing.avatar_src = agent_avatar_src(&existing.name, Some(entry.avatar_url.as_str()));
         existing.avatar_from_card = true;
     }
     if existing.description.is_empty() {
@@ -306,7 +301,7 @@ fn latest_pulled_agent_rows(agents: Vec<PulledAgentVersion>) -> Vec<PulledAgentV
 
 /// The avatar a start-form row or a card shows: the supplied URL when it is
 /// absolute or rooted, else the generated mark for `name`.
-pub fn agent_avatar_src(name: &str, _image: &str, avatar_url: Option<&str>) -> String {
+pub fn agent_avatar_src(name: &str, avatar_url: Option<&str>) -> String {
     let spec = avatar_url.unwrap_or("").trim();
     if spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with('/') {
         return spec.to_string();

@@ -1,14 +1,15 @@
 //! Binary-cache sizes and upload.
 //!
-//! What a published image costs to pull and what the repo has to hold: walk a
-//! local `file://` cache for a store path's closure, give each pull unit the
-//! NARs only it needs, and push the cache to S3 — rewriting the metadata files,
-//! skipping a NAR that is already there.
+//! What a published image costs to pull and what the repo has to hold: walk the
+//! closure of the store paths a publish copied, give each pull unit the NARs only
+//! it needs, and push that closure to S3 — replacing the metadata a stale remote
+//! copy would otherwise keep, skipping everything already there.
 //!
 //! Layer sources, cards, tags and the publish flow belong to their own modules.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::core::async_rt::block_on;
 use crate::core::error::RigError;
@@ -42,16 +43,21 @@ fn visit_local(
     }
 }
 
+/// Unique narinfo closure for several store paths, read from a local `file://`
+/// cache. A reference the units share is visited once, so a layer closure that
+/// an agent closure also contains is not walked twice.
+fn walk_local_closures(cache_dir: &Path, store_paths: &[String]) -> Vec<NarinfoEntry> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for store_path in store_paths {
+        visit_local(cache_dir, &store_path_hash(store_path), &mut seen, &mut out);
+    }
+    out
+}
+
 /// Unique narinfo closure from a local `file://` cache.
 fn walk_local_closure(cache_dir: &Path, store_path: &str) -> Vec<NarinfoEntry> {
-    let mut out = Vec::new();
-    visit_local(
-        cache_dir,
-        &store_path_hash(store_path),
-        &mut HashSet::new(),
-        &mut out,
-    );
-    out
+    walk_local_closures(cache_dir, &[store_path.to_string()])
 }
 
 fn closure_file_size(entries: &[NarinfoEntry]) -> u64 {
@@ -142,38 +148,101 @@ pub(crate) fn card_pull_sizes(cache_dir: &Path, units: &[CardPullUnit]) -> CardP
 // Binary-cache sync
 // ---------------------------------------------------------------------------
 
-fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RigError> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| RigError::new(format!("cannot read {}: {e}", dir.display())))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| RigError::new(format!("cannot read {}: {e}", dir.display())))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|e| RigError::new(format!("cannot stat {}: {e}", path.display())))?;
-        if file_type.is_dir() {
-            walk_files(&path, out)?;
-        } else {
-            out.push(path);
+/// The cache files a pull of `store_paths` reads: every narinfo in their
+/// closure, the NAR each narinfo names, and `nix-cache-info`.
+///
+/// A publish used to walk the whole local cache directory, which keeps every
+/// image ever built on the machine, so publishing one agent re-PUT thousands of
+/// narinfos for images it never touched.
+fn closure_cache_files(cache_dir: &Path, store_paths: &[String]) -> Vec<(String, PathBuf)> {
+    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in walk_local_closures(cache_dir, store_paths) {
+        if entry.hash.is_empty() {
+            continue;
         }
+        // A narinfo is only publishable with the NAR beside it; uploading the
+        // narinfo alone is exactly the dangling entry a pull cannot realize.
+        let Some(url) = entry.url.as_deref().filter(|url| relative_cache_path(url)) else {
+            continue;
+        };
+        let nar = cache_dir.join(url);
+        if !nar.is_file() {
+            continue;
+        }
+        files.insert(url.to_string(), nar);
+        files.insert(
+            format!("{}.narinfo", entry.hash),
+            cache_dir.join(format!("{}.narinfo", entry.hash)),
+        );
     }
-    Ok(())
+    let info = cache_dir.join("nix-cache-info");
+    if info.is_file() {
+        files.insert("nix-cache-info".to_string(), info);
+    }
+    files.into_iter().collect()
 }
 
-/// Metadata files are tiny and must win over a stale remote copy: a narinfo
-/// that points at a missing NAR is exactly the break this repairs, and skipping
-/// it because the key already exists would preserve the break forever.
-fn cache_file_overwrites(rel: &str) -> bool {
+/// A narinfo `URL:` names a file inside the cache (`nar/<hash>.nar.xz`).
+/// Anything else — an absolute URL, an escape — is not a file this publish can
+/// upload.
+fn relative_cache_path(url: &str) -> bool {
+    !url.is_empty()
+        && !url.contains("://")
+        && !url.contains('\\')
+        && !url.starts_with('/')
+        && url
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Metadata files a pull reads before any content, so they must win over a
+/// stale remote copy: a narinfo that points at a missing NAR is exactly the
+/// break the repair fixes, and trusting the key's existence would preserve it
+/// forever. They are compared by size and replaced only when they differ, which
+/// is the only case that repairs anything.
+fn cache_metadata_file(rel: &str) -> bool {
     rel.ends_with(".narinfo") || rel == "nix-cache-info"
 }
 
-/// Upload every file in a local binary cache once. Content-addressed files that
-/// already exist remotely are skipped.
+/// What one `rig publish` run has already ensured is in the remote cache.
+///
+/// One run publishes the layers and then every agent that composes them, so the
+/// same closure is asked for several times. Recording each key with the local
+/// size that was ensured skips the probe; a file rewritten in the meantime (a
+/// repair) changes size and is uploaded again.
+#[derive(Debug, Default)]
+pub(crate) struct SyncedCache {
+    keys: Mutex<HashMap<String, u64>>,
+}
+
+impl SyncedCache {
+    fn contains(&self, key: &str, size: u64) -> bool {
+        self.lock().get(key) == Some(&size)
+    }
+
+    fn remember(&self, key: &str, size: u64) {
+        self.lock().insert(key.to_string(), size);
+    }
+
+    /// Layer publishes run on their own threads; a thread that panicked while
+    /// holding the map does not make the other threads' bookkeeping wrong.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.keys
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Upload the cache files a pull of `store_paths` needs. Content-addressed NARs
+/// that already exist remotely are skipped, and so is metadata the remote copy
+/// already matches, so republishing an unchanged closure uploads nothing while a
+/// stale narinfo is still replaced.
 fn sync_binary_cache_to_s3(
     client: &S3Client,
     repo: &str,
     local_dir: &Path,
+    store_paths: &[String],
+    synced: &SyncedCache,
 ) -> Result<(u64, u64), RigError> {
     if !local_dir.exists() {
         return Err(RigError::new(format!(
@@ -182,19 +251,24 @@ fn sync_binary_cache_to_s3(
         )));
     }
     let prefix = cache_object_prefix(repo);
-    let mut files = Vec::new();
-    walk_files(local_dir, &mut files)?;
-    files.sort();
     let mut uploaded = 0u64;
     let mut skipped = 0u64;
-    for file in files {
-        let rel = file
-            .strip_prefix(local_dir)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (rel, file) in closure_cache_files(local_dir, store_paths) {
         let key = format!("{prefix}/{rel}");
-        if !cache_file_overwrites(&rel) && block_on(client.head(&key))? {
+        let size = std::fs::metadata(&file)
+            .map_err(|e| RigError::new(format!("cannot stat {}: {e}", file.display())))?
+            .len();
+        if synced.contains(&key, size) {
+            skipped += 1;
+            continue;
+        }
+        let present = if cache_metadata_file(&rel) {
+            block_on(client.head_size(&key))? == Some(size)
+        } else {
+            block_on(client.head(&key))?
+        };
+        if present {
+            synced.remember(&key, size);
             skipped += 1;
             continue;
         }
@@ -202,6 +276,7 @@ fn sync_binary_cache_to_s3(
             .map_err(|e| RigError::new(format!("cannot read {}: {e}", file.display())))?;
         log(&format!("cache {rel}: uploading ({} B)", bytes.len()));
         block_on(client.put(&key, &bytes, cache_content_type(&rel)))?;
+        synced.remember(&key, size);
         uploaded += 1;
     }
     log(&format!(
@@ -224,10 +299,12 @@ pub(crate) fn push_paths_to_cache(
     client: &S3Client,
     repo: &str,
     store_paths: &[String],
+    synced: &SyncedCache,
 ) -> Result<u64, RigError> {
     let cache_dir = default_cache_dir();
     copy_to_cache(&cache_dir, store_paths)?;
-    let (uploaded, _skipped) = sync_binary_cache_to_s3(client, repo, &cache_dir)?;
+    let (uploaded, _skipped) =
+        sync_binary_cache_to_s3(client, repo, &cache_dir, store_paths, synced)?;
     Ok(uploaded)
 }
 
@@ -235,13 +312,51 @@ pub(crate) fn push_paths_to_cache(
 mod tests {
     use super::*;
     use crate::registry::s3::S3Credentials;
+    use crate::registry::test_support::TempTree;
 
     #[test]
-    fn cache_metadata_is_always_overwritten() {
-        assert!(cache_file_overwrites("abc.narinfo"));
-        assert!(cache_file_overwrites("nix-cache-info"));
-        assert!(!cache_file_overwrites("nar/abc.nar.xz"));
-        assert!(!cache_file_overwrites("nar/abc.nar.zst"));
+    fn cache_metadata_is_compared_not_trusted() {
+        assert!(cache_metadata_file("abc.narinfo"));
+        assert!(cache_metadata_file("nix-cache-info"));
+        assert!(!cache_metadata_file("nar/abc.nar.xz"));
+        assert!(!cache_metadata_file("nar/abc.nar.zst"));
+    }
+
+    #[test]
+    fn sync_covers_the_closure_not_the_whole_cache() {
+        let tree = TempTree::new("sync-closure");
+        let root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let dep = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let unrelated = "cccccccccccccccccccccccccccccccc";
+        // The root's reference is what puts the dependency in the closure.
+        tree.write(
+            &format!("{root}.narinfo"),
+            &format!("URL: nar/root.nar.xz\nReferences: {dep}\n"),
+        );
+        tree.write("nar/root.nar.xz", "x");
+        tree.write(&format!("{dep}.narinfo"), "URL: nar/dep.nar.xz\n");
+        tree.write("nar/dep.nar.xz", "x");
+        // Another image's narinfo sits in the same cache dir. It is not in this
+        // closure, so this publish must not touch it.
+        tree.write(
+            &format!("{unrelated}.narinfo"),
+            "URL: nar/unrelated.nar.xz\n",
+        );
+        tree.write("nar/unrelated.nar.xz", "x");
+        tree.write("nix-cache-info", "StoreDir: /nix/store\n");
+
+        let files = closure_cache_files(tree.path(), &[format!("/nix/store/{root}-root")]);
+        let rels: Vec<String> = files.into_iter().map(|(rel, _)| rel).collect();
+        assert_eq!(
+            rels,
+            vec![
+                format!("{root}.narinfo"),
+                format!("{dep}.narinfo"),
+                "nar/dep.nar.xz".to_string(),
+                "nar/root.nar.xz".to_string(),
+                "nix-cache-info".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -283,145 +398,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A fake S3 endpoint: `HEAD` answers 200 for a key the test seeded and 404
-    /// otherwise, `PUT` records the key and answers 200. Real `S3Client` code
-    /// drives it, so the sync's upload/skip decision is observed, not restated.
-    struct FakeS3 {
-        endpoint: String,
-        puts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    }
+    /// The sync against a stub S3: one object map, answered by HEAD, written by
+    /// PUT. Proves what actually leaves the machine, which the file-list unit
+    /// tests cannot.
+    #[test]
+    fn sync_uploads_the_closure_once_and_replaces_only_what_differs() {
+        use std::sync::Arc;
 
-    impl FakeS3 {
-        fn start(existing: &[&str]) -> Self {
-            use std::io::Write;
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::{Method, StatusCode, Uri};
+        use axum::response::{IntoResponse, Response};
+        use axum::Router;
 
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let endpoint = format!("http://{}", listener.local_addr().unwrap());
-            let present: std::collections::HashSet<String> =
-                existing.iter().map(|key| key.to_string()).collect();
-            let puts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let recorded = std::sync::Arc::clone(&puts);
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(mut stream) = stream else { continue };
-                    let Some((method, path)) = read_request(&mut stream) else {
-                        continue;
-                    };
-                    let response = match method.as_str() {
-                        "HEAD" if present.contains(&path) => "200 OK",
-                        "HEAD" => "404 Not Found",
-                        "PUT" => {
-                            recorded.lock().unwrap().push(path);
-                            "200 OK"
-                        }
-                        _ => "405 Method Not Allowed",
-                    };
-                    let _ = stream.write_all(
-                        format!(
-                            "HTTP/1.1 {response}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                        )
-                        .as_bytes(),
-                    );
+        type Objects = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+        async fn serve(
+            State(objects): State<Objects>,
+            method: Method,
+            uri: Uri,
+            body: axum::body::Bytes,
+        ) -> Response {
+            let path = uri.path().to_string();
+            match method {
+                Method::HEAD => match objects.lock().unwrap().get(&path) {
+                    Some(bytes) => Response::new(Body::from(bytes.clone())),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                },
+                Method::PUT => {
+                    objects.lock().unwrap().insert(path, body.to_vec());
+                    StatusCode::OK.into_response()
                 }
-            });
-            Self { endpoint, puts }
+                _ => StatusCode::NOT_IMPLEMENTED.into_response(),
+            }
         }
 
-        fn client(&self) -> S3Client {
-            S3Client::for_repo(
-                "s3://bucket",
-                S3Credentials {
-                    endpoint: Some(self.endpoint.clone()),
-                    ..S3Credentials::default()
-                },
+        let objects: Objects = Objects::default();
+        let (address, server) = block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new().fallback(serve).with_state(objects.clone());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (address, server)
+        });
+
+        let cache = TempTree::new("sync-s3");
+        let root = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let dep = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let unrelated = "cccccccccccccccccccccccccccccccc";
+        let root_narinfo = format!(
+            "StorePath: /nix/store/{root}-root\nFileSize: 4\nReferences: {dep}\nURL: nar/root.nar.xz\n"
+        );
+        cache.write(&format!("{root}.narinfo"), &root_narinfo);
+        cache.write("nar/root.nar.xz", "root");
+        cache.write(
+            &format!("{dep}.narinfo"),
+            &format!("StorePath: /nix/store/{dep}-dep\nFileSize: 3\nURL: nar/dep.nar.xz\n"),
+        );
+        cache.write("nar/dep.nar.xz", "dep");
+        cache.write("nix-cache-info", "StoreDir: /nix/store\n");
+        cache.write(
+            &format!("{unrelated}.narinfo"),
+            "URL: nar/unrelated.nar.xz\n",
+        );
+        cache.write("nar/unrelated.nar.xz", "x");
+
+        let client = S3Client::new(
+            S3Credentials {
+                access_key_id: "key".to_string(),
+                secret_access_key: "secret".to_string(),
+                session_token: None,
+                region: None,
+                endpoint: None,
+            },
+            "repo",
+            "garage",
+            Some(format!("http://{address}")),
+        )
+        .unwrap();
+        let store_paths = vec![format!("/nix/store/{root}-root")];
+        let sync = |synced: &SyncedCache| {
+            sync_binary_cache_to_s3(
+                &client,
+                "https://repo.test",
+                cache.path(),
+                &store_paths,
+                synced,
             )
             .unwrap()
-        }
-
-        fn puts(&self) -> Vec<String> {
-            self.puts.lock().unwrap().clone()
-        }
-    }
-
-    /// Read one request off `stream` and drain its body; the sync answers on
-    /// `connection: close`, so each request gets its own socket.
-    fn read_request(stream: &mut std::net::TcpStream) -> Option<(String, String)> {
-        use std::io::Read;
-
-        let mut buf = Vec::new();
-        let header_end = loop {
-            if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
-                break pos + 4;
-            }
-            let mut chunk = [0u8; 4096];
-            let read = stream.read(&mut chunk).ok()?;
-            if read == 0 {
-                return None;
-            }
-            buf.extend_from_slice(&chunk[..read]);
         };
-        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
-        let mut lines = head.split("\r\n");
-        let mut request = lines.next()?.split(' ');
-        let method = request.next()?.to_string();
-        let path = request.next()?.to_string();
-        let body_len = lines
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        let mut have = buf.len() - header_end;
-        while have < body_len {
-            let mut chunk = [0u8; 4096];
-            let read = stream.read(&mut chunk).ok()?;
-            if read == 0 {
-                break;
-            }
-            have += read;
-        }
-        Some((method, path))
+
+        // The first publish writes the two narinfos, their NARs, and the cache
+        // info. The unrelated image in the same dir stays out of it.
+        let synced = SyncedCache::default();
+        assert_eq!(sync(&synced), (5, 0));
+        let keys: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+        assert_eq!(keys.len(), 5);
+        assert!(keys.iter().all(|key| !key.contains(unrelated)));
+
+        // The run's own bookkeeping answers a second unit for the same closure.
+        assert_eq!(sync(&synced), (0, 5));
+
+        // A fresh run probes the remote instead: everything matches, so nothing
+        // is uploaded again.
+        assert_eq!(sync(&SyncedCache::default()), (0, 5));
+
+        // A narinfo rewritten by a repair differs in size, so it is replaced.
+        cache.write(
+            &format!("{root}.narinfo"),
+            &format!("{root_narinfo}NarHash: sha256-repaired\n"),
+        );
+        assert_eq!(sync(&SyncedCache::default()), (1, 4));
+
+        // A NAR lost from the remote comes back without a narinfo PUT.
+        objects
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.ends_with("nar/dep.nar.xz"));
+        assert_eq!(sync(&SyncedCache::default()), (1, 4));
+
+        server.abort();
     }
 
     #[test]
-    fn cache_sync_rewrites_metadata_and_skips_a_nar_already_uploaded() {
-        let dir = std::env::temp_dir().join(format!("rig-cache-sync-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("nar")).unwrap();
-        std::fs::write(dir.join("nix-cache-info"), "StoreDir: /nix/store\n").unwrap();
-        std::fs::write(dir.join("abc.narinfo"), "StorePath: /nix/store/abc-x\n").unwrap();
-        std::fs::write(dir.join("nar/abc.nar.xz"), b"nar bytes").unwrap();
+    fn a_narinfo_without_its_nar_is_not_published() {
+        let tree = TempTree::new("sync-dangling");
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        tree.write(&format!("{hash}.narinfo"), "URL: nar/missing.nar.xz\n");
+        let files = closure_cache_files(tree.path(), &[format!("/nix/store/{hash}-x")]);
+        assert!(files.is_empty());
+    }
 
-        // The remote already holds every object. A narinfo that points at a
-        // missing NAR is the break a skip would preserve, so the two metadata
-        // files are rewritten and only the content-addressed NAR is skipped.
-        let remote = FakeS3::start(&[
-            "/bucket/cache/nix-cache-info",
-            "/bucket/cache/abc.narinfo",
-            "/bucket/cache/nar/abc.nar.xz",
-        ]);
-        let counts = sync_binary_cache_to_s3(&remote.client(), "s3://bucket", &dir).unwrap();
-        assert_eq!(counts, (2, 1));
-        assert_eq!(
-            remote.puts(),
-            vec![
-                "/bucket/cache/abc.narinfo".to_string(),
-                "/bucket/cache/nix-cache-info".to_string(),
-            ]
-        );
+    #[test]
+    fn a_narinfo_url_must_stay_inside_the_cache() {
+        assert!(relative_cache_path("nar/abc.nar.xz"));
+        assert!(!relative_cache_path("../abc.nar.xz"));
+        assert!(!relative_cache_path("nar/../../etc/passwd"));
+        assert!(!relative_cache_path("/nix/store/abc.nar.xz"));
+        assert!(!relative_cache_path("https://example.test/abc.nar.xz"));
+        assert!(!relative_cache_path(""));
+    }
 
-        // An empty remote takes the whole cache, once.
-        let empty = FakeS3::start(&[]);
-        let counts = sync_binary_cache_to_s3(&empty.client(), "s3://bucket", &dir).unwrap();
-        assert_eq!(counts, (3, 0));
-        assert_eq!(
-            empty.puts(),
-            vec![
-                "/bucket/cache/abc.narinfo".to_string(),
-                "/bucket/cache/nar/abc.nar.xz".to_string(),
-                "/bucket/cache/nix-cache-info".to_string(),
-            ]
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn synced_cache_skips_a_key_until_its_size_changes() {
+        let synced = SyncedCache::default();
+        assert!(!synced.contains("cache/abc.narinfo", 10));
+        synced.remember("cache/abc.narinfo", 10);
+        assert!(synced.contains("cache/abc.narinfo", 10));
+        // A repair rewrites the narinfo; the new size must be probed again.
+        assert!(!synced.contains("cache/abc.narinfo", 11));
     }
 }

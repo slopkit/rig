@@ -7,20 +7,21 @@
 use std::path::Path;
 use std::time::Instant;
 
-use crate::analytics::event::{AgentKind, AnalyticsErrorCategory, AnalyticsResult};
-use crate::analytics::lifecycle::{self, PublishCompleted};
-use crate::analytics::sanitize::sanitize_agent_ref;
 use crate::cli::args::PublishArgs;
 use crate::core::error::RigError;
 use crate::core::image_ref::{format_image_ref, is_image_repo_ref, ImageKind, ImageRef};
 use crate::core::output::Output;
 use crate::core::root::require_kit_root;
+use crate::registry::cache_sync::SyncedCache;
 use crate::registry::publish::{
     format_publish_line, parse_publish_args, publish_all, publish_image, push_layer,
     PublishAllArgs, PublishOpts, DEFAULT_REPOSITORY,
 };
 use crate::registry::pull::{find_kit_config, load_kit_config, parse_layer_ref};
 use crate::registry::push_source::{find_push_source, resolve_push_image};
+use rig_core::analytics::event::{AgentKind, AnalyticsErrorCategory, AnalyticsResult};
+use rig_core::analytics::lifecycle::{self, PublishCompleted};
+use rig_core::analytics::sanitize::sanitize_agent_ref;
 
 pub fn run(root: &Path, cwd: &Path, args: &PublishArgs, out: &Output) -> i32 {
     let parsed = match parse_publish_args(
@@ -109,6 +110,7 @@ fn publish_one(
             root,
             &format_image_ref(&image_ref),
             PublishOpts { tags: None, system },
+            &SyncedCache::default(),
         )?;
         return Ok(Published {
             line: format_publish_line(&result),
@@ -136,6 +138,7 @@ fn publish_one(
         root,
         &format_image_ref(&image_ref),
         PublishOpts { tags: None, system },
+        &SyncedCache::default(),
     )?;
     Ok(Published {
         line: format_publish_line(&result),
