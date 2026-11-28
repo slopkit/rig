@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use rig_core::core::env::env_first;
 use rig_core::core::error::RigError;
+use rig_nix::bin::which_on_path;
 
 /// Guest path the session home is bound onto.
 pub const GUEST_HOME: &str = "/home/agent";
@@ -90,16 +91,16 @@ pub fn host_command_overlay(command: &[String], root_store_path: Option<&str>) -
     }
     let name = requested.rsplit('/').next().unwrap_or(requested);
     let source = if Path::new(requested).exists() {
-        Some(requested.clone())
+        PathBuf::from(requested)
     } else {
-        which(name)
-    };
-    let Some(source) = source else {
-        return Vec::new();
+        let Some(found) = which_on_path(name) else {
+            return Vec::new();
+        };
+        found
     };
     let resolved = std::fs::canonicalize(&source)
         .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or(source);
+        .unwrap_or_else(|_| source.to_string_lossy().into_owned());
     vec!["--ro-bind".to_string(), resolved.clone(), resolved]
 }
 
@@ -194,8 +195,8 @@ pub fn resolve_bwrap() -> Result<String, RigError> {
             return Ok(value);
         }
     }
-    if let Some(found) = which("bwrap") {
-        return Ok(found);
+    if let Some(found) = which_on_path("bwrap") {
+        return Ok(found.to_string_lossy().into_owned());
     }
     let home = std::env::var("HOME").unwrap_or_default();
     let np_root = env_first(&["NP_LOCATION"])
@@ -498,17 +499,6 @@ fn push_workdir_mounts(argv: &mut Vec<String>, guest_workdir: &str, opts: &Bwrap
         dir(argv, &current);
     }
     mount(argv, "--bind", &opts.workdir_host_path, guest_workdir);
-}
-
-fn which(name: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
-    }
-    None
 }
 
 #[cfg(test)]

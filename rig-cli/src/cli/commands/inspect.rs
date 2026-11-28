@@ -18,14 +18,12 @@
 //! card for a pulled image).
 
 use std::path::Path;
-use std::sync::OnceLock;
 
-use regex::Regex;
 use serde::Serialize;
 
 use crate::core::card::ArtifactCard;
 use crate::core::error::RigError;
-use crate::core::image_ref::{is_image_repo_ref, ImageKind};
+use crate::core::image_ref::{is_image_repo_ref, is_session_image_ref, ImageKind};
 use crate::core::output::Output;
 use crate::core::paths::{normalize_lexical, Paths};
 use crate::core::root::is_kit_root;
@@ -173,10 +171,10 @@ fn print_agent(agent: &AgentMeta, path: Option<&str>, out: &Output) {
     }
 }
 
-/// True for `isImageRepoRef(input)` or a bare `name@tag`.
+/// True when `rig inspect` should resolve this target from the pulled inventory
+/// instead of the workspace: an image repo ref or a bare `name@tag`.
 fn is_pulled_inspect_ref(raw: &str) -> bool {
-    let input = raw.trim();
-    is_image_repo_ref(input) || re_at_seg().is_match(input)
+    is_session_image_ref(raw)
 }
 
 /// True for a filesystem path, matching `isExplicitInspectPath`.
@@ -190,11 +188,6 @@ fn is_explicit_inspect_path(raw: &str) -> bool {
         || raw.starts_with("./")
         || raw.starts_with("../")
         || raw.contains('/')
-}
-
-fn re_at_seg() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$").unwrap())
 }
 
 /// Resolve a target, mirroring the TypeScript `resolveInspectTarget`.
