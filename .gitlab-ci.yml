@@ -101,6 +101,14 @@ variables:
       if [ -n "${MBX_REMOTE_TOKEN:-}" ]; then
         export MBX_REMOTE_URL="https://mbx-cache.techtailors.net"
         export MBX_REMOTE_NAMESPACE="slopkit/rig"
+        # A compiler-cache blob runs to 62 MB and the runner is busy compiling
+        # while it uploads, so the default 30 s attempt timeout aborts uploads
+        # the server would have finished — and one such abort spends the whole
+        # default write-stall budget, so every later blob in the job skips the
+        # remote. Give an attempt 120 s and keep the "a cache that is down costs
+        # about one timeout" bound by raising the budget with it.
+        export MBX_HTTP_TIMEOUT=120
+        export MBX_HTTP_WRITE_STALL_BUDGET=120
         echo "mbx: remote cache $MBX_REMOTE_URL ($MBX_REMOTE_MODE)"
       else
         echo "mbx: no cache token in this pipeline; local cache only"

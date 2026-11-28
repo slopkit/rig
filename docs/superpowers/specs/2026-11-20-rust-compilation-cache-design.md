@@ -39,7 +39,7 @@ proxy in front of `slopkit.dev`) caps request bodies at 100 MB.
 | Service | `mbx-cache`, declared in `nix-configs` `kubenix/services/mbx-cache.nix` |
 | URL | `https://mbx-cache.techtailors.net` (Traefik ingress, cert-manager DNS-01) |
 | Image | `ghcr.io/jdx/mbx-cache@sha256:50802fd9…` (pinned by digest; upstream tags are `main` and per-commit) |
-| Blobs | filesystem, PVC `mbx-cache-data` on `slow-disposable`, 100 GiB |
+| Blobs | filesystem, PVC `mbx-cache-data-fast` on `fast-disposable` (SSD), 100 GiB |
 | Metadata | PostgreSQL through `db-operator`, secret `mbx-cache-db` |
 | Tokens | `MBX_CACHE_TOKENS_JSON` in the `mbx-cache-tokens` secret from `nix-secrets/omega/mbx-cache.yaml` |
 | Namespaces | `slopkit/rig`, `slopkit/cram` |
@@ -61,7 +61,12 @@ even outside `mbx`.
   `scripts/install-mbx.sh`, which installs the pinned static-musl release once
   per runner home and verifies its SHA-256.
 - `.mbx` extends it with `MBX_REMOTE_URL`, `MBX_REMOTE_NAMESPACE` and the token
-  that the pipeline holds, and prints one line when it holds neither.
+  that the pipeline holds, and prints one line when it holds neither. It also
+  raises `MBX_HTTP_TIMEOUT` and `MBX_HTTP_WRITE_STALL_BUDGET` to 120 s: the
+  default 30 s attempt timeout aborted 62 MB blob uploads the server would have
+  finished, and one abort spent the whole default stall budget, so the rest of
+  the job's uploads skipped the remote. Both move together so a cache that is
+  down still costs about one timeout.
 
 Jobs that compile Rust reference `.mbx`: `test` (`mbx clippy`, `mbx test`), the
 release build (`build-linux-*`, `build-cli-darwin-*`), and the MR artifacts
@@ -100,8 +105,8 @@ share the server's cache.
 ## Known limit
 
 The server has no deletion endpoint and no blob expiry for filesystem storage,
-so `mbx-cache-data` grows until it is pruned. When the volume matters, delete
-blobs older than a few weeks under `/data` and then sweep metadata:
+so `mbx-cache-data-fast` grows until it is pruned. When the volume matters,
+delete blobs older than a few weeks under `/data` and then sweep metadata:
 
 ```sh
 MBX_CACHE_DATABASE_URL=… mbx-cache --sweep-metadata-older-than-days 35
@@ -109,3 +114,22 @@ MBX_CACHE_DATABASE_URL=… mbx-cache --sweep-metadata-older-than-days 35
 
 A client that cannot fetch a blob treats the action as a miss and recompiles, so
 pruning costs one cold build, never a wrong result.
+
+## As built (2026-11-28): the volume is on the SSD pool
+
+CI reported `remote cache blob upload failed` on every job: 62 MB blob PUTs and
+pack uploads aborted after 30 s while the rest of the build was fine. The
+server's own `/metrics` named the cause — `mbx_cache_pack_storage_get_duration_seconds`
+showed 11 476 blob-pack reads averaging 1.5 s each, and 417 of 1 839 pack
+downloads ended `cancelled`, i.e. the client gave up mid-transfer. The blobs
+were on `slow-disposable`, the spinning-disk pool (22 TB, 96 % full), while the
+`fast-disposable` SSD pool sat at 46 %.
+
+- `kubenix/services/mbx-cache.nix` moves the volume to `fast-disposable`. The
+  PVC is named `mbx-cache-data-fast` because `storageClassName` is immutable and
+  a rename lets `reload-service.sh` create the new volume; the old
+  `mbx-cache-data` PVC stays bound and unused until someone deletes it. The
+  cache is rebuildable, so the move costs one cold build.
+- `.mbx` raises the client's attempt timeout and write-stall budget to 120 s, so
+  a large blob on a busy runner is not aborted while the server is still writing
+  it, and one aborted attempt no longer exhausts the job's whole upload budget.
