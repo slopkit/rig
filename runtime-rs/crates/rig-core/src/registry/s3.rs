@@ -4,13 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
-
+use crate::core::digest::{hmac_sha256, hmac_sha256_hex, sha256_hex};
 use crate::core::error::RigError;
 use crate::core::time::now_amz_date;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// SHA-256 of the empty payload, the `x-amz-content-sha256` for bodyless requests.
 pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -198,7 +194,7 @@ pub fn sign_v4(
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, service.as_bytes());
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let signature = hmac_sha256_hex(&k_signing, string_to_sign.as_bytes());
 
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
@@ -572,16 +568,6 @@ fn log_retry(method: &str, key: &str, detail: &str, attempt: u32, delay: Duratio
 
 fn transport_error(method: &str, key: &str, error: reqwest::Error) -> RigError {
     RigError::new(format!("S3 {method} {key} request failed: {error}"))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
 }
 
 #[cfg(test)]

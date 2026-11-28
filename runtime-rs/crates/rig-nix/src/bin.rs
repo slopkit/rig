@@ -45,7 +45,11 @@ fn resolve_nix_with(
 }
 
 /// Search `PATH` for an executable named `name`.
-fn which_on_path(name: &str) -> Option<PathBuf> {
+///
+/// The CLI asks this to decide whether an editor or `bun` exists, and the
+/// runtime asks it to find `bwrap` and a session command's host binary, so the
+/// walk itself lives here and nowhere else.
+pub fn which_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
         let candidate = dir.join(name);

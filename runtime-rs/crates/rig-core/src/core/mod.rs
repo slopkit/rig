@@ -2,6 +2,7 @@ pub mod async_rt;
 pub mod atomic;
 pub mod avatar;
 pub mod card;
+pub mod digest;
 pub mod env;
 pub mod error;
 pub mod fs;
