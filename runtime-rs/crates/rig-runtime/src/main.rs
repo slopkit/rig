@@ -309,6 +309,10 @@ fn router(state: AppState) -> Router {
         .route("/sessions/{id}/resume", post(resume_session))
         .route("/sessions/{id}/stop", post(stop_session))
         .route("/sessions/{id}/export", post(export_session))
+        .route(
+            "/sessions/import",
+            post(import_session).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route("/sessions/{id}/attach", get(attach_info))
         .route("/sessions/{id}/shell", get(shell_info))
         .route("/sessions/{id}/acp", post(acp_request))
@@ -571,6 +575,7 @@ async fn create_session(
         env: body.env.unwrap_or_default(),
         workspace: body.workspace,
         pull: body.pull,
+        home_seed: None,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -1063,6 +1068,66 @@ async fn export_session(
     response
 }
 
+#[derive(Deserialize, Default)]
+struct ImportQuery {
+    name: Option<String>,
+    backend: Option<String>,
+}
+
+/// `POST /v1/sessions/import` — start a new session from a plain overlay parts
+/// stream: the inverse of `export`. Administrative only, because the parts
+/// carry the session's env. The body is spooled to the data volume, then the
+/// fork answers `201` with the `creating` record and settles in the background.
+async fn import_session(
+    State(state): State<AppState>,
+    Query(query): Query<ImportQuery>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let spool = match state.registry.import_spool() {
+        Ok(path) => path,
+        Err(err) => return internal(err),
+    };
+    let written = async {
+        let mut file = tokio::fs::File::create(&spool).await?;
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            file.write_all(&chunk.map_err(std::io::Error::other)?)
+                .await?;
+        }
+        file.flush().await
+    }
+    .await;
+    if let Err(e) = written {
+        let _ = tokio::fs::remove_file(&spool).await;
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("the overlay upload broke: {e}\n"),
+        )
+            .into_response();
+    }
+    // Per-session env the caller adds on top of the overlay's, in the same
+    // JSON-object header shape trigger ingress uses.
+    let env: BTreeMap<String, String> = headers
+        .get("x-rig-session-env")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| serde_json::from_str(v).ok())
+        .unwrap_or_default();
+    let options = rig_runtime_core::session_overlay::ForkOptions {
+        name: query.name.filter(|n| !n.is_empty()),
+        env,
+        backend: query.backend.filter(|b| !b.is_empty()),
+    };
+    let forked = state.registry.fork_overlay(spool.clone(), options).await;
+    let _ = tokio::fs::remove_file(&spool).await;
+    match forked {
+        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
+        Err(err) => bad_request_or_not_found(err),
+    }
+}
+
 /// Request body for minting a session token. Both fields are optional; the
 /// scopes default to the ACP transport scope and the TTL to the recommended
 /// five minutes (clamped to one hour).
@@ -1357,6 +1422,7 @@ mod tests {
             env: Default::default(),
             workspace: None,
             pull: Default::default(),
+            home_seed: None,
         };
         state.registry.begin_create(&mut spec).expect("create").id
     }
@@ -1409,6 +1475,7 @@ mod tests {
             env: Default::default(),
             workspace: None,
             pull: Default::default(),
+            home_seed: None,
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
@@ -1490,6 +1557,7 @@ mod tests {
             env: Default::default(),
             workspace: Some("/home/dev/project".to_string()),
             pull: Default::default(),
+            home_seed: None,
         };
         let record = state.registry.begin_create(&mut spec).expect("create");
         let stored = state.registry.get(&record.id).unwrap().unwrap();

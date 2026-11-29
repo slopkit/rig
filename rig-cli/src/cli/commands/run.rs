@@ -170,7 +170,7 @@ fn default_workdir(local: bool) -> (WorkdirSpec, Option<String>) {
 }
 
 /// Where the address runs: the runner it names, `--runtime`, or the default.
-fn endpoint_for(
+pub(crate) fn endpoint_for(
     paths: &Paths,
     address: &Address,
     runtime: Option<&str>,
@@ -328,18 +328,33 @@ pub fn run(out: &Output, args: RunArgs) -> i32 {
         Ok(value) => value,
         Err(err) => return fail(out, err),
     };
+    // A sealed overlay continues a session as a new one; any other file is
+    // an image archive the local inventory imports.
+    let mut overlay_file = None;
     if let Some(file) = address.file.clone() {
-        address = match run_file_address(out, &file, local) {
-            Ok(address) => address,
+        let file = match existing_file(&file) {
+            Ok(file) => file,
             Err(err) => return fail(out, err),
         };
+        if rig_core::oci::overlay::is_overlay_file(&file).unwrap_or(false) {
+            overlay_file = Some(file);
+        } else {
+            address = match run_file_address(out, &file, local) {
+                Ok(address) => address,
+                Err(err) => return fail(out, err),
+            };
+        }
     }
     let client = match client_for(endpoint) {
         Ok(client) => client,
         Err(err) => return fail(out, err),
     };
 
-    let session = match ensure_session(out, &client, &paths, &address, &args, workdir, local) {
+    let session = match &overlay_file {
+        Some(file) => fork_overlay(out, &client, file, &address, &args, workdir.is_some()),
+        None => ensure_session(out, &client, &paths, &address, &args, workdir, local),
+    };
+    let session = match session {
         Ok(session) => session,
         Err(err) => return fail(out, err),
     };
@@ -375,6 +390,19 @@ fn run_file_address(out: &Output, file: &Path, local: bool) -> Result<Address, (
             EXIT_USAGE,
         ));
     }
+    let imported =
+        crate::cli::commands::image_file::import_file(out, file).map_err(|e| (e, EXIT_FAILED))?;
+    progress(
+        out,
+        &format!(
+            "{}: {} store paths unpacked, {} already present",
+            imported.address, imported.copied, imported.skipped
+        ),
+    );
+    parse_address(&imported.address).map_err(|err| (err, EXIT_FAILED))
+}
+
+fn existing_file(file: &Path) -> Result<PathBuf, (RigError, i32)> {
     let file = match file.strip_prefix("~") {
         Ok(rest) => std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -388,16 +416,69 @@ fn run_file_address(out: &Output, file: &Path, local: bool) -> Result<Address, (
             EXIT_USAGE,
         ));
     }
-    let imported =
-        crate::cli::commands::image_file::import_file(out, &file).map_err(|e| (e, EXIT_FAILED))?;
+    Ok(file)
+}
+
+/// Continue an exported session as a new one: decrypt the overlay here,
+/// stream it to the runtime, and wait for the fork to come up. The runtime
+/// pulls the base by digest, as for any image.
+fn fork_overlay(
+    out: &Output,
+    client: &RuntimeClient,
+    file: &Path,
+    address: &Address,
+    args: &RunArgs,
+    workdir: bool,
+) -> Result<RuntimeSession, (RigError, i32)> {
+    if workdir {
+        progress(
+            out,
+            "warning: --workdir is ignored; the overlay carries its own workdir",
+        );
+    }
+    let name = address.session.as_deref().or(args.name);
+    progress(out, &format!("decrypting {}", file.display()));
+    let (record, created) =
+        crate::cli::commands::overlay::import(client, file, name).map_err(|e| (e, EXIT_FAILED))?;
     progress(
         out,
         &format!(
-            "{}: {} store paths unpacked, {} already present",
-            imported.address, imported.copied, imported.skipped
+            "continuing {} as {} on {}",
+            record.name.as_deref().unwrap_or(&record.session_id),
+            created.label(),
+            record.agent
         ),
     );
-    parse_address(&imported.address).map_err(|err| (err, EXIT_FAILED))
+    settle(out, client, created)
+}
+
+/// `rig run oci://…` that names a pushed overlay: the runtime refused it
+/// because it cannot decrypt it, so fetch it here and fork it.
+fn fork_overlay_ref(
+    out: &Output,
+    client: &RuntimeClient,
+    image: &str,
+    address: &Address,
+    args: &RunArgs,
+) -> Result<RuntimeSession, (RigError, i32)> {
+    let failed = |e: RigError| (e, EXIT_FAILED);
+    let reference = rig_core::oci::distribution::OciRef::parse(image).map_err(failed)?;
+    let dir = rig_core::oci::image::BlobStore::in_cache(&rig_nix::command::cache_dir())
+        .root()
+        .join("tmp");
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        failed(RigError::new(format!(
+            "cannot create {}: {e}",
+            dir.display()
+        )))
+    })?;
+    let file = dir.join(format!("overlay-{}.rig", std::process::id()));
+    progress(out, &format!("fetching the overlay {reference}"));
+    let result = rig_core::oci::overlay::fetch(&reference, &file)
+        .map_err(failed)
+        .and_then(|()| fork_overlay(out, client, &file, address, args, false));
+    let _ = std::fs::remove_file(&file);
+    result
 }
 
 /// Find the session the address names, resume it, or create it.
@@ -504,11 +585,24 @@ fn ensure_session(
     };
     progress(out, &format!("starting {image}"));
     let created = block_on(client.create_session(&body)).map_err(failed)?;
-    settle(out, client, created)
+    let id = created.id.clone();
+    match settle(out, client, created) {
+        // Costs nothing for an image: only a refused overlay takes this path.
+        Err((err, _))
+            if image.starts_with("oci://")
+                && err
+                    .message
+                    .contains(rig_core::oci::overlay::OVERLAY_REF_MARKER) =>
+        {
+            let _ = block_on(client.delete(&id));
+            fork_overlay_ref(out, client, image, address, args)
+        }
+        settled => settled,
+    }
 }
 
 /// Wait out `creating`, printing progress on stderr, and refuse a failure.
-fn settle(
+pub(crate) fn settle(
     out: &Output,
     client: &RuntimeClient,
     session: RuntimeSession,

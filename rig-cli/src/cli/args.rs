@@ -478,6 +478,27 @@ pub enum SessionCmd {
         #[arg(long)]
         runtime: Option<String>,
     },
+    /// Move a session to another runner: export it, continue it there, and
+    /// stop it here once the copy is up.
+    ///
+    /// The overlay travels encrypted to your own keys and is decrypted on
+    /// this machine; the target pulls the base image by digest.
+    Move {
+        target: String,
+        /// Where to: `@name` (saved with `rig runtime login`), `@local`, or
+        /// `@[https://…]`.
+        #[arg(value_name = "@RUNNER")]
+        runner: String,
+        /// Snapshot now instead of waiting for the running turn.
+        #[arg(long)]
+        now: bool,
+        /// Leave the source session running.
+        #[arg(long)]
+        keep: bool,
+        /// The runtime the session is on now.
+        #[arg(long)]
+        runtime: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

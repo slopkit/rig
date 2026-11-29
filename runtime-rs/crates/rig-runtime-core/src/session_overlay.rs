@@ -8,12 +8,13 @@
 //! The plain parts stream ([`rig_core::oci::overlay`]) leaves the runtime
 //! only over its authenticated API; the CLI encrypts it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use rig_core::core::error::RigError;
 use rig_core::oci::overlay::{
@@ -110,6 +111,246 @@ where
     } else {
         crate::harness_runner::enqueue_session_work(session_id, work).await
     }
+}
+
+/// What a fork may override from the overlay.
+#[derive(Debug, Clone, Default)]
+pub struct ForkOptions {
+    pub name: Option<String>,
+    /// Merged over the overlay's create-time `env`.
+    pub env: BTreeMap<String, String>,
+    pub backend: Option<String>,
+}
+
+impl SessionRegistry {
+    /// Where an import spools its body before `fork_overlay` reads it: on the
+    /// data volume, so the store paths it carries never cross filesystems.
+    pub fn import_spool(&self) -> Result<PathBuf, RigError> {
+        let dir = self.data_dir().join("tmp");
+        fs::create_dir_all(&dir)
+            .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
+        Ok(dir.join(format!("import-{}.tar", uuid::Uuid::new_v4())))
+    }
+
+    /// Start a new session from a plain parts stream on disk: its store paths
+    /// installed, its workdir unpacked as a `persistent` workdir, its
+    /// transcript and logs imported, and its home laid over the base image's
+    /// home before anything starts. The create runs in the background, like
+    /// `POST /v1/sessions`; the returned record is `creating`.
+    pub async fn fork_overlay(
+        self: &Arc<Self>,
+        parts: PathBuf,
+        options: ForkOptions,
+    ) -> Result<SessionRecord, RigError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let staging = self.data_dir().join("tmp").join(format!("fork-{id}"));
+        let unpacked = {
+            let staging = staging.clone();
+            let data_dir = self.data_dir().to_path_buf();
+            let id = id.clone();
+            tokio::task::spawn_blocking(move || unpack_fork(&parts, &data_dir, &staging, &id))
+                .await
+                .map_err(|e| RigError::new(format!("the import task failed: {e}")))?
+        };
+        let unpacked = match unpacked {
+            Ok(unpacked) => unpacked,
+            Err(err) => {
+                remove_tree(&staging);
+                let _ = fs::remove_dir_all(self.data_dir().join("workdirs").join(&id));
+                return Err(err);
+            }
+        };
+        let record = &unpacked.record;
+        self.store()
+            .import_session_rows(&id, &unpacked.updates, &unpacked.logs)?;
+        let taken: std::collections::HashSet<String> =
+            self.list()?.into_iter().filter_map(|r| r.name).collect();
+        let name = match options.name {
+            Some(name) => Some(name),
+            None => record
+                .name
+                .as_deref()
+                .map(|name| fork_name_base(name, &record.agent))
+                .and_then(|base| crate::session_names::allocate_from_base(&base, &taken)),
+        };
+        let mut env = unpacked.env;
+        env.extend(options.env);
+        let agent = match &record.image_digest {
+            // The fork applies to that exact base, wherever the tag moved.
+            Some(digest) if !record.agent.contains('#') => format!("{}#{digest}", record.agent),
+            _ => record.agent.clone(),
+        };
+        let guest = record.guest_workdir.clone();
+        let mut spec = crate::session::SessionSpec {
+            id: id.clone(),
+            name,
+            agent,
+            backend: options.backend.unwrap_or_else(|| record.backend.clone()),
+            work: None,
+            workdir: Some(crate::schemas::WorkdirSpec::Persistent { name: id.clone() }),
+            guest_workdir: (guest != crate::bwrap::GUEST_WORKDIR && !guest.is_empty())
+                .then_some(guest),
+            env,
+            workspace: None,
+            pull: None,
+            home_seed: Some(crate::session::HomeSeed {
+                dir: staging.join("home").to_string_lossy().into_owned(),
+                deleted: record.deleted.clone(),
+            }),
+        };
+        let created = match self.begin_create(&mut spec) {
+            Ok(created) => created,
+            Err(err) => {
+                remove_tree(&staging);
+                return Err(err);
+            }
+        };
+        let pending: Option<crate::session::PendingTurn> = record
+            .pending_turn
+            .clone()
+            .and_then(|turn| serde_json::from_value(turn).ok());
+        let registry = self.clone();
+        tokio::spawn(async move {
+            let settled = registry.run_create(spec).await;
+            remove_tree(&staging);
+            // An interrupted turn resumes where it stopped, once the services
+            // are up, through the same replay a restart uses.
+            if let (Some(turn), crate::session::SessionStatus::Idle) = (pending, &settled.status) {
+                if let Ok(Some(mut current)) = registry.store().get(&settled.id) {
+                    current.pending_turn = Some(turn);
+                    if registry.store().upsert(&current).is_ok() {
+                        let _ = registry.resume_pending_turn(&current).await;
+                    }
+                }
+            }
+        });
+        Ok(created)
+    }
+}
+
+/// The name a fork counts siblings from: a session named after its image
+/// (`support`, `support-alpha`) forks into the image's series (`support-bravo`),
+/// never `support-alpha-alpha`; any other name gets its own series.
+fn fork_name_base(name: &str, agent: &str) -> String {
+    match crate::session_names::image_name_base(agent) {
+        Ok(base) if crate::session_names::is_nato_sibling(&base, name) => base,
+        _ => name.to_string(),
+    }
+}
+
+struct Unpacked {
+    record: OverlayRecord,
+    env: BTreeMap<String, String>,
+    updates: Vec<(String, String)>,
+    logs: Vec<(String, String, String)>,
+}
+
+/// Read every part: the home into `<staging>/home`, the workdir into the new
+/// session's persistent workdir, store paths into the shared store.
+fn unpack_fork(
+    parts: &Path,
+    data_dir: &Path,
+    staging: &Path,
+    id: &str,
+) -> Result<Unpacked, RigError> {
+    let home = staging.join("home");
+    let workdir = data_dir.join("workdirs").join(id);
+    for dir in [&home, &workdir] {
+        fs::create_dir_all(dir)
+            .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
+    }
+    let mut installer = rig_core::oci::import::StoreInstaller::new(
+        &staging.join("store"),
+        &data_dir.join("store"),
+    )?;
+    let mut env = BTreeMap::new();
+    let mut updates = Vec::new();
+    let mut logs = Vec::new();
+    let file = fs::File::open(parts)
+        .map_err(|e| RigError::new(format!("cannot read the overlay: {e}")))?;
+    let record =
+        rig_core::oci::overlay::read_parts(io::BufReader::new(file), |record, name, reader| {
+            match name {
+                PART_SECRETS => {
+                    let mut bytes = Vec::new();
+                    reader
+                        .take(16 * 1024 * 1024)
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| RigError::new(format!("unreadable secrets: {e}")))?;
+                    let parsed: serde_json::Value = serde_json::from_slice(&bytes)
+                        .map_err(|e| RigError::new(format!("secrets.json is invalid: {e}")))?;
+                    if let Some(map) = parsed.get("env").and_then(|e| e.as_object()) {
+                        for (key, value) in map {
+                            if let Some(value) = value.as_str() {
+                                env.insert(key.clone(), value.to_string());
+                            }
+                        }
+                    }
+                }
+                PART_HOME => unpack_tar_zst(reader, &home)?,
+                PART_WORKDIR => unpack_tar_zst(reader, &workdir)?,
+                PART_TRANSCRIPT => each_line(reader, |line| {
+                    let at = line["at"].as_str().unwrap_or_default().to_string();
+                    updates.push((at, line["update"].to_string()));
+                })?,
+                PART_LOGS => each_line(reader, |line| {
+                    let at = line["at"].as_str().unwrap_or_default().to_string();
+                    let stream = line["stream"].as_str().unwrap_or("process").to_string();
+                    logs.push((at, stream, line["frame"].to_string()));
+                })?,
+                store if store.starts_with("store/") => {
+                    let info = record
+                        .store_paths
+                        .iter()
+                        .find(|p| store_part(&p.store_path).ok().as_deref() == Some(store))
+                        .ok_or_else(|| RigError::new(format!("{store} is not in overlay.json")))?;
+                    installer.add(info.into(), reader)?;
+                }
+                // `overlay.json` is the record; nothing else is expected.
+                other => {
+                    return Err(RigError::new(format!("unexpected overlay part {other}")));
+                }
+            }
+            Ok(())
+        })?;
+    installer.finish()?;
+    Ok(Unpacked {
+        record,
+        env,
+        updates,
+        logs,
+    })
+}
+
+fn unpack_tar_zst(reader: &mut dyn Read, into: &Path) -> Result<(), RigError> {
+    let decoder = zstd::stream::read::Decoder::new(reader)
+        .map_err(|e| RigError::new(format!("unreadable overlay part: {e}")))?;
+    let mut archive = tar::Archive::new(decoder);
+    archive.set_preserve_permissions(true);
+    archive.set_overwrite(true);
+    // `unpack` refuses entries that climb out of `into`, through `..` or a
+    // symlink the archive planted.
+    archive
+        .unpack(into)
+        .map_err(|e| RigError::new(format!("cannot unpack into {}: {e}", into.display())))
+}
+
+fn each_line(
+    reader: &mut dyn Read,
+    mut visit: impl FnMut(serde_json::Value),
+) -> Result<(), RigError> {
+    let decoder = zstd::stream::read::Decoder::new(reader)
+        .map_err(|e| RigError::new(format!("unreadable overlay part: {e}")))?;
+    for line in io::BufRead::lines(io::BufReader::new(decoder)) {
+        let line = line.map_err(|e| RigError::new(format!("unreadable overlay part: {e}")))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(value) = serde_json::from_str(&line) {
+            visit(value);
+        }
+    }
+    Ok(())
 }
 
 fn label(record: &SessionRecord) -> String {
@@ -681,6 +922,18 @@ fn upper_store_paths(upper: &Path, db: &Path) -> Result<Vec<OverlayStorePath>, R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fork_continues_its_image_series() {
+        let agent = "support#sha256:".to_string() + &"a".repeat(64);
+        assert_eq!(fork_name_base("support-alpha", &agent), "support");
+        assert_eq!(fork_name_base("support", &agent), "support");
+        assert_eq!(fork_name_base("review-mr-42", &agent), "review-mr-42");
+        assert_eq!(
+            fork_name_base("dw-alpha", "oci://localhost:5055/agents/dw:latest"),
+            "dw"
+        );
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rig-ovl-{name}-{}", std::process::id()));

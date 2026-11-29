@@ -72,7 +72,12 @@ fn import_into<R: Read>(
     let config: ImageConfig = serde_json::from_slice(&archive.config)
         .map_err(|e| RigError::new(format!("the archive's image config is invalid: {e}")))?;
 
-    install(staging, &archive.manifest, dest_store, &copied)?;
+    install(
+        staging,
+        &manifest_infos(&archive.manifest),
+        dest_store,
+        &copied,
+    )?;
     Ok(Imported {
         archive,
         card,
@@ -85,7 +90,7 @@ fn import_into<R: Read>(
 /// `nix copy` the NARs staged under `<staging>/cache/nar` into `dest_store`.
 pub(crate) fn install(
     staging: &Path,
-    manifest: &ImageManifest,
+    infos: &[StorePathInfo],
     dest_store: &Path,
     copied: &[String],
 ) -> Result<(), RigError> {
@@ -93,11 +98,67 @@ pub(crate) fn install(
         return Ok(());
     }
     let cache = staging.join("cache");
-    write_cache_metadata(&cache, manifest)?;
+    write_cache_metadata(&cache, infos)?;
     let url = format!("file://{}", cache.display());
     rig_nix::cache::copy_from_cache(&url, dest_store, copied)
         .map_err(|e| RigError::new(e.message))?;
     Ok(())
+}
+
+/// The store path info of every layer that carries one.
+pub(crate) fn manifest_infos(manifest: &ImageManifest) -> Vec<StorePathInfo> {
+    manifest
+        .layers
+        .iter()
+        .filter_map(layer_store_path_info)
+        .collect()
+}
+
+/// Installs store paths from encoded layers into a chroot store, the way an
+/// archive import does: each layer is decoded to a NAR and checked against
+/// its hash, then the lot is `nix copy`'d in one go. Paths the store already
+/// has are not decoded.
+pub struct StoreInstaller {
+    staging: PathBuf,
+    dest_store: PathBuf,
+    infos: Vec<StorePathInfo>,
+    copied: Vec<String>,
+    skipped: usize,
+}
+
+impl StoreInstaller {
+    pub fn new(staging: &Path, dest_store: &Path) -> Result<Self, RigError> {
+        fs::create_dir_all(nar_dir(staging))
+            .map_err(|e| RigError::new(format!("cannot create {}: {e}", staging.display())))?;
+        Ok(Self {
+            staging: staging.to_path_buf(),
+            dest_store: dest_store.to_path_buf(),
+            infos: Vec::new(),
+            copied: Vec::new(),
+            skipped: 0,
+        })
+    }
+
+    /// Decode one layer; `false` when the store already has the path.
+    pub fn add(&mut self, info: StorePathInfo, layer: &mut dyn Read) -> Result<bool, RigError> {
+        if crate::registry::local_images::realized_store_path(&self.dest_store, &info.store_path)
+            .exists()
+        {
+            self.skipped += 1;
+            return Ok(false);
+        }
+        unpack_layer(&info, layer, &nar_dir(&self.staging))?;
+        self.copied.push(info.store_path.clone());
+        self.infos.push(info);
+        Ok(true)
+    }
+
+    /// Copy everything decoded into the store; returns (copied, skipped).
+    pub fn finish(self) -> Result<(Vec<String>, usize), RigError> {
+        let result = install(&self.staging, &self.infos, &self.dest_store, &self.copied);
+        let _ = fs::remove_dir_all(&self.staging);
+        result.map(|_| (self.copied, self.skipped))
+    }
 }
 
 /// Where [`unpack_layer`] writes NARs, under a staging directory.
@@ -143,7 +204,7 @@ pub(crate) fn unpack_layer(
 }
 
 /// `nix-cache-info` and one narinfo per layer, from the annotations.
-fn write_cache_metadata(cache: &Path, manifest: &ImageManifest) -> Result<(), RigError> {
+fn write_cache_metadata(cache: &Path, infos: &[StorePathInfo]) -> Result<(), RigError> {
     let write = |path: PathBuf, text: String| {
         fs::write(&path, text)
             .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
@@ -152,10 +213,7 @@ fn write_cache_metadata(cache: &Path, manifest: &ImageManifest) -> Result<(), Ri
         cache.join("nix-cache-info"),
         "StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 50\n".into(),
     )?;
-    for layer in &manifest.layers {
-        let Some(info) = layer_store_path_info(layer) else {
-            continue;
-        };
+    for info in infos {
         let hash =
             rig_nix::hash::parse_sha256(&info.nar_hash).map_err(|e| RigError::new(e.message))?;
         let references: Vec<&str> = info.references.iter().map(|r| store_base(r)).collect();

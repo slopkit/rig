@@ -164,6 +164,14 @@ plaintext — part names and sizes, `org.slopkit.rig.base` (the base digest), re
 fingerprints, store-path annotations — never the session name or agent. Recipients are the
 user's `~/.ssh/*.pub` plus `--to`; identities are `RIG_AGE_IDENTITY` files, then
 `~/.ssh/id_ed25519` and `id_rsa` (a passphrase prompt only for the matching key).
+**Forks.** `rig run ./x.rig` (or `oci://…` naming an overlay) decrypts on the CLI and streams the
+plain parts to `POST /v1/sessions/import` (administrative): `fork_overlay` installs the store parts
+into the shared store, unpacks the workdir as `persistent:<new id>`, imports transcript and logs,
+pins the agent to `agent#<base digest>`, and seeds the home (`SessionSpec.homeSeed`, applied by
+`session_fs::apply_home_seed` over the materialized home, then the recorded deletions) before
+anything starts. A runtime refuses to pull an overlay ref with `OVERLAY_REF_MARKER`; only then does
+`rig run` fetch and fork it, so an image run pays no probe. `rig session move <s> @runner` is
+export + import + stop through the CLI; a failed copy is deleted and the source keeps running.
 `--pull missing|always|never` (`rig run`, `rig session create`, the create body's `pull`)
 picks the source: inventory first, registry only, or offline. Without it a digest pin
 resolves locally first, and a tag asks the registry first and falls back to the inventory

@@ -675,6 +675,7 @@ fn new_session_spec(
         env: Default::default(),
         workspace: None,
         pull: Default::default(),
+        home_seed: None,
     })
 }
 

@@ -227,6 +227,12 @@ fn split_runner_session<'a>(
     }
 }
 
+/// A runner on its own, as a command argument: `@prod`, `@[https://…]`, or
+/// the same without the `@`.
+pub fn parse_runner_arg(raw: &str) -> Result<Runner, RigError> {
+    parse_runner(raw.strip_prefix('@').unwrap_or(raw), raw)
+}
+
 fn parse_runner(raw: &str, original: &str) -> Result<Runner, RigError> {
     if raw.is_empty() {
         return Err(RigError::new(format!("empty runner in '{original}'")));

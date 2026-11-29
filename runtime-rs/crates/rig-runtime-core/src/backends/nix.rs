@@ -388,6 +388,7 @@ impl Backend for NixBackend {
                 materialize_store_path: outputs.materialize.clone(),
                 clone_token,
                 gitlab_host,
+                home_seed: spec.home_seed.clone(),
             },
         )?;
         runtime_log(format!(

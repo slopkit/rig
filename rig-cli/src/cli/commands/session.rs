@@ -121,6 +121,24 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
                 runtime: runtime.as_deref(),
             },
         ),
+        SessionCmd::Move {
+            target,
+            runner,
+            now,
+            keep,
+            runtime,
+        } => crate::cli::commands::overlay::move_session(
+            out,
+            runner,
+            *keep,
+            crate::cli::commands::overlay::ExportArgs {
+                target,
+                output: std::path::Path::new(""),
+                to: &[],
+                now: *now,
+                runtime: runtime.as_deref(),
+            },
+        ),
         SessionCmd::Export {
             target,
             output,

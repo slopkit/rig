@@ -256,6 +256,18 @@ pub struct SessionSpec {
     /// (`always`), or offline (`never`). `None` picks per ref
     /// ([`rig_core::registry::pull::PullPlan::for_ref`]).
     pub pull: Option<rig_core::registry::pull::PullPolicy>,
+    /// Files laid over the materialized home before anything starts: how a
+    /// session forked from an overlay gets its conversation back.
+    pub home_seed: Option<HomeSeed>,
+}
+
+/// A home overlay to apply at create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeSeed {
+    /// A directory whose tree is copied over the home.
+    pub dir: String,
+    /// Home paths to remove afterwards (the source session deleted them).
+    pub deleted: Vec<String>,
 }
 
 #[cfg(test)]

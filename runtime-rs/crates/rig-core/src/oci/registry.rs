@@ -452,6 +452,12 @@ fn pull_into(
             (bytes, None)
         };
         let manifest: ImageManifest = parse(&manifest_bytes, "the image manifest")?;
+        if manifest.artifact_type.as_deref() == Some(crate::oci::overlay::OVERLAY_ARTIFACT_TYPE) {
+            return Err(RigError::new(format!(
+                "{reference} {}: continue it with `rig run {reference}`, which decrypts it on your machine",
+                crate::oci::overlay::OVERLAY_REF_MARKER
+            )));
+        }
         Ok::<_, RigError>((manifest, card))
     })?;
     if !matches!(
@@ -534,7 +540,12 @@ fn pull_into(
         .into_iter()
         .map(|(_, info)| info.store_path)
         .collect();
-    install(staging, &manifest, dest_store, &copied)?;
+    install(
+        staging,
+        &crate::oci::import::manifest_infos(&manifest),
+        dest_store,
+        &copied,
+    )?;
 
     let mut card = card.unwrap_or_else(|| ArtifactCard {
         kind: if config.kind == "layer" {

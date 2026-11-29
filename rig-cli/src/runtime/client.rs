@@ -332,6 +332,69 @@ impl RuntimeClient {
         Ok(())
     }
 
+    /// `POST /v1/sessions/import`: start a new session from a plain overlay
+    /// parts stream. The body streams; nothing of it is buffered here.
+    pub async fn import_overlay(
+        &self,
+        name: Option<&str>,
+        body: reqwest::Body,
+    ) -> Result<RuntimeSession, RigError> {
+        let query = name
+            .map(|name| format!("?name={}", encode(name)))
+            .unwrap_or_default();
+        let response = self
+            .stream
+            .post(self.url(&format!("/v1/sessions/import{query}")))
+            .bearer_auth(&self.endpoint.token)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
+            .body(body)
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::NOT_FOUND && text.trim().is_empty() {
+                return Err(RigError::new(
+                    "this runtime cannot import sessions; update it (`rig runtime restart` for a local one)",
+                ));
+            }
+            return Err(RigError::new(format!(
+                "import failed: {status} {}",
+                text.trim()
+            )));
+        }
+        response
+            .json::<RuntimeSession>()
+            .await
+            .map_err(|e| RigError::new(format!("invalid session response: {e}")))
+    }
+
+    /// `DELETE /v1/sessions/:id`.
+    pub async fn delete(&self, id: &str) -> Result<(), RigError> {
+        let response = self
+            .authed(
+                reqwest::Method::DELETE,
+                &format!("/v1/sessions/{}", encode(id)),
+            )
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!(
+                "delete failed: {status} {}",
+                text.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn stop(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
+        self.post_session_action(id_or_name, "stop").await
+    }
+
     pub async fn suspend(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
         self.post_session_action(id_or_name, "suspend").await
     }

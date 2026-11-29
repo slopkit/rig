@@ -142,6 +142,12 @@ docker load -i deepwriter.rig && docker run -i deepwriter:latest
 rig agent push deepwriter:latest oci://ghcr.io/acme/deepwriter:v2   # --runnable for docker pull
 rig run oci://ghcr.io/acme/deepwriter:v2                # pulls only the missing store paths
 
+# A session as an encrypted overlay on its base image: continue it elsewhere.
+rig session export deepwriter -o review.rig --to github:alice   # your ~/.ssh keys are always in
+rig run ./review.rig                                   # a new session with the same conversation
+rig session push deepwriter oci://ghcr.io/acme/review:snap1      # or through a registry
+rig session move deepwriter @prod                      # continue it on another runner, stop it here
+
 # Enter the session root ($HOME=/home/agent, cwd /home/agent/workdir) via bubblewrap:
 # layer packages are on PATH (git, opencode, bash, … for deepwriter).
 rig shell deepwriter

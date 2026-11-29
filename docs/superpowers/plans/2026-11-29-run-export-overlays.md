@@ -200,6 +200,32 @@ Pushing a second agent that shares glibc uploads no shared blob.
   cannot reach each other), wait for the new session to reach `idle`, then archive the
   source.
 
+- **Done (run, fork, move).** `rig run ./x.rig` tells an overlay from an image archive
+  by its manifest's `artifactType`, decrypts it on the CLI's machine and streams the plain
+  parts to `POST /v1/sessions/import` (administrative; spooled to `$RIG_DATA_DIR/tmp`).
+  `SessionRegistry::fork_overlay` installs the store parts through
+  `rig_core::oci::import::StoreInstaller`, unpacks the workdir as a `persistent` workdir
+  named by the new id, imports transcript and log rows, pins the agent to
+  `agent#<base digest>`, and creates the session with a `homeSeed` that
+  `session_fs::apply_home_seed` lays over the materialized home (then deletes the
+  recorded paths) before anything starts. A pending turn replays once the fork is `idle`.
+  The fork's name continues the image's NATO series (`support-alpha` → `support-bravo`).
+  `rig run oci://…` costs nothing extra for images: the runtime's pull refuses an overlay
+  manifest with `OVERLAY_REF_MARKER`, and only then does the CLI delete that failed record,
+  `overlay::fetch` the manifest and blobs into a sealed file, and fork it.
+  `rig session move <s> @runner [--keep] [--now]` exports, imports on the target under
+  the same name when it is free, waits for `idle`, then stops the source; a target that
+  cannot resolve the base gets its failed copy deleted, a hint naming the base digest, and
+  the source keeps running. Measured locally: a fork from a file comes up in 1.6 s, from a
+  registry in 1.9 s, a move between two runtimes in 4.4 s.
+- **Deviation:** store parts install into the runtime's shared `$RIG_DATA_DIR/store`, not
+  the fork's `/nix` upper. They are content-addressed, so sharing is safe and a second fork
+  of the same overlay copies nothing. `move` always streams through the CLI (runner to
+  runner needs runner keys, phase 9) and stops the source instead of archiving it, so
+  `rig session resume` can bring it back.
+- **Not yet:** the Nix VM conversation check with a stub model provider; base resolution
+  beyond what a create already does (`--with-base`, the spec's chain).
+
 **Tests:**
 - A Claude Code and an OpenCode session continue the same conversation after export and
   import into a fresh runtime (a Nix VM check with a stub model provider).

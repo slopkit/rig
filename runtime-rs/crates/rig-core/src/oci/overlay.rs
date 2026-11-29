@@ -436,6 +436,75 @@ fn encrypt_to(
     Ok((digest, size, plain))
 }
 
+/// What a pull says about an overlay at an image ref: the runtime cannot
+/// decrypt it, and `rig run` recognizes the phrase and takes the overlay path.
+pub const OVERLAY_REF_MARKER: &str = "is an encrypted session overlay";
+
+/// Download a pushed overlay into a sealed file at `out`, laid out exactly as
+/// `seal` writes one, so `unseal` and `peek_manifest` read it unchanged.
+pub fn fetch(reference: &crate::oci::distribution::OciRef, out: &Path) -> Result<(), RigError> {
+    let registry = crate::oci::distribution::Registry::new(reference, false)?;
+    let blobs = {
+        let mut name = out.file_name().unwrap_or_default().to_os_string();
+        name.push(".blobs");
+        out.with_file_name(name)
+    };
+    fs::create_dir_all(&blobs)
+        .map_err(|e| RigError::new(format!("cannot create {}: {e}", blobs.display())))?;
+    let result = crate::core::async_rt::block_on(async {
+        let Some((_, manifest_bytes)) = registry.get_manifest(&reference.reference()).await? else {
+            return Err(RigError::new(format!("{reference} does not exist")));
+        };
+        let manifest: ImageManifest = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| RigError::new(format!("{reference}: the manifest is invalid: {e}")))?;
+        if manifest.artifact_type.as_deref() != Some(OVERLAY_ARTIFACT_TYPE) {
+            return Err(RigError::new(format!(
+                "{reference} is not a session overlay"
+            )));
+        }
+        for layer in &manifest.layers {
+            let path = blobs.join(layer.digest.trim_start_matches("sha256:"));
+            registry.get_blob_to(&layer.digest, &path).await?;
+        }
+        Ok((manifest, manifest_bytes))
+    });
+    let written = result.and_then(|(manifest, manifest_bytes)| {
+        let mut descriptor = Descriptor::of(MANIFEST_MEDIA_TYPE, &manifest_bytes);
+        descriptor.artifact_type = manifest.artifact_type.clone();
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": INDEX_MEDIA_TYPE,
+            "manifests": [descriptor],
+        });
+        let index_bytes = serde_json::to_vec(&index).expect("json");
+        let write = || -> io::Result<()> {
+            let file = fs::File::create(out)?;
+            let mut tar = tar::Builder::new(BufWriter::new(file));
+            append_bytes(&mut tar, "oci-layout", OCI_LAYOUT)?;
+            append_bytes(&mut tar, "index.json", &index_bytes)?;
+            append_bytes(&mut tar, &blob_name(&descriptor.digest), &manifest_bytes)?;
+            append_bytes(&mut tar, &blob_name(&manifest.config.digest), b"{}")?;
+            for layer in &manifest.layers {
+                let path = blobs.join(layer.digest.trim_start_matches("sha256:"));
+                let mut header = base_header(tar::EntryType::Regular, 0o444);
+                header.set_size(layer.size);
+                tar.append_data(
+                    &mut header,
+                    blob_name(&layer.digest),
+                    BufReader::new(fs::File::open(&path)?),
+                )?;
+            }
+            tar.into_inner()?.flush()
+        };
+        write().map_err(|e| RigError::new(format!("cannot write {}: {e}", out.display())))
+    });
+    let _ = fs::remove_dir_all(&blobs);
+    if written.is_err() {
+        let _ = fs::remove_file(out);
+    }
+    written
+}
+
 /// The manifest at the top of a sealed file, read without a key.
 pub fn peek_manifest(path: &Path) -> Result<Option<ImageManifest>, RigError> {
     let file = fs::File::open(path)
