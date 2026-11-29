@@ -7,8 +7,8 @@ let
   # under a session.
   #
   # The release is the same one rust-toolchain.toml, .gitlab-ci.yml,
-  # scripts/build-*.sh and devenv.nix pin; scripts/check-rust-toolchain.sh fails
-  # when they disagree.
+  # scripts/lib/rust-toolchain.sh and devenv.nix pin;
+  # scripts/check-rust-toolchain.sh fails when they disagree.
   rustOverlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
   rust = (pkgs.extend rustOverlay).rust-bin.stable."1.99.1".default;
 in

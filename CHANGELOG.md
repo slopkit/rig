@@ -18,6 +18,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Changed deployment to key the runtime image on its bytes instead of the commit, so a docs, CLI, layer or release-only push deploys nothing and restarts no session.
 - Changed a version mismatch during `rig runtime` startup to leave a runtime alone while sessions are running instead of recycling it mid-turn, and to say to use `rig runtime restart`.
 - Changed `rig publish`'s cache sync to upload only the closure it just built instead of the whole local cache, and to PUT a `narinfo` or `nix-cache-info` only when the remote copy is missing or its size differs, so a publish no longer re-uploads thousands of narinfos that already exist.
+- Changed the three release build scripts to source one pinned Rust toolchain, `scripts/lib/rust-toolchain.sh`, instead of each carrying the same `nix shell` block; `scripts/check-rust-toolchain.sh` checks that shared file and that the scripts still read it, and `bash -n` now covers both.
 - Changed the CI `mbx` settings to allow a 120 s request attempt and a 120 s upload stall budget, so a 62 MB compiler-cache blob uploaded while the runner is compiling is not aborted at 30 s and the rest of the job's uploads skipped as if the cache were down.
 
 ### Fixed

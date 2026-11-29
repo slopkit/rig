@@ -134,6 +134,34 @@ for file in "${flake_files[@]}"; do
   fi
 done
 
+# The release scripts carry no pin of their own: each sources
+# scripts/lib/rust-toolchain.sh and calls rust_shell. A script that stopped
+# doing so and pinned a channel itself would leave a second source of truth with
+# nothing watching it, so check the line instead of listing three more pins.
+release_scripts=(
+  scripts/build-rig-musl.sh
+  scripts/build-runtime-musl.sh
+  scripts/build-rig-darwin.sh
+)
+
+for script in "${release_scripts[@]}"; do
+  if [[ ! -f "$script" ]]; then
+    printf 'FAIL %s: missing; it must source scripts/lib/rust-toolchain.sh\n' "$script" >&2
+    status=1
+    continue
+  fi
+
+  if ! grep -qF 'source "$root/scripts/lib/rust-toolchain.sh"' "$script"; then
+    printf 'FAIL %s: does not source scripts/lib/rust-toolchain.sh\n' "$script" >&2
+    status=1
+  fi
+
+  if grep -nE 'rust-bin|builtins\.getFlake' "$script" >&2; then
+    printf 'FAIL %s: pins its own toolchain; source scripts/lib/rust-toolchain.sh\n' "$script" >&2
+    status=1
+  fi
+done
+
 # The guard has to be wired into CI, or it only runs when someone remembers.
 if ! grep -q 'scripts/check-rust-toolchain.sh' .gitlab-ci.yml; then
   printf 'FAIL .gitlab-ci.yml: nothing runs scripts/check-rust-toolchain.sh\n' >&2
