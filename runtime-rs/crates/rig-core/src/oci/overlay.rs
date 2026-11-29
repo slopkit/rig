@@ -559,6 +559,46 @@ pub fn peek_manifest(path: &Path) -> Result<Option<ImageManifest>, RigError> {
     Ok(None)
 }
 
+/// Whether any of `identities` opens the overlay at `path`. Reads only the
+/// first part's age header, so the answer costs one small read.
+pub fn can_open(
+    path: &Path,
+    identities: &[Box<dyn age::Identity + Send + Sync>],
+) -> Result<bool, RigError> {
+    let manifest = peek_manifest(path)?
+        .ok_or_else(|| RigError::new(format!("{} is not a session overlay", path.display())))?;
+    let Some(first) = manifest.layers.first() else {
+        return Ok(false);
+    };
+    let wanted = blob_name(&first.digest);
+    let file = fs::File::open(path)
+        .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))?;
+    let mut archive = tar::Archive::new(BufReader::new(file));
+    for entry in archive
+        .entries()
+        .map_err(|e| RigError::new(format!("unreadable overlay: {e}")))?
+    {
+        let entry = entry.map_err(|e| RigError::new(format!("unreadable overlay: {e}")))?;
+        let name = entry
+            .path()
+            .map_err(|e| RigError::new(format!("unreadable overlay: {e}")))?
+            .to_string_lossy()
+            .into_owned();
+        if name != wanted {
+            continue;
+        }
+        let decryptor = age::Decryptor::new_buffered(BufReader::new(entry))
+            .map_err(|e| RigError::new(format!("the overlay is not age-encrypted: {e}")))?;
+        return match decryptor.decrypt(identities.iter().map(|i| i.as_ref() as &dyn age::Identity))
+        {
+            Ok(_) => Ok(true),
+            Err(age::DecryptError::NoMatchingKeys) => Ok(false),
+            Err(e) => Err(RigError::new(format!("cannot open the overlay: {e}"))),
+        };
+    }
+    Ok(false)
+}
+
 /// Whether `path` is a sealed overlay (else an image archive or neither).
 pub fn is_overlay_file(path: &Path) -> Result<bool, RigError> {
     peek_manifest(path).map(|m| m.is_some())
@@ -838,9 +878,12 @@ pub mod keys {
             (format!("https://github.com/{user}.keys"), spec)
         } else if let Some(user) = spec.strip_prefix("gitlab:") {
             (format!("https://gitlab.com/{user}.keys"), spec)
+        } else if spec.starts_with("did:key:") {
+            return Ok(vec![crate::runner::did_ssh_public_key(spec)?]);
         } else if spec.starts_with('@') {
+            // The CLI resolves `@runner` through its runner book first.
             return Err(RigError::new(format!(
-                "--to {spec}: encrypting to a runner needs runner identities, which this rig does not have yet; pass that runner's operator key instead"
+                "--to {spec}: no runner by that name; add it with `rig runner add`"
             )));
         } else {
             return Ok(vec![spec.to_string()]);

@@ -12,6 +12,7 @@
 mod connect_editor;
 mod page_agent;
 mod page_detail;
+mod page_device;
 mod page_error;
 mod page_summary;
 mod script_chat;
@@ -87,6 +88,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/sessions", post(create_from_form))
         .route("/sessions/{name}", get(detail))
         .route("/agents/{name}", get(agent_page))
+        .route("/device", get(page_device::page).post(page_device::decide))
         .route("/sessions/{name}/prompt", post(prompt))
         .route("/sessions/{name}/stop", post(stop))
         .route("/settings/token", post(set_token))

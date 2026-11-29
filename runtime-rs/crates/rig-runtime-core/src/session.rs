@@ -139,6 +139,10 @@ pub struct SessionRecord {
     /// out of band so resume/replay still has the create-time env.
     #[serde(skip_serializing)]
     pub env: BTreeMap<String, String>,
+    /// `env` as the store keeps it: age-encrypted to the runner's identity key.
+    /// The store opens it into `env` on read; it is never serialized.
+    #[serde(default, skip_serializing)]
+    pub env_sealed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]

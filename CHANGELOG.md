@@ -17,11 +17,17 @@ All notable changes to this project are documented here. The format follows [Kee
 - Added `rig session export <session> -o file.rig` and `rig session push <session> oci://…`: a session's conversation, changed home files, workdir, transcript, logs, create-time secrets and added store paths as one age-encrypted overlay on top of its base image, which the file names by digest but never contains. It waits for the running turn to finish (`--now` does not), encrypts to your `~/.ssh` keys plus any `--to` key, `age1…` recipient or `github:`/`gitlab:` user, and leaves only part sizes, the base digest and store paths readable. A git workdir travels without the files git ignores.
 - Added `rig run ./session.rig` and `rig run oci://…` for session overlays: the overlay is decrypted on your machine and continues as a new session on the runtime, with the home changes, workdir, transcript, logs and secrets of the original, on the exact base image it was exported from. Running it twice gives two independent sessions.
 - Added `rig session move <session> @runner [--keep]`, which continues a session on another runtime under the same name and stops the original once the copy is up. When the target cannot find the base image, nothing is left behind there and the original keeps running.
+- Added runner identities: every runtime has one ed25519 key, published with its `did:key` at `GET /.well-known/rig`. `rig session export --to @prod` encrypts an overlay to that runner, which opens it itself, so `rig run overlay.rig@prod` works from a machine that holds no key for it.
+- Added `rig runner add|ls|rm|default|show` and a browser login for runners: `rig runner add prod rig.acme.dev` prints a code, an administrator approves it on the runner's `/device` page, and rig saves a token and pins the runner's identity; a runner that later presents a different identity is refused. `RIG_RUNNER_<NAME>` and `RIG_RUNNER_<NAME>_TOKEN` name a runner without saving it, and an unknown runner in a terminal is offered for login instead of failing.
+- Added `GET /v1/tokens` and `DELETE /v1/tokens/{id}`, and `rig runner rm` revokes the removed runner's token.
 - Added `--runtime local` for every runtime command, the same runner as `@local`, and `./file.rig@runner` addresses.
 - Added `--pull missing|always|never` to `rig run` and `rig session create` (`pull` on `POST /v1/sessions`). Without it a digest pin resolves from the local inventory and a tag falls back to it when the registry is unreachable, so a pulled image runs offline. Sessions record the `imageDigest` they were created from.
 
 ### Changed
 
+- Changed long-lived runtime tokens (runner logins, editor connect links) to survive a runtime restart; they were held in memory and lost on every redeploy.
+- Changed the runtime to keep a session's create-time environment encrypted to its runner key at rest instead of in plain text.
+- Changed the saved runtimes file to `~/.config/rig/runners.toml`, written with mode 0600. `runtimes.json` is no longer read: add a saved runtime again with `rig runner add <name> <url> --token <token>`.
 - Changed the workdir flags of `rig session create` and `rig acp` to one `--workdir kind:arg` (`host:PATH`, `clone:URL[#REF]`, `persistent:NAME`) plus `--clone-depth`; `--workdir-host`, `--workdir-clone`, `--workdir-persistent`, `--workdir-ref` and `--workdir-depth` are gone.
 - Changed an agent card's commands to `rig run <image>` and `rig run <image> "…"`.
 
@@ -38,6 +44,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - Changed a version mismatch during `rig runtime` startup to leave a runtime alone while sessions are running instead of recycling it mid-turn, and to say to use `rig runtime restart`.
 - Changed `rig publish`'s cache sync to upload only the closure it just built instead of the whole local cache, and to PUT a `narinfo` or `nix-cache-info` only when the remote copy is missing or its size differs, so a publish no longer re-uploads thousands of narinfos that already exist.
 - Changed the CI `mbx` settings to allow a 120 s request attempt and a 120 s upload stall budget, so a 62 MB compiler-cache blob uploaded while the runner is compiling is not aborted at 30 s and the rest of the job's uploads skipped as if the cache were down.
+
+### Removed
+
+- Removed `rig runtime login`, `rig runtime switch` and `rig runtime list`; use `rig runner add`, `rig runner default` and `rig runner ls`.
 
 ### Fixed
 

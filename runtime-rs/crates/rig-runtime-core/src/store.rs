@@ -7,6 +7,7 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use rig_core::core::error::RigError;
 use rig_core::core::time::now_millis;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -54,6 +55,8 @@ CREATE INDEX IF NOT EXISTS idx_session_logs_session ON session_logs (session_id)
 #[derive(Clone)]
 pub struct SessionStore {
     conn: Arc<Mutex<Connection>>,
+    /// The runner's key. Create-time env is sealed to it at rest.
+    identity: Arc<rig_core::runner::RunnerIdentity>,
 }
 
 impl SessionStore {
@@ -67,9 +70,39 @@ impl SessionStore {
             .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| RigError::new(format!("cannot migrate {}: {e}", path.display())))?;
+        let identity = rig_core::runner::RunnerIdentity::load_or_create(&data_dir.join("runner"))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            identity: Arc::new(identity),
         })
+    }
+
+    /// The runner's identity key, loaded (or created) with the store.
+    pub fn identity(&self) -> &Arc<rig_core::runner::RunnerIdentity> {
+        &self.identity
+    }
+
+    /// Open a record's sealed env. A record this key cannot open (a data
+    /// directory copied without `runner/identity`) keeps an empty env and says
+    /// so, instead of failing every read of the session.
+    fn open_env(&self, mut record: SessionRecord) -> SessionRecord {
+        if let Some(sealed) = record.env_sealed.take() {
+            let opened = base64::engine::general_purpose::STANDARD
+                .decode(sealed.as_bytes())
+                .map_err(|e| RigError::new(e.to_string()))
+                .and_then(|bytes| self.identity.open(&bytes))
+                .and_then(|plain| {
+                    serde_json::from_slice(&plain).map_err(|e| RigError::new(e.to_string()))
+                });
+            match opened {
+                Ok(env) => record.env = env,
+                Err(err) => crate::log::runtime_log(format!(
+                    "session {}: cannot open its stored env ({}); it starts without it",
+                    record.id, err.message
+                )),
+            }
+        }
+        record
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -83,11 +116,15 @@ impl SessionStore {
         let mut value = serde_json::to_value(record)
             .map_err(|e| RigError::new(format!("cannot encode session record: {e}")))?;
         if !record.env.is_empty() {
+            let plain = serde_json::to_vec(&record.env)
+                .map_err(|e| RigError::new(format!("cannot encode session env: {e}")))?;
+            let sealed = self.identity.seal(&plain)?;
             if let serde_json::Value::Object(map) = &mut value {
                 map.insert(
-                    "env".to_string(),
-                    serde_json::to_value(&record.env)
-                        .map_err(|e| RigError::new(format!("cannot encode session env: {e}")))?,
+                    "envSealed".to_string(),
+                    serde_json::Value::String(
+                        base64::engine::general_purpose::STANDARD.encode(sealed),
+                    ),
                 );
             }
         }
@@ -141,7 +178,8 @@ impl SessionStore {
         let rows = stmt
             .query_map([], row_to_record)
             .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))?;
-        rows.collect::<Result<Vec<_>, _>>()
+        rows.map(|row| row.map(|record| self.open_env(record)))
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))
     }
 
@@ -383,10 +421,12 @@ impl SessionStore {
         sql: &str,
         params: impl rusqlite::Params,
     ) -> Result<Option<SessionRecord>, RigError> {
-        self.lock()
+        let record = self
+            .lock()
             .query_row(sql, params, row_to_record)
             .optional()
-            .map_err(|e| RigError::new(format!("cannot read session: {e}")))
+            .map_err(|e| RigError::new(format!("cannot read session: {e}")))?;
+        Ok(record.map(|record| self.open_env(record)))
     }
 }
 
@@ -413,6 +453,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::open(dir.path()).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn create_time_env_is_sealed_at_rest() {
+        let (dir, store) = store();
+        let mut record = SessionRecord::new(
+            "id-1".into(),
+            None,
+            "deepwriter".into(),
+            "nix".into(),
+            "2026-10-03T00:00:00Z".into(),
+        );
+        record
+            .env
+            .insert("GITLAB_TOKEN".into(), "glpat-secret".into());
+        store.upsert(&record).unwrap();
+        let raw: String = store
+            .lock()
+            .query_row(
+                "SELECT record_json FROM sessions WHERE id = 'id-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!raw.contains("glpat-secret"), "{raw}");
+        assert!(!raw.contains("GITLAB_TOKEN"), "{raw}");
+        assert!(raw.contains("envSealed"));
+        assert!(!serde_json::to_string(&store.get("id-1").unwrap().unwrap())
+            .unwrap()
+            .contains("envSealed"));
+
+        // Reopened, the same runner key opens it; without the key it is gone.
+        drop(store);
+        let again = SessionStore::open(dir.path()).unwrap();
+        assert_eq!(
+            again.get("id-1").unwrap().unwrap().env["GITLAB_TOKEN"],
+            "glpat-secret"
+        );
+        drop(again);
+        std::fs::remove_file(dir.path().join("runner/identity")).unwrap();
+        let rekeyed = SessionStore::open(dir.path()).unwrap();
+        assert!(rekeyed.get("id-1").unwrap().unwrap().env.is_empty());
     }
 
     #[test]

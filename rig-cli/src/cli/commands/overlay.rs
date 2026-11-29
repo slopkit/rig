@@ -158,7 +158,7 @@ pub fn move_session(out: &Output, runner: &str, keep: bool, args: ExportArgs<'_>
         runner: Some(runner),
         ..Default::default()
     };
-    let (endpoint, _) = match crate::cli::commands::run::endpoint_for(&paths, &address, None) {
+    let (endpoint, _) = match crate::cli::commands::run::endpoint_for(out, &paths, &address, None) {
         Ok(found) => found,
         Err((err, code)) => {
             out.error(&err);
@@ -269,7 +269,8 @@ fn export_with(
     client: &crate::runtime::client::RuntimeClient,
     args: &ExportArgs<'_>,
 ) -> Result<Sealed, RigError> {
-    let recipients = keys::recipients(args.to, true)?;
+    let to = runner_recipients(args.to)?;
+    let recipients = keys::recipients(&to, true)?;
     if recipients.is_empty() {
         return Err(RigError::new(
             "nothing to encrypt to: no ssh-ed25519 or ssh-rsa key in ~/.ssh; pass --to <key|github:user>",
@@ -318,8 +319,26 @@ pub fn import(
     client: &crate::runtime::client::RuntimeClient,
     file: &Path,
     name: Option<&str>,
-) -> Result<(OverlayRecord, crate::runtime::session::RuntimeSession), RigError> {
-    let identities = keys::identities()?;
+) -> Result<
+    (
+        Option<OverlayRecord>,
+        crate::runtime::session::RuntimeSession,
+    ),
+    RigError,
+> {
+    // No key of our own is not an error yet: the runner may hold one.
+    let identities = keys::identities().unwrap_or_default();
+    if identities.is_empty() || !rig_core::oci::overlay::can_open(file, &identities)? {
+        // Sealed to someone else, perhaps to the runner itself (`--to @prod`):
+        // hand it over sealed; the runner opens it with its own key or says no.
+        let session = block_on(client.import_sealed_overlay(name, file)).map_err(|err| {
+            RigError::with_hint(
+                err.message,
+                "the overlay is not encrypted to any of your keys (RIG_AGE_IDENTITY, ~/.ssh/id_ed25519, ~/.ssh/id_rsa) nor to that runner",
+            )
+        })?;
+        return Ok((None, session));
+    }
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(32);
     let path = file.to_path_buf();
     let unsealer = std::thread::spawn(move || {
@@ -347,7 +366,7 @@ pub fn import(
         .map_err(|_| RigError::new("the decryption thread panicked"))?;
     // A decryption failure explains a broken upload better than the upload.
     let record = record?;
-    Ok((record, imported?))
+    Ok((Some(record), imported?))
 }
 
 const CHUNK: usize = 256 * 1024;
@@ -376,6 +395,28 @@ impl io::Write for ChannelWriter {
             .blocking_send(Ok(chunk))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the runtime closed the import"))
     }
+}
+
+/// `--to @prod` names a runner: encrypt to its pinned DID's key (it opens
+/// the overlay itself). A runner saved without an identity, or `@local`, is
+/// asked for one.
+fn runner_recipients(to: &[String]) -> Result<Vec<String>, RigError> {
+    let paths = Paths::from_env();
+    let book = crate::runtime::book::load(&paths);
+    to.iter()
+        .map(|spec| {
+            let Some(name) = spec.strip_prefix('@') else {
+                return Ok(spec.clone());
+            };
+            if let Some(did) = book.get(name).and_then(|r| r.did.clone()) {
+                return Ok(did);
+            }
+            let endpoint = crate::runtime::endpoint::resolve_flag(&paths, Some(name))?;
+            let known =
+                block_on(crate::runtime::client::RuntimeClient::new(endpoint)?.well_known())?;
+            Ok(known.did)
+        })
+        .collect()
 }
 
 /// An overlay is useless where its base cannot be found: say so when the

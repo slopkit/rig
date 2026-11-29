@@ -9,4 +9,5 @@ pub mod analytics;
 pub mod core;
 pub mod oci;
 pub mod registry;
+pub mod runner;
 pub mod session;

@@ -156,10 +156,15 @@ rig shell deepwriter
 # Attach maps stdin/stdout to the agent process (logs for HTTP harnesses):
 rig attach deepwriter
 
-# Remote runtimes: save once, then pass the name (or a URL) to --runtime.
-rig runtime login https://rig-runtime.example.com --token "$TOKEN" --name prod
+# Remote runners: add once (a browser login, like `gh auth login`), then name them.
+rig runner add prod rig-runtime.example.com   # prints a code; approve it on the runner's /device page
+rig runner add ci https://rig.example.com --token "$TOKEN"   # or skip the login
+rig runner ls                                  # `rig runner default prod`, `show`, `rm`
+rig run deepwriter@prod "…"                    # or --runtime prod
 rig session list --runtime prod
 rig attach deepwriter --runtime prod
+# CI without a saved book: RIG_RUNNER_PROD=https://… RIG_RUNNER_PROD_TOKEN=… rig run x@prod
+rig session export review -o r.rig --to @prod  # sealed to the runner: it opens it itself
 
 rig runtime start              # optional: background by default; -f for foreground
 ```

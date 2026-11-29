@@ -246,6 +246,29 @@ Pushing a second agent that shares glibc uploads no shared blob.
 - SSH public keys are uploaded at login and bound to the token's scopes.
 - `rig runtime login|switch|list` are removed.
 
+- **Done (identity, device login, book).** `rig_core::runner::RunnerIdentity`
+  (`$RIG_DATA_DIR/runner/identity`, OpenSSH ed25519, 0600) gives the `did:key`, the
+  `ssh-ed25519` age recipient and the future host key; `GET /.well-known/rig` serves them.
+  The device grant is `/v1/device/authorize` + `/v1/device/token` + the `/device`
+  approval page, minting through a new **durable** path in the one token model
+  (`mint_durable`, hashed into `runner/tokens.json`), which also fixes connect-link tokens
+  that died with every restart. `store:write` is a scope. Create-time `env` is sealed to the
+  runner key at rest (`envSealed`). `rig runner add|ls|rm|default|show` over
+  `runners.toml` (0600) with TOFU DID pinning; `rig runtime login|switch|list` are gone.
+  `RIG_RUNNER_<NAME>[_TOKEN]`, the TTY prompt for unknown runners (exit 2 with the command
+  otherwise), `@did:key:…` through the book, `--to @runner` (to the pinned DID), and
+  sealed imports the runner opens with its own key. Verified locally: a device login
+  approved by curl against a second runtime, `runner show` matching the pinned DID, and an
+  overlay sealed `--to @box` run from a home with no SSH keys.
+- **Deviation:** tokens stay in `runners.toml` (0600), not the OS keyring: the keyring crate
+  does not link on the macOS cross build, and one storage path beats two. DNS `_rig` TXT
+  discovery is not implemented; a hostname runner is discovered through
+  `https://<host>/.well-known/rig` only. The DID is checked at `add`/`show`, not on every
+  call, which keeps runs free of an extra round trip; phase 10's SSH transport checks it
+  per connection as the host key.
+- **Not yet:** SSH public keys uploaded at login and bound to scopes (needs the SSH server,
+  phase 10).
+
 **Tests:**
 - Device-flow integration test.
 - A pinned DID that later changes is refused.

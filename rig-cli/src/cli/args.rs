@@ -89,10 +89,15 @@ pub enum Command {
         #[command(subcommand)]
         cmd: SessionCmd,
     },
-    /// Manage the local runtime and saved runtimes.
+    /// Manage the local runtime.
     Runtime {
         #[command(subcommand)]
         cmd: RuntimeCmd,
+    },
+    /// The runners this machine talks to: add, list, remove, pick the default.
+    Runner {
+        #[command(subcommand)]
+        cmd: RunnerCmd,
     },
     /// Remove a published artifact from a registry.
     Repo {
@@ -502,6 +507,39 @@ pub enum SessionCmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum RunnerCmd {
+    /// Add a runner: pin its identity and log in through its web UI.
+    ///
+    /// `rig runner add prod rig.acme.dev` prints a code and opens the
+    /// runner's approval page; once an operator approves it, rig saves a
+    /// token. `--token` skips the login (CI, or a runner without one).
+    Add {
+        name: String,
+        /// `https://…`, or a bare host.
+        url: String,
+        #[arg(long)]
+        token: Option<String>,
+        /// Make it the default runner.
+        #[arg(long)]
+        default: bool,
+    },
+    /// List saved runners; `*` marks the default.
+    #[command(alias = "list")]
+    Ls,
+    /// Forget a runner and revoke its token there.
+    Rm {
+        name: String,
+        /// Leave the token valid on the runner.
+        #[arg(long)]
+        keep_token: bool,
+    },
+    /// Make a saved runner the default.
+    Default { name: String },
+    /// Check a runner: its identity against the pinned one, version, sessions.
+    Show { name: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum RuntimeCmd {
     /// Start the local runtime.
     Start {
@@ -516,18 +554,6 @@ pub enum RuntimeCmd {
     Stop,
     /// Show whether the runtime is up.
     Status,
-    /// Save a runtime and make it current.
-    Login {
-        url: String,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        token: Option<String>,
-    },
-    /// Switch the current runtime.
-    Switch { name: Option<String> },
-    /// List saved runtimes.
-    List,
     /// Run garbage collection now.
     Gc,
 }

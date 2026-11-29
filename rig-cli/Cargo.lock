@@ -637,6 +637,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bs58"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf88ba1141d185c399bee5288d850d63b8369520c1eafc32a0430b5b6c287bf4"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "bstr"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3717,6 +3726,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "signal-hook 0.3.18",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.24.0",
  "toml 0.8.23",
@@ -3730,7 +3740,9 @@ version = "0.0.0"
 dependencies = [
  "age",
  "base64 0.22.1",
+ "bs58",
  "flate2",
+ "getrandom 0.2.17",
  "hex",
  "hmac 0.12.1",
  "html-escape",
@@ -3746,6 +3758,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "slopkit-analytics",
+ "ssh-key",
  "tar",
  "tokio",
  "toml 0.8.23",

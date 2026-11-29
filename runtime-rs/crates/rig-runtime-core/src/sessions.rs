@@ -107,6 +107,11 @@ impl SessionRegistry {
         &self.bridge
     }
 
+    /// The runner's identity key (its DID, SSH host key and age recipient).
+    pub fn identity(&self) -> &Arc<rig_core::runner::RunnerIdentity> {
+        self.db.identity()
+    }
+
     pub(crate) fn store(&self) -> &SessionStore {
         &self.db
     }

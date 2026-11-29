@@ -16,6 +16,24 @@ pub struct Health {
     pub version: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceStart {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceGranted {
+    pub token: String,
+    pub runner: rig_core::runner::WellKnown,
+}
+
 pub struct RuntimeClient {
     http: reqwest::Client,
     /// No total deadline: a streamed turn lasts as long as the agent works.
@@ -370,6 +388,57 @@ impl RuntimeClient {
             .map_err(|e| RigError::new(format!("invalid session response: {e}")))
     }
 
+    /// `POST /v1/sessions/import` with a sealed overlay file, for the runner
+    /// to open with its own key.
+    pub async fn import_sealed_overlay(
+        &self,
+        name: Option<&str>,
+        file: &std::path::Path,
+    ) -> Result<RuntimeSession, RigError> {
+        let query = name
+            .map(|name| format!("?name={}", encode(name)))
+            .unwrap_or_default();
+        let handle = tokio::fs::File::open(file)
+            .await
+            .map_err(|e| RigError::new(format!("cannot open {}: {e}", file.display())))?;
+        let stream = futures_util::stream::unfold(handle, |mut handle| async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 256 * 1024];
+            match handle.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok::<_, std::io::Error>(buf), handle))
+                }
+                Err(e) => Some((Err(e), handle)),
+            }
+        });
+        let response = self
+            .stream
+            .post(self.url(&format!("/v1/sessions/import{query}")))
+            .bearer_auth(&self.endpoint.token)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/vnd.oci.image.layout.v1+tar",
+            )
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!(
+                "import failed: {status} {}",
+                text.trim()
+            )));
+        }
+        response
+            .json::<RuntimeSession>()
+            .await
+            .map_err(|e| RigError::new(format!("invalid session response: {e}")))
+    }
+
     /// `DELETE /v1/sessions/:id`.
     pub async fn delete(&self, id: &str) -> Result<(), RigError> {
         let response = self
@@ -389,6 +458,102 @@ impl RuntimeClient {
             )));
         }
         Ok(())
+    }
+
+    /// `GET /.well-known/rig`: the runner's DID and age recipient. Public.
+    pub async fn well_known(&self) -> Result<rig_core::runner::WellKnown, RigError> {
+        let response = self
+            .http
+            .get(self.url("/.well-known/rig"))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(RigError::new(format!(
+                "{} has no runner identity; update it",
+                self.endpoint.base_url
+            )));
+        }
+        if !response.status().is_success() {
+            return Err(RigError::new(format!(
+                "{}/.well-known/rig answered {}",
+                self.endpoint.base_url,
+                response.status()
+            )));
+        }
+        response
+            .json()
+            .await
+            .map_err(|e| RigError::new(format!("invalid /.well-known/rig: {e}")))
+    }
+
+    /// `POST /v1/device/authorize`: start a device login. Public.
+    pub async fn device_authorize(&self, client: &str) -> Result<DeviceStart, RigError> {
+        let response = self
+            .http
+            .post(self.url("/v1/device/authorize"))
+            .json(&serde_json::json!({ "client": client }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(RigError::new(format!(
+                "{} cannot log devices in; update it, or pass --token",
+                self.endpoint.base_url
+            )));
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!(
+                "device login failed: {status} {}",
+                text.trim()
+            )));
+        }
+        response
+            .json()
+            .await
+            .map_err(|e| RigError::new(format!("invalid device login response: {e}")))
+    }
+
+    /// `POST /v1/device/token`: one poll. `Ok(None)` while it waits.
+    pub async fn device_token(&self, device_code: &str) -> Result<Option<DeviceGranted>, RigError> {
+        let response = self
+            .http
+            .post(self.url("/v1/device/token"))
+            .json(&serde_json::json!({ "deviceCode": device_code }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if response.status().is_success() {
+            return response
+                .json()
+                .await
+                .map(Some)
+                .map_err(|e| RigError::new(format!("invalid device token response: {e}")));
+        }
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        match body["error"].as_str().unwrap_or_default() {
+            "authorization_pending" | "slow_down" => Ok(None),
+            "access_denied" => Err(RigError::new("the login was denied")),
+            "expired_token" => Err(RigError::new(
+                "the login code expired before it was approved; run it again",
+            )),
+            other => Err(RigError::new(format!("device login failed: {other}"))),
+        }
+    }
+
+    /// `DELETE /v1/tokens/{id}`.
+    pub async fn revoke_token(&self, id: &str) -> Result<bool, RigError> {
+        let response = self
+            .authed(
+                reqwest::Method::DELETE,
+                &format!("/v1/tokens/{}", encode(id)),
+            )
+            .send()
+            .await
+            .map_err(connect_error)?;
+        Ok(response.status().is_success())
     }
 
     pub async fn stop(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {

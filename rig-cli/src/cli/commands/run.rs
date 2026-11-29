@@ -171,6 +171,7 @@ fn default_workdir(local: bool) -> (WorkdirSpec, Option<String>) {
 
 /// Where the address runs: the runner it names, `--runtime`, or the default.
 pub(crate) fn endpoint_for(
+    out: &Output,
     paths: &Paths,
     address: &Address,
     runtime: Option<&str>,
@@ -186,26 +187,44 @@ pub(crate) fn endpoint_for(
             supervisor::background(paths, None, None).map_err(|e| (e, EXIT_FAILED))?;
             return Ok((endpoint::local(paths), true));
         }
-        (Some(Runner::Alias(name)), None) => resolve_flag(paths, Some(name)).map_err(|e| {
+        (Some(Runner::Alias(name)), None) => match endpoint::saved(paths, name) {
+            Some(endpoint) => endpoint,
             // `name@latest` was the old tag syntax; say so when the "runner"
-            // is not one.
-            let hint = match address.image.as_deref() {
-                Some(image) => format!(
-                    "{} (tags use ':' — did you mean {image}:{name}?)",
-                    e.message
-                ),
-                None => e.message,
-            };
-            (RigError::new(hint), EXIT_USAGE)
-        })?,
+            // is not one, and never offer to log in to `latest`.
+            None if address.image.is_some() && looks_like_tag(name) => {
+                return Err(usage(format!(
+                    "no runner named '{name}' (tags use ':' — did you mean {}:{name}?)",
+                    address.image.as_deref().unwrap_or_default()
+                )))
+            }
+            None => crate::cli::commands::runner::add_unknown(out, name, None)?,
+        },
         (Some(Runner::Url(url)), None) => {
             resolve_flag(paths, Some(url)).map_err(|e| (e, EXIT_USAGE))?
         }
         (Some(Runner::Host(host)), None) => {
-            return Err(usage(format!(
-                "runner discovery for '{host}' is not available yet; use @[https://{host}] or \
-                 save it with `rig runtime login https://{host} --name <name>`"
-            )))
+            let book = crate::runtime::book::load(paths);
+            let saved = book
+                .runners
+                .iter()
+                .find(|r| {
+                    r.name == *host
+                        || url::Url::parse(&r.url)
+                            .ok()
+                            .map(|u| match u.port() {
+                                Some(port) => {
+                                    format!("{}:{port}", u.host_str().unwrap_or_default())
+                                }
+                                None => u.host_str().unwrap_or_default().to_string(),
+                            })
+                            .as_deref()
+                            == Some(host.as_str())
+                })
+                .cloned();
+            match saved {
+                Some(runner) => endpoint::endpoint_for(&runner.url, &runner.token),
+                None => crate::cli::commands::runner::add_unknown(out, host, Some(host))?,
+            }
         }
         (Some(Runner::Ssh { host, .. }), None) => {
             return Err(usage(format!(
@@ -213,9 +232,14 @@ pub(crate) fn endpoint_for(
             )))
         }
         (Some(Runner::Did(did)), None) => {
-            return Err(usage(format!(
-                "runner identity '{did}' is not in the runner book yet; use an HTTPS runner"
-            )))
+            match crate::runtime::book::load(paths).by_did(did).cloned() {
+                Some(runner) => endpoint::endpoint_for(&runner.url, &runner.token),
+                None => {
+                    return Err(usage(format!(
+                        "no saved runner is {did}; add it with `rig runner add <name> <url>`"
+                    )))
+                }
+            }
         }
         (None, flag) => resolve_flag(paths, flag).map_err(|e| (e, EXIT_USAGE))?,
     };
@@ -324,7 +348,7 @@ pub fn run(out: &Output, args: RunArgs) -> i32 {
     };
 
     let paths = Paths::from_env();
-    let (endpoint, local) = match endpoint_for(&paths, &address, args.runtime) {
+    let (endpoint, local) = match endpoint_for(out, &paths, &address, args.runtime) {
         Ok(value) => value,
         Err(err) => return fail(out, err),
     };
@@ -440,15 +464,24 @@ fn fork_overlay(
     progress(out, &format!("decrypting {}", file.display()));
     let (record, created) =
         crate::cli::commands::overlay::import(client, file, name).map_err(|e| (e, EXIT_FAILED))?;
-    progress(
-        out,
-        &format!(
-            "continuing {} as {} on {}",
-            record.name.as_deref().unwrap_or(&record.session_id),
-            created.label(),
-            record.agent
+    match &record {
+        Some(record) => progress(
+            out,
+            &format!(
+                "continuing {} as {} on {}",
+                record.name.as_deref().unwrap_or(&record.session_id),
+                created.label(),
+                record.agent
+            ),
         ),
-    );
+        None => progress(
+            out,
+            &format!(
+                "the runner opened the overlay; continuing as {}",
+                created.label()
+            ),
+        ),
+    }
     settle(out, client, created)
 }
 
@@ -479,6 +512,16 @@ fn fork_overlay_ref(
         .and_then(|()| fork_overlay(out, client, &file, address, args, false));
     let _ = std::fs::remove_file(&file);
     result
+}
+
+/// Words that read as tags, not runner names: `name@latest` is the old tag
+/// syntax, and nobody names a runner `v2`.
+fn looks_like_tag(word: &str) -> bool {
+    word == "latest"
+        || word == "stable"
+        || word == "main"
+        || (word.starts_with('v') && word[1..].starts_with(|c: char| c.is_ascii_digit()))
+        || word.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// Find the session the address names, resume it, or create it.
@@ -796,7 +839,8 @@ fn existing_session(
         ));
     };
     let paths = Paths::from_env();
-    let (endpoint, _) = endpoint_for(&paths, &address, runtime).map_err(|err| fail(out, err))?;
+    let (endpoint, _) =
+        endpoint_for(out, &paths, &address, runtime).map_err(|err| fail(out, err))?;
     let client = client_for(endpoint.clone()).map_err(|err| fail(out, err))?;
     match block_on(client.find(&name)) {
         Ok(Some(session)) => Ok((endpoint, client, session)),

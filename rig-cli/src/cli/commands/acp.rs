@@ -111,7 +111,18 @@ pub fn connect(
     };
     // The scoped token replaces whatever this runtime had saved: it is what the
     // link was minted for.
-    if let Err(err) = crate::runtime::book::login(&paths, &endpoint.base_url, &token, None) {
+    let did = block_on(client.well_known()).ok().map(|known| known.did);
+    let name = crate::runtime::book::default_name_for_url(&endpoint.base_url);
+    if let Err(err) = crate::runtime::book::add(
+        &paths,
+        crate::runtime::book::SavedRunner {
+            name,
+            url: endpoint.base_url.clone(),
+            token: token.clone(),
+            did,
+        },
+        true,
+    ) {
         out.error(&err);
         return 1;
     }

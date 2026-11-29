@@ -28,6 +28,7 @@ use serde_json::json;
 mod acp_transport;
 mod prompt_stream;
 mod reject;
+mod runner;
 mod web;
 mod webhooks;
 mod ws;
@@ -53,6 +54,10 @@ pub(crate) struct AppState {
     /// scheduled and manual passes never run more than the configured number at
     /// once.
     pub(crate) gc_permits: Arc<tokio::sync::Semaphore>,
+    /// Pending `rig runner add` logins.
+    pub(crate) device: Arc<rig_runtime_core::tokens::DeviceFlow>,
+    /// The listener speaks plain HTTP (behind a proxy, or a test).
+    pub(crate) plain: bool,
 }
 
 #[tokio::main]
@@ -112,10 +117,16 @@ async fn main() {
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
-        tokens: Arc::new(TokenStore::new(
-            config.token.clone(),
-            TokenStore::DEFAULT_SESSION_TTL_MS,
-        )),
+        tokens: Arc::new(
+            match TokenStore::with_durable_file(
+                config.token.clone(),
+                TokenStore::DEFAULT_SESSION_TTL_MS,
+                &config.data_dir.join("runner").join("tokens.json"),
+            ) {
+                Ok(tokens) => tokens,
+                Err(err) => exit_with(format!("{SERVICE}: {err}")),
+            },
+        ),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         repositories: Arc::new(load_user_repositories()),
         data_dir: config.data_dir.clone(),
@@ -123,6 +134,8 @@ async fn main() {
         gc_grace_ms: config.gc_grace_ms,
         recycle_retention_ms: config.recycle_retention_ms,
         gc_permits: gc_permits.clone(),
+        device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
+        plain: config.plain,
     };
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
@@ -321,6 +334,8 @@ fn router(state: AppState) -> Router {
         .route("/login-tickets", post(mint_login_ticket))
         .route("/connect-tickets", post(mint_connect_ticket))
         .route("/gc", post(run_gc))
+        .route("/tokens", get(runner::list_tokens))
+        .route("/tokens/{id}", axum::routing::delete(runner::revoke_token))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
@@ -334,7 +349,14 @@ fn router(state: AppState) -> Router {
         )
         // The ticket is the credential here, so this route sits outside the
         // bearer layer on purpose.
-        .merge(Router::new().route("/connect-tickets/redeem", post(redeem_connect_ticket)))
+        .merge(
+            Router::new()
+                .route("/connect-tickets/redeem", post(redeem_connect_ticket))
+                // The device code is the poller's credential; authorize is
+                // public and bounded (`DeviceFlow::MAX_PENDING`).
+                .route("/device/authorize", post(runner::authorize))
+                .route("/device/token", post(runner::token)),
+        )
         .merge(scoped);
 
     let web = web::routes(state.clone());
@@ -349,6 +371,7 @@ fn router(state: AppState) -> Router {
     ));
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/.well-known/rig", get(runner::well_known))
         .route("/v1/agents/{agent}/{*route}", post(webhooks::webhook))
         .nest("/v1", api)
         .merge(session_data_routes(state.clone()))
@@ -516,12 +539,20 @@ async fn redeem_connect_ticket(
     if scopes.len() != CONNECT_SCOPES.len() {
         return (StatusCode::UNAUTHORIZED, "ticket is not a connect ticket\n").into_response();
     }
-    let minted = state.tokens.mint(TokenSpec {
-        session_id: None,
-        scopes: CONNECT_SCOPES.iter().map(|s| s.to_string()).collect(),
-        ttl_ms: CONNECT_TOKEN_TTL_MS,
-        one_time: false,
-    });
+    // Durable: an editor configured from a connect link keeps working across a
+    // runtime restart.
+    let minted = match state.tokens.mint_durable(
+        TokenSpec {
+            session_id: None,
+            scopes: CONNECT_SCOPES.iter().map(|s| s.to_string()).collect(),
+            ttl_ms: CONNECT_TOKEN_TTL_MS,
+            one_time: false,
+        },
+        "editor connect link",
+    ) {
+        Ok(minted) => minted,
+        Err(err) => return internal(err),
+    };
     (
         StatusCode::CREATED,
         Json(json!({
@@ -1068,6 +1099,9 @@ async fn export_session(
     response
 }
 
+/// The media type of a sealed overlay file, as `rig session export` writes it.
+const SEALED_OVERLAY_MEDIA_TYPE: &str = "application/vnd.oci.image.layout.v1+tar";
+
 #[derive(Deserialize, Default)]
 struct ImportQuery {
     name: Option<String>,
@@ -1120,8 +1154,39 @@ async fn import_session(
         env,
         backend: query.backend.filter(|b| !b.is_empty()),
     };
-    let forked = state.registry.fork_overlay(spool.clone(), options).await;
-    let _ = tokio::fs::remove_file(&spool).await;
+    // A sealed overlay (`--to @this-runner`) is opened with the runner's own
+    // key; plain parts come from a CLI that already decrypted them.
+    let sealed = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with(SEALED_OVERLAY_MEDIA_TYPE));
+    let parts = if sealed {
+        let registry = state.registry.clone();
+        let from = spool.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            let to = registry.import_spool()?;
+            let identity = registry.identity().age_identity()?;
+            let file = std::fs::File::create(&to)
+                .map_err(|e| RigError::new(format!("cannot write {}: {e}", to.display())))?;
+            let result = rig_core::oci::overlay::unseal(&from, &[identity], file);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&to);
+            }
+            result.map(|_| to)
+        })
+        .await
+        .map_err(|e| RigError::new(format!("the decryption task failed: {e}")))
+        .and_then(|r| r);
+        let _ = tokio::fs::remove_file(&spool).await;
+        match opened {
+            Ok(path) => path,
+            Err(err) => return bad_request_or_not_found(err),
+        }
+    } else {
+        spool
+    };
+    let forked = state.registry.fork_overlay(parts.clone(), options).await;
+    let _ = tokio::fs::remove_file(&parts).await;
     match forked {
         Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
         Err(err) => bad_request_or_not_found(err),
@@ -1396,10 +1461,14 @@ mod tests {
         AppState {
             token: Arc::new("global-token".to_string()),
             registry,
-            tokens: Arc::new(TokenStore::new(
-                "global-token",
-                TokenStore::DEFAULT_SESSION_TTL_MS,
-            )),
+            tokens: Arc::new(
+                TokenStore::with_durable_file(
+                    "global-token",
+                    TokenStore::DEFAULT_SESSION_TTL_MS,
+                    &dir.join("runner").join("tokens.json"),
+                )
+                .expect("tokens"),
+            ),
             catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
             repositories: Arc::new(Vec::new()),
             data_dir: dir.to_path_buf(),
@@ -1407,6 +1476,8 @@ mod tests {
             gc_grace_ms: 0,
             recycle_retention_ms: 0,
             gc_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
+            plain: true,
         }
     }
 
@@ -1494,6 +1565,118 @@ mod tests {
         });
         store.upsert(&record).expect("upsert");
         id
+    }
+
+    #[tokio::test]
+    async fn the_runner_names_itself_at_the_well_known_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call(state.clone(), get("/.well-known/rig", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["v"], "rig1");
+        let did = body["did"].as_str().unwrap();
+        assert!(did.starts_with("did:key:z6Mk"));
+        assert_eq!(
+            rig_core::runner::did_ssh_public_key(did).unwrap(),
+            body["sshPublicKey"].as_str().unwrap()
+        );
+        // The same key across restarts of the same data directory.
+        let again = test_state(dir.path());
+        let (_, body) = call(again, get("/.well-known/rig", None)).await;
+        assert_eq!(body["did"].as_str().unwrap(), did);
+    }
+
+    #[tokio::test]
+    async fn a_device_login_yields_a_durable_token_once_an_administrator_approves() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, started) = call(
+            state.clone(),
+            post(
+                "/v1/device/authorize",
+                None,
+                r#"{"client":"rig on laptop"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let device_code = started["deviceCode"].as_str().unwrap().to_string();
+        let user_code = started["userCode"].as_str().unwrap().to_string();
+        assert!(started["verificationUri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/device"));
+        let poll = format!(r#"{{"deviceCode":"{device_code}"}}"#);
+        let (status, pending) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(pending["error"], "authorization_pending");
+
+        // Without the administrative cookie nothing is approved.
+        let form = format!("code={user_code}&decision=approve");
+        let approve = |cookie: Option<&str>, origin: &str| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/device")
+                .header(header::HOST, "rig.test")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            if let Some(cookie) = cookie {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            builder.body(Body::from(form.clone())).unwrap()
+        };
+        let response = router(state.clone())
+            .oneshot(approve(None, "https://rig.test"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let cookie = format!("{}=global-token", rig_runtime_core::web::TOKEN_COOKIE);
+        let response = router(state.clone())
+            .oneshot(approve(Some(&cookie), "https://evil.example"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = router(state.clone())
+            .oneshot(approve(Some(&cookie), "https://rig.test"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (status, granted) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(status, StatusCode::OK, "{granted}");
+        let token = granted["token"].as_str().unwrap().to_string();
+        assert_eq!(
+            granted["runner"]["did"],
+            call(state.clone(), get("/.well-known/rig", None)).await.1["did"]
+        );
+        let (status, _) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        // One use of the device code.
+        let (_, again) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(again["error"], "expired_token");
+
+        // It survives a restart, and revoking it ends it.
+        let restarted = test_state(dir.path());
+        let (status, _) = call(restarted.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = call(restarted.clone(), get("/v1/tokens", Some("global-token"))).await;
+        assert_eq!(listed["tokens"][0]["label"], "rig on laptop");
+        let id = listed["tokens"][0]["id"].as_str().unwrap();
+        let response = router(restarted.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/tokens/{id}"))
+                    .header(header::AUTHORIZATION, "Bearer global-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let (status, _) = call(restarted, get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

@@ -3968,7 +3968,9 @@ version = "0.0.0"
 dependencies = [
  "age",
  "base64 0.22.1",
+ "bs58",
  "flate2",
+ "getrandom 0.2.17",
  "hex",
  "hmac 0.12.1",
  "html-escape",
@@ -3984,6 +3986,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "slopkit-analytics",
+ "ssh-key",
  "tar",
  "tempfile",
  "tokio",
@@ -4035,8 +4038,10 @@ name = "rig-runtime-core"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
+ "hex",
  "libc",
  "regex",
  "reqwest",
@@ -4045,6 +4050,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tar",
  "tempfile",
  "tokio",
