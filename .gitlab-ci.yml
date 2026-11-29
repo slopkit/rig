@@ -3,6 +3,7 @@ include:
     inputs:
       deploy_nix: deploy.nix
       push_root_domain: slopkit.dev
+      environment_url: https://rig-runtime.slopkit.dev
   - project: "slopkit/agency"
     ref: "main"
     file: "/templates/gitlab-ci/agentic.yml"
@@ -620,7 +621,8 @@ publish-images:
       changes: *rig_code_changes
 
 deploy:
-  extends: .push:deploy
+  # The Push component's `deploy` supplies the script, tags, variables, stage,
+  # rules and environment. This job adds the gate and what it must wait for.
   # Wait for the patch bump so the image reports the same release version, and
   # for the prebuilt runtime the Dockerfile copies in. Do not wait on
   # publish-images (catalog push is slow).
@@ -649,17 +651,13 @@ deploy:
     reports:
       dotenv: deploy-image.env
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: *rig_code_changes
-  environment:
-    name: production
-    url: https://rig-runtime.slopkit.dev
 
 # The push component's `wait` needs `deploy`, but `deploy` is skipped on
 # docs-only changes. Gate `wait` on the same paths and make the need optional,
 # so a docs-only pipeline does not reference a job that was not created.
 wait:
-  extends: .push:wait
   needs:
     - job: deploy
       optional: true
@@ -676,7 +674,6 @@ wait:
       changes: *rig_code_changes
 
 deploy_review:
-  extends: .push:review
   # Reuse the runtime built for this MR; the Dockerfile copies dist/.
   needs:
     - rig-runtime-mr-artifact
@@ -695,12 +692,4 @@ deploy_review:
       export RIG_RUNTIME_TOKEN
       # Preview pods report the MR they were built from, not a release.
       export RIG_RELEASE_VERSION="preview-${CI_COMMIT_SHORT_SHA}"
-  environment:
-    name: review/$CI_COMMIT_REF_SLUG
-    url: $PUSH_ENVIRONMENT_URL
-    on_stop: stop_review
-    auto_stop_in: 1 day
-
-stop_review:
-  extends: .push:stop-review
 
