@@ -13,6 +13,13 @@ include:
 
 # One pipeline per change: when an MR is open, run the merge-request pipeline
 # only and skip the duplicate branch pipeline.
+#
+# A schedule is the daily agent maintenance run, not a release. Every
+# build/publish/deploy/version job below excludes `schedule`, so a scheduled
+# pipeline contains only its `kit:` job — the same split `slopkit/agency` uses.
+# Without it, two schedules at 07:03 each bumped the version and raced the
+# release commit, and a schedule re-ran the test job against the shared cargo
+# cache while another schedule was compiling.
 workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -169,13 +176,17 @@ set-version:
       - package.json
       - client/package.json
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 commit-version:
   stage: sync
   tags:
     - nix
+  # Serialize the release commit across pipelines: it is a read-modify-write of
+  # the default branch, and two pipelines finishing together otherwise race the
+  # push (the loser reds main with "cannot lock ref").
+  resource_group: rig-version-bump
   needs:
     - set-version
   script:
@@ -196,14 +207,26 @@ commit-version:
       git config user.name "rig-ci"
       git commit -m "chore(release): ${RIG_RELEASE_VERSION} [skip ci]"
       remote="https://gitlab-ci-token:${token}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
-      # The auto-documenter can push a docs commit while this job runs. Rebase
-      # onto the current branch tip before pushing so a docs-only push does not
-      # lose the version bump.
-      git fetch "$remote" "$CI_DEFAULT_BRANCH"
-      git rebase FETCH_HEAD
-      git push "$remote" "HEAD:${CI_DEFAULT_BRANCH}"
+      # The auto-documenter can push a docs commit while this job runs, and two
+      # pipelines can finish together. Rebase onto the current branch tip and
+      # retry the push: a rejected push loses the bump and reds main for a race
+      # the job can win.
+      push_bump() {
+        git fetch "$remote" "$CI_DEFAULT_BRANCH"
+        git rebase FETCH_HEAD
+        git push "$remote" "HEAD:${CI_DEFAULT_BRANCH}"
+      }
+      for attempt in 1 2 3; do
+        if push_bump; then
+          exit 0
+        fi
+        echo "commit-version: push attempt ${attempt} lost a race; retrying" >&2
+        sleep $((attempt * 5))
+      done
+      echo "ERROR: commit-version could not push the version bump after 3 attempts" >&2
+      exit 1
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # Release artifacts for the Rust `rig` CLI and its runtime (replaces the old
@@ -229,7 +252,7 @@ commit-version:
   artifacts:
     expire_in: 2 weeks
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # Linux: static musl CLI + runtime (the runtime driver needs Linux/bwrap).
@@ -306,23 +329,23 @@ publish-cli:
       if [ -n "${RIG_RELEASE_VERSION:-}" ]; then tags+=("${RIG_RELEASE_VERSION}"); fi
       for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64; do
         for tag in "${tags[@]}"; do
-          curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+          curl --fail --show-error --retry 8 --retry-delay 10 --retry-all-errors \
             --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "dist/${bin}" \
             "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
         done
       done
       for tag in "${tags[@]}"; do
-        curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+        curl --fail --show-error --retry 8 --retry-delay 10 --retry-all-errors \
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file install.sh \
           "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/install.sh"
       done
       for f in dist/rig-runtime-*.gz dist/rig-runtime-*.gz.sha256; do
-        curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+        curl --fail --show-error --retry 8 --retry-delay 10 --retry-all-errors \
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "$f" \
           "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${version}/$(basename "$f")"
       done
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # Native Rust checks for the rig CLI plus its path dependencies. The release
@@ -375,7 +398,7 @@ test:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
-    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # The one stable release has to hold in six places (see
@@ -393,7 +416,7 @@ rust-toolchain-drift:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
-    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # The deploy gate decides whether a push restarts the production runtime, and
@@ -411,7 +434,7 @@ deploy-gate:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
-    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # Rust `rig` for hands-on testing. Exposed as an MR artifact link
@@ -496,7 +519,7 @@ rig-runtime-mr-artifact:
       set -euo pipefail
       base="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${CI_COMMIT_SHA}"
       for f in dist/rig-runtime-*.gz dist/rig-runtime-*.gz.sha256; do
-        curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+        curl --fail --show-error --retry 8 --retry-delay 10 --retry-all-errors \
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
           --upload-file "$f" "${base}/$(basename "$f")"
       done
@@ -517,6 +540,14 @@ publish-npm:
   tags:
     - nix
   stage: package
+  # A runner's source fetch can drop mid-job ("Connection reset by peer" after
+  # 30 minutes); a re-run is safe because the publish tolerates a republish.
+  # No `script_failure`: that is where a real test or publish verdict lands.
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
   needs:
     - set-version
   script:
@@ -543,7 +574,7 @@ publish-npm:
       fi
       bun publish --ignore-scripts --access public --registry "$registry" "${republish[@]}"
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes:
         - client/**/*
         - package.json
@@ -575,7 +606,7 @@ publish-images:
       chmod +x dist/rig-linux-x64
       dist/rig-linux-x64 publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 deploy:
@@ -608,7 +639,7 @@ deploy:
     reports:
       dotenv: deploy-image.env
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
   environment:
     name: production
@@ -631,7 +662,7 @@ wait:
     - !reference [.push:wait, script]
   rules:
     - if: $CI_PIPELINE_SOURCE == "web"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 deploy_review:
