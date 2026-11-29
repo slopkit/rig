@@ -126,6 +126,9 @@ pub fn host_resolver_binds() -> Vec<String> {
 }
 
 /// Bind the Nix store that contains this root (shared `/data/store` or host).
+/// Where a session sees its workspace's shellHook (read-only).
+pub const DEV_ENV_HOOK: &str = "/tmp/.rig-dev-env-hook.sh";
+
 pub fn nix_store_bind(root_store_path: &str) -> Vec<String> {
     vec![
         "--ro-bind".to_string(),
@@ -345,6 +348,43 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
             *part = format!("{GUEST_HOME}/{rest}");
         }
     }
+    // The workspace's dev environment (`dev_env`), recorded beside the home.
+    let dev_env = crate::dev_env::load(&opts.home_dir);
+    // Its `PATH` comes first, so a bare agent command could resolve to a
+    // devshell's binary of the same name: name the root's own instead.
+    if dev_env.is_some() {
+        if let Some(first) = command.first_mut() {
+            if !first.contains('/')
+                && Path::new(&opts.root_store_path)
+                    .join("bin")
+                    .join(first.as_str())
+                    .exists()
+            {
+                *first = format!("/bin/{first}");
+            }
+        }
+    }
+    // secret-guard wraps privileged processes that hold real secrets; a
+    // workspace the agent can edit must not run code inside them.
+    let guarded = !opts.extra_args.is_empty();
+    let hook = dev_env
+        .as_ref()
+        .filter(|env| env.shell_hook.is_some() && !guarded)
+        .and_then(|_| crate::dev_env::hook_file(Path::new(&opts.home_dir)))
+        .filter(|file| file.is_file())
+        .filter(|_| Path::new(&opts.root_store_path).join("bin/bash").exists());
+    if hook.is_some() && !command.is_empty() {
+        // Output goes to stderr and stdin stays untouched, so a harness that
+        // speaks over stdio keeps a clean channel.
+        let mut wrapped = vec![
+            "/bin/bash".to_string(),
+            "-c".to_string(),
+            format!(". {DEV_ENV_HOOK} >&2 </dev/null || true; exec \"$@\""),
+            "rig-dev-env".to_string(),
+        ];
+        wrapped.append(&mut command);
+        command = wrapped;
+    }
 
     let mut argv: Vec<String> = Vec::new();
     argv.push(bwrap.to_string());
@@ -367,6 +407,11 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
     }
     argv.push("--tmpfs".to_string());
     argv.push("/tmp".to_string());
+    if let Some(file) = &hook {
+        argv.push("--ro-bind".to_string());
+        argv.push(file.to_string_lossy().into_owned());
+        argv.push(DEV_ENV_HOOK.to_string());
+    }
     match &opts.nix_store {
         Some(m) => {
             for value in ["/dev", "/proc"] {
@@ -414,8 +459,33 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
         argv.push(key.to_string());
         argv.push(value.to_string());
     };
+    // The workspace's variables first; everything the runtime owns follows
+    // and wins.
+    let dev_path = dev_env.as_ref().and_then(|env| {
+        for (key, value) in &env.vars {
+            // Set below by the runtime, or never taken from a workspace.
+            const OWNED: [&str; 9] = [
+                "PATH",
+                "HOME",
+                "TMPDIR",
+                "TERM",
+                "XDG_CACHE_HOME",
+                "XDG_STATE_HOME",
+                "XDG_DATA_HOME",
+                "LD_PRELOAD",
+                "LD_AUDIT",
+            ];
+            if !OWNED.contains(&key.as_str()) {
+                setenv(key, value);
+            }
+        }
+        env.vars.get("PATH").cloned()
+    });
     setenv("HOME", GUEST_HOME);
-    let mut path = "/bin:/usr/bin".to_string();
+    let mut path = match dev_path {
+        Some(dev) if !dev.is_empty() => format!("{dev}:/bin:/usr/bin"),
+        _ => "/bin:/usr/bin".to_string(),
+    };
     if let Some(bin) = opts.nix_store.as_ref().and_then(|m| m.nix_bin.as_deref()) {
         path.push(':');
         path.push_str(bin);
@@ -504,6 +574,74 @@ fn push_workdir_mounts(argv: &mut Vec<String>, guest_workdir: &str, opts: &Bwrap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_workspace_environment_reaches_every_process_under_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/opencode"), "").unwrap();
+        std::fs::write(root.join("bin/bash"), "").unwrap();
+        let session = dir.path().join("sessions/s1");
+        let home = session.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = crate::dev_env::DevEnv {
+            kind: Some(crate::dev_env::Kind::Flake),
+            fingerprint: "f".into(),
+            vars: [
+                ("PATH".to_string(), "/nix/store/x-cargo/bin".to_string()),
+                ("RUST_SRC".to_string(), "/src".to_string()),
+                ("HOME".to_string(), "/homeless".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            shell_hook: Some("export HOOKED=1".into()),
+        };
+        std::fs::write(
+            session.join("dev-env.json"),
+            serde_json::to_vec(&env).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(session.join("dev-env-hook.sh"), "export HOOKED=1").unwrap();
+        let opts = BwrapOpts {
+            root_store_path: root.to_string_lossy().into_owned(),
+            home_dir: home.to_string_lossy().into_owned(),
+            workdir_host_path: "/host/project".into(),
+            command: vec!["opencode".into(), "acp".into()],
+            env: vec![("RUST_SRC".into(), "/layer".into())],
+            ..Default::default()
+        };
+        let argv = bwrap_enter_args(&opts).unwrap();
+        let joined = argv.join(" ");
+        assert!(
+            joined.contains("--setenv PATH /nix/store/x-cargo/bin:/bin:/usr/bin"),
+            "{joined}"
+        );
+        // The runtime's HOME and a layer's value win over the workspace's.
+        assert!(!joined.contains("/homeless"), "{joined}");
+        let workspace = joined.find("--setenv RUST_SRC /src").unwrap();
+        let layer = joined.find("--setenv RUST_SRC /layer").unwrap();
+        assert!(workspace < layer);
+        // The hook runs from a read-only bind, then the agent's own binary.
+        assert!(
+            joined.contains(&format!("dev-env-hook.sh {DEV_ENV_HOOK}")),
+            "{joined}"
+        );
+        assert!(
+            joined.ends_with("rig-dev-env /bin/opencode acp"),
+            "{joined}"
+        );
+
+        // Under secret-guard the hook is not run in a privileged process.
+        let guarded = bwrap_enter_args(&BwrapOpts {
+            extra_args: vec!["--bind".into(), "/s.sock".into(), "/s.sock".into()],
+            ..opts
+        })
+        .unwrap()
+        .join(" ");
+        assert!(!guarded.contains(DEV_ENV_HOOK), "{guarded}");
+        assert!(guarded.ends_with("/bin/opencode acp"), "{guarded}");
+    }
 
     fn session() -> BwrapOpts {
         BwrapOpts {

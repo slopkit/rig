@@ -372,6 +372,19 @@ Pushing a second agent that shares glibc uploads no shared blob.
 - The eval sandbox cannot read another session's home.
 - A changed lock hash re-evaluates the environment.
 
+**Done (phase 12, dev environments):**
+- `dev_env` detection, the fingerprint cache, the eval sandbox, closure copy, and application
+  in `bwrap_enter_args` (one place, so every process gets it).
+- Checked against a scratch runner with a flake devShell (`hello`, a variable, a shellHook):
+  14 s first evaluation; `rig shell` and exec both see `hello`, the variable and the hook's
+  export, and `HOME` stays the runtime's. The eval sandbox flags were checked to hide
+  `$RIG_DATA_DIR/sessions`.
+- **Deviation:** evaluation happens at session start, not before every process. A changed
+  lock applies at the next start, and the hook runs before every process. Egress from the eval
+  sandbox is not restricted to the substituters. `.envrc` is not run (no direnv).
+- **Not yet:** TTY surfaces (`tty` layer option, `flue-tui`, read-only fallback). They need
+  Nix module work and `nix flake check`, and stay the next step.
+
 ## Docs
 
 `AGENTS.md` is updated in the phase that changes each contract: addresses (2), images

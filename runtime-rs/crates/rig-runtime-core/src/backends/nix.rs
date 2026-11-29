@@ -263,6 +263,9 @@ impl NixBackend {
     }
 
     async fn start_runtime(&self, session: &SessionRecord) -> Result<(), RigError> {
+        if let Some(fs) = session.fs.as_ref() {
+            prepare_dev_env(&self.data_dir, &session.id, fs).await;
+        }
         let secrets = match session.fs.as_ref() {
             Some(fs) => session_secrets_for_root(Path::new(&fs.home_dir)),
             None => Vec::new(),
@@ -314,6 +317,48 @@ impl NixBackend {
         processes?;
         services?;
         Ok(())
+    }
+}
+
+/// Evaluate the workspace's dev environment before any process starts. A
+/// failure is a line in the session's process log, never a failed session: the
+/// agent still runs, without the workspace's tools.
+async fn prepare_dev_env(data_dir: &Path, session_id: &str, fs: &crate::session_fs::SessionFs) {
+    let data_dir = data_dir.to_path_buf();
+    let workdir = PathBuf::from(&fs.workdir_host_path);
+    let home = PathBuf::from(&fs.home_dir);
+    let Some(kind) = crate::dev_env::detect(&workdir) else {
+        // A workdir that dropped its environment drops the old record too.
+        let _ = crate::dev_env::prepare(&data_dir, &workdir, &home);
+        return;
+    };
+    let started = std::time::Instant::now();
+    let result =
+        tokio::task::spawn_blocking(move || crate::dev_env::prepare(&data_dir, &workdir, &home))
+            .await;
+    match result {
+        Ok(Ok(Some(env))) => note_process(
+            session_id,
+            &format!(
+                "[rig-runtime] workspace environment ({kind:?}): {} variables{} in {} ms",
+                env.vars.len(),
+                if env.shell_hook.is_some() {
+                    " and a shellHook"
+                } else {
+                    ""
+                },
+                started.elapsed().as_millis()
+            ),
+        ),
+        Ok(Ok(None)) => {}
+        Ok(Err(err)) => note_process(
+            session_id,
+            &format!("[rig-runtime] no workspace environment: {}", err.message),
+        ),
+        Err(err) => note_process(
+            session_id,
+            &format!("[rig-runtime] no workspace environment: {err}"),
+        ),
     }
 }
 
