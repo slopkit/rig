@@ -41,38 +41,15 @@ pub fn sanitize_command(args: &[String]) -> String {
 }
 
 fn parse_safe_name_tag(value: &str) -> Option<(String, String)> {
-    let at = value.rfind('@');
-    let (mut name, mut tag) = match at {
-        Some(at) if at > 0 => {
-            let tag = &value[at + 1..];
-            (
-                value[..at].to_string(),
-                if tag.is_empty() {
-                    "latest".to_string()
-                } else {
-                    tag.to_string()
-                },
-            )
-        }
-        _ => (value.to_string(), "latest".to_string()),
+    let leaf = value.rsplit('/').next().unwrap_or(value);
+    let leaf = leaf.split('#').next().unwrap_or(leaf);
+    let (name, tag) = match leaf.rsplit_once(':') {
+        Some((name, tag)) if !name.is_empty() && !tag.is_empty() => (name, tag),
+        Some((name, _)) => (name, "latest"),
+        None => (leaf, "latest"),
     };
-
-    if let Some(slash) = name.rfind('/') {
-        name = name[slash + 1..].to_string();
-    }
-
-    // Published image URLs also use the conventional host/name:tag form.
-    if at.is_none() {
-        if let Some(colon) = name.rfind(':') {
-            if colon > 0 {
-                tag = name[colon + 1..].to_string();
-                name = name[..colon].to_string();
-            }
-        }
-    }
-
-    if safe_segment(&name) && safe_segment(&tag) {
-        Some((name, tag))
+    if safe_segment(name) && safe_segment(tag) {
+        Some((name.to_string(), tag.to_string()))
     } else {
         None
     }
@@ -88,21 +65,24 @@ pub fn sanitize_agent_ref(reference: &str) -> Option<(String, String)> {
     }
 
     let lower = reference.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("s3://") {
-        let url = url::Url::parse(reference).ok()?;
-        let leaf = url.path().split('/').rfind(|s| !s.is_empty())?;
-        return parse_safe_name_tag(leaf);
-    }
-
-    match crate::registry::pull::parse_layer_ref(reference) {
-        Ok(parsed) => {
-            if safe_segment(&parsed.name) && safe_segment(&parsed.tag) {
-                Some((parsed.name, parsed.tag))
-            } else {
-                None
-            }
-        }
-        Err(_) => parse_safe_name_tag(reference),
+    let is_url =
+        lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("s3://");
+    // An address may name a runner after `@`; only the image part matters.
+    let image = if is_url {
+        reference
+    } else {
+        reference.split('@').next().unwrap_or(reference)
+    };
+    let parsed = crate::core::image_ref::parse_image_ref(
+        image,
+        Some("https://repositories.invalid"),
+        crate::core::image_ref::ImageKind::Agent,
+    );
+    match parsed {
+        Ok(r) if safe_segment(&r.name) && safe_segment(&r.tag) => Some((r.name, r.tag)),
+        Ok(_) => None,
+        Err(_) if is_url => None,
+        Err(_) => parse_safe_name_tag(image),
     }
 }
 
@@ -308,15 +288,15 @@ mod tests {
     #[test]
     fn sanitize_agent_ref_reduces_urls_and_refs() {
         assert_eq!(
-            sanitize_agent_ref("https://repo.slopkit.dev/agents/deepwriter@latest"),
+            sanitize_agent_ref("https://repo.slopkit.dev/agents/deepwriter/tags/latest"),
             Some(("deepwriter".to_string(), "latest".to_string()))
         );
         assert_eq!(
-            sanitize_agent_ref("s3://bucket/agents/deepwriter@stable"),
+            sanitize_agent_ref("s3://bucket/agents/deepwriter/tags/stable"),
             Some(("deepwriter".to_string(), "stable".to_string()))
         );
         assert_eq!(
-            sanitize_agent_ref("repo/name@v1"),
+            sanitize_agent_ref("repo/name:v1"),
             Some(("name".to_string(), "v1".to_string()))
         );
         assert_eq!(

@@ -1264,7 +1264,7 @@ mod tests {
         let mut spec = SessionSpec {
             id: uuid::Uuid::new_v4().to_string(),
             name: None,
-            agent: "repo.slopkit.dev/deepwriter@latest".to_string(),
+            agent: "repo.slopkit.dev/deepwriter:latest".to_string(),
             backend: "nix".to_string(),
             work: None,
             workdir: None,
@@ -2107,7 +2107,7 @@ mod tests {
     async fn the_homepage_lists_catalog_only_agents() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator@latest","avatarUrl":""}],"layers":[]}"#;
+        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator/tags/latest","avatarUrl":""}],"layers":[]}"#;
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub repo");
         let port = listener.local_addr().expect("stub address").port();
         std::thread::spawn(move || {
@@ -2157,7 +2157,7 @@ mod tests {
             state.clone(),
             form_request(
                 "/sessions",
-                "agent=https%3A%2F%2Fnowhere.invalid%2Fagents%2Fghost%40latest&prompt=",
+                "agent=https%3A%2F%2Fnowhere.invalid%2Fagents%2Fghost%2Ftags%2Flatest&prompt=",
                 Some("global-token"),
             ),
         )
@@ -2168,9 +2168,12 @@ mod tests {
             .list()
             .expect("list")
             .into_iter()
-            .find(|record| record.agent.contains("ghost@latest"))
+            .find(|record| record.agent.contains("ghost/tags/latest"))
             .expect("the pasted ref was accepted");
-        assert_eq!(created.agent, "https://nowhere.invalid/agents/ghost@latest");
+        assert_eq!(
+            created.agent,
+            "https://nowhere.invalid/agents/ghost/tags/latest"
+        );
     }
 
     /// An unauthenticated form post is still refused.

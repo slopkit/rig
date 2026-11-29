@@ -627,7 +627,7 @@ static_re!(
 fn missing_layer_message(name: &str, ctx: &EvalContext) -> String {
     let mut lines = vec![
         format!("layer '{name}' is not in this workspace"),
-        format!("add it from a registry: rig layer add {name}@latest"),
+        format!("add it from a registry: rig layer add {name}:latest"),
         format!("or create it locally: rig layer new {name}"),
     ];
     if !ctx.available_layers.is_empty() {
@@ -718,10 +718,10 @@ fn known_nix_message(stderr: &str, ctx: &EvalContext) -> Option<String> {
             .map(|m| m.as_str().to_string());
         return Some(match input {
             Some(input) => {
-                format!("missing flake input '{input}'; add it with `rig layer add {input}@latest`")
+                format!("missing flake input '{input}'; add it with `rig layer add {input}:latest`")
             }
             None => {
-                "missing flake input; add the layer with `rig layer add <layer>@latest`".to_string()
+                "missing flake input; add the layer with `rig layer add <layer>:latest`".to_string()
             }
         });
     }
@@ -941,7 +941,7 @@ mod tests {
         let message = map_nix_failure("error: undefined variable 'gitlab'", &ctx);
         assert_eq!(
             message,
-            "layer 'gitlab' is not in this workspace\nadd it from a registry: rig layer add gitlab@latest\nor create it locally: rig layer new gitlab"
+            "layer 'gitlab' is not in this workspace\nadd it from a registry: rig layer add gitlab:latest\nor create it locally: rig layer new gitlab"
         );
     }
 
@@ -955,7 +955,7 @@ mod tests {
             "error: undefined variable 'missing'\nlayers.missing: not found",
             &ctx,
         );
-        assert!(message.contains("add it from a registry: rig layer add missing@latest"));
+        assert!(message.contains("add it from a registry: rig layer add missing:latest"));
         assert!(message.ends_with("available: base, git"));
     }
 
@@ -1000,7 +1000,7 @@ mod tests {
         let message = map_nix_failure("error: input 'nixpkgs' does not exist", &ctx());
         assert_eq!(
             message,
-            "missing flake input 'nixpkgs'; add it with `rig layer add nixpkgs@latest`"
+            "missing flake input 'nixpkgs'; add it with `rig layer add nixpkgs:latest`"
         );
     }
 

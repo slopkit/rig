@@ -7,7 +7,7 @@ fn workdir_flags_are_mutually_exclusive() {
             "session",
             "create",
             "--agent",
-            "deepwriter@latest",
+            "deepwriter:latest",
             "--workdir-host",
             "/a",
             "--workdir-clone",
@@ -32,7 +32,7 @@ fn workdir_ref_requires_clone() {
             "session",
             "create",
             "--agent",
-            "deepwriter@latest",
+            "deepwriter:latest",
             "--workdir-ref",
             "main",
         ])

@@ -150,8 +150,8 @@ pub fn parse_publish_args(
 }
 
 /// One URL per catalog layer/agent at the primary tag. The primary tag is the
-/// first requested tag, so `--tag v1` probes and publishes `@v1` — it never
-/// implies `@latest`.
+/// first requested tag, so `--tag v1` probes and publishes `:v1` — it never
+/// implies `:latest`.
 pub fn catalog_publish_images(
     repo: &str,
     layers: &[String],
@@ -161,10 +161,10 @@ pub fn catalog_publish_images(
     let base = repo.trim_end_matches('/');
     let mut images = Vec::new();
     for layer in layers {
-        images.push(format!("{base}/layers/{layer}@{tag}"));
+        images.push(format!("{base}/layers/{layer}/tags/{tag}"));
     }
     for agent in agents {
-        images.push(format!("{base}/agents/{agent}@{tag}"));
+        images.push(format!("{base}/agents/{agent}/tags/{tag}"));
     }
     images
 }
@@ -299,7 +299,7 @@ fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Res
 }
 
 /// Write `card.json`, the HTML page, and the avatar for one tag. Tags are
-/// authoritative: publishing `@v1` never writes `@latest` — pass `--tag latest`
+/// authoritative: publishing `:v1` never writes `:latest` — pass `--tag latest`
 /// (or a ref tagged `latest`) to move the moving tag.
 ///
 /// `avatar` is the caller's one [`AvatarFile`] for this artifact, so the bytes
@@ -856,6 +856,7 @@ fn publish_layer_image(
         kind: ImageKind::Layer,
         name: name.to_string(),
         tag: tag.to_string(),
+        digest: None,
     };
     let versions = versions_for(catalog, ImageKind::Layer, name);
 
@@ -913,6 +914,7 @@ fn publish_layer_image(
     for tag in tags.iter() {
         let tag_ref = ImageRef {
             tag: tag.clone(),
+            digest: None,
             ..reference.clone()
         };
         let flake_url = public_object_url(
@@ -940,7 +942,7 @@ fn publish_layer_image(
             layer_closure(&store_path, size_bytes),
             remote_prev.as_ref(),
         );
-        log(&format!("layer {name}: writing card @{tag}"));
+        log(&format!("layer {name}: writing card :{tag}"));
         let archive_key = format!("{}/{}", object_prefix(&tag_ref), archive.file_name);
         block_on(client.put(&archive_key, &archive.bytes, "application/gzip"))?;
         write_card_objects(client, &tag_ref, &stamped, &avatar)?;
@@ -954,6 +956,7 @@ fn publish_layer_image(
     Ok(PublishedLayer {
         reference: ImageRef {
             tag: first_tag,
+            digest: None,
             ..reference
         },
         store_path,
@@ -1242,9 +1245,10 @@ fn publish_image_with_client(
             layers: Some(layers_map),
         };
         let stamped = stamp_published_card(built, system, closure, remote_prev.as_ref());
-        log(&format!("writing card @{tag}"));
+        log(&format!("writing card :{tag}"));
         let tag_ref = ImageRef {
             tag: tag.clone(),
+            digest: None,
             ..reference.clone()
         };
         write_card_objects(client, &tag_ref, &stamped, &avatar)?;
@@ -1258,10 +1262,12 @@ fn publish_image_with_client(
     Ok(PublishResult {
         image: format_image_ref(&ImageRef {
             tag: primary_tag.clone(),
+            digest: None,
             ..reference.clone()
         }),
         website: website_url(&ImageRef {
             tag: primary_tag,
+            digest: None,
             ..reference.clone()
         }),
         store_path,
@@ -1424,7 +1430,7 @@ fn host_prefix_regex() -> &'static Regex {
 
 fn kind_path_regex() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^(layers|agents)/([^/@]+)(?:@[^/]*)?$").unwrap())
+    R.get_or_init(|| Regex::new(r"^(layers|agents)/([^/:]+)(?::[^/]*)?$").unwrap())
 }
 
 /// Resolve a full/short image ref, a kind path, or a bare catalog name.
@@ -1463,7 +1469,7 @@ pub fn resolve_repo_remove_target(
             name: reference.name,
         });
     }
-    let name = match trimmed.rfind('@') {
+    let name = match trimmed.rfind(':') {
         Some(at) if at > 0 => &trimmed[..at],
         _ => trimmed,
     };
@@ -1538,6 +1544,7 @@ pub fn remove_repo_artifact(
             kind,
             name: name.to_string(),
             tag: tag.clone(),
+            digest: None,
         };
         let prefix = object_prefix(&reference);
         keys.insert(prefix.clone());
@@ -1873,8 +1880,8 @@ mod tests {
     #[test]
     fn format_publish_line_exact() {
         let same = PublishResult {
-            image: "https://repo.slopkit.dev/agents/x@latest".into(),
-            website: "https://repo.slopkit.dev/agents/x@latest".into(),
+            image: "https://repo.slopkit.dev/agents/x/tags/latest".into(),
+            website: "https://repo.slopkit.dev/agents/x/tags/latest".into(),
             store_path: "/nix/store/a".into(),
             cache_url: "https://repo.slopkit.dev/cache".into(),
             uploaded: 3,
@@ -1882,12 +1889,12 @@ mod tests {
         };
         assert_eq!(
             format_publish_line(&same),
-            "published https://repo.slopkit.dev/agents/x@latest storePath=/nix/store/a cache=https://repo.slopkit.dev/cache uploaded=3 layers=base,git"
+            "published https://repo.slopkit.dev/agents/x/tags/latest storePath=/nix/store/a cache=https://repo.slopkit.dev/cache uploaded=3 layers=base,git"
         );
 
         let different = PublishResult {
-            image: "s3://bucket/agents/x@1".into(),
-            website: "https://bucket.s3.amazonaws.com/agents/x@1".into(),
+            image: "s3://bucket/agents/x/tags/1".into(),
+            website: "https://bucket.s3.amazonaws.com/agents/x/tags/1".into(),
             store_path: String::new(),
             cache_url: "c".into(),
             uploaded: 0,
@@ -1895,7 +1902,7 @@ mod tests {
         };
         assert_eq!(
             format_publish_line(&different),
-            "published https://bucket.s3.amazonaws.com/agents/x@1 image=s3://bucket/agents/x@1 storePath= cache=c uploaded=0 layers=(none new)"
+            "published https://bucket.s3.amazonaws.com/agents/x/tags/1 image=s3://bucket/agents/x/tags/1 storePath= cache=c uploaded=0 layers=(none new)"
         );
     }
 
@@ -1909,8 +1916,8 @@ mod tests {
                 "v1"
             ),
             vec![
-                "https://repo.slopkit.dev/layers/base@v1".to_string(),
-                "https://repo.slopkit.dev/agents/devops@v1".to_string(),
+                "https://repo.slopkit.dev/layers/base/tags/v1".to_string(),
+                "https://repo.slopkit.dev/agents/devops/tags/v1".to_string(),
             ]
         );
     }
@@ -1931,6 +1938,7 @@ mod tests {
                 kind: ImageKind::Layer,
                 name: name.into(),
                 tag: "v1".into(),
+                digest: None,
             },
             store_path: format!("/nix/store/{name}"),
             uploaded,
@@ -2175,7 +2183,7 @@ mod tests {
         });
 
         assert_eq!(
-            resolve_repo_remove_target("layers/base@1", "https://repo.slopkit.dev", &catalog)
+            resolve_repo_remove_target("layers/base:1", "https://repo.slopkit.dev", &catalog)
                 .unwrap(),
             RepoRemoveTarget {
                 repo: "https://repo.slopkit.dev".into(),
@@ -2192,14 +2200,14 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_repo_remove_target("devops@latest", "https://repo.slopkit.dev", &catalog)
+            resolve_repo_remove_target("devops:latest", "https://repo.slopkit.dev", &catalog)
                 .unwrap()
                 .kind,
             ImageKind::Agent
         );
         assert_eq!(
             resolve_repo_remove_target(
-                "https://repo.slopkit.dev/agents/devops@1",
+                "https://repo.slopkit.dev/agents/devops/tags/1",
                 "https://repo.slopkit.dev",
                 &catalog
             )
@@ -2262,7 +2270,7 @@ mod tests {
 
         let err = push_layer(
             &tmp.path().join("src"),
-            "nope/git@v1",
+            "nope/git:v1",
             &KitConfig::default(),
         )
         .unwrap_err();
@@ -2270,15 +2278,15 @@ mod tests {
 
         let mut no_base = cfg_with_layer_registry("local", "");
         no_base.registries.get_mut("local").unwrap().layers = None;
-        let err = push_layer(&tmp.path().join("src"), "local/git@v1", &no_base).unwrap_err();
+        let err = push_layer(&tmp.path().join("src"), "local/git:v1", &no_base).unwrap_err();
         assert_eq!(err.message, "registry 'local' has no layers.baseUrl");
 
         let http = cfg_with_layer_registry("web", "https://example.test/layers");
-        let err = push_layer(&tmp.path().join("src"), "web/git@v1", &http).unwrap_err();
+        let err = push_layer(&tmp.path().join("src"), "web/git:v1", &http).unwrap_err();
         assert!(err.message.contains("push to http(s) registry 'web'"));
 
         let fs = cfg_with_layer_registry("fs", tmp.path().to_string_lossy().as_ref());
-        let err = push_layer(&tmp.path().join("src"), "fs/git@v1", &fs).unwrap_err();
+        let err = push_layer(&tmp.path().join("src"), "fs/git:v1", &fs).unwrap_err();
         assert!(err.message.contains("missing flake.nix"));
     }
 

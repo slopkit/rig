@@ -280,7 +280,7 @@ a.brand { color: inherit; }
 .desc-empty { color: var(--text-muted); font-style: italic; }
 "####;
 
-const REPO_HOME: &str = "../../index.html";
+const REPO_HOME: &str = "../../../../index.html";
 
 /// Where a published card loads the UI from. The head skeleton, the fonts, and
 /// the import map's encoding live in `rig_core::core::html`; a card passes this
@@ -499,7 +499,7 @@ fn render_layer_panel(layer: &CardLayerRef, kind_dir: &str) -> String {
         .unwrap_or_default();
 
     format!(
-        "<article class=\"layer-panel\" id=\"{kind_dir}-{name}\">\n    <div class=\"layer-head\">\n      <h3><a href=\"{card_url}\">{name}</a></h3>\n      <vk-badge variant=\"outline\">@{tag}</vk-badge>\n      {hash}\n    </div>\n    <p class=\"layer-desc\">{desc}</p>\n    {skills}\n    {secrets}\n    {hooks}\n    {packages}\n    {mcp}\n    {scripts}\n    {files}\n    {models}\n    {sandbox}\n    {depends}\n  </article>",
+        "<article class=\"layer-panel\" id=\"{kind_dir}-{name}\">\n    <div class=\"layer-head\">\n      <h3><a href=\"{card_url}\">{name}</a></h3>\n      <vk-badge variant=\"outline\">:{tag}</vk-badge>\n      {hash}\n    </div>\n    <p class=\"layer-desc\">{desc}</p>\n    {skills}\n    {secrets}\n    {hooks}\n    {packages}\n    {mcp}\n    {scripts}\n    {files}\n    {models}\n    {sandbox}\n    {depends}\n  </article>",
         name = esc(&layer.name),
         card_url = esc(&layer.card_url),
         tag = esc(&layer.tag),
@@ -542,7 +542,7 @@ fn breadcrumbs(card: &ArtifactCard) -> String {
     } else {
         "layers"
     };
-    let current = format!("{}@{}", card.name, card.tag);
+    let current = format!("{}:{}", card.name, card.tag);
     format!(
         "<nav class=\"crumbs\" aria-label=\"Breadcrumb\">\n    <ol>\n      <li><a href=\"{REPO_HOME}\">Repo</a></li>\n      <li><a href=\"{REPO_HOME}#{kind_dir}\">{kind_dir}</a></li>\n      <li aria-current=\"page\">{}</li>\n    </ol>\n  </nav>",
         esc(&current)
@@ -579,6 +579,7 @@ fn version_table(card: &ArtifactCard) -> String {
             kind: card.kind,
             name: card.name.clone(),
             tag: version.tag.clone(),
+            digest: None,
         });
         let current = if version.tag == card.tag {
             " <vk-badge variant=\"soft\">this</vk-badge>"
@@ -738,7 +739,7 @@ fn catalog_row(entry: &RepoCatalogEntry) -> String {
     } else {
         "layers"
     };
-    let href = format!("{kind_dir}/{}@{}", entry.name, entry.latest);
+    let href = format!("{kind_dir}/{}/tags/{}", entry.name, entry.latest);
     let published = entry
         .versions
         .first()
@@ -814,7 +815,7 @@ pub fn render_repo_home(catalog: &RepoCatalog) -> String {
     let size_mib = format!("{:.0}", total_bytes as f64 / (1024.0 * 1024.0));
 
     let body = format!(
-        "\n    {header}\n    <main>\n      <div class=\"stats-row\">\n        <vk-stat title=\"Pulls (est.)\" value=\"{total_pulls}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Size MiB\" value=\"{size_mib}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Agents\" value=\"{agents}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Layers\" value=\"{layers}\" variant=\"outlined\"></vk-stat>\n      </div>\n      <section class=\"section\" id=\"agents\">\n        <p class=\"section-label\">Agents</p>\n        <div class=\"catalog-list\">{agent_rows}</div>\n      </section>\n      <section class=\"section\" id=\"layers\">\n        <p class=\"section-label\">Layers</p>\n        <div class=\"catalog-list\">{layer_rows}</div>\n      </section>\n      <section class=\"section\">\n        <p class=\"section-label\">Pull</p>\n        <pre>rig pull {repo}/agents/&lt;name&gt;@latest\nrig pull {repo}/layers/&lt;name&gt;@latest</pre>\n      </section>\n    </main>\n    <footer class=\"site-footer\">SlopKit Rig · lime · build, push, run</footer>",
+        "\n    {header}\n    <main>\n      <div class=\"stats-row\">\n        <vk-stat title=\"Pulls (est.)\" value=\"{total_pulls}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Size MiB\" value=\"{size_mib}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Agents\" value=\"{agents}\" variant=\"outlined\"></vk-stat>\n        <vk-stat title=\"Layers\" value=\"{layers}\" variant=\"outlined\"></vk-stat>\n      </div>\n      <section class=\"section\" id=\"agents\">\n        <p class=\"section-label\">Agents</p>\n        <div class=\"catalog-list\">{agent_rows}</div>\n      </section>\n      <section class=\"section\" id=\"layers\">\n        <p class=\"section-label\">Layers</p>\n        <div class=\"catalog-list\">{layer_rows}</div>\n      </section>\n      <section class=\"section\">\n        <p class=\"section-label\">Pull</p>\n        <pre>rig pull {repo}/agents/&lt;name&gt;\nrig pull {repo}/layers/&lt;name&gt;</pre>\n      </section>\n    </main>\n    <footer class=\"site-footer\">SlopKit Rig · lime · build, push, run</footer>",
         header = site_header("Rig", None),
         total_pulls = format_grouped(total_pulls),
         size_mib = size_mib,
@@ -889,7 +890,7 @@ mod tests {
             kind: ImageKind::Agent,
             name: "devops".to_string(),
             tag: "latest".to_string(),
-            image: "https://repo.slopkit.dev/agents/devops@latest".to_string(),
+            image: "https://repo.slopkit.dev/agents/devops/tags/latest".to_string(),
             description: "Runs the operator's runbook".to_string(),
             published_at: "2026-10-02T00:00:00.000Z".to_string(),
             ..ArtifactCard::default()
@@ -952,7 +953,7 @@ mod tests {
             kind: ImageKind::Agent,
             name: "devops".to_string(),
             tag: "latest".to_string(),
-            image: "https://repo.slopkit.dev/agents/devops@latest".to_string(),
+            image: "https://repo.slopkit.dev/agents/devops/tags/latest".to_string(),
             published_at: "2026-10-02T00:00:00.000Z".to_string(),
             ..ArtifactCard::default()
         };

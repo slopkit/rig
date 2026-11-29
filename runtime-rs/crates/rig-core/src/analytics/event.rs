@@ -298,7 +298,7 @@ fn create_event(
 }
 
 fn require_safe_agent_ref(name: &str, tag: &str) -> Result<(String, String), RigError> {
-    match sanitize_agent_ref(&format!("{name}@{tag}")) {
+    match sanitize_agent_ref(&format!("{name}:{tag}")) {
         Some((safe_name, safe_tag)) if safe_name == name && safe_tag == tag => {
             Ok((safe_name, safe_tag))
         }

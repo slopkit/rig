@@ -337,7 +337,7 @@ mod tests {
             "tag": "latest",
             "description": "the base layer",
             "repo": "https://repo.slopkit.dev",
-            "image": "https://repo.slopkit.dev/layers/base@latest",
+            "image": "https://repo.slopkit.dev/layers/base/tags/latest",
             "avatarUrl": "https://repo.slopkit.dev/avatars/base.png",
             "compose": ["shell"],
             "depends": [],

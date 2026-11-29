@@ -340,7 +340,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
         return Ok(row);
     }
 
-    if let Some(at) = trimmed.rfind('@') {
+    if let Some(at) = trimmed.rfind(':') {
         if at > 0 && !trimmed[at..].contains('/') {
             let name = &trimmed[..at];
             let tag = &trimmed[at + 1..];
@@ -381,7 +381,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
             }
             let tags = matches
                 .iter()
-                .map(|m| format!("{}@{}", m.name, m.tag))
+                .map(|m| format!("{}:{}", m.name, m.tag))
                 .collect::<Vec<_>>()
                 .join(", ");
             Err(RigError::new(format!(
@@ -393,7 +393,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
 
 pub fn session_uses_image(session: &SessionRef, name: &str, tag: &str, image: &str) -> bool {
     let agent = session.agent.trim();
-    if agent == image || agent == name || agent == format!("{name}@{tag}") {
+    if agent == image || agent == name || agent == format!("{name}:{tag}") {
         return true;
     }
     match parse_image_ref(agent, None, ImageKind::Agent) {
@@ -621,7 +621,7 @@ pub fn find_local_layer(db: &Connection, raw: &str) -> Result<LocalLayer, RigErr
         return Ok(hit.clone());
     }
 
-    if let Some(at) = trimmed.rfind('@') {
+    if let Some(at) = trimmed.rfind(':') {
         if at > 0 && !trimmed[at..].contains('/') {
             let name = &trimmed[..at];
             let tag = &trimmed[at + 1..];
@@ -660,7 +660,7 @@ pub fn find_local_layer(db: &Connection, raw: &str) -> Result<LocalLayer, RigErr
 fn ambiguous_layer(trimmed: &str, matches: &[&LocalLayer]) -> RigError {
     let tags = matches
         .iter()
-        .map(|l| format!("{}@{}", l.name, l.tag))
+        .map(|l| format!("{}:{}", l.name, l.tag))
         .collect::<Vec<_>>()
         .join(", ");
     RigError::new(format!("ambiguous layer '{trimmed}': {tags}"))
@@ -683,7 +683,7 @@ pub fn list_local_layers(db: &Connection) -> Result<Vec<LocalLayer>, RigError> {
     })?;
     for row in layer_rows {
         let layer = row?;
-        by_key.insert(format!("{}@{}", layer.name, layer.tag), layer);
+        by_key.insert(format!("{}:{}", layer.name, layer.tag), layer);
     }
     drop(layer_stmt);
 
@@ -707,7 +707,7 @@ pub fn list_local_layers(db: &Connection) -> Result<Vec<LocalLayer>, RigError> {
         let (unit_name, store_path, kind, parent_name, card_json) = row?;
         let tag =
             card_layer_field(&card_json, &unit_name, "tag").unwrap_or_else(|| "latest".to_string());
-        let key = format!("{unit_name}@{tag}");
+        let key = format!("{unit_name}:{tag}");
         match by_key.get_mut(&key) {
             Some(entry) => {
                 if entry.store_path.is_none() {
@@ -719,7 +719,7 @@ pub fn list_local_layers(db: &Connection) -> Result<Vec<LocalLayer>, RigError> {
             }
             None => {
                 let image = card_layer_field(&card_json, &unit_name, "image")
-                    .unwrap_or_else(|| format!("{unit_name}@{tag}"));
+                    .unwrap_or_else(|| format!("{unit_name}:{tag}"));
                 let mut used_by = Vec::new();
                 if kind == "agent" {
                     used_by.push(parent_name.clone());
@@ -761,13 +761,13 @@ pub fn list_local_layers(db: &Connection) -> Result<Vec<LocalLayer>, RigError> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("{name}@{tag}"));
+                .unwrap_or_else(|| format!("{name}:{tag}"));
             let store_path = layer
                 .get("storePath")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let key = format!("{name}@{tag}");
+            let key = format!("{name}:{tag}");
             let entry = by_key.entry(key).or_insert_with(|| LocalLayer {
                 id: None,
                 name: name.to_string(),
@@ -910,7 +910,7 @@ mod tests {
         CardLayerRef {
             name: name.to_string(),
             tag: tag.to_string(),
-            image: format!("https://repo.slopkit.dev/layers/{name}@{tag}"),
+            image: format!("https://repo.slopkit.dev/layers/{name}/tags/{tag}"),
             store_path: store_path.map(str::to_string),
             ..Default::default()
         }
@@ -925,7 +925,7 @@ mod tests {
         store_path: Option<&str>,
         materialize_store_path: Option<&str>,
     ) -> String {
-        let image = format!("https://repo.slopkit.dev/agents/{name}@{tag}");
+        let image = format!("https://repo.slopkit.dev/agents/{name}/tags/{tag}");
         let card = ArtifactCard {
             kind: ImageKind::Agent,
             name: name.to_string(),
@@ -956,7 +956,7 @@ mod tests {
         tag: &str,
         store_path: Option<&str>,
     ) -> String {
-        let image = format!("https://repo.slopkit.dev/layers/{name}@{tag}");
+        let image = format!("https://repo.slopkit.dev/layers/{name}/tags/{tag}");
         let card = ArtifactCard {
             kind: ImageKind::Layer,
             name: name.to_string(),
@@ -1091,7 +1091,7 @@ mod tests {
         record_agent(&mut db, "deepwriter", "v1", &[], vec![], None, None);
 
         assert_eq!(find_local_agent(&db, &latest).unwrap().tag, "latest");
-        assert_eq!(find_local_agent(&db, "deepwriter@v1").unwrap().tag, "v1");
+        assert_eq!(find_local_agent(&db, "deepwriter:v1").unwrap().tag, "v1");
         // A bare name resolves to `latest` when several tags exist.
         assert_eq!(find_local_agent(&db, " deepwriter ").unwrap().tag, "latest");
     }
@@ -1103,7 +1103,7 @@ mod tests {
         record_agent(&mut db, "ghost", "v1", &[], vec![], None, None);
         record_agent(&mut db, "ghost", "v2", &[], vec![], None, None);
         let err = find_local_agent(&db, "ghost").unwrap_err();
-        assert_eq!(err.message, "ambiguous agent 'ghost': ghost@v1, ghost@v2");
+        assert_eq!(err.message, "ambiguous agent 'ghost': ghost:v1, ghost:v2");
     }
 
     #[test]
@@ -1134,7 +1134,10 @@ mod tests {
         assert_eq!(base.tag, "latest");
         assert_eq!(base.store_path.as_deref(), Some("/nix/store/base-unit"));
         assert_eq!(base.used_by, vec!["deepwriter"]);
-        assert_eq!(base.image, "https://repo.slopkit.dev/layers/base@latest");
+        assert_eq!(
+            base.image,
+            "https://repo.slopkit.dev/layers/base/tags/latest"
+        );
 
         let shell = layers.iter().find(|l| l.name == "shell").unwrap();
         assert!(shell.id.is_some());
@@ -1147,10 +1150,10 @@ mod tests {
         let tmp = TempDir::new("find-layer");
         let mut db = open_rig_db(tmp.path()).unwrap();
         record_layer(&mut db, "shell", "latest", Some("/nix/store/shell"));
-        let image = "https://repo.slopkit.dev/layers/shell@latest";
+        let image = "https://repo.slopkit.dev/layers/shell/tags/latest";
 
         assert_eq!(find_local_layer(&db, image).unwrap().name, "shell");
-        assert_eq!(find_local_layer(&db, "shell@latest").unwrap().name, "shell");
+        assert_eq!(find_local_layer(&db, "shell:latest").unwrap().name, "shell");
         assert_eq!(find_local_layer(&db, "shell").unwrap().name, "shell");
         let err = find_local_layer(&db, "base").unwrap_err();
         assert_eq!(err.message, "pulled layer not found: base");

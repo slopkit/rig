@@ -35,7 +35,7 @@ rig agent build devops         # nix build .#agents-devops + .#agents-devops-roo
 rig agent build deepwriter --harness opencode
 
 # Run a published agent against the current directory:
-rig session create --agent deepwriter@latest --workdir-host "$PWD" --prompt "hello"
+rig session create --agent deepwriter:latest --workdir-host "$PWD" --prompt "hello"
 rig attach deepwriter
 
 # or directly:
@@ -76,7 +76,7 @@ An agent composes explicit layer modules:
 }
 ```
 
-`rig layer add <layer>@<tag>` adds a published layer flake to the workspace and
+`rig layer add <layer>:<tag>` adds a published layer flake to the workspace and
 realizes its cached image data. The layer card must include a self-contained
 flake archive. It does not edit agent files or add composed dependencies.
 One workspace can contain many layers and agents. Build or publish one artifact
@@ -93,18 +93,18 @@ plus the runtime session in
 
 Image names include the repository URL. Publish credentials come from **secretspec** (`scopes.s3`). Pull is anonymous HTTPS.
 
-Bare `name@tag` walks `repositories` in the **user-global** config (`$XDG_CONFIG_HOME/rig/config.toml`, default `~/.config/rig/config.toml`). Project `rig.toml` is only named registries. Example: [`docs/rig.config.toml.example`](./docs/rig.config.toml.example). Override the file with `RIG_USER_CONFIG` or the directory with `RIG_CONFIG_DIR`.
+Bare `name:tag` walks `repositories` in the **user-global** config (`$XDG_CONFIG_HOME/rig/config.toml`, default `~/.config/rig/config.toml`). Project `rig.toml` is only named registries. Example: [`docs/rig.config.toml.example`](./docs/rig.config.toml.example). Override the file with `RIG_USER_CONFIG` or the directory with `RIG_CONFIG_DIR`.
 
 ```bash
 # secrets: copy .env.example → .env (or keyring) via secretspec (AWS_*, …)
-rig publish s3://my-bucket/agents/deepwriter@0.1.0
-rig publish https://repo.slopkit.dev/agents/deepwriter@latest ./agents/deepwriter
+rig publish s3://my-bucket/agents/deepwriter:0.1.0
+rig publish https://repo.slopkit.dev/agents/deepwriter:latest ./agents/deepwriter
 rig publish --all s3://my-bucket --tag latest
-# website = image: https://repo.slopkit.dev/agents/deepwriter@latest
+# website = image: https://repo.slopkit.dev/agents/deepwriter/tags/latest
 
 # Store paths land in the repo binary cache ($repo/cache); shared deps upload once.
-rig pull s3://my-bucket/agents/deepwriter@0.1.0
-rig pull deepwriter@0.1.0      # walks ~/.config/rig/config.toml repositories
+rig pull s3://my-bucket/agents/deepwriter:0.1.0
+rig pull deepwriter:0.1.0      # walks ~/.config/rig/config.toml repositories
 
 # Business cards + repo home (also uploaded on publish)
 rig card serve --port 43191
@@ -121,7 +121,7 @@ background runtime when no `--runtime` is given. Connection details go to
 ```bash
 # Choose exactly one workdir mode; clone also accepts --workdir-ref <ref>.
 # Default name is the agent name (`deepwriter`), then deepwriter-alpha, …
-rig session create --agent deepwriter@latest --workdir-host "$PWD" --prompt "hello"
+rig session create --agent deepwriter:latest --workdir-host "$PWD" --prompt "hello"
 # Alternatives:
 #   --workdir-clone https://example.com/project.git --workdir-ref main \
 #   --workdir-depth 0   # full history (default 1)

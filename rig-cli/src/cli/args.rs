@@ -414,7 +414,7 @@ pub struct PublishArgs {
     /// Publish every catalog layer then agent. `REF` is the repository.
     #[arg(long)]
     pub all: bool,
-    /// Tags to write with `--all`; a tag never implies `@latest`. Repeat to
+    /// Tags to write with `--all`; a tag never implies `:latest`. Repeat to
     /// write several tags (including `latest`). Default: `latest`.
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,

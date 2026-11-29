@@ -1839,7 +1839,7 @@ mod tests {
         let mut spec = SessionSpec {
             id: "1a1a1a1a-0000-4000-8000-000000000000".to_string(),
             name: Some("stub-repo-failure".to_string()),
-            agent: format!("{repo}/agents/ghost@latest"),
+            agent: format!("{repo}/agents/ghost/tags/latest"),
             backend: "nix".to_string(),
             work: None,
             workdir: None,

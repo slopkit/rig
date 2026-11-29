@@ -25,7 +25,7 @@ fn insert_pulled_agent(dir: &Path, name: &str, tag: &str) {
          );",
     )
     .unwrap();
-    let image = format!("https://repo.slopkit.dev/agents/{name}@{tag}");
+    let image = format!("https://repo.slopkit.dev/agents/{name}/tags/{tag}");
     let card = format!(
         r#"{{"kind":"agent","name":"{name}","tag":"{tag}","image":"{image}","description":"writes deeply","compose":["base","opencode"],"depends":["base"]}}"#
     );

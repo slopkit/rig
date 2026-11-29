@@ -199,7 +199,7 @@ mod tests {
             name: "deepwriter".into(),
             tag: "latest".into(),
             repo: "https://repo.slopkit.dev".into(),
-            image: "https://repo.slopkit.dev/agents/deepwriter@latest".into(),
+            image: "https://repo.slopkit.dev/agents/deepwriter/tags/latest".into(),
             ..Default::default()
         };
         record_pulled_image(

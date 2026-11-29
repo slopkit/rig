@@ -8,7 +8,7 @@
 #   RIG_CONFIG_DIR   — directory that contains this file (and runtime.json)
 #   RIG_USER_CONFIG  — exact path to this file
 #
-# Ordered fallbacks for bare `name@tag` image pulls (anonymous HTTPS / S3 website).
+# Ordered fallbacks for bare `name:tag` image pulls (anonymous HTTPS / S3 website).
 # Tried in order until a card + NAR is found.
 # If this file is missing (or `repositories` is empty), rig uses
 # https://repo.slopkit.dev.

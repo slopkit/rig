@@ -267,7 +267,7 @@ fn resolve_inspect_target(
     let image_ref = is_image_repo_ref(input);
     let found = pulled.iter().find(|item| {
         item.image == input
-            || format!("{}@{}", item.name, item.tag) == input
+            || format!("{}:{}", item.name, item.tag) == input
             || (item.name == input && item.tag == "latest")
             || (image_ref && item.image == input)
     });
@@ -439,7 +439,7 @@ mod tests {
             kind: "agent".to_string(),
             name: name.to_string(),
             tag: tag.to_string(),
-            image: format!("https://repo.slopkit.dev/agents/{name}@{tag}"),
+            image: format!("https://repo.slopkit.dev/agents/{name}/tags/{tag}"),
             store_path: None,
             card: format!(r#"{{"kind":"agent","name":"{name}","tag":"{tag}"}}"#),
         }
@@ -447,9 +447,9 @@ mod tests {
 
     #[test]
     fn classifies_pulled_refs_and_paths() {
-        assert!(is_pulled_inspect_ref("deepwriter@latest"));
+        assert!(is_pulled_inspect_ref("deepwriter:latest"));
         assert!(is_pulled_inspect_ref(
-            "https://repo.slopkit.dev/agents/x@latest"
+            "https://repo.slopkit.dev/agents/x/tags/latest"
         ));
         assert!(is_pulled_inspect_ref("repo.slopkit.dev/agents/x"));
         assert!(!is_pulled_inspect_ref("deepwriter"));
@@ -486,7 +486,7 @@ mod tests {
         assert_eq!(target.tag.as_deref(), Some("latest"));
 
         let tagged = resolve_inspect_target(
-            "deepwriter@v1",
+            "deepwriter:v1",
             Path::new("."),
             &empty_catalog(),
             &[pulled_agent("deepwriter", "v1")],
@@ -525,7 +525,7 @@ mod tests {
             kind: ImageKind::Agent,
             name: "deepwriter".to_string(),
             tag: "latest".to_string(),
-            image: "https://repo.slopkit.dev/agents/deepwriter@latest".to_string(),
+            image: "https://repo.slopkit.dev/agents/deepwriter/tags/latest".to_string(),
             description: "writes deeply".to_string(),
             compose: vec!["base".to_string(), "opencode".to_string()],
             depends: vec!["base".to_string()],
@@ -539,7 +539,7 @@ mod tests {
             format_pulled_inspect(&card),
             "=== agent: deepwriter ===\n\
              source: pulled image\n\
-             image: https://repo.slopkit.dev/agents/deepwriter@latest\n\
+             image: https://repo.slopkit.dev/agents/deepwriter/tags/latest\n\
              description: writes deeply\n\
              compose: base → opencode\n\
              depends: base\n\

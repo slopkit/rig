@@ -62,7 +62,7 @@ fn session_agent_source(agent: &str, workspace_root: &Path) -> AgentSource {
     if authoring {
         AgentSource::Catalog(trimmed.to_string())
     } else {
-        AgentSource::Image(format!("{trimmed}@latest"))
+        AgentSource::Image(format!("{trimmed}:latest"))
     }
 }
 
@@ -521,7 +521,7 @@ mod tests {
         std::fs::write(&cfg, format!("repositories = [\"{repo}\"]\n")).unwrap();
         let _env = EnvVarGuard::set_config(&cfg);
 
-        let reference = format!("{repo}/agents/operator@latest");
+        let reference = format!("{repo}/agents/operator/tags/latest");
         let outputs = backend
             .resolve_image_outputs(&reference)
             .expect("a reachable repo with a realized store path resolves");

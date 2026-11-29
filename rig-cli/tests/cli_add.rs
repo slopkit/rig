@@ -4,7 +4,7 @@ mod common;
 fn add_without_a_workspace_flake_exits_1() {
     let dir = common::temp_dir("add-noflake");
     let assert = common::rig_in(&dir)
-        .args(["layer", "add", "s3://bucket/layers/base@latest"])
+        .args(["layer", "add", "s3://bucket/layers/base/tags/latest"])
         .assert()
         .failure()
         .code(1);

@@ -730,8 +730,8 @@ mod tests {
     #[test]
     fn public_object_url_table() {
         assert_eq!(
-            public_object_url("https://repo.slopkit.dev", "agents/x@latest"),
-            "https://repo.slopkit.dev/agents/x@latest"
+            public_object_url("https://repo.slopkit.dev", "agents/x/tags/latest"),
+            "https://repo.slopkit.dev/agents/x/tags/latest"
         );
         assert_eq!(
             public_object_url("https://repo.slopkit.dev/", "catalog.json"),

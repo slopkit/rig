@@ -132,6 +132,7 @@ fn publish_one(
         kind: source.kind,
         name: source.name,
         tag: "latest".to_string(),
+        digest: None,
     };
     let result = publish_image(
         root,
