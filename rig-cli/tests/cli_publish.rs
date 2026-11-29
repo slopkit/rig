@@ -1,9 +1,5 @@
 mod common;
 
-fn stderr_of(assert: &assert_cmd::assert::Assert) -> String {
-    String::from_utf8_lossy(&assert.get_output().stderr).to_string()
-}
-
 #[test]
 fn publish_tag_without_all_exits_1() {
     let dir = common::temp_dir("publish-tag");
@@ -12,7 +8,7 @@ fn publish_tag_without_all_exits_1() {
         .assert()
         .failure()
         .code(1);
-    let stderr = stderr_of(&assert);
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("publish --tag requires --all"),
         "got: {stderr:?}"
@@ -28,7 +24,7 @@ fn publish_without_image_exits_1() {
         .assert()
         .failure()
         .code(1);
-    let stderr = stderr_of(&assert);
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("publish requires an image or --all <repo>"),
         "got: {stderr:?}"
@@ -44,7 +40,7 @@ fn publish_all_without_repo_exits_1() {
         .assert()
         .failure()
         .code(1);
-    let stderr = stderr_of(&assert);
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("publish --all requires a repository (https://repo.slopkit.dev)"),
         "got: {stderr:?}"
@@ -77,7 +73,7 @@ fn publish_named_registry_http_push_is_refused() {
         .assert()
         .failure()
         .code(1);
-    let stderr = stderr_of(&assert);
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("push to http(s) registry 'web' is not implemented"),
         "got: {stderr:?}"
@@ -93,7 +89,7 @@ fn publish_without_workspace_reports_the_workspace_error() {
         .assert()
         .failure()
         .code(1);
-    let stderr = stderr_of(&assert);
+    let stderr = common::stderr_of(&assert);
     assert!(stderr.contains("needs a rig workspace"), "got: {stderr:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -106,7 +102,7 @@ fn repo_remove_is_wired_and_needs_credentials() {
         .assert()
         .failure()
         .code(1);
-    let stderr = stderr_of(&assert);
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("no secretspec.toml here"),
         "got: {stderr:?}"

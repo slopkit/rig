@@ -66,6 +66,28 @@ impl RuntimeClient {
             .bearer_auth(&self.endpoint.token)
     }
 
+    /// The runtime's answer decoded as `T`, or the failure it carried.
+    ///
+    /// Every route here answers one of two ways: a 2xx with a JSON body, or a
+    /// non-2xx whose text is the runtime's own explanation. `failed` and
+    /// `invalid` name the route in those two messages, so the status check and
+    /// the body read live here instead of at each call site.
+    async fn decoded<T: serde::de::DeserializeOwned>(
+        response: reqwest::Response,
+        failed: &str,
+        invalid: &str,
+    ) -> Result<T, RigError> {
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!("{failed}: {status} {body}")));
+        }
+        response
+            .json::<T>()
+            .await
+            .map_err(|e| RigError::new(format!("{invalid}: {e}")))
+    }
+
     pub async fn list(&self) -> Result<Vec<RuntimeSession>, RigError> {
         self.list_include(None).await
     }
@@ -80,23 +102,18 @@ impl RuntimeClient {
             .send()
             .await
             .map_err(connect_error)?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!(
-                "list sessions failed: {status} {body}"
-            )));
-        }
         #[derive(Deserialize)]
         struct Body {
             #[serde(default)]
             sessions: Vec<RuntimeSession>,
         }
-        response
-            .json::<Body>()
-            .await
-            .map(|body| body.sessions)
-            .map_err(|e| RigError::new(format!("invalid sessions response: {e}")))
+        let body = Self::decoded::<Body>(
+            response,
+            "list sessions failed",
+            "invalid sessions response",
+        )
+        .await?;
+        Ok(body.sessions)
     }
 
     pub async fn gc(&self) -> Result<serde_json::Value, RigError> {
@@ -105,15 +122,7 @@ impl RuntimeClient {
             .send()
             .await
             .map_err(connect_error)?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!("gc failed: {status} {body}")));
-        }
-        response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| RigError::new(format!("invalid gc response: {e}")))
+        Self::decoded::<serde_json::Value>(response, "gc failed", "invalid gc response").await
     }
 
     pub async fn get_by_name(&self, name: &str) -> Result<RuntimeSession, RigError> {
@@ -128,17 +137,8 @@ impl RuntimeClient {
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(RigError::new(format!("session not found: {name}")));
         }
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!(
-                "get session failed: {status} {body}"
-            )));
-        }
-        response
-            .json::<RuntimeSession>()
+        Self::decoded::<RuntimeSession>(response, "get session failed", "invalid session response")
             .await
-            .map_err(|e| RigError::new(format!("invalid session response: {e}")))
     }
 
     /// `GET /v1/sessions/:id`, falling back to `by-name`.
@@ -176,20 +176,16 @@ impl RuntimeClient {
                 .send()
                 .await
                 .map_err(connect_error)?;
-            if response.status().is_success() {
-                return response
-                    .json::<RuntimeSession>()
-                    .await
-                    .map(Some)
-                    .map_err(|e| RigError::new(format!("invalid session response: {e}")));
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
             }
-            if response.status() != reqwest::StatusCode::NOT_FOUND {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                return Err(RigError::new(format!(
-                    "get session failed: {status} {body}"
-                )));
-            }
+            return Self::decoded::<RuntimeSession>(
+                response,
+                "get session failed",
+                "invalid session response",
+            )
+            .await
+            .map(Some);
         }
         Ok(None)
     }
@@ -201,17 +197,12 @@ impl RuntimeClient {
             .send()
             .await
             .map_err(connect_error)?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!(
-                "create session failed: {status} {text}"
-            )));
-        }
-        response
-            .json::<RuntimeSession>()
-            .await
-            .map_err(|e| RigError::new(format!("invalid session response: {e}")))
+        Self::decoded::<RuntimeSession>(
+            response,
+            "create session failed",
+            "invalid session response",
+        )
+        .await
     }
 
     pub async fn suspend(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
@@ -236,15 +227,12 @@ impl RuntimeClient {
             .send()
             .await
             .map_err(connect_error)?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!("{action} failed: {status} {text}")));
-        }
-        response
-            .json::<RuntimeSession>()
-            .await
-            .map_err(|e| RigError::new(format!("invalid session response: {e}")))
+        Self::decoded::<RuntimeSession>(
+            response,
+            &format!("{action} failed"),
+            "invalid session response",
+        )
+        .await
     }
 
     /// Poll until the session leaves `creating`, reporting each change.

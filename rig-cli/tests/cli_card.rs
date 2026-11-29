@@ -1,9 +1,5 @@
 mod common;
 
-fn stderr_of(assert: &assert_cmd::assert::Assert) -> String {
-    String::from_utf8_lossy(&assert.get_output().stderr).to_string()
-}
-
 #[test]
 fn card_serve_needs_a_workspace() {
     let dir = common::temp_dir("card-needs-workspace");
@@ -12,7 +8,7 @@ fn card_serve_needs_a_workspace() {
         .assert()
         .failure()
         .code(1);
-    let stderr = stderr_of(&assert);
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("rig card serve needs a rig workspace"),
         "got: {stderr:?}"
