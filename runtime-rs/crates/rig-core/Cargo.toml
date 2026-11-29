@@ -23,6 +23,8 @@ hex = "0.4"
 
 toml = "0.8"
 flate2 = "1"
+tar = "0.4"
+zstd = "0.13"
 regex = "1"
 html-escape = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -38,3 +40,4 @@ secretspec = { version = "0.21", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+tempfile = "3"
