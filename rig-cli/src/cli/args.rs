@@ -150,7 +150,7 @@ pub enum Command {
         /// Clone depth for `--workdir-clone`; 0 fetches the full history.
         #[arg(long = "workdir-depth", value_name = "N")]
         workdir_depth: Option<String>,
-        /// Runtime URL, or a name saved by `rig runtime use`.
+        /// Runtime URL, or a name saved by `rig runtime login`.
         #[arg(long)]
         runtime: Option<String>,
         /// Redeem a connect ticket from the runtime page, save the runtime, print
@@ -172,7 +172,7 @@ pub enum Command {
     AcpRsh {
         #[arg(long, value_name = "SESSION")]
         session: String,
-        /// Runtime URL, or a name saved by `rig runtime use`.
+        /// Runtime URL, or a name saved by `rig runtime login`.
         #[arg(long)]
         runtime: Option<String>,
         /// The `ssh` argv Autobahn would have passed.

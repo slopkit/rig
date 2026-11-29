@@ -8,25 +8,24 @@ use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::runtime::attach::{self, AttachOptions, Surface};
 use crate::runtime::client::RuntimeClient;
-use crate::runtime::endpoint::{is_local_url, resolve};
+use crate::runtime::endpoint::{is_local_url, resolve_flag};
 use crate::runtime::supervisor;
 
-fn apply_runtime_flag(url: Option<&str>) {
-    if let Some(url) = url {
-        std::env::set_var("RIG_RUNTIME_URL", url);
-        std::env::set_var("KIT_RUNTIME_URL", url);
-    }
-}
-
+/// Resolve `--runtime` (a URL or a saved name, like every other command) and
+/// auto-start the local runtime when no runtime was named.
 fn endpoint_and_client(
     out: &Output,
     runtime: Option<&str>,
-    auto_start: bool,
 ) -> Result<(crate::runtime::endpoint::RuntimeEndpoint, RuntimeClient), i32> {
-    apply_runtime_flag(runtime);
     let paths = Paths::from_env();
-    let endpoint = resolve(&paths);
-    if auto_start && runtime.is_none() && is_local_url(&endpoint.base_url) {
+    let endpoint = match resolve_flag(&paths, runtime) {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            out.error(&err);
+            return Err(1);
+        }
+    };
+    if runtime.is_none() && is_local_url(&endpoint.base_url) {
         if let Err(err) = supervisor::background(&paths, None, None) {
             out.error(&err);
             return Err(1);
@@ -42,7 +41,7 @@ fn endpoint_and_client(
 }
 
 pub fn attach(out: &Output, target: &str, runtime: Option<&str>) -> i32 {
-    let (endpoint, client) = match endpoint_and_client(out, runtime, false) {
+    let (endpoint, client) = match endpoint_and_client(out, runtime) {
         Ok(value) => value,
         Err(code) => return code,
     };
@@ -77,7 +76,7 @@ pub fn shell(
     raw_secrets: bool,
     runtime: Option<&str>,
 ) -> i32 {
-    let (endpoint, client) = match endpoint_and_client(out, runtime, true) {
+    let (endpoint, client) = match endpoint_and_client(out, runtime) {
         Ok(value) => value,
         Err(code) => return code,
     };

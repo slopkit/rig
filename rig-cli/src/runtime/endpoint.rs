@@ -49,7 +49,7 @@ fn resolution(inputs: &ResolveInputs, default_url: &str) -> RuntimeEndpoint {
     }
 }
 
-/// A runtime saved by `rig runtime use`, addressed by name.
+/// A runtime saved by `rig runtime login`, addressed by name.
 ///
 /// `rig acp --runtime <name>` accepts a book name as well as a URL, because the
 /// editor command is written once and the name is what the user remembers.
@@ -65,7 +65,7 @@ pub fn apply_flag(url: &str) {
 }
 
 /// The endpoint a `--runtime` flag names: a URL, or a name saved by
-/// `rig runtime use`. `None` resolves the default, so one flag answers for
+/// `rig runtime login`. `None` resolves the default, so one flag answers for
 /// `rig acp` and for `rig session list|get|suspend|resume`.
 pub fn resolve_flag(paths: &Paths, runtime: Option<&str>) -> Result<RuntimeEndpoint, RigError> {
     let Some(value) = runtime else {
@@ -85,7 +85,7 @@ pub fn resolve_flag(paths: &Paths, runtime: Option<&str>) -> Result<RuntimeEndpo
     if names.is_empty() {
         return Err(RigError::new(format!(
             "no runtime named '{value}', and none are saved; pass a URL or run \
-             `rig runtime use <url>`"
+             `rig runtime login <url> --token <token>`"
         )));
     }
     Err(RigError::new(format!(
@@ -178,7 +178,7 @@ mod tests {
             err.message
         );
         assert!(
-            err.message.contains("saved") || err.message.contains("rig runtime use"),
+            err.message.contains("saved") || err.message.contains("rig runtime login"),
             "{}",
             err.message
         );

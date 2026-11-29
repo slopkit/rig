@@ -37,7 +37,7 @@ pub fn require_kit_root(root: &Path, command: &str) -> Result<(), RigError> {
     }
     Err(RigError::new(format!(
         "{command} needs a rig workspace (flake.nix calls rig.lib.workspace, or agents/ + layers/, or RIG_ROOT). \
-Create one with `rig new workspace`. Pulled images: rig agent list / rig layer list"
+Create one with `rig workspace new`. Pulled images: rig agent list / rig layer list"
     )))
 }
 
@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn detects_empty_workspace_template() {
-        // Exact template written by `rig new workspace`
+        // Exact template written by `rig workspace new`
         // (rig/src/lib/workspace.ts EMPTY_WORKSPACE_TEMPLATE); its strings
         // appear before the `args.rig.lib.workspace` marker.
         let dir = tmp("template");
@@ -139,7 +139,7 @@ mod tests {
         let dir = tmp("req");
         let err = require_kit_root(&dir, "rig list-layers").unwrap_err();
         assert!(err.message.contains("needs a rig workspace"));
-        assert!(err.message.contains("rig new workspace"));
+        assert!(err.message.contains("rig workspace new"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

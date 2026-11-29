@@ -90,16 +90,12 @@ fn pull_published_image(reference: &str, cfg: &KitConfig, out: &Output, started:
         Some(result.card.size_bytes),
         started,
     );
+    out.human(&format!("pulled {}", result.image));
     match &result.store_path {
-        Some(store_path) => out.human(&format!(
-            "pulled {} storePath={} cache={}",
-            result.image, store_path, result.cache_url
-        )),
-        None => out.human(&format!(
-            "pulled {} (no session root) cache={}",
-            result.image, result.cache_url
-        )),
+        Some(store_path) => out.detail(&format!("  storePath {store_path}")),
+        None => out.detail("  storePath (none: no session root)"),
     }
+    out.detail(&format!("  cache     {}", result.cache_url));
     0
 }
 

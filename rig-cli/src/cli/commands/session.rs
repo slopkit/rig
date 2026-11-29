@@ -49,7 +49,7 @@ pub fn format_session_rows(sessions: &[RuntimeSession]) -> String {
 /// local and `--runtime` was not given.
 fn client(out: &Output, runtime: Option<&str>) -> Result<RuntimeClient, i32> {
     let paths = Paths::from_env();
-    // `--runtime` takes a URL or a name saved by `rig runtime use`, the same way
+    // `--runtime` takes a URL or a name saved by `rig runtime login`, the same way
     // `rig acp --runtime` does.
     let endpoint = match resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,

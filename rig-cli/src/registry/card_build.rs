@@ -200,15 +200,15 @@ pub fn run_commands_for(kind: ImageKind, name: &str, image: &str) -> Vec<CardRun
         ],
         ImageKind::Agent => vec![
             CardRunCommand {
-                label: "Pull".to_string(),
-                command: format!("rig pull {image}"),
+                label: "Start a session".to_string(),
+                command: format!("rig session create --agent {image} --workdir-host \"$PWD\""),
             },
             CardRunCommand {
-                label: "Create a session".to_string(),
-                command: format!("rig session create --agent {name} --workdir-host \"$PWD\""),
+                label: "Attach to it".to_string(),
+                command: format!("rig attach {name}"),
             },
             CardRunCommand {
-                label: "Open a shell".to_string(),
+                label: "Open a shell in it".to_string(),
                 command: format!("rig shell {name}"),
             },
         ],

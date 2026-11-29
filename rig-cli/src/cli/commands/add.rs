@@ -37,7 +37,7 @@ fn add(cwd: &Path, reference: &str, out: &Output) -> Result<(), RigError> {
     let workspace_flake = workspace.join("flake.nix");
     if !workspace_flake.exists() {
         return Err(RigError::new(format!(
-            "rig add requires a workspace flake.nix in '{}'",
+            "rig layer add requires a workspace flake.nix in '{}'",
             workspace.display()
         )));
     }

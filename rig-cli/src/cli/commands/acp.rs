@@ -1,7 +1,7 @@
 //! `rig acp`: an ACP agent over stdio that relays to a runtime.
 //!
 //! Editor: T3 Code and Zed launch this as a local ACP command. `--runtime` takes
-//! a URL or a name saved by `rig runtime use`, so one command works for a local
+//! a URL or a name saved by `rig runtime login`, so one command works for a local
 //! runtime and for a remote one.
 
 use crate::acp::editor::Editor;

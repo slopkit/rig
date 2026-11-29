@@ -551,13 +551,13 @@ fn unknown_kind(kind: &str) -> Error {
 
 fn layer_missing(name: &str) -> Error {
     Error::new(format!(
-        "layer '{name}' is not in this workspace\nor create it locally: rig new layer {name}"
+        "layer '{name}' is not in this workspace\nor create it locally: rig layer new {name}"
     ))
 }
 
 fn agent_missing(name: &str) -> Error {
     Error::new(format!(
-        "agent '{name}' not found (agents/{name}). Create it: rig new agent {name}"
+        "agent '{name}' not found (agents/{name}). Create it: rig agent new {name}"
     ))
 }
 
@@ -627,8 +627,8 @@ static_re!(
 fn missing_layer_message(name: &str, ctx: &EvalContext) -> String {
     let mut lines = vec![
         format!("layer '{name}' is not in this workspace"),
-        format!("add it from a registry: rig add {name}@latest"),
-        format!("or create it locally: rig new layer {name}"),
+        format!("add it from a registry: rig layer add {name}@latest"),
+        format!("or create it locally: rig layer new {name}"),
     ];
     if !ctx.available_layers.is_empty() {
         lines.push(format!("available: {}", ctx.available_layers.join(", ")));
@@ -704,12 +704,12 @@ fn known_nix_message(stderr: &str, ctx: &EvalContext) -> Option<String> {
     }
     if re_narhash().is_match(stderr) {
         return Some(
-            "archive does not match the card lock; run `rig add` again to refresh the lock"
+            "archive does not match the card lock; run `rig layer add` again to refresh the lock"
                 .to_string(),
         );
     }
     if re_no_flake().is_match(stderr) {
-        return Some("not a workspace; create one with `rig new workspace`".to_string());
+        return Some("not a workspace; create one with `rig workspace new`".to_string());
     }
     if re_input_missing().is_match(stderr) {
         let input = re_input_capture()
@@ -718,9 +718,11 @@ fn known_nix_message(stderr: &str, ctx: &EvalContext) -> Option<String> {
             .map(|m| m.as_str().to_string());
         return Some(match input {
             Some(input) => {
-                format!("missing flake input '{input}'; add it with `rig add {input}@latest`")
+                format!("missing flake input '{input}'; add it with `rig layer add {input}@latest`")
             }
-            None => "missing flake input; add the layer with `rig add <layer>@latest`".to_string(),
+            None => {
+                "missing flake input; add the layer with `rig layer add <layer>@latest`".to_string()
+            }
         });
     }
     if re_unfree().is_match(stderr) {
@@ -895,7 +897,7 @@ mod tests {
     fn missing_layer_message_matches_ts() {
         assert_eq!(
             layer_missing("nope").message,
-            "layer 'nope' is not in this workspace\nor create it locally: rig new layer nope"
+            "layer 'nope' is not in this workspace\nor create it locally: rig layer new nope"
         );
     }
 
@@ -903,7 +905,7 @@ mod tests {
     fn missing_agent_message_matches_ts() {
         assert_eq!(
             agent_missing("nope").message,
-            "agent 'nope' not found (agents/nope). Create it: rig new agent nope"
+            "agent 'nope' not found (agents/nope). Create it: rig agent new nope"
         );
     }
 
@@ -939,7 +941,7 @@ mod tests {
         let message = map_nix_failure("error: undefined variable 'gitlab'", &ctx);
         assert_eq!(
             message,
-            "layer 'gitlab' is not in this workspace\nadd it from a registry: rig add gitlab@latest\nor create it locally: rig new layer gitlab"
+            "layer 'gitlab' is not in this workspace\nadd it from a registry: rig layer add gitlab@latest\nor create it locally: rig layer new gitlab"
         );
     }
 
@@ -953,7 +955,7 @@ mod tests {
             "error: undefined variable 'missing'\nlayers.missing: not found",
             &ctx,
         );
-        assert!(message.contains("add it from a registry: rig add missing@latest"));
+        assert!(message.contains("add it from a registry: rig layer add missing@latest"));
         assert!(message.ends_with("available: base, git"));
     }
 
@@ -980,7 +982,7 @@ mod tests {
         let message = map_nix_failure("error: hash mismatch in fixed-output derivation", &ctx());
         assert_eq!(
             message,
-            "archive does not match the card lock; run `rig add` again to refresh the lock"
+            "archive does not match the card lock; run `rig layer add` again to refresh the lock"
         );
     }
 
@@ -989,7 +991,7 @@ mod tests {
         let message = map_nix_failure("error: no flake.nix found in /tmp/x", &ctx());
         assert_eq!(
             message,
-            "not a workspace; create one with `rig new workspace`"
+            "not a workspace; create one with `rig workspace new`"
         );
     }
 
@@ -998,7 +1000,7 @@ mod tests {
         let message = map_nix_failure("error: input 'nixpkgs' does not exist", &ctx());
         assert_eq!(
             message,
-            "missing flake input 'nixpkgs'; add it with `rig add nixpkgs@latest`"
+            "missing flake input 'nixpkgs'; add it with `rig layer add nixpkgs@latest`"
         );
     }
 
