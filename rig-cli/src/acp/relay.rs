@@ -546,7 +546,7 @@ fn default_workdir(cwd: &str) -> Value {
 /// synced, and unique per absolute path so two projects named the same do not
 /// share a directory. The hash is FNV-1a rather than `DefaultHasher`, whose key
 /// is not guaranteed across builds.
-fn project_workdir_name(cwd: &str) -> String {
+pub(crate) fn project_workdir_name(cwd: &str) -> String {
     let path = cwd.trim_end_matches('/');
     let base = path
         .rsplit('/')

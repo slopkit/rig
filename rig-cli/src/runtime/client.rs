@@ -18,7 +18,18 @@ pub struct Health {
 
 pub struct RuntimeClient {
     http: reqwest::Client,
+    /// No total deadline: a streamed turn lasts as long as the agent works.
+    stream: reqwest::Client,
     endpoint: RuntimeEndpoint,
+}
+
+/// How a streamed turn ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// The runtime's `stopReason` (`end_turn`, `cancelled`, `max_tokens`, …).
+    Stopped(String),
+    /// The turn failed; the runtime's message.
+    Failed(String),
 }
 
 impl RuntimeClient {
@@ -28,7 +39,16 @@ impl RuntimeClient {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| RigError::new(format!("cannot build HTTP client: {e}")))?;
-        Ok(Self { http, endpoint })
+        let stream = crate::core::tls::with_extra_roots(reqwest::Client::builder())
+            .danger_accept_invalid_certs(endpoint.insecure_tls)
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| RigError::new(format!("cannot build HTTP client: {e}")))?;
+        Ok(Self {
+            http,
+            stream,
+            endpoint,
+        })
     }
 
     fn url(&self, path: &str) -> String {
@@ -214,6 +234,62 @@ impl RuntimeClient {
             .map_err(|e| RigError::new(format!("invalid session response: {e}")))
     }
 
+    /// `POST /v1/sessions/:id/prompt`: run one turn, handing each streamed ACP
+    /// update to `on_update` as it arrives. Dropping the future closes the
+    /// response, which cancels the turn on the runtime.
+    pub async fn prompt_stream(
+        &self,
+        id: &str,
+        prompt: &str,
+        mut on_update: impl FnMut(&serde_json::Value),
+    ) -> Result<TurnEnd, RigError> {
+        let mut response = self
+            .stream
+            .post(self.url(&format!("/v1/sessions/{}/prompt", encode(id))))
+            .bearer_auth(&self.endpoint.token)
+            .json(&serde_json::json!({ "prompt": prompt }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!(
+                "prompt failed: {status} {}",
+                text.trim()
+            )));
+        }
+        let mut lines = NdjsonLines::default();
+        loop {
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|e| RigError::new(format!("the turn stream broke: {e}")))?;
+            let Some(chunk) = chunk else {
+                return Err(RigError::new(
+                    "the runtime closed the turn stream before the turn ended",
+                ));
+            };
+            for value in lines.push(&chunk) {
+                if let Some(update) = value.get("update") {
+                    on_update(update);
+                } else if let Some(result) = value.get("result") {
+                    let reason = result
+                        .get("stopReason")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("end_turn");
+                    return Ok(TurnEnd::Stopped(reason.to_string()));
+                } else if let Some(error) = value.get("error") {
+                    let message = error
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("the turn failed");
+                    return Ok(TurnEnd::Failed(message.to_string()));
+                }
+            }
+        }
+    }
+
     pub async fn suspend(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
         self.post_session_action(id_or_name, "suspend").await
     }
@@ -395,6 +471,27 @@ impl RuntimeClient {
     }
 }
 
+/// Splits a byte stream into JSON lines; a line split across chunks is held
+/// until its newline arrives, and a line that is not JSON is skipped.
+#[derive(Default)]
+pub struct NdjsonLines {
+    buffer: Vec<u8>,
+}
+
+impl NdjsonLines {
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<serde_json::Value> {
+        self.buffer.extend_from_slice(chunk);
+        let mut values = Vec::new();
+        while let Some(at) = self.buffer.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=at).collect();
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) {
+                values.push(value);
+            }
+        }
+        values
+    }
+}
+
 pub fn include_query(include: Option<&str>) -> String {
     match include {
         Some(value) if !value.is_empty() => format!("?include={value}"),
@@ -413,6 +510,17 @@ fn connect_error(e: reqwest::Error) -> RigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ndjson_lines_survive_any_chunking() {
+        let mut lines = NdjsonLines::default();
+        assert!(lines.push(b"{\"update\":{\"a\"").is_empty());
+        let values = lines.push(b":1}}\nnot json\n{\"result\":{}}\n{\"x\"");
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0]["update"]["a"], 1);
+        assert!(values[1].get("result").is_some());
+        assert_eq!(lines.push(b":2}\n")[0]["x"], 2);
+    }
 
     #[test]
     fn include_query_params() {

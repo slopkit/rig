@@ -66,19 +66,51 @@ fn session_agent_source(agent: &str, workspace_root: &Path) -> AgentSource {
     }
 }
 
+/// A client-supplied workspace must be an absolute directory holding a flake;
+/// anything else is refused rather than silently building the runtime's own.
+fn workspace_dir(dir: &str) -> Result<PathBuf, RigError> {
+    let path = PathBuf::from(dir);
+    if !path.is_absolute() {
+        return Err(RigError::new(format!(
+            "workspace '{dir}' must be an absolute path"
+        )));
+    }
+    if !path.join("flake.nix").is_file() {
+        return Err(RigError::new(format!(
+            "workspace '{dir}' has no flake.nix on the runtime host — a remote runtime cannot build a local catalog agent; publish it or run it on a local runtime"
+        )));
+    }
+    Ok(path)
+}
+
 impl NixBackend {
     /// Resolve the agent's materialize tree and session root. Resolution shells
     /// out to `nix` and uses `block_on` internally, so it must run off the tokio
     /// workers: building a runtime inside a runtime panics. Run it on a blocking
     /// thread with an owned backend.
-    async fn resolve_outputs(&self, agent: &str) -> Result<ResolvedOutputs, RigError> {
+    async fn resolve_outputs(
+        &self,
+        agent: &str,
+        workspace: Option<&str>,
+    ) -> Result<ResolvedOutputs, RigError> {
         let backend = NixBackend {
-            workspace_root: self.workspace_root.clone(),
+            workspace_root: match workspace {
+                Some(dir) => workspace_dir(dir)?,
+                None => self.workspace_root.clone(),
+            },
             data_dir: self.data_dir.clone(),
         };
         let agent = agent.to_string();
+        let client_workspace = workspace.is_some();
         tokio::task::spawn_blocking(move || {
-            match session_agent_source(&agent, &backend.workspace_root) {
+            // A workspace the client named is authoring by definition, even
+            // when it is a subdirectory of a git checkout.
+            let source = if client_workspace && !is_session_image_ref(agent.trim()) {
+                AgentSource::Catalog(agent.trim().to_string())
+            } else {
+                session_agent_source(&agent, &backend.workspace_root)
+            };
+            match source {
                 AgentSource::Image(reference) => backend.resolve_image_outputs(&reference),
                 AgentSource::Catalog(name) => backend.resolve_catalog_outputs(&name),
             }
@@ -236,7 +268,7 @@ impl Backend for NixBackend {
     }
 
     async fn resolve_materialize(&self, agent: &str) -> Result<String, RigError> {
-        Ok(self.resolve_outputs(agent).await?.materialize)
+        Ok(self.resolve_outputs(agent, None).await?.materialize)
     }
 
     async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError> {
@@ -249,7 +281,9 @@ impl Backend for NixBackend {
             spec.agent,
             workdir_kind(&workdir)
         ));
-        let outputs = self.resolve_outputs(&spec.agent).await?;
+        let outputs = self
+            .resolve_outputs(&spec.agent, spec.workspace.as_deref())
+            .await?;
         runtime_log(format!(
             "session {label} roots materialize={} root={}",
             outputs.materialize, outputs.root
@@ -419,6 +453,19 @@ fn workdir_kind(workdir: &WorkdirSpec) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_workspace_must_be_an_absolute_flake_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(workspace_dir("relative/dir").is_err());
+        let err = workspace_dir(&dir.path().to_string_lossy()).unwrap_err();
+        assert!(err.message.contains("no flake.nix"), "{}", err.message);
+        std::fs::write(dir.path().join("flake.nix"), "{}").unwrap();
+        assert_eq!(
+            workspace_dir(&dir.path().to_string_lossy()).unwrap(),
+            dir.path()
+        );
+    }
 
     #[test]
     fn resume_accepts_archived() {

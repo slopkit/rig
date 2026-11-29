@@ -34,9 +34,11 @@ rig inspect devops             # shows the resolved compose layers
 rig agent build devops         # nix build .#agents-devops + .#agents-devops-root
 rig agent build deepwriter --harness opencode
 
-# Run a published agent against the current directory:
-rig session create --agent deepwriter:latest --workdir-host "$PWD" --prompt "hello"
-rig attach deepwriter
+# Run a published agent against the current directory: a chat in a
+# terminal, or one streamed turn with a prompt (reply on stdout).
+rig run deepwriter
+rig run deepwriter "summarize this repository" > summary.md
+rig logs deepwriter -f
 
 # or directly:
 nix build .#agents-devops -o .agent
@@ -110,22 +112,24 @@ rig pull deepwriter:0.1.0      # walks ~/.config/rig/config.toml repositories
 rig card serve --port 43191
 ```
 
-Agent and layer pages include breadcrumbs back to the repo index, a central `rig session create` / `rig attach` / `rig shell` block, published tags with dates, and a per-layer breakdown (skills, secrets, hooks, packages, MCP, sandbox).
+Agent and layer pages include breadcrumbs back to the repo index, a central `rig run` / `rig shell` block, published tags with dates, and a per-layer breakdown (skills, secrets, hooks, packages, MCP, sandbox).
 
 ## Runtime
 
-Local DX is zero-config. `session`, `attach`, `shell` and `acp` auto-start a
+Local DX is zero-config. `run`, `logs`, `session`, `attach`, `shell` and `acp` auto-start a
 background runtime when no `--runtime` is given. Connection details go to
 `$XDG_CONFIG_HOME/rig/runtime.json` (default `~/.config/rig/runtime.json`):
 
 ```bash
-# Choose exactly one workdir mode; clone also accepts --workdir-ref <ref>.
-# Default name is the agent name (`deepwriter`), then deepwriter-alpha, …
-rig session create --agent deepwriter:latest --workdir-host "$PWD" --prompt "hello"
-# Alternatives:
-#   --workdir-clone https://example.com/project.git --workdir-ref main \
-#   --workdir-depth 0   # full history (default 1)
-#   --workdir-persistent deepwriter-project
+# `rig run` reuses the session named after the agent (resuming it when it is
+# stopped) and creates it otherwise; --new starts another (deepwriter-2, …).
+# A local runtime binds cwd at the same path; --workdir picks another:
+rig run deepwriter "hello"
+#   --workdir clone:https://example.com/project.git#main --clone-depth 0
+#   --workdir persistent:deepwriter-project
+#   --workdir host:../other
+rig run deepwriter -d          # start it and print its address, no turn
+rig session prompt deepwriter "and now the tests"
 rig session list
 
 # Enter the session root ($HOME=/home/agent, cwd /home/agent/workdir) via bubblewrap:

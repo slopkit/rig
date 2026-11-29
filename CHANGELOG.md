@@ -4,7 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Added `rig run <agent> [prompt…]`: one command that reuses the session named after the agent, resumes it when it is stopped, or creates it with the current directory bound at the same path, then streams one turn (reply on stdout, tool calls and progress on stderr) or opens a chat in a terminal. `-d` starts it without a turn, `--new` starts another, `--json` prints NDJSON, and the exit code is `0`, `1`, `2` or `130` (cancelled).
+- Added `rig logs <session> [-f] [--process]` and `rig session prompt <session> <text>`, rendered the same way as `rig run`.
+- Added `POST /v1/sessions/{id}/prompt`, which streams one turn as NDJSON and cancels it when the client disconnects.
+- Added `workspace` to `POST /v1/sessions`: a local runtime builds a catalog agent from the CLI's project root instead of its own working directory.
+
 ### Changed
+
+- Changed the workdir flags of `rig session create` and `rig acp` to one `--workdir kind:arg` (`host:PATH`, `clone:URL[#REF]`, `persistent:NAME`) plus `--clone-depth`; `--workdir-host`, `--workdir-clone`, `--workdir-persistent`, `--workdir-ref` and `--workdir-depth` are gone.
+- Changed an agent card's commands to `rig run <image>` and `rig run <image> "…"`.
 
 - Changed `session/new` on an editor's ACP connection to answer as soon as the session record exists, so starting a thread no longer waits for an image pull or build; the first prompt waits for the create to settle and reports its failure, and the session's paths arrive afterwards as an `_rig/session_fs` notification.
 - Changed `rig acp --session <name>` to resolve the name (or id) against the runtime and answer `session/new` with that session's id, so a pinned name drives its session and an unknown name fails `session/new` naming it, instead of failing every prompt with "Provider error: Invalid params".

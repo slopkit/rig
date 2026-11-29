@@ -279,6 +279,7 @@ async fn create_trigger_session(
         workdir: target.workdir.clone(),
         guest_workdir: None,
         env: target.env.clone(),
+        workspace: None,
     };
     match registry.create(&mut spec).await {
         Ok(session) if session.status == SessionStatus::Failed => {

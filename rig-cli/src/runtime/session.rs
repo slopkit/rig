@@ -89,6 +89,12 @@ pub struct CreateSession {
     pub work: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
+    /// Guest path the workdir is bound onto inside the sandbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_workdir: Option<String>,
+    /// Workspace a catalog agent builds from; the CLI's project root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 /// `attachInfo` / `shellInfo` response.

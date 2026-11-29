@@ -122,6 +122,20 @@ pub fn saved_names(paths: &Paths) -> Vec<String> {
         .collect()
 }
 
+/// The local background runtime, whatever the current saved runtime is: the
+/// `@local` runner. A runtime saved under the name `local` wins.
+pub fn local(paths: &Paths) -> RuntimeEndpoint {
+    if let Some(endpoint) = saved(paths, "local") {
+        return endpoint;
+    }
+    let connect = crate::runtime::connect::read(paths).map(|c| (c.url, c.token, c.insecure_tls));
+    let inputs = ResolveInputs {
+        connect,
+        ..ResolveInputs::default()
+    };
+    resolution(&inputs, "https://127.0.0.1:7443")
+}
+
 pub fn resolve(paths: &Paths) -> RuntimeEndpoint {
     let book = crate::runtime::book::load(paths);
     let saved = crate::runtime::book::current(&book).map(|entry| (entry.url, entry.token));

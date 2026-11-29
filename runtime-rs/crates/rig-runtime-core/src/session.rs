@@ -168,6 +168,9 @@ pub struct SessionRecord {
     pub recycled_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<SessionLifecycle>,
+    /// Workspace a catalog agent was built from (see [`SessionSpec::workspace`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -241,6 +244,10 @@ pub struct SessionSpec {
     /// project directory so the agent's file paths resolve in the editor.
     pub guest_workdir: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// Workspace directory a catalog agent builds from. The CLI sends its own
+    /// project root so a local runtime builds the checkout the user is in,
+    /// not the runtime's working directory.
+    pub workspace: Option<String>,
 }
 
 #[cfg(test)]

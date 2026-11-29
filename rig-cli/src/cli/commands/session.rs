@@ -1,4 +1,4 @@
-//! `rig session list|get|suspend|resume` (create lands separately).
+//! `rig session create|list|get|prompt|suspend|resume`.
 
 use std::time::Instant;
 
@@ -103,16 +103,18 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
             action(out, target, runtime.as_deref(), "suspend")
         }
         SessionCmd::Resume { target, runtime } => action(out, target, runtime.as_deref(), "resume"),
+        SessionCmd::Prompt {
+            target,
+            text,
+            runtime,
+        } => crate::cli::commands::run::session_prompt(out, target, text, runtime.as_deref()),
         SessionCmd::Create {
             agent,
             name,
             backend,
             prompt,
-            workdir_host,
-            workdir_clone,
-            workdir_persistent,
-            workdir_ref,
-            workdir_depth,
+            workdir,
+            clone_depth,
             runtime,
         } => create(
             out,
@@ -121,11 +123,8 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
                 name: name.as_deref(),
                 backend: backend.as_deref(),
                 prompt: prompt.as_deref(),
-                workdir_host: workdir_host.as_deref(),
-                workdir_clone: workdir_clone.as_deref(),
-                workdir_persistent: workdir_persistent.as_deref(),
-                workdir_ref: workdir_ref.as_deref(),
-                workdir_depth: workdir_depth.as_deref(),
+                workdir: workdir.as_deref(),
+                clone_depth: *clone_depth,
                 runtime: runtime.as_deref(),
             },
         ),
@@ -137,64 +136,18 @@ struct CreateArgs<'a> {
     name: Option<&'a str>,
     backend: Option<&'a str>,
     prompt: Option<&'a str>,
-    workdir_host: Option<&'a str>,
-    workdir_clone: Option<&'a str>,
-    workdir_persistent: Option<&'a str>,
-    workdir_ref: Option<&'a str>,
-    workdir_depth: Option<&'a str>,
+    workdir: Option<&'a str>,
+    clone_depth: Option<u32>,
     runtime: Option<&'a str>,
 }
 
 fn workdir_for(args: &CreateArgs) -> Result<Option<WorkdirSpec>, RigError> {
-    let selected = [
-        args.workdir_host.is_some(),
-        args.workdir_clone.is_some(),
-        args.workdir_persistent.is_some(),
-    ]
-    .into_iter()
-    .filter(|set| *set)
-    .count();
-    if selected > 1 {
-        return Err(RigError::new(
-            "session create accepts exactly one of --workdir-host, --workdir-clone, or --workdir-persistent",
-        ));
+    if args.workdir.is_none() && args.clone_depth.is_some() {
+        return Err(RigError::new("--clone-depth requires --workdir clone:URL"));
     }
-    if args.workdir_ref.is_some() && args.workdir_clone.is_none() {
-        return Err(RigError::new("--workdir-ref requires --workdir-clone"));
-    }
-    if args.workdir_depth.is_some() && args.workdir_clone.is_none() {
-        return Err(RigError::new("--workdir-depth requires --workdir-clone"));
-    }
-    let depth = args
-        .workdir_depth
-        .map(|value| {
-            value.parse::<u32>().map_err(|_| {
-                RigError::new(format!(
-                    "--workdir-depth expects a number of commits (0 = full history), got {value:?}"
-                ))
-            })
-        })
-        .transpose()?;
-    Ok(
-        match (
-            args.workdir_host,
-            args.workdir_clone,
-            args.workdir_persistent,
-        ) {
-            (Some(path), _, _) => Some(WorkdirSpec::Host {
-                path: path.to_string(),
-            }),
-            (_, Some(url), _) => Some(WorkdirSpec::Clone {
-                url: url.to_string(),
-                r#ref: args.workdir_ref.map(str::to_string),
-                depth,
-            }),
-            (_, _, Some(name)) => Some(WorkdirSpec::Persistent {
-                name: name.to_string(),
-            }),
-            _ => None,
-        },
-    )
+    args.workdir
+        .map(|raw| crate::cli::commands::run::parse_workdir(raw, args.clone_depth))
+        .transpose()
 }
 
 fn create(out: &Output, args: CreateArgs) -> i32 {
@@ -247,6 +200,9 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
             .prompt
             .map(|prompt| serde_json::json!({ "prompt": prompt })),
         workdir,
+        guest_workdir: None,
+        workspace: (resolved.source == SessionSource::Catalog)
+            .then(|| root.to_string_lossy().into_owned()),
     };
 
     // `runtime.connected` is emitted for the create request only, and only when

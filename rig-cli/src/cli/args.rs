@@ -137,19 +137,13 @@ pub enum Command {
         /// Serve one existing session instead of creating them.
         #[arg(long, value_name = "SESSION")]
         session: Option<String>,
-        /// Keep the files in a named directory on the runtime instead of binding
-        /// the editor's path.
-        #[arg(long = "workdir-persistent", value_name = "NAME")]
-        workdir_persistent: Option<String>,
-        /// Clone this repository on the runtime and work there.
-        #[arg(long = "workdir-clone", value_name = "URL")]
-        workdir_clone: Option<String>,
-        /// Branch or tag for `--workdir-clone`.
-        #[arg(long = "workdir-ref", value_name = "REF")]
-        workdir_ref: Option<String>,
-        /// Clone depth for `--workdir-clone`; 0 fetches the full history.
-        #[arg(long = "workdir-depth", value_name = "N")]
-        workdir_depth: Option<String>,
+        /// Work in a runtime-side directory instead of binding the editor's
+        /// path: persistent:NAME or clone:URL[#REF].
+        #[arg(long, value_name = "KIND:ARG")]
+        workdir: Option<String>,
+        /// Clone depth for `--workdir clone:…`; 0 fetches the full history.
+        #[arg(long = "clone-depth", value_name = "N")]
+        clone_depth: Option<u32>,
         /// Runtime URL, or a name saved by `rig runtime login`.
         #[arg(long)]
         runtime: Option<String>,
@@ -178,6 +172,55 @@ pub enum Command {
         /// The `ssh` argv Autobahn would have passed.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
+    },
+    /// Run an agent: reuse, resume, or create its session, then chat or stream a turn.
+    ///
+    /// With a prompt (or piped stdin) it runs one headless turn: the reply on
+    /// stdout, tool calls and progress on stderr. In a terminal without a
+    /// prompt it opens a chat. Exit codes: 0 done, 1 failed, 2 usage, 130
+    /// cancelled.
+    Run {
+        /// `agent[:tag][@runner][/session]`, a registry ref, or a session name.
+        #[arg(value_name = "ADDRESS")]
+        address: String,
+        /// The turn to run. Without one, piped stdin is the prompt. Put text
+        /// that starts with `-` after `--`.
+        #[arg(value_name = "PROMPT")]
+        prompt: Vec<String>,
+        /// Create or resume the session and print its address, without a turn.
+        #[arg(short = 'd', long)]
+        detach: bool,
+        /// Start a new session even when one with the agent's name exists.
+        #[arg(long)]
+        new: bool,
+        /// Session name; an existing session with it is reused.
+        #[arg(long)]
+        name: Option<String>,
+        /// Workdir for a new session: host:PATH, clone:URL[#REF], persistent:NAME.
+        /// Default: cwd at the same path on a local runtime, a per-project
+        /// directory on a remote one.
+        #[arg(long, value_name = "KIND:ARG")]
+        workdir: Option<String>,
+        /// Clone depth for `--workdir clone:…`; 0 fetches the full history.
+        #[arg(long = "clone-depth", value_name = "N")]
+        clone_depth: Option<u32>,
+        #[arg(long)]
+        backend: Option<String>,
+        /// Runtime URL, or a name saved by `rig runtime login` (or use @runner).
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Print a session's transcript; `-f` follows it.
+    Logs {
+        #[arg(value_name = "SESSION")]
+        target: String,
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Show the Process stream (stdout/stderr) instead of the transcript.
+        #[arg(long)]
+        process: bool,
+        #[arg(long)]
+        runtime: Option<String>,
     },
     /// Attach stdin/stdout to a session's agent process.
     Attach {
@@ -297,17 +340,21 @@ pub enum SessionCmd {
         backend: Option<String>,
         #[arg(long)]
         prompt: Option<String>,
-        #[arg(long = "workdir-host")]
-        workdir_host: Option<String>,
-        #[arg(long = "workdir-clone")]
-        workdir_clone: Option<String>,
-        #[arg(long = "workdir-persistent")]
-        workdir_persistent: Option<String>,
-        #[arg(long = "workdir-ref")]
-        workdir_ref: Option<String>,
-        /// Clone depth for `--workdir-clone`; 0 fetches the full history.
-        #[arg(long = "workdir-depth")]
-        workdir_depth: Option<String>,
+        /// Workdir: host:PATH, clone:URL[#REF], or persistent:NAME.
+        #[arg(long, value_name = "KIND:ARG")]
+        workdir: Option<String>,
+        /// Clone depth for `--workdir clone:…`; 0 fetches the full history.
+        #[arg(long = "clone-depth", value_name = "N")]
+        clone_depth: Option<u32>,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Run one turn in an existing session and stream it.
+    Prompt {
+        target: String,
+        /// The turn's text. Without it, piped stdin is the prompt.
+        #[arg(value_name = "TEXT")]
+        text: Vec<String>,
         #[arg(long)]
         runtime: Option<String>,
     },

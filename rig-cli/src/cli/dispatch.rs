@@ -97,10 +97,8 @@ pub fn run() -> i32 {
         Some(Command::Acp {
             agent,
             session,
-            workdir_persistent,
-            workdir_clone,
-            workdir_ref,
-            workdir_depth,
+            workdir,
+            clone_depth,
             runtime,
             ticket,
             editor,
@@ -122,11 +120,9 @@ pub fn run() -> i32 {
                     editor.as_deref(),
                 )
             } else {
-                let workdir = match crate::cli::commands::acp::workdir_from_flags(
-                    workdir_persistent.as_deref(),
-                    workdir_clone.as_deref(),
-                    workdir_ref.as_deref(),
-                    workdir_depth.as_deref(),
+                let workdir = match crate::cli::commands::acp::workdir_from_flag(
+                    workdir.as_deref(),
+                    clone_depth,
                 ) {
                     Ok(workdir) => workdir,
                     Err(err) => {
@@ -148,6 +144,36 @@ pub fn run() -> i32 {
             runtime,
             argv,
         }) => crate::cli::commands::acp::rsh(&out, &session, runtime.as_deref(), &argv),
+        Some(Command::Run {
+            address,
+            prompt,
+            detach,
+            new,
+            name,
+            workdir,
+            clone_depth,
+            backend,
+            runtime,
+        }) => crate::cli::commands::run::run(
+            &out,
+            crate::cli::commands::run::RunArgs {
+                address: &address,
+                prompt: &prompt,
+                detach,
+                new,
+                name: name.as_deref(),
+                workdir: workdir.as_deref(),
+                clone_depth,
+                backend: backend.as_deref(),
+                runtime: runtime.as_deref(),
+            },
+        ),
+        Some(Command::Logs {
+            target,
+            follow,
+            process,
+            runtime,
+        }) => crate::cli::commands::run::logs(&out, &target, follow, process, runtime.as_deref()),
         Some(Command::Attach { target, runtime }) => {
             crate::cli::commands::attach::attach(&out, &target, runtime.as_deref())
         }

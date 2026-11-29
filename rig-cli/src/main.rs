@@ -2,6 +2,7 @@ mod acp;
 mod cli;
 mod core;
 mod registry;
+mod render;
 mod runtime;
 
 fn main() {

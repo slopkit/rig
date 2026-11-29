@@ -55,6 +55,10 @@ failed to parse.
   `--workdir kind:arg` flag replaces the `--workdir-*` flags.
 - The runtime API adds `POST /v1/sessions/{id}/prompt`, which streams a turn as NDJSON.
   ACP over the WebSocket remains for editors.
+- **Done.** Until phase 12 lands `tty`, a terminal without a prompt gets a line chat. The
+  local catalog agent travels as the create body's `workspace`. `rig acp` takes the same
+  `--workdir kind:arg`. Hostname, SSH and DID runners exit `2` with a pointer until
+  phases 9–10.
 
 **Tests:** CLI integration tests against a stub runtime (create, reattach, resume,
 headless exit codes, `--json` shape); a renderer snapshot test.

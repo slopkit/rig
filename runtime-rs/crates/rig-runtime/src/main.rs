@@ -26,6 +26,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 mod acp_transport;
+mod prompt_stream;
 mod reject;
 mod web;
 mod webhooks;
@@ -310,6 +311,7 @@ fn router(state: AppState) -> Router {
         .route("/sessions/{id}/attach", get(attach_info))
         .route("/sessions/{id}/shell", get(shell_info))
         .route("/sessions/{id}/acp", post(acp_request))
+        .route("/sessions/{id}/prompt", post(prompt_stream::prompt_session))
         .route("/sessions/{id}/token", post(mint_session_token))
         .route("/login-tickets", post(mint_login_ticket))
         .route("/connect-tickets", post(mint_connect_ticket))
@@ -543,6 +545,10 @@ struct CreateSessionBody {
     #[serde(default)]
     guest_workdir: Option<String>,
     env: Option<BTreeMap<String, String>>,
+    /// Workspace directory a catalog agent builds from (`rig run` sends its
+    /// project root). Ignored for image refs.
+    #[serde(default)]
+    workspace: Option<String>,
 }
 
 async fn create_session(
@@ -559,6 +565,7 @@ async fn create_session(
         workdir: body.workdir.as_ref().and_then(parse_workdir_spec),
         guest_workdir: body.guest_workdir,
         env: body.env.unwrap_or_default(),
+        workspace: body.workspace,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -1270,6 +1277,7 @@ mod tests {
             workdir: None,
             guest_workdir: None,
             env: Default::default(),
+            workspace: None,
         };
         state.registry.begin_create(&mut spec).expect("create").id
     }
@@ -1320,6 +1328,7 @@ mod tests {
             workdir: None,
             guest_workdir: None,
             env: Default::default(),
+            workspace: None,
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
@@ -1337,6 +1346,72 @@ mod tests {
         });
         store.upsert(&record).expect("upsert");
         id
+    }
+
+    #[tokio::test]
+    async fn the_prompt_stream_refuses_unknown_and_stopped_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/sessions/nope/prompt",
+                Some("global-token"),
+                r#"{"prompt":"hi"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let id = seed_session(&state);
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
+        let mut record = store.get(&id).expect("get").expect("record");
+        record.status = SessionStatus::Stopped;
+        store.upsert(&record).expect("upsert");
+        let response = router(state.clone())
+            .oneshot(post(
+                &format!("/v1/sessions/{id}/prompt"),
+                Some("global-token"),
+                r#"{"prompt":"hi"}"#,
+            ))
+            .await
+            .expect("router");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("resume it first"));
+
+        let (status, _) = call(
+            state,
+            post(
+                &format!("/v1/sessions/{id}/prompt"),
+                None,
+                r#"{"prompt":"hi"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn a_create_records_the_workspace_it_builds_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let mut spec = SessionSpec {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: None,
+            agent: "deepwriter".to_string(),
+            backend: "nix".to_string(),
+            work: None,
+            workdir: None,
+            guest_workdir: None,
+            env: Default::default(),
+            workspace: Some("/home/dev/project".to_string()),
+        };
+        let record = state.registry.begin_create(&mut spec).expect("create");
+        let stored = state.registry.get(&record.id).unwrap().unwrap();
+        assert_eq!(stored.workspace.as_deref(), Some("/home/dev/project"));
     }
 
     fn git_available() -> bool {

@@ -182,8 +182,9 @@ stays as a debug surface for the local runtime.
    agent name, as today):
    - live: reattach, or deliver the prompt when one was given;
    - stopped, suspended or archived: resume it, then attach or deliver;
-   - `--new` or `--name` forces a new session. An automatic name takes the next free
-     suffix (`deepwriter-2`). This follows `tmux new -A`.
+   - `--name N` picks the session name: an existing `N` is reused, a missing one is
+     created. `--new` forces a new session, and its automatic name takes the next free
+     suffix (`deepwriter-2`). This follows `tmux new -A -s N`.
 3. Otherwise make the image available on the runner: pull, build, or push the closure
    (section 6). Then create the session with the workdir from section 6, and attach.
 
@@ -191,7 +192,7 @@ The mode follows the terminal:
 
 | Situation | Behavior |
 |---|---|
-| A TTY and no prompt | Attach to the harness TTY (section 7). `Ctrl-D` or the harness's detach key detaches; the session keeps running. |
+| A TTY and no prompt | Attach to the harness TTY (section 7). `Ctrl-D` or the harness's detach key detaches; the session keeps running. Until an agent declares `tty`, rig opens a line chat over the same stream as a headless turn. |
 | A prompt argument, or stdin is not a TTY | Run one headless turn and stream it. Assistant text goes to stdout; tool calls, progress and errors go to stderr. |
 | `--json` | Print the ACP `session/update` objects as NDJSON, then a final `{"result":{…}}` line. |
 | `-d` | Create (or resume) the session detached and print its address and web URL. |

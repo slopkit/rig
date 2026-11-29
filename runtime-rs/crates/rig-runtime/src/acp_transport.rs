@@ -673,6 +673,7 @@ fn new_session_spec(
         workdir,
         guest_workdir: Some(cwd),
         env: Default::default(),
+        workspace: None,
     })
 }
 

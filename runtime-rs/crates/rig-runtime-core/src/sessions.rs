@@ -191,6 +191,7 @@ impl SessionRegistry {
         record.work = spec.work.clone();
         record.workdir = spec.workdir.clone();
         record.env = spec.env.clone();
+        record.workspace = spec.workspace.clone();
         self.db.upsert(&record)?;
         crate::analytics::begin_session(&record);
         Ok(record)
@@ -1216,6 +1217,7 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         workdir: record.workdir.clone(),
         guest_workdir: record.fs.as_ref().map(|fs| fs.guest_workdir().to_string()),
         env: record.env.clone(),
+        workspace: record.workspace.clone(),
     })
 }
 
@@ -1845,6 +1847,7 @@ mod tests {
             workdir: None,
             guest_workdir: None,
             env: Default::default(),
+            workspace: None,
         };
         registry.begin_create(&mut spec).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()

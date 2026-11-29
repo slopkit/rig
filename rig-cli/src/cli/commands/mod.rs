@@ -11,6 +11,7 @@ pub mod nuke;
 pub mod publish;
 pub mod pull;
 pub mod repo;
+pub mod run;
 pub mod runtime;
 pub mod secrets;
 pub mod session;
