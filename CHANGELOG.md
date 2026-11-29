@@ -11,6 +11,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Added `POST /v1/sessions/{id}/prompt`, which streams one turn as NDJSON and cancels it when the client disconnects.
 - Added `workspace` to `POST /v1/sessions`: a local runtime builds a catalog agent from the CLI's project root instead of its own working directory.
 - Added image digests: `rig publish` computes each system's OCI manifest digest from the closure (one deterministic layer per store path), stamps it on the card, and writes the card under `digests/sha256-<hex>` too, so `name#sha256:…` pulls exactly that image after the tag moved.
+- Added `rig agent export <ref> -o file.rig` and `rig agent import file.rig`: an agent image as one OCI image-layout file with its whole closure and card. Import unpacks only the store paths the store lacks, checks each against its NAR hash, and records the image, so `rig run ./file.rig` runs it offline on the local runtime.
+- Added `rig agent export --runnable`, which adds an image `docker load` / `podman load` can run: the closure grouped under Docker's layer cap, a root filesystem, a writable home, and the agent's work service as entrypoint.
 - Added `--pull missing|always|never` to `rig run` and `rig session create` (`pull` on `POST /v1/sessions`). Without it a digest pin resolves from the local inventory and a tag falls back to it when the registry is unreachable, so a pulled image runs offline. Sessions record the `imageDigest` they were created from.
 
 ### Changed
@@ -33,6 +35,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Changed the CI `mbx` settings to allow a 120 s request attempt and a 120 s upload stall budget, so a 62 MB compiler-cache blob uploaded while the runner is compiling is not aborted at 30 s and the rest of the job's uploads skipped as if the cache were down.
 
 ### Fixed
+
+- Fixed image layers changing symlink targets (the tar writer normalized `.././a` to `../a`), so a layer no longer decoded to its store path's NAR; names and targets are now written byte for byte, and NAR hashes are compared in one form whether Nix or Lix printed them.
 
 - Fixed a published card naming an avatar no upload wrote: `rig publish` and the card builder decided the file name separately, the card by whether `assets/avatars/avatar-<name>.png` existed and publish by whether it could be read, so a PNG that exists but cannot be read left the card pointing at `avatar.png` while `avatar.svg` was uploaded. One function now answers both.
 - Fixed `rig card serve` previewing the generated avatar for an agent whose spec sets `avatar`, and listing it in the preview `catalog.json`, where `rig publish` writes the spec URL.

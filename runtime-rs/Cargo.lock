@@ -3576,6 +3576,7 @@ dependencies = [
 name = "rig-nix"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "regex",
  "rnix",
  "rowan",

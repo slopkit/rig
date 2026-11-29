@@ -98,6 +98,18 @@ headless exit codes, `--json` shape); a renderer snapshot test.
 - `--runnable`: a grouped manifest (the nix2container popularity algorithm) plus an OCI
   image config with the harness entrypoint.
 
+- **Done.** Import streams each layer through zstd into a NAR (the encoder's depth-first,
+  per-directory sorted order is NAR order, so nothing is unpacked twice), checks it
+  against the `narHash` annotation, and `nix copy`s from a `file://` staging cache, the
+  same step `rig pull` takes. The encoder now writes names and symlink targets as bytes:
+  the tar crate had normalized `.././a` to `../a`, so a layer did not decode to its NAR.
+  NAR hashes are normalized to SRI, so Nix and Lix annotate alike. `rig run ./x.rig`
+  needs a local runtime until phase 11. Measured: `support` exports in 2.9 s (68 layers,
+  39 MB) and imports into an empty store in 5.3 s; a re-export from the imported copy is
+  byte-identical; `podman run -i deepwriter:latest` from a `--runnable` file answers ACP
+  `initialize`. Docker Engine itself is not yet verified (the dev host's `docker` is
+  podman's shim), and the Nix VM check is still to write.
+
 **Tests:**
 - Export, then import into an empty store, then run.
 - Importing again copies nothing.

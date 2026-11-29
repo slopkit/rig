@@ -265,8 +265,14 @@ The same manifests and blobs are what `rig agent push` sends to an OCI registry.
 - Docker's layer cap (~125) means paths are grouped, using nix2container's popularity
   algorithm and the same deterministic tars. Grouped layers are extra bytes in the file;
   per-path layers that are already alone in a group are shared.
-- The config is a normal OCI image config. The entrypoint is the harness's process from
-  `runtime.json`, `HOME=/home/agent`, and the env from the agent.
+- The config is a normal OCI image config. The entrypoint is the agent's work service
+  from `services.json` (its `./` paths resolved against the home, as the runtime does),
+  else a login shell; `HOME=/home/agent`, `PATH` from `runtime.json`, and the service's
+  env. Two extra layers make the closure a root: `/bin`, `/usr`, … link into the session
+  root, and the home is a writable copy with `copies.json` applied.
+- The archive also carries Docker's legacy `manifest.json` for the runnable image:
+  `podman load` refuses an OCI layout that holds more than one image, and both engines
+  read `manifest.json`.
 - What a runnable image lacks without the rig runtime: sandbox enforcement, secretspec
   resolution (the user passes `-e`), session records, the transcript store, triggers, and
   suspend and resume. `rig agent inspect` says so.

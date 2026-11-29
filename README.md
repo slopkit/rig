@@ -132,6 +132,13 @@ rig run deepwriter -d          # start it and print its address, no turn
 rig session prompt deepwriter "and now the tests"
 rig session list
 
+# An image as one file: carry it to another machine and run it offline.
+rig agent export deepwriter:latest -o deepwriter.rig   # --system a,b; --runnable
+rig run ./deepwriter.rig                               # imports, then runs (local runtime)
+rig agent import deepwriter.rig                        # or just add it to the inventory
+# --runnable also lets a container engine run the harness without rig:
+docker load -i deepwriter.rig && docker run -i deepwriter:latest
+
 # Enter the session root ($HOME=/home/agent, cwd /home/agent/workdir) via bubblewrap:
 # layer packages are on PATH (git, opencode, bash, … for deepwriter).
 rig shell deepwriter

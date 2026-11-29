@@ -266,22 +266,10 @@ fn read_prompt(words: &[String]) -> Result<Option<String>, RigError> {
 }
 
 pub fn run(out: &Output, args: RunArgs) -> i32 {
-    let address = match parse_address(args.address) {
+    let mut address = match parse_address(args.address) {
         Ok(address) => address,
         Err(err) => return fail(out, (err, EXIT_USAGE)),
     };
-    if address.file.is_some() {
-        return fail(
-            out,
-            (
-                RigError::new(format!(
-                    "running an image file ('{}') is not available yet; publish or pull the agent",
-                    args.address
-                )),
-                EXIT_USAGE,
-            ),
-        );
-    }
     if args.new && args.name.is_some() {
         return fail(
             out,
@@ -340,6 +328,12 @@ pub fn run(out: &Output, args: RunArgs) -> i32 {
         Ok(value) => value,
         Err(err) => return fail(out, err),
     };
+    if let Some(file) = address.file.clone() {
+        address = match run_file_address(out, &file, local) {
+            Ok(address) => address,
+            Err(err) => return fail(out, err),
+        };
+    }
     let client = match client_for(endpoint) {
         Ok(client) => client,
         Err(err) => return fail(out, err),
@@ -367,6 +361,43 @@ pub fn run(out: &Output, args: RunArgs) -> i32 {
         Some(prompt) => deliver(out, &client, &session, &prompt),
         None => chat(out, &client, &session),
     }
+}
+
+/// Import an image file into the local inventory and name it by digest, so
+/// the runtime resolves it offline.
+fn run_file_address(out: &Output, file: &Path, local: bool) -> Result<Address, (RigError, i32)> {
+    if !local {
+        return Err((
+            RigError::new(format!(
+                "{} is a local file and this runtime is remote; it cannot read it. Run it on the local runtime, or publish the image",
+                file.display()
+            )),
+            EXIT_USAGE,
+        ));
+    }
+    let file = match file.strip_prefix("~") {
+        Ok(rest) => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(rest),
+        Err(_) => file.to_path_buf(),
+    };
+    if !file.is_file() {
+        return Err((
+            RigError::new(format!("{} does not exist", file.display())),
+            EXIT_USAGE,
+        ));
+    }
+    let imported =
+        crate::cli::commands::image_file::import_file(out, &file).map_err(|e| (e, EXIT_FAILED))?;
+    progress(
+        out,
+        &format!(
+            "{}: {} store paths unpacked, {} already present",
+            imported.address, imported.copied, imported.skipped
+        ),
+    );
+    parse_address(&imported.address).map_err(|err| (err, EXIT_FAILED))
 }
 
 /// Find the session the address names, resume it, or create it.

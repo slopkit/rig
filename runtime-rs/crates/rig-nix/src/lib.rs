@@ -19,6 +19,7 @@ pub mod cache;
 pub mod command;
 pub mod error;
 pub mod eval;
+pub mod hash;
 pub mod narinfo;
 pub mod path_info;
 pub mod prefetch;

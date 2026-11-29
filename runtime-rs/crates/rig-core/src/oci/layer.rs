@@ -41,14 +41,28 @@ pub fn encode_store_path<W: Write>(
     store_path: &str,
     out: W,
 ) -> io::Result<EncodedLayer> {
+    let name = store_path_base(store_path)?.to_string();
+    encode_layer(out, |tree| {
+        tree.store_parents()?;
+        tree.tree(source, format!("nix/store/{name}").as_bytes(), Modes::Store)
+    })
+}
+
+/// Compress the tar `write` produces and write the blob to `out`.
+pub fn encode_layer<W: Write>(
+    out: W,
+    write: impl FnOnce(&mut TreeWriter) -> io::Result<()>,
+) -> io::Result<EncodedLayer> {
     let compressed = HashingWriter::new(out);
     let mut encoder = zstd::stream::Encoder::new(compressed, ZSTD_LEVEL)?;
     encoder.include_checksum(false)?;
     let diff_id = {
-        let hashing = HashingWriter::new(&mut encoder);
-        let mut builder = tar::Builder::new(hashing);
-        append_store_path(&mut builder, source, store_path)?;
-        builder.into_inner()?.finish().1
+        let sink: &mut dyn Write = &mut encoder;
+        let mut tree = TreeWriter {
+            tar: tar::Builder::new(HashingWriter::new(sink)),
+        };
+        write(&mut tree)?;
+        tree.tar.into_inner()?.finish().1
     };
     let compressed = encoder.finish()?;
     let (_, digest, size) = compressed.finish();
@@ -61,69 +75,200 @@ pub fn encode_store_path<W: Write>(
 
 /// Write the uncompressed tar of a store path. Exposed for tests and for
 /// tools that want the `diff_id` without compressing.
-pub fn tar_store_path<W: Write>(source: &Path, store_path: &str, out: W) -> io::Result<String> {
-    let hashing = HashingWriter::new(out);
-    let mut builder = tar::Builder::new(hashing);
-    append_store_path(&mut builder, source, store_path)?;
-    Ok(builder.into_inner()?.finish().1)
+pub fn tar_store_path<W: Write>(source: &Path, store_path: &str, mut out: W) -> io::Result<String> {
+    let name = store_path_base(store_path)?.to_string();
+    let sink: &mut dyn Write = &mut out;
+    let mut tree = TreeWriter {
+        tar: tar::Builder::new(HashingWriter::new(sink)),
+    };
+    tree.store_parents()?;
+    tree.tree(source, format!("nix/store/{name}").as_bytes(), Modes::Store)?;
+    Ok(tree.tar.into_inner()?.finish().1)
 }
 
-fn append_store_path<W: Write>(
-    builder: &mut tar::Builder<W>,
-    source: &Path,
-    store_path: &str,
-) -> io::Result<()> {
-    let name = store_path_base(store_path)?;
-    // The parents are part of every layer, identical in each, so a layer
-    // unpacks on its own.
-    for dir in ["nix/", "nix/store/"] {
-        let mut header = base_header(tar::EntryType::Directory, 0o555);
-        builder.append_data(&mut header, dir, io::empty())?;
-    }
-    append_entry(builder, source, &format!("nix/store/{name}"))
+/// Which permission bits a tree's entries get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modes {
+    /// Read-only, as a NAR keeps them: `0555` directories and executables,
+    /// `0444` files.
+    Store,
+    /// Writable by the owner, for a home a container writes into: `0755`
+    /// and `0644`.
+    Writable,
 }
 
-fn append_entry<W: Write>(
-    builder: &mut tar::Builder<W>,
-    path: &Path,
-    name: &str,
-) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    let kind = meta.file_type();
-    if kind.is_symlink() {
-        let target = fs::read_link(path)?;
-        let mut header = base_header(tar::EntryType::Symlink, 0o777);
-        builder.append_link(&mut header, name, &target)?;
-    } else if kind.is_dir() {
-        let mut header = base_header(tar::EntryType::Directory, 0o555);
-        builder.append_data(&mut header, format!("{name}/"), io::empty())?;
-        let mut children: Vec<_> = fs::read_dir(path)?
-            .map(|entry| entry.map(|e| e.file_name()))
-            .collect::<io::Result<_>>()?;
-        children.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
-        for child in children {
-            let child_name = format!("{name}/{}", child.to_string_lossy());
-            append_entry(builder, &path.join(&child), &child_name)?;
+impl Modes {
+    fn dir(self) -> u32 {
+        match self {
+            Modes::Store => 0o555,
+            Modes::Writable => 0o755,
         }
-    } else if kind.is_file() {
-        let mode = if is_executable(&meta) { 0o555 } else { 0o444 };
-        let mut header = base_header(tar::EntryType::Regular, mode);
-        header.set_size(meta.len());
-        let file = fs::File::open(path)?;
-        builder.append_data(&mut header, name, file)?;
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "{} is not a file, directory or symlink; a store path holds nothing else",
-                path.display()
-            ),
-        ));
     }
-    Ok(())
+
+    fn file(self, executable: bool) -> u32 {
+        match (self, executable) {
+            (Modes::Store, true) => 0o555,
+            (Modes::Store, false) => 0o444,
+            (Modes::Writable, true) => 0o755,
+            (Modes::Writable, false) => 0o644,
+        }
+    }
 }
 
-fn base_header(kind: tar::EntryType, mode: u32) -> tar::Header {
+/// Picks a different source for an entry of [`TreeWriter::tree_with`], by
+/// its name relative to the top.
+pub type Replace<'r> = dyn FnMut(&[u8], &Path) -> io::Result<Option<std::path::PathBuf>> + 'r;
+
+/// Deterministic tar entries. Names and link targets are written as bytes,
+/// never through `Path`: the tar crate's path helpers normalize (`.././a`
+/// becomes `../a`), which would change the NAR a layer decodes to.
+pub struct TreeWriter<'a> {
+    tar: tar::Builder<HashingWriter<&'a mut dyn Write>>,
+}
+
+impl TreeWriter<'_> {
+    /// `nix/` and `nix/store/`: part of every store layer, identical in each,
+    /// so a layer unpacks on its own.
+    pub fn store_parents(&mut self) -> io::Result<()> {
+        self.dir(b"nix", 0o555)?;
+        self.dir(b"nix/store", 0o555)
+    }
+
+    pub fn dir(&mut self, name: &[u8], mode: u32) -> io::Result<()> {
+        let header = base_header(tar::EntryType::Directory, mode);
+        let mut dir_name = name.to_vec();
+        dir_name.push(b'/');
+        append_named(&mut self.tar, header, &dir_name, io::empty())
+    }
+
+    pub fn symlink(&mut self, name: &[u8], target: &[u8]) -> io::Result<()> {
+        let mut header = base_header(tar::EntryType::Symlink, 0o777);
+        if target.len() > 100 {
+            append_long(&mut self.tar, tar::EntryType::GNULongLink, target)?;
+            header.set_link_name_literal(&target[..100])?;
+        } else {
+            header.set_link_name_literal(target)?;
+        }
+        append_named(&mut self.tar, header, name, io::empty())
+    }
+
+    pub fn file(&mut self, name: &[u8], mode: u32, bytes: &[u8]) -> io::Result<()> {
+        let mut header = base_header(tar::EntryType::Regular, mode);
+        header.set_size(bytes.len() as u64);
+        append_named(&mut self.tar, header, name, bytes)
+    }
+
+    /// `path` and everything under it, as `name`, children sorted by bytes.
+    pub fn tree(&mut self, path: &Path, name: &[u8], modes: Modes) -> io::Result<()> {
+        self.tree_with(path, name, modes, &mut |_, _| Ok(None))
+    }
+
+    /// Like [`TreeWriter::tree`], but `replace` may substitute a different
+    /// source for any entry below the top (by its name relative to `name`).
+    pub fn tree_with(
+        &mut self,
+        path: &Path,
+        name: &[u8],
+        modes: Modes,
+        replace: &mut Replace,
+    ) -> io::Result<()> {
+        self.entry(path, name, name.len(), modes, replace)
+    }
+
+    fn entry(
+        &mut self,
+        path: &Path,
+        name: &[u8],
+        top: usize,
+        modes: Modes,
+        replace: &mut Replace,
+    ) -> io::Result<()> {
+        let substitute = if name.len() > top {
+            replace(&name[top + 1..], path)?
+        } else {
+            None
+        };
+        let path = substitute.as_deref().unwrap_or(path);
+        let meta = fs::symlink_metadata(path)?;
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            let target = fs::read_link(path)?;
+            self.symlink(name, target.as_os_str().as_encoded_bytes())
+        } else if kind.is_dir() {
+            self.dir(name, modes.dir())?;
+            let mut children: Vec<_> = fs::read_dir(path)?
+                .map(|entry| entry.map(|e| e.file_name()))
+                .collect::<io::Result<_>>()?;
+            children.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
+            for child in children {
+                let mut child_name = name.to_vec();
+                child_name.push(b'/');
+                child_name.extend_from_slice(child.as_encoded_bytes());
+                let child_path = path.join(&child);
+                if substitute.is_some() {
+                    // A substitute is copied as it is; nothing under it is replaced.
+                    self.entry(&child_path, &child_name, usize::MAX, modes, &mut |_, _| {
+                        Ok(None)
+                    })?;
+                } else {
+                    self.entry(&child_path, &child_name, top, modes, replace)?;
+                }
+            }
+            Ok(())
+        } else if kind.is_file() {
+            let mut header = base_header(tar::EntryType::Regular, modes.file(is_executable(&meta)));
+            header.set_size(meta.len());
+            let file = fs::File::open(path)?;
+            append_named(&mut self.tar, header, name, file)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is not a file, directory or symlink; a store path holds nothing else",
+                    path.display()
+                ),
+            ))
+        }
+    }
+}
+
+/// Append an entry whose name is raw bytes, with a GNU long-name record
+/// first when it does not fit the header.
+fn append_named<W: Write, R: Read>(
+    builder: &mut tar::Builder<W>,
+    mut header: tar::Header,
+    name: &[u8],
+    data: R,
+) -> io::Result<()> {
+    if name.len() > 100 {
+        append_long(builder, tar::EntryType::GNULongName, name)?;
+        header.as_old_mut().name.copy_from_slice(&name[..100]);
+    } else {
+        let field = &mut header.as_old_mut().name;
+        field.fill(0);
+        field[..name.len()].copy_from_slice(name);
+    }
+    header.set_cksum();
+    builder.append(&header, data)
+}
+
+/// A `././@LongLink` record carrying `value` (NUL-terminated) for the next
+/// entry's name or link target.
+fn append_long<W: Write>(
+    builder: &mut tar::Builder<W>,
+    kind: tar::EntryType,
+    value: &[u8],
+) -> io::Result<()> {
+    let mut header = base_header(kind, 0o644);
+    let field = &mut header.as_old_mut().name;
+    field.fill(0);
+    field[..13].copy_from_slice(b"././@LongLink");
+    header.set_size(value.len() as u64 + 1);
+    header.set_cksum();
+    builder.append(&header, value.chain(&[0u8][..]))
+}
+
+pub(crate) fn base_header(kind: tar::EntryType, mode: u32) -> tar::Header {
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(kind);
     header.set_mode(mode);
@@ -194,14 +339,14 @@ pub fn sha256_reader<R: Read>(mut reader: R) -> io::Result<(String, u64)> {
 }
 
 /// A writer that hashes and counts what passes through it.
-struct HashingWriter<W: Write> {
+pub(crate) struct HashingWriter<W: Write> {
     inner: W,
     hasher: Sha256,
     size: u64,
 }
 
 impl<W: Write> HashingWriter<W> {
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         Self {
             inner,
             hasher: Sha256::new(),
@@ -209,7 +354,7 @@ impl<W: Write> HashingWriter<W> {
         }
     }
 
-    fn finish(self) -> (W, String, u64) {
+    pub(crate) fn finish(self) -> (W, String, u64) {
         let digest = format!("sha256:{}", hex::encode(self.hasher.finalize()));
         (self.inner, digest, self.size)
     }
@@ -289,7 +434,7 @@ mod tests {
     }
 
     const PINNED_DIFF_ID: &str =
-        "sha256:7d05893206e798ca05f7bbdc9cb668ae74a5eb78bb00eaf49f0215a6b1e6e34c";
+        "sha256:6fb7409e93d149216ec0e1a10f60d493e123ee275ebc533a43b22eced7115ba6";
 
     #[test]
     fn entries_are_sorted_normalised_and_rooted_at_nix_store() {

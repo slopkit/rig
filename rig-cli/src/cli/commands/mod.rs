@@ -5,6 +5,7 @@ pub mod build;
 pub mod card;
 pub mod catalog;
 pub mod config;
+pub mod image_file;
 pub mod inspect;
 pub mod new;
 pub mod nuke;

@@ -16,7 +16,8 @@ use crate::Error;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathInfo {
     pub path: String,
-    /// As nix prints it: SRI (`sha256-…=`) or `sha256:<nix32>`.
+    /// SRI (`sha256-…=`), whichever form nix printed, so the same path
+    /// annotates the same way under Nix and Lix.
     pub nar_hash: String,
     pub nar_size: u64,
     /// Full store paths, the path itself included when it refers to itself.
@@ -59,8 +60,8 @@ pub fn parse(stdout: &[u8]) -> Result<Vec<PathInfo>, Error> {
         let nar_hash = item
             .get("narHash")
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::new(format!("nix path-info gave {path} no narHash")))?
-            .to_string();
+            .ok_or_else(|| Error::new(format!("nix path-info gave {path} no narHash")))?;
+        let nar_hash = crate::hash::normalize_sri(nar_hash)?;
         let nar_size = item
             .get("narSize")
             .and_then(Value::as_u64)
@@ -112,8 +113,8 @@ mod tests {
 
     #[test]
     fn the_list_shape_parses() {
-        let out = br#"[{"path":"/nix/store/b-bash","narHash":"sha256-x=","narSize":10,"references":["/nix/store/g-glibc","/nix/store/b-bash"]},
-                       {"path":"/nix/store/g-glibc","narHash":"sha256-y=","narSize":5,"references":[]}]"#;
+        let out = br#"[{"path":"/nix/store/b-bash","narHash":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","narSize":10,"references":["/nix/store/g-glibc","/nix/store/b-bash"]},
+                       {"path":"/nix/store/g-glibc","narHash":"sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73","narSize":5,"references":[]}]"#;
         let infos = parse(out).unwrap();
         assert_eq!(infos[0].path, "/nix/store/b-bash");
         assert_eq!(
@@ -121,12 +122,16 @@ mod tests {
             ["/nix/store/b-bash", "/nix/store/g-glibc"]
         );
         assert_eq!(infos[1].nar_size, 5);
+        assert_eq!(
+            infos[1].nar_hash, infos[0].nar_hash,
+            "a nix32 hash reads as the same SRI"
+        );
     }
 
     #[test]
     fn the_map_shape_parses_and_sorts() {
-        let out = br#"{"/nix/store/z-z":{"narHash":"sha256-z=","narSize":1,"references":["a-a"]},
-                       "/nix/store/a-a":{"narHash":"sha256-a=","narSize":2,"references":[]}}"#;
+        let out = br#"{"/nix/store/z-z":{"narHash":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","narSize":1,"references":["a-a"]},
+                       "/nix/store/a-a":{"narHash":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","narSize":2,"references":[]}}"#;
         let infos = parse(out).unwrap();
         assert_eq!(infos[0].path, "/nix/store/a-a");
         assert_eq!(infos[1].references, ["/nix/store/a-a"]);

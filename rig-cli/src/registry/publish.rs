@@ -1015,18 +1015,8 @@ pub fn image_digest(
         materialize_store_path: materialize_store_path.map(str::to_string),
     };
     log(&format!("{name}: encoding image layers"));
-    let closure = rig_nix::path_info::closure(&config.roots(), None)
-        .map_err(|e| RigError::new(e.message))?
-        .into_iter()
-        .map(|info| rig_core::oci::manifest::StorePathInfo {
-            store_path: info.path,
-            nar_hash: info.nar_hash,
-            nar_size: info.nar_size,
-            references: info.references,
-        })
-        .collect::<Vec<_>>();
     let blobs = rig_core::oci::image::BlobStore::in_cache(&rig_nix::command::cache_dir());
-    let manifest = rig_core::oci::image::build_image(&blobs, &config, &closure, None)?;
+    let manifest = rig_core::oci::image::image_from_store(&blobs, &config, None, None)?;
     Ok(rig_core::oci::image::manifest_digest(&manifest))
 }
 

@@ -349,3 +349,38 @@ fn detach_prints_the_session_without_a_turn() {
     assert!(run.stdout.contains("deepwriter  idle"), "{}", run.stdout);
     assert!(stub.lock().unwrap().prompts.is_empty());
 }
+
+#[test]
+fn an_image_file_needs_a_local_runtime_and_must_exist() {
+    let dir = common::temp_dir("run-file");
+    let file = dir.join("agent.rig");
+    std::fs::write(&file, b"not an archive").unwrap();
+    let remote = rig(
+        &dir,
+        "https://203.0.113.7:9",
+        &["run", file.to_str().unwrap(), "hi"],
+    );
+    assert_eq!(remote.code, 2, "stderr: {}", remote.stderr);
+    assert!(
+        remote.stderr.contains("is a local file"),
+        "{}",
+        remote.stderr
+    );
+
+    let stub = Shared::default();
+    let (url, _rt) = start(stub.clone());
+    let missing = rig(&dir, &url, &["run", "./missing.rig", "hi"]);
+    assert_eq!(missing.code, 2, "stderr: {}", missing.stderr);
+    assert!(
+        missing.stderr.contains("does not exist"),
+        "{}",
+        missing.stderr
+    );
+
+    let corrupt = rig(&dir, &url, &["run", file.to_str().unwrap(), "hi"]);
+    assert_eq!(corrupt.code, 1, "stderr: {}", corrupt.stderr);
+    assert!(
+        stub.lock().unwrap().creates.is_empty(),
+        "nothing is created from a bad file"
+    );
+}

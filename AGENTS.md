@@ -118,6 +118,23 @@ reads it; a pin naming another system's digest is refused with the host's. A pub
 without `digest` counts as changed and is republished. rigdb's `image_digests` table keeps
 every digest a tag has pointed to, with the card it came with, so a pin still finds its
 store paths after the tag moved; a session record carries `imageDigest`.
+**Image files.** `rig agent export <ref> -o x.rig [--system a,b] [--runnable]` writes an OCI
+image-layout tar (`rig_core::oci::archive`): `index.json` names the per-system rig index
+(tagged) and the card as an artifact manifest whose `subject` is that index, so the card
+never enters a digest. Small JSON blobs come before layers, so `rig agent import` and
+`rig run ./x.rig` stream: a layer whose path `$RIG_DATA_DIR/store` already has is read past,
+any other is decoded straight into a NAR (`oci::nar`, no unpacking), checked against its
+`narHash` annotation, and `nix copy`'d from a `file://` staging cache with
+`require-sigs false`, the same step a pull takes. Import records the card in rigdb, so the
+local runtime runs the image offline by digest; a remote runner refuses a file until closure
+push lands. The layer encoder writes names and link targets as bytes — the tar crate's `Path`
+helpers normalize `.././a`, which breaks the NAR — and the per-path cache key carries an
+encoding version (`LAYER_ENCODING`) to bump whenever the bytes change. `--runnable` adds a
+`docker load`/`podman load` image (`oci::runnable`): the 97 most depended-on paths keep their
+rig layer, the rest share one, plus a root-links layer and a writable home with
+`copies.json` applied; the entrypoint is the `services.json` work service. Docker's legacy
+`manifest.json` rides along because podman refuses a layout with several images. It runs
+without the runtime's sandbox, secrets, sessions and triggers.
 `--pull missing|always|never` (`rig run`, `rig session create`, the create body's `pull`)
 picks the source: inventory first, registry only, or offline. Without it a digest pin
 resolves locally first, and a tag asks the registry first and falls back to the inventory

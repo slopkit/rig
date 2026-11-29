@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 use crate::core::output::ColorChoice;
@@ -321,6 +323,32 @@ pub enum AgentCmd {
         harness: Option<String>,
         #[arg(long)]
         system: Option<String>,
+    },
+    /// Write an agent image to one file (an OCI image-layout tar).
+    ///
+    /// The file carries the image's whole closure and its card; `rig agent
+    /// import` or `rig run ./file.rig` on another machine runs it offline.
+    Export {
+        /// A pulled image (`deepwriter:v2`, `name#sha256:…`) or a workspace agent.
+        #[arg(value_name = "REF")]
+        reference: String,
+        /// The file to write.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: PathBuf,
+        /// Comma-separated systems to include (default: this host's).
+        #[arg(long, value_name = "SYSTEMS")]
+        system: Option<String>,
+        /// Also include an image `docker load` / `podman load` can run: the
+        /// closure grouped under Docker's layer cap, a root filesystem, and
+        /// the agent's work service as entrypoint. It runs without the rig
+        /// runtime's sandbox, secrets, sessions or triggers.
+        #[arg(long)]
+        runnable: bool,
+    },
+    /// Add an image file to the local store and inventory.
+    Import {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
     },
     /// Delete a pulled agent.
     Remove {

@@ -2,7 +2,7 @@
 //!
 //! Layers live in a content-addressed blob store (`<cache>/oci/blobs/sha256/`).
 //! A store path never changes, so its encoded layer is cached by path
-//! (`<cache>/oci/paths/<hash>-<name>.json`) and encoded once per machine:
+//! (`<cache>/oci/paths/<encoding>/<hash>-<name>.json`) and encoded once per machine:
 //! publish, export and push of images that share glibc all reuse one blob.
 
 use std::collections::BTreeMap;
@@ -15,7 +15,9 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::core::error::RigError;
-use crate::oci::layer::{encode_store_path, sha256_digest, store_path_base, LAYER_MEDIA_TYPE};
+use crate::oci::layer::{
+    encode_store_path, sha256_digest, store_path_base, EncodedLayer, LAYER_MEDIA_TYPE,
+};
 use crate::oci::manifest::{
     canonical_json, store_path_layer, Descriptor, ImageManifest, StorePathInfo,
     AGENT_ARTIFACT_TYPE, ANNOTATION_HOME, ANNOTATION_ROOT, ANNOTATION_TITLE, CONFIG_MEDIA_TYPE,
@@ -59,6 +61,9 @@ impl ImageConfig {
             .collect()
     }
 }
+
+/// Bump when [`crate::oci::layer`] writes different bytes for the same tree.
+const LAYER_ENCODING: &str = "e1";
 
 /// A content-addressed blob directory.
 #[derive(Debug, Clone)]
@@ -107,34 +112,106 @@ impl BlobStore {
         fs::read(self.blob_path(digest))
     }
 
+    /// Keyed by the encoding too: a change to the layer encoder must not
+    /// reuse blobs the old one wrote.
     fn path_entry(&self, base: &str) -> PathBuf {
-        self.root.join("paths").join(format!("{base}.json"))
+        self.root
+            .join("paths")
+            .join(LAYER_ENCODING)
+            .join(format!("{base}.json"))
     }
 
     /// The layer for one store path, encoding it only when no valid cached
     /// blob exists. `source` is where the path's files are on disk.
-    pub fn layer(&self, store_path: &str, source: &Path) -> io::Result<(String, u64)> {
+    pub fn layer(&self, store_path: &str, source: &Path) -> io::Result<EncodedLayer> {
         let base = store_path_base(store_path)?.to_string();
         let entry = self.path_entry(&base);
         if let Ok(text) = fs::read_to_string(&entry) {
             if let Ok(cached) = serde_json::from_str::<CachedLayer>(&text) {
                 let blob = self.blob_path(&cached.digest);
                 if fs::metadata(&blob).map(|m| m.len()).ok() == Some(cached.size) {
-                    return Ok((cached.digest, cached.size));
+                    return Ok(EncodedLayer {
+                        digest: cached.digest,
+                        size: cached.size,
+                        diff_id: cached.diff_id,
+                    });
                 }
             }
         }
+        let encoded = self.put_layer(&base, |out| encode_store_path(source, store_path, out))?;
+        let cached = CachedLayer {
+            digest: encoded.digest.clone(),
+            size: encoded.size,
+            diff_id: encoded.diff_id.clone(),
+        };
+        write_atomic(&entry, |file| {
+            io::Write::write_all(file, &serde_json::to_vec(&cached).expect("json"))
+        })?;
+        Ok(encoded)
+    }
+
+    /// A layer built from immutable inputs that `key` names completely (store
+    /// paths never change), encoded once and then reused.
+    pub fn keyed_layer(
+        &self,
+        label: &str,
+        key: &str,
+        encode: impl FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<EncodedLayer>,
+    ) -> io::Result<EncodedLayer> {
+        let entry = self
+            .root
+            .join("paths")
+            .join(LAYER_ENCODING)
+            .join("keyed")
+            .join(format!(
+                "{}.json",
+                sha256_digest(key.as_bytes()).trim_start_matches("sha256:")
+            ));
+        if let Ok(text) = fs::read_to_string(&entry) {
+            if let Ok(cached) = serde_json::from_str::<CachedLayer>(&text) {
+                if fs::metadata(self.blob_path(&cached.digest))
+                    .map(|m| m.len())
+                    .ok()
+                    == Some(cached.size)
+                {
+                    return Ok(EncodedLayer {
+                        digest: cached.digest,
+                        size: cached.size,
+                        diff_id: cached.diff_id,
+                    });
+                }
+            }
+        }
+        let encoded = self.put_layer(label, encode)?;
+        let cached = CachedLayer {
+            digest: encoded.digest.clone(),
+            size: encoded.size,
+            diff_id: encoded.diff_id.clone(),
+        };
+        write_atomic(&entry, |file| {
+            io::Write::write_all(file, &serde_json::to_vec(&cached).expect("json"))
+        })?;
+        Ok(encoded)
+    }
+
+    /// Encode a layer into a staging file named after `label`, then move it
+    /// under its digest.
+    pub fn put_layer(
+        &self,
+        label: &str,
+        encode: impl FnOnce(&mut io::BufWriter<fs::File>) -> io::Result<EncodedLayer>,
+    ) -> io::Result<EncodedLayer> {
         let staging = self
             .root
             .join("tmp")
-            .join(format!("{base}.{}", std::process::id()));
+            .join(format!("{label}.{}", std::process::id()));
         if let Some(parent) = staging.parent() {
             fs::create_dir_all(parent)?;
         }
         let encoded = {
             let file = fs::File::create(&staging)?;
             let mut writer = io::BufWriter::new(file);
-            let encoded = encode_store_path(source, store_path, &mut writer)?;
+            let encoded = encode(&mut writer)?;
             io::Write::flush(&mut writer)?;
             encoded
         };
@@ -143,15 +220,7 @@ impl BlobStore {
             fs::create_dir_all(parent)?;
         }
         fs::rename(&staging, &blob)?;
-        let cached = CachedLayer {
-            digest: encoded.digest.clone(),
-            size: encoded.size,
-            diff_id: encoded.diff_id,
-        };
-        write_atomic(&entry, |file| {
-            io::Write::write_all(file, &serde_json::to_vec(&cached).expect("json"))
-        })?;
-        Ok((encoded.digest, encoded.size))
+        Ok(encoded)
     }
 }
 
@@ -211,7 +280,7 @@ pub fn build_image(
                 let source = store_path_source(real_root, &info.store_path);
                 let result = blobs
                     .layer(&info.store_path, &source)
-                    .map(|(digest, size)| store_path_layer(&digest, size, info))
+                    .map(|layer| store_path_layer(&layer.digest, layer.size, info))
                     .map_err(|e| RigError::new(format!("cannot encode {}: {e}", info.store_path)));
                 results.lock().expect("layer results").push(result);
             });
@@ -245,6 +314,40 @@ pub fn build_image(
         .put(&manifest.media_type, &manifest.to_bytes())
         .map_err(|e| RigError::new(format!("cannot write the image manifest: {e}")))?;
     Ok(manifest)
+}
+
+/// The image of `config`'s roots as they are in `store` (a `--store` URI,
+/// or the default store), whose files are under `real_root` for a chroot
+/// store.
+pub fn image_from_store(
+    blobs: &BlobStore,
+    config: &ImageConfig,
+    store: Option<&str>,
+    real_root: Option<&Path>,
+) -> Result<ImageManifest, RigError> {
+    build_image(blobs, config, &closure_of(config, store)?, real_root)
+}
+
+/// The closure of `config`'s roots in `store` (or the default store).
+pub fn closure_of(
+    config: &ImageConfig,
+    store: Option<&str>,
+) -> Result<Vec<StorePathInfo>, RigError> {
+    Ok(rig_nix::path_info::closure(&config.roots(), store)
+        .map_err(|e| RigError::new(e.message))?
+        .into_iter()
+        .map(|info| StorePathInfo {
+            store_path: info.path,
+            nar_hash: info.nar_hash,
+            nar_size: info.nar_size,
+            references: info.references,
+        })
+        .collect())
+}
+
+/// `local?root=<dir>`: the store URI of a chroot store.
+pub fn chroot_store_uri(root: &Path) -> String {
+    format!("local?root={}", root.display())
 }
 
 /// `sha256:<hex>` of a manifest, as a card and an image ref spell it.
@@ -327,9 +430,9 @@ mod tests {
         let second = blobs.layer(&infos[0].store_path, &source).unwrap();
         assert_eq!(first, second);
         // A missing blob is re-encoded.
-        fs::remove_file(blobs.blob_path(&first.0)).unwrap();
+        fs::remove_file(blobs.blob_path(&first.digest)).unwrap();
         let third = blobs.layer(&infos[0].store_path, &source).unwrap();
-        assert_ne!(first.0, third.0);
+        assert_ne!(first.digest, third.digest);
     }
 
     #[test]
