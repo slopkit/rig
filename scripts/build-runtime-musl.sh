@@ -4,9 +4,9 @@
 #
 # Mirrors `build-rig-musl.sh`: the host rustc from nixpkgs has no musl std, so
 # this uses a rust-overlay toolchain with the musl targets plus the musl cross
-# linker, and a host `cc` for build scripts / proc-macros. Same pinned stable
-# release and rev-pinned flakes as the other build scripts
-# (scripts/check-rust-toolchain.sh).
+# linker, and a host `cc` for build scripts / proc-macros. The toolchain and the
+# rev-pinned flakes come from scripts/lib/rust-toolchain.sh, the one copy the
+# release scripts read (scripts/check-rust-toolchain.sh checks the pins).
 #
 # Usage: scripts/build-runtime-musl.sh [target] [out]
 set -euo pipefail
@@ -62,20 +62,13 @@ echo "compilation cache: $cargo_build"
 # gate keys the runtime image on those bytes (`scripts/deploy-gate.sh`).
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/src --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$CARGO_TARGET_DIR=/target"
 
-exec nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
-let
-  overlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
-  pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
-  rust = pkgs.rust-bin.stable."1.99.1".default.override {
-    targets = [ "x86_64-unknown-linux-musl" "aarch64-unknown-linux-musl" ];
-  };
-in [
-  rust
-  pkgs.stdenv.cc
-  pkgs.pkgsCross.musl64.stdenv.cc
-  pkgs.pkgsCross.aarch64-multiplatform-musl.stdenv.cc
-]
-' -c bash -c "
+# `pkgs.stdenv.cc` is the host cc for build scripts and proc-macros; the two
+# `pkgsCross` entries are the x86_64 and aarch64 musl linkers.
+# shellcheck disable=SC1091
+source "$root/scripts/lib/rust-toolchain.sh"
+rust_shell "x86_64-unknown-linux-musl aarch64-unknown-linux-musl" \
+  "pkgs.stdenv.cc pkgs.pkgsCross.musl64.stdenv.cc pkgs.pkgsCross.aarch64-multiplatform-musl.stdenv.cc" \
+  bash -c "
   set -euo pipefail
   export $cc_env=$cc
   export $linker_env=$cc

@@ -32,8 +32,9 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 script="$root/scripts/$(basename "${BASH_SOURCE[0]}")"
 
 # The flake refs live in the nix expression below, as literals, because
-# scripts/check-rust-toolchain.sh greps them out of every file that runs nix and
-# fails when one of them is bumped out of step with scripts/build-*.sh.
+# scripts/check-rust-toolchain.sh greps them out of the files that pin a nix
+# toolchain and fails when one is bumped out of step with
+# scripts/lib/rust-toolchain.sh.
 
 usage() {
   cat <<'EOF'

@@ -378,10 +378,11 @@ test:
     - if: $CI_COMMIT_BRANCH
       changes: *rig_code_changes
 
-# The one stable release has to hold in eight places (see
-# scripts/check-rust-toolchain.sh), and every remote flake in a build script has
-# to carry a rev. Cheap, no nix, no cargo: it runs before anything compiles so a
-# drift shows up as its own red job.
+# The one stable release has to hold in six places (see
+# scripts/check-rust-toolchain.sh) — the release scripts read
+# scripts/lib/rust-toolchain.sh instead of carrying a pin each — and every
+# remote flake in a build script has to carry a rev. Cheap, no nix, no cargo: it
+# runs before anything compiles so a drift shows up as its own red job.
 rust-toolchain-drift:
   stage: package
   tags:

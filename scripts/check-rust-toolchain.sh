@@ -6,8 +6,10 @@
 # rev.
 #
 # Nix, YAML and TOML cannot read the release out of one shared file, so it is
-# repeated, and this script is the guard. CI runs it as the
-# `rust-toolchain-drift` job, before anything is compiled:
+# repeated there, and this script is the guard. The shell scripts that build a
+# release binary can share one, and do: they read
+# scripts/lib/rust-toolchain.sh, which is one of the places checked here. CI
+# runs this as the `rust-toolchain-drift` job, before anything is compiled:
 #
 #   bash scripts/check-rust-toolchain.sh
 set -euo pipefail
@@ -25,14 +27,14 @@ overlay_ref="github:oxalica/rust-overlay/$overlay_rev"
 nixpkgs_ref="github:NixOS/nixpkgs/$nixpkgs_rev"
 
 # Every place that names the compiler. A half-pinned tree, one release moved and
-# the rest left behind, is exactly what this list exists to catch.
+# the rest left behind, is exactly what this list exists to catch. The release
+# scripts are not on it: they carry no pin of their own, they source
+# scripts/lib/rust-toolchain.sh, so its single entry covers all three.
 places=(
   rust-toolchain.toml
   rig-cli/rust-toolchain.toml
   .gitlab-ci.yml
-  scripts/build-rig-musl.sh
-  scripts/build-runtime-musl.sh
-  scripts/build-rig-darwin.sh
+  scripts/lib/rust-toolchain.sh
   devenv.nix
   layers/rust/default.nix
 )
@@ -42,9 +44,7 @@ places=(
 # under a build; a stale rev elsewhere leaves the toolchains disagreeing.
 flake_files=(
   .gitlab-ci.yml
-  scripts/build-rig-musl.sh
-  scripts/build-runtime-musl.sh
-  scripts/build-rig-darwin.sh
+  scripts/lib/rust-toolchain.sh
   scripts/measure-rust-toolchains.sh
 )
 
@@ -130,6 +130,34 @@ for file in "${flake_files[@]}"; do
   done
   if (( ! found_overlay )); then
     printf 'FAIL %s: does not pin rust-overlay to %s\n' "$file" "$overlay_rev" >&2
+    status=1
+  fi
+done
+
+# The release scripts carry no pin of their own: each sources
+# scripts/lib/rust-toolchain.sh and calls rust_shell. A script that stopped
+# doing so and pinned a channel itself would leave a second source of truth with
+# nothing watching it, so check the line instead of listing three more pins.
+release_scripts=(
+  scripts/build-rig-musl.sh
+  scripts/build-runtime-musl.sh
+  scripts/build-rig-darwin.sh
+)
+
+for script in "${release_scripts[@]}"; do
+  if [[ ! -f "$script" ]]; then
+    printf 'FAIL %s: missing; it must source scripts/lib/rust-toolchain.sh\n' "$script" >&2
+    status=1
+    continue
+  fi
+
+  if ! grep -qF 'source "$root/scripts/lib/rust-toolchain.sh"' "$script"; then
+    printf 'FAIL %s: does not source scripts/lib/rust-toolchain.sh\n' "$script" >&2
+    status=1
+  fi
+
+  if grep -nE 'rust-bin|builtins\.getFlake' "$script" >&2; then
+    printf 'FAIL %s: pins its own toolchain; source scripts/lib/rust-toolchain.sh\n' "$script" >&2
     status=1
   fi
 done

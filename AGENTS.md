@@ -199,10 +199,11 @@ still prevents the `rig-cli` test run.
 
 Rust has one compiler: the stable release in the root `rust-toolchain.toml` (`1.99.1`), the same
 one every SlopKit Rust repo pins. `rust-toolchain-drift` (`scripts/check-rust-toolchain.sh`) fails
-when CI, the three release scripts, `devenv.nix`, or `layers/rust` disagree, when one asks for an
-unpinned channel (`nightly`, `stable.latest`), or when a remote flake loses its rev. Bumping the
-release can need a newer rust-overlay rev, bumped in every file at once. A new compiler path goes
-into that script's list. Compiles run through `mbx` (dev shell and CI), so prefer `mbx build`,
+when CI, `scripts/lib/rust-toolchain.sh` (the one copy the three release scripts source),
+`devenv.nix`, or `layers/rust` disagree, when one asks for an unpinned channel (`nightly`,
+`stable.latest`), or when a remote flake loses its rev. Bumping the release can need a newer
+rust-overlay rev, bumped in every file at once. A new compiler path goes into that script's list.
+Compiles run through `mbx` (dev shell and CI), so prefer `mbx build`,
 `mbx clippy`, `mbx test` over bare `cargo`. Why stable over nightly:
 [`docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md`](./docs/superpowers/research/2026-10-09-rust-nightly-toolchain-pin.md).
 

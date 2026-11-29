@@ -3,8 +3,8 @@
 # compiler builds the CLI and the runtime.
 #
 # Nix and YAML cannot read this file, so the same version is repeated in
-# .gitlab-ci.yml, scripts/build-rig-musl.sh, scripts/build-runtime-musl.sh,
-# scripts/build-rig-darwin.sh, devenv.nix and layers/rust/default.nix.
+# .gitlab-ci.yml, scripts/lib/rust-toolchain.sh (which the release scripts
+# source), devenv.nix and layers/rust/default.nix.
 # scripts/check-rust-toolchain.sh fails when those disagree; CI runs it.
 #
 # The other Rust repos in the SlopKit stack (cram, gawk, roast) pin the same
