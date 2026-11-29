@@ -23,6 +23,7 @@ pub mod session_fs;
 pub mod session_git;
 pub mod session_logs;
 pub mod session_names;
+pub mod session_overlay;
 pub mod session_part;
 pub mod session_processes;
 pub mod session_services;

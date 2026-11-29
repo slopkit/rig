@@ -136,50 +136,7 @@ pub fn push_image(
     }
 
     crate::core::async_rt::block_on(async {
-        let gate = Arc::new(tokio::sync::Semaphore::new(PARALLEL));
-        let mut tasks = tokio::task::JoinSet::new();
-        for (digest, source) in sources {
-            let registry = registry.clone();
-            let gate = gate.clone();
-            let from = mounts.blobs.get(&digest).cloned();
-            tasks.spawn(async move {
-                let _permit = gate.acquire_owned().await.expect("semaphore");
-                let from = from.as_deref();
-                let sent = match source {
-                    BlobSource::File(path, size) => {
-                        registry.push_blob_file(&digest, size, &path, from).await
-                    }
-                    BlobSource::Bytes(bytes) => {
-                        registry.push_blob_bytes(&digest, &bytes, from).await
-                    }
-                };
-                sent.map(|sent| (digest, sent))
-            });
-        }
-        let (mut uploaded, mut mounted, mut reused) = (0, 0, 0);
-        let mut failure = None;
-        while let Some(result) = tasks.join_next().await {
-            match result.map_err(|e| RigError::new(format!("an upload task failed: {e}"))) {
-                Ok(Ok((digest, sent))) => {
-                    match sent {
-                        Sent::Uploaded => uploaded += 1,
-                        Sent::Mounted => mounted += 1,
-                        Sent::Present => reused += 1,
-                    }
-                    mounts
-                        .blobs
-                        .insert(digest, registry.repository().to_string());
-                }
-                Ok(Err(err)) | Err(err) => {
-                    failure.get_or_insert(err);
-                }
-            }
-        }
-        // What made it is recorded even when a sibling upload failed.
-        mounts.save();
-        if let Some(err) = failure {
-            return Err(err);
-        }
+        let (uploaded, mounted, reused) = upload_blobs(&registry, &mut mounts, sources).await?;
 
         for (_, manifest) in images.iter().chain(runnable) {
             let descriptor = manifest.descriptor();
@@ -210,6 +167,175 @@ pub fn push_image(
             .await?;
         Ok(Pushed {
             index_digest: index_descriptor.digest,
+            uploaded,
+            mounted,
+            reused,
+        })
+    })
+}
+
+/// Upload `sources` the repository lacks, mounting from a sibling
+/// repository where the index knows one; returns (uploaded, mounted, reused).
+async fn upload_blobs(
+    registry: &Arc<Registry>,
+    mounts: &mut MountIndex,
+    sources: BTreeMap<String, BlobSource>,
+) -> Result<(usize, usize, usize), RigError> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(PARALLEL));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (digest, source) in sources {
+        let registry = registry.clone();
+        let gate = gate.clone();
+        let from = mounts.blobs.get(&digest).cloned();
+        tasks.spawn(async move {
+            let _permit = gate.acquire_owned().await.expect("semaphore");
+            let from = from.as_deref();
+            let sent = match source {
+                BlobSource::File(path, size) => {
+                    registry.push_blob_file(&digest, size, &path, from).await
+                }
+                BlobSource::Bytes(bytes) => registry.push_blob_bytes(&digest, &bytes, from).await,
+            };
+            sent.map(|sent| (digest, sent))
+        });
+    }
+    let (mut uploaded, mut mounted, mut reused) = (0, 0, 0);
+    let mut failure = None;
+    while let Some(result) = tasks.join_next().await {
+        match result.map_err(|e| RigError::new(format!("an upload task failed: {e}"))) {
+            Ok(Ok((digest, sent))) => {
+                match sent {
+                    Sent::Uploaded => uploaded += 1,
+                    Sent::Mounted => mounted += 1,
+                    Sent::Present => reused += 1,
+                }
+                mounts
+                    .blobs
+                    .insert(digest, registry.repository().to_string());
+            }
+            Ok(Err(err)) | Err(err) => {
+                failure.get_or_insert(err);
+            }
+        }
+    }
+    // What made it is recorded even when a sibling upload failed.
+    mounts.save();
+    match failure {
+        Some(err) => Err(err),
+        None => Ok((uploaded, mounted, reused)),
+    }
+}
+
+/// Push the one manifest an OCI layout file names (an overlay) to
+/// `target`'s tag: its blobs are extracted into `staging`, sent unless the
+/// repository has them, and the manifest goes up at the tag.
+pub fn push_layout_file(
+    file: &Path,
+    target: &OciRef,
+    cache: &BlobStore,
+    staging: &Path,
+) -> Result<Pushed, RigError> {
+    if target.digest.is_some() {
+        return Err(RigError::new(
+            "push to a tag, not a digest: the digest is what the push produces",
+        ));
+    }
+    fs::create_dir_all(staging)
+        .map_err(|e| RigError::new(format!("cannot create {}: {e}", staging.display())))?;
+    let result = push_layout_into(file, target, cache, staging);
+    let _ = fs::remove_dir_all(staging);
+    result
+}
+
+fn push_layout_into(
+    file: &Path,
+    target: &OciRef,
+    cache: &BlobStore,
+    staging: &Path,
+) -> Result<Pushed, RigError> {
+    let input = fs::File::open(file)
+        .map_err(|e| RigError::new(format!("cannot open {}: {e}", file.display())))?;
+    let mut archive = tar::Archive::new(std::io::BufReader::new(input));
+    let mut index: Option<ImageIndex> = None;
+    let mut blobs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for entry in archive
+        .entries()
+        .map_err(|e| RigError::new(format!("{} is not a tar archive: {e}", file.display())))?
+    {
+        let mut entry = entry.map_err(|e| RigError::new(format!("unreadable archive: {e}")))?;
+        let name = entry
+            .path()
+            .map_err(|e| RigError::new(format!("unreadable archive: {e}")))?
+            .to_string_lossy()
+            .into_owned();
+        if name == "index.json" {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut bytes)
+                .map_err(|e| RigError::new(format!("unreadable index.json: {e}")))?;
+            index = Some(parse(&bytes, "index.json")?);
+        } else if let Some(hex) = name.strip_prefix("blobs/sha256/") {
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(RigError::new(format!("unexpected archive entry {name}")));
+            }
+            let path = staging.join(hex);
+            let mut out = fs::File::create(&path)
+                .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| RigError::new(format!("cannot extract {name}: {e}")))?;
+            let (digest, _) = crate::oci::layer::sha256_reader(
+                fs::File::open(&path).map_err(|e| RigError::new(e.to_string()))?,
+            )
+            .map_err(|e| RigError::new(e.to_string()))?;
+            if digest != format!("sha256:{hex}") {
+                return Err(RigError::new(format!("{name} does not match its digest")));
+            }
+            blobs.insert(digest, path);
+        }
+    }
+    let index =
+        index.ok_or_else(|| RigError::new(format!("{} has no index.json", file.display())))?;
+    let [top] = index.manifests.as_slice() else {
+        return Err(RigError::new(format!(
+            "{} names {} manifests; push takes a file with one",
+            file.display(),
+            index.manifests.len()
+        )));
+    };
+    let manifest_path = blobs
+        .get(&top.digest)
+        .ok_or_else(|| RigError::new(format!("{} lacks its manifest blob", file.display())))?;
+    let manifest_bytes =
+        fs::read(manifest_path).map_err(|e| RigError::new(format!("unreadable manifest: {e}")))?;
+    let manifest: ImageManifest = parse(&manifest_bytes, "the manifest")?;
+    let mut sources = BTreeMap::new();
+    for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+        let path = blobs.get(&descriptor.digest).ok_or_else(|| {
+            RigError::new(format!(
+                "{} lacks blob {}",
+                file.display(),
+                descriptor.digest
+            ))
+        })?;
+        sources.insert(
+            descriptor.digest.clone(),
+            BlobSource::File(path.clone(), descriptor.size),
+        );
+    }
+    let mut mounts = MountIndex::load(cache, &target.registry);
+    let registry = Arc::new(
+        Registry::new(target, true)?.with_mount_sources(mounts.sources(&target.repository)),
+    );
+    crate::core::async_rt::block_on(async {
+        let (uploaded, mounted, reused) = upload_blobs(&registry, &mut mounts, sources).await?;
+        registry
+            .put_manifest(
+                target.tag_or_latest(),
+                &manifest.media_type,
+                &manifest_bytes,
+            )
+            .await?;
+        Ok(Pushed {
+            index_digest: top.digest.clone(),
             uploaded,
             mounted,
             reused,

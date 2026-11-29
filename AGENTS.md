@@ -148,6 +148,22 @@ an extra round trip. Pull fetches only the layers whose store paths the store la
 in parallel, and installs through the same staging cache as an archive import. `localhost`,
 loopback and `RIG_INSECURE_REGISTRIES` hosts speak plain HTTP; credentials come from
 `RIG_REGISTRY_USERNAME`/`RIG_REGISTRY_PASSWORD`, then docker/podman `auths`.
+**Session overlays.** `rig session export <s> -o x.rig` / `rig session push <s> oci://…`. The
+runtime cuts the overlay (`POST /v1/sessions/{id}/export`, administrative token only: it carries
+the create-time `env`) as queued work in the session's turn FIFO (`enqueue_session_work`), so the
+snapshot lands between turns, and `--now` skips the queue. The hold covers only a reflink snapshot
+of the home, the workdir and the `/nix` upper (`session_overlay.rs`); parts are built from the copy
+afterwards. Parts: `overlay.json` (record, deleted home paths, the upper's store paths with their
+info from the session's store DB), `secrets.json`, `home.tar.zst` (only what differs from the base
+home: materialize output plus `copies.json` sources, recorded on `SessionFs.materializePath`),
+`transcript.ndjson.zst`, `logs.ndjson.zst`, `workdir.tar.zst` (a git checkout carries `.git` and
+what git does not ignore; anything else whole), and one `store/<base>.tar.zst` image-style layer
+per added store path. The runtime never holds the user's keys: it streams the plain parts, and the
+CLI age-encrypts each as it arrives (`rig_core::oci::overlay::seal`). Only the manifest is
+plaintext — part names and sizes, `org.slopkit.rig.base` (the base digest), recipient
+fingerprints, store-path annotations — never the session name or agent. Recipients are the
+user's `~/.ssh/*.pub` plus `--to`; identities are `RIG_AGE_IDENTITY` files, then
+`~/.ssh/id_ed25519` and `id_rsa` (a passphrase prompt only for the matching key).
 `--pull missing|always|never` (`rig run`, `rig session create`, the create body's `pull`)
 picks the source: inventory first, registry only, or offline. Without it a digest pin
 resolves locally first, and a tag asks the registry first and falls back to the inventory

@@ -163,6 +163,25 @@ Pushing a second agent that shares glibc uploads no shared blob.
 - Create-time `env` at rest moves to a file encrypted with the runner's key (it was
   plaintext `record_json`).
 
+- **Done (export, push).** `rig session export <s> -o x.rig [--to …] [--now]` and
+  `rig session push <s> oci://…`. The runtime cuts the overlay (`POST
+  /v1/sessions/{id}/export`, administrative token): the snapshot is queued work in the
+  session's turn FIFO, so it runs after the running turn and before any later one, and
+  `--now` skips the queue. The plain parts stream (`rig_core::oci::overlay`) crosses only
+  the authenticated channel; the CLI encrypts each part with age as it arrives, so
+  plaintext never reaches its disk. The manifest carries part names and sizes, the base
+  digest, recipient fingerprints and store paths, and nothing else in clear (no session
+  name, no ref name). Measured: an idle `support` session whose workdir is this checkout
+  exports in 1.9 s to 8.7 MB.
+- **Deviation:** a workdir that is a git checkout carries `.git` and every file git does
+  not ignore, not the whole tree. The first export of a host-bound checkout tried to copy
+  46 GB of `target/`; build output and dependency trees are the importer's to rebuild. A
+  non-git workdir still travels whole.
+- **Not yet:** `--with-base`, `--exclude`, the list of secret-looking workdir files, the
+  base `subject` descriptor (the manifest names the base by digest in
+  `org.slopkit.rig.base`; a referrers-ready `subject` needs the base manifest's size),
+  `--to @runner` and create-time `env` encrypted at rest (both need runner keys, phase 9).
+
 **Tests:**
 - An export of an idle session holds only blobs that differ from the base.
 - Export waits for a running turn to finish.

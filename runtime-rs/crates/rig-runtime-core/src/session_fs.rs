@@ -62,6 +62,10 @@ pub struct SessionFs {
     /// `/nix/store/…/bin` holding the runtime-provided `nix`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nix_bin: Option<String>,
+    /// Host path of the materialized home the session started from: the base
+    /// an overlay export diffs `$HOME` against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialize_path: Option<String>,
 }
 
 /// Older `meta.json` files carry no guest path; the default layout is still the
@@ -630,6 +634,7 @@ pub fn prepare_session_fs_deferred(
         nix_work: nix_work_s,
         nix_state: nix_state_s,
         nix_bin: ensure_store_nix(&input.root_store_path),
+        materialize_path: Some(input.materialize_store_path.clone()),
     };
 
     let meta = serde_json::json!({

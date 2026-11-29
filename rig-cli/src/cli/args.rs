@@ -442,6 +442,42 @@ pub enum SessionCmd {
         #[arg(long)]
         runtime: Option<String>,
     },
+    /// Write a session to an encrypted overlay file: its conversation, home,
+    /// workdir, transcript, secrets and added store paths, on top of its base
+    /// image, which the file names by digest but does not contain.
+    ///
+    /// Waits for the running turn to finish. `rig run <file>` continues it.
+    Export {
+        target: String,
+        /// The file to write.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: std::path::PathBuf,
+        /// Also encrypt to: `ssh-ed25519 …`, `ssh-rsa …`, `age1…`,
+        /// `github:<user>`, `gitlab:<user>`. Your own `~/.ssh/*.pub` keys are
+        /// always included.
+        #[arg(long = "to", value_name = "RECIPIENT")]
+        to: Vec<String>,
+        /// Snapshot now instead of waiting for the running turn; the
+        /// interrupted turn travels as a pending turn.
+        #[arg(long)]
+        now: bool,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Export a session and push the encrypted overlay to an OCI registry
+    /// (`oci://ghcr.io/me/review-42:snap1`).
+    Push {
+        target: String,
+        #[arg(value_name = "OCI_REF")]
+        destination: String,
+        /// Also encrypt to these recipients (see `rig session export`).
+        #[arg(long = "to", value_name = "RECIPIENT")]
+        to: Vec<String>,
+        #[arg(long)]
+        now: bool,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -290,6 +290,48 @@ impl RuntimeClient {
         }
     }
 
+    /// Stream a session's overlay parts (`POST /v1/sessions/{id}/export`)
+    /// into `sink`, which returns false to stop.
+    pub async fn export_overlay(
+        &self,
+        id_or_name: &str,
+        now: bool,
+        mut sink: impl FnMut(Vec<u8>) -> bool,
+    ) -> Result<(), RigError> {
+        let session = self.get(id_or_name).await?;
+        let mut response = self
+            .stream
+            .post(self.url(&format!("/v1/sessions/{}/export", encode(&session.id))))
+            .bearer_auth(&self.endpoint.token)
+            .json(&serde_json::json!({ "now": now }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::NOT_FOUND && text.trim().is_empty() {
+                return Err(RigError::new(
+                    "this runtime cannot export sessions; update it (`rig runtime restart` for a local one)",
+                ));
+            }
+            return Err(RigError::new(format!(
+                "export failed: {status} {}",
+                text.trim()
+            )));
+        }
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| RigError::new(format!("the export stream broke: {e}")))?
+        {
+            if !sink(chunk.to_vec()) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn suspend(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
         self.post_session_action(id_or_name, "suspend").await
     }

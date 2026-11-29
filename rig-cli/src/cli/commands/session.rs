@@ -48,7 +48,7 @@ pub fn format_session_rows(sessions: &[RuntimeSession]) -> String {
 
 /// Resolve a client, auto-starting a local background runtime when the target is
 /// local and `--runtime` was not given.
-fn client(out: &Output, runtime: Option<&str>) -> Result<RuntimeClient, i32> {
+pub(crate) fn client(out: &Output, runtime: Option<&str>) -> Result<RuntimeClient, i32> {
     let paths = Paths::from_env();
     // `--runtime` takes a URL or a name saved by `rig runtime login`, the same way
     // `rig acp --runtime` does.
@@ -59,7 +59,7 @@ fn client(out: &Output, runtime: Option<&str>) -> Result<RuntimeClient, i32> {
             return Err(1);
         }
     };
-    if runtime.is_none() && is_local_url(&endpoint.base_url) {
+    if matches!(runtime, None | Some("local")) && is_local_url(&endpoint.base_url) {
         if let Err(err) = supervisor::background(&paths, None, None) {
             out.error(&err);
             return Err(1);
@@ -104,6 +104,39 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
             action(out, target, runtime.as_deref(), "suspend")
         }
         SessionCmd::Resume { target, runtime } => action(out, target, runtime.as_deref(), "resume"),
+        SessionCmd::Push {
+            target,
+            destination,
+            to,
+            now,
+            runtime,
+        } => crate::cli::commands::overlay::push(
+            out,
+            destination,
+            crate::cli::commands::overlay::ExportArgs {
+                target,
+                output: std::path::Path::new(""),
+                to,
+                now: *now,
+                runtime: runtime.as_deref(),
+            },
+        ),
+        SessionCmd::Export {
+            target,
+            output,
+            to,
+            now,
+            runtime,
+        } => crate::cli::commands::overlay::export(
+            out,
+            crate::cli::commands::overlay::ExportArgs {
+                target,
+                output,
+                to,
+                now: *now,
+                runtime: runtime.as_deref(),
+            },
+        ),
         SessionCmd::Prompt {
             target,
             text,

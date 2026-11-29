@@ -9,6 +9,7 @@ pub mod image_file;
 pub mod inspect;
 pub mod new;
 pub mod nuke;
+pub mod overlay;
 pub mod publish;
 pub mod pull;
 pub mod repo;

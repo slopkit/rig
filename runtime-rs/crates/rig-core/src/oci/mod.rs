@@ -9,5 +9,6 @@ pub mod import;
 pub mod layer;
 pub mod manifest;
 pub mod nar;
+pub mod overlay;
 pub mod registry;
 pub mod runnable;

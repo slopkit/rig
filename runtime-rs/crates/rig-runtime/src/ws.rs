@@ -641,6 +641,7 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         record
     }

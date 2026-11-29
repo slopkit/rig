@@ -89,6 +89,23 @@ pub fn parse_address(raw: &str) -> Result<Address, RigError> {
         return Err(RigError::new("empty address"));
     }
     if is_file_address(trimmed) {
+        // `./review-42.rig@prod`: a file with a runner. Only a `.rig` name
+        // takes one, so a path that merely contains `@` stays a path.
+        if let Some((file, runner)) = trimmed.rsplit_once('@') {
+            if file.ends_with(".rig") && !runner.is_empty() {
+                let (runner, session) = split_runner_session(runner, raw)?;
+                if session.is_some() {
+                    return Err(RigError::new(format!(
+                        "address '{raw}' — a file runs as a new session; drop the /<session>"
+                    )));
+                }
+                return Ok(Address {
+                    file: Some(PathBuf::from(file)),
+                    runner: Some(parse_runner(runner, raw)?),
+                    ..Address::default()
+                });
+            }
+        }
         return Ok(Address {
             file: Some(PathBuf::from(trimmed)),
             ..Address::default()
@@ -429,6 +446,13 @@ mod tests {
             let a = parse_address(raw).unwrap();
             assert_eq!(a.file, Some(PathBuf::from(raw)), "{raw}");
         }
+        // A `.rig` file takes a runner; any other path keeps its `@`.
+        let a = parse_address("./review-42.rig@local").unwrap();
+        assert_eq!(a.file, Some(PathBuf::from("./review-42.rig")));
+        assert_eq!(a.runner, Some(Runner::Alias("local".into())));
+        let a = parse_address("/srv/a@b/x").unwrap();
+        assert_eq!(a.file, Some(PathBuf::from("/srv/a@b/x")));
+        assert!(parse_address("./x.rig@local/s").is_err());
     }
 
     #[test]

@@ -237,6 +237,88 @@ impl SessionStore {
             .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
     }
 
+    /// One session's transcript rows as stored (`at`, raw JSON), for an
+    /// overlay export: nothing is decoded.
+    pub fn each_session_update_row(
+        &self,
+        session_id: &str,
+        mut visit: impl FnMut(&str, &str) -> Result<(), RigError>,
+    ) -> Result<(), RigError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
+            )
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+        let mut rows = stmt
+            .query(params![session_id])
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?
+        {
+            let at: String = row.get(0).map_err(|e| RigError::new(e.to_string()))?;
+            let json: String = row.get(1).map_err(|e| RigError::new(e.to_string()))?;
+            visit(&at, &json)?;
+        }
+        Ok(())
+    }
+
+    /// One session's log rows as stored (`at`, `stream`, raw JSON).
+    pub fn each_session_log_row(
+        &self,
+        session_id: &str,
+        mut visit: impl FnMut(&str, &str, &str) -> Result<(), RigError>,
+    ) -> Result<(), RigError> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare("SELECT at, stream, frame_json FROM session_logs WHERE session_id = ?1 ORDER BY rowid")
+            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
+        let mut rows = stmt
+            .query(params![session_id])
+            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?
+        {
+            let at: String = row.get(0).map_err(|e| RigError::new(e.to_string()))?;
+            let stream: String = row.get(1).map_err(|e| RigError::new(e.to_string()))?;
+            let json: String = row.get(2).map_err(|e| RigError::new(e.to_string()))?;
+            visit(&at, &stream, &json)?;
+        }
+        Ok(())
+    }
+
+    /// Insert an imported session's transcript and log rows in one
+    /// transaction.
+    pub fn import_session_rows(
+        &self,
+        session_id: &str,
+        updates: &[(String, String)],
+        logs: &[(String, String, String)],
+    ) -> Result<(), RigError> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| RigError::new(format!("cannot import the transcript: {e}")))?;
+        for (at, json) in updates {
+            tx.execute(
+                "INSERT INTO session_updates (session_id, at, update_json) VALUES (?1, ?2, ?3)",
+                params![session_id, at, json],
+            )
+            .map_err(|e| RigError::new(format!("cannot import the transcript: {e}")))?;
+        }
+        for (at, stream, json) in logs {
+            tx.execute(
+                "INSERT INTO session_logs (session_id, at, stream, frame_json) VALUES (?1, ?2, ?3, ?4)",
+                params![session_id, at, stream, json],
+            )
+            .map_err(|e| RigError::new(format!("cannot import the logs: {e}")))?;
+        }
+        tx.commit()
+            .map_err(|e| RigError::new(format!("cannot import the transcript: {e}")))
+    }
+
     /// Append one process log frame to the durable store.
     pub fn append_log_frame(
         &self,

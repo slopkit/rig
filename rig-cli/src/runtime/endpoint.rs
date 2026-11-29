@@ -78,6 +78,10 @@ pub fn resolve_flag(paths: &Paths, runtime: Option<&str>) -> Result<RuntimeEndpo
     if let Some(endpoint) = saved(paths, value) {
         return Ok(endpoint);
     }
+    // `--runtime local` is the `@local` runner: the background runtime.
+    if value == "local" {
+        return Ok(local(paths));
+    }
     // A bare word that is not a saved runtime probably means the user mistyped
     // a name, so say which names exist.
     let mut names = saved_names(paths);

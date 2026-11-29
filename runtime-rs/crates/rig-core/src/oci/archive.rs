@@ -213,14 +213,18 @@ pub fn write_archive<W: Write>(
     })
 }
 
-fn blob_name(digest: &str) -> String {
+pub(crate) fn blob_name(digest: &str) -> String {
     format!(
         "blobs/sha256/{}",
         digest.strip_prefix("sha256:").unwrap_or(digest)
     )
 }
 
-fn append_bytes<W: Write>(tar: &mut tar::Builder<W>, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn append_bytes<W: Write>(
+    tar: &mut tar::Builder<W>,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
     let mut header = base_header(tar::EntryType::Regular, 0o444);
     header.set_size(bytes.len() as u64);
     tar.append_data(&mut header, name, bytes)

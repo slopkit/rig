@@ -107,6 +107,14 @@ impl SessionRegistry {
         &self.bridge
     }
 
+    pub(crate) fn store(&self) -> &SessionStore {
+        &self.db
+    }
+
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub fn lifecycle_defaults(&self) -> LifecycleDefaults {
         self.lifecycle_defaults
     }
@@ -1541,6 +1549,7 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         record.lifecycle = Some(SessionLifecycle {
             idle_timeout_ms: 1,
@@ -1733,6 +1742,7 @@ mod tests {
                 nix_work: None,
                 nix_state: None,
                 nix_bin: None,
+                materialize_path: None,
             });
             record.lifecycle = Some(SessionLifecycle {
                 idle_timeout_ms: 60000,

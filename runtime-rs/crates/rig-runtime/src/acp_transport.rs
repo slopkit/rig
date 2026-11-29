@@ -1169,6 +1169,7 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         record
     }
@@ -1647,6 +1648,7 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         let meta = rig_fs_meta(&record).expect("paths");
         let rig = meta.get("rig").expect("rig key");

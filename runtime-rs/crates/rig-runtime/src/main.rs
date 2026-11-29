@@ -308,6 +308,7 @@ fn router(state: AppState) -> Router {
         .route("/sessions/{id}/suspend", post(suspend_session))
         .route("/sessions/{id}/resume", post(resume_session))
         .route("/sessions/{id}/stop", post(stop_session))
+        .route("/sessions/{id}/export", post(export_session))
         .route("/sessions/{id}/attach", get(attach_info))
         .route("/sessions/{id}/shell", get(shell_info))
         .route("/sessions/{id}/acp", post(acp_request))
@@ -989,6 +990,79 @@ async fn stop_session(State(state): State<AppState>, Path(id): Path<String>) -> 
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ExportBody {
+    /// Snapshot without waiting for the running turn.
+    #[serde(default)]
+    now: bool,
+}
+
+/// `POST /v1/sessions/{id}/export` — the session's overlay as a plain parts
+/// stream (`application/x-tar`). Administrative only: it carries the
+/// session's secrets, which the CLI encrypts before anything touches disk.
+async fn export_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let body: ExportBody = if body.is_empty() {
+        ExportBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        }
+    };
+    let export = match state.registry.export_overlay(&id, body.now).await {
+        Ok(export) => export,
+        Err(err) => return bad_request_or_not_found(err),
+    };
+    let file = match tokio::fs::File::open(&export.path).await {
+        Ok(file) => file,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("cannot read the overlay: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    let length = file.metadata().await.map(|m| m.len()).ok();
+    // The export (and its snapshot directory) lives as long as the stream.
+    let stream = futures_util::stream::unfold((file, export), |(mut file, export)| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 256 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)),
+                    (file, export),
+                ))
+            }
+            Err(e) => Some((Err(e), (file, export))),
+        }
+    });
+    let mut response = Response::new(axum::body::Body::from_stream(stream));
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/x-tar"),
+    );
+    if let Some(length) = length {
+        headers.insert(axum::http::header::CONTENT_LENGTH, length.into());
+    }
+    response
+}
+
 /// Request body for minting a session token. Both fields are optional; the
 /// scopes default to the ACP transport scope and the TTL to the recommended
 /// five minutes (clamped to one hour).
@@ -1349,6 +1423,7 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         store.upsert(&record).expect("upsert");
         id
