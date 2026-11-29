@@ -481,6 +481,8 @@ Fetching layers from a **named registry** is required from day one (not deferred
 | [`docs/adr/2026-08-30-flake-architecture-adr.md`](./docs/adr/2026-08-30-flake-architecture-adr.md) | Flake-native layers & agents |
 | [`docs/adr/2026-09-01-root-devenv-dx-only-adr.md`](./docs/adr/2026-09-01-root-devenv-dx-only-adr.md) | Root devenv = monorepo DX only |
 | [`docs/adr/2026-10-31-editor-acp-proxy-adr.md`](./docs/adr/2026-10-31-editor-acp-proxy-adr.md) | Editors drive rig agents over ACP through a stdio proxy |
+| [`docs/adr/2026-11-29-universal-address-oci-images-adr.md`](./docs/adr/2026-11-29-universal-address-oci-images-adr.md) | Universal addresses, OCI images, encrypted session overlays, runners |
+| [`docs/superpowers/specs/2026-11-29-run-export-overlays-design.md`](./docs/superpowers/specs/2026-11-29-run-export-overlays-design.md) | UX audit; `rig run`, OCI export, session overlays, remote runners, dev-env activation (planned) |
 | [`docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md`](./docs/superpowers/specs/2026-09-01-native-skills-harness-modules-design.md) | Native skills + harness modules |
 | [`docs/superpowers/specs/2026-09-12-layer-triggers-design.md`](./docs/superpowers/specs/2026-09-12-layer-triggers-design.md) | Layer webhook triggers + trigger providers |
 | [`docs/superpowers/specs/2026-09-13-trigger-session-identity-design.md`](./docs/superpowers/specs/2026-09-13-trigger-session-identity-design.md) | Trigger `session` Mustache; Slack workspace+channel upsert |

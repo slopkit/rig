@@ -1,0 +1,231 @@
+# Plan: one-command runs, portable images, session overlays, remote runners
+
+**Status:** Planned
+**Date:** 2026-11-29
+**Design:** [Run, export, overlays, runners](../specs/2026-11-29-run-export-overlays-design.md)
+**ADR:** [Universal addresses and OCI images](../../adr/2026-11-29-universal-address-oci-images-adr.md)
+**Release:** 0.5.0, bumped in phase 0. CI's patch bumps continue from there.
+**Execution:** in this repo without the Agency skill: no `.slopkit/` files and no kit MRs.
+
+Each phase is one merge request that can ship on its own and leaves `main` releasable.
+Phases 1–3 deliver the one-command run. Phases 4–6 are images. Phases 7–8 are overlays.
+Phases 9–11 are remote work. Phase 12 is the environment.
+
+## 0. Design, ADR, plan, version
+
+This spec, the ADR, this plan, and roadmap entries. `VERSION`, `package.json` and
+`client/package.json` move to `0.5.0`.
+
+## 1. Fix the drift
+
+- Remove every `rig runtime use` mention (`args.rs:153,175`, `endpoint.rs:85-88`,
+  `AGENTS.md`).
+- Fix `rig new workspace` (`root.rs:40`), the card commands (`card_build.rs:208,212`) and
+  the README, which describes the retired Bun CLI.
+- `--runtime` resolves saved names on every command (`attach`, `shell`, `layer remove`,
+  `agent remove`, `runtime status|gc`) through one `endpoint::resolve_flag`.
+- `attach` auto-starts the local runtime like `shell` does.
+- Move store paths, cache URLs and supervisor details behind `-v`.
+
+**Tests:** an argument-parsing test per command for a saved runtime name; a snapshot test
+of the card's command block.
+
+## 2. Address parser
+
+`rig-core/src/core/address.rs` replaces `image_ref.rs`. It parses the short form and the
+canonical form (spec section 2) into one `Address { runner, registry, kind, name, tag,
+digest, session, file }`, and formats both forms. Tags use `:`; `@tag` is removed. The
+card layout moves to `name/tags/<tag>` and `name/digests/sha256-…` in publish, pull,
+`catalog.json` and the HTML pages, and the default repo is republished.
+
+**Tests:** a table-driven parser test covering every example in the spec table, bracket
+literals, hostname runners, and the canonical round trip. Errors name the part that
+failed to parse.
+
+## 3. `rig run`, `rig logs`, `session prompt`
+
+- `rig run` resolves, then reattaches, resumes or creates (spec section 3).
+- In a TTY it attaches. With a prompt or non-TTY stdin it runs headless and streams.
+  `--json` prints NDJSON. `-d` detaches. Exit codes `0`, `1`, `130`, `2`.
+- A terminal renderer for ACP updates (`rig-cli/src/render/`) is shared by `run`, `logs`
+  and `session prompt`. `rig logs -f` follows `/logs/ws`.
+- The runtime accepts a local catalog agent named by the CLI: the CLI sends the project
+  root, so the runtime no longer builds from its own cwd.
+- The local default workdir is a host bind of cwd at the same path. The new
+  `--workdir kind:arg` flag replaces the `--workdir-*` flags.
+- The runtime API adds `POST /v1/sessions/{id}/prompt`, which streams a turn as NDJSON.
+  ACP over the WebSocket remains for editors.
+
+**Tests:** CLI integration tests against a stub runtime (create, reattach, resume,
+headless exit codes, `--json` shape); a renderer snapshot test.
+
+## 4. Image digests and offline resolution
+
+- Deterministic per-path tar and zstd encoding (`rig-core/src/oci/layer.rs`).
+- The manifest, the config blob (the card) and the per-system index; digest computation.
+- Cards gain `digest` and `digests`. rigdb gains `images.digest`, keeps a history of
+  every digest a tag has pointed to, and gains `sessions.image_digest`, along with the
+  home store path.
+- The runtime resolves images from the inventory by digest, then by tag, before the
+  network. `--pull missing|always|never`.
+
+**Tests:**
+- The same store path tars to the same bytes twice, and across machines (a fixed fixture
+  in CI).
+- A digest is stable across `publish` and `export`.
+- A runtime resolves offline once the image is pulled.
+
+## 5. `rig agent export | import`, and running files
+
+- `export` writes an OCI image-layout tar. `import` skips store paths that are already
+  valid, unpacks the rest, verifies the NAR hash against the annotation, and registers
+  validity with the references.
+- `rig run ./x.rig` imports, then runs.
+- `--runnable`: a grouped manifest (the nix2container popularity algorithm) plus an OCI
+  image config with the harness entrypoint.
+
+**Tests:**
+- Export, then import into an empty store, then run.
+- Importing again copies nothing.
+- A NAR hash mismatch aborts the import.
+- A Nix check: `docker load` or `podman load` of a `--runnable` archive succeeds, and the
+  container starts the harness (a VM check in `nix flake check`).
+
+## 6. OCI registry transport
+
+- `rig agent push|pull <oci-ref>`, built on blob existence checks and chunked upload.
+- Named registries declare `oci` and/or `cache` in `config.toml`. `rig publish` writes
+  every transport the registry declares. Pull prefers OCI.
+
+**Tests:** push and pull against a local `zot` or `distribution` registry in a Nix check.
+Pushing a second agent that shares glibc uploads no shared blob.
+
+## 7. Session overlay export
+
+- Quiesce at turn end. Hold turns, take a reflink snapshot, release. `--now` instead
+  records the in-flight turn as a `pendingTurn`.
+- Diff the home directory against the base home, including the `copies.json`
+  destinations, and record deletions.
+- Blobs: the record, home, transcript, logs, the full workdir, secrets, and the store
+  paths from the `/nix` upper.
+- Encrypt every blob with age (the rage crate). Recipients are the user's SSH keys by
+  default; `--to` adds `ssh-ed25519`, `age1…`, `github:` or `gitlab:` users, or
+  `@runner`.
+- Look up the base: warn when it is unpublished, and offer `--with-base`.
+- `rig session push <oci-ref>` pushes the overlay manifest with `subject`.
+- Create-time `env` at rest moves to a file encrypted with the runner's key (it was
+  plaintext `record_json`).
+
+**Tests:**
+- An export of an idle session holds only blobs that differ from the base.
+- Export waits for a running turn to finish.
+- Nothing in the file is readable without the key.
+- The secrets blob decrypts to the create-time `env`.
+
+## 8. Overlay run, fork and move
+
+- Resolve the base through the chain in spec section 5. A miss produces an actionable
+  error.
+- Fork into a new session: apply the home diff, install store paths into the `/nix`
+  upper, unpack the workdir as `persistent`, import the transcript and logs, restore
+  `guestWorkdir`, supply secrets, then start and resume the conversation with
+  `session/load`.
+- `rig session move <s> @runner`: stream runner to runner (or through the CLI when they
+  cannot reach each other), wait for the new session to reach `idle`, then archive the
+  source.
+
+**Tests:**
+- A Claude Code and an OpenCode session continue the same conversation after export and
+  import into a fresh runtime (a Nix VM check with a stub model provider).
+- Running the same overlay twice gives two independent forks.
+- `move` leaves the source archived and no file on disk.
+
+## 9. Runner identity and the book
+
+- Each runner has an ed25519 identity key. `did:key` is derived from it, and it is served
+  at `/.well-known/rig`. The runner config documents the DNS `_rig` TXT record.
+- Device-code login (`POST /v1/device/authorize`, an approval page in the runtime web UI,
+  token polling), built on the existing token model with no second credential path.
+  `store:write` is added to the scope list.
+- `rig runner add|ls|rm|default|show`. The book moves to `runners.toml`, with tokens in
+  the OS keyring when available. DIDs are pinned trust-on-first-use.
+- Unknown runners: DNS discovery, then a prompt in a TTY, or in CI an error naming the
+  exact command. `RIG_RUNNER_<NAME>` variables are supported.
+- SSH public keys are uploaded at login and bound to the token's scopes.
+- `rig runtime login|switch|list` are removed.
+
+**Tests:**
+- Device-flow integration test.
+- A pinned DID that later changes is refused.
+- A non-TTY unknown runner exits `2` with the `rig runner add` hint.
+
+## 10. SSH transports
+
+- `rig runner dial-stdio` bridges stdio to the local runtime's Unix socket. `rig+ssh://`
+  through the host's sshd uses it.
+- A built-in SSH server (`russh`) in the runtime, with key-to-scope authentication:
+  - the `rig-api` subsystem (an HTTP tunnel);
+  - `<session>@` attaches to the TTY surface;
+  - `<session>+shell@` opens a shell;
+  - sftp and scp are rooted at the workdir, with `uploads/` mapped to `$HOME/uploads`
+    and the `session_files` sensitivity rules applied.
+- Every CLI command works over all three transports through one connector trait.
+
+**Tests:**
+- `rig run`, `logs -f`, `attach` and the closure push over each transport, against a
+  runtime in a Nix VM.
+- sftp refuses `.ssh` and other paths outside the workdir.
+- A key bound without `acp` cannot attach.
+
+## 11. Remote runs: closure push and workdir sync
+
+- `POST /v1/store/missing`, `PUT /v1/store/paths/<hash>` (verified against the NAR hash
+  before the path becomes valid), and `POST /v1/images` to register an image by digest.
+- `rig run <local-agent>@prod` pushes only the paths the runner lacks, with byte progress.
+- Autobahn sync moves out of `rig acp` into a shared `rig-cli/src/sync/` module. `rig run`
+  and `rig attach` start it on remote runs with the cwd at the same guest path, and stop
+  it, after a final flush, on detach.
+
+**Tests:**
+- Pushing a closure the runner already has sends zero bytes.
+- A tampered path is rejected.
+- A file edited on either side syncs in both directions during a run.
+
+## 12. TTY surfaces and the session environment
+
+**TTY surfaces**
+
+- A layer option `tty` (in the `modules/agent` schema), collected into `runtime.json`.
+- Claude Code: its CLI.
+- OpenCode: `opencode attach` against the session's server.
+- Flue: a new `flue-tui` package in `layers/flue`, an ACP terminal chat client.
+- Agents with no `tty` fall back to following the transcript read-only.
+
+**Dev environments**
+
+- Detection: devenv, then flake, then shell.nix and default.nix, then `.envrc`.
+- Evaluation in a separate eval sandbox: a read-only copy of the inputs, no access to
+  sessions or secrets, egress only to the substituters and the lockfile's input hosts.
+- Results cached per lock hash, with the closure exposed read-only in the session.
+- The environment is applied to every process (harness, services, MCP, hooks, shell,
+  exec, TTY, SSH), with the workspace winning over the agent. Agent binaries are invoked
+  by absolute store path, and the runtime-owned variables are reapplied last.
+- `shellHook`, `enterShell` and `.envrc` run before every process start.
+
+**Nix checks**
+
+- `tty` is collected, and later compose entries win.
+- `flue-tui` builds.
+
+**Runtime tests**
+
+- A devenv workdir puts its `cargo` on `PATH` for the harness, `exec` and `shell`.
+- A devshell that shadows `opencode` does not replace the harness binary.
+- The eval sandbox cannot read another session's home.
+- A changed lock hash re-evaluates the environment.
+
+## Docs
+
+`AGENTS.md` is updated in the phase that changes each contract: addresses (2), images
+(4–6), overlays (7–8), runners (9–11), `tty` and the environment (12). The rig website's
+documentation moves with each phase.
