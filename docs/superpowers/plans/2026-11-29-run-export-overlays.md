@@ -292,6 +292,23 @@ Pushing a second agent that shares glibc uploads no shared blob.
 - sftp refuses `.ssh` and other paths outside the workdir.
 - A key bound without `acp` cannot attach.
 
+**Done (phase 10):**
+- `ssh://` runners through one loopback connector (`rig-cli/src/runtime/ssh.rs`), probing the
+  built-in server, then sshd + `rig runner dial-stdio` → the runtime's Unix socket.
+- The built-in server (`RIG_SSH_LISTEN`): host key = runner identity, public-key login bound
+  to durable tokens (`POST /v1/ssh-keys`, uploaded at `rig runner add`), the `rig-api`
+  subsystem carrying the key's scopes.
+- Checked by hand with real OpenSSH against the built-in server and a stand-in ssh for sshd:
+  `session list`, `run -d`, `logs` at 0.3 s each; an unbound key is refused.
+- **Bugs found on the way:** `io::copy` between two descriptors splices and held each
+  request until EOF; a ControlPersist master spawned from a connection kept rig's stderr open
+  for a minute.
+- **Not yet:** `<session>@` attach and `<session>+shell@` on the built-in server (attach and
+  shell already work through the tunnel's WebSockets: `rig attach … --runtime ssh://…`);
+  sftp/scp; pinning the built-in host key from the book's DID (today ssh's own
+  `known_hosts` decides); a Nix VM test per transport (manual for now); post-quantum
+  key exchange (russh pinned to 0.54 by `age`'s `ml-kem`).
+
 ## 11. Remote runs: closure push and workdir sync
 
 - `POST /v1/store/missing`, `PUT /v1/store/paths/<hash>` (verified against the NAR hash

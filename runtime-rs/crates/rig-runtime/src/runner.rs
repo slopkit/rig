@@ -27,7 +27,7 @@ pub(crate) fn well_known_body(state: &AppState) -> rig_core::runner::WellKnown {
         service: SERVICE.into(),
         version: runtime_version().to_string(),
         https: public_url(),
-        ssh: None,
+        ssh: crate::ssh_server::advertised(),
     }
 }
 
@@ -181,6 +181,41 @@ pub(crate) fn settle(
         .map_err(|e| e.message)?;
     state.device.settle(user_code, Some(minted));
     Ok(Some(request))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SshKeyBody {
+    key: String,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+/// `POST /v1/ssh-keys { key, label? }`: let an SSH public key log in to the
+/// built-in SSH server as the presenting durable token, with its scopes.
+pub(crate) async fn add_ssh_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SshKeyBody>,
+) -> Response {
+    let Some(secret) = crate::presented_credential(&headers) else {
+        return crate::reject::unauthorized();
+    };
+    let label = body.label.as_deref().unwrap_or("ssh key");
+    match state.tokens.bind_ssh_key(&secret, &body.key, label) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "only a durable token (a runner login) can hold an SSH key"
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": err.message })),
+        )
+            .into_response(),
+    }
 }
 
 /// `GET /v1/tokens` (administrative): durable tokens, never their secrets.

@@ -537,6 +537,10 @@ pub enum RunnerCmd {
     Default { name: String },
     /// Check a runner: its identity against the pinned one, version, sessions.
     Show { name: String },
+    /// Bridge stdio to this host's runtime socket. `ssh host rig runner
+    /// dial-stdio` is how an SSH runner is reached through the host's sshd.
+    #[command(hide = true)]
+    DialStdio,
 }
 
 #[derive(Debug, Subcommand)]

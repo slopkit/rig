@@ -232,6 +232,7 @@ impl TokenStore {
                 expires_at: record.expires_at,
                 label: label.to_string(),
                 created_at: now_millis(),
+                ssh_keys: Vec::new(),
             },
         );
         self.persist(&durable)?;
@@ -269,6 +270,61 @@ impl TokenStore {
         durable.remove(&matches[0]);
         self.persist(&durable)?;
         Ok(true)
+    }
+
+    /// Bind an SSH public key to the durable token `presented`, so the key logs
+    /// in with that token's scopes. The administrative secret is not durable,
+    /// so presenting it mints a durable administrative entry to hold the key.
+    /// A key bound elsewhere moves here. Returns `false` for any other token.
+    pub fn bind_ssh_key(&self, presented: &str, key: &str, label: &str) -> Result<bool, RigError> {
+        let key = normalize_ssh_key(key)
+            .ok_or_else(|| RigError::new("not an SSH public key line (`ssh-ed25519 AAAA…`)"))?;
+        let id = if constant_time::eq(&self.global, presented) {
+            let minted = self.mint_durable(
+                TokenSpec {
+                    session_id: None,
+                    scopes: vec![scope::ALL.to_string()],
+                    ttl_ms: 0,
+                    one_time: false,
+                },
+                label,
+            )?;
+            durable_id(&minted.token)
+        } else {
+            durable_id(presented)
+        };
+        let mut durable = self.durable.lock().expect("token store");
+        if !durable.contains_key(&id) {
+            return Ok(false);
+        }
+        for entry in durable.values_mut() {
+            entry.ssh_keys.retain(|bound| bound != &key);
+        }
+        durable
+            .get_mut(&id)
+            .expect("checked above")
+            .ssh_keys
+            .push(key);
+        self.persist(&durable)?;
+        Ok(true)
+    }
+
+    /// The token an SSH public key logs in as, if one holds it and is live.
+    pub fn ssh_key_token(&self, key: &str) -> Option<Token> {
+        let key = normalize_ssh_key(key)?;
+        let now = now_millis();
+        self.durable
+            .lock()
+            .expect("token store")
+            .values()
+            .find(|entry| entry.ssh_keys.contains(&key))
+            .map(DurableEntry::token)
+            .filter(|token| !token.is_expired(now))
+    }
+
+    /// Forget one reusable in-memory token (an SSH connection's, when it ends).
+    pub fn revoke(&self, presented: &str) {
+        self.entries.lock().expect("token store").remove(presented);
     }
 
     fn persist(&self, durable: &HashMap<String, DurableEntry>) -> Result<(), RigError> {
@@ -382,6 +438,22 @@ impl TokenStore {
 }
 
 /// A durable token as it is stored: everything but the secret.
+/// `algorithm base64`, without the comment, or `None` for anything else.
+pub fn normalize_ssh_key(line: &str) -> Option<String> {
+    let mut parts = line.split_whitespace();
+    let algorithm = parts.next()?;
+    let blob = parts.next()?;
+    let plausible = algorithm.starts_with("ssh-")
+        || algorithm.starts_with("ecdsa-")
+        || algorithm.starts_with("sk-");
+    (plausible
+        && blob.len() > 16
+        && blob
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)))
+    .then(|| format!("{algorithm} {blob}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DurableEntry {
@@ -391,6 +463,10 @@ pub struct DurableEntry {
     pub expires_at: i64,
     pub label: String,
     pub created_at: i64,
+    /// SSH public keys (`ssh-ed25519 AAAA…`, no comment) that log in to the
+    /// built-in SSH server as this token. Revoking the token revokes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_keys: Vec<String>,
 }
 
 impl DurableEntry {
@@ -784,6 +860,44 @@ mod tests {
         assert!(restarted.validate(&minted.token).is_none());
         let again = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
         assert!(again.validate(&minted.token).is_none());
+    }
+
+    #[test]
+    fn an_ssh_key_logs_in_as_its_token_until_the_token_is_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.json");
+        let store = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
+        let minted = store
+            .mint_durable(
+                TokenSpec {
+                    session_id: None,
+                    scopes: vec![scope::ACP.into()],
+                    ttl_ms: 0,
+                    one_time: false,
+                },
+                "laptop",
+            )
+            .unwrap();
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample me@laptop";
+        assert!(store.bind_ssh_key(&minted.token, key, "laptop").unwrap());
+        assert!(!store.bind_ssh_key("nope", key, "x").unwrap());
+        assert!(store.bind_ssh_key("ssh-rsa", "garbage", "x").is_err());
+        // The comment does not matter, and the binding survives a restart.
+        let restarted = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
+        let token = restarted
+            .ssh_key_token("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample")
+            .unwrap();
+        assert_eq!(token.scopes, vec![scope::ACP.to_string()]);
+        // The administrative secret mints an entry to hold the key, which moves.
+        assert!(restarted.bind_ssh_key("g", key, "admin key").unwrap());
+        assert!(restarted.ssh_key_token(key).unwrap().is_administrative());
+        let (id, _) = restarted
+            .durable_tokens()
+            .into_iter()
+            .find(|(_, entry)| entry.label == "admin key")
+            .unwrap();
+        assert!(restarted.revoke_durable(&id).unwrap());
+        assert!(restarted.ssh_key_token(key).is_none());
     }
 
     #[test]

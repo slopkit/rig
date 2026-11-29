@@ -8,4 +8,5 @@ pub mod endpoint;
 pub mod exec;
 pub mod logs;
 pub mod session;
+pub mod ssh;
 pub mod supervisor;

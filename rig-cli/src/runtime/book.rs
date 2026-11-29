@@ -101,7 +101,11 @@ pub fn load(paths: &Paths) -> RunnerBook {
         runners: file
             .runners
             .into_iter()
-            .filter(|(_, entry)| !entry.url.is_empty() && !entry.token.is_empty())
+            // An SSH runner authenticates in the tunnel and needs no token.
+            .filter(|(_, entry)| {
+                !entry.url.is_empty()
+                    && (!entry.token.is_empty() || crate::runtime::ssh::is_ssh_url(&entry.url))
+            })
             .map(|(name, entry)| SavedRunner {
                 name,
                 url: entry.url,
@@ -180,7 +184,7 @@ pub fn add(
     runner: SavedRunner,
     make_default: bool,
 ) -> Result<SavedRunner, RigError> {
-    if runner.token.trim().is_empty() {
+    if runner.token.trim().is_empty() && !crate::runtime::ssh::is_ssh_url(&runner.url) {
         return Err(RigError::new("a runner needs a non-empty token"));
     }
     let mut book = load(paths);

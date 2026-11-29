@@ -1,7 +1,35 @@
 use crate::core::env::env_first;
 use crate::core::error::RigError;
 use crate::core::paths::Paths;
-pub use crate::core::url::is_local_url;
+
+/// Whether `url` is the local runtime: a loopback URL that is not an SSH
+/// tunnel this process opened to a remote runner.
+pub fn is_local_url(url: &str) -> bool {
+    crate::core::url::is_local_url(url) && !crate::runtime::ssh::is_tunnel(url)
+}
+
+/// An `ssh://` runner URL becomes its loopback tunnel; anything else is
+/// returned as is. A tunnel that cannot open ends the command here, with
+/// ssh's own words: every caller would fail on the next request anyway.
+fn through_tunnel(url: &str) -> String {
+    if !crate::runtime::ssh::is_ssh_url(url) {
+        return url.to_string();
+    }
+    let Some(target) = crate::runtime::ssh::SshTarget::parse(url) else {
+        eprintln!("error: '{url}' is not ssh://[user@]host[:port]");
+        std::process::exit(2);
+    };
+    match crate::runtime::ssh::tunnel(&target) {
+        Ok(base) => base,
+        Err(err) => {
+            eprintln!("error: {}", err.message);
+            if let Some(hint) = &err.hint {
+                eprintln!("hint: {hint}");
+            }
+            std::process::exit(1);
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeEndpoint {
@@ -41,6 +69,7 @@ fn resolution(inputs: &ResolveInputs, default_url: &str) -> RuntimeEndpoint {
             .as_ref()
             .and_then(|(_, _, i)| *i)
             .unwrap_or(false);
+    let base_url = through_tunnel(&base_url);
     let insecure_tls = !insecure_off && (insecure_explicit || is_local_url(&base_url));
     RuntimeEndpoint {
         base_url,
@@ -92,6 +121,17 @@ pub fn resolve_flag(paths: &Paths, runtime: Option<&str>) -> Result<RuntimeEndpo
         return Ok(resolve(paths));
     };
     let value = value.strip_prefix('@').unwrap_or(value);
+    if crate::runtime::ssh::is_ssh_url(value) {
+        // The tunnel injects the credential; a saved runner at the same URL
+        // still lends its token for the built-in server's bearer layer.
+        let token = crate::runtime::book::load(paths)
+            .runners
+            .into_iter()
+            .find(|r| r.url == value)
+            .map(|r| r.token)
+            .unwrap_or_default();
+        return Ok(endpoint_for(value, &token));
+    }
     if value.contains("://") {
         apply_flag(value);
         return Ok(resolve(paths));
@@ -125,7 +165,7 @@ pub fn unknown_runner(paths: &Paths, name: &str) -> RigError {
 }
 
 pub(crate) fn endpoint_for(url: &str, token: &str) -> RuntimeEndpoint {
-    let base_url = url.trim_end_matches('/').to_string();
+    let base_url = through_tunnel(url.trim_end_matches('/'));
     let insecure = matches!(
         env_first(&["RIG_RUNTIME_INSECURE_TLS", "KIT_RUNTIME_INSECURE_TLS"]).as_deref(),
         Some("1") | Some("true")

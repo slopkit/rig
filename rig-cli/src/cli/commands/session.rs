@@ -307,7 +307,7 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
         return 1;
     }
 
-    let login = block_on(client.create_login_ticket()).ok().flatten();
+    let login = login_ticket(&client);
     out.human(&format_session_started(
         &session,
         &client.base_url(),
@@ -317,12 +317,31 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
 }
 
 /// Human `session create` summary (5 lines), matching `formatSessionStarted`.
+/// A one-time page login, unless the page is out of reach (an SSH tunnel).
+pub fn login_ticket(client: &RuntimeClient) -> Option<String> {
+    if crate::runtime::ssh::is_tunnel(&client.base_url()) {
+        return None;
+    }
+    block_on(client.create_login_ticket()).ok().flatten()
+}
+
 pub fn format_session_started(
     session: &RuntimeSession,
     runtime_url: &str,
     login: Option<&str>,
 ) -> String {
     let name = session.label();
+    // A runner reached over SSH sits behind a tunnel that closes with this
+    // command, so a link to it would lead nowhere.
+    if crate::runtime::ssh::is_tunnel(runtime_url) {
+        return [
+            format!("{name}  {}", session.status),
+            format!("agent    {}", session.agent),
+            format!("backend {}", session.backend),
+            format!("id       {}", session.id),
+        ]
+        .join("\n");
+    }
     let origin = url::Url::parse(runtime_url)
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_else(|_| runtime_url.trim_end_matches('/').to_string());

@@ -33,6 +33,7 @@ pub fn dispatch(cmd: &RunnerCmd, out: &Output) -> i32 {
             0
         }),
         RunnerCmd::Show { name } => show(out, name),
+        RunnerCmd::DialStdio => dial_stdio(),
     };
     result.unwrap_or_else(|err| {
         out.error(&err);
@@ -44,11 +45,34 @@ pub fn dispatch(cmd: &RunnerCmd, out: &Output) -> i32 {
     })
 }
 
+/// The far end of `ssh host rig runner dial-stdio`: make sure this host's
+/// runtime is up, then bridge stdio to its socket.
+fn dial_stdio() -> Result<i32, RigError> {
+    let paths = Paths::from_env();
+    let socket = rig_core::runner::runtime_socket_path(paths.data_dir());
+    if !socket.exists() {
+        crate::runtime::supervisor::background(&paths, None, None)?;
+    }
+    #[cfg(unix)]
+    {
+        crate::runtime::ssh::dial_stdio(&socket)?;
+        Ok(0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+        Err(RigError::new("dial-stdio needs a Unix socket"))
+    }
+}
+
 /// `https://` unless the value names a scheme; a bare host is the common case.
 pub fn normalize_url(raw: &str) -> String {
     let raw = raw.trim().trim_end_matches('/');
     if raw.contains("://") {
         raw.to_string()
+    } else if raw.contains('@') {
+        // `me@box`: SSH, like `ssh me@box`.
+        format!("ssh://{raw}")
     } else {
         format!("https://{raw}")
     }
@@ -109,8 +133,12 @@ pub fn add(
             ));
         }
     }
+    let ssh = crate::runtime::ssh::is_ssh_url(&url);
     let token = match token {
         Some(token) => token.to_string(),
+        // The SSH connection is the credential: the host's sshd trusts its own
+        // user, the built-in server the key bound at an HTTPS login.
+        None if ssh => String::new(),
         None => {
             let granted = device_login(out, &anonymous)?;
             if let Some(known) = &known {
@@ -132,6 +160,11 @@ pub fn add(
             err.message
         ))
     })?;
+    if !ssh {
+        if let Some(address) = known.as_ref().and_then(|k| k.ssh.as_deref()) {
+            bind_ssh_key(&authed, &url, address, name);
+        }
+    }
     let saved = book::add(
         &paths,
         SavedRunner {
@@ -347,6 +380,52 @@ fn hex_prefix(bytes: &[u8], n: usize) -> String {
 
 /// A runner the address names but the book lacks. In a terminal, offer to add
 /// it and carry on; elsewhere, say the exact command.
+/// The runner runs the built-in SSH server: let this user's public key log in
+/// as the token just saved. Best effort — HTTPS keeps working without it.
+fn bind_ssh_key(client: &RuntimeClient, url: &str, advertised: &str, name: &str) {
+    let Some((file, key)) = ssh_public_key() else {
+        return;
+    };
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default();
+    let address = match advertised.split_once(':') {
+        Some(("", port)) => format!("{host}:{port}"),
+        _ => advertised.to_string(),
+    };
+    let label = format!("rig runner add {name}");
+    match block_on(client.add_ssh_key(&key, &label)) {
+        Ok(()) => eprintln!(
+            "rig: {} logs in to ssh://{address} (`--runtime ssh://{address}`)",
+            file.display()
+        ),
+        Err(err) => eprintln!(
+            "rig: warning: the runner did not take {}: {}",
+            file.display(),
+            err.message
+        ),
+    }
+}
+
+/// `RIG_SSH_KEY`, else the first of `~/.ssh/id_{ed25519,ecdsa,rsa}.pub`.
+fn ssh_public_key() -> Option<(std::path::PathBuf, String)> {
+    let candidates: Vec<std::path::PathBuf> = match std::env::var_os("RIG_SSH_KEY") {
+        Some(path) => vec![std::path::PathBuf::from(path)],
+        None => {
+            let ssh = std::path::PathBuf::from(std::env::var_os("HOME")?).join(".ssh");
+            ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"]
+                .iter()
+                .map(|name| ssh.join(name))
+                .collect()
+        }
+    };
+    candidates.into_iter().find_map(|path| {
+        let key = std::fs::read_to_string(&path).ok()?.trim().to_string();
+        (!key.is_empty()).then_some((path, key))
+    })
+}
+
 pub fn add_unknown(
     out: &Output,
     name: &str,

@@ -226,10 +226,14 @@ pub(crate) fn endpoint_for(
                 None => crate::cli::commands::runner::add_unknown(out, host, Some(host))?,
             }
         }
-        (Some(Runner::Ssh { host, .. }), None) => {
-            return Err(usage(format!(
-                "SSH runners ('{host}') are not available yet; use an HTTPS runner"
-            )))
+        (Some(Runner::Ssh { user, host, port }), None) => {
+            let url = crate::runtime::ssh::SshTarget {
+                user: user.clone(),
+                host: host.clone(),
+                port: *port,
+            }
+            .url();
+            resolve_flag(paths, Some(&url)).map_err(|e| (e, EXIT_USAGE))?
         }
         (Some(Runner::Did(did)), None) => {
             match crate::runtime::book::load(paths).by_did(did).cloned() {
@@ -384,7 +388,7 @@ pub fn run(out: &Output, args: RunArgs) -> i32 {
     };
 
     if args.detach {
-        let login = block_on(client.create_login_ticket()).ok().flatten();
+        let login = crate::cli::commands::session::login_ticket(&client);
         if out.json {
             out.print_json(&session);
         } else {

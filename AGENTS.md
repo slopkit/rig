@@ -380,6 +380,13 @@ Root devenv must not reintroduce agent profiles — [`2026-09-01-root-devenv-dx-
 - **The book** is `$XDG_CONFIG_HOME/rig/runners.toml` (mode 0600): `default = "…"` and `[runners.<name>] url, did, token`. `runtimes.json` and `rig runtime login|switch|list` are gone: `rig runner add <name> <url|host> [--token T] [--default]` pins the DID from `/.well-known/rig` and runs the device login (or checks `--token`), `ls`, `rm [--keep-token]`, `default`, `show` (exit 1 when the presented DID differs from the pinned one). A pinned DID that changes is refused at `add` (trust on first use, like `known_hosts`). `local` is reserved for the background runtime. The DID is checked at `add`/`show`, never on the hot path, so a run pays no extra round trip.
 - **Resolving `@runner`.** `RIG_RUNNER_<NAME>` (+ `_TOKEN`) first, so CI needs no book, then the book. An unknown name or hostname in a terminal asks for the URL (or to log in to the host) and continues; without a terminal it exits `2` naming `rig runner add <name> <url>`. A word that reads as a tag (`latest`, `v2`) keeps the `name:tag` hint instead. `@did:key:…` resolves through the book. `supervisor::background` probes a localhost URL only when `RIG_RUNTIME_URL` overrides it, so a saved localhost runner never stands in for the background runtime.
 
+### SSH runners
+
+- **One connector.** A runner URL `ssh://[user@]host[:port]` (or `@[me@box]`, `rig runner add box me@box`) becomes a loopback HTTP endpoint (`rig-cli/src/runtime/ssh.rs`): each HTTP connection is one `ssh` process, so every command, WebSocket and upload runs unchanged. The first use starts a `ControlMaster` itself (`-N -f`, every descriptor on `/dev/null`) and each connection uses it with `ControlMaster=no`: a master that persists from a connection keeps the stderr it started with, and any pipeline reading rig's stderr hung on it for the persist minute. Bytes move with `pump`, never `io::copy`: between two descriptors `io::copy` takes Linux's splice path and holds a request in the pipe until the writer closes. `RIG_SSH` replaces the `ssh` binary; `LogLevel=ERROR` keeps per-connection warnings off every command. A page link would point at the closed tunnel, so a session summary over SSH prints none and mints no login ticket.
+- **Two server sides, probed in order.** The built-in server first (`ssh -s host rig-api`), then the host's sshd running `rig runner dial-stdio` (`RIG_REMOTE_RIG` names the far `rig`). `dial-stdio` bridges stdio to the runtime's Unix socket (`runtime_socket_path`: `RIG_RUNTIME_SOCKET`, else `$RIG_DATA_DIR/runtime.sock`, or `$XDG_RUNTIME_DIR/rig-runtime-<hash>.sock` past the 108-byte limit), starting the background runtime when none listens. The socket is 0600 and injects the administrative token: owning the socket is the credential, as owning the host account is over sshd.
+- **The built-in server** (`runtime-rs/crates/rig-runtime/src/ssh_server.rs`, opt-in `RIG_SSH_LISTEN=host:port`, advertised as well-known `ssh`: `RIG_SSH_PUBLIC`, else the listen port on `RIG_PUBLIC_URL`'s host) uses the runner identity as host key, so it is the key the DID names. Only public-key login: a key logs in as the durable token it is bound to (`POST /v1/ssh-keys { key, label? }` with that token; `DurableEntry.sshKeys`), so revoking the token revokes the key, and the administrative secret mints a durable `*` entry to hold one. `rig runner add` uploads `RIG_SSH_KEY` or the first `~/.ssh/id_{ed25519,ecdsa,rsa}.pub` when the runner advertises `ssh`. The `rig-api` channel is the router over hyper with an in-memory token of the key's scopes in every request (cookies stripped), revoked when the connection drops. A shell or exec request is told how to use rig and exits `2`.
+- **Pinned to russh 0.54.** russh ≥ 0.55 needs `ml-kem` 0.3, `age` 0.12 needs 0.2, and both resolve the same `kem` 0.3 slot, so the lock pins `kem = 0.3.0-pre.0`. 0.54 offers no post-quantum key exchange; OpenSSH warns about it (hidden by `LogLevel=ERROR`). Moving up waits on `age`.
+
 ### Harness surfaces: TTY and web
 
 An agent implementation may expose:
@@ -441,8 +448,8 @@ Details in `docs/superpowers/roadmap.md`.
 
 `rig run <address> [prompt…]` is the one command. The address follows the
 [image refs and addresses](#nix-builds--do-not-reimplement-in-typescript) grammar; `@runner`
-picks the runtime (a saved name, `local`, or `@[https://…]`; hostname, SSH and DID runners
-are refused with a pointer until the runner book lands) and conflicts with `--runtime`.
+picks the runtime (a saved name, `local`, a hostname, `@[https://…]`, `@[me@box]` /
+`@[ssh://…]` (see [SSH runners](#ssh-runners)), or a pinned `did:key`) and conflicts with `--runtime`.
 
 - **Reuse, resume, create.** The target session is the address's `/session`, else `--name`,
   else the image's artifact name (`deepwriter`). A live session (`creating`/`running`/`idle`)

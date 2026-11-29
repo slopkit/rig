@@ -29,6 +29,7 @@ mod acp_transport;
 mod prompt_stream;
 mod reject;
 mod runner;
+mod ssh_server;
 mod web;
 mod webhooks;
 mod ws;
@@ -183,6 +184,30 @@ async fn main() {
     });
 
     let shutdown_state = state.clone();
+    #[cfg(unix)]
+    {
+        let socket = rig_core::runner::runtime_socket_path(&config.data_dir);
+        let local = router(state.clone());
+        let token = config.token.clone();
+        tokio::spawn(async move {
+            if let Err(err) = serve_unix(&socket, local, token).await {
+                tracing::warn!("no Unix socket at {}: {err}", socket.display());
+            }
+        });
+    }
+    if let Some(addr) = std::env::var("RIG_SSH_LISTEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        let app = router(state.clone());
+        let tokens = state.tokens.clone();
+        let registry = state.registry.clone();
+        tokio::spawn(async move {
+            if let Err(err) = ssh_server::serve(addr, registry.identity(), tokens, app).await {
+                tracing::warn!("no SSH server: {err}");
+            }
+        });
+    }
     let app = router(state);
 
     let budget = ShutdownBudget {
@@ -298,6 +323,41 @@ async fn serve_tls(
         .map_err(|e| e.to_string())
 }
 
+/// The runtime's own Unix socket. Only this user can open it (mode 0600), so
+/// a peer is the operator: every request is administrative, exactly as if it
+/// carried the configured token. `rig runner dial-stdio` bridges it to stdio,
+/// which is how `ssh host rig runner dial-stdio` reaches a runner through the
+/// host's own sshd.
+#[cfg(unix)]
+async fn serve_unix(path: &std::path::Path, app: Router, token: String) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // A socket left by a runtime that died is in the way; a live one answers.
+    if tokio::net::UnixStream::connect(path).await.is_ok() {
+        return Err("another runtime is listening there".into());
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    let bearer: axum::http::HeaderValue = format!("Bearer {token}")
+        .parse()
+        .map_err(|_| "the runtime token is not a valid header value".to_string())?;
+    let app = app.layer(middleware::from_fn(
+        move |mut request: axum::extract::Request, next: Next| {
+            let bearer = bearer.clone();
+            async move {
+                request.headers_mut().insert(header::AUTHORIZATION, bearer);
+                next.run(request).await
+            }
+        },
+    ));
+    tracing::info!("listening on {}", path.display());
+    axum::serve(listener, app).await.map_err(|e| e.to_string())
+}
+
 fn exit_with(message: String) -> ! {
     eprintln!("{message}");
     std::process::exit(1)
@@ -355,7 +415,11 @@ fn router(state: AppState) -> Router {
                 // The device code is the poller's credential; authorize is
                 // public and bounded (`DeviceFlow::MAX_PENDING`).
                 .route("/device/authorize", post(runner::authorize))
-                .route("/device/token", post(runner::token)),
+                .route("/device/token", post(runner::token))
+                // Any durable token may bind a key to itself; the handler
+                // checks the credential, because the bearer layer would also
+                // admit tokens that cannot hold one.
+                .route("/ssh-keys", post(runner::add_ssh_key)),
         )
         .merge(scoped);
 
@@ -421,7 +485,7 @@ async fn require_bearer(
 
 /// The secret presented on this request: `Authorization: Bearer` or the token
 /// cookie. Resolving it is [`authenticate`]'s job, not this function's.
-fn presented_credential(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn presented_credential(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1584,6 +1648,45 @@ mod tests {
         let again = test_state(dir.path());
         let (_, body) = call(again, get("/.well-known/rig", None)).await;
         assert_eq!(body["did"].as_str().unwrap(), did);
+    }
+
+    #[tokio::test]
+    async fn only_a_durable_token_binds_an_ssh_key_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample me@laptop";
+        let body = serde_json::json!({ "key": key, "label": "laptop" }).to_string();
+        let durable = state
+            .tokens
+            .mint_durable(TokenSpec::session("s1", &[scope::ACP], 0), "rig on laptop")
+            .unwrap();
+        let session = state
+            .tokens
+            .mint(TokenSpec::session("s1", &[scope::ACP], 60_000));
+
+        let (status, _) = call(state.clone(), post("/v1/ssh-keys", None, &body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&session.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&durable.token), r#"{"key":"hello"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&durable.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let token = state.tokens.ssh_key_token(key).unwrap();
+        assert_eq!(token.session_id.as_deref(), Some("s1"));
+        assert_eq!(token.scopes, vec![scope::ACP.to_string()]);
     }
 
     #[tokio::test]

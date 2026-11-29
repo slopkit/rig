@@ -461,6 +461,26 @@ impl RuntimeClient {
     }
 
     /// `GET /.well-known/rig`: the runner's DID and age recipient. Public.
+    /// `POST /v1/ssh-keys`: let `key` log in to the built-in SSH server as
+    /// this client's token.
+    pub async fn add_ssh_key(&self, key: &str, label: &str) -> Result<(), RigError> {
+        let response = self
+            .authed(reqwest::Method::POST, "/v1/ssh-keys")
+            .json(&serde_json::json!({ "key": key, "label": label }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        Err(RigError::new(format!(
+            "{status} {}",
+            body.get("error").and_then(|e| e.as_str()).unwrap_or("")
+        )))
+    }
+
     pub async fn well_known(&self) -> Result<rig_core::runner::WellKnown, RigError> {
         let response = self
             .http
