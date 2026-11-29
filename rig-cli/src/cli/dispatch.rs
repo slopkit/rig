@@ -274,6 +274,18 @@ pub fn run() -> i32 {
                 runnable,
             ),
             AgentCmd::Import { file } => crate::cli::commands::image_file::import(&out, &file),
+            AgentCmd::Push {
+                reference,
+                target,
+                system,
+                runnable,
+            } => crate::cli::commands::image_file::push(
+                &out,
+                &reference,
+                &target,
+                system.as_deref(),
+                runnable,
+            ),
             AgentCmd::Remove {
                 reference,
                 force,

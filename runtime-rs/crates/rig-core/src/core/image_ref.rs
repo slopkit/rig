@@ -132,7 +132,7 @@ pub fn is_session_image_ref(raw: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    if is_image_repo_ref(trimmed) {
+    if is_image_repo_ref(trimmed) || crate::oci::registry::is_oci_ref(trimmed) {
         return true;
     }
     re_pinned_bare().is_match(trimmed)

@@ -3288,6 +3288,7 @@ dependencies = [
 name = "rig-core"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
  "hex",
  "hmac 0.12.1",

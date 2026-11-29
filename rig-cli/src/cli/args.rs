@@ -345,6 +345,25 @@ pub enum AgentCmd {
         #[arg(long)]
         runnable: bool,
     },
+    /// Push an agent image to an OCI registry (`oci://host/repo:tag`).
+    ///
+    /// Blobs the registry already has are not sent, so two agents that share
+    /// glibc share its layer. Credentials come from `RIG_REGISTRY_USERNAME` /
+    /// `RIG_REGISTRY_PASSWORD`, else `docker login` / `podman login`.
+    Push {
+        /// A pulled image or a workspace agent.
+        #[arg(value_name = "REF")]
+        reference: String,
+        /// The registry ref to write, `oci://ghcr.io/acme/deepwriter:v2`.
+        #[arg(value_name = "OCI_REF")]
+        target: String,
+        /// Comma-separated systems to include (default: this host's).
+        #[arg(long, value_name = "SYSTEMS")]
+        system: Option<String>,
+        /// Also push a container image under the same tag, for `docker run`.
+        #[arg(long)]
+        runnable: bool,
+    },
     /// Add an image file to the local store and inventory.
     Import {
         #[arg(value_name = "FILE")]

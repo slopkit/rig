@@ -105,6 +105,59 @@ pub fn import(out: &Output, file: &Path) -> i32 {
     }
 }
 
+pub fn push(
+    out: &Output,
+    reference: &str,
+    target: &str,
+    systems: Option<&str>,
+    runnable: bool,
+) -> i32 {
+    let pushed = rig_core::oci::distribution::OciRef::parse(target).and_then(|target| {
+        let prepared = prepare(out, reference, systems, runnable)?;
+        progress(out, &format!("pushing to {target}"));
+        let pushed = rig_core::oci::registry::push_image(
+            &prepared.blobs,
+            &target,
+            &prepared.manifests,
+            &prepared.runnables,
+            &prepared.card_json,
+        )?;
+        Ok((target, prepared, pushed))
+    });
+    match pushed {
+        Ok((target, prepared, pushed)) => {
+            let image = target.display();
+            if out.json {
+                out.print_json(&serde_json::json!({
+                    "image": image,
+                    "index": pushed.index_digest,
+                    "systems": prepared.systems,
+                    "uploaded": pushed.uploaded,
+                    "mounted": pushed.mounted,
+                    "reused": pushed.reused,
+                }));
+            } else {
+                out.human(&format!(
+                    "pushed {} to {image} ({} blobs sent, {} mounted, {} already there)",
+                    prepared.address, pushed.uploaded, pushed.mounted, pushed.reused
+                ));
+                out.human(&format!("run it anywhere with: rig run {image}"));
+                if runnable {
+                    out.human(&format!(
+                        "or in a container engine: docker run -it {}",
+                        image.trim_start_matches("oci://")
+                    ));
+                }
+            }
+            0
+        }
+        Err(err) => {
+            out.error(&err);
+            1
+        }
+    }
+}
+
 struct ExportSummary {
     address: String,
     runnable: Option<String>,
@@ -143,13 +196,26 @@ impl SystemImage {
     }
 }
 
-fn export_image(
+/// An image encoded for every requested system, with its card: what an
+/// export writes to a file and a push sends to a registry.
+pub struct Prepared {
+    pub blobs: BlobStore,
+    pub card: ArtifactCard,
+    pub card_json: Vec<u8>,
+    pub manifests: Vec<(String, ImageManifest)>,
+    pub runnables: Vec<(String, ImageManifest)>,
+    pub runnable_name: String,
+    /// `name#digest` for this host's image (else the first system's).
+    pub address: String,
+    pub systems: Vec<String>,
+}
+
+pub fn prepare(
     out: &Output,
     reference: &str,
-    output: &Path,
     systems: Option<&str>,
     runnable: bool,
-) -> Result<ExportSummary, RigError> {
+) -> Result<Prepared, RigError> {
     let paths = Paths::from_env();
     let systems = parse_systems(systems)?;
     let blobs = BlobStore::in_cache(&rig_nix::command::cache_dir());
@@ -251,6 +317,42 @@ fn export_image(
         }
     }
 
+    let host = images
+        .iter()
+        .find(|image| Some(image.system) == host_nix_system().ok())
+        .unwrap_or(&images[0]);
+    Ok(Prepared {
+        blobs,
+        address: format!("{}#{}", card.name, host.manifest.descriptor().digest),
+        systems: images
+            .iter()
+            .map(|i| i.system.as_str().to_string())
+            .collect(),
+        card,
+        card_json,
+        manifests,
+        runnables,
+        runnable_name,
+    })
+}
+
+fn export_image(
+    out: &Output,
+    reference: &str,
+    output: &Path,
+    systems: Option<&str>,
+    runnable: bool,
+) -> Result<ExportSummary, RigError> {
+    let Prepared {
+        blobs,
+        card,
+        card_json,
+        manifests,
+        runnables,
+        runnable_name,
+        address,
+        systems,
+    } = prepare(out, reference, systems, runnable)?;
     let partial = partial_path(output);
     let file = fs::File::create(&partial)
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", partial.display())))?;
@@ -281,17 +383,10 @@ fn export_image(
     };
     fs::rename(&partial, output)
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", output.display())))?;
-    let host = images
-        .iter()
-        .find(|image| Some(image.system) == host_nix_system().ok())
-        .unwrap_or(&images[0]);
     Ok(ExportSummary {
-        address: format!("{}#{}", card.name, host.manifest.descriptor().digest),
+        address,
         runnable: runnable.then_some(runnable_name),
-        systems: images
-            .iter()
-            .map(|i| i.system.as_str().to_string())
-            .collect(),
+        systems,
         layers: summary.layers,
         bytes: summary.bytes,
     })

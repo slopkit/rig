@@ -314,6 +314,15 @@ pub fn find_local_pull(db: &Connection, raw: &str) -> Result<Option<LocalPull>, 
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?,
+        None if crate::oci::registry::is_oci_ref(trimmed) => {
+            let key = crate::oci::distribution::OciRef::parse(trimmed)?.display();
+            db.query_row(
+                "SELECT image, card_json FROM images WHERE image = ?",
+                [&key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        }
         None => match find_local_agent(db, trimmed) {
             Ok(found) => db
                 .query_row(

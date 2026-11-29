@@ -16,7 +16,7 @@ use crate::core::error::RigError;
 use crate::oci::archive::{read_archive, ReadArchive};
 use crate::oci::image::ImageConfig;
 use crate::oci::layer::HashingWriter;
-use crate::oci::manifest::{layer_store_path_info, StorePathInfo};
+use crate::oci::manifest::{layer_store_path_info, ImageManifest, StorePathInfo};
 use crate::oci::nar::tar_to_nar;
 use crate::registry::local_images::realized_store_path;
 
@@ -51,7 +51,7 @@ fn import_into<R: Read>(
     dest_store: &Path,
     staging: &Path,
 ) -> Result<Imported, RigError> {
-    let nar_dir = staging.join("cache").join("nar");
+    let nar_dir = nar_dir(staging);
     fs::create_dir_all(&nar_dir)
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", nar_dir.display())))?;
     let mut copied = Vec::new();
@@ -72,13 +72,7 @@ fn import_into<R: Read>(
     let config: ImageConfig = serde_json::from_slice(&archive.config)
         .map_err(|e| RigError::new(format!("the archive's image config is invalid: {e}")))?;
 
-    if !copied.is_empty() {
-        let cache = staging.join("cache");
-        write_cache_metadata(&cache, &archive)?;
-        let url = format!("file://{}", cache.display());
-        rig_nix::cache::copy_from_cache(&url, dest_store, &copied)
-            .map_err(|e| RigError::new(e.message))?;
-    }
+    install(staging, &archive.manifest, dest_store, &copied)?;
     Ok(Imported {
         archive,
         card,
@@ -86,6 +80,29 @@ fn import_into<R: Read>(
         copied,
         skipped,
     })
+}
+
+/// `nix copy` the NARs staged under `<staging>/cache/nar` into `dest_store`.
+pub(crate) fn install(
+    staging: &Path,
+    manifest: &ImageManifest,
+    dest_store: &Path,
+    copied: &[String],
+) -> Result<(), RigError> {
+    if copied.is_empty() {
+        return Ok(());
+    }
+    let cache = staging.join("cache");
+    write_cache_metadata(&cache, manifest)?;
+    let url = format!("file://{}", cache.display());
+    rig_nix::cache::copy_from_cache(&url, dest_store, copied)
+        .map_err(|e| RigError::new(e.message))?;
+    Ok(())
+}
+
+/// Where [`unpack_layer`] writes NARs, under a staging directory.
+pub(crate) fn nar_dir(staging: &Path) -> PathBuf {
+    staging.join("cache").join("nar")
 }
 
 fn nar_file(nar_dir: &Path, store_path: &str) -> PathBuf {
@@ -97,7 +114,7 @@ fn store_base(store_path: &str) -> &str {
 }
 
 /// Decode one layer into `<nar_dir>/<base>.nar` and check its NAR hash.
-fn unpack_layer(
+pub(crate) fn unpack_layer(
     info: &StorePathInfo,
     reader: &mut dyn Read,
     nar_dir: &Path,
@@ -126,7 +143,7 @@ fn unpack_layer(
 }
 
 /// `nix-cache-info` and one narinfo per layer, from the annotations.
-fn write_cache_metadata(cache: &Path, archive: &ReadArchive) -> Result<(), RigError> {
+fn write_cache_metadata(cache: &Path, manifest: &ImageManifest) -> Result<(), RigError> {
     let write = |path: PathBuf, text: String| {
         fs::write(&path, text)
             .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
@@ -135,7 +152,7 @@ fn write_cache_metadata(cache: &Path, archive: &ReadArchive) -> Result<(), RigEr
         cache.join("nix-cache-info"),
         "StoreDir: /nix/store\nWantMassQuery: 0\nPriority: 50\n".into(),
     )?;
-    for layer in &archive.manifest.layers {
+    for layer in &manifest.layers {
         let Some(info) = layer_store_path_info(layer) else {
             continue;
         };

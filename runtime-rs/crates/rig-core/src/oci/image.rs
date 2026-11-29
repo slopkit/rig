@@ -89,6 +89,10 @@ impl BlobStore {
         Self::new(cache_dir.join("oci"))
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn blob_path(&self, digest: &str) -> PathBuf {
         let hex = digest.strip_prefix("sha256:").unwrap_or(digest);
         self.root.join("blobs").join("sha256").join(hex)

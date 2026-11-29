@@ -138,6 +138,9 @@ rig run ./deepwriter.rig                               # imports, then runs (loc
 rig agent import deepwriter.rig                        # or just add it to the inventory
 # --runnable also lets a container engine run the harness without rig:
 docker load -i deepwriter.rig && docker run -i deepwriter:latest
+# Or through any OCI registry:
+rig agent push deepwriter:latest oci://ghcr.io/acme/deepwriter:v2   # --runnable for docker pull
+rig run oci://ghcr.io/acme/deepwriter:v2                # pulls only the missing store paths
 
 # Enter the session root ($HOME=/home/agent, cwd /home/agent/workdir) via bubblewrap:
 # layer packages are on PATH (git, opencode, bash, … for deepwriter).

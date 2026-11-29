@@ -187,6 +187,14 @@ impl NixBackend {
         reference: &str,
         system: rig_nix::system::NixSystem,
     ) -> Result<(PullResult, RealizedImage), RigError> {
+        if rig_core::oci::registry::is_oci_ref(reference) {
+            let (pulled, realized, _) = rig_core::oci::registry::pull_oci_and_record(
+                reference,
+                system.as_str(),
+                &self.data_dir,
+            )?;
+            return Ok((pulled, realized));
+        }
         let cfg = KitConfig {
             registries: BTreeMap::new(),
             repositories: load_user_repositories(),

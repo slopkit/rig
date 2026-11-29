@@ -135,6 +135,19 @@ rig layer, the rest share one, plus a root-links layer and a writable home with
 `copies.json` applied; the entrypoint is the `services.json` work service. Docker's legacy
 `manifest.json` rides along because podman refuses a layout with several images. It runs
 without the runtime's sandbox, secrets, sessions and triggers.
+**OCI registries.** `rig agent push <ref> oci://host/repo:tag [--runnable]` writes one index at
+the tag (`rig_core::oci::registry`): container images first, so `docker pull` takes one, then the
+rig manifests marked by `artifactType`, which is how `rig pull oci://…` and the runtime pick
+theirs; the card is a blob the index names in `org.slopkit.rig.card`, plus an artifact manifest
+whose `subject` is the index. The `oci://` scheme is what routes a ref to a registry instead of a
+card repository; the inventory key is `oci://host/repo:tag` (a digest-only pull keeps its
+`#sha256:…`, never `:latest`). A registry scopes blobs per repository, so push records which
+repository holds each blob in `$XDG_CACHE_HOME/rig/oci/registries/<host>.json` and opens the
+upload with `?mount=<digest>&from=<repo>`: a declined mount is an ordinary upload session, never
+an extra round trip. Pull fetches only the layers whose store paths the store lacks, decodes them
+in parallel, and installs through the same staging cache as an archive import. `localhost`,
+loopback and `RIG_INSECURE_REGISTRIES` hosts speak plain HTTP; credentials come from
+`RIG_REGISTRY_USERNAME`/`RIG_REGISTRY_PASSWORD`, then docker/podman `auths`.
 `--pull missing|always|never` (`rig run`, `rig session create`, the create body's `pull`)
 picks the source: inventory first, registry only, or offline. Without it a digest pin
 resolves locally first, and a tag asks the registry first and falls back to the inventory

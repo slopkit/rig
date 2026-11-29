@@ -126,6 +126,27 @@ headless exit codes, `--json` shape); a renderer snapshot test.
 **Tests:** push and pull against a local `zot` or `distribution` registry in a Nix check.
 Pushing a second agent that shares glibc uploads no shared blob.
 
+- **Done (push, pull, run).** `rig agent push <ref> oci://host/repo:tag [--runnable]` and
+  `rig pull oci://…` (the `oci://` scheme routes a ref to a registry, so no separate
+  `rig agent pull`). The tag is one index: `--runnable` container images first, then the
+  rig manifests with `artifactType`, and the card as a blob the index names in
+  `org.slopkit.rig.card` plus a referrers-style artifact manifest. The runtime's `nix`
+  backend pulls `oci://` refs through the same `pull_oci_and_record`, so
+  `rig run oci://…` works, falls back to the inventory when the registry is down, and a
+  pin resolves offline. A registry scopes blobs per repository, so "a second agent
+  uploads no shared blob" needs a cross-repository mount: push remembers which
+  repository holds each blob (`$XDG_CACHE_HOME/rig/oci/registries/<host>.json`) and opens
+  the upload with `?mount=…&from=…`, which costs no extra round trip when the registry
+  declines. Measured against `distribution` 3.1.2: `support` pushes 71 blobs in 1.5 s; a
+  repush sends none; `gawk` into a sibling repository sends 53 and mounts 66; a pull into
+  an empty store takes 7.7 s, and the sibling pull then fetches 3 store paths;
+  `podman pull` of a `--runnable` tag gets the container image while `rig pull` of the
+  same tag gets the rig manifest.
+- **Not yet:** named registries with `oci`/`cache` transports in `config.toml` and
+  `rig publish` writing both; the Nix check (verified by hand only); a digest-pinned pull
+  of a bare manifest carries a minimal card (no compose list), because the card hangs off
+  the index.
+
 ## 7. Session overlay export
 
 - Quiesce at turn end. Hold turns, take a reflink snapshot, release. `--now` instead

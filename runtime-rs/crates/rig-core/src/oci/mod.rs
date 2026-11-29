@@ -3,9 +3,11 @@
 //! a Nix build produced, never a second build system.
 
 pub mod archive;
+pub mod distribution;
 pub mod image;
 pub mod import;
 pub mod layer;
 pub mod manifest;
 pub mod nar;
+pub mod registry;
 pub mod runnable;
