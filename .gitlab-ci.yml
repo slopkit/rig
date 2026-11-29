@@ -27,10 +27,20 @@ workflow:
       when: never
     - if: $CI_COMMIT_BRANCH
 
+# Mirrors templates/gitlab-ci/agentic.yml in slopkit/agency. It stays only
+# because this file includes that template from `main`; delete it once the
+# template's list is on `main` and the pipeline proves the inheritance.
 stages:
   - sync
+  - check
+  - test
+  - build
   - package
+  - publish
+  - release
   - deploy
+  - integration
+  - maintenance
 
 variables:
   KIT_WEBHOOK_URL: https://relay.slopkit.dev/hooks/gitlab
