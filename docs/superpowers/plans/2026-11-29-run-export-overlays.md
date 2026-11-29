@@ -73,6 +73,16 @@ headless exit codes, `--json` shape); a renderer snapshot test.
 - The runtime resolves images from the inventory by digest, then by tag, before the
   network. `--pull missing|always|never`.
 
+- **Done.** The config blob is a minimal image config (kind, name, system, root and home
+  paths), not the card, so presentation edits keep the digest. `rig publish` encodes the
+  closure into `$XDG_CACHE_HOME/rig/oci/` (one blob per store path, reused
+  across publishes), stamps `digest` on the card and on `systems[s]`, and writes the card
+  under `digests/sha256-<hex>` as well as the tag. A card without a digest is
+  republished. rigdb's `image_digests` table keeps every digest with the card it came
+  with; the session record carries `imageDigest`. Without `--pull` a digest pin resolves
+  locally first and a tag asks the registry first, falling back to the inventory when
+  the registry is unreachable.
+
 **Tests:**
 - The same store path tars to the same bytes twice, and across machines (a fixed fixture
   in CI).

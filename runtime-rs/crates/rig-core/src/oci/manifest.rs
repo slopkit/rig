@@ -12,8 +12,9 @@ use crate::oci::layer::{sha256_digest, LAYER_MEDIA_TYPE};
 
 pub const MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
 pub const INDEX_MEDIA_TYPE: &str = "application/vnd.oci.image.index.v1+json";
-/// The config blob of a rig image is its card.
-pub const CARD_MEDIA_TYPE: &str = "application/vnd.slopkit.rig.card.v1+json";
+/// The config blob of a rig image: what the build produced, never the card's
+/// presentation fields, so a description edit does not change the digest.
+pub const CONFIG_MEDIA_TYPE: &str = "application/vnd.slopkit.rig.image.config.v1+json";
 /// `artifactType` of a rig agent or layer image.
 pub const AGENT_ARTIFACT_TYPE: &str = "application/vnd.slopkit.rig.agent.v1";
 pub const LAYER_ARTIFACT_TYPE: &str = "application/vnd.slopkit.rig.layer.v1";
@@ -293,7 +294,7 @@ mod tests {
                 store_path_layer(&sha256_digest(path.as_bytes()), 10, &info(path, &[B, A, A]))
             })
             .collect();
-        let config = Descriptor::of(CARD_MEDIA_TYPE, br#"{"name":"x"}"#);
+        let config = Descriptor::of(CONFIG_MEDIA_TYPE, br#"{"name":"x"}"#);
         ImageManifest::new(AGENT_ARTIFACT_TYPE, config, layers, BTreeMap::new())
     }
 

@@ -1218,6 +1218,7 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         guest_workdir: record.fs.as_ref().map(|fs| fs.guest_workdir().to_string()),
         env: record.env.clone(),
         workspace: record.workspace.clone(),
+        pull: Default::default(),
     })
 }
 
@@ -1848,6 +1849,7 @@ mod tests {
             guest_workdir: None,
             env: Default::default(),
             workspace: None,
+            pull: Default::default(),
         };
         registry.begin_create(&mut spec).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()

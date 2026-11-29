@@ -11,9 +11,13 @@ use async_trait::async_trait;
 use rig_core::core::error::RigError;
 use rig_core::core::image_ref::is_session_image_ref;
 use rig_core::core::time::now_rfc3339_millis;
-use rig_core::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
+use rig_core::registry::local_images::{
+    find_local_pull, open_rig_db, record_pulled_image, PulledImage,
+};
 use rig_core::registry::pull::{
-    load_user_repositories, pull_image, realize_pulled_image, KitConfig,
+    load_user_repositories, local_pull_result, pull_image, realize_pulled_image,
+    realized_if_present, verify_pinned_digest, KitConfig, PullPlan, PullPolicy, PullResult,
+    RealizedImage,
 };
 use rig_nix::build::build_out_path;
 use rig_nix::eval::eval_catalog;
@@ -45,6 +49,8 @@ pub struct ResolvedOutputs {
     pub materialize: String,
     pub root: String,
     pub avatar_url: Option<String>,
+    /// This host's manifest digest, for an image whose card has one.
+    pub digest: Option<String>,
 }
 
 enum AgentSource {
@@ -92,6 +98,7 @@ impl NixBackend {
         &self,
         agent: &str,
         workspace: Option<&str>,
+        pull: Option<PullPolicy>,
     ) -> Result<ResolvedOutputs, RigError> {
         let backend = NixBackend {
             workspace_root: match workspace {
@@ -111,7 +118,7 @@ impl NixBackend {
                 session_agent_source(&agent, &backend.workspace_root)
             };
             match source {
-                AgentSource::Image(reference) => backend.resolve_image_outputs(&reference),
+                AgentSource::Image(reference) => backend.resolve_image_outputs(&reference, pull),
                 AgentSource::Catalog(name) => backend.resolve_catalog_outputs(&name),
             }
         })
@@ -119,11 +126,67 @@ impl NixBackend {
         .map_err(|e| RigError::new(format!("session resolve task failed: {e}")))?
     }
 
-    fn resolve_image_outputs(&self, reference: &str) -> Result<ResolvedOutputs, RigError> {
+    fn resolve_image_outputs(
+        &self,
+        reference: &str,
+        pull: Option<PullPolicy>,
+    ) -> Result<ResolvedOutputs, RigError> {
         if !is_session_image_ref(reference) {
             return Err(RigError::new(format!("not an image ref: {reference}")));
         }
         let system = host_nix_system()?;
+        let dest_store = self.data_dir.join("store");
+        let pinned = reference.contains('#');
+        let local = || -> Result<Option<(PullResult, RealizedImage)>, RigError> {
+            let db = open_rig_db(&self.data_dir)?;
+            let Some(found) = find_local_pull(&db, reference)? else {
+                return Ok(None);
+            };
+            let pulled = local_pull_result(&found.image, found.card, system)?;
+            if let Some((_, digest)) = reference.split_once('#') {
+                verify_pinned_digest(&pulled.card, digest, system)?;
+            }
+            Ok(realized_if_present(&pulled, &dest_store).map(|realized| (pulled, realized)))
+        };
+        let (pulled, realized) = match PullPlan::for_ref(pull, pinned) {
+            PullPlan::LocalOnly => local()?.ok_or_else(|| {
+                RigError::new(format!(
+                    "{reference} is not in this runtime's store and --pull never forbids fetching it"
+                ))
+            })?,
+            PullPlan::LocalFirst => match local()? {
+                Some(hit) => hit,
+                None => self.pull_and_record(reference, system)?,
+            },
+            PullPlan::RemoteOnly => self.pull_and_record(reference, system)?,
+            PullPlan::RemoteFirst => match self.pull_and_record(reference, system) {
+                Ok(hit) => hit,
+                Err(err) => match local()? {
+                    Some(hit) => {
+                        runtime_log(format!(
+                            "{reference}: registry unreachable ({}); running the local copy",
+                            err.message
+                        ));
+                        hit
+                    }
+                    None => return Err(err),
+                },
+            },
+        };
+        Ok(ResolvedOutputs {
+            materialize: realized.materialize.to_string_lossy().into_owned(),
+            root: realized.root.to_string_lossy().into_owned(),
+            avatar_url: Some(pulled.card.avatar_url.clone()).filter(|a| !a.is_empty()),
+            digest: pulled.card.digest.clone(),
+        })
+    }
+
+    /// Fetch the card and closure from the registry and record the pull.
+    fn pull_and_record(
+        &self,
+        reference: &str,
+        system: rig_nix::system::NixSystem,
+    ) -> Result<(PullResult, RealizedImage), RigError> {
         let cfg = KitConfig {
             registries: BTreeMap::new(),
             repositories: load_user_repositories(),
@@ -146,11 +209,7 @@ impl NixBackend {
                 materialize_store_path: pulled.materialize_store_path.clone(),
             },
         )?;
-        Ok(ResolvedOutputs {
-            materialize: realized.materialize.to_string_lossy().into_owned(),
-            root: realized.root.to_string_lossy().into_owned(),
-            avatar_url: Some(pulled.card.avatar_url).filter(|a| !a.is_empty()),
-        })
+        Ok((pulled, realized))
     }
 
     fn resolve_catalog_outputs(&self, name: &str) -> Result<ResolvedOutputs, RigError> {
@@ -191,6 +250,7 @@ impl NixBackend {
             root,
             avatar_url: (avatar.starts_with("http://") || avatar.starts_with("https://"))
                 .then_some(avatar),
+            digest: None,
         })
     }
 
@@ -268,7 +328,7 @@ impl Backend for NixBackend {
     }
 
     async fn resolve_materialize(&self, agent: &str) -> Result<String, RigError> {
-        Ok(self.resolve_outputs(agent, None).await?.materialize)
+        Ok(self.resolve_outputs(agent, None, None).await?.materialize)
     }
 
     async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError> {
@@ -282,7 +342,7 @@ impl Backend for NixBackend {
             workdir_kind(&workdir)
         ));
         let outputs = self
-            .resolve_outputs(&spec.agent, spec.workspace.as_deref())
+            .resolve_outputs(&spec.agent, spec.workspace.as_deref(), spec.pull)
             .await?;
         runtime_log(format!(
             "session {label} roots materialize={} root={}",
@@ -351,6 +411,8 @@ impl Backend for NixBackend {
         record.attach_url = Some(record.attach_url());
         record.acp_url = Some(record.acp_url());
         record.avatar_url = outputs.avatar_url.clone();
+        record.workspace = spec.workspace.clone();
+        record.image_digest = outputs.digest.clone();
         record.sandbox = Some(apply_sandbox_policy(&self.workspace_root, "nix"));
 
         if let Err(err) = self.start_runtime(&record).await {
@@ -547,7 +609,7 @@ mod tests {
         let store_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-operator";
         // Pull selects the host entry out of `systems`, so the card must carry
         // one; a bare top-level `storePath` is rejected as "no <host> closure".
-        let (repo, _hits) = stub_repo(format!(
+        let (repo, hits) = stub_repo(format!(
             r#"{{"kind":"agent","name":"operator","tag":"latest","description":"d","storePath":"{store_path}","system":"{system}","systems":{{"{system}":{{"storePath":"{store_path}","sizeBytes":1}}}},"sizeBytes":1,"pulls":1,"versions":[],"publishedAt":"2026-01-01T00:00:00.000Z","pullCommand":"rig pull operator"}}"#
         ));
         let dest_store = dir.path().join("store");
@@ -569,9 +631,32 @@ mod tests {
         let _env = EnvVarGuard::set_config(&cfg);
 
         let reference = format!("{repo}/agents/operator/tags/latest");
+        let never = backend.resolve_image_outputs(&reference, Some(PullPolicy::Never));
+        assert!(
+            never.is_err_and(|e| e.message.contains("--pull never")),
+            "never refuses an image that was never pulled"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         let outputs = backend
-            .resolve_image_outputs(&reference)
+            .resolve_image_outputs(&reference, None)
             .expect("a reachable repo with a realized store path resolves");
+        let fetched = hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(fetched > 0, "a moving tag asks the registry first");
+        for policy in [PullPolicy::Missing, PullPolicy::Never] {
+            let again = backend
+                .resolve_image_outputs(&reference, Some(policy))
+                .expect("a pulled image resolves from the inventory");
+            assert_eq!(again.root, outputs.root);
+        }
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            fetched,
+            "missing and never resolve a pulled image offline"
+        );
+        backend
+            .resolve_image_outputs(&reference, Some(PullPolicy::Always))
+            .expect("always pulls again");
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > fetched);
         assert_eq!(
             outputs.root,
             realized.to_string_lossy(),

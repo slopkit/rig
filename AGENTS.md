@@ -104,6 +104,24 @@ the unique FileSize of home NARs not already in the session root. Agent layer re
 are incremental (shared NARs belong to the first composed layer). `systems[system]`
 repeats store paths and those sizes. Pull subtracts paths already in the dest store. Package-less
 layers omit `storePath`.
+
+**Image digests.** An image's identity is its OCI manifest digest for one system
+(`rig_core::oci`): one deterministic tar+zstd layer per store path (sorted entries, uid/gid
+0, mtime 1, fixed zstd level), annotated with the store path, NAR hash, NAR size and
+references; a minimal config blob (`kind`, `name`, `system`, root and home paths — not the
+card, so a description edit keeps the digest). `rig publish` computes it from
+`nix path-info --recursive`, caching one blob per store path under
+`$XDG_CACHE_HOME/rig/oci/`, and stamps `digest` on the card and on
+`systems[s].digest`. The card is written under `/tags/<tag>` and again under
+`/digests/sha256-<hex>` for each digest, which is where a pinned pull (`name#sha256:…`)
+reads it; a pin naming another system's digest is refused with the host's. A published card
+without `digest` counts as changed and is republished. rigdb's `image_digests` table keeps
+every digest a tag has pointed to, with the card it came with, so a pin still finds its
+store paths after the tag moved; a session record carries `imageDigest`.
+`--pull missing|always|never` (`rig run`, `rig session create`, the create body's `pull`)
+picks the source: inventory first, registry only, or offline. Without it a digest pin
+resolves locally first, and a tag asks the registry first and falls back to the inventory
+when the registry is unreachable, so a pulled image runs offline.
 `nix copy` walks `narinfo` and stores each path once — two agents that share a
 layer, or two layers that share glibc, reuse the same cache object. The runtime
 realizes into `$RIG_DATA_DIR/store` (on the relay PVC). Push credentials come from

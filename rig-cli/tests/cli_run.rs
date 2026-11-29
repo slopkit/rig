@@ -188,6 +188,10 @@ fn run_creates_once_then_reuses_the_session() {
     assert_eq!(stub.creates.len(), 1, "the second run reuses the session");
     let body = &stub.creates[0];
     assert_eq!(body["name"], "deepwriter");
+    assert!(
+        body.get("pull").is_none(),
+        "no --pull leaves the choice to the runtime"
+    );
     assert_eq!(body["agent"], "deepwriter:latest");
     // A local runtime binds cwd at the same path.
     let cwd = std::fs::canonicalize(&dir).unwrap();
@@ -213,7 +217,11 @@ fn run_resumes_a_stopped_session_and_new_takes_a_fresh_name() {
     assert_eq!(resumed.code, 0, "stderr: {}", resumed.stderr);
     assert!(resumed.stderr.contains("resuming deepwriter"));
 
-    let fresh = rig(&dir, &url, &["run", "deepwriter:latest", "--new", "hi"]);
+    let fresh = rig(
+        &dir,
+        &url,
+        &["run", "deepwriter:latest", "--new", "--pull", "never", "hi"],
+    );
     assert_eq!(fresh.code, 0, "stderr: {}", fresh.stderr);
 
     let stub = stub.lock().unwrap();
@@ -222,6 +230,26 @@ fn run_resumes_a_stopped_session_and_new_takes_a_fresh_name() {
     assert!(
         stub.creates[0].get("name").is_none(),
         "--new leaves the name to the runtime"
+    );
+    assert_eq!(
+        stub.creates[0]["pull"], "never",
+        "--pull reaches the create"
+    );
+}
+
+#[test]
+fn an_unknown_pull_policy_is_a_usage_error() {
+    let dir = common::temp_dir("run-pull");
+    let run = rig(
+        &dir,
+        "https://127.0.0.1:1",
+        &["run", "deepwriter", "--pull", "sometimes", "hi"],
+    );
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    assert!(
+        run.stderr.contains("missing, always or never"),
+        "{}",
+        run.stderr
     );
 }
 

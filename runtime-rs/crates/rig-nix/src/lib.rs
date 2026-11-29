@@ -20,6 +20,7 @@ pub mod command;
 pub mod error;
 pub mod eval;
 pub mod narinfo;
+pub mod path_info;
 pub mod prefetch;
 pub mod process;
 pub mod source;

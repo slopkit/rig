@@ -95,6 +95,9 @@ pub struct CreateSession {
     /// Workspace a catalog agent builds from; the CLI's project root.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// `missing`, `always` or `never`; absent lets the runtime pick per ref.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull: Option<rig_core::registry::pull::PullPolicy>,
 }
 
 /// `attachInfo` / `shellInfo` response.

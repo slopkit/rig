@@ -674,6 +674,7 @@ fn new_session_spec(
         guest_workdir: Some(cwd),
         env: Default::default(),
         workspace: None,
+        pull: Default::default(),
     })
 }
 

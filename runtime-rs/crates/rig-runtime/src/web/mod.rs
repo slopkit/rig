@@ -402,6 +402,7 @@ async fn create_from_form(
         guest_workdir: None,
         env,
         workspace: None,
+        pull: Default::default(),
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,

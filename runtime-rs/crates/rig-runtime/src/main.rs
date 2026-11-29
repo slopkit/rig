@@ -549,6 +549,9 @@ struct CreateSessionBody {
     /// project root). Ignored for image refs.
     #[serde(default)]
     workspace: Option<String>,
+    /// `missing`, `always` or `never`; absent picks per ref.
+    #[serde(default)]
+    pull: Option<rig_core::registry::pull::PullPolicy>,
 }
 
 async fn create_session(
@@ -566,6 +569,7 @@ async fn create_session(
         guest_workdir: body.guest_workdir,
         env: body.env.unwrap_or_default(),
         workspace: body.workspace,
+        pull: body.pull,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -1278,6 +1282,7 @@ mod tests {
             guest_workdir: None,
             env: Default::default(),
             workspace: None,
+            pull: Default::default(),
         };
         state.registry.begin_create(&mut spec).expect("create").id
     }
@@ -1329,6 +1334,7 @@ mod tests {
             guest_workdir: None,
             env: Default::default(),
             workspace: None,
+            pull: Default::default(),
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
@@ -1408,6 +1414,7 @@ mod tests {
             guest_workdir: None,
             env: Default::default(),
             workspace: Some("/home/dev/project".to_string()),
+            pull: Default::default(),
         };
         let record = state.registry.begin_create(&mut spec).expect("create");
         let stored = state.registry.get(&record.id).unwrap().unwrap();

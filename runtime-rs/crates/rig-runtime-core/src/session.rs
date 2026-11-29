@@ -171,6 +171,10 @@ pub struct SessionRecord {
     /// Workspace a catalog agent was built from (see [`SessionSpec::workspace`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
+    /// OCI manifest digest of the image the session was created from, so an
+    /// export or a resume names exactly that image after its tag moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -248,6 +252,10 @@ pub struct SessionSpec {
     /// project root so a local runtime builds the checkout the user is in,
     /// not the runtime's working directory.
     pub workspace: Option<String>,
+    /// How the image is fetched: inventory first (`missing`), registry only
+    /// (`always`), or offline (`never`). `None` picks per ref
+    /// ([`rig_core::registry::pull::PullPlan::for_ref`]).
+    pub pull: Option<rig_core::registry::pull::PullPolicy>,
 }
 
 #[cfg(test)]

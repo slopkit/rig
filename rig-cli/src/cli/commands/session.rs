@@ -15,6 +15,7 @@ use crate::runtime::session::{CreateSession, RuntimeSession, WorkdirSpec};
 use crate::runtime::supervisor;
 use rig_core::analytics::lifecycle::{self, RuntimeConnected};
 use rig_core::analytics::sanitize::sanitize_agent_ref;
+use rig_core::registry::pull::PullPolicy;
 use rig_core::session::agent::{resolve_session_agent, SessionSource};
 use rig_core::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
 
@@ -115,6 +116,7 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
             prompt,
             workdir,
             clone_depth,
+            pull,
             runtime,
         } => create(
             out,
@@ -125,6 +127,7 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
                 prompt: prompt.as_deref(),
                 workdir: workdir.as_deref(),
                 clone_depth: *clone_depth,
+                pull: *pull,
                 runtime: runtime.as_deref(),
             },
         ),
@@ -138,6 +141,7 @@ struct CreateArgs<'a> {
     prompt: Option<&'a str>,
     workdir: Option<&'a str>,
     clone_depth: Option<u32>,
+    pull: Option<PullPolicy>,
     runtime: Option<&'a str>,
 }
 
@@ -203,6 +207,7 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
         guest_workdir: None,
         workspace: (resolved.source == SessionSource::Catalog)
             .then(|| root.to_string_lossy().into_owned()),
+        pull: args.pull,
     };
 
     // `runtime.connected` is emitted for the create request only, and only when

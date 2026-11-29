@@ -10,6 +10,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Added `rig logs <session> [-f] [--process]` and `rig session prompt <session> <text>`, rendered the same way as `rig run`.
 - Added `POST /v1/sessions/{id}/prompt`, which streams one turn as NDJSON and cancels it when the client disconnects.
 - Added `workspace` to `POST /v1/sessions`: a local runtime builds a catalog agent from the CLI's project root instead of its own working directory.
+- Added image digests: `rig publish` computes each system's OCI manifest digest from the closure (one deterministic layer per store path), stamps it on the card, and writes the card under `digests/sha256-<hex>` too, so `name#sha256:…` pulls exactly that image after the tag moved.
+- Added `--pull missing|always|never` to `rig run` and `rig session create` (`pull` on `POST /v1/sessions`). Without it a digest pin resolves from the local inventory and a tag falls back to it when the registry is unreachable, so a pulled image runs offline. Sessions record the `imageDigest` they were created from.
 
 ### Changed
 

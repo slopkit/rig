@@ -235,9 +235,11 @@ The same manifests and blobs are what `rig agent push` sends to an OCI registry.
   - `org.slopkit.rig.narHash`: `sha256-…`
   - `org.slopkit.rig.narSize`: `<bytes>`
   - `org.slopkit.rig.references`: a JSON array of store paths, for `nix-store --register-validity`
-- **The config blob** (`application/vnd.slopkit.rig.agent.config.v1+json`) holds the
-  card: name, tags, the root and home store paths, layers, the closure, sizes, `system`,
-  secrets metadata, the avatar digest, and the triggers summary.
+- **The config blob** (`application/vnd.slopkit.rig.image.config.v1+json`) holds only
+  what identifies the image: `kind`, `name`, `system`, and the root and home store paths.
+  The card stays a separate document, so editing a description or an avatar does not
+  change the digest. (The first draft put the whole card here; implementation chose a
+  stable digest instead.)
 - **The manifest** carries `artifactType: application/vnd.slopkit.rig.agent.v1` and the
   annotations `org.opencontainers.image.title`, `org.slopkit.rig.root` and
   `org.slopkit.rig.home`.

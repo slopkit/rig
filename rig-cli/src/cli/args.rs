@@ -204,6 +204,11 @@ pub enum Command {
         /// Clone depth for `--workdir clone:…`; 0 fetches the full history.
         #[arg(long = "clone-depth", value_name = "N")]
         clone_depth: Option<u32>,
+        /// Image fetch: missing (inventory first), always (registry), never
+        /// (offline). Default: missing for a digest pin, registry first with
+        /// an offline fallback for a tag.
+        #[arg(long, value_name = "POLICY", value_parser = crate::cli::commands::run::parse_pull)]
+        pull: Option<rig_core::registry::pull::PullPolicy>,
         #[arg(long)]
         backend: Option<String>,
         /// Runtime URL, or a name saved by `rig runtime login` (or use @runner).
@@ -346,6 +351,11 @@ pub enum SessionCmd {
         /// Clone depth for `--workdir clone:…`; 0 fetches the full history.
         #[arg(long = "clone-depth", value_name = "N")]
         clone_depth: Option<u32>,
+        /// Image fetch: missing (inventory first), always (registry), never
+        /// (offline). Default: missing for a digest pin, registry first with
+        /// an offline fallback for a tag.
+        #[arg(long, value_name = "POLICY", value_parser = crate::cli::commands::run::parse_pull)]
+        pull: Option<rig_core::registry::pull::PullPolicy>,
         #[arg(long)]
         runtime: Option<String>,
     },

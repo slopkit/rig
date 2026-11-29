@@ -152,6 +152,7 @@ pub fn run() -> i32 {
             name,
             workdir,
             clone_depth,
+            pull,
             backend,
             runtime,
         }) => crate::cli::commands::run::run(
@@ -164,6 +165,7 @@ pub fn run() -> i32 {
                 name: name.as_deref(),
                 workdir: workdir.as_deref(),
                 clone_depth,
+                pull,
                 backend: backend.as_deref(),
                 runtime: runtime.as_deref(),
             },

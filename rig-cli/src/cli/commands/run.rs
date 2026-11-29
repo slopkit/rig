@@ -9,6 +9,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rig_core::core::address::{parse_address, Address, Runner};
+use rig_core::registry::pull::PullPolicy;
 use rig_core::session::agent::{resolve_session_agent, SessionSource};
 use rig_core::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
 use rig_runtime_names::image_session_name;
@@ -40,6 +41,7 @@ pub struct RunArgs<'a> {
     pub name: Option<&'a str>,
     pub workdir: Option<&'a str>,
     pub clone_depth: Option<u32>,
+    pub pull: Option<PullPolicy>,
     pub backend: Option<&'a str>,
     pub runtime: Option<&'a str>,
 }
@@ -63,6 +65,11 @@ mod rig_runtime_names {
         let tail = tail.split('#').next().unwrap_or(tail);
         tail.split(':').next().unwrap_or(tail).to_string()
     }
+}
+
+/// clap value parser for `--pull`.
+pub fn parse_pull(raw: &str) -> Result<PullPolicy, String> {
+    PullPolicy::parse(raw).map_err(|e| e.message)
 }
 
 /// Parse `--workdir kind:arg`.
@@ -462,6 +469,7 @@ fn ensure_session(
         workdir: Some(workdir),
         guest_workdir,
         workspace,
+        pull: args.pull,
     };
     progress(out, &format!("starting {image}"));
     let created = block_on(client.create_session(&body)).map_err(failed)?;

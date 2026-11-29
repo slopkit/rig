@@ -358,6 +358,7 @@ pub fn build_layer_card(opts: LayerCardOptions<'_>) -> ArtifactCard {
         materialize_store_path: None,
         home_size_bytes: None,
         system: None,
+        digest: None,
         systems: None,
         cache_url: Some(opts.cache_url.to_string()),
         nar_hash: opts.nar_hash.map(str::to_string),
@@ -582,6 +583,7 @@ pub fn build_agent_card(opts: AgentCardOptions<'_>) -> ArtifactCard {
         materialize_store_path: opts.materialize_store_path.map(str::to_string),
         home_size_bytes: opts.home_size_bytes,
         system: None,
+        digest: None,
         systems: None,
         cache_url: Some(opts.cache_url.to_string()),
         nar_hash: opts.nar_hash.map(str::to_string),
@@ -605,6 +607,7 @@ pub fn stamp_published_card(
     closure: crate::core::card::CardSystemClosure,
     previous: Option<&ArtifactCard>,
 ) -> ArtifactCard {
+    let digest = closure.digest.clone();
     let systems = merge_card_systems(seed_systems(previous).as_ref(), system, closure);
     let previous_system = previous
         .and_then(|card| card.system.as_deref())
@@ -616,6 +619,7 @@ pub fn stamp_published_card(
     if keep_top {
         let prev = previous.expect("keep_top implies a previous card");
         card.system = previous_system.map(|system| system.as_str().to_string());
+        card.digest = prev.digest.clone();
         card.store_path = prev.store_path.clone();
         card.materialize_store_path = prev.materialize_store_path.clone();
         card.size_bytes = prev.size_bytes;
@@ -627,6 +631,7 @@ pub fn stamp_published_card(
     }
 
     card.system = Some(system.as_str().to_string());
+    card.digest = digest;
     card.systems = Some(systems);
     card
 }
