@@ -6,8 +6,10 @@
 # rev.
 #
 # Nix, YAML and TOML cannot read the release out of one shared file, so it is
-# repeated, and this script is the guard. CI runs it as the
-# `rust-toolchain-drift` job, before anything is compiled:
+# repeated there, and this script is the guard. The shell scripts that build a
+# release binary can share one, and do: they read
+# scripts/lib/rust-toolchain.sh, which is one of the places checked here. CI
+# runs this as the `rust-toolchain-drift` job, before anything is compiled:
 #
 #   bash scripts/check-rust-toolchain.sh
 set -euo pipefail
@@ -25,14 +27,14 @@ overlay_ref="github:oxalica/rust-overlay/$overlay_rev"
 nixpkgs_ref="github:NixOS/nixpkgs/$nixpkgs_rev"
 
 # Every place that names the compiler. A half-pinned tree, one release moved and
-# the rest left behind, is exactly what this list exists to catch.
+# the rest left behind, is exactly what this list exists to catch. The release
+# scripts are not on it: they carry no pin of their own, they source
+# scripts/lib/rust-toolchain.sh, so its single entry covers all three.
 places=(
   rust-toolchain.toml
   rig-cli/rust-toolchain.toml
   .gitlab-ci.yml
-  scripts/build-rig-musl.sh
-  scripts/build-runtime-musl.sh
-  scripts/build-rig-darwin.sh
+  scripts/lib/rust-toolchain.sh
   devenv.nix
   layers/rust/default.nix
 )
@@ -42,9 +44,7 @@ places=(
 # under a build; a stale rev elsewhere leaves the toolchains disagreeing.
 flake_files=(
   .gitlab-ci.yml
-  scripts/build-rig-musl.sh
-  scripts/build-runtime-musl.sh
-  scripts/build-rig-darwin.sh
+  scripts/lib/rust-toolchain.sh
   scripts/measure-rust-toolchains.sh
 )
 
