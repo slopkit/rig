@@ -126,8 +126,8 @@ never enters a digest. Small JSON blobs come before layers, so `rig agent import
 any other is decoded straight into a NAR (`oci::nar`, no unpacking), checked against its
 `narHash` annotation, and `nix copy`'d from a `file://` staging cache with
 `require-sigs false`, the same step a pull takes. Import records the card in rigdb, so the
-local runtime runs the image offline by digest; a remote runner refuses a file until closure
-push lands. The layer encoder writes names and link targets as bytes — the tar crate's `Path`
+local runtime runs the image offline by digest; `rig run ./x.rig@runner` sends the file to a
+remote runner's `POST /v1/images` instead (see closure push under terminal runs). The layer encoder writes names and link targets as bytes — the tar crate's `Path`
 helpers normalize `.././a`, which breaks the NAR — and the per-path cache key carries an
 encoding version (`LAYER_ENCODING`) to bump whenever the bytes change. `--runnable` adds a
 `docker load`/`podman load` image (`oci::runnable`): the 97 most depended-on paths keep their
@@ -348,7 +348,7 @@ On `session create`, the runtime prepares a per-session volume tree and records 
 - **Inside the root** (bubblewrap today; Firecracker guest later): `/` = devenv-evaluated env; `$HOME=/home/agent` with materialized agent files at the home root (no `.agent` wrapper); cwd `/home/agent/workdir` (bind of host path, clone, or persistent volume).
 - **Guest workdir is the client's path.** A session records `guestWorkdir` (`SessionFs`, `meta.json`, and the create body's `guestWorkdir`): the path the workdir appears at inside the sandbox. An editor sends its project directory as ACP `cwd`, the runtime binds the host workdir there and `--chdir`s to it, so a path an agent prints is a path the editor can open. The session root is read-only, so the first component of a client path becomes a writable tmpfs and the ancestors are created inside it; `/home/agent/workdir` is a symlink to the guest path, which keeps `CI_PROJECT_DIR` (now the guest path) and layer commands like `./harness/opencode/acp.sh` working. The runtime writes that link into the session home when it prepares the session (replacing the default layout's empty `workdir/`), not bwrap: `/home/agent` is a writable bind of the home, so a link bwrap wrote there would persist and the next spawn would fail on the existing entry. `bwrap::guest_workdir_error` refuses relative paths, `..`, empty segments, reserved top-level directories (`etc`, `nix`, `proc`, `dev`, `sys`, `usr`, `bin`, `sbin`, `lib`, `lib64`, `tmp`, `var`, `run`, `boot`) and anything inside `$HOME`. Sessions created without a client path keep `/home/agent/workdir` byte for byte, so triggers and web-created sessions are unaffected. The files routes list and preview the workdir under the guest path, not the old prefix.
 - **Uploads.** `POST /v1/sessions/{id}/files?path=<relative>` writes into `$HOME/uploads/<relative>` and answers with the guest path the agent should reference. Uploads never land in the workdir, so an attachment cannot become part of a commit or show in `git status`. `session_files::upload_path` is the single gate: it rejects escapes, empty and dot segments, backslashes, and everything the read path treats as sensitive; the body limit is `RIG_MAX_UPLOAD_BYTES` (default 25 MiB) and is raised per route. Reading needs `context`/`git`/`acp`, writing needs `upload`, so a token handed to a file viewer cannot deposit files. The session page's "Attach a file" control is the page-level caller: it uploads to `attachments/<timestamp>-<name>` and copies the guest path for pasting into the chat. The chat composer itself belongs to the `@slopkit/chat` element, so that is where a paperclip inside the composer would live.
-- **Exec channel.** `GET /v1/sessions/{id}/exec/ws` runs one command inside the session root with plain pipes, no PTY: the first frame is `{"command":[…]}` (optional `env`), binary frames are stdin, output comes back tagged `0x01` stdout or `0x02` stderr, and `{"exit":N}` ends the stream. It exists for a transport, not a person: the editor proxy speaks it to run Autobahn's remote commands. It accepts the administrative token or a session token carrying `acp` bound to that session, because prompting an agent already runs arbitrary commands.
+- **Exec channel.** `GET /v1/sessions/{id}/exec/ws` runs one command inside the session root with plain pipes, no PTY: the first frame is `{"command":[…]}` (optional `env`), binary frames are stdin, `{"eof":true}` closes the command's stdin (without it a command reading stdin, such as Autobahn's agent upload, waits forever), output comes back tagged `0x01` stdout or `0x02` stderr, and `{"exit":N}` ends the stream. It exists for a transport, not a person: the editor proxy speaks it to run Autobahn's remote commands. It accepts the administrative token or a session token carrying `acp` bound to that session, because prompting an agent already runs arbitrary commands.
 - **Workdir kinds:** `host` (bind host path), `clone` (`url` + optional `ref` + optional `depth`), `persistent` (named dir under `$RIG_DATA_DIR/workdirs/<name>`; the name is one path segment, so empty, `.`, `..`, and separators are refused). Default if omitted: `{ kind: "persistent", name: "<session-id>" }`. A clone defaults to `--depth 1`; `depth: 0` (or `RIG_CLONE_DEPTH=0`) fetches the full history, which a reviewer needs to compute a merge base. CLI: one `--workdir kind:arg` flag (`host:PATH`, `clone:URL[#REF]`, `persistent:NAME`) plus `--clone-depth N`, shared by `rig run`, `rig session create` and `rig acp` (which refuses `host:`, because the editor's path is already the bind). `rig run` on a local runtime defaults to a host bind of cwd with cwd as the guest path (unless cwd sits under a reserved top-level directory such as `/tmp`); on a remote runtime it defaults to the same `persistent` `t3-<project>-<hash>` directory `rig acp` uses. Clone URLs and refs are argv for `git`, so the runtime rejects leading `-`, restricts transports to `http(s)`, `ssh`, `git`, `git+ssh`, `file` (or scp-like `[user@]host:path`), and passes `--` before positionals.
 - **`rig shell <session>`** — runtime bash PTY (`bwrapEnterArgs` interactive `/bin/bash -i`) over `/v1/sessions/:id/shell/ws`. Same `--runtime` / `RIG_RUNTIME_URL` as attach. `--script` runs commands in that shell. Refused for `stopped` / `failed` / `suspended` sessions. Do not bwrap relay `/data` paths on the laptop.
 - **`rig attach <session>`** — stdin/stdout of the running agent process (process log ring for HTTP harnesses). Disconnect does not kill the agent. No agent process → error. `RIG_ATTACH_SHELL` is a debug escape hatch for `rig shell` only.
@@ -476,8 +476,29 @@ picks the runtime (a saved name, `local`, a hostname, `@[https://…]`, `@[me@bo
 - **Local catalog agents.** `POST /v1/sessions` takes `workspace`, the CLI's project root,
   persisted on the record. When set, the `nix` backend builds the agent from that directory
   (it must be absolute and hold `flake.nix`) instead of the runtime's cwd, and treats a bare
-  name as a catalog agent even outside a git root. A remote runner cannot build a workspace
-  agent; `rig run` says to publish it.
+  name as a catalog agent even outside a git root. A remote runner cannot build from this
+  checkout, so `rig run <workspace-agent>@runner` builds here and pushes the closure (below).
+- **Closure push.** `POST /v1/store/missing { paths }` answers which store paths
+  `$RIG_DATA_DIR/store` lacks; `POST /v1/images` takes an image file and imports it with
+  `oci::import::import_partial_archive`: the archive may omit layers (`ArchiveContents::omit`)
+  only for paths the store already holds, every other layer is decoded and checked against its
+  NAR hash, and the card goes into the runner's inventory. Both want `store:write` (or the
+  administrative token) on a token bound to no session. `rig run` encodes the workspace agent
+  (`image_file::prepare`), sends only the missing layers with a byte counter on a terminal, and
+  creates the session as `name#sha256:…`; a second run sends no layer. `rig run ./x.rig@runner`
+  sends the whole file and the runner reads past what it has. A remote runner resolves a
+  workspace agent's secrets from its own environment, so the local required-secret check only
+  runs for a local runtime.
+- **Workdir sync on a remote run.** A session whose workdir is this directory's
+  `persistent:t3-<project>-<hash>` (what `rig run` creates remotely) is kept in step by
+  `rig-cli/src/sync/` (`RunSync`): one `autobahn sync --mode two-way-conflict <cwd>
+  rig-<id>:<host workdir>` before the first turn, before each chat turn, and when the run ends,
+  through the same `acp-rsh` shim the editor proxy uses. It writes no Autobahn configuration;
+  `rig acp` keeps its `rig-<label>` group and `autobahn watch`. A session that keeps its files
+  elsewhere, or a missing `autobahn`, is one stderr line and the run carries on. Autobahn
+  installs its own executable as the remote agent, so a dynamically linked (nix-built) Autobahn
+  cannot start inside a session root that lacks its loader: use a static build until the root
+  carries one.
 - **`rig logs <session> [-f] [--process]`** reads `/logs/ws`: the backlog through the same
   renderer, then live frames with `-f`. `--json` prints the frames.
 - **`rig session prompt <session> [text…]`** resumes a resumable session and delivers one

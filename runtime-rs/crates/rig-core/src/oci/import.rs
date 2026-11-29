@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::card::ArtifactCard;
 use crate::core::error::RigError;
-use crate::oci::archive::{read_archive, ReadArchive};
+use crate::oci::archive::{read_archive_with, ReadArchive};
 use crate::oci::image::ImageConfig;
 use crate::oci::layer::HashingWriter;
 use crate::oci::manifest::{layer_store_path_info, ImageManifest, StorePathInfo};
@@ -40,7 +40,22 @@ pub fn import_archive<R: Read>(
     dest_store: &Path,
     staging: &Path,
 ) -> Result<Imported, RigError> {
-    let result = import_into(input, system, dest_store, staging);
+    let result = import_into(input, system, dest_store, staging, false);
+    let _ = fs::remove_dir_all(staging);
+    result
+}
+
+/// [`import_archive`] for a closure push: the archive may leave out the
+/// layers of paths `dest_store` already holds ([`ArchiveContents::omit`]).
+///
+/// [`ArchiveContents::omit`]: crate::oci::archive::ArchiveContents::omit
+pub fn import_partial_archive<R: Read>(
+    input: R,
+    system: &str,
+    dest_store: &Path,
+    staging: &Path,
+) -> Result<Imported, RigError> {
+    let result = import_into(input, system, dest_store, staging, true);
     let _ = fs::remove_dir_all(staging);
     result
 }
@@ -50,23 +65,36 @@ fn import_into<R: Read>(
     system: &str,
     dest_store: &Path,
     staging: &Path,
+    partial: bool,
 ) -> Result<Imported, RigError> {
     let nar_dir = nar_dir(staging);
     fs::create_dir_all(&nar_dir)
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", nar_dir.display())))?;
     let mut copied = Vec::new();
     let mut skipped = 0;
-    let archive = read_archive(input, system, &staging.join("spill"), |layer, reader| {
-        let info = layer_store_path_info(layer)
-            .ok_or_else(|| RigError::new(format!("layer {} names no store path", layer.digest)))?;
-        if realized_store_path(dest_store, &info.store_path).exists() {
-            skipped += 1;
-            return Ok(());
-        }
-        unpack_layer(&info, reader, &nar_dir)?;
-        copied.push(info.store_path);
-        Ok(())
-    })?;
+    let present = |layer: &crate::oci::manifest::Descriptor| {
+        partial
+            && layer_store_path_info(layer)
+                .is_some_and(|info| realized_store_path(dest_store, &info.store_path).exists())
+    };
+    let archive = read_archive_with(
+        input,
+        system,
+        &staging.join("spill"),
+        |layer, reader| {
+            let info = layer_store_path_info(layer).ok_or_else(|| {
+                RigError::new(format!("layer {} names no store path", layer.digest))
+            })?;
+            if realized_store_path(dest_store, &info.store_path).exists() {
+                skipped += 1;
+                return Ok(());
+            }
+            unpack_layer(&info, reader, &nar_dir)?;
+            copied.push(info.store_path);
+            Ok(())
+        },
+        present,
+    )?;
     let card: ArtifactCard = serde_json::from_slice(&archive.card)
         .map_err(|e| RigError::new(format!("the archive's card is invalid: {e}")))?;
     let config: ImageConfig = serde_json::from_slice(&archive.config)
@@ -236,9 +264,10 @@ fn write_cache_metadata(cache: &Path, infos: &[StorePathInfo]) -> Result<(), Rig
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oci::archive::{write_archive, ArchiveContents};
+    use crate::oci::archive::{read_archive, write_archive, ArchiveContents};
     use crate::oci::image::{build_image, BlobStore};
     use crate::oci::layer::tar_store_path;
+    use std::collections::BTreeSet;
 
     /// A fake store with real NAR hashes, and the image of it.
     struct Fixture {
@@ -310,6 +339,7 @@ mod tests {
                 runnable: &[],
                 card_json: &card,
                 tag: "v1",
+                omit: None,
                 runnable_name: "demo:v1",
             },
             &mut out,
@@ -382,6 +412,59 @@ mod tests {
     }
 
     #[test]
+    fn a_closure_push_leaves_out_what_the_receiver_has_and_nothing_more() {
+        let f = fixture();
+        let manifest = build_image(&f.blobs, &f.config, &f.infos, Some(&f.store)).unwrap();
+        let card = serde_json::to_vec(&ArtifactCard {
+            name: "demo".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let omit: BTreeSet<String> = manifest
+            .layers
+            .iter()
+            .map(|layer| layer.digest.clone())
+            .collect();
+        let mut bytes = Vec::new();
+        let summary = write_archive(
+            &f.blobs,
+            &ArchiveContents {
+                images: &[("x86_64-linux".into(), manifest.clone())],
+                runnable: &[],
+                card_json: &card,
+                tag: "local",
+                omit: Some(&omit),
+                runnable_name: "demo:local",
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(summary.layers, 0, "no layer travels");
+        // A receiver holding every path takes it…
+        let imported = import_partial_archive(
+            &bytes[..],
+            "x86_64-linux",
+            &f.store,
+            &f._dir.path().join("s"),
+        )
+        .unwrap();
+        assert!(imported.copied.is_empty());
+        // …one missing a path is told which, and a plain import never trusts it.
+        let empty = f._dir.path().join("empty-store");
+        let err =
+            import_partial_archive(&bytes[..], "x86_64-linux", &empty, &f._dir.path().join("s"))
+                .unwrap_err();
+        assert!(err.message.contains("missing the layer"), "{}", err.message);
+        assert!(import_archive(
+            &bytes[..],
+            "x86_64-linux",
+            &f.store,
+            &f._dir.path().join("s")
+        )
+        .is_err());
+    }
+
+    #[test]
     fn another_system_is_named_when_the_archive_lacks_this_one() {
         let f = fixture();
         let (bytes, _) = archive(&f, &f.infos);
@@ -418,6 +501,7 @@ mod tests {
                 runnable: &[],
                 card_json: b"{}",
                 tag: "latest",
+                omit: None,
                 runnable_name: "real:latest",
             },
             &mut bytes,

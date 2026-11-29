@@ -20,6 +20,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Added runner identities: every runtime has one ed25519 key, published with its `did:key` at `GET /.well-known/rig`. `rig session export --to @prod` encrypts an overlay to that runner, which opens it itself, so `rig run overlay.rig@prod` works from a machine that holds no key for it.
 - Added `rig runner add|ls|rm|default|show` and a browser login for runners: `rig runner add prod rig.acme.dev` prints a code, an administrator approves it on the runner's `/device` page, and rig saves a token and pins the runner's identity; a runner that later presents a different identity is refused. `RIG_RUNNER_<NAME>` and `RIG_RUNNER_<NAME>_TOKEN` name a runner without saving it, and an unknown runner in a terminal is offered for login instead of failing.
 - Added SSH runners: `--runtime ssh://me@box`, `rig run 'agent@[me@box]'` and `rig runner add box me@box` reach a runtime through SSH, either through the host's own sshd (which runs `rig runner dial-stdio` there, no token needed) or through the runtime's built-in SSH server (`RIG_SSH_LISTEN`), where your SSH key logs in with the scopes of the login it was added with. `rig runner add` adds your public key when the runner offers SSH. Every command, log stream and upload works over it.
+- Added closure push: `rig run <workspace-agent>@runner` builds the agent on your machine, sends the runner only the store paths it lacks (with byte progress; nothing on a second run), and runs it there by digest. `rig run ./image.rig@runner` sends an image file. New endpoints `POST /v1/store/missing` and `POST /v1/images` take a `store:write` token; every pushed path is checked against its NAR hash before it is used.
+- Added workdir sync to remote `rig run`: when the session's workdir is this directory's, Autobahn syncs it both ways before the first turn, before each chat turn and when the run ends.
 - Added `GET /v1/tokens` and `DELETE /v1/tokens/{id}`, and `rig runner rm` revokes the removed runner's token.
 - Added `--runtime local` for every runtime command, the same runner as `@local`, and `./file.rig@runner` addresses.
 - Added `--pull missing|always|never` to `rig run` and `rig session create` (`pull` on `POST /v1/sessions`). Without it a digest pin resolves from the local inventory and a tag falls back to it when the registry is unreachable, so a pulled image runs offline. Sessions record the `imageDigest` they were created from.
@@ -51,6 +53,9 @@ All notable changes to this project are documented here. The format follows [Kee
 - Removed `rig runtime login`, `rig runtime switch` and `rig runtime list`; use `rig runner add`, `rig runner default` and `rig runner ls`.
 
 ### Fixed
+
+- Fixed the exec channel (`/v1/sessions/{id}/exec/ws`) never closing a command's stdin, so a remote command that reads its input to the end (Autobahn's agent upload) waited forever; the client now sends `{"eof":true}`. The server also no longer spins once the command's output has closed.
+- Fixed `./file.rig@[me@box]` losing its runner when the runner itself contains `@`.
 
 - Fixed image layers changing symlink targets (the tar writer normalized `.././a` to `../a`), so a layer no longer decoded to its store path's NAR; names and targets are now written byte for byte, and NAR hashes are compared in one form whether Nix or Lix printed them.
 

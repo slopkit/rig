@@ -369,12 +369,12 @@ pub fn import(
     Ok((Some(record), imported?))
 }
 
-const CHUNK: usize = 256 * 1024;
+pub(crate) const CHUNK: usize = 256 * 1024;
 
 /// A blocking writer feeding the async upload in chunks.
-struct ChannelWriter {
-    tx: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>,
-    buf: Vec<u8>,
+pub(crate) struct ChannelWriter {
+    pub(crate) tx: tokio::sync::mpsc::Sender<io::Result<Vec<u8>>>,
+    pub(crate) buf: Vec<u8>,
 }
 
 impl io::Write for ChannelWriter {

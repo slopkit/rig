@@ -351,21 +351,18 @@ fn detach_prints_the_session_without_a_turn() {
 }
 
 #[test]
-fn an_image_file_needs_a_local_runtime_and_must_exist() {
+fn an_image_file_goes_to_a_remote_runner_and_must_exist() {
     let dir = common::temp_dir("run-file");
     let file = dir.join("agent.rig");
     std::fs::write(&file, b"not an archive").unwrap();
+    // A remote runner cannot read the file, so it is sent to `/v1/images`.
     let remote = rig(
         &dir,
         "https://203.0.113.7:9",
         &["run", file.to_str().unwrap(), "hi"],
     );
-    assert_eq!(remote.code, 2, "stderr: {}", remote.stderr);
-    assert!(
-        remote.stderr.contains("is a local file"),
-        "{}",
-        remote.stderr
-    );
+    assert_eq!(remote.code, 1, "stderr: {}", remote.stderr);
+    assert!(remote.stderr.contains("/v1/images"), "{}", remote.stderr);
 
     let stub = Shared::default();
     let (url, _rt) = start(stub.clone());

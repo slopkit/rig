@@ -365,6 +365,7 @@ fn export_image(
             card_json: &card_json,
             tag: &card.tag,
             runnable_name: &runnable_name,
+            omit: None,
         },
         &mut writer,
     )
@@ -469,6 +470,175 @@ fn catalog_image(
     progress(out, &format!("encoding {name} for {}", host.as_str()));
     let image = SystemImage::encode(blobs, host, config, None)?;
     Ok((card, vec![image]))
+}
+
+/// Build a workspace agent here and push the part of its closure `client`'s
+/// runner lacks; returns the `name#sha256:…` address the runner now resolves.
+pub fn push_to_runner(
+    out: &Output,
+    client: &crate::runtime::client::RuntimeClient,
+    reference: &str,
+) -> Result<String, RigError> {
+    use std::collections::{BTreeSet, HashSet};
+    let Prepared {
+        blobs,
+        card,
+        card_json,
+        manifests,
+        ..
+    } = prepare(out, reference, None, false)?;
+    let layers: Vec<(String, &rig_core::oci::manifest::Descriptor)> = manifests[0]
+        .1
+        .layers
+        .iter()
+        .filter_map(|layer| {
+            rig_core::oci::manifest::layer_store_path_info(layer)
+                .map(|info| (info.store_path, layer))
+        })
+        .collect();
+    let asked: Vec<String> = layers.iter().map(|(path, _)| path.clone()).collect();
+    let missing: HashSet<String> = crate::core::async_rt::block_on(client.store_missing(&asked))?
+        .into_iter()
+        .collect();
+    let omit: BTreeSet<String> = layers
+        .iter()
+        .filter(|(path, _)| !missing.contains(path))
+        .map(|(_, layer)| layer.digest.clone())
+        .collect();
+    let total: u64 = layers
+        .iter()
+        .filter(|(path, _)| missing.contains(path))
+        .map(|(_, layer)| layer.size)
+        .sum();
+    progress(
+        out,
+        &format!(
+            "pushing {} of {} store paths ({}) to the runner",
+            missing.len(),
+            layers.len(),
+            human_bytes(total)
+        ),
+    );
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(32);
+    let show = !out.quiet && std::io::IsTerminal::is_terminal(&std::io::stderr()) && total > 0;
+    let writer_thread = std::thread::spawn(move || {
+        let writer = Progress {
+            inner: crate::cli::commands::overlay::ChannelWriter {
+                tx: tx.clone(),
+                buf: Vec::with_capacity(crate::cli::commands::overlay::CHUNK),
+            },
+            sent: 0,
+            total,
+            shown: 0,
+            show,
+        };
+        let mut writer = BufWriter::new(writer);
+        let result = write_archive(
+            &blobs,
+            &ArchiveContents {
+                images: &manifests,
+                runnable: &[],
+                card_json: &card_json,
+                tag: &card.tag,
+                runnable_name: "",
+                omit: Some(&omit),
+            },
+            &mut writer,
+        )
+        .and_then(|summary| {
+            writer
+                .flush()
+                .map_err(|e| RigError::new(format!("the push stream closed: {e}")))?;
+            Ok(summary)
+        });
+        if let Err(err) = &result {
+            let _ = tx.blocking_send(Err(std::io::Error::other(err.message.clone())));
+        }
+        if show {
+            eprintln!();
+        }
+        result
+    });
+    let body = reqwest::Body::wrap_stream(futures_util::stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    }));
+    let pushed = crate::core::async_rt::block_on(client.push_image(body));
+    let written = writer_thread
+        .join()
+        .map_err(|_| RigError::new("the push thread panicked"))?;
+    written?;
+    let pushed = pushed?;
+    pushed
+        .get("address")
+        .and_then(|a| a.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| RigError::new("the runner took the image but named no address"))
+}
+
+/// Send a whole image file to `client`'s runner; returns the address it
+/// recorded. The runner skips the layers its store already holds.
+pub fn push_file_to_runner(
+    client: &crate::runtime::client::RuntimeClient,
+    file: &Path,
+) -> Result<String, RigError> {
+    use std::io::Read;
+    let mut input = fs::File::open(file)
+        .map_err(|e| RigError::new(format!("cannot open {}: {e}", file.display())))?;
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(32);
+    std::thread::spawn(move || loop {
+        let mut chunk = vec![0u8; crate::cli::commands::overlay::CHUNK];
+        match input.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                chunk.truncate(n);
+                if tx.blocking_send(Ok(chunk)).is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                let _ = tx.blocking_send(Err(e));
+                return;
+            }
+        }
+    });
+    let body = reqwest::Body::wrap_stream(futures_util::stream::unfold(rx, |mut rx| async {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    }));
+    let pushed = crate::core::async_rt::block_on(client.push_image(body))?;
+    pushed
+        .get("address")
+        .and_then(|a| a.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| RigError::new("the runner took the image but named no address"))
+}
+
+/// Counts what a push wrote, redrawing one progress line on a terminal.
+struct Progress<W> {
+    inner: W,
+    sent: u64,
+    total: u64,
+    shown: u64,
+    show: bool,
+}
+
+impl<W: Write> Write for Progress<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.sent += n as u64;
+        if self.show && self.sent - self.shown >= 1 << 20 {
+            self.shown = self.sent;
+            eprint!(
+                "\r  {} / {}",
+                human_bytes(self.sent.min(self.total)),
+                human_bytes(self.total)
+            );
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// What an import recorded.

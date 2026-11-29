@@ -356,8 +356,12 @@ pub fn run(out: &Output, args: RunArgs) -> i32 {
         Ok(value) => value,
         Err(err) => return fail(out, err),
     };
+    let client = match client_for(endpoint) {
+        Ok(client) => client,
+        Err(err) => return fail(out, err),
+    };
     // A sealed overlay continues a session as a new one; any other file is
-    // an image archive the local inventory imports.
+    // an image archive: imported locally, or pushed to a remote runner.
     let mut overlay_file = None;
     if let Some(file) = address.file.clone() {
         let file = match existing_file(&file) {
@@ -367,16 +371,12 @@ pub fn run(out: &Output, args: RunArgs) -> i32 {
         if rig_core::oci::overlay::is_overlay_file(&file).unwrap_or(false) {
             overlay_file = Some(file);
         } else {
-            address = match run_file_address(out, &file, local) {
+            address = match run_file_address(out, &client, &file, local) {
                 Ok(address) => address,
                 Err(err) => return fail(out, err),
             };
         }
     }
-    let client = match client_for(endpoint) {
-        Ok(client) => client,
-        Err(err) => return fail(out, err),
-    };
 
     let session = match &overlay_file {
         Some(file) => fork_overlay(out, &client, file, &address, &args, workdir.is_some()),
@@ -400,23 +400,64 @@ pub fn run(out: &Output, args: RunArgs) -> i32 {
         }
         return EXIT_OK;
     }
-    match prompt {
+    // On a remote runner the session's workdir is this project's copy: sync it
+    // before the first turn and again when the run ends.
+    let sync = if local {
+        None
+    } else {
+        runner_spec(&paths, &address, args.runtime)
+            .and_then(|spec| crate::sync::RunSync::begin(&session, &spec))
+    };
+    let code = match prompt {
         Some(prompt) => deliver(out, &client, &session, &prompt),
-        None => chat(out, &client, &session),
+        None => chat(out, &client, &session, sync.as_ref()),
+    };
+    if let Some(sync) = &sync {
+        if let Err(err) = sync.now() {
+            eprintln!("rig: {}", err.message);
+        }
+    }
+    code
+}
+
+/// How a helper process names the runner this run reached: what `--runtime`
+/// takes. `None` for the default local runtime, which needs no sync.
+fn runner_spec(paths: &Paths, address: &Address, runtime: Option<&str>) -> Option<String> {
+    match (&address.runner, runtime) {
+        (Some(Runner::Alias(name)), _) => Some(name.clone()),
+        (Some(Runner::Url(url)), _) => Some(url.clone()),
+        (Some(Runner::Host(host)), _) => Some(host.clone()),
+        (Some(Runner::Ssh { user, host, port }), _) => Some(
+            crate::runtime::ssh::SshTarget {
+                user: user.clone(),
+                host: host.clone(),
+                port: *port,
+            }
+            .url(),
+        ),
+        (Some(Runner::Did(did)), _) => crate::runtime::book::load(paths)
+            .by_did(did)
+            .map(|runner| runner.name.clone()),
+        (None, Some(flag)) => Some(flag.to_string()),
+        (None, None) => crate::runtime::book::load(paths).default,
     }
 }
 
 /// Import an image file into the local inventory and name it by digest, so
 /// the runtime resolves it offline.
-fn run_file_address(out: &Output, file: &Path, local: bool) -> Result<Address, (RigError, i32)> {
+fn run_file_address(
+    out: &Output,
+    client: &RuntimeClient,
+    file: &Path,
+    local: bool,
+) -> Result<Address, (RigError, i32)> {
     if !local {
-        return Err((
-            RigError::new(format!(
-                "{} is a local file and this runtime is remote; it cannot read it. Run it on the local runtime, or publish the image",
-                file.display()
-            )),
-            EXIT_USAGE,
-        ));
+        // The runner reads past the layers its store has; the rest unpack
+        // there, checked against their NAR hashes.
+        progress(out, &format!("sending {} to the runner", file.display()));
+        let address = crate::cli::commands::image_file::push_file_to_runner(client, file)
+            .map_err(|e| (e, EXIT_FAILED))?;
+        return parse_address(&address).map_err(|err| (err, EXIT_FAILED));
     }
     let imported =
         crate::cli::commands::image_file::import_file(out, file).map_err(|e| (e, EXIT_FAILED))?;
@@ -597,20 +638,22 @@ fn ensure_session(
     // session. A local catalog agent builds from this checkout.
     let root = workspace_root();
     let resolved = resolve_session_agent(&root, paths.data_dir(), image).map_err(failed)?;
-    let workspace = if resolved.source == SessionSource::Catalog {
+    // A local runtime resolves the agent's secrets from this machine, so a
+    // missing one is caught here; a remote runner resolves them from its own.
+    let workspace = if resolved.source == SessionSource::Catalog && local {
         let secrets = load_agent_secrets_sync(&root, &resolved.agent).map_err(failed)?;
         assert_required_secrets(&secrets).map_err(failed)?;
-        if !local {
-            return Err((
-                RigError::new(format!(
-                    "'{}' is a workspace agent; a remote runner cannot build it yet — publish it \
-                     (rig publish) and run the published image",
-                    resolved.agent
-                )),
-                EXIT_USAGE,
-            ));
-        }
         Some(root.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    // A remote runner cannot build from this checkout: build here and push
+    // the part of the closure it lacks, then run it there by digest.
+    let pushed = if resolved.source == SessionSource::Catalog && !local {
+        Some(
+            crate::cli::commands::image_file::push_to_runner(out, client, &resolved.agent)
+                .map_err(failed)?,
+        )
     } else {
         None
     };
@@ -621,8 +664,8 @@ fn ensure_session(
     let body = CreateSession {
         // `--new` lets the runtime take the next free suffix.
         name: if args.new { None } else { wanted },
-        image: Some(image.to_string()),
-        agent: resolved.agent.clone(),
+        image: Some(pushed.clone().unwrap_or_else(|| image.to_string())),
+        agent: pushed.clone().unwrap_or_else(|| resolved.agent.clone()),
         backend: Some(args.backend.unwrap_or("nix").to_string()),
         work: None,
         workdir: Some(workdir),
@@ -766,7 +809,12 @@ fn print_line(value: &Value) {
 ///
 /// Agents that declare a `tty` surface will attach to it instead (design,
 /// section 7); until then every agent gets this.
-fn chat(out: &Output, client: &RuntimeClient, session: &RuntimeSession) -> i32 {
+fn chat(
+    out: &Output,
+    client: &RuntimeClient,
+    session: &RuntimeSession,
+    sync: Option<&crate::sync::RunSync>,
+) -> i32 {
     let color = out.color && std::io::stderr().is_terminal();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
     std::thread::spawn(move || {
@@ -808,6 +856,12 @@ fn chat(out: &Output, client: &RuntimeClient, session: &RuntimeSession) -> i32 {
         let prompt = line.trim();
         if prompt.is_empty() {
             continue;
+        }
+        // Edits made here since the last turn reach the runner before this one.
+        if let Some(sync) = sync {
+            if let Err(err) = sync.now() {
+                eprintln!("rig: {}", err.message);
+            }
         }
         let mut renderer = Renderer::new(std::io::stdout(), std::io::stderr(), color);
         let result = block_on(async {

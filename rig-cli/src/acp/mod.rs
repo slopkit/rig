@@ -3,4 +3,3 @@
 
 pub mod editor;
 pub mod relay;
-pub mod sync;

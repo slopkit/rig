@@ -55,6 +55,10 @@ pub struct ArchiveContents<'a> {
     pub tag: &'a str,
     /// `name:tag` a container engine loads the runnable image as.
     pub runnable_name: &'a str,
+    /// Layer digests to leave out: what the receiving store already holds
+    /// (a closure push). Such an archive reads only with
+    /// [`read_archive_with`] and a `present` that vouches for them.
+    pub omit: Option<&'a BTreeSet<String>>,
 }
 
 /// Write the archive for `contents`, all of whose blobs are in `blobs`.
@@ -69,6 +73,7 @@ pub fn write_archive<W: Write>(
         card_json,
         tag: ref_name,
         runnable_name,
+        omit,
     } = *contents;
     let Some((_, first)) = images.first() else {
         return Err(RigError::new("nothing to export: no system's image"));
@@ -191,7 +196,9 @@ pub fn write_archive<W: Write>(
     let mut layers = 0;
     for (_, manifest) in images.iter().chain(runnable) {
         for layer in &manifest.layers {
-            if !written.insert(layer.digest.clone()) {
+            if omit.is_some_and(|omit| omit.contains(&layer.digest))
+                || !written.insert(layer.digest.clone())
+            {
                 continue;
             }
             let path = blobs.blob_path(&layer.digest);
@@ -271,7 +278,19 @@ pub fn read_archive<R: Read>(
     input: R,
     system: &str,
     spill_dir: &Path,
+    on_layer: impl FnMut(&Descriptor, &mut dyn Read) -> Result<(), RigError>,
+) -> Result<ReadArchive, RigError> {
+    read_archive_with(input, system, spill_dir, on_layer, |_| false)
+}
+
+/// [`read_archive`], where a layer the archive leaves out is fine when
+/// `present` says the receiver already has it.
+pub fn read_archive_with<R: Read>(
+    input: R,
+    system: &str,
+    spill_dir: &Path,
     mut on_layer: impl FnMut(&Descriptor, &mut dyn Read) -> Result<(), RigError>,
+    present: impl Fn(&Descriptor) -> bool,
 ) -> Result<ReadArchive, RigError> {
     let mut state = ReadState::default();
     let mut archive = tar::Archive::new(input);
@@ -349,7 +368,7 @@ pub fn read_archive<R: Read>(
         let _ = fs::remove_file(path);
     }
     for layer in &manifest.layers {
-        if !state.delivered.contains(&layer.digest) {
+        if !state.delivered.contains(&layer.digest) && !present(layer) {
             return Err(RigError::new(format!(
                 "the archive is missing the layer for {}",
                 layer

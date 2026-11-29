@@ -30,6 +30,7 @@ mod prompt_stream;
 mod reject;
 mod runner;
 mod ssh_server;
+mod store_push;
 mod web;
 mod webhooks;
 mod ws;
@@ -419,7 +420,13 @@ fn router(state: AppState) -> Router {
                 // Any durable token may bind a key to itself; the handler
                 // checks the credential, because the bearer layer would also
                 // admit tokens that cannot hold one.
-                .route("/ssh-keys", post(runner::add_ssh_key)),
+                .route("/ssh-keys", post(runner::add_ssh_key))
+                // `store:write` or administrative, checked in the handlers.
+                .route("/store/missing", post(store_push::missing))
+                .route(
+                    "/images",
+                    post(store_push::import).layer(axum::extract::DefaultBodyLimit::disable()),
+                ),
         )
         .merge(scoped);
 
@@ -1499,7 +1506,7 @@ fn bad_request_or_not_found(err: rig_core::core::error::RigError) -> Response {
     }
 }
 
-fn internal(err: rig_core::core::error::RigError) -> Response {
+pub(crate) fn internal(err: rig_core::core::error::RigError) -> Response {
     tracing::error!("{err}");
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}\n")).into_response()
 }
@@ -1648,6 +1655,58 @@ mod tests {
         let again = test_state(dir.path());
         let (_, body) = call(again, get("/.well-known/rig", None)).await;
         assert_eq!(body["did"].as_str().unwrap(), did);
+    }
+
+    #[tokio::test]
+    async fn the_store_answers_what_it_lacks_to_store_writers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let have = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-have";
+        let lack = "/nix/store/zyxwvsrqpnmlkjihgfdcba9876543210-lack";
+        std::fs::create_dir_all(rig_core::registry::local_images::realized_store_path(
+            &dir.path().join("store"),
+            have,
+        ))
+        .unwrap();
+        let body = serde_json::json!({ "paths": [have, lack] }).to_string();
+        let session = state
+            .tokens
+            .mint(TokenSpec::session("s1", &[scope::STORE_WRITE], 60_000));
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/store/missing", Some(&session.token), &body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a session-bound token pushes nothing"
+        );
+        let writer = state.tokens.mint(TokenSpec {
+            session_id: None,
+            scopes: vec![scope::STORE_WRITE.into()],
+            ttl_ms: 60_000,
+            one_time: false,
+        });
+        let (status, answer) = call(
+            state.clone(),
+            post("/v1/store/missing", Some(&writer.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["missing"], serde_json::json!([lack]));
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/store/missing",
+                Some("global-token"),
+                r#"{"paths":["/nix/store/../../etc/passwd"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(state, post("/v1/images", Some(&session.token), "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

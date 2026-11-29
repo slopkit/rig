@@ -91,8 +91,13 @@ pub fn parse_address(raw: &str) -> Result<Address, RigError> {
     if is_file_address(trimmed) {
         // `./review-42.rig@prod`: a file with a runner. Only a `.rig` name
         // takes one, so a path that merely contains `@` stays a path.
-        if let Some((file, runner)) = trimmed.rsplit_once('@') {
-            if file.ends_with(".rig") && !runner.is_empty() {
+        // Split after the `.rig` name, not at the last `@`: a runner may hold
+        // one of its own (`./x.rig@[me@box]`).
+        let split = trimmed
+            .find(".rig@")
+            .map(|at| (&trimmed[..at + 4], &trimmed[at + 5..]));
+        if let Some((file, runner)) = split {
+            if !runner.is_empty() {
                 let (runner, session) = split_runner_session(runner, raw)?;
                 if session.is_some() {
                     return Err(RigError::new(format!(
@@ -459,6 +464,13 @@ mod tests {
         let a = parse_address("/srv/a@b/x").unwrap();
         assert_eq!(a.file, Some(PathBuf::from("/srv/a@b/x")));
         assert!(parse_address("./x.rig@local/s").is_err());
+        let ssh = parse_address("./x.rig@[ssh://me@box:2222]").unwrap();
+        assert_eq!(ssh.file, Some(PathBuf::from("./x.rig")));
+        assert!(
+            matches!(ssh.runner, Some(Runner::Ssh { .. })),
+            "{:?}",
+            ssh.runner
+        );
     }
 
     #[test]

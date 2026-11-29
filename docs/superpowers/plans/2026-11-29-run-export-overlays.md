@@ -323,6 +323,22 @@ Pushing a second agent that shares glibc uploads no shared blob.
 - A tampered path is rejected.
 - A file edited on either side syncs in both directions during a run.
 
+**Done (phase 11):**
+- `POST /v1/store/missing` and `POST /v1/images`, gated by `store:write`.
+- `rig run <workspace-agent>@runner` and `rig run ./x.rig@runner` push to a remote runner.
+  Checked against a scratch runner over SSH: 14 of 79 paths (59.6 MB) on the first run, 0 bytes
+  on the second, then a real turn.
+- `rig-cli/src/sync/` (moved out of `rig acp`) with `RunSync` for `rig run`.
+- Exec channel `{"eof":true}`, found because Autobahn's agent upload never finished.
+- **Deviation:** one `POST /v1/images` carrying an image file with the missing layers instead
+  of `PUT /v1/store/paths/<hash>` per path. One stream, the archive importer's NAR check, and
+  no partially registered closure. `rig run` syncs once per turn (`autobahn sync`) instead of
+  running a watcher, so it never touches the user's Autobahn configuration.
+- **Not yet:** `rig attach` does not sync. A file push sends the whole file, not only the
+  missing layers. End-to-end sync is unverified: the nix-built Autobahn agent cannot start
+  in a session root that lacks its glibc (see AGENTS.md). Up to the agent start it was
+  checked by hand: the shim, the exec channel moving 3 MB in 0.4 s over SSH, and the upload.
+
 ## 12. TTY surfaces and the session environment
 
 **TTY surfaces**

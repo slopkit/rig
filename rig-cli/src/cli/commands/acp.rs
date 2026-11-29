@@ -39,11 +39,11 @@ pub fn run(
         }
     }
     // A local runtime shares this machine, so its files need no synchronization.
-    let sync: Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>> =
+    let sync: Option<std::sync::Arc<dyn crate::sync::SyncControl>> =
         if endpoint::is_local_url(&endpoint.base_url) {
             None
         } else {
-            Some(std::sync::Arc::new(crate::acp::sync::RemoteSync::new(
+            Some(std::sync::Arc::new(crate::sync::RemoteSync::new(
                 &endpoint.base_url,
             )))
         };

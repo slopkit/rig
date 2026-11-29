@@ -388,6 +388,63 @@ impl RuntimeClient {
             .map_err(|e| RigError::new(format!("invalid session response: {e}")))
     }
 
+    /// `POST /v1/store/missing`: which of `paths` the runner's store lacks.
+    pub async fn store_missing(&self, paths: &[String]) -> Result<Vec<String>, RigError> {
+        let response = self
+            .authed(reqwest::Method::POST, "/v1/store/missing")
+            .json(&serde_json::json!({ "paths": paths }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(RigError::new(
+                "this runner cannot take a closure push; update it",
+            ));
+        }
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(RigError::new(format!(
+                "the runner refused the closure push: {status} {}",
+                body.get("error").and_then(|e| e.as_str()).unwrap_or("")
+            )));
+        }
+        Ok(body
+            .get("missing")
+            .and_then(|m| m.as_array())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// `POST /v1/images`: an image file holding the layers the runner lacks.
+    pub async fn push_image(&self, body: reqwest::Body) -> Result<serde_json::Value, RigError> {
+        let response = self
+            .stream
+            .post(self.url("/v1/images"))
+            .bearer_auth(&self.endpoint.token)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/vnd.oci.image.layout.v1+tar",
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(connect_error)?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(RigError::new(format!(
+                "the runner refused the image: {status} {}",
+                body.get("error").and_then(|e| e.as_str()).unwrap_or("")
+            )));
+        }
+        Ok(body)
+    }
+
     /// `POST /v1/sessions/import` with a sealed overlay file, for the runner
     /// to open with its own key.
     pub async fn import_sealed_overlay(
