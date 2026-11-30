@@ -146,6 +146,9 @@ let
     // {
       contextEnv = agent.contextEnv;
     }
+    // lib.optionalAttrs ((agent.tty or null) != null) {
+      inherit (agent) tty;
+    }
   );
 
   # Collect file contributions in compose order.

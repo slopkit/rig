@@ -273,8 +273,11 @@ pub fn background_with(
     // A composed dev stack can pre-start the runtime and point the CLI at it
     // with RIG_RUNTIME_URL. Probe that endpoint first: if it answers, it is the
     // runtime this call would ensure, so never replace it or download another.
+    // Only an explicit override counts: a saved default runner that happens to
+    // live on localhost is not the background runtime.
+    let overridden = crate::core::env::env_first(&["RIG_RUNTIME_URL", "KIT_RUNTIME_URL"]).is_some();
     let resolved = endpoint::resolve(paths);
-    if endpoint::is_local_url(&resolved.base_url) && probe(&resolved).is_some() {
+    if overridden && endpoint::is_local_url(&resolved.base_url) && probe(&resolved).is_some() {
         return Ok(EnsureResult {
             started: false,
             url: resolved.base_url,

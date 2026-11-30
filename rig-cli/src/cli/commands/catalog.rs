@@ -243,10 +243,6 @@ pub fn remove(
     runtime: Option<&str>,
     out: &Output,
 ) -> i32 {
-    if let Some(url) = runtime {
-        std::env::set_var("RIG_RUNTIME_URL", url);
-        std::env::set_var("KIT_RUNTIME_URL", url);
-    }
     let paths = Paths::from_env();
     let db = match open_rig_db(paths.data_dir()) {
         Ok(db) => db,
@@ -257,7 +253,7 @@ pub fn remove(
     };
 
     let list_sessions = || -> Result<Vec<SessionRef>, RigError> {
-        let endpoint = crate::runtime::endpoint::resolve(&paths);
+        let endpoint = crate::runtime::endpoint::resolve_flag(&paths, runtime)?;
         let client = crate::runtime::client::RuntimeClient::new(endpoint)?;
         let sessions = crate::core::async_rt::block_on(client.list())?;
         Ok(sessions
@@ -306,7 +302,7 @@ mod tests {
         LocalLayer {
             name: name.to_string(),
             tag: tag.to_string(),
-            image: format!("https://repo.slopkit.dev/layers/{name}@{tag}"),
+            image: format!("https://repo.slopkit.dev/layers/{name}/tags/{tag}"),
             used_by: used_by.iter().map(|s| s.to_string()).collect(),
             ..LocalLayer::default()
         }
@@ -316,7 +312,7 @@ mod tests {
         LocalAgent {
             name: name.to_string(),
             tag: tag.to_string(),
-            image: format!("https://repo.slopkit.dev/agents/{name}@{tag}"),
+            image: format!("https://repo.slopkit.dev/agents/{name}/tags/{tag}"),
             compose: compose.iter().map(|s| s.to_string()).collect(),
             ..LocalAgent::default()
         }

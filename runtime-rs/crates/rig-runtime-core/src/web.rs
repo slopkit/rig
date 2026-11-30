@@ -255,11 +255,11 @@ fn option_from_catalog(entry: &RepoCatalogEntry) -> StartAgentOption {
     }
 }
 
-/// The pullable ref for a catalog entry, falling back to `name@latest` when the
+/// The pullable ref for a catalog entry, falling back to `name:latest` when the
 /// entry carries no `image`.
 fn catalog_image_ref(entry: &RepoCatalogEntry) -> String {
     if entry.image.is_empty() {
-        format!("{}@{}", entry.name, entry.latest)
+        format!("{}:{}", entry.name, entry.latest)
     } else {
         entry.image.clone()
     }
@@ -413,7 +413,7 @@ mod tests {
         description: &str,
     ) {
         let repo = "https://repo.slopkit.dev";
-        let image = format!("{repo}/agents/{name}@{tag}");
+        let image = format!("{repo}/agents/{name}/tags/{tag}");
         let card = ArtifactCard {
             kind: ImageKind::Agent,
             name: name.to_string(),
@@ -456,7 +456,7 @@ mod tests {
             name: name.to_string(),
             latest: tag.to_string(),
             description: text.to_string(),
-            image: format!("https://repo.slopkit.dev/agents/{name}@{tag}"),
+            image: format!("https://repo.slopkit.dev/agents/{name}/tags/{tag}"),
             avatar_url: avatar.to_string(),
             ..Default::default()
         }
@@ -471,7 +471,7 @@ mod tests {
                 ImageKind::Agent,
                 "operator",
                 "latest",
-                "https://repo.slopkit.dev/agents/operator@latest/avatar.png",
+                "https://repo.slopkit.dev/agents/operator/tags/latest/avatar.png",
                 "the operator agent",
             )],
         );
@@ -479,12 +479,15 @@ mod tests {
         let row = &options[0];
         assert_eq!(row.name, "operator");
         assert_eq!(row.tag, "latest");
-        assert_eq!(row.image, "https://repo.slopkit.dev/agents/operator@latest");
+        assert_eq!(
+            row.image,
+            "https://repo.slopkit.dev/agents/operator/tags/latest"
+        );
         assert!(!row.pulled);
         assert_eq!(row.description, "the operator agent");
         assert_eq!(
             row.avatar_src,
-            "https://repo.slopkit.dev/agents/operator@latest/avatar.png"
+            "https://repo.slopkit.dev/agents/operator/tags/latest/avatar.png"
         );
     }
 
@@ -505,7 +508,7 @@ mod tests {
                 ImageKind::Agent,
                 "deepwriter",
                 "latest",
-                "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.png",
+                "https://repo.slopkit.dev/agents/deepwriter/tags/latest/avatar.png",
                 "writes deeply",
             )],
         );
@@ -514,7 +517,7 @@ mod tests {
         // The DB ref is what actually starts; the catalog only fills gaps.
         assert_eq!(
             row.image,
-            "https://repo.slopkit.dev/agents/deepwriter@latest"
+            "https://repo.slopkit.dev/agents/deepwriter/tags/latest"
         );
         assert_eq!(row.description, "writes deeply");
         assert!(row.pulled, "a local row is still what starts");
@@ -537,7 +540,7 @@ mod tests {
                 ImageKind::Agent,
                 "deepwriter",
                 "latest",
-                "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.png",
+                "https://repo.slopkit.dev/agents/deepwriter/tags/latest/avatar.png",
                 "catalog description",
             )],
         );
@@ -564,7 +567,7 @@ mod tests {
                 ImageKind::Agent,
                 "deepwriter",
                 "latest",
-                "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.png",
+                "https://repo.slopkit.dev/agents/deepwriter/tags/latest/avatar.png",
                 "",
             )],
         );
@@ -583,13 +586,13 @@ mod tests {
                 ImageKind::Agent,
                 "operator",
                 "latest",
-                "https://repo.slopkit.dev/agents/operator@latest/avatar.png",
+                "https://repo.slopkit.dev/agents/operator/tags/latest/avatar.png",
                 "",
             )],
         );
         assert_eq!(
             options[0].avatar_src,
-            "https://repo.slopkit.dev/agents/operator@latest/avatar.png"
+            "https://repo.slopkit.dev/agents/operator/tags/latest/avatar.png"
         );
         assert!(options[0].avatar_from_card);
     }
@@ -818,7 +821,7 @@ mod tests {
 
     #[test]
     fn a_reachable_repository_lists_its_agents_alongside_the_pulled_ones() {
-        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator@latest","avatarUrl":""}],"layers":[]}"#;
+        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator/tags/latest","avatarUrl":""}],"layers":[]}"#;
         let (url, hits) = stub_server("200 OK", body);
         let cache = CatalogCache::new(Duration::from_secs(300));
         let repos = vec![url];

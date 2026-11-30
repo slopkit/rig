@@ -593,7 +593,7 @@ publish-npm:
         - .npmrc
         - .gitlab-ci.yml
 
-# Every kitCatalog layer, then every agent. @latest always considered; extra
+# Every kitCatalog layer, then every agent. `:latest` always considered; extra
 # --tag values (commit SHA) are written only when that image's storePath changes.
 publish-images:
   tags:

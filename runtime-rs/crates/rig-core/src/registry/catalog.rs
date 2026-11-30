@@ -291,7 +291,7 @@ mod tests {
             .iter()
             .map(|(name, tag)| {
                 format!(
-                    r#"{{"kind":"agent","name":"{name}","latest":"{tag}","description":"d","image":"https://repo.test/agents/{name}@{tag}","avatarUrl":"https://repo.test/agents/{name}@{tag}/avatar.png"}}"#
+                    r#"{{"kind":"agent","name":"{name}","latest":"{tag}","description":"d","image":"https://repo.test/agents/{name}/tags/{tag}","avatarUrl":"https://repo.test/agents/{name}/tags/{tag}/avatar.png"}}"#
                 )
             })
             .collect();
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(agents[0].name, "deepwriter");
         assert_eq!(
             agents[0].image,
-            "https://repo.test/agents/deepwriter@latest".to_string()
+            "https://repo.test/agents/deepwriter/tags/latest".to_string()
         );
     }
 

@@ -255,12 +255,12 @@ mod tests {
         let out = declare_flake_input(
             text,
             "gitlab",
-            "https://repo.slopkit.dev/layers/gitlab@latest/flake.tar.gz",
+            "https://repo.slopkit.dev/layers/gitlab/tags/latest/flake.tar.gz",
         )
         .unwrap();
         assert_eq!(
             out,
-            "{\n  inputs.\"gitlab\".url = \"https://repo.slopkit.dev/layers/gitlab@latest/flake.tar.gz\";\n\n  description = \"rig workspace\";\n  inputs.rig.url = \"git+https://x\";\n  outputs = args: args.rig.lib.workspace args;\n}\n"
+            "{\n  inputs.\"gitlab\".url = \"https://repo.slopkit.dev/layers/gitlab/tags/latest/flake.tar.gz\";\n\n  description = \"rig workspace\";\n  inputs.rig.url = \"git+https://x\";\n  outputs = args: args.rig.lib.workspace args;\n}\n"
         );
     }
 

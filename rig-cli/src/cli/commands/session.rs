@@ -1,4 +1,4 @@
-//! `rig session list|get|suspend|resume` (create lands separately).
+//! `rig session create|list|get|prompt|suspend|resume`.
 
 use std::time::Instant;
 
@@ -15,6 +15,7 @@ use crate::runtime::session::{CreateSession, RuntimeSession, WorkdirSpec};
 use crate::runtime::supervisor;
 use rig_core::analytics::lifecycle::{self, RuntimeConnected};
 use rig_core::analytics::sanitize::sanitize_agent_ref;
+use rig_core::registry::pull::PullPolicy;
 use rig_core::session::agent::{resolve_session_agent, SessionSource};
 use rig_core::session::secrets::{assert_required_secrets, load_agent_secrets_sync};
 
@@ -47,9 +48,9 @@ pub fn format_session_rows(sessions: &[RuntimeSession]) -> String {
 
 /// Resolve a client, auto-starting a local background runtime when the target is
 /// local and `--runtime` was not given.
-fn client(out: &Output, runtime: Option<&str>) -> Result<RuntimeClient, i32> {
+pub(crate) fn client(out: &Output, runtime: Option<&str>) -> Result<RuntimeClient, i32> {
     let paths = Paths::from_env();
-    // `--runtime` takes a URL or a name saved by `rig runtime use`, the same way
+    // `--runtime` takes a URL or a name saved by `rig runtime login`, the same way
     // `rig acp --runtime` does.
     let endpoint = match resolve_flag(&paths, runtime) {
         Ok(endpoint) => endpoint,
@@ -58,7 +59,7 @@ fn client(out: &Output, runtime: Option<&str>) -> Result<RuntimeClient, i32> {
             return Err(1);
         }
     };
-    if runtime.is_none() && is_local_url(&endpoint.base_url) {
+    if matches!(runtime, None | Some("local")) && is_local_url(&endpoint.base_url) {
         if let Err(err) = supervisor::background(&paths, None, None) {
             out.error(&err);
             return Err(1);
@@ -103,16 +104,70 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
             action(out, target, runtime.as_deref(), "suspend")
         }
         SessionCmd::Resume { target, runtime } => action(out, target, runtime.as_deref(), "resume"),
+        SessionCmd::Push {
+            target,
+            destination,
+            to,
+            now,
+            runtime,
+        } => crate::cli::commands::overlay::push(
+            out,
+            destination,
+            crate::cli::commands::overlay::ExportArgs {
+                target,
+                output: std::path::Path::new(""),
+                to,
+                now: *now,
+                runtime: runtime.as_deref(),
+            },
+        ),
+        SessionCmd::Move {
+            target,
+            runner,
+            now,
+            keep,
+            runtime,
+        } => crate::cli::commands::overlay::move_session(
+            out,
+            runner,
+            *keep,
+            crate::cli::commands::overlay::ExportArgs {
+                target,
+                output: std::path::Path::new(""),
+                to: &[],
+                now: *now,
+                runtime: runtime.as_deref(),
+            },
+        ),
+        SessionCmd::Export {
+            target,
+            output,
+            to,
+            now,
+            runtime,
+        } => crate::cli::commands::overlay::export(
+            out,
+            crate::cli::commands::overlay::ExportArgs {
+                target,
+                output,
+                to,
+                now: *now,
+                runtime: runtime.as_deref(),
+            },
+        ),
+        SessionCmd::Prompt {
+            target,
+            text,
+            runtime,
+        } => crate::cli::commands::run::session_prompt(out, target, text, runtime.as_deref()),
         SessionCmd::Create {
             agent,
             name,
             backend,
             prompt,
-            workdir_host,
-            workdir_clone,
-            workdir_persistent,
-            workdir_ref,
-            workdir_depth,
+            workdir,
+            clone_depth,
+            pull,
             runtime,
         } => create(
             out,
@@ -121,11 +176,9 @@ pub fn dispatch(cmd: &SessionCmd, out: &Output) -> i32 {
                 name: name.as_deref(),
                 backend: backend.as_deref(),
                 prompt: prompt.as_deref(),
-                workdir_host: workdir_host.as_deref(),
-                workdir_clone: workdir_clone.as_deref(),
-                workdir_persistent: workdir_persistent.as_deref(),
-                workdir_ref: workdir_ref.as_deref(),
-                workdir_depth: workdir_depth.as_deref(),
+                workdir: workdir.as_deref(),
+                clone_depth: *clone_depth,
+                pull: *pull,
                 runtime: runtime.as_deref(),
             },
         ),
@@ -137,64 +190,19 @@ struct CreateArgs<'a> {
     name: Option<&'a str>,
     backend: Option<&'a str>,
     prompt: Option<&'a str>,
-    workdir_host: Option<&'a str>,
-    workdir_clone: Option<&'a str>,
-    workdir_persistent: Option<&'a str>,
-    workdir_ref: Option<&'a str>,
-    workdir_depth: Option<&'a str>,
+    workdir: Option<&'a str>,
+    clone_depth: Option<u32>,
+    pull: Option<PullPolicy>,
     runtime: Option<&'a str>,
 }
 
 fn workdir_for(args: &CreateArgs) -> Result<Option<WorkdirSpec>, RigError> {
-    let selected = [
-        args.workdir_host.is_some(),
-        args.workdir_clone.is_some(),
-        args.workdir_persistent.is_some(),
-    ]
-    .into_iter()
-    .filter(|set| *set)
-    .count();
-    if selected > 1 {
-        return Err(RigError::new(
-            "session create accepts exactly one of --workdir-host, --workdir-clone, or --workdir-persistent",
-        ));
+    if args.workdir.is_none() && args.clone_depth.is_some() {
+        return Err(RigError::new("--clone-depth requires --workdir clone:URL"));
     }
-    if args.workdir_ref.is_some() && args.workdir_clone.is_none() {
-        return Err(RigError::new("--workdir-ref requires --workdir-clone"));
-    }
-    if args.workdir_depth.is_some() && args.workdir_clone.is_none() {
-        return Err(RigError::new("--workdir-depth requires --workdir-clone"));
-    }
-    let depth = args
-        .workdir_depth
-        .map(|value| {
-            value.parse::<u32>().map_err(|_| {
-                RigError::new(format!(
-                    "--workdir-depth expects a number of commits (0 = full history), got {value:?}"
-                ))
-            })
-        })
-        .transpose()?;
-    Ok(
-        match (
-            args.workdir_host,
-            args.workdir_clone,
-            args.workdir_persistent,
-        ) {
-            (Some(path), _, _) => Some(WorkdirSpec::Host {
-                path: path.to_string(),
-            }),
-            (_, Some(url), _) => Some(WorkdirSpec::Clone {
-                url: url.to_string(),
-                r#ref: args.workdir_ref.map(str::to_string),
-                depth,
-            }),
-            (_, _, Some(name)) => Some(WorkdirSpec::Persistent {
-                name: name.to_string(),
-            }),
-            _ => None,
-        },
-    )
+    args.workdir
+        .map(|raw| crate::cli::commands::run::parse_workdir(raw, args.clone_depth))
+        .transpose()
 }
 
 fn create(out: &Output, args: CreateArgs) -> i32 {
@@ -247,6 +255,10 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
             .prompt
             .map(|prompt| serde_json::json!({ "prompt": prompt })),
         workdir,
+        guest_workdir: None,
+        workspace: (resolved.source == SessionSource::Catalog)
+            .then(|| root.to_string_lossy().into_owned()),
+        pull: args.pull,
     };
 
     // `runtime.connected` is emitted for the create request only, and only when
@@ -295,7 +307,7 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
         return 1;
     }
 
-    let login = block_on(client.create_login_ticket()).ok().flatten();
+    let login = login_ticket(&client);
     out.human(&format_session_started(
         &session,
         &client.base_url(),
@@ -305,12 +317,31 @@ fn create(out: &Output, args: CreateArgs) -> i32 {
 }
 
 /// Human `session create` summary (5 lines), matching `formatSessionStarted`.
+/// A one-time page login, unless the page is out of reach (an SSH tunnel).
+pub fn login_ticket(client: &RuntimeClient) -> Option<String> {
+    if crate::runtime::ssh::is_tunnel(&client.base_url()) {
+        return None;
+    }
+    block_on(client.create_login_ticket()).ok().flatten()
+}
+
 pub fn format_session_started(
     session: &RuntimeSession,
     runtime_url: &str,
     login: Option<&str>,
 ) -> String {
     let name = session.label();
+    // A runner reached over SSH sits behind a tunnel that closes with this
+    // command, so a link to it would lead nowhere.
+    if crate::runtime::ssh::is_tunnel(runtime_url) {
+        return [
+            format!("{name}  {}", session.status),
+            format!("agent    {}", session.agent),
+            format!("backend {}", session.backend),
+            format!("id       {}", session.id),
+        ]
+        .join("\n");
+    }
     let origin = url::Url::parse(runtime_url)
         .map(|u| u.origin().ascii_serialization())
         .unwrap_or_else(|_| runtime_url.trim_end_matches('/').to_string());

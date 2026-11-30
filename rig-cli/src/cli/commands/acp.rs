@@ -1,7 +1,7 @@
 //! `rig acp`: an ACP agent over stdio that relays to a runtime.
 //!
 //! Editor: T3 Code and Zed launch this as a local ACP command. `--runtime` takes
-//! a URL or a name saved by `rig runtime use`, so one command works for a local
+//! a URL or a name saved by `rig runtime login`, so one command works for a local
 //! runtime and for a remote one.
 
 use crate::acp::editor::Editor;
@@ -39,11 +39,11 @@ pub fn run(
         }
     }
     // A local runtime shares this machine, so its files need no synchronization.
-    let sync: Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>> =
+    let sync: Option<std::sync::Arc<dyn crate::sync::SyncControl>> =
         if endpoint::is_local_url(&endpoint.base_url) {
             None
         } else {
-            Some(std::sync::Arc::new(crate::acp::sync::RemoteSync::new(
+            Some(std::sync::Arc::new(crate::sync::RemoteSync::new(
                 &endpoint.base_url,
             )))
         };
@@ -111,7 +111,18 @@ pub fn connect(
     };
     // The scoped token replaces whatever this runtime had saved: it is what the
     // link was minted for.
-    if let Err(err) = crate::runtime::book::login(&paths, &endpoint.base_url, &token, None) {
+    let did = block_on(client.well_known()).ok().map(|known| known.did);
+    let name = crate::runtime::book::default_name_for_url(&endpoint.base_url);
+    if let Err(err) = crate::runtime::book::add(
+        &paths,
+        crate::runtime::book::SavedRunner {
+            name,
+            url: endpoint.base_url.clone(),
+            token: token.clone(),
+            did,
+        },
+        true,
+    ) {
         out.error(&err);
         return 1;
     }
@@ -261,43 +272,25 @@ pub fn parse_ssh_argv(argv: &[String]) -> Option<String> {
     Some(command.join(" "))
 }
 
-/// The workdir flags are mutually exclusive; clap enforces one of each kind.
-pub fn workdir_from_flags(
-    persistent: Option<&str>,
-    clone: Option<&str>,
-    git_ref: Option<&str>,
-    depth: Option<&str>,
+/// `rig acp --workdir`: the editor's own path is already the host bind, so
+/// only `persistent:NAME` and `clone:URL[#REF]` make sense here.
+pub fn workdir_from_flag(
+    workdir: Option<&str>,
+    clone_depth: Option<u32>,
 ) -> Result<Option<WorkdirSpec>, crate::core::error::RigError> {
-    if depth.is_some() && clone.is_none() {
-        return Err(crate::core::error::RigError::new(
-            "--workdir-depth only applies to --workdir-clone",
-        ));
-    }
-    let depth = depth
-        .map(|value| {
-            value.parse::<u32>().map_err(|_| {
-                crate::core::error::RigError::new(format!(
-                    "--workdir-depth expects a number of commits (0 = full history), got {value:?}"
-                ))
-            })
-        })
-        .transpose()?;
-    match (persistent, clone) {
-        (Some(_), Some(_)) => Err(crate::core::error::RigError::new(
-            "--workdir-persistent and --workdir-clone are mutually exclusive",
+    let Some(raw) = workdir else {
+        if clone_depth.is_some() {
+            return Err(crate::core::error::RigError::new(
+                "--clone-depth requires --workdir clone:URL",
+            ));
+        }
+        return Ok(None);
+    };
+    match crate::cli::commands::run::parse_workdir(raw, clone_depth)? {
+        WorkdirSpec::Host { .. } => Err(crate::core::error::RigError::new(
+            "rig acp binds the editor's project already; --workdir takes persistent:NAME or clone:URL[#REF]",
         )),
-        (None, None) if git_ref.is_some() => Err(crate::core::error::RigError::new(
-            "--workdir-ref only applies to --workdir-clone",
-        )),
-        (None, None) => Ok(None),
-        (Some(name), None) => Ok(Some(WorkdirSpec::Persistent {
-            name: name.to_string(),
-        })),
-        (None, Some(url)) => Ok(Some(WorkdirSpec::Clone {
-            url: url.to_string(),
-            r#ref: git_ref.map(str::to_string),
-            depth,
-        })),
+        spec => Ok(Some(spec)),
     }
 }
 
@@ -306,41 +299,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn workdir_flags_map_to_one_kind() {
+    fn the_workdir_flag_takes_runtime_side_kinds_only() {
+        assert_eq!(workdir_from_flag(None, None).expect("none"), None);
         assert_eq!(
-            workdir_from_flags(None, None, None, None).expect("none"),
-            None
-        );
-        assert_eq!(
-            workdir_from_flags(Some("editor"), None, None, None).expect("persistent"),
+            workdir_from_flag(Some("persistent:editor"), None).expect("persistent"),
             Some(WorkdirSpec::Persistent {
                 name: "editor".to_string()
             })
         );
         assert_eq!(
-            workdir_from_flags(None, Some("https://git.example/app"), Some("main"), None)
-                .expect("clone"),
+            workdir_from_flag(Some("clone:https://git.example/app#main"), Some(0)).expect("clone"),
             Some(WorkdirSpec::Clone {
                 url: "https://git.example/app".to_string(),
                 r#ref: Some("main".to_string()),
-                depth: None,
-            })
-        );
-        assert_eq!(
-            workdir_from_flags(None, Some("https://git.example/app"), None, Some("0"))
-                .expect("full clone"),
-            Some(WorkdirSpec::Clone {
-                url: "https://git.example/app".to_string(),
-                r#ref: None,
                 depth: Some(0),
             })
         );
-        assert!(workdir_from_flags(Some("a"), Some("b"), None, None).is_err());
-        assert!(workdir_from_flags(None, None, Some("main"), None).is_err());
-        assert!(
-            workdir_from_flags(None, Some("https://git.example/app"), None, Some("x")).is_err()
-        );
-        assert!(workdir_from_flags(Some("editor"), None, None, Some("0")).is_err());
+        assert!(workdir_from_flag(Some("host:/x"), None).is_err());
+        assert!(workdir_from_flag(None, Some(0)).is_err());
+        assert!(workdir_from_flag(Some("persistent:editor"), Some(0)).is_err());
     }
 
     #[test]

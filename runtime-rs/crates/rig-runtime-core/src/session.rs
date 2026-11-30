@@ -139,6 +139,10 @@ pub struct SessionRecord {
     /// out of band so resume/replay still has the create-time env.
     #[serde(skip_serializing)]
     pub env: BTreeMap<String, String>,
+    /// `env` as the store keeps it: age-encrypted to the runner's identity key.
+    /// The store opens it into `env` on read; it is never serialized.
+    #[serde(default, skip_serializing)]
+    pub env_sealed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +172,13 @@ pub struct SessionRecord {
     pub recycled_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<SessionLifecycle>,
+    /// Workspace a catalog agent was built from (see [`SessionSpec::workspace`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// OCI manifest digest of the image the session was created from, so an
+    /// export or a resume names exactly that image after its tag moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -241,6 +252,26 @@ pub struct SessionSpec {
     /// project directory so the agent's file paths resolve in the editor.
     pub guest_workdir: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// Workspace directory a catalog agent builds from. The CLI sends its own
+    /// project root so a local runtime builds the checkout the user is in,
+    /// not the runtime's working directory.
+    pub workspace: Option<String>,
+    /// How the image is fetched: inventory first (`missing`), registry only
+    /// (`always`), or offline (`never`). `None` picks per ref
+    /// ([`rig_core::registry::pull::PullPlan::for_ref`]).
+    pub pull: Option<rig_core::registry::pull::PullPolicy>,
+    /// Files laid over the materialized home before anything starts: how a
+    /// session forked from an overlay gets its conversation back.
+    pub home_seed: Option<HomeSeed>,
+}
+
+/// A home overlay to apply at create.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeSeed {
+    /// A directory whose tree is copied over the home.
+    pub dir: String,
+    /// Home paths to remove afterwards (the source session deleted them).
+    pub deleted: Vec<String>,
 }
 
 #[cfg(test)]

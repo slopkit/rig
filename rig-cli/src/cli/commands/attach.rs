@@ -8,25 +8,24 @@ use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::runtime::attach::{self, AttachOptions, Surface};
 use crate::runtime::client::RuntimeClient;
-use crate::runtime::endpoint::{is_local_url, resolve};
+use crate::runtime::endpoint::{is_local_url, resolve_flag};
 use crate::runtime::supervisor;
 
-fn apply_runtime_flag(url: Option<&str>) {
-    if let Some(url) = url {
-        std::env::set_var("RIG_RUNTIME_URL", url);
-        std::env::set_var("KIT_RUNTIME_URL", url);
-    }
-}
-
+/// Resolve `--runtime` (a URL or a saved name, like every other command) and
+/// auto-start the local runtime when no runtime was named.
 fn endpoint_and_client(
     out: &Output,
     runtime: Option<&str>,
-    auto_start: bool,
 ) -> Result<(crate::runtime::endpoint::RuntimeEndpoint, RuntimeClient), i32> {
-    apply_runtime_flag(runtime);
     let paths = Paths::from_env();
-    let endpoint = resolve(&paths);
-    if auto_start && runtime.is_none() && is_local_url(&endpoint.base_url) {
+    let endpoint = match resolve_flag(&paths, runtime) {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            out.error(&err);
+            return Err(1);
+        }
+    };
+    if runtime.is_none() && is_local_url(&endpoint.base_url) {
         if let Err(err) = supervisor::background(&paths, None, None) {
             out.error(&err);
             return Err(1);
@@ -42,7 +41,7 @@ fn endpoint_and_client(
 }
 
 pub fn attach(out: &Output, target: &str, runtime: Option<&str>) -> i32 {
-    let (endpoint, client) = match endpoint_and_client(out, runtime, false) {
+    let (endpoint, client) = match endpoint_and_client(out, runtime) {
         Ok(value) => value,
         Err(code) => return code,
     };
@@ -58,6 +57,17 @@ pub fn attach(out: &Output, target: &str, runtime: Option<&str>) -> i32 {
         eprintln!("hint: run in a TTY for interactive attach");
         return 0;
     }
+    let info = match surface_for(&info) {
+        AttachTarget::Terminal(info) => info,
+        AttachTarget::Transcript => {
+            eprintln!(
+                "rig: {} has no terminal; following its transcript (Ctrl-C leaves, the session keeps running)",
+                info.name.as_deref().unwrap_or(&info.session_id)
+            );
+            return super::run::logs(out, target, true, false, runtime);
+        }
+        AttachTarget::Process => info,
+    };
     let opts = AttachOptions {
         surface: Surface::Attach,
         script_lines: None,
@@ -77,7 +87,7 @@ pub fn shell(
     raw_secrets: bool,
     runtime: Option<&str>,
 ) -> i32 {
-    let (endpoint, client) = match endpoint_and_client(out, runtime, true) {
+    let (endpoint, client) = match endpoint_and_client(out, runtime) {
         Ok(value) => value,
         Err(code) => return code,
     };
@@ -135,6 +145,29 @@ pub fn shell(
     )
 }
 
+/// What `rig attach` connects to.
+#[derive(Debug, PartialEq)]
+enum AttachTarget {
+    /// The harness's own terminal (`tty`), under a PTY.
+    Terminal(crate::runtime::session::AttachInfo),
+    /// The agent process's stdio.
+    Process,
+    /// Nothing interactive: follow the transcript read-only.
+    Transcript,
+}
+
+fn surface_for(info: &crate::runtime::session::AttachInfo) -> AttachTarget {
+    if let Some(path) = &info.tty {
+        let mut terminal = info.clone();
+        terminal.websocket_path = path.clone();
+        return AttachTarget::Terminal(terminal);
+    }
+    if info.note.is_some() {
+        return AttachTarget::Transcript;
+    }
+    AttachTarget::Process
+}
+
 fn report(out: &Output, result: Result<(), RigError>) -> i32 {
     match result {
         Ok(()) => 0,
@@ -142,5 +175,38 @@ fn report(out: &Output, result: Result<(), RigError>) -> i32 {
             out.error(&err);
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::session::AttachInfo;
+
+    fn info(tty: Option<&str>, note: Option<&str>) -> AttachInfo {
+        AttachInfo {
+            session_id: "s1".into(),
+            websocket_path: "/v1/sessions/s1/attach/ws".into(),
+            live: true,
+            tty: tty.map(str::to_string),
+            note: note.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn attach_prefers_the_terminal_then_the_process_then_the_transcript() {
+        match surface_for(&info(
+            Some("/v1/sessions/s1/tty/ws"),
+            Some("no agent process"),
+        )) {
+            AttachTarget::Terminal(t) => assert_eq!(t.websocket_path, "/v1/sessions/s1/tty/ws"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(surface_for(&info(None, None)), AttachTarget::Process);
+        assert_eq!(
+            surface_for(&info(None, Some("no agent process"))),
+            AttachTarget::Transcript
+        );
     }
 }

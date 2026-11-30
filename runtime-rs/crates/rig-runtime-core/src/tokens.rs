@@ -11,8 +11,12 @@
 //! token that comes from the runtime's configuration.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
+use rig_core::core::error::RigError;
 use rig_core::core::time::now_millis;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::constant_time;
 
@@ -32,6 +36,12 @@ pub mod scope {
     pub const SESSION_CREATE: &str = "session:create";
     /// The hosted UI, granted to a redeemed login ticket.
     pub const WEB: &str = "web";
+    /// Pushing store paths and registering images (closure push).
+    pub const STORE_WRITE: &str = "store:write";
+
+    /// Every scope a grant may name. `*` is not one: only configuration and an
+    /// administrator's device approval carry it.
+    pub const KNOWN: [&str; 7] = [ACP, CONTEXT, GIT, UPLOAD, SESSION_CREATE, WEB, STORE_WRITE];
 }
 
 /// A credential the runtime has issued, or the administrative token from
@@ -137,6 +147,11 @@ struct Entry {
 /// session; they never compare secrets themselves.
 pub struct TokenStore {
     entries: std::sync::Mutex<HashMap<String, Entry>>,
+    /// Long-lived tokens (a runner login, a redeemed connect ticket), keyed by
+    /// the SHA-256 of the secret so the file never holds a usable credential.
+    /// They survive a restart; everything else is minted per process.
+    durable: std::sync::Mutex<HashMap<String, DurableEntry>>,
+    durable_path: Option<PathBuf>,
     /// The administrative secret from configuration. Compared in constant time
     /// and never stored in the map, so it cannot be revoked or expired by a
     /// caller.
@@ -156,9 +171,169 @@ impl TokenStore {
     pub fn new(global: impl Into<String>, default_ttl_ms: i64) -> Self {
         Self {
             entries: std::sync::Mutex::new(HashMap::new()),
+            durable: std::sync::Mutex::new(HashMap::new()),
+            durable_path: None,
             global: global.into(),
             default_ttl_ms,
         }
+    }
+
+    /// A store whose durable tokens live in `path` (mode 0600). A missing file
+    /// is an empty store; an unreadable one is an error, because starting
+    /// without it would silently log every runner out.
+    pub fn with_durable_file(
+        global: impl Into<String>,
+        default_ttl_ms: i64,
+        path: &Path,
+    ) -> Result<Self, RigError> {
+        let mut store = Self::new(global, default_ttl_ms);
+        let loaded: HashMap<String, DurableEntry> = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| RigError::new(format!("{} is invalid: {e}", path.display())))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => {
+                return Err(RigError::new(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )))
+            }
+        };
+        let now = now_millis();
+        store.durable = std::sync::Mutex::new(
+            loaded
+                .into_iter()
+                .filter(|(_, entry)| !entry.token().is_expired(now))
+                .collect(),
+        );
+        store.durable_path = Some(path.to_path_buf());
+        Ok(store)
+    }
+
+    /// Mint a reusable token that survives a restart. `label` says who holds
+    /// it (`rig on laptop`), for listing and revoking.
+    pub fn mint_durable(&self, spec: TokenSpec, label: &str) -> Result<MintedToken, RigError> {
+        let token = random_token();
+        let record = Token {
+            session_id: spec.session_id,
+            scopes: spec.scopes,
+            expires_at: if spec.ttl_ms == 0 {
+                0
+            } else {
+                now_millis() + spec.ttl_ms
+            },
+        };
+        let id = durable_id(&token);
+        let mut durable = self.durable.lock().expect("token store");
+        durable.insert(
+            id,
+            DurableEntry {
+                session_id: record.session_id.clone(),
+                scopes: record.scopes.clone(),
+                expires_at: record.expires_at,
+                label: label.to_string(),
+                created_at: now_millis(),
+                ssh_keys: Vec::new(),
+            },
+        );
+        self.persist(&durable)?;
+        Ok(MintedToken { token, record })
+    }
+
+    /// Durable tokens, by id (a prefix of the secret's hash), for listing.
+    pub fn durable_tokens(&self) -> Vec<(String, DurableEntry)> {
+        let mut all: Vec<(String, DurableEntry)> = self
+            .durable
+            .lock()
+            .expect("token store")
+            .iter()
+            .map(|(id, entry)| (id[..16].to_string(), entry.clone()))
+            .collect();
+        all.sort_by_key(|(_, entry)| entry.created_at);
+        all
+    }
+
+    /// Revoke the durable token whose id starts with `id` (at least 8 hex
+    /// characters). Returns whether one was removed.
+    pub fn revoke_durable(&self, id: &str) -> Result<bool, RigError> {
+        if id.len() < 8 {
+            return Ok(false);
+        }
+        let mut durable = self.durable.lock().expect("token store");
+        let matches: Vec<String> = durable
+            .keys()
+            .filter(|key| key.starts_with(id))
+            .cloned()
+            .collect();
+        if matches.len() != 1 {
+            return Ok(false);
+        }
+        durable.remove(&matches[0]);
+        self.persist(&durable)?;
+        Ok(true)
+    }
+
+    /// Bind an SSH public key to the durable token `presented`, so the key logs
+    /// in with that token's scopes. The administrative secret is not durable,
+    /// so presenting it mints a durable administrative entry to hold the key.
+    /// A key bound elsewhere moves here. Returns `false` for any other token.
+    pub fn bind_ssh_key(&self, presented: &str, key: &str, label: &str) -> Result<bool, RigError> {
+        let key = normalize_ssh_key(key)
+            .ok_or_else(|| RigError::new("not an SSH public key line (`ssh-ed25519 AAAA…`)"))?;
+        let id = if constant_time::eq(&self.global, presented) {
+            let minted = self.mint_durable(
+                TokenSpec {
+                    session_id: None,
+                    scopes: vec![scope::ALL.to_string()],
+                    ttl_ms: 0,
+                    one_time: false,
+                },
+                label,
+            )?;
+            durable_id(&minted.token)
+        } else {
+            durable_id(presented)
+        };
+        let mut durable = self.durable.lock().expect("token store");
+        if !durable.contains_key(&id) {
+            return Ok(false);
+        }
+        for entry in durable.values_mut() {
+            entry.ssh_keys.retain(|bound| bound != &key);
+        }
+        durable
+            .get_mut(&id)
+            .expect("checked above")
+            .ssh_keys
+            .push(key);
+        self.persist(&durable)?;
+        Ok(true)
+    }
+
+    /// The token an SSH public key logs in as, if one holds it and is live.
+    pub fn ssh_key_token(&self, key: &str) -> Option<Token> {
+        let key = normalize_ssh_key(key)?;
+        let now = now_millis();
+        self.durable
+            .lock()
+            .expect("token store")
+            .values()
+            .find(|entry| entry.ssh_keys.contains(&key))
+            .map(DurableEntry::token)
+            .filter(|token| !token.is_expired(now))
+    }
+
+    /// Forget one reusable in-memory token (an SSH connection's, when it ends).
+    pub fn revoke(&self, presented: &str) {
+        self.entries.lock().expect("token store").remove(presented);
+    }
+
+    fn persist(&self, durable: &HashMap<String, DurableEntry>) -> Result<(), RigError> {
+        let Some(path) = &self.durable_path else {
+            return Ok(());
+        };
+        let bytes = serde_json::to_vec_pretty(durable).expect("json");
+        write_private(path, &bytes)
+            .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
     }
 
     pub fn default_ttl_ms(&self) -> i64 {
@@ -198,7 +373,10 @@ impl TokenStore {
             return Some(Token::administrative());
         }
         let mut entries = self.entries.lock().expect("token store");
-        let entry = entries.get(presented)?;
+        let Some(entry) = entries.get(presented) else {
+            drop(entries);
+            return self.validate_durable(presented);
+        };
         if entry.one_time {
             return None;
         }
@@ -207,6 +385,15 @@ impl TokenStore {
             return None;
         }
         Some(entry.record.clone())
+    }
+
+    fn validate_durable(&self, presented: &str) -> Option<Token> {
+        let id = durable_id(presented);
+        let durable = self.durable.lock().expect("token store");
+        let token = durable.get(&id)?.token();
+        // An expired one stays on disk until it is revoked or the runtime
+        // restarts; it never validates.
+        (!token.is_expired(now_millis())).then_some(token)
     }
 
     /// Consume a one-time credential. The entry is removed whether or not it had
@@ -248,6 +435,239 @@ impl TokenStore {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// A durable token as it is stored: everything but the secret.
+/// `algorithm base64`, without the comment, or `None` for anything else.
+pub fn normalize_ssh_key(line: &str) -> Option<String> {
+    let mut parts = line.split_whitespace();
+    let algorithm = parts.next()?;
+    let blob = parts.next()?;
+    let plausible = algorithm.starts_with("ssh-")
+        || algorithm.starts_with("ecdsa-")
+        || algorithm.starts_with("sk-");
+    (plausible
+        && blob.len() > 16
+        && blob
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)))
+    .then(|| format!("{algorithm} {blob}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub scopes: Vec<String>,
+    pub expires_at: i64,
+    pub label: String,
+    pub created_at: i64,
+    /// SSH public keys (`ssh-ed25519 AAAA…`, no comment) that log in to the
+    /// built-in SSH server as this token. Revoking the token revokes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_keys: Vec<String>,
+}
+
+impl DurableEntry {
+    fn token(&self) -> Token {
+        Token {
+            session_id: self.session_id.clone(),
+            scopes: self.scopes.clone(),
+            expires_at: self.expires_at,
+        }
+    }
+}
+
+fn durable_id(secret: &str) -> String {
+    hex::encode(Sha256::digest(secret.as_bytes()))
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let partial = path.with_extension("partial");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&partial)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&partial, path)
+}
+
+/// The OAuth device authorization grant (RFC 8628), on top of this store: a
+/// CLI asks for a code, a person who already holds every scope it asks for
+/// approves the code in the runtime's web UI, and the CLI's poll receives a
+/// durable token. Nothing here is a credential until the approval mints one.
+pub struct DeviceFlow {
+    grants: std::sync::Mutex<HashMap<String, DeviceGrant>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceRequest {
+    pub user_code: String,
+    pub scopes: Vec<String>,
+    pub client: String,
+    pub expires_at: i64,
+}
+
+struct DeviceGrant {
+    request: DeviceRequest,
+    outcome: Option<Result<MintedToken, ()>>,
+    last_poll: i64,
+}
+
+/// What a poll learns.
+#[derive(Debug)]
+pub enum DevicePoll {
+    Pending,
+    /// Polled faster than the interval.
+    SlowDown,
+    Denied,
+    Expired,
+    Approved(MintedToken),
+}
+
+impl Default for DeviceFlow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeviceFlow {
+    /// How long a code waits for approval (10 minutes).
+    pub const TTL_MS: i64 = 10 * 60 * 1000;
+    /// The poll interval a client is told to keep, in seconds.
+    pub const INTERVAL_S: i64 = 2;
+    /// Pending codes are anyone's to request; this bounds what they cost.
+    const MAX_PENDING: usize = 64;
+
+    pub fn new() -> Self {
+        Self {
+            grants: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Start a grant. Returns the device code (the poller's secret) and the
+    /// request a person will see.
+    pub fn start(
+        &self,
+        scopes: Vec<String>,
+        client: &str,
+    ) -> Result<(String, DeviceRequest), RigError> {
+        let now = now_millis();
+        let mut grants = self.grants.lock().expect("device flow");
+        grants.retain(|_, grant| grant.request.expires_at > now);
+        if grants.len() >= Self::MAX_PENDING {
+            return Err(RigError::new(
+                "too many logins are waiting for approval; try again in a few minutes",
+            ));
+        }
+        let device_code = random_token();
+        let request = DeviceRequest {
+            user_code: user_code(),
+            scopes,
+            client: client.chars().take(80).collect(),
+            expires_at: now + Self::TTL_MS,
+        };
+        grants.insert(
+            device_code.clone(),
+            DeviceGrant {
+                request: request.clone(),
+                outcome: None,
+                last_poll: 0,
+            },
+        );
+        Ok((device_code, request))
+    }
+
+    /// The pending request behind a code a person typed.
+    pub fn pending(&self, user_code: &str) -> Option<DeviceRequest> {
+        let wanted = normalize_user_code(user_code)?;
+        let now = now_millis();
+        self.grants
+            .lock()
+            .expect("device flow")
+            .values()
+            .find(|grant| {
+                grant.outcome.is_none()
+                    && grant.request.expires_at > now
+                    && grant.request.user_code == wanted
+            })
+            .map(|grant| grant.request.clone())
+    }
+
+    /// Settle a pending code: `Some(token)` approves, `None` denies. Returns
+    /// whether the code was pending.
+    pub fn settle(&self, user_code: &str, token: Option<MintedToken>) -> bool {
+        let Some(wanted) = normalize_user_code(user_code) else {
+            return false;
+        };
+        let now = now_millis();
+        let mut grants = self.grants.lock().expect("device flow");
+        let Some(grant) = grants.values_mut().find(|grant| {
+            grant.outcome.is_none()
+                && grant.request.expires_at > now
+                && grant.request.user_code == wanted
+        }) else {
+            return false;
+        };
+        grant.outcome = Some(token.ok_or(()));
+        true
+    }
+
+    pub fn poll(&self, device_code: &str) -> DevicePoll {
+        let now = now_millis();
+        let mut grants = self.grants.lock().expect("device flow");
+        let Some(grant) = grants.get_mut(device_code) else {
+            return DevicePoll::Expired;
+        };
+        if grant.request.expires_at <= now {
+            grants.remove(device_code);
+            return DevicePoll::Expired;
+        }
+        match &grant.outcome {
+            None => {
+                let early = now - grant.last_poll < Self::INTERVAL_S * 1000 / 2;
+                grant.last_poll = now;
+                if early {
+                    DevicePoll::SlowDown
+                } else {
+                    DevicePoll::Pending
+                }
+            }
+            Some(_) => match grants.remove(device_code).and_then(|g| g.outcome) {
+                Some(Ok(token)) => DevicePoll::Approved(token),
+                _ => DevicePoll::Denied,
+            },
+        }
+    }
+}
+
+/// RFC 8628's suggested alphabet: no vowels (no words), no look-alikes.
+const USER_CODE_ALPHABET: &[u8] = b"BCDFGHJKLMNPQRSTVWXZ";
+
+fn user_code() -> String {
+    let bytes = uuid::Uuid::new_v4().into_bytes();
+    let chars: String = bytes
+        .iter()
+        .take(8)
+        .map(|b| USER_CODE_ALPHABET[*b as usize % USER_CODE_ALPHABET.len()] as char)
+        .collect();
+    format!("{}-{}", &chars[..4], &chars[4..])
+}
+
+fn normalize_user_code(raw: &str) -> Option<String> {
+    let chars: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    (chars.len() == 8).then(|| format!("{}-{}", &chars[..4], &chars[4..]))
 }
 
 /// Opaque bearer token. UUID v4 draws 122 bits from the OS CSPRNG; two of them
@@ -402,6 +822,112 @@ mod tests {
         assert!(store.validate(&kept.token).is_some());
         assert!(store.validate(&gone.token).is_none());
         assert!(store.redeem(&ticket.token).is_some());
+    }
+
+    #[test]
+    fn durable_tokens_survive_a_restart_and_never_touch_disk_in_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.json");
+        let store = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
+        let minted = store
+            .mint_durable(
+                TokenSpec {
+                    session_id: None,
+                    scopes: vec![scope::ALL.into()],
+                    ttl_ms: 0,
+                    one_time: false,
+                },
+                "rig on laptop",
+            )
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&minted.token));
+        assert!(text.contains("rig on laptop"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        let restarted = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
+        assert!(restarted
+            .validate(&minted.token)
+            .unwrap()
+            .is_administrative());
+        let (id, _) = restarted.durable_tokens().remove(0);
+        assert!(restarted.revoke_durable(&id).unwrap());
+        assert!(restarted.validate(&minted.token).is_none());
+        let again = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
+        assert!(again.validate(&minted.token).is_none());
+    }
+
+    #[test]
+    fn an_ssh_key_logs_in_as_its_token_until_the_token_is_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.json");
+        let store = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
+        let minted = store
+            .mint_durable(
+                TokenSpec {
+                    session_id: None,
+                    scopes: vec![scope::ACP.into()],
+                    ttl_ms: 0,
+                    one_time: false,
+                },
+                "laptop",
+            )
+            .unwrap();
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample me@laptop";
+        assert!(store.bind_ssh_key(&minted.token, key, "laptop").unwrap());
+        assert!(!store.bind_ssh_key("nope", key, "x").unwrap());
+        assert!(store.bind_ssh_key("ssh-rsa", "garbage", "x").is_err());
+        // The comment does not matter, and the binding survives a restart.
+        let restarted = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
+        let token = restarted
+            .ssh_key_token("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample")
+            .unwrap();
+        assert_eq!(token.scopes, vec![scope::ACP.to_string()]);
+        // The administrative secret mints an entry to hold the key, which moves.
+        assert!(restarted.bind_ssh_key("g", key, "admin key").unwrap());
+        assert!(restarted.ssh_key_token(key).unwrap().is_administrative());
+        let (id, _) = restarted
+            .durable_tokens()
+            .into_iter()
+            .find(|(_, entry)| entry.label == "admin key")
+            .unwrap();
+        assert!(restarted.revoke_durable(&id).unwrap());
+        assert!(restarted.ssh_key_token(key).is_none());
+    }
+
+    #[test]
+    fn a_device_code_yields_its_token_once_after_approval() {
+        let store = store();
+        let flow = DeviceFlow::new();
+        let (device_code, request) = flow.start(vec![scope::ACP.into()], "rig on box").unwrap();
+        assert!(matches!(flow.poll(&device_code), DevicePoll::Pending));
+        assert!(matches!(flow.poll(&device_code), DevicePoll::SlowDown));
+        let typed = request.user_code.to_lowercase().replace('-', "");
+        assert_eq!(flow.pending(&typed).unwrap().client, "rig on box");
+        let token = store
+            .mint_durable(TokenSpec::ticket(&[scope::ACP], 0), "x")
+            .unwrap();
+        assert!(flow.settle(&typed, Some(token.clone())));
+        assert!(!flow.settle(&typed, None), "settled once");
+        match flow.poll(&device_code) {
+            DevicePoll::Approved(got) => assert_eq!(got.token, token.token),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(flow.poll(&device_code), DevicePoll::Expired));
+    }
+
+    #[test]
+    fn a_denied_device_code_never_yields_a_token() {
+        let flow = DeviceFlow::new();
+        let (device_code, request) = flow.start(vec![], "c").unwrap();
+        assert!(flow.settle(&request.user_code, None));
+        assert!(matches!(flow.poll(&device_code), DevicePoll::Denied));
+        assert!(flow.pending("BBBB-BBBB").is_none());
     }
 
     #[test]

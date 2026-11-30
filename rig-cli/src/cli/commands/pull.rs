@@ -30,10 +30,52 @@ pub fn run(root: &Path, reference: &str, out: &Output) -> i32 {
             return 1;
         }
     };
-    if is_image_pull_ref(reference, &cfg) {
+    if rig_core::oci::registry::is_oci_ref(reference) {
+        pull_oci_image(reference, out, started)
+    } else if is_image_pull_ref(reference, &cfg) {
         pull_published_image(reference, &cfg, out, started)
     } else {
         pull_flake_layer(reference, &cfg, out, started)
+    }
+}
+
+fn pull_oci_image(reference: &str, out: &Output, started: Instant) -> i32 {
+    let result = host_nix_system()
+        .map_err(RigError::from)
+        .and_then(|system| {
+            rig_core::oci::registry::pull_oci_and_record(
+                reference,
+                system.as_str(),
+                Paths::from_env().data_dir(),
+            )
+        });
+    match result {
+        Ok((pulled, _, oci)) => {
+            if out.json {
+                out.print_json(&serde_json::json!({
+                    "image": pulled.image,
+                    "digest": oci.manifest_digest,
+                    "storePath": pulled.store_path,
+                    "copied": oci.copied.len(),
+                    "skipped": oci.skipped,
+                }));
+            } else {
+                out.human(&format!(
+                    "pulled {} ({} store paths, {} already present)",
+                    pulled.image,
+                    oci.copied.len(),
+                    oci.skipped
+                ));
+                out.human(&format!("run it with: rig run {}", pulled.image));
+            }
+            emit_success(&pulled.image, image_kind(pulled.card.kind), None, started);
+            0
+        }
+        Err(err) => {
+            emit_failure(reference, AgentKind::Agent, &err, started);
+            out.error(&err);
+            1
+        }
     }
 }
 
@@ -90,16 +132,12 @@ fn pull_published_image(reference: &str, cfg: &KitConfig, out: &Output, started:
         Some(result.card.size_bytes),
         started,
     );
+    out.human(&format!("pulled {}", result.image));
     match &result.store_path {
-        Some(store_path) => out.human(&format!(
-            "pulled {} storePath={} cache={}",
-            result.image, store_path, result.cache_url
-        )),
-        None => out.human(&format!(
-            "pulled {} (no session root) cache={}",
-            result.image, result.cache_url
-        )),
+        Some(store_path) => out.detail(&format!("  storePath {store_path}")),
+        None => out.detail("  storePath (none: no session root)"),
     }
+    out.detail(&format!("  cache     {}", result.cache_url));
     0
 }
 

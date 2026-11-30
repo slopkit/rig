@@ -2,14 +2,14 @@
 #
 # Image names include the repo URL:
 #   s3://my-bucket/agents/unslop-sample@1.0.0
-#   https://cache.example.com/layers/gitlab@latest
+#   https://cache.example.com/layers/gitlab/tags/latest
 #
-# Bare name@tag walks `repositories` in the user-global config
+# Bare name:tag walks `repositories` in the user-global config
 # ($XDG_CONFIG_HOME/rig/config.toml or $RIG_CONFIG_DIR/config.toml).
 # See docs/rig.config.toml.example.
 #
-# Layer refs: registry/name@tag  (prefer name@latest; digests later)
-# Bare name@tag resolves against the `local` registry.
+# Layer refs: registry/name:tag  (prefer name:latest)
+# Bare name:tag resolves against the `local` registry.
 #
 # Entries are **flakes** (flake-ref.json + lock). Compose does not consume
 # copied trees — see docs/adr/2026-08-30-flake-architecture-adr.md
@@ -34,5 +34,5 @@ baseUrl = "./layers"
 #     → { "kind": "flake", "url": "github:… / path:…", "locked": { "narHash": "…" }, … }
 #
 # Push (filesystem registries only):
-#   rig push local/gitlab@latest ./layers/gitlab
+#   rig publish local/gitlab:latest ./layers/gitlab
 #   → copies the flake into {baseUrl}/gitlab/latest/ and writes flake-ref.json (locked)

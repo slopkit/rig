@@ -89,6 +89,8 @@ There is **no** stock kubelet “Firecracker module.” Integration options (pic
 ## Runtime & sessions (beyond MVP)
 
 - [ ] Multi-tenant runtime fleet / autoscaling workers.
+- [ ] **Runner pools / groups** — `deepwriter@gpu` resolving to a group with placement (least-loaded, affinity); the universal address already reserves the runner slot. See [`specs/2026-11-29-run-export-overlays-design.md`](./specs/2026-11-29-run-export-overlays-design.md).
+- [ ] **Overlay follow-ups** — Firecracker memory in overlays (`--with-memory`), `--private-paths` (encrypt store-path annotations), overlay chains (overlay of an overlay), create-time env at rest in OS keyring / KMS.
 - [ ] Session search, retention policies, audit export.
 - [ ] **Audit log** — append-only session/tool/access audit (roadmap; not v1).
 - [x] Webhook ingress as installable layers — see [`specs/2026-09-12-layer-triggers-design.md`](./specs/2026-09-12-layer-triggers-design.md).

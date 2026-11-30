@@ -29,6 +29,15 @@
       '';
     };
 
+    tty = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule (import ./tty.nix { inherit lib; }));
+      default = null;
+      description = ''
+        The harness's interactive terminal (`rig attach`). Later compose
+        entries win. Without one, attach follows the transcript read-only.
+      '';
+    };
+
     contextEnv = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };

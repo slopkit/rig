@@ -150,8 +150,8 @@ pub fn parse_publish_args(
 }
 
 /// One URL per catalog layer/agent at the primary tag. The primary tag is the
-/// first requested tag, so `--tag v1` probes and publishes `@v1` — it never
-/// implies `@latest`.
+/// first requested tag, so `--tag v1` probes and publishes `:v1` — it never
+/// implies `:latest`.
 pub fn catalog_publish_images(
     repo: &str,
     layers: &[String],
@@ -161,10 +161,10 @@ pub fn catalog_publish_images(
     let base = repo.trim_end_matches('/');
     let mut images = Vec::new();
     for layer in layers {
-        images.push(format!("{base}/layers/{layer}@{tag}"));
+        images.push(format!("{base}/layers/{layer}/tags/{tag}"));
     }
     for agent in agents {
-        images.push(format!("{base}/agents/{agent}@{tag}"));
+        images.push(format!("{base}/agents/{agent}/tags/{tag}"));
     }
     images
 }
@@ -285,7 +285,8 @@ pub fn same_published_store(
     let Some(existing) = existing else {
         return false;
     };
-    if existing.store_path.as_deref() != Some(store_path) {
+    // A card without an image digest predates digests: republish it.
+    if existing.store_path.as_deref() != Some(store_path) || existing.digest.is_none() {
         return false;
     }
     if let Some(materialize) = materialize_store_path {
@@ -298,8 +299,10 @@ fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Res
     block_on(client.put(key, text.as_bytes(), content_type))
 }
 
-/// Write `card.json`, the HTML page, and the avatar for one tag. Tags are
-/// authoritative: publishing `@v1` never writes `@latest` — pass `--tag latest`
+/// Write `card.json`, the HTML page, and the avatar for one tag, and again
+/// under `digests/sha256-<hex>` for every image digest the card names, so a
+/// pinned ref (`name#sha256:…`) finds its card after the tag moved. Tags are
+/// authoritative: publishing `:v1` never writes `:latest` — pass `--tag latest`
 /// (or a ref tagged `latest`) to move the moving tag.
 ///
 /// `avatar` is the caller's one [`AvatarFile`] for this artifact, so the bytes
@@ -311,20 +314,37 @@ fn write_card_objects(
     card: &ArtifactCard,
     avatar: &AvatarFile,
 ) -> Result<(), RigError> {
-    let prefix = object_prefix(image_ref);
     let html = render_artifact_card(card);
     let json = serde_json::to_string_pretty(card)
         .map_err(|e| RigError::new(format!("cannot encode card.json: {e}")))?;
-    put_text(
-        client,
-        &format!("{prefix}/card.json"),
-        &json,
-        "application/json",
-    )?;
-    put_text(client, &prefix, &html, "text/html; charset=utf-8")?;
-    let key = format!("{prefix}/{}", avatar.file);
-    block_on(client.put(&key, &avatar.bytes, avatar.content_type))?;
+    for prefix in card_prefixes(image_ref, card) {
+        put_text(
+            client,
+            &format!("{prefix}/card.json"),
+            &json,
+            "application/json",
+        )?;
+        put_text(client, &prefix, &html, "text/html; charset=utf-8")?;
+        let key = format!("{prefix}/{}", avatar.file);
+        block_on(client.put(&key, &avatar.bytes, avatar.content_type))?;
+    }
     Ok(())
+}
+
+/// The tag's object prefix, then one per distinct digest in the card.
+fn card_prefixes(image_ref: &ImageRef, card: &ArtifactCard) -> Vec<String> {
+    let mut prefixes = vec![object_prefix(image_ref)];
+    for (_, digest) in rig_core::registry::local_images::card_digests(card) {
+        let pinned = ImageRef {
+            digest: Some(digest),
+            ..image_ref.clone()
+        };
+        let prefix = object_prefix(&pinned);
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
+        }
+    }
+    prefixes
 }
 
 /// Write `catalog.json`, `index.html`, and the repo avatar.
@@ -856,6 +876,7 @@ fn publish_layer_image(
         kind: ImageKind::Layer,
         name: name.to_string(),
         tag: tag.to_string(),
+        digest: None,
     };
     let versions = versions_for(catalog, ImageKind::Layer, name);
 
@@ -899,9 +920,17 @@ fn publish_layer_image(
 
     let archive = archive_resolved_layer(root, &layer)?;
 
+    let mut digest = None;
     if !layer.packages.is_empty() {
         uploaded = push_paths_to_cache(client, repo, std::slice::from_ref(&store_path), synced)?;
         size_bytes = local_closure_file_size(&default_cache_dir(), &store_path);
+        digest = Some(image_digest(
+            ImageKind::Layer,
+            name,
+            system,
+            &store_path,
+            None,
+        )?);
     }
 
     // One decision for the whole artifact: the file name the card promises and
@@ -913,6 +942,7 @@ fn publish_layer_image(
     for tag in tags.iter() {
         let tag_ref = ImageRef {
             tag: tag.clone(),
+            digest: None,
             ..reference.clone()
         };
         let flake_url = public_object_url(
@@ -937,10 +967,10 @@ fn publish_layer_image(
         let stamped = stamp_published_card(
             built,
             system,
-            layer_closure(&store_path, size_bytes),
+            layer_closure(&store_path, size_bytes, digest.clone()),
             remote_prev.as_ref(),
         );
-        log(&format!("layer {name}: writing card @{tag}"));
+        log(&format!("layer {name}: writing card :{tag}"));
         let archive_key = format!("{}/{}", object_prefix(&tag_ref), archive.file_name);
         block_on(client.put(&archive_key, &archive.bytes, "application/gzip"))?;
         write_card_objects(client, &tag_ref, &stamped, &avatar)?;
@@ -954,6 +984,7 @@ fn publish_layer_image(
     Ok(PublishedLayer {
         reference: ImageRef {
             tag: first_tag,
+            digest: None,
             ..reference
         },
         store_path,
@@ -963,8 +994,35 @@ fn publish_layer_image(
     })
 }
 
-fn layer_closure(store_path: &str, size_bytes: u64) -> CardSystemClosure {
+/// Encode the image for `roots` and return its manifest digest. Layers are
+/// cached per store path, so a path already encoded (by an earlier publish,
+/// or by another image sharing it) costs nothing.
+pub fn image_digest(
+    kind: ImageKind,
+    name: &str,
+    system: NixSystem,
+    store_path: &str,
+    materialize_store_path: Option<&str>,
+) -> Result<String, RigError> {
+    let config = rig_core::oci::image::ImageConfig {
+        kind: match kind {
+            ImageKind::Agent => "agent".into(),
+            ImageKind::Layer => "layer".into(),
+        },
+        name: name.to_string(),
+        system: system.as_str().to_string(),
+        store_path: Some(store_path.to_string()),
+        materialize_store_path: materialize_store_path.map(str::to_string),
+    };
+    log(&format!("{name}: encoding image layers"));
+    let blobs = rig_core::oci::image::BlobStore::in_cache(&rig_nix::command::cache_dir());
+    let manifest = rig_core::oci::image::image_from_store(&blobs, &config, None, None)?;
+    Ok(rig_core::oci::image::manifest_digest(&manifest))
+}
+
+fn layer_closure(store_path: &str, size_bytes: u64, digest: Option<String>) -> CardSystemClosure {
     CardSystemClosure {
+        digest,
         store_path: (!store_path.is_empty()).then_some(store_path.to_string()),
         size_bytes: Some(size_bytes),
         ..CardSystemClosure::default()
@@ -1171,6 +1229,13 @@ fn publish_image_with_client(
         &materialize_path,
     );
     let sizes = card_pull_sizes(&cache_dir, &units);
+    let digest = image_digest(
+        ImageKind::Agent,
+        &reference.name,
+        system,
+        &store_path,
+        Some(&materialize_path),
+    )?;
     let size_bytes = sizes.size_bytes;
     let home_size_bytes = sizes.home_size_bytes;
 
@@ -1235,6 +1300,7 @@ fn publish_image_with_client(
             })
             .collect();
         let closure = CardSystemClosure {
+            digest: Some(digest.clone()),
             store_path: Some(store_path.clone()),
             materialize_store_path: Some(materialize_path.clone()),
             size_bytes: Some(size_bytes),
@@ -1242,9 +1308,10 @@ fn publish_image_with_client(
             layers: Some(layers_map),
         };
         let stamped = stamp_published_card(built, system, closure, remote_prev.as_ref());
-        log(&format!("writing card @{tag}"));
+        log(&format!("writing card :{tag}"));
         let tag_ref = ImageRef {
             tag: tag.clone(),
+            digest: None,
             ..reference.clone()
         };
         write_card_objects(client, &tag_ref, &stamped, &avatar)?;
@@ -1258,10 +1325,12 @@ fn publish_image_with_client(
     Ok(PublishResult {
         image: format_image_ref(&ImageRef {
             tag: primary_tag.clone(),
+            digest: None,
             ..reference.clone()
         }),
         website: website_url(&ImageRef {
             tag: primary_tag,
+            digest: None,
             ..reference.clone()
         }),
         store_path,
@@ -1424,7 +1493,7 @@ fn host_prefix_regex() -> &'static Regex {
 
 fn kind_path_regex() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^(layers|agents)/([^/@]+)(?:@[^/]*)?$").unwrap())
+    R.get_or_init(|| Regex::new(r"^(layers|agents)/([^/:]+)(?::[^/]*)?$").unwrap())
 }
 
 /// Resolve a full/short image ref, a kind path, or a bare catalog name.
@@ -1463,7 +1532,7 @@ pub fn resolve_repo_remove_target(
             name: reference.name,
         });
     }
-    let name = match trimmed.rfind('@') {
+    let name = match trimmed.rfind(':') {
         Some(at) if at > 0 => &trimmed[..at],
         _ => trimmed,
     };
@@ -1538,6 +1607,7 @@ pub fn remove_repo_artifact(
             kind,
             name: name.to_string(),
             tag: tag.clone(),
+            digest: None,
         };
         let prefix = object_prefix(&reference);
         keys.insert(prefix.clone());
@@ -1873,8 +1943,8 @@ mod tests {
     #[test]
     fn format_publish_line_exact() {
         let same = PublishResult {
-            image: "https://repo.slopkit.dev/agents/x@latest".into(),
-            website: "https://repo.slopkit.dev/agents/x@latest".into(),
+            image: "https://repo.slopkit.dev/agents/x/tags/latest".into(),
+            website: "https://repo.slopkit.dev/agents/x/tags/latest".into(),
             store_path: "/nix/store/a".into(),
             cache_url: "https://repo.slopkit.dev/cache".into(),
             uploaded: 3,
@@ -1882,12 +1952,12 @@ mod tests {
         };
         assert_eq!(
             format_publish_line(&same),
-            "published https://repo.slopkit.dev/agents/x@latest storePath=/nix/store/a cache=https://repo.slopkit.dev/cache uploaded=3 layers=base,git"
+            "published https://repo.slopkit.dev/agents/x/tags/latest storePath=/nix/store/a cache=https://repo.slopkit.dev/cache uploaded=3 layers=base,git"
         );
 
         let different = PublishResult {
-            image: "s3://bucket/agents/x@1".into(),
-            website: "https://bucket.s3.amazonaws.com/agents/x@1".into(),
+            image: "s3://bucket/agents/x/tags/1".into(),
+            website: "https://bucket.s3.amazonaws.com/agents/x/tags/1".into(),
             store_path: String::new(),
             cache_url: "c".into(),
             uploaded: 0,
@@ -1895,7 +1965,7 @@ mod tests {
         };
         assert_eq!(
             format_publish_line(&different),
-            "published https://bucket.s3.amazonaws.com/agents/x@1 image=s3://bucket/agents/x@1 storePath= cache=c uploaded=0 layers=(none new)"
+            "published https://bucket.s3.amazonaws.com/agents/x/tags/1 image=s3://bucket/agents/x/tags/1 storePath= cache=c uploaded=0 layers=(none new)"
         );
     }
 
@@ -1909,8 +1979,8 @@ mod tests {
                 "v1"
             ),
             vec![
-                "https://repo.slopkit.dev/layers/base@v1".to_string(),
-                "https://repo.slopkit.dev/agents/devops@v1".to_string(),
+                "https://repo.slopkit.dev/layers/base/tags/v1".to_string(),
+                "https://repo.slopkit.dev/agents/devops/tags/v1".to_string(),
             ]
         );
     }
@@ -1931,6 +2001,7 @@ mod tests {
                 kind: ImageKind::Layer,
                 name: name.into(),
                 tag: "v1".into(),
+                digest: None,
             },
             store_path: format!("/nix/store/{name}"),
             uploaded,
@@ -2004,8 +2075,20 @@ mod tests {
             store_path: Some("/nix/store/root".into()),
             materialize_store_path: Some("/nix/store/home".into()),
             size_bytes: 1,
+            digest: Some("sha256:00".into()),
             ..ArtifactCard::default()
         };
+        // A card from before image digests is republished.
+        let undigested = ArtifactCard {
+            digest: None,
+            ..card.clone()
+        };
+        assert!(!same_published_store(
+            Some(&undigested),
+            "/nix/store/root",
+            NixSystem::X86_64Linux,
+            Some("/nix/store/home")
+        ));
         assert!(same_published_store(
             Some(&card),
             "/nix/store/root",
@@ -2175,7 +2258,7 @@ mod tests {
         });
 
         assert_eq!(
-            resolve_repo_remove_target("layers/base@1", "https://repo.slopkit.dev", &catalog)
+            resolve_repo_remove_target("layers/base:1", "https://repo.slopkit.dev", &catalog)
                 .unwrap(),
             RepoRemoveTarget {
                 repo: "https://repo.slopkit.dev".into(),
@@ -2192,14 +2275,14 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_repo_remove_target("devops@latest", "https://repo.slopkit.dev", &catalog)
+            resolve_repo_remove_target("devops:latest", "https://repo.slopkit.dev", &catalog)
                 .unwrap()
                 .kind,
             ImageKind::Agent
         );
         assert_eq!(
             resolve_repo_remove_target(
-                "https://repo.slopkit.dev/agents/devops@1",
+                "https://repo.slopkit.dev/agents/devops/tags/1",
                 "https://repo.slopkit.dev",
                 &catalog
             )
@@ -2244,9 +2327,9 @@ mod tests {
 
     #[test]
     fn layer_closure_omits_empty_store_path() {
-        let closure = layer_closure("", 0);
+        let closure = layer_closure("", 0, None);
         assert!(closure.store_path.is_none());
-        let closure = layer_closure("/nix/store/x", 5);
+        let closure = layer_closure("/nix/store/x", 5, None);
         assert_eq!(closure.store_path.as_deref(), Some("/nix/store/x"));
     }
 
@@ -2262,7 +2345,7 @@ mod tests {
 
         let err = push_layer(
             &tmp.path().join("src"),
-            "nope/git@v1",
+            "nope/git:v1",
             &KitConfig::default(),
         )
         .unwrap_err();
@@ -2270,15 +2353,15 @@ mod tests {
 
         let mut no_base = cfg_with_layer_registry("local", "");
         no_base.registries.get_mut("local").unwrap().layers = None;
-        let err = push_layer(&tmp.path().join("src"), "local/git@v1", &no_base).unwrap_err();
+        let err = push_layer(&tmp.path().join("src"), "local/git:v1", &no_base).unwrap_err();
         assert_eq!(err.message, "registry 'local' has no layers.baseUrl");
 
         let http = cfg_with_layer_registry("web", "https://example.test/layers");
-        let err = push_layer(&tmp.path().join("src"), "web/git@v1", &http).unwrap_err();
+        let err = push_layer(&tmp.path().join("src"), "web/git:v1", &http).unwrap_err();
         assert!(err.message.contains("push to http(s) registry 'web'"));
 
         let fs = cfg_with_layer_registry("fs", tmp.path().to_string_lossy().as_ref());
-        let err = push_layer(&tmp.path().join("src"), "fs/git@v1", &fs).unwrap_err();
+        let err = push_layer(&tmp.path().join("src"), "fs/git:v1", &fs).unwrap_err();
         assert!(err.message.contains("missing flake.nix"));
     }
 
@@ -2402,5 +2485,48 @@ mod tests {
         assert_eq!(sync(&SyncedCache::default()), (1, 4));
 
         server.abort();
+    }
+    #[test]
+    fn a_digested_card_is_written_under_its_tag_and_each_digest() {
+        let image_ref = ImageRef {
+            repo: "https://repo.slopkit.dev".into(),
+            kind: ImageKind::Agent,
+            name: "deepwriter".into(),
+            tag: "v1".into(),
+            digest: None,
+        };
+        let host = format!("sha256:{}", "a".repeat(64));
+        let arm = format!("sha256:{}", "b".repeat(64));
+        let mut systems = BTreeMap::new();
+        systems.insert(
+            "aarch64-linux".to_string(),
+            CardSystemClosure {
+                digest: Some(arm.clone()),
+                ..Default::default()
+            },
+        );
+        systems.insert(
+            "x86_64-linux".to_string(),
+            CardSystemClosure {
+                digest: Some(host.clone()),
+                ..Default::default()
+            },
+        );
+        let card = ArtifactCard {
+            system: Some("x86_64-linux".into()),
+            digest: Some(host.clone()),
+            systems: Some(systems),
+            ..Default::default()
+        };
+        let prefixes = card_prefixes(&image_ref, &card);
+        assert_eq!(prefixes.len(), 3, "{prefixes:?}");
+        assert!(prefixes[0].ends_with("agents/deepwriter/tags/v1"));
+        assert!(prefixes
+            .iter()
+            .any(|p| p.ends_with(&format!("digests/sha256-{}", "a".repeat(64)))));
+        assert!(prefixes
+            .iter()
+            .any(|p| p.ends_with(&format!("digests/sha256-{}", "b".repeat(64)))));
+        assert_eq!(card_prefixes(&image_ref, &ArtifactCard::default()).len(), 1);
     }
 }

@@ -7,7 +7,8 @@
 //! Exec carries a command instead of a terminal: the first client text frame is
 //! `{"command":[…]}` (optionally `env`), the server answers `{"ready":true}`,
 //! binary frames are stdin (client to server) and stdout or stderr tagged with a
-//! leading `0x01`/`0x02` (server to client), and `{"exit":N}` ends the stream.
+//! leading `0x01`/`0x02` (server to client), `{"eof":true}` from the client
+//! closes the command's stdin, and `{"exit":N}` ends the stream.
 //!
 //! Wire contract (`runtime/src/attach*.ts`): raw bytes both directions; resize
 //! is a 5-byte frame `0x1E, cols>>8, cols, rows>>8, rows`. Shell sends
@@ -237,6 +238,14 @@ const EXEC_STDERR: u8 = 0x02;
 /// `acp` scope and is bound to this session: prompting an agent already runs
 /// arbitrary commands, so exec is the same authority, and the ACP proxy needs it
 /// as a transport.
+/// The client's `{"eof":true}`: its input ended.
+fn is_eof_frame(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get("eof").and_then(|e| e.as_bool()))
+        == Some(true)
+}
+
 pub async fn exec_ws(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -366,10 +375,11 @@ async fn exec_loop(mut socket: WebSocket, session: SessionRecord) {
             return;
         }
     };
-    let mut stdin = match child.stdin.take() {
-        Some(stdin) => stdin,
-        None => return,
+    let Some(stdin) = child.stdin.take() else {
+        return;
     };
+    // `None` once the client said its input ended: the child reads EOF.
+    let mut stdin = Some(stdin);
     let stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => return,
@@ -399,11 +409,16 @@ async fn exec_loop(mut socket: WebSocket, session: SessionRecord) {
     }
 
     let mut exit: Option<i32> = None;
-    let mut stdin_open = true;
+    // Both output pumps closed: stop polling the channel, or `recv` answers
+    // `None` at once and the loop spins.
+    let mut output_open = true;
     loop {
         tokio::select! {
-            chunk = rx.recv() => {
-                let Some(chunk) = chunk else { continue };
+            chunk = rx.recv(), if output_open => {
+                let Some(chunk) = chunk else {
+                    output_open = false;
+                    continue;
+                };
                 if sink.send(Message::Binary(chunk.into())).await.is_err() {
                     let _ = child.kill().await;
                     return;
@@ -411,11 +426,16 @@ async fn exec_loop(mut socket: WebSocket, session: SessionRecord) {
             }
             message = stream.next() => {
                 match message {
-                    Some(Ok(Message::Binary(data))) if stdin_open => {
+                    Some(Ok(Message::Binary(data))) => {
                         use tokio::io::AsyncWriteExt;
-                        if stdin.write_all(&data).await.is_err() {
-                            stdin_open = false;
+                        if let Some(pipe) = stdin.as_mut() {
+                            if pipe.write_all(&data).await.is_err() {
+                                stdin = None;
+                            }
                         }
+                    }
+                    Some(Ok(Message::Text(text))) if is_eof_frame(&text) => {
+                        stdin = None;
                     }
                     Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
                     _ => {
@@ -484,6 +504,57 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
         Ok(argv) => argv,
         Err(_) => return,
     };
+    pty_loop(socket, argv, guest_workdir).await;
+}
+
+/// `GET /v1/sessions/{id}/tty/ws` — the harness's own terminal (`runtime.json`
+/// `tty`) under a PTY. Same authority as the shell: it is the harness.
+pub async fn tty_ws(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !ws_authorized(&state, &headers, &query) {
+        return crate::reject::unauthorized();
+    }
+    let Ok(Some(session)) = state.registry.resolve(&id) else {
+        return crate::reject::session_not_found();
+    };
+    if !session.status.is_live() {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            format!("session {} is {}\n", session.id, session.status.as_str()),
+        )
+            .into_response();
+    }
+    let surface = session
+        .fs
+        .as_ref()
+        .and_then(|fs| rig_runtime_core::tty::read_tty(std::path::Path::new(&fs.home_dir)));
+    let Some(surface) = surface else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            format!("agent {} declares no terminal (tty)\n", session.agent),
+        )
+            .into_response();
+    };
+    let argv = match rig_runtime_core::tty::tty_argv(&session, &surface) {
+        Ok(argv) => argv,
+        Err(err) => return crate::internal(err),
+    };
+    let guest_workdir = session
+        .fs
+        .as_ref()
+        .map(|fs| fs.guest_workdir().to_string())
+        .unwrap_or_default();
+    ws.on_upgrade(move |socket| pty_loop(socket, argv, guest_workdir))
+}
+
+/// Run `argv` under a PTY and relay it over `socket` (binary frames both ways,
+/// resize frames from the client) until either side ends.
+async fn pty_loop(socket: WebSocket, argv: Vec<String>, guest_workdir: String) {
     let pty = match portable_pty::native_pty_system().openpty(portable_pty::PtySize {
         rows: 24,
         cols: 80,
@@ -641,6 +712,7 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         record
     }

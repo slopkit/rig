@@ -2,7 +2,9 @@ mod acp;
 mod cli;
 mod core;
 mod registry;
+mod render;
 mod runtime;
+mod sync;
 
 fn main() {
     // `args[0]` is the binary path; the analytics command path starts at `args[1]`.

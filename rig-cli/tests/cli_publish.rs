@@ -73,7 +73,7 @@ fn publish_named_registry_http_push_is_refused() {
     .unwrap();
 
     let assert = common::rig_in(&dir)
-        .args(["publish", "web/git@v1"])
+        .args(["publish", "web/git:v1"])
         .assert()
         .failure()
         .code(1);

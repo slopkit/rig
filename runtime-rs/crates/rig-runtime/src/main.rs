@@ -26,7 +26,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 mod acp_transport;
+mod prompt_stream;
 mod reject;
+mod runner;
+mod ssh_server;
+mod store_push;
 mod web;
 mod webhooks;
 mod ws;
@@ -52,6 +56,10 @@ pub(crate) struct AppState {
     /// scheduled and manual passes never run more than the configured number at
     /// once.
     pub(crate) gc_permits: Arc<tokio::sync::Semaphore>,
+    /// Pending `rig runner add` logins.
+    pub(crate) device: Arc<rig_runtime_core::tokens::DeviceFlow>,
+    /// The listener speaks plain HTTP (behind a proxy, or a test).
+    pub(crate) plain: bool,
 }
 
 #[tokio::main]
@@ -111,10 +119,16 @@ async fn main() {
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
-        tokens: Arc::new(TokenStore::new(
-            config.token.clone(),
-            TokenStore::DEFAULT_SESSION_TTL_MS,
-        )),
+        tokens: Arc::new(
+            match TokenStore::with_durable_file(
+                config.token.clone(),
+                TokenStore::DEFAULT_SESSION_TTL_MS,
+                &config.data_dir.join("runner").join("tokens.json"),
+            ) {
+                Ok(tokens) => tokens,
+                Err(err) => exit_with(format!("{SERVICE}: {err}")),
+            },
+        ),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         repositories: Arc::new(load_user_repositories()),
         data_dir: config.data_dir.clone(),
@@ -122,6 +136,8 @@ async fn main() {
         gc_grace_ms: config.gc_grace_ms,
         recycle_retention_ms: config.recycle_retention_ms,
         gc_permits: gc_permits.clone(),
+        device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
+        plain: config.plain,
     };
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
@@ -169,6 +185,30 @@ async fn main() {
     });
 
     let shutdown_state = state.clone();
+    #[cfg(unix)]
+    {
+        let socket = rig_core::runner::runtime_socket_path(&config.data_dir);
+        let local = router(state.clone());
+        let token = config.token.clone();
+        tokio::spawn(async move {
+            if let Err(err) = serve_unix(&socket, local, token).await {
+                tracing::warn!("no Unix socket at {}: {err}", socket.display());
+            }
+        });
+    }
+    if let Some(addr) = std::env::var("RIG_SSH_LISTEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        let app = router(state.clone());
+        let tokens = state.tokens.clone();
+        let registry = state.registry.clone();
+        tokio::spawn(async move {
+            if let Err(err) = ssh_server::serve(addr, registry.identity(), tokens, app).await {
+                tracing::warn!("no SSH server: {err}");
+            }
+        });
+    }
     let app = router(state);
 
     let budget = ShutdownBudget {
@@ -284,6 +324,41 @@ async fn serve_tls(
         .map_err(|e| e.to_string())
 }
 
+/// The runtime's own Unix socket. Only this user can open it (mode 0600), so
+/// a peer is the operator: every request is administrative, exactly as if it
+/// carried the configured token. `rig runner dial-stdio` bridges it to stdio,
+/// which is how `ssh host rig runner dial-stdio` reaches a runner through the
+/// host's own sshd.
+#[cfg(unix)]
+async fn serve_unix(path: &std::path::Path, app: Router, token: String) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // A socket left by a runtime that died is in the way; a live one answers.
+    if tokio::net::UnixStream::connect(path).await.is_ok() {
+        return Err("another runtime is listening there".into());
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    let bearer: axum::http::HeaderValue = format!("Bearer {token}")
+        .parse()
+        .map_err(|_| "the runtime token is not a valid header value".to_string())?;
+    let app = app.layer(middleware::from_fn(
+        move |mut request: axum::extract::Request, next: Next| {
+            let bearer = bearer.clone();
+            async move {
+                request.headers_mut().insert(header::AUTHORIZATION, bearer);
+                next.run(request).await
+            }
+        },
+    ));
+    tracing::info!("listening on {}", path.display());
+    axum::serve(listener, app).await.map_err(|e| e.to_string())
+}
+
 fn exit_with(message: String) -> ! {
     eprintln!("{message}");
     std::process::exit(1)
@@ -307,13 +382,21 @@ fn router(state: AppState) -> Router {
         .route("/sessions/{id}/suspend", post(suspend_session))
         .route("/sessions/{id}/resume", post(resume_session))
         .route("/sessions/{id}/stop", post(stop_session))
+        .route("/sessions/{id}/export", post(export_session))
+        .route(
+            "/sessions/import",
+            post(import_session).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route("/sessions/{id}/attach", get(attach_info))
         .route("/sessions/{id}/shell", get(shell_info))
         .route("/sessions/{id}/acp", post(acp_request))
+        .route("/sessions/{id}/prompt", post(prompt_stream::prompt_session))
         .route("/sessions/{id}/token", post(mint_session_token))
         .route("/login-tickets", post(mint_login_ticket))
         .route("/connect-tickets", post(mint_connect_ticket))
         .route("/gc", post(run_gc))
+        .route("/tokens", get(runner::list_tokens))
+        .route("/tokens/{id}", axum::routing::delete(runner::revoke_token))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
@@ -323,11 +406,29 @@ fn router(state: AppState) -> Router {
                 .route("/sessions/{id}/logs/ws", get(ws::logs_ws))
                 .route("/sessions/{id}/attach/ws", get(ws::attach_ws))
                 .route("/sessions/{id}/shell/ws", get(ws::shell_ws))
+                .route("/sessions/{id}/tty/ws", get(ws::tty_ws))
                 .route("/sessions/{id}/exec/ws", get(ws::exec_ws)),
         )
         // The ticket is the credential here, so this route sits outside the
         // bearer layer on purpose.
-        .merge(Router::new().route("/connect-tickets/redeem", post(redeem_connect_ticket)))
+        .merge(
+            Router::new()
+                .route("/connect-tickets/redeem", post(redeem_connect_ticket))
+                // The device code is the poller's credential; authorize is
+                // public and bounded (`DeviceFlow::MAX_PENDING`).
+                .route("/device/authorize", post(runner::authorize))
+                .route("/device/token", post(runner::token))
+                // Any durable token may bind a key to itself; the handler
+                // checks the credential, because the bearer layer would also
+                // admit tokens that cannot hold one.
+                .route("/ssh-keys", post(runner::add_ssh_key))
+                // `store:write` or administrative, checked in the handlers.
+                .route("/store/missing", post(store_push::missing))
+                .route(
+                    "/images",
+                    post(store_push::import).layer(axum::extract::DefaultBodyLimit::disable()),
+                ),
+        )
         .merge(scoped);
 
     let web = web::routes(state.clone());
@@ -342,6 +443,7 @@ fn router(state: AppState) -> Router {
     ));
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/.well-known/rig", get(runner::well_known))
         .route("/v1/agents/{agent}/{*route}", post(webhooks::webhook))
         .nest("/v1", api)
         .merge(session_data_routes(state.clone()))
@@ -391,7 +493,7 @@ async fn require_bearer(
 
 /// The secret presented on this request: `Authorization: Bearer` or the token
 /// cookie. Resolving it is [`authenticate`]'s job, not this function's.
-fn presented_credential(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn presented_credential(headers: &HeaderMap) -> Option<String> {
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -509,12 +611,20 @@ async fn redeem_connect_ticket(
     if scopes.len() != CONNECT_SCOPES.len() {
         return (StatusCode::UNAUTHORIZED, "ticket is not a connect ticket\n").into_response();
     }
-    let minted = state.tokens.mint(TokenSpec {
-        session_id: None,
-        scopes: CONNECT_SCOPES.iter().map(|s| s.to_string()).collect(),
-        ttl_ms: CONNECT_TOKEN_TTL_MS,
-        one_time: false,
-    });
+    // Durable: an editor configured from a connect link keeps working across a
+    // runtime restart.
+    let minted = match state.tokens.mint_durable(
+        TokenSpec {
+            session_id: None,
+            scopes: CONNECT_SCOPES.iter().map(|s| s.to_string()).collect(),
+            ttl_ms: CONNECT_TOKEN_TTL_MS,
+            one_time: false,
+        },
+        "editor connect link",
+    ) {
+        Ok(minted) => minted,
+        Err(err) => return internal(err),
+    };
     (
         StatusCode::CREATED,
         Json(json!({
@@ -543,6 +653,13 @@ struct CreateSessionBody {
     #[serde(default)]
     guest_workdir: Option<String>,
     env: Option<BTreeMap<String, String>>,
+    /// Workspace directory a catalog agent builds from (`rig run` sends its
+    /// project root). Ignored for image refs.
+    #[serde(default)]
+    workspace: Option<String>,
+    /// `missing`, `always` or `never`; absent picks per ref.
+    #[serde(default)]
+    pull: Option<rig_core::registry::pull::PullPolicy>,
 }
 
 async fn create_session(
@@ -559,6 +676,9 @@ async fn create_session(
         workdir: body.workdir.as_ref().and_then(parse_workdir_spec),
         guest_workdir: body.guest_workdir,
         env: body.env.unwrap_or_default(),
+        workspace: body.workspace,
+        pull: body.pull,
+        home_seed: None,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -978,6 +1098,173 @@ async fn stop_session(State(state): State<AppState>, Path(id): Path<String>) -> 
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ExportBody {
+    /// Snapshot without waiting for the running turn.
+    #[serde(default)]
+    now: bool,
+}
+
+/// `POST /v1/sessions/{id}/export` — the session's overlay as a plain parts
+/// stream (`application/x-tar`). Administrative only: it carries the
+/// session's secrets, which the CLI encrypts before anything touches disk.
+async fn export_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let body: ExportBody = if body.is_empty() {
+        ExportBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        }
+    };
+    let export = match state.registry.export_overlay(&id, body.now).await {
+        Ok(export) => export,
+        Err(err) => return bad_request_or_not_found(err),
+    };
+    let file = match tokio::fs::File::open(&export.path).await {
+        Ok(file) => file,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("cannot read the overlay: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    let length = file.metadata().await.map(|m| m.len()).ok();
+    // The export (and its snapshot directory) lives as long as the stream.
+    let stream = futures_util::stream::unfold((file, export), |(mut file, export)| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 256 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)),
+                    (file, export),
+                ))
+            }
+            Err(e) => Some((Err(e), (file, export))),
+        }
+    });
+    let mut response = Response::new(axum::body::Body::from_stream(stream));
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/x-tar"),
+    );
+    if let Some(length) = length {
+        headers.insert(axum::http::header::CONTENT_LENGTH, length.into());
+    }
+    response
+}
+
+/// The media type of a sealed overlay file, as `rig session export` writes it.
+const SEALED_OVERLAY_MEDIA_TYPE: &str = "application/vnd.oci.image.layout.v1+tar";
+
+#[derive(Deserialize, Default)]
+struct ImportQuery {
+    name: Option<String>,
+    backend: Option<String>,
+}
+
+/// `POST /v1/sessions/import` — start a new session from a plain overlay parts
+/// stream: the inverse of `export`. Administrative only, because the parts
+/// carry the session's env. The body is spooled to the data volume, then the
+/// fork answers `201` with the `creating` record and settles in the background.
+async fn import_session(
+    State(state): State<AppState>,
+    Query(query): Query<ImportQuery>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let spool = match state.registry.import_spool() {
+        Ok(path) => path,
+        Err(err) => return internal(err),
+    };
+    let written = async {
+        let mut file = tokio::fs::File::create(&spool).await?;
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            file.write_all(&chunk.map_err(std::io::Error::other)?)
+                .await?;
+        }
+        file.flush().await
+    }
+    .await;
+    if let Err(e) = written {
+        let _ = tokio::fs::remove_file(&spool).await;
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("the overlay upload broke: {e}\n"),
+        )
+            .into_response();
+    }
+    // Per-session env the caller adds on top of the overlay's, in the same
+    // JSON-object header shape trigger ingress uses.
+    let env: BTreeMap<String, String> = headers
+        .get("x-rig-session-env")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| serde_json::from_str(v).ok())
+        .unwrap_or_default();
+    let options = rig_runtime_core::session_overlay::ForkOptions {
+        name: query.name.filter(|n| !n.is_empty()),
+        env,
+        backend: query.backend.filter(|b| !b.is_empty()),
+    };
+    // A sealed overlay (`--to @this-runner`) is opened with the runner's own
+    // key; plain parts come from a CLI that already decrypted them.
+    let sealed = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with(SEALED_OVERLAY_MEDIA_TYPE));
+    let parts = if sealed {
+        let registry = state.registry.clone();
+        let from = spool.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            let to = registry.import_spool()?;
+            let identity = registry.identity().age_identity()?;
+            let file = std::fs::File::create(&to)
+                .map_err(|e| RigError::new(format!("cannot write {}: {e}", to.display())))?;
+            let result = rig_core::oci::overlay::unseal(&from, &[identity], file);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&to);
+            }
+            result.map(|_| to)
+        })
+        .await
+        .map_err(|e| RigError::new(format!("the decryption task failed: {e}")))
+        .and_then(|r| r);
+        let _ = tokio::fs::remove_file(&spool).await;
+        match opened {
+            Ok(path) => path,
+            Err(err) => return bad_request_or_not_found(err),
+        }
+    } else {
+        spool
+    };
+    let forked = state.registry.fork_overlay(parts.clone(), options).await;
+    let _ = tokio::fs::remove_file(&parts).await;
+    match forked {
+        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
+        Err(err) => bad_request_or_not_found(err),
+    }
+}
+
 /// Request body for minting a session token. Both fields are optional; the
 /// scopes default to the ACP transport scope and the TTL to the recommended
 /// five minutes (clamped to one hour).
@@ -1075,6 +1362,16 @@ async fn mint_login_ticket(State(state): State<AppState>) -> Response {
 }
 
 fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<String>) -> Response {
+    socket_info_with(session, websocket_path, note, None)
+}
+
+/// `tty`: the harness terminal's socket, when the agent declares one.
+fn socket_info_with(
+    session: &SessionRecord,
+    websocket_path: String,
+    note: Option<String>,
+    tty: Option<String>,
+) -> Response {
     if !session.status.is_live() {
         return (
             StatusCode::CONFLICT,
@@ -1090,6 +1387,7 @@ fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<Str
         "websocketPath": websocket_path,
         "live": matches!(session.status, SessionStatus::Running | SessionStatus::Idle),
         "note": note,
+        "tty": tty,
     }))
     .into_response()
 }
@@ -1102,7 +1400,12 @@ async fn attach_info(State(state): State<AppState>, Path(id): Path<String>) -> R
                 rig_runtime_core::session_services::session_has_agent_process(&session.id)
                     || rig_runtime_core::session_processes::session_has_processes(&session.id);
             let note = (!has_process).then(|| "no agent process".to_string());
-            socket_info(&session, path, note)
+            let tty = session
+                .fs
+                .as_ref()
+                .and_then(|fs| rig_runtime_core::tty::read_tty(std::path::Path::new(&fs.home_dir)))
+                .map(|_| format!("/v1/sessions/{}/tty/ws", session.id));
+            socket_info_with(&session, path, note, tty)
         }
         Ok(None) => not_found("session", &id),
         Err(err) => internal(err),
@@ -1220,7 +1523,7 @@ fn bad_request_or_not_found(err: rig_core::core::error::RigError) -> Response {
     }
 }
 
-fn internal(err: rig_core::core::error::RigError) -> Response {
+pub(crate) fn internal(err: rig_core::core::error::RigError) -> Response {
     tracing::error!("{err}");
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}\n")).into_response()
 }
@@ -1246,10 +1549,14 @@ mod tests {
         AppState {
             token: Arc::new("global-token".to_string()),
             registry,
-            tokens: Arc::new(TokenStore::new(
-                "global-token",
-                TokenStore::DEFAULT_SESSION_TTL_MS,
-            )),
+            tokens: Arc::new(
+                TokenStore::with_durable_file(
+                    "global-token",
+                    TokenStore::DEFAULT_SESSION_TTL_MS,
+                    &dir.join("runner").join("tokens.json"),
+                )
+                .expect("tokens"),
+            ),
             catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
             repositories: Arc::new(Vec::new()),
             data_dir: dir.to_path_buf(),
@@ -1257,6 +1564,8 @@ mod tests {
             gc_grace_ms: 0,
             recycle_retention_ms: 0,
             gc_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
+            plain: true,
         }
     }
 
@@ -1264,12 +1573,15 @@ mod tests {
         let mut spec = SessionSpec {
             id: uuid::Uuid::new_v4().to_string(),
             name: None,
-            agent: "repo.slopkit.dev/deepwriter@latest".to_string(),
+            agent: "repo.slopkit.dev/deepwriter:latest".to_string(),
             backend: "nix".to_string(),
             work: None,
             workdir: None,
             guest_workdir: None,
             env: Default::default(),
+            workspace: None,
+            pull: Default::default(),
+            home_seed: None,
         };
         state.registry.begin_create(&mut spec).expect("create").id
     }
@@ -1320,6 +1632,9 @@ mod tests {
             workdir: None,
             guest_workdir: None,
             env: Default::default(),
+            workspace: None,
+            pull: Default::default(),
+            home_seed: None,
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
@@ -1334,9 +1649,281 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         store.upsert(&record).expect("upsert");
         id
+    }
+
+    #[tokio::test]
+    async fn the_runner_names_itself_at_the_well_known_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call(state.clone(), get("/.well-known/rig", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["v"], "rig1");
+        let did = body["did"].as_str().unwrap();
+        assert!(did.starts_with("did:key:z6Mk"));
+        assert_eq!(
+            rig_core::runner::did_ssh_public_key(did).unwrap(),
+            body["sshPublicKey"].as_str().unwrap()
+        );
+        // The same key across restarts of the same data directory.
+        let again = test_state(dir.path());
+        let (_, body) = call(again, get("/.well-known/rig", None)).await;
+        assert_eq!(body["did"].as_str().unwrap(), did);
+    }
+
+    #[tokio::test]
+    async fn the_store_answers_what_it_lacks_to_store_writers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let have = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-have";
+        let lack = "/nix/store/zyxwvsrqpnmlkjihgfdcba9876543210-lack";
+        std::fs::create_dir_all(rig_core::registry::local_images::realized_store_path(
+            &dir.path().join("store"),
+            have,
+        ))
+        .unwrap();
+        let body = serde_json::json!({ "paths": [have, lack] }).to_string();
+        let session = state
+            .tokens
+            .mint(TokenSpec::session("s1", &[scope::STORE_WRITE], 60_000));
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/store/missing", Some(&session.token), &body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a session-bound token pushes nothing"
+        );
+        let writer = state.tokens.mint(TokenSpec {
+            session_id: None,
+            scopes: vec![scope::STORE_WRITE.into()],
+            ttl_ms: 60_000,
+            one_time: false,
+        });
+        let (status, answer) = call(
+            state.clone(),
+            post("/v1/store/missing", Some(&writer.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["missing"], serde_json::json!([lack]));
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/store/missing",
+                Some("global-token"),
+                r#"{"paths":["/nix/store/../../etc/passwd"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(state, post("/v1/images", Some(&session.token), "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn only_a_durable_token_binds_an_ssh_key_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample me@laptop";
+        let body = serde_json::json!({ "key": key, "label": "laptop" }).to_string();
+        let durable = state
+            .tokens
+            .mint_durable(TokenSpec::session("s1", &[scope::ACP], 0), "rig on laptop")
+            .unwrap();
+        let session = state
+            .tokens
+            .mint(TokenSpec::session("s1", &[scope::ACP], 60_000));
+
+        let (status, _) = call(state.clone(), post("/v1/ssh-keys", None, &body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&session.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&durable.token), r#"{"key":"hello"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&durable.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let token = state.tokens.ssh_key_token(key).unwrap();
+        assert_eq!(token.session_id.as_deref(), Some("s1"));
+        assert_eq!(token.scopes, vec![scope::ACP.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_device_login_yields_a_durable_token_once_an_administrator_approves() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, started) = call(
+            state.clone(),
+            post(
+                "/v1/device/authorize",
+                None,
+                r#"{"client":"rig on laptop"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let device_code = started["deviceCode"].as_str().unwrap().to_string();
+        let user_code = started["userCode"].as_str().unwrap().to_string();
+        assert!(started["verificationUri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/device"));
+        let poll = format!(r#"{{"deviceCode":"{device_code}"}}"#);
+        let (status, pending) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(pending["error"], "authorization_pending");
+
+        // Without the administrative cookie nothing is approved.
+        let form = format!("code={user_code}&decision=approve");
+        let approve = |cookie: Option<&str>, origin: &str| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/device")
+                .header(header::HOST, "rig.test")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            if let Some(cookie) = cookie {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            builder.body(Body::from(form.clone())).unwrap()
+        };
+        let response = router(state.clone())
+            .oneshot(approve(None, "https://rig.test"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let cookie = format!("{}=global-token", rig_runtime_core::web::TOKEN_COOKIE);
+        let response = router(state.clone())
+            .oneshot(approve(Some(&cookie), "https://evil.example"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = router(state.clone())
+            .oneshot(approve(Some(&cookie), "https://rig.test"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (status, granted) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(status, StatusCode::OK, "{granted}");
+        let token = granted["token"].as_str().unwrap().to_string();
+        assert_eq!(
+            granted["runner"]["did"],
+            call(state.clone(), get("/.well-known/rig", None)).await.1["did"]
+        );
+        let (status, _) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        // One use of the device code.
+        let (_, again) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(again["error"], "expired_token");
+
+        // It survives a restart, and revoking it ends it.
+        let restarted = test_state(dir.path());
+        let (status, _) = call(restarted.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = call(restarted.clone(), get("/v1/tokens", Some("global-token"))).await;
+        assert_eq!(listed["tokens"][0]["label"], "rig on laptop");
+        let id = listed["tokens"][0]["id"].as_str().unwrap();
+        let response = router(restarted.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/tokens/{id}"))
+                    .header(header::AUTHORIZATION, "Bearer global-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let (status, _) = call(restarted, get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_prompt_stream_refuses_unknown_and_stopped_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/sessions/nope/prompt",
+                Some("global-token"),
+                r#"{"prompt":"hi"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let id = seed_session(&state);
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
+        let mut record = store.get(&id).expect("get").expect("record");
+        record.status = SessionStatus::Stopped;
+        store.upsert(&record).expect("upsert");
+        let response = router(state.clone())
+            .oneshot(post(
+                &format!("/v1/sessions/{id}/prompt"),
+                Some("global-token"),
+                r#"{"prompt":"hi"}"#,
+            ))
+            .await
+            .expect("router");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("resume it first"));
+
+        let (status, _) = call(
+            state,
+            post(
+                &format!("/v1/sessions/{id}/prompt"),
+                None,
+                r#"{"prompt":"hi"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn a_create_records_the_workspace_it_builds_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let mut spec = SessionSpec {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: None,
+            agent: "deepwriter".to_string(),
+            backend: "nix".to_string(),
+            work: None,
+            workdir: None,
+            guest_workdir: None,
+            env: Default::default(),
+            workspace: Some("/home/dev/project".to_string()),
+            pull: Default::default(),
+            home_seed: None,
+        };
+        let record = state.registry.begin_create(&mut spec).expect("create");
+        let stored = state.registry.get(&record.id).unwrap().unwrap();
+        assert_eq!(stored.workspace.as_deref(), Some("/home/dev/project"));
     }
 
     fn git_available() -> bool {
@@ -2107,7 +2694,7 @@ mod tests {
     async fn the_homepage_lists_catalog_only_agents() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator@latest","avatarUrl":""}],"layers":[]}"#;
+        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator/tags/latest","avatarUrl":""}],"layers":[]}"#;
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub repo");
         let port = listener.local_addr().expect("stub address").port();
         std::thread::spawn(move || {
@@ -2157,7 +2744,7 @@ mod tests {
             state.clone(),
             form_request(
                 "/sessions",
-                "agent=https%3A%2F%2Fnowhere.invalid%2Fagents%2Fghost%40latest&prompt=",
+                "agent=https%3A%2F%2Fnowhere.invalid%2Fagents%2Fghost%2Ftags%2Flatest&prompt=",
                 Some("global-token"),
             ),
         )
@@ -2168,9 +2755,12 @@ mod tests {
             .list()
             .expect("list")
             .into_iter()
-            .find(|record| record.agent.contains("ghost@latest"))
+            .find(|record| record.agent.contains("ghost/tags/latest"))
             .expect("the pasted ref was accepted");
-        assert_eq!(created.agent, "https://nowhere.invalid/agents/ghost@latest");
+        assert_eq!(
+            created.agent,
+            "https://nowhere.invalid/agents/ghost/tags/latest"
+        );
     }
 
     /// An unauthenticated form post is still refused.
