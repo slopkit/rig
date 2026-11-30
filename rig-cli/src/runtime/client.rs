@@ -51,6 +51,10 @@ pub enum TurnEnd {
 }
 
 impl RuntimeClient {
+    pub fn endpoint(&self) -> &RuntimeEndpoint {
+        &self.endpoint
+    }
+
     pub fn new(endpoint: RuntimeEndpoint) -> Result<Self, RigError> {
         let http = crate::core::tls::with_extra_roots(reqwest::Client::builder())
             .danger_accept_invalid_certs(endpoint.insecure_tls)

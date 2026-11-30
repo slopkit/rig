@@ -410,7 +410,10 @@ pub fn run(out: &Output, args: RunArgs) -> i32 {
     };
     let code = match prompt {
         Some(prompt) => deliver(out, &client, &session, &prompt),
-        None => chat(out, &client, &session, sync.as_ref()),
+        None => match terminal(&client, &session) {
+            Some(code) => code,
+            None => chat(out, &client, &session, sync.as_ref()),
+        },
     };
     if let Some(sync) = &sync {
         if let Err(err) = sync.now() {
@@ -804,11 +807,33 @@ fn print_line(value: &Value) {
     let _ = lock.flush();
 }
 
+/// The harness's own terminal, when the agent declares a `tty`: `rig run` in a
+/// terminal with no prompt attaches to it. `None` means no terminal, so the
+/// caller opens the line chat.
+fn terminal(client: &RuntimeClient, session: &RuntimeSession) -> Option<i32> {
+    use crate::runtime::attach::{self, AttachOptions, Surface};
+    let mut info = block_on(client.attach_info(&session.id)).ok()?;
+    info.websocket_path = info.tty.clone()?;
+    let opts = AttachOptions {
+        surface: Surface::Attach,
+        script_lines: None,
+        timeout_ms: 24 * 60 * 60 * 1000,
+        raw_secrets: false,
+    };
+    Some(
+        match block_on(attach::run(client.endpoint(), &info, opts)) {
+            Ok(_) => EXIT_OK,
+            Err(err) => {
+                eprintln!("rig: {}", err.message);
+                EXIT_FAILED
+            }
+        },
+    )
+}
+
 /// A chat in the terminal: one line per turn. `Ctrl-C` cancels a running
-/// turn; at the prompt it, or `Ctrl-D`, leaves the session running.
-///
-/// Agents that declare a `tty` surface will attach to it instead (design,
-/// section 7); until then every agent gets this.
+/// turn; at the prompt it, or `Ctrl-D`, leaves the session running. Agents
+/// with a `tty` get their terminal instead ([`terminal`]).
 fn chat(
     out: &Output,
     client: &RuntimeClient,

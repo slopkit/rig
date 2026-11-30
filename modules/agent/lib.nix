@@ -110,9 +110,13 @@ let
     session = t.session;
   };
 
+  exportTty = t:
+    if t == null then null else { inherit (t) command service env; };
+
   exportLayer = layerDirs: n: l: {
     name = n;
     inherit (l) description image contextEnv publish;
+    tty = exportTty l.tty;
     compose = map layerName l.compose;
     packages = map toString l.packages;
     inherit (l) lifecycle;
@@ -181,6 +185,16 @@ let
   collectContextEnv = layersExport: compose: agentContextEnv:
     (lib.foldl' (acc: n: acc // layersExport.${n}.contextEnv) { } compose)
     // agentContextEnv;
+
+  # The terminal surface: the last compose entry that declares one, then the
+  # agent overlay.
+  collectTty = layersExport: compose: agentTty:
+    let
+      declared = lib.filter (t: t != null) (map (n: layersExport.${n}.tty) compose);
+    in
+    if agentTty != null then exportTty agentTty
+    else if declared == [ ] then null
+    else lib.last declared;
 
   # Collect trigger providers across the compose. Later compose entries win on
   # `id`. Fail if two enabled providers emit the same route path for one agent.
@@ -441,6 +455,7 @@ rec {
         inherit skills hooks models;
         inherit tools services;
         contextEnv = collectContextEnv layersExport compose cfg.contextEnv;
+        tty = collectTty layersExport compose cfg.tty;
         inherit disableNativeTools;
         inherit triggerProviders triggers;
         harnesses = harnessLib.names;

@@ -57,6 +57,17 @@ pub fn attach(out: &Output, target: &str, runtime: Option<&str>) -> i32 {
         eprintln!("hint: run in a TTY for interactive attach");
         return 0;
     }
+    let info = match surface_for(&info) {
+        AttachTarget::Terminal(info) => info,
+        AttachTarget::Transcript => {
+            eprintln!(
+                "rig: {} has no terminal; following its transcript (Ctrl-C leaves, the session keeps running)",
+                info.name.as_deref().unwrap_or(&info.session_id)
+            );
+            return super::run::logs(out, target, true, false, runtime);
+        }
+        AttachTarget::Process => info,
+    };
     let opts = AttachOptions {
         surface: Surface::Attach,
         script_lines: None,
@@ -134,6 +145,29 @@ pub fn shell(
     )
 }
 
+/// What `rig attach` connects to.
+#[derive(Debug, PartialEq)]
+enum AttachTarget {
+    /// The harness's own terminal (`tty`), under a PTY.
+    Terminal(crate::runtime::session::AttachInfo),
+    /// The agent process's stdio.
+    Process,
+    /// Nothing interactive: follow the transcript read-only.
+    Transcript,
+}
+
+fn surface_for(info: &crate::runtime::session::AttachInfo) -> AttachTarget {
+    if let Some(path) = &info.tty {
+        let mut terminal = info.clone();
+        terminal.websocket_path = path.clone();
+        return AttachTarget::Terminal(terminal);
+    }
+    if info.note.is_some() {
+        return AttachTarget::Transcript;
+    }
+    AttachTarget::Process
+}
+
 fn report(out: &Output, result: Result<(), RigError>) -> i32 {
     match result {
         Ok(()) => 0,
@@ -141,5 +175,38 @@ fn report(out: &Output, result: Result<(), RigError>) -> i32 {
             out.error(&err);
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::session::AttachInfo;
+
+    fn info(tty: Option<&str>, note: Option<&str>) -> AttachInfo {
+        AttachInfo {
+            session_id: "s1".into(),
+            websocket_path: "/v1/sessions/s1/attach/ws".into(),
+            live: true,
+            tty: tty.map(str::to_string),
+            note: note.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn attach_prefers_the_terminal_then_the_process_then_the_transcript() {
+        match surface_for(&info(
+            Some("/v1/sessions/s1/tty/ws"),
+            Some("no agent process"),
+        )) {
+            AttachTarget::Terminal(t) => assert_eq!(t.websocket_path, "/v1/sessions/s1/tty/ws"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(surface_for(&info(None, None)), AttachTarget::Process);
+        assert_eq!(
+            surface_for(&info(None, Some("no agent process"))),
+            AttachTarget::Transcript
+        );
     }
 }

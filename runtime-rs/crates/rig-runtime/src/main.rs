@@ -406,6 +406,7 @@ fn router(state: AppState) -> Router {
                 .route("/sessions/{id}/logs/ws", get(ws::logs_ws))
                 .route("/sessions/{id}/attach/ws", get(ws::attach_ws))
                 .route("/sessions/{id}/shell/ws", get(ws::shell_ws))
+                .route("/sessions/{id}/tty/ws", get(ws::tty_ws))
                 .route("/sessions/{id}/exec/ws", get(ws::exec_ws)),
         )
         // The ticket is the credential here, so this route sits outside the
@@ -1361,6 +1362,16 @@ async fn mint_login_ticket(State(state): State<AppState>) -> Response {
 }
 
 fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<String>) -> Response {
+    socket_info_with(session, websocket_path, note, None)
+}
+
+/// `tty`: the harness terminal's socket, when the agent declares one.
+fn socket_info_with(
+    session: &SessionRecord,
+    websocket_path: String,
+    note: Option<String>,
+    tty: Option<String>,
+) -> Response {
     if !session.status.is_live() {
         return (
             StatusCode::CONFLICT,
@@ -1376,6 +1387,7 @@ fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<Str
         "websocketPath": websocket_path,
         "live": matches!(session.status, SessionStatus::Running | SessionStatus::Idle),
         "note": note,
+        "tty": tty,
     }))
     .into_response()
 }
@@ -1388,7 +1400,12 @@ async fn attach_info(State(state): State<AppState>, Path(id): Path<String>) -> R
                 rig_runtime_core::session_services::session_has_agent_process(&session.id)
                     || rig_runtime_core::session_processes::session_has_processes(&session.id);
             let note = (!has_process).then(|| "no agent process".to_string());
-            socket_info(&session, path, note)
+            let tty = session
+                .fs
+                .as_ref()
+                .and_then(|fs| rig_runtime_core::tty::read_tty(std::path::Path::new(&fs.home_dir)))
+                .map(|_| format!("/v1/sessions/{}/tty/ws", session.id));
+            socket_info_with(&session, path, note, tty)
         }
         Ok(None) => not_found("session", &id),
         Err(err) => internal(err),

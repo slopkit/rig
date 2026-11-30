@@ -101,7 +101,7 @@ pub struct CreateSession {
 }
 
 /// `attachInfo` / `shellInfo` response.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachInfo {
     #[serde(default)]
@@ -118,4 +118,7 @@ pub struct AttachInfo {
     pub live: bool,
     #[serde(default)]
     pub note: Option<String>,
+    /// The harness terminal's socket, when the agent declares a `tty`.
+    #[serde(default)]
+    pub tty: Option<String>,
 }

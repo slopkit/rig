@@ -382,8 +382,20 @@ Pushing a second agent that shares glibc uploads no shared blob.
 - **Deviation:** evaluation happens at session start, not before every process. A changed
   lock applies at the next start, and the hook runs before every process. Egress from the eval
   sandbox is not restricted to the substituters. `.envrc` is not run (no direnv).
-- **Not yet:** TTY surfaces (`tty` layer option, `flue-tui`, read-only fallback). They need
-  Nix module work and `nix flake check`, and stay the next step.
+
+**Done (phase 12, TTY surfaces):**
+- `tty = { command; service; env; }` on layers and agents (`modules/agent/tty.nix`), collected
+  last-wins with the agent overlay last, written to `runtime.json` `tty`. Nix check
+  `tty-surface` proves the later layer wins and an agent without one gets no key.
+- `GET /v1/sessions/{id}/tty/ws` runs it under a PTY with the harness env plus the named
+  service's rebound env; the attach info advertises it as `tty`. `rig attach` and a promptless
+  `rig run` use it; `rig attach` with no terminal and no agent process follows the transcript.
+- OpenCode: `harness/opencode/tty.sh` runs `opencode attach` on the rebound listen address and
+  the `acp-session.json` conversation.
+- **Deviations:** no Claude Code terminal, because no layer ships the CLI (a layer that does
+  declares `tty = { command = [ "claude" ]; }`). No `flue-tui`: a terminal client posting to
+  the Flue service would bypass the runtime's turn queue, transcript and context merge, which
+  `rig run`'s line chat already goes through, so Flue keeps the line chat.
 
 ## Docs
 

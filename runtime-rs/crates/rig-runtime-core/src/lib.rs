@@ -33,6 +33,7 @@ pub mod sessions;
 pub mod store;
 pub mod tokens;
 pub mod triggers;
+pub mod tty;
 pub mod version;
 pub mod web;
 

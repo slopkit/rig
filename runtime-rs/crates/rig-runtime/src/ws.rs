@@ -504,6 +504,57 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
         Ok(argv) => argv,
         Err(_) => return,
     };
+    pty_loop(socket, argv, guest_workdir).await;
+}
+
+/// `GET /v1/sessions/{id}/tty/ws` — the harness's own terminal (`runtime.json`
+/// `tty`) under a PTY. Same authority as the shell: it is the harness.
+pub async fn tty_ws(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !ws_authorized(&state, &headers, &query) {
+        return crate::reject::unauthorized();
+    }
+    let Ok(Some(session)) = state.registry.resolve(&id) else {
+        return crate::reject::session_not_found();
+    };
+    if !session.status.is_live() {
+        return (
+            axum::http::StatusCode::CONFLICT,
+            format!("session {} is {}\n", session.id, session.status.as_str()),
+        )
+            .into_response();
+    }
+    let surface = session
+        .fs
+        .as_ref()
+        .and_then(|fs| rig_runtime_core::tty::read_tty(std::path::Path::new(&fs.home_dir)));
+    let Some(surface) = surface else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            format!("agent {} declares no terminal (tty)\n", session.agent),
+        )
+            .into_response();
+    };
+    let argv = match rig_runtime_core::tty::tty_argv(&session, &surface) {
+        Ok(argv) => argv,
+        Err(err) => return crate::internal(err),
+    };
+    let guest_workdir = session
+        .fs
+        .as_ref()
+        .map(|fs| fs.guest_workdir().to_string())
+        .unwrap_or_default();
+    ws.on_upgrade(move |socket| pty_loop(socket, argv, guest_workdir))
+}
+
+/// Run `argv` under a PTY and relay it over `socket` (binary frames both ways,
+/// resize frames from the client) until either side ends.
+async fn pty_loop(socket: WebSocket, argv: Vec<String>, guest_workdir: String) {
     let pty = match portable_pty::native_pty_system().openpty(portable_pty::PtySize {
         rows: 24,
         cols: 80,
