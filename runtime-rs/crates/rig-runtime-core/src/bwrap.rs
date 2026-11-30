@@ -611,7 +611,9 @@ mod tests {
             env: vec![("RUST_SRC".into(), "/layer".into())],
             ..Default::default()
         };
-        let argv = bwrap_enter_args(&opts).unwrap();
+        // `build_argv`, not `bwrap_enter_args`: the argv is what matters, and CI
+        // has no bwrap on PATH.
+        let argv = build_argv("/bwrap", false, &opts);
         let joined = argv.join(" ");
         assert!(
             joined.contains("--setenv PATH /nix/store/x-cargo/bin:/bin:/usr/bin"),
@@ -633,11 +635,14 @@ mod tests {
         );
 
         // Under secret-guard the hook is not run in a privileged process.
-        let guarded = bwrap_enter_args(&BwrapOpts {
-            extra_args: vec!["--bind".into(), "/s.sock".into(), "/s.sock".into()],
-            ..opts
-        })
-        .unwrap()
+        let guarded = build_argv(
+            "/bwrap",
+            false,
+            &BwrapOpts {
+                extra_args: vec!["--bind".into(), "/s.sock".into(), "/s.sock".into()],
+                ..opts
+            },
+        )
         .join(" ");
         assert!(!guarded.contains(DEV_ENV_HOOK), "{guarded}");
         assert!(guarded.ends_with("/bin/opencode acp"), "{guarded}");
