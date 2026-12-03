@@ -68,10 +68,17 @@ impl RuntimeClient {
 
     /// The runtime's answer decoded as `T`, or the failure it carried.
     ///
-    /// Every route here answers one of two ways: a 2xx with a JSON body, or a
+    /// A converted route answers one of two ways: a 2xx with a JSON body, or a
     /// non-2xx whose text is the runtime's own explanation. `failed` and
     /// `invalid` name the route in those two messages, so the status check and
-    /// the body read live here instead of at each call site.
+    /// the body read live here instead of at each call site. `find` and
+    /// `get_by_name` decide the 404 case before they hand the response over.
+    ///
+    /// The routes that answer a third way keep their own handling: `get` falls
+    /// back to `by-name`, `create_login_ticket` turns any failure into `None`,
+    /// `healthz` and `get_info` report the status with no body, and
+    /// `upload_file` / `redeem_connect_ticket` keep the text because they read
+    /// the JSON themselves.
     async fn decoded<T: serde::de::DeserializeOwned>(
         response: reqwest::Response,
         failed: &str,

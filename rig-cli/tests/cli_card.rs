@@ -27,7 +27,7 @@ fn card_help_lists_serve() {
         .args(["card", "--help"])
         .assert()
         .success();
-    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
+    let stdout = common::stdout_of(&assert);
     assert!(stdout.contains("serve"), "got: {stdout:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

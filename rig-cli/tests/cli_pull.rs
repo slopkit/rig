@@ -8,8 +8,8 @@ fn pull_unknown_layer_registry_exits_1_without_stub_text() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
-    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
+    let stderr = common::stderr_of(&assert);
+    let stdout = common::stdout_of(&assert);
     assert!(
         stderr.contains("unknown registry 'local'"),
         "got: {stderr:?}"

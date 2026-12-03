@@ -16,7 +16,7 @@ fn workdir_flags_are_mutually_exclusive() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains(
             "accepts exactly one of --workdir-host, --workdir-clone, or --workdir-persistent"
@@ -39,7 +39,7 @@ fn workdir_ref_requires_clone() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("--workdir-ref requires --workdir-clone"),
         "got: {stderr:?}"

@@ -140,12 +140,12 @@ pub fn rig_with_user_config(base: &Path, body: Option<&str>) -> Command {
     cmd
 }
 
-/// The bytes a command wrote to stderr.
+/// What a command wrote to stderr, lossily decoded.
 pub fn stderr_of(assert: &assert_cmd::assert::Assert) -> String {
     String::from_utf8_lossy(&assert.get_output().stderr).to_string()
 }
 
-/// The bytes a command wrote to stdout.
+/// What a command wrote to stdout, lossily decoded.
 pub fn stdout_of(assert: &assert_cmd::assert::Assert) -> String {
     String::from_utf8_lossy(&assert.get_output().stdout).to_string()
 }
