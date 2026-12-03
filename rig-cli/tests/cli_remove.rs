@@ -59,7 +59,7 @@ fn remove_force_deletes_and_reports() {
         ])
         .assert()
         .success();
-    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
+    let stdout = common::stdout_of(&assert);
     assert!(
         stdout.contains("removed https://repo.slopkit.dev/agents/deepwriter/tags/latest"),
         "got: {stdout:?}"
@@ -84,7 +84,7 @@ fn remove_without_force_requires_the_runtime() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr
             .contains("cannot list sessions (runtime unreachable); pass --force to remove anyway"),

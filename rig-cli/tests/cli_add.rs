@@ -8,7 +8,7 @@ fn add_without_a_workspace_flake_exits_1() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("rig layer add requires a workspace flake.nix in"),
         "got: {stderr:?}"

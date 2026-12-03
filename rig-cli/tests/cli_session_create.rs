@@ -14,7 +14,7 @@ fn workdir_takes_kind_and_argument() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("--workdir expects kind:arg"),
         "got: {stderr:?}"
@@ -37,7 +37,7 @@ fn clone_depth_requires_a_clone() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("--clone-depth requires --workdir clone:URL"),
         "got: {stderr:?}"
