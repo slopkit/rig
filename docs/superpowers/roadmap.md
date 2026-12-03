@@ -89,6 +89,8 @@ There is **no** stock kubelet “Firecracker module.” Integration options (pic
 ## Runtime & sessions (beyond MVP)
 
 - [ ] Multi-tenant runtime fleet / autoscaling workers.
+- [ ] **Runner pools / groups** — `deepwriter@gpu` resolving to a group with placement (least-loaded, affinity); the universal address already reserves the runner slot. See [`specs/2026-11-29-run-export-overlays-design.md`](./specs/2026-11-29-run-export-overlays-design.md).
+- [ ] **Overlay follow-ups** — Firecracker memory in overlays (`--with-memory`), `--private-paths` (encrypt store-path annotations), overlay chains (overlay of an overlay), create-time env at rest in OS keyring / KMS.
 - [ ] Session search, retention policies, audit export.
 - [ ] **Audit log** — append-only session/tool/access audit (roadmap; not v1).
 - [x] Webhook ingress as installable layers — see [`specs/2026-09-12-layer-triggers-design.md`](./specs/2026-09-12-layer-triggers-design.md).
@@ -113,7 +115,7 @@ Keep the rewrite until portable builds run on a non-Nix host (Ubuntu CI or conta
 
 ## Build & toolchain
 
-Rust has one compiler, stable `1.99.1`, the same release cram, gawk and roast pin. It builds `rig-cli/` and `runtime-rs/` from CI, the three `scripts/build-*.sh`, `devenv.nix`, and `layers/rust`. The release sits in `rust-toolchain.toml` and `rig-cli/rust-toolchain.toml`, and the `rust-toolchain-drift` job runs `scripts/check-rust-toolchain.sh`, which fails when the eight pins disagree, when a pin goes missing or asks for an unpinned channel (`nightly`, `stable.latest`), or when a remote flake reference loses its rev. Every compile, CI and dev shell, goes through `mbx`.
+Rust has one compiler, stable `1.99.1`, the same release cram, gawk and roast pin. It builds `rig-cli/` and `runtime-rs/` from CI, the three `scripts/build-*.sh` (which source `scripts/lib/rust-toolchain.sh` for the pinned shell), `devenv.nix`, and `layers/rust`. The release sits in `rust-toolchain.toml` and `rig-cli/rust-toolchain.toml`, and the `rust-toolchain-drift` job runs `scripts/check-rust-toolchain.sh`, which fails when those pins disagree, when a pin goes missing or asks for an unpinned channel (`nightly`, `stable.latest`), or when a remote flake reference loses its rev. Every compile, CI and dev shell, goes through `mbx`.
 
 - [x] **Decide nightly against stable.** Stable won. The 2026-10-08 nightly regressed the runtime 46% on a cold release build, 53% warm, 176% on clippy, 109% compiling tests, and 35% on its musl cross build, and no crate used a nightly-only feature. Those numbers are in [`research/2026-10-09-rust-nightly-toolchain-pin.md`](./research/2026-10-09-rust-nightly-toolchain-pin.md). To compare a nightly again: `bash scripts/measure-rust-toolchains.sh --toolchain pinned`, then `--toolchain nightly-<date>`, then `--summarize`.
 

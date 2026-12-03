@@ -180,6 +180,33 @@
               agent.services.duplicate.env.FLUE_LISTEN = "127.0.0.1:9";
             };
           };
+          # Two layers declare a terminal; the later one wins. A third
+          # agent composes neither and gets no `tty` in runtime.json.
+          ttyLayers = {
+            base = fixture.base;
+            early.tty = { command = [ "early-tui" ]; };
+            later.tty = {
+              command = [ "bash" "./later-tui.sh" ];
+              service = "work";
+              env.TUI_MODE = "full";
+            };
+          };
+          ttyMat = engine.materializeAgent {
+            skipInit = true;
+            layerModules = ttyLayers;
+            agentModule = { layers, ... }: {
+              agent.name = "tty-smoke";
+              agent.compose = [ layers.early layers.later ];
+            };
+          };
+          ttyNoneMat = engine.materializeAgent {
+            skipInit = true;
+            layerModules = ttyLayers;
+            agentModule = { ... }: {
+              agent.name = "tty-none";
+              agent.compose = [ ];
+            };
+          };
           flueEnvMat = engine.materializeAgent {
             skipInit = true;
             layerModules = {
@@ -539,6 +566,13 @@
               jq -e '.services.duplicate.env.FLUE_LISTEN == "127.0.0.1:9"' "$mat/services.json" >/dev/null
               jq -e '.services.work.work == {"kind":"http","url":"http://127.0.0.1:3000"}' "$mat/services.json" >/dev/null
               jq -e '.mode == "service"' "$mat/harness.json" >/dev/null
+              touch "$out"
+            '';
+          tty-surface = pkgs.runCommand "rig-tty-surface"
+            { mat = ttyMat; none = ttyNoneMat; nativeBuildInputs = [ pkgs.jq ]; }
+            ''
+              jq -e '.tty == {"command":["bash","./later-tui.sh"],"service":"work","env":{"TUI_MODE":"full"}}' "$mat/runtime.json" >/dev/null
+              jq -e 'has("tty") | not' "$none/runtime.json" >/dev/null
               touch "$out"
             '';
           flue-service-env = pkgs.runCommand "rig-flue-service-env"

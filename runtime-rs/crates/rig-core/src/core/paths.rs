@@ -76,8 +76,9 @@ impl Paths {
     pub fn cert_dir(&self) -> PathBuf {
         self.config.join("certs")
     }
-    pub fn runtimes_path(&self) -> PathBuf {
-        self.config.join("runtimes.json")
+    /// The runner book: saved runners, their pinned DIDs and tokens.
+    pub fn runners_path(&self) -> PathBuf {
+        self.config.join("runners.toml")
     }
     pub fn runtime_connect_path(&self) -> PathBuf {
         self.connect_override
@@ -157,10 +158,7 @@ mod tests {
     fn derives_paths_from_explicit_bases() {
         let p = Paths::with_home("/cfg", "/data", "/cache");
         assert_eq!(p.cert_dir(), std::path::Path::new("/cfg/certs"));
-        assert_eq!(
-            p.runtimes_path(),
-            std::path::Path::new("/cfg/runtimes.json")
-        );
+        assert_eq!(p.runners_path(), std::path::Path::new("/cfg/runners.toml"));
         assert_eq!(
             p.runtime_connect_path(),
             std::path::Path::new("/cfg/runtime.json")

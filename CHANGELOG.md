@@ -4,7 +4,37 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Added `rig run <agent> [prompt…]`: one command that reuses the session named after the agent, resumes it when it is stopped, or creates it with the current directory bound at the same path, then streams one turn (reply on stdout, tool calls and progress on stderr) or opens a chat in a terminal. `-d` starts it without a turn, `--new` starts another, `--json` prints NDJSON, and the exit code is `0`, `1`, `2` or `130` (cancelled).
+- Added `rig logs <session> [-f] [--process]` and `rig session prompt <session> <text>`, rendered the same way as `rig run`.
+- Added `POST /v1/sessions/{id}/prompt`, which streams one turn as NDJSON and cancels it when the client disconnects.
+- Added `workspace` to `POST /v1/sessions`: a local runtime builds a catalog agent from the CLI's project root instead of its own working directory.
+- Added image digests: `rig publish` computes each system's OCI manifest digest from the closure (one deterministic layer per store path), stamps it on the card, and writes the card under `digests/sha256-<hex>` too, so `name#sha256:…` pulls exactly that image after the tag moved.
+- Added `rig agent export <ref> -o file.rig` and `rig agent import file.rig`: an agent image as one OCI image-layout file with its whole closure and card. Import unpacks only the store paths the store lacks, checks each against its NAR hash, and records the image, so `rig run ./file.rig` runs it offline on the local runtime.
+- Added `rig agent export --runnable`, which adds an image `docker load` / `podman load` can run: the closure grouped under Docker's layer cap, a root filesystem, a writable home, and the agent's work service as entrypoint.
+- Added `rig agent push <ref> oci://host/repo:tag [--runnable]` and `rig pull oci://…`: rig images in any OCI registry (Docker Hub, GHCR, `distribution`, …). Blobs the repository has are not sent, layers another repository of the same registry holds are mounted instead of uploaded, and pulls download only the store paths the store lacks. `rig run oci://…` runs one, offline from the inventory when the registry is down. With `--runnable` the same tag also serves a container image to `docker pull`. Credentials come from `RIG_REGISTRY_USERNAME`/`RIG_REGISTRY_PASSWORD` or `docker login`/`podman login`.
+- Added `rig session export <session> -o file.rig` and `rig session push <session> oci://…`: a session's conversation, changed home files, workdir, transcript, logs, create-time secrets and added store paths as one age-encrypted overlay on top of its base image, which the file names by digest but never contains. It waits for the running turn to finish (`--now` does not), encrypts to your `~/.ssh` keys plus any `--to` key, `age1…` recipient or `github:`/`gitlab:` user, and leaves only part sizes, the base digest and store paths readable. A git workdir travels without the files git ignores.
+- Added `rig run ./session.rig` and `rig run oci://…` for session overlays: the overlay is decrypted on your machine and continues as a new session on the runtime, with the home changes, workdir, transcript, logs and secrets of the original, on the exact base image it was exported from. Running it twice gives two independent sessions.
+- Added `rig session move <session> @runner [--keep]`, which continues a session on another runtime under the same name and stops the original once the copy is up. When the target cannot find the base image, nothing is left behind there and the original keeps running.
+- Added runner identities: every runtime has one ed25519 key, published with its `did:key` at `GET /.well-known/rig`. `rig session export --to @prod` encrypts an overlay to that runner, which opens it itself, so `rig run overlay.rig@prod` works from a machine that holds no key for it.
+- Added `rig runner add|ls|rm|default|show` and a browser login for runners: `rig runner add prod rig.acme.dev` prints a code, an administrator approves it on the runner's `/device` page, and rig saves a token and pins the runner's identity; a runner that later presents a different identity is refused. `RIG_RUNNER_<NAME>` and `RIG_RUNNER_<NAME>_TOKEN` name a runner without saving it, and an unknown runner in a terminal is offered for login instead of failing.
+- Added SSH runners: `--runtime ssh://me@box`, `rig run 'agent@[me@box]'` and `rig runner add box me@box` reach a runtime through SSH, either through the host's own sshd (which runs `rig runner dial-stdio` there, no token needed) or through the runtime's built-in SSH server (`RIG_SSH_LISTEN`), where your SSH key logs in with the scopes of the login it was added with. `rig runner add` adds your public key when the runner offers SSH. Every command, log stream and upload works over it.
+- Added closure push: `rig run <workspace-agent>@runner` builds the agent on your machine, sends the runner only the store paths it lacks (with byte progress; nothing on a second run), and runs it there by digest. `rig run ./image.rig@runner` sends an image file. New endpoints `POST /v1/store/missing` and `POST /v1/images` take a `store:write` token; every pushed path is checked against its NAR hash before it is used.
+- Added workdir sync to remote `rig run`: when the session's workdir is this directory's, Autobahn syncs it both ways before the first turn, before each chat turn and when the run ends.
+- Added the workspace's own environment to sessions: when the workdir has a `devenv.nix`, `flake.nix`, `shell.nix` or `default.nix`, the runtime evaluates it once per lock state, away from every other session, and every process in the session (agent, services, MCP servers, hooks, `rig shell`) gets its tools on `PATH`, its variables and its shellHook. The runtime's own variables and the agent's binaries still win.
+- Added harness terminals: a layer declares `tty`, and `rig attach` (or `rig run` in a terminal without a prompt) opens that terminal inside the session. OpenCode agents get `opencode attach` on the session's own server, opened on the conversation the runtime drives. An agent without one shows its process output, or follows its transcript when no agent process runs.
+- Added `GET /v1/tokens` and `DELETE /v1/tokens/{id}`, and `rig runner rm` revokes the removed runner's token.
+- Added `--runtime local` for every runtime command, the same runner as `@local`, and `./file.rig@runner` addresses.
+- Added `--pull missing|always|never` to `rig run` and `rig session create` (`pull` on `POST /v1/sessions`). Without it a digest pin resolves from the local inventory and a tag falls back to it when the registry is unreachable, so a pulled image runs offline. Sessions record the `imageDigest` they were created from.
+
 ### Changed
+
+- Changed long-lived runtime tokens (runner logins, editor connect links) to survive a runtime restart; they were held in memory and lost on every redeploy.
+- Changed the runtime to keep a session's create-time environment encrypted to its runner key at rest instead of in plain text.
+- Changed the saved runtimes file to `~/.config/rig/runners.toml`, written with mode 0600. `runtimes.json` is no longer read: add a saved runtime again with `rig runner add <name> <url> --token <token>`.
+- Changed the workdir flags of `rig session create` and `rig acp` to one `--workdir kind:arg` (`host:PATH`, `clone:URL[#REF]`, `persistent:NAME`) plus `--clone-depth`; `--workdir-host`, `--workdir-clone`, `--workdir-persistent`, `--workdir-ref` and `--workdir-depth` are gone.
+- Changed an agent card's commands to `rig run <image>` and `rig run <image> "…"`.
 
 - Changed `session/new` on an editor's ACP connection to answer as soon as the session record exists, so starting a thread no longer waits for an image pull or build; the first prompt waits for the create to settle and reports its failure, and the session's paths arrive afterwards as an `_rig/session_fs` notification.
 - Changed `rig acp --session <name>` to resolve the name (or id) against the runtime and answer `session/new` with that session's id, so a pinned name drives its session and an unknown name fails `session/new` naming it, instead of failing every prompt with "Provider error: Invalid params".
@@ -20,7 +50,16 @@ All notable changes to this project are documented here. The format follows [Kee
 - Changed `rig publish`'s cache sync to upload only the closure it just built instead of the whole local cache, and to PUT a `narinfo` or `nix-cache-info` only when the remote copy is missing or its size differs, so a publish no longer re-uploads thousands of narinfos that already exist.
 - Changed the CI `mbx` settings to allow a 120 s request attempt and a 120 s upload stall budget, so a 62 MB compiler-cache blob uploaded while the runner is compiling is not aborted at 30 s and the rest of the job's uploads skipped as if the cache were down.
 
+### Removed
+
+- Removed `rig runtime login`, `rig runtime switch` and `rig runtime list`; use `rig runner add`, `rig runner default` and `rig runner ls`.
+
 ### Fixed
+
+- Fixed the exec channel (`/v1/sessions/{id}/exec/ws`) never closing a command's stdin, so a remote command that reads its input to the end (Autobahn's agent upload) waited forever; the client now sends `{"eof":true}`. The server also no longer spins once the command's output has closed.
+- Fixed `./file.rig@[me@box]` losing its runner when the runner itself contains `@`.
+
+- Fixed image layers changing symlink targets (the tar writer normalized `.././a` to `../a`), so a layer no longer decoded to its store path's NAR; names and targets are now written byte for byte, and NAR hashes are compared in one form whether Nix or Lix printed them.
 
 - Fixed a published card naming an avatar no upload wrote: `rig publish` and the card builder decided the file name separately, the card by whether `assets/avatars/avatar-<name>.png` existed and publish by whether it could be read, so a PNG that exists but cannot be read left the card pointing at `avatar.png` while `avatar.svg` was uploaded. One function now answers both.
 - Fixed `rig card serve` previewing the generated avatar for an agent whose spec sets `avatar`, and listing it in the preview `catalog.json`, where `rig publish` writes the spec URL.

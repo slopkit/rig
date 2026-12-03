@@ -9,19 +9,25 @@ pub const SESSION_NAME_SERIES: [&str; 26] = [
     "uniform", "victor", "whiskey", "xray", "yankee", "zulu",
 ];
 
-/// Last path segment, strip `@tag` or `:tag`.
+/// The agent name in an image ref or address: the last path segment (or the
+/// name before `/tags/` / `/digests/` in a card URL), without `:tag`,
+/// `#digest`, or an `@runner` suffix.
 pub fn image_name_base(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("image name is empty".to_string());
     }
-    let no_at = match trimmed.rfind('@') {
-        Some(at) => &trimmed[..at],
-        None => trimmed,
-    };
-    let leaf = match no_at.rfind('/') {
-        Some(slash) => &no_at[slash + 1..],
-        None => no_at,
+    let after_scheme = trimmed.find("://").map(|i| i + 3).unwrap_or(0);
+    let body = &trimmed[after_scheme..];
+    let body = body.split('@').next().unwrap_or(body);
+    let body = body.split('#').next().unwrap_or(body);
+    let body = body.trim_end_matches('/');
+    let segments: Vec<&str> = body.split('/').collect();
+    let n = segments.len();
+    let leaf = if n >= 3 && matches!(segments[n - 2], "tags" | "digests") {
+        segments[n - 3]
+    } else {
+        segments[n - 1]
     };
     let leaf = match leaf.rfind(':') {
         Some(colon) => &leaf[..colon],
@@ -94,7 +100,7 @@ mod tests {
             image_name_base("repo.slopkit.dev/agents/deepwriter:latest").unwrap(),
             "deepwriter"
         );
-        assert_eq!(image_name_base("deepwriter@stable").unwrap(), "deepwriter");
+        assert_eq!(image_name_base("deepwriter:stable").unwrap(), "deepwriter");
         assert!(image_name_base("").is_err());
     }
 

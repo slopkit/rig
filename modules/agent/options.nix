@@ -64,6 +64,12 @@ in
       description = "Agent-level service overlay. Merged onto collected layer services after compose (env union, later non-null command/ready/work win).";
     };
 
+    tty = lib.mkOption {
+      type = lib.types.nullOr (lib.types.submodule (import ./tty.nix { inherit lib; }));
+      default = null;
+      description = "Agent-level terminal surface. Replaces the one the compose collected.";
+    };
+
     contextEnv = lib.mkOption {
       type = lib.types.attrsOf lib.types.str;
       default = { };

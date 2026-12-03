@@ -12,10 +12,12 @@ path = "src/main.rs"
 [dependencies]
 rig-core = { path = "../rig-core" }
 rig-runtime-core = { path = "../rig-runtime-core" }
+rig-nix = { path = "../rig-nix" }
 axum = { version = "0.8", features = ["macros", "json", "ws"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+russh = { version = "0.54", default-features = false, features = ["ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
@@ -27,6 +29,10 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 agent-client-protocol = "2"
 agent-client-protocol-http = { version = "2", features = ["server"] }
 tower = { version = "0.5", features = ["util"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+ssh-key = { version = "0.6", default-features = false, features = ["ed25519", "std"] }
+url = "2"
 
 [dev-dependencies]
 tempfile = "3"

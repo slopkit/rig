@@ -12,6 +12,7 @@ use crate::runtime::certs;
 use crate::runtime::client::{Health, RuntimeClient};
 use crate::runtime::connect::{self, RuntimeConnectFile};
 use crate::runtime::endpoint::{self, RuntimeEndpoint};
+use rig_nix::bin::which_on_path;
 
 #[derive(Debug, Clone)]
 pub struct EnsureResult {
@@ -171,7 +172,7 @@ fn launcher(paths: &Paths) -> Result<binary::RuntimeLauncher, RigError> {
         cwd: cwd.clone(),
         version: RUNTIME_VERSION.to_string(),
         cache_dir: paths.cache_dir().join("runtime"),
-        bun_available: which("bun"),
+        bun_available: which_on_path("bun").is_some(),
     };
     match binary::resolve(&cfg) {
         Ok(launcher) => Ok(launcher),
@@ -191,12 +192,6 @@ fn launcher(paths: &Paths) -> Result<binary::RuntimeLauncher, RigError> {
             binary::resolve(&cfg)
         }
     }
-}
-
-fn which(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
-        .unwrap_or(false)
 }
 
 fn wait_healthy(endpoint: &RuntimeEndpoint, timeout: Duration) -> Option<Health> {
@@ -278,8 +273,11 @@ pub fn background_with(
     // A composed dev stack can pre-start the runtime and point the CLI at it
     // with RIG_RUNTIME_URL. Probe that endpoint first: if it answers, it is the
     // runtime this call would ensure, so never replace it or download another.
+    // Only an explicit override counts: a saved default runner that happens to
+    // live on localhost is not the background runtime.
+    let overridden = crate::core::env::env_first(&["RIG_RUNTIME_URL", "KIT_RUNTIME_URL"]).is_some();
     let resolved = endpoint::resolve(paths);
-    if endpoint::is_local_url(&resolved.base_url) && probe(&resolved).is_some() {
+    if overridden && endpoint::is_local_url(&resolved.base_url) && probe(&resolved).is_some() {
         return Ok(EnsureResult {
             started: false,
             url: resolved.base_url,

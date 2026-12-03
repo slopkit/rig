@@ -350,8 +350,8 @@ mod tests {
     #[test]
     fn esc_leaves_urls_and_non_ascii_alone() {
         assert_eq!(
-            esc("https://repo.slopkit.dev/agents/devops@latest"),
-            "https://repo.slopkit.dev/agents/devops@latest"
+            esc("https://repo.slopkit.dev/agents/devops/tags/latest"),
+            "https://repo.slopkit.dev/agents/devops/tags/latest"
         );
         assert_eq!(esc("café — naïve"), "café — naïve");
     }

@@ -68,7 +68,7 @@ async fn get_by_name(AxumPath(name): AxumPath<String>) -> Response {
 async fn create_session() -> Response {
     (
         StatusCode::CREATED,
-        Json(session("s2", "two", "a@latest", "nix", "running")),
+        Json(session("s2", "two", "a:latest", "nix", "running")),
     )
         .into_response()
 }
@@ -156,7 +156,7 @@ fn session_commands_round_trip_against_a_stub_runtime() {
             "session",
             "create",
             "--agent",
-            "a@latest",
+            "a:latest",
             "--runtime",
             &url,
         ])
@@ -164,7 +164,7 @@ fn session_commands_round_trip_against_a_stub_runtime() {
         .success();
     let stdout = String::from_utf8(create.get_output().stdout.clone()).unwrap();
     assert!(
-        stdout.contains("agent    a@latest"),
+        stdout.contains("agent    a:latest"),
         "create stdout: {stdout:?}"
     );
     assert!(

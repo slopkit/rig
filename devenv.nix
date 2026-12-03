@@ -6,8 +6,9 @@ let
 
   # One pinned stable Rust for the CLI and runtime builds. devenv cannot read
   # the repo-root rust-toolchain.toml, so the release and the flake revs are
-  # repeated here — the same ones .gitlab-ci.yml and scripts/build-*.sh use.
-  # scripts/check-rust-toolchain.sh fails when they drift.
+  # repeated here — the same ones .gitlab-ci.yml and
+  # scripts/lib/rust-toolchain.sh use. The release scripts read that file, not a
+  # copy of their own. scripts/check-rust-toolchain.sh fails when they drift.
   rustOverlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
   rust = (pkgs.extend rustOverlay).rust-bin.stable."1.99.1".default;
 

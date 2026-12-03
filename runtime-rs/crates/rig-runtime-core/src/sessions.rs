@@ -107,6 +107,19 @@ impl SessionRegistry {
         &self.bridge
     }
 
+    /// The runner's identity key (its DID, SSH host key and age recipient).
+    pub fn identity(&self) -> &Arc<rig_core::runner::RunnerIdentity> {
+        self.db.identity()
+    }
+
+    pub(crate) fn store(&self) -> &SessionStore {
+        &self.db
+    }
+
+    pub(crate) fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     pub fn lifecycle_defaults(&self) -> LifecycleDefaults {
         self.lifecycle_defaults
     }
@@ -191,6 +204,7 @@ impl SessionRegistry {
         record.work = spec.work.clone();
         record.workdir = spec.workdir.clone();
         record.env = spec.env.clone();
+        record.workspace = spec.workspace.clone();
         self.db.upsert(&record)?;
         crate::analytics::begin_session(&record);
         Ok(record)
@@ -1216,6 +1230,9 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         workdir: record.workdir.clone(),
         guest_workdir: record.fs.as_ref().map(|fs| fs.guest_workdir().to_string()),
         env: record.env.clone(),
+        workspace: record.workspace.clone(),
+        pull: Default::default(),
+        home_seed: None,
     })
 }
 
@@ -1538,6 +1555,7 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         record.lifecycle = Some(SessionLifecycle {
             idle_timeout_ms: 1,
@@ -1730,6 +1748,7 @@ mod tests {
                 nix_work: None,
                 nix_state: None,
                 nix_bin: None,
+                materialize_path: None,
             });
             record.lifecycle = Some(SessionLifecycle {
                 idle_timeout_ms: 60000,
@@ -1839,12 +1858,15 @@ mod tests {
         let mut spec = SessionSpec {
             id: "1a1a1a1a-0000-4000-8000-000000000000".to_string(),
             name: Some("stub-repo-failure".to_string()),
-            agent: format!("{repo}/agents/ghost@latest"),
+            agent: format!("{repo}/agents/ghost/tags/latest"),
             backend: "nix".to_string(),
             work: None,
             workdir: None,
             guest_workdir: None,
             env: Default::default(),
+            workspace: None,
+            pull: Default::default(),
+            home_seed: None,
         };
         registry.begin_create(&mut spec).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()

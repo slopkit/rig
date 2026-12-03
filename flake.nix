@@ -83,6 +83,16 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          # Evaluation only: building the layer's browser takes about an hour.
+          bundled-hunt-layer = pkgs.runCommand "rig-bundled-hunt-layer" { } ''
+            test "${workspace.rig.layers.hunt.name}" = hunt
+            test "${builtins.concatStringsSep "," workspace.rig.layers.hunt.compose}" = "node,agent-browser"
+            test "${toString (builtins.length workspace.rig.layers.hunt.packages)}" = 1
+            test "${(builtins.head workspace.rig.layers.hunt.skills).name}" = hunt
+            test -f "${(builtins.head workspace.rig.layers.hunt.skills).path}/SKILL.md"
+            test -n "${workspace.rig.layers.hunt.secrets.HUNT_SDK.default}"
+            touch "$out"
+          '';
         };
     in {
       lib = engine.lib;

@@ -12,6 +12,7 @@
 mod connect_editor;
 mod page_agent;
 mod page_detail;
+mod page_device;
 mod page_error;
 mod page_summary;
 mod script_chat;
@@ -87,6 +88,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/sessions", post(create_from_form))
         .route("/sessions/{name}", get(detail))
         .route("/agents/{name}", get(agent_page))
+        .route("/device", get(page_device::page).post(page_device::decide))
         .route("/sessions/{name}/prompt", post(prompt))
         .route("/sessions/{name}/stop", post(stop))
         .route("/settings/token", post(set_token))
@@ -401,6 +403,9 @@ async fn create_from_form(
         workdir: None,
         guest_workdir: None,
         env,
+        workspace: None,
+        pull: Default::default(),
+        home_seed: None,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -626,18 +631,7 @@ fn image_url(agent: &str) -> Option<String> {
         .next();
     parse_image_ref(agent, fallback.as_deref(), ImageKind::Agent)
         .ok()
-        .map(|parsed| {
-            let dir = match parsed.kind {
-                ImageKind::Agent => "agents",
-                ImageKind::Layer => "layers",
-            };
-            format!(
-                "{}/{dir}/{}@{}",
-                parsed.repo.trim_end_matches('/'),
-                parsed.name,
-                parsed.tag
-            )
-        })
+        .map(|parsed| rig_core::core::image_ref::format_image_ref(&parsed))
 }
 
 fn image_html(agent: &str) -> String {
@@ -657,14 +651,7 @@ fn avatar_seed(agent: &str) -> String {
     if let Ok(parsed) = parse_image_ref(agent, fallback.as_deref(), ImageKind::Agent) {
         return parsed.name;
     }
-    agent
-        .rsplit('/')
-        .next()
-        .unwrap_or(agent)
-        .split('@')
-        .next()
-        .unwrap_or(agent)
-        .to_string()
+    rig_runtime_core::session_names::image_name_base(agent).unwrap_or_else(|_| agent.to_string())
 }
 
 fn avatar_href(agent: &str, avatar_url: Option<&str>) -> String {
@@ -1129,8 +1116,8 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             name: "review-mr-42".to_string(),
             id: "0f5b2c1a-0000-4000-8000-abcdefabcdef".to_string(),
             status: "idle".to_string(),
-            agent: "repo.slopkit.dev/deepwriter@latest".to_string(),
-            image_url: "https://repo.slopkit.dev/agents/deepwriter@latest".to_string(),
+            agent: "repo.slopkit.dev/deepwriter:latest".to_string(),
+            image_url: "https://repo.slopkit.dev/agents/deepwriter/tags/latest".to_string(),
             avatar_src: "/avatars/deepwriter.svg".to_string(),
             avatar_fallback: "/avatars/deepwriter.svg".to_string(),
             uptime: "2m 3s".to_string(),
@@ -1144,7 +1131,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         StartAgentOption {
             name: name.to_string(),
             tag: tag.to_string(),
-            image: format!("https://repo.slopkit.dev/agents/{name}@{tag}"),
+            image: format!("https://repo.slopkit.dev/agents/{name}/tags/{tag}"),
             avatar_src: format!("/avatars/{name}.svg"),
             description: String::new(),
             pulled,
@@ -1303,7 +1290,9 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             "the chat receives uptime"
         );
         assert!(
-            page.contains("const image = \"https://repo.slopkit.dev/agents/deepwriter@latest\";"),
+            page.contains(
+                "const image = \"https://repo.slopkit.dev/agents/deepwriter/tags/latest\";"
+            ),
             "the chat receives the image ref"
         );
     }
@@ -1370,7 +1359,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert_eq!(options[0]["label"], "deepwriter");
         assert_eq!(
             options[0]["value"],
-            "https://repo.slopkit.dev/agents/deepwriter@latest"
+            "https://repo.slopkit.dev/agents/deepwriter/tags/latest"
         );
         assert_eq!(options[0]["hint"], "@latest");
         assert_eq!(options[1]["label"], "operator");
@@ -1413,10 +1402,10 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn a_failed_session_shows_the_pull_error() {
         let mut view = session_detail_fixture();
         view.status = "failed".to_string();
-        view.error = Some("could not pull 'operator@latest': anonymous GET 404".to_string());
+        view.error = Some("could not pull 'operator:latest': anonymous GET 404".to_string());
         let page = render_detail_page(&view, "valid");
         assert!(page.contains("<p class=\"session-error\" id=\"session-error\">"));
-        assert!(page.contains("could not pull &#x27;operator@latest&#x27;"));
+        assert!(page.contains("could not pull &#x27;operator:latest&#x27;"));
         assert!(page.contains("anonymous GET 404"));
     }
 
@@ -1503,7 +1492,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             "the old guard ignores a value typed before the click closed the list"
         );
         assert!(page.contains("let typedAgent = \"\""));
-        assert!(page.contains("!value.includes(\"/\") && !value.includes(\"@\")"));
+        assert!(page.contains("!value.includes(\"/\") && !value.includes(\":\")"));
     }
 
     #[test]
@@ -1550,10 +1539,10 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     #[test]
     fn failed_sessions_are_listed_and_carry_their_error() {
         let mut view = summary_fixture("echo-broken", "failed");
-        view.error = Some("could not pull operator@latest: GET 404".to_string());
+        view.error = Some("could not pull operator:latest: GET 404".to_string());
         let page = render_summary_page(&[view], "valid", &[], false);
         assert!(page.contains("echo-broken"));
-        assert!(page.contains("could not pull operator@latest"));
+        assert!(page.contains("could not pull operator:latest"));
     }
 
     #[test]
@@ -1604,7 +1593,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         assert!(page.contains("<h1>deepwriter</h1>"));
         assert!(page.contains("Connect an editor"));
         assert!(page.contains("rig://acp?"));
-        assert!(page.contains("deepwriter@latest") || page.contains(&agent.image));
+        assert!(page.contains("deepwriter:latest") || page.contains(&agent.image));
         // No session on this page, so the pinned command is not offered.
         assert!(page.contains("const session = \"\";"));
         // The ticket is minted on click, never rendered.
@@ -1700,7 +1689,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     #[test]
     fn an_image_ref_uses_the_agent_name_for_its_avatar() {
         let href = avatar_href(
-            "https://repo.slopkit.dev/agents/agency-developer@b0355d96",
+            "https://repo.slopkit.dev/agents/agency-developer/tags/b0355d96",
             None,
         );
         assert_eq!(href, "/avatars/agency-developer.svg");

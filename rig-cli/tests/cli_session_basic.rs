@@ -7,7 +7,7 @@ fn session_get_unreachable_is_a_connection_error_not_a_stub() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(!stderr.contains("not implemented yet"), "got: {stderr:?}");
     assert!(!stderr.contains("unknown command"), "got: {stderr:?}");
 }

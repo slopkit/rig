@@ -130,7 +130,7 @@ fn build(
 }
 
 fn emit_build(name: &str, result: AnalyticsResult, error: Option<&RigError>, started: Instant) {
-    let Some((name, tag)) = sanitize_agent_ref(&format!("{name}@latest")) else {
+    let Some((name, tag)) = sanitize_agent_ref(&format!("{name}:latest")) else {
         return;
     };
     lifecycle::record_build(BuildCompleted {

@@ -18,7 +18,7 @@ fn insert_pulled_agent(dir: &Path, name: &str, tag: &str) {
            name TEXT NOT NULL, store_path TEXT NOT NULL);",
     )
     .unwrap();
-    let image = format!("https://repo.slopkit.dev/agents/{name}@{tag}");
+    let image = format!("https://repo.slopkit.dev/agents/{name}/tags/{tag}");
     let card = format!(r#"{{"kind":"agent","name":"{name}","tag":"{tag}","image":"{image}"}}"#);
     db.execute(
         "INSERT INTO images (kind, name, tag, repo, image, card_json, store_path, size_bytes, pulled_at)
@@ -59,9 +59,9 @@ fn remove_force_deletes_and_reports() {
         ])
         .assert()
         .success();
-    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
+    let stdout = common::stdout_of(&assert);
     assert!(
-        stdout.contains("removed https://repo.slopkit.dev/agents/deepwriter@latest"),
+        stdout.contains("removed https://repo.slopkit.dev/agents/deepwriter/tags/latest"),
         "got: {stdout:?}"
     );
     assert!(stdout.contains("  dropped root"), "got: {stdout:?}");
@@ -84,7 +84,7 @@ fn remove_without_force_requires_the_runtime() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr
             .contains("cannot list sessions (runtime unreachable); pass --force to remove anyway"),
