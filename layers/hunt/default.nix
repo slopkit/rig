@@ -1,20 +1,20 @@
 # Layer: the `hunt` CLI, its Step Host runtime (node, bun), a browser, and the
 # hunt skill. Hunt and the skill are fetched from their GitLab repos at pinned
-# revisions; bump both revs when either changes.
+# revisions on main; bump both revs when either changes.
 { lib, layers, pkgs, ... }:
 let
-  huntRev = "f0f665318f5540db499dc5102b94e8576da77d6e";
-  skillsRev = "32c68e672a26628dbdd9321aae557808be5d6fe4";
+  huntRev = "b72a92ab2874b41a8fe1fb7e3f3f66803f9d5bbe";
+  skillsRev = "a1e74ccd2c4469b7ff588e17aecd4db328d5e2d7";
 
   huntSrc = builtins.fetchGit {
     url = "https://gitlab.techtailors.net/slopkit/hunt.git";
     rev = huntRev;
-    allRefs = true;
+    ref = "refs/heads/main";
   };
   skillsSrc = builtins.fetchGit {
     url = "https://gitlab.techtailors.net/slopkit/skills.git";
     rev = skillsRev;
-    allRefs = true;
+    ref = "refs/heads/main";
   };
 
   built = pkgs.callPackage "${huntSrc}/nix/package.nix" { };
