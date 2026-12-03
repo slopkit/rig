@@ -1,6 +1,7 @@
 # Layer: the `hunt` CLI, its Step Host runtime (node, bun), a browser, and the
 # hunt skill. Hunt and the skill are fetched from their GitLab repos at pinned
-# revisions on main; bump both revs when either changes.
+# revisions on main; bump both revs when either changes. The `decoy` and
+# `jetlag` CLIs are separate layers.
 { lib, layers, pkgs, ... }:
 let
   huntRev = "b72a92ab2874b41a8fe1fb7e3f3f66803f9d5bbe";
