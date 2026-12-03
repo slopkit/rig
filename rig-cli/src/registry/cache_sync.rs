@@ -144,10 +144,6 @@ pub(crate) fn card_pull_sizes(cache_dir: &Path, units: &[CardPullUnit]) -> CardP
     }
 }
 
-// ---------------------------------------------------------------------------
-// Binary-cache sync
-// ---------------------------------------------------------------------------
-
 /// The cache files a pull of `store_paths` reads: every narinfo in their
 /// closure, the NAR each narinfo names, and `nix-cache-info`.
 ///

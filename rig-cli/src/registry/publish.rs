@@ -2,8 +2,9 @@
 //!
 //! Ports `rig/src/lib/publish.ts` and `rig/src/lib/repo-remove.ts`: evaluate the
 //! workspace, build session roots, copy NARs into a local `file://` binary cache,
-//! sync that cache to S3, write each requested tag's business card, and upsert
-//! the repo catalog. Sizes come from the local cache's `narinfo` files.
+//! write each requested tag's business card, and upsert the repo catalog. It
+//! calls `layer_source` for a layer's tree and archive, and `cache_sync` for
+//! closure sizes and the upload.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -24,8 +25,12 @@ use crate::core::time::now_rfc3339_millis;
 use crate::registry::avatar::{avatar_file, AvatarFile};
 use crate::registry::cache_sync::{
     agent_publish_pull_units, card_pull_sizes, local_closure_file_size, push_paths_to_cache,
-    CardPullSizes, SyncedCache,
+    CardPullSizes,
 };
+
+// `cli/commands/publish.rs` imports this from `publish`; the type lives with the cache sync.
+pub(crate) use crate::registry::cache_sync::SyncedCache;
+
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
     upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,

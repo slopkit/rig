@@ -26,15 +26,21 @@ The banners are the only signal that line ~900 and line ~1700 are different
 programs, which is how duplicate helpers take root here: `avatar_file` exists
 both in this file and in `card_build.rs` today.
 
+Every number above comes from the survey commit. Before this task merged `main`,
+`c9b84fb refactor: janitor-layer-source` had already taken the layer-source
+block out into `registry/layer_source.rs`, which left `publish.rs` at 2406 lines
+with 27 tests. That is the extraction this spec planned for the first block, so
+the task kept it and added the tests it still lacked.
+
 ## Solution
 
-`registry/publish` becomes a directory where each reason to change has a file:
-the command-facing surface plus orchestration, the layer source and its archive,
-the binary-cache sync, card/catalog writing, and `repo remove`. Nothing moves
-address — code outside imports exactly the names it imports today. The
-layer-source block and the cache upload gain direct tests for the decisions they
-make, so a later change has evidence that names the block instead of a rejection
-case three layers up.
+`registry/` gives each reason to change its own file. `publish.rs` stays a file
+and keeps the command-facing surface, the publish flow, card and catalog writing
+and `repo remove`. `layer_source.rs` owns how a layer's tree is found, fetched,
+synthesized, validated and archived; `cache_sync.rs` owns the closure walk, the
+incremental sizes and the upload. Callers keep the addresses they import. Both
+blocks gain direct tests for the decisions they make, so a later change has
+evidence that names the block instead of a rejection case three layers up.
 
 ## Delivery shape
 
@@ -60,27 +66,29 @@ case three layers up.
 
 ## Implementation Decisions
 
-- **Directory module, same import address.** `publish` keeps what the CLI calls:
-  publish argument and tag parsing/formatting, `publish_image` / `publish_all` /
-  bulk selection, card and repo-catalog writing, and `repo remove`. Two child
-  modules take the two blocks that are today banners: layer source (find a
-  workspace directory or locked input, synthesize a skill-only flake, validate
-  it, archive it, own the publish staging) and cache sync (closure walk,
-  incremental sizes, upload with the overwrite rule).
+- **Sibling modules under `registry/`, not a directory.** `publish` stays a
+  file. `cache_sync` is the new module that takes the closure walk, the
+  incremental sizes and the upload. `layer_source` is the module `main` created
+  in `c9b84fb`; this task adds its tests and leaves its code alone. `publish`
+  keeps publish argument and tag parsing/formatting, `publish_image` /
+  `publish_all` / bulk selection, card and repo-catalog writing, and
+  `repo remove`.
 - **No behavior change.** Error text stays byte-identical (the tests assert
   exact strings), and tag normalization, card fields, CLI flags and the archive's
   determinism are unchanged: system `tar` with sorted names and zeroed
   mtime/owner, then store-path hashing.
-- **Surface stays the same, not larger.** The parent re-exports what outside code
-  already imports. Names used only inside a child stop being reachable through
-  the parent, so the split does not widen the module's public surface as a side
-  effect.
+- **Same address for every name a caller uses.** `publish` re-exports
+  `SyncedCache`, which `cli/commands/publish.rs` imports from it, so both caller
+  files stay byte-identical to the merge base. Names only the publish flow uses
+  move to `cache_sync` as `pub(crate)` and stop being reachable through
+  `publish`, so the split does not widen the module's surface as a side effect.
 - **One staging owner.** The staging helpers used by both the archive and the
   synthesized source move with the archive; `push_layer` imports them from there
   rather than keeping a copy.
 - **Tests travel with their block.** The single test module becomes one per
   module. Test fixtures are built where they are needed, not exported across the
-  crate.
+  crate; the one fixture two modules share, `TempTree`, stays in
+  `registry/test_support.rs`.
 
 ## Testing Decisions
 
@@ -95,8 +103,20 @@ case three layers up.
   the S3 client and catalog fetch passed in today. If the upload path cannot be
   observed without a new trait, that is a question for the task, not a new
   abstraction in this spec.
-- The existing 27 tests keep passing; only their module paths change, and
+- The existing 27 tests keep their names and assertions: 20 stay in `publish`,
+  7 move to `cache_sync`. Six tests join `layer_source` for the three
+  resolution outcomes, the archive's determinism and the refused synthesis, and
   `push_layer`'s rejection cases stay exactly as they are.
+
+## What the merge changed
+
+`main` landed the layer-source extraction as `c9b84fb refactor:
+janitor-layer-source` while this task was open. It kept `publish.rs` a file and
+made `layer_source` a public sibling module with its own tests. This task
+re-applied its extraction to the newer `publish.rs`, gave the cache block the
+same sibling shape, and did not restore the `publish/` directory described
+before that commit. The Outcome wording in the task plan reflects the surviving
+layout.
 
 ## Out of Scope
 
@@ -106,7 +126,7 @@ case three layers up.
   module until a second caller wants one.
 - Any new crate, package, dependency, or test-only trait layer.
 - Deduplicating the `avatar_file` copies; [!101](https://gitlab.techtailors.net/slopkit/rig/-/merge_requests/101)
-  owns the tidy in this area.
+  landed that tidy in `registry/avatar.rs` before this MR.
 - `runtime-rs`, `rig-core` and the registry client.
 - Changing how a layer's source is decided or when a synthesized flake is
   allowed.
@@ -122,5 +142,5 @@ case three layers up.
   and step 1's value is a rebase nobody is waiting on; a single task with ordered
   commits gives the same readable sequence for one agent round trip. If you want
   the stepped shape, say so before the task starts.
-- The direct tidy of this file is !101 and lands separately. This split does not
-  depend on it beyond the duplicate avatar helper.
+- The direct tidy of this file was !101, which landed before this MR: `avatar_file`
+  now lives in `registry/avatar.rs` and `publish` imports it from there.
