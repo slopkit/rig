@@ -1,12 +1,6 @@
 inputs:
   nixpkgs:
     url: github:cachix/devenv-nixpkgs/rolling
-  # Pinned mr boxington (`mbx`), the Rust compilation cache. Same pin as
-  # scripts/install-mbx.sh (CI) and the other SlopKit Rust repos: mbx keys each
-  # cached action by the exact client and compiler. Its nixpkgs is not
-  # followed: upstream's package expression is written against its own pin.
-  mbx:
-    url: github:jdx/mr-boxington/v1.30.0
 
 secretspec:
   enable: true

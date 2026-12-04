@@ -1,8 +1,9 @@
-{ pkgs, lib, inputs, ... }:
+{ pkgs, lib, ... }:
 let
-  # mbx comes from devenv.yaml. `or null` keeps the module importable from a
-  # project that does not declare the input (a stack that imports this repo).
-  mbx = inputs.mbx.packages.${pkgs.stdenv.hostPlatform.system}.default or null;
+  # A prebuilt mbx keeps a fresh shell from evaluating a second nixpkgs and
+  # building the cache client. The helper returns null on a system without a
+  # pinned release, which drops back to plain cargo.
+  mbx = import ./nix/mbx.nix { inherit pkgs; };
 
   # One pinned stable Rust for the CLI and runtime builds. devenv cannot read
   # the repo-root rust-toolchain.toml, so the release and the flake revs are
