@@ -1,17 +1,16 @@
 # Layer: the `jetlag` CLI, which shifts the clock that running processes see.
 # Fetched from its GitLab repo at a pinned revision; bump jetlagRev when jetlag
-# changes. Jetlag builds against the slopkit/epochd fork, an internal GitLab
+# changes. Jetlag builds against the slopkit/epochd fork, a public GitLab
 # project that its package fetches by tag and commit.
 { lib, pkgs, ... }:
 let
-  # The head of jetlag's stack/packaging branch for now; the coordinator
-  # re-pins it to the merged main commit.
-  jetlagRev = "f22a3f65e0996d0fe1a7ad7bb7015973113881c0";
+  # The jetlag 0.1.0 release (tag 0.1.0 on main).
+  jetlagRev = "a176b8bbba72e8caa68a13c2089c9b0be9336c44";
 
   jetlagSrc = builtins.fetchGit {
     url = "https://gitlab.techtailors.net/slopkit/jetlag.git";
     rev = jetlagRev;
-    ref = "refs/heads/stack/packaging";
+    ref = "refs/heads/main";
   };
 
   built = pkgs.callPackage "${jetlagSrc}/nix/package.nix" { };

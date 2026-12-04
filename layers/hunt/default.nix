@@ -4,7 +4,7 @@
 # `jetlag` CLIs are separate layers.
 { lib, layers, pkgs, ... }:
 let
-  huntRev = "b72a92ab2874b41a8fe1fb7e3f3f66803f9d5bbe";
+  huntRev = "9328ae5787654247fd7e9310dfa71916d4ae7953"; # hunt 0.1.0
   skillsRev = "a1e74ccd2c4469b7ff588e17aecd4db328d5e2d7";
 
   huntSrc = builtins.fetchGit {

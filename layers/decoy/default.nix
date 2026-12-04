@@ -3,14 +3,13 @@
 # repo at a pinned revision; bump decoyRev when decoy changes.
 { lib, pkgs, ... }:
 let
-  # The head of decoy's stack/packaging branch for now; the coordinator re-pins
-  # it to the merged main commit.
-  decoyRev = "dd10cf4c3b20247973e96b7d1d33dca81d3f72fa";
+  # The decoy 0.1.0 release (tag 0.1.0 on main).
+  decoyRev = "af596a1000d78f0c7448332ee36f1053f772db4e";
 
   decoySrc = builtins.fetchGit {
     url = "https://gitlab.techtailors.net/slopkit/decoy.git";
     rev = decoyRev;
-    ref = "refs/heads/stack/packaging";
+    ref = "refs/heads/main";
   };
 
   built = pkgs.callPackage "${decoySrc}/nix/package.nix" { };
