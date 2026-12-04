@@ -20,6 +20,8 @@
         chromium = import ../../layers/chromium/default.nix;
         "agent-browser" = import ../../layers/agent-browser/default.nix;
         hunt = import ../../layers/hunt/default.nix;
+        decoy = import ../../layers/decoy/default.nix;
+        jetlag = import ../../layers/jetlag/default.nix;
       };
       agentModule = import ./default.nix;
       materialize = { pkgs }:
