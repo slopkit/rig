@@ -12,21 +12,21 @@
 # Usage: scripts/install-mbx.sh [install-dir]     (default ~/.local/bin)
 set -euo pipefail
 
-mbx_version="1.30.0"
+mbx_version="2.0.0"
 dest="${1:-${HOME}/.local/bin}"
 
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64 | Linux/amd64)
     arch="x86_64-unknown-linux-musl"
-    sha256="b523a9324d50fd434e355fc7a5af5f7155d62854dd6a5a74173d52655f168d45"
+    sha256="4445aa0a35cb9e2eae79a7b825fc848838dba7fe23732699e6757087e1f99771"
     ;;
   Linux/aarch64 | Linux/arm64)
     arch="aarch64-unknown-linux-musl"
-    sha256="900844b980f9e3daf778d38a19046281cc35e07108a9c821befef6130846df1f"
+    sha256="d197fb10aaa51316b58be3f0f28f82c85fac68d9ccce50a53a6320d8a0c923da"
     ;;
   Darwin/arm64)
     arch="aarch64-apple-darwin"
-    sha256="d5b957216c8b61c2df91c9e7aaf5febd45ec74274a60d3714ebe316edc144543"
+    sha256="8076e599eff5e4aa4242267c1316b32bb3f60c86256955eade858d2afd97c639"
     ;;
   *)
     echo "mbx: no pinned release for $(uname -s)/$(uname -m)" >&2
