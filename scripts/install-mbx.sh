@@ -7,12 +7,23 @@
 # version below is the pin, and it moves in one commit with the archives.
 #
 # The archives are static musl builds. A glibc release binary cannot start on
-# NixOS (no /lib64/ld-linux), and the shell runners are NixOS.
+# NixOS (no /lib64/ld-linux), and the shell runners are NixOS. Copied from
+# slopkit/rig scripts/install-mbx.sh; keep the pin in step with it.
 #
 # Usage: scripts/install-mbx.sh [install-dir]     (default ~/.local/bin)
 set -euo pipefail
 
 mbx_version="2.0.0"
+
+# Where CI keeps the pinned client. A path of its own, keyed by version: other
+# checkouts still install into ~/.local/bin (a branch that predates this pin
+# rewrites that file in place), and sharing one executable made `exec` fail
+# with ETXTBSY while another job was extracting over it.
+if [ "${1:-}" = "--path" ]; then
+  echo "${HOME}/.local/mbx-${mbx_version}"
+  exit 0
+fi
+
 dest="${1:-${HOME}/.local/bin}"
 
 case "$(uname -s)/$(uname -m)" in
@@ -42,7 +53,12 @@ fi
 archive="mbx-${arch}.tar.gz"
 url="https://github.com/jdx/mr-boxington/releases/download/v${mbx_version}/${archive}"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+staging=""
+cleanup() {
+  rm -rf "$tmp"
+  [ -z "$staging" ] || rm -rf "$staging"
+}
+trap cleanup EXIT
 
 echo "mbx $mbx_version: downloading $url"
 curl -fsSL --retry 3 --retry-all-errors -o "$tmp/$archive" "$url"
@@ -71,8 +87,13 @@ if ! command -v tar >/dev/null 2>&1; then
 fi
 
 mkdir -p "$dest"
-tar -xzf "$tmp/$archive" -C "$dest" mbx
-chmod 0755 "$dest/mbx"
+# Extract beside the destination and rename into place. `rename` replaces the
+# directory entry atomically, so a job starting mbx never sees a half-written
+# file; extracting over the destination itself is what produced ETXTBSY.
+staging="$(mktemp -d "$dest/.mbx-extract.XXXXXX")"
+tar -xzf "$tmp/$archive" -C "$staging" mbx
+chmod 0755 "$staging/mbx"
+mv -f "$staging/mbx" "$dest/mbx"
 "$dest/mbx" --version
 
 case ":${PATH}:" in
