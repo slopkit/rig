@@ -8,3 +8,4 @@ Accepted ADRs for SlopKit Rig. Design drafts and plans stay under [`../superpowe
 | [2026-09-01](./2026-09-01-root-devenv-dx-only-adr.md) | Root devenv is monorepo DX only (no agent profiles) |
 | [2026-10-31](./2026-10-31-editor-acp-proxy-adr.md) | Editors drive rig agents over ACP through a stdio proxy |
 | [2026-11-29](./2026-11-29-universal-address-oci-images-adr.md) | Universal addresses, OCI images, and encrypted session overlays |
+| [2026-12-05](./2026-12-05-hunt-e2e-runtime-ui-adr.md) | Hunt end-to-end tests of the runtime UI run against a runtime named by environment variables |

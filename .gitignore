@@ -27,3 +27,5 @@ deploy-image.env
 
 # CI cargo target dir (.gitlab-ci.yml `.mbx`)
 /target-ci/
+# Local runtime state of scripts/test-e2e.sh.
+.rig-e2e/
