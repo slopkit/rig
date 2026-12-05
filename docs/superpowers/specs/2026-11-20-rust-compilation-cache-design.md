@@ -68,6 +68,13 @@ even outside `mbx`.
   the job's uploads skipped the remote. Both move together so a cache that is
   down still costs about one timeout.
 
+`.mbx` also sets `CARGO_TARGET_DIR=$CI_PROJECT_DIR/target-ci`. The shell runner
+runs several jobs at once, and the old shared `$HOME/.cache/rig-cargo` target
+made them wait on cargo's build-directory lock: a `test` job sat at 0 hits and
+0 misses for 15 minutes behind other pipelines' `cargo check`. The checkout is
+per runner slot and GitLab cleans it before each job, so the directory starts
+empty and the compiler outputs come from the cache. `CARGO_HOME` stays shared.
+
 Jobs that compile Rust reference `.mbx`: `test` (`mbx clippy`, `mbx test`), the
 release build (`build-linux-*`, `build-cli-darwin-*`), and the MR artifacts
 (`rig-cli-mr-artifact`, `rig-runtime-mr-artifact`).

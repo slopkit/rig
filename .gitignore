@@ -24,3 +24,6 @@ result-*
 .cram-src/
 # Written by scripts/deploy-gate.sh in the deploy job.
 deploy-image.env
+
+# CI cargo target dir (.gitlab-ci.yml `.mbx`)
+/target-ci/
