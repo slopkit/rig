@@ -54,6 +54,8 @@ bash scripts/run-deepwriter.sh
 
 `test:nix` runs `nix flake check` — agent packages and checks must not need the Rust or Bun trees.
 
+The runtime's web UI has Hunt end-to-end tests: `scripts/test-e2e.sh` runs them against a local runtime, or against `RIG_RUNTIME_URL` with `RIG_RUNTIME_TOKEN` ([`docs/e2e.md`](./docs/e2e.md)). They are not part of `nix flake check` or CI.
+
 ## Author a workspace
 
 Create an empty workspace, then add artifacts to it:
