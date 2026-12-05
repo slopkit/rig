@@ -108,6 +108,15 @@ variables:
 .mbx:
   before_script:
     - !reference [.mbx-install, before_script]
+    # One target directory per job. The shell runner runs up to four jobs at
+    # once, and a shared $HOME/.cache/rig-cargo target made them queue on
+    # cargo's "Blocking waiting for file lock on build directory", so a job
+    # compiled nothing while it waited and `mbx` had nothing to save. The
+    # checkout is per runner slot and GitLab cleans it (`git clean -ffdx`)
+    # before each job, so this starts empty and needs no pruning; the compiler
+    # outputs come back from the `mbx` cache instead. `CARGO_HOME` stays shared:
+    # cargo holds its package-cache lock only while it downloads.
+    - export CARGO_TARGET_DIR="$CI_PROJECT_DIR/target-ci"
     - |
       if [ -n "${MBX_CACHE_WRITE_TOKEN:-}" ]; then
         export MBX_REMOTE_TOKEN="$MBX_CACHE_WRITE_TOKEN"
@@ -378,9 +387,8 @@ test:
   script:
     - |
       set -euo pipefail
-      # Persistent host cargo caches: re-runs reuse compiled deps.
+      # Shared cargo registry; the target dir is per job (`.mbx`).
       export CARGO_HOME="$HOME/.cache/rig-cargo/home"
-      export CARGO_TARGET_DIR="$HOME/.cache/rig-cargo/host"
       nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
         let
           overlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
