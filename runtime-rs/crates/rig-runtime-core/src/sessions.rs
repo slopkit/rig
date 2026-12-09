@@ -599,9 +599,23 @@ impl SessionRegistry {
             .ok_or_else(|| RigError::new(format!("session '{id_or_name}' not found")))?;
         let lock = self.runtime_lock(&record.id);
         let _guard = lock.lock().await;
+        // A tombstoning DELETE holds this lock from its stop to its
+        // tombstone, so under it the check is exact: start nothing (and unseal
+        // no env) for a session deleted since it was read above.
+        if self.db.is_tombstone(&record.id)? {
+            return Err(RigError::new(format!("session '{id_or_name}' not found")));
+        }
         let backend = self.backends.get(record.backend.as_str());
         if let Some(backend) = backend {
-            backend.resume(&mut record).await?;
+            if let Err(err) = backend.resume(&mut record).await {
+                // A start that failed part-way can leave processes behind; on
+                // a tombstone nothing else could reach them.
+                if self.db.is_tombstone(&record.id).unwrap_or(false) {
+                    self.stop_deleted(backend.as_ref(), &mut record, "a failed resume")
+                        .await;
+                }
+                return Err(err);
+            }
         }
         // Re-anchor the idle clock and clear the archive mark so a session woken
         // by a trigger/prompt/resume is not immediately re-archived before its
@@ -1055,11 +1069,20 @@ impl SessionRegistry {
             // port that is not listening yet.
             let lock = self.runtime_lock(&running.id);
             let _guard = lock.lock().await;
+            // Exact under the lock (see `resume`): a session deleted since
+            // `recover` listed it is not started at all.
+            if self.db.is_tombstone(&running.id).unwrap_or(false) {
+                return;
+            }
             if let Err(err) = backend.resume(&mut running).await {
                 runtime_log(format!(
                     "session {} recovery failed: {}",
                     record.id, err.message
                 ));
+                if self.db.is_tombstone(&running.id).unwrap_or(false) {
+                    self.stop_deleted(backend.as_ref(), &mut running, "a failed recovery")
+                        .await;
+                }
             } else if let Ok(false) = self.db.upsert(&running) {
                 // Deleted (kept as a tombstone) while it was being recovered.
                 self.stop_deleted(backend.as_ref(), &mut running, "its recovery")
@@ -1657,6 +1680,8 @@ mod tests {
     struct Fake {
         start: Gate,
         first_stop: Option<Gate>,
+        /// `resume` starts, then fails: a start that leaves processes behind.
+        fail_resume: bool,
         stopped: AtomicBool,
         started: AtomicBool,
         stops_after_start: std::sync::atomic::AtomicUsize,
@@ -1703,6 +1728,9 @@ mod tests {
         async fn resume(&self, record: &mut SessionRecord) -> Result<(), RigError> {
             self.0.start.pass().await;
             self.0.mark_started(record, SessionStatus::Idle);
+            if self.0.fail_resume {
+                return Err(RigError::new("service 'flue' exited with code 1"));
+            }
             Ok(())
         }
 
@@ -1909,6 +1937,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_resume_that_fails_after_a_tombstone_overtook_it_still_stops_what_it_started() {
+        let (_dir, registry, fake) = fake_registry(
+            Duration::from_secs(3600),
+            "fake",
+            Fake {
+                fail_resume: true,
+                ..Fake::default()
+            },
+        );
+        let record = live_session(&registry, "fake", SessionStatus::Idle);
+        let resume = tokio::spawn({
+            let registry = registry.clone();
+            let id = record.id.clone();
+            async move { registry.resume(&id).await }
+        });
+
+        fake.start.arrived.notified().await;
+        assert!(registry
+            .db
+            .tombstone(&record.id, "2026-12-10T09:00:00.000Z")
+            .unwrap());
+        fake.start.release.notify_one();
+
+        assert!(resume.await.unwrap().is_err());
+        assert_eq!(
+            fake.stops_after_start(),
+            1,
+            "a start that failed part-way is stopped too"
+        );
+        assert_unreachable(&registry, &record.id);
+    }
+
+    #[tokio::test]
+    async fn a_resume_that_finds_a_tombstone_under_the_lock_starts_nothing() {
+        let (_dir, registry, fake) =
+            fake_registry(Duration::from_secs(3600), "fake", Fake::default());
+        let record = live_session(&registry, "fake", SessionStatus::Idle);
+        // Hold the lock so the resume reads the live row, then waits on it.
+        let lock = registry.runtime_lock(&record.id);
+        let held = lock.lock().await;
+        let resume = tokio::spawn({
+            let registry = registry.clone();
+            let id = record.id.clone();
+            async move { registry.resume(&id).await }
+        });
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert!(registry
+            .db
+            .tombstone(&record.id, "2026-12-10T09:00:00.000Z")
+            .unwrap());
+        // Were the resume to start anyway, it would not wait at the gate.
+        fake.start.release.notify_one();
+        drop(held);
+
+        let err = resume.await.unwrap().expect_err("the session is gone");
+        assert!(err.message.contains("not found"), "{}", err.message);
+        assert!(
+            !fake.started.load(Ordering::SeqCst),
+            "nothing starts for a deleted session"
+        );
+        assert_unreachable(&registry, &record.id);
+    }
+
+    #[tokio::test]
     async fn a_delete_holds_off_a_resume_until_the_tombstone_is_written() {
         // Without the runtime lock, a resume could start and write the live
         // row between the delete's stop and its tombstone: the stop misses the
@@ -1936,7 +2030,12 @@ mod tests {
             async move { registry.resume(&id).await }
         });
         fake.start.release.notify_one();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Let the resume run as far as it can: on this single-threaded test
+        // runtime it either blocks on the runtime lock or, without that lock,
+        // starts and writes the live row.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
         fake.first_stop.as_ref().unwrap().release.notify_one();
 
         assert!(delete.await.unwrap().unwrap());
@@ -1944,10 +2043,9 @@ mod tests {
             resume.await.unwrap().is_err(),
             "the resume finds a tombstone"
         );
-        assert_eq!(
-            fake.stops_after_start(),
-            1,
-            "what the resume started is stopped"
+        assert!(
+            !fake.started.load(Ordering::SeqCst),
+            "the resume started nothing: it checked under the lock"
         );
         assert_unreachable(&registry, &record.id);
     }
