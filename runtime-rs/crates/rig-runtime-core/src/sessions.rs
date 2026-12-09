@@ -298,8 +298,28 @@ impl SessionRegistry {
                     record.lifecycle = Some(lc);
                 }
                 record.last_active_at = Some(now_rfc3339_millis());
-                if let Err(err) = self.db.upsert(&record) {
-                    runtime_log(format!("session {label} persist failed: {}", err.message));
+                match self.db.upsert(&record) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // Deleted while it was being created, and kept as a
+                        // tombstone: nothing can reach this session any more,
+                        // so stop what the create just started and run no work.
+                        runtime_log(format!(
+                            "session {label} was deleted while it was created; stopping it"
+                        ));
+                        if let Err(err) = backend.stop(&mut record).await {
+                            runtime_log(format!(
+                                "session {label} stop after delete failed: {}",
+                                err.message
+                            ));
+                        }
+                        crate::session_logs::session_log_store().clear(&record.id);
+                        crate::acp::acp_bridge().clear(&record.id);
+                        return record;
+                    }
+                    Err(err) => {
+                        runtime_log(format!("session {label} persist failed: {}", err.message))
+                    }
                 }
                 runtime_log(format!(
                     "session {label} created status={}",
@@ -1548,6 +1568,108 @@ mod tests {
         assert!(
             !registry.delete(&first.id).await.unwrap(),
             "a tombstone is not deleted twice"
+        );
+    }
+
+    /// A backend whose `create` waits until the test releases it, and that
+    /// counts the `stop`s that come after a `create` returned.
+    struct GatedBackend {
+        release: Arc<tokio::sync::Notify>,
+        created: Arc<AtomicBool>,
+        stops_after_create: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for GatedBackend {
+        fn id(&self) -> &'static str {
+            "gated"
+        }
+
+        fn capabilities(&self) -> crate::backends::Capabilities {
+            crate::backends::Capabilities::nix()
+        }
+
+        async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError> {
+            self.release.notified().await;
+            self.created.store(true, Ordering::SeqCst);
+            let mut record = SessionRecord::new(
+                spec.id.clone(),
+                spec.name.clone(),
+                spec.agent.clone(),
+                "gated".into(),
+                now_rfc3339_millis(),
+            );
+            record.status = SessionStatus::Idle;
+            Ok(record)
+        }
+
+        async fn stop(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+            if self.created.load(Ordering::SeqCst) {
+                self.stops_after_create.fetch_add(1, Ordering::SeqCst);
+            }
+            record.status = SessionStatus::Stopped;
+            Ok(())
+        }
+    }
+
+    /// Delete a session while its create is still running, then let the
+    /// create finish. Returns the registry, the spec and how many times the
+    /// backend was stopped after the create returned.
+    async fn delete_while_creating(
+        retention: Duration,
+    ) -> (tempfile::TempDir, Arc<SessionRegistry>, SessionSpec, usize) {
+        let (dir, mut registry) = registry();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Arc::get_mut(&mut registry)
+            .expect("sole owner")
+            .backends
+            .insert(
+                "gated",
+                Box::new(GatedBackend {
+                    release: release.clone(),
+                    created: Arc::new(AtomicBool::new(false)),
+                    stops_after_create: stops.clone(),
+                }),
+            );
+        registry.set_transcript_retention(retention);
+        let mut spec = spec_named("review-mr-42");
+        spec.backend = "gated".into();
+        registry.begin_create(&mut spec).unwrap();
+        let create = tokio::spawn({
+            let registry = registry.clone();
+            let spec = spec.clone();
+            async move { registry.run_create(spec).await }
+        });
+
+        assert!(registry.delete(&spec.id).await.unwrap());
+        release.notify_one();
+        create.await.unwrap();
+        let stops = stops.load(Ordering::SeqCst);
+        (dir, registry, spec, stops)
+    }
+
+    #[tokio::test]
+    async fn a_create_that_settles_after_a_tombstone_is_stopped_and_stays_unreachable() {
+        let (_dir, registry, spec, stops) = delete_while_creating(Duration::from_secs(3600)).await;
+        assert_eq!(
+            stops, 1,
+            "the processes the late create started are stopped"
+        );
+        assert!(registry.resolve(&spec.id).unwrap().is_none());
+        assert!(registry.resolve("review-mr-42").unwrap().is_none());
+        assert!(registry.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_create_that_settles_after_a_delete_without_retention_comes_back_as_before() {
+        // Retention 0 is unchanged: the late upsert re-inserts the row, so the
+        // session stays reachable and a second DELETE can tear it down.
+        let (_dir, registry, spec, stops) = delete_while_creating(Duration::ZERO).await;
+        assert_eq!(stops, 0);
+        assert_eq!(
+            registry.resolve(&spec.id).unwrap().unwrap().status,
+            SessionStatus::Idle
         );
     }
 

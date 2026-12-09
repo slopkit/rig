@@ -137,7 +137,9 @@ impl SessionStore {
         self.conn.lock().expect("session store mutex poisoned")
     }
 
-    pub fn upsert(&self, record: &SessionRecord) -> Result<(), RigError> {
+    /// Insert or update a session. `false` when the id is a tombstone: the
+    /// write is refused, so a late create can tell the session was deleted.
+    pub fn upsert(&self, record: &SessionRecord) -> Result<bool, RigError> {
         // `SessionRecord::env` is `skip_serializing` so per-session credentials
         // never appear in API responses. Persist it here, out of band, so
         // resume/replay keeps the create-time env.
@@ -158,7 +160,8 @@ impl SessionStore {
         }
         let extra = serde_json::to_string(&value)
             .map_err(|e| RigError::new(format!("cannot encode session record: {e}")))?;
-        self.lock()
+        let written = self
+            .lock()
             .execute(
                 // Write `turn_state` explicitly: databases created by the
                 // TypeScript runtime have `turn_state TEXT NOT NULL` without a
@@ -190,7 +193,7 @@ impl SessionStore {
                 ],
             )
             .map_err(|e| RigError::new(format!("cannot write session {}: {e}", record.id)))?;
-        Ok(())
+        Ok(written > 0)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {
@@ -217,6 +220,9 @@ impl SessionStore {
     /// Remove the session with its transcript and logs, at once. With
     /// `RIG_TRANSCRIPT_RETENTION_MS` > 0 the registry calls
     /// [`Self::tombstone`] instead.
+    ///
+    /// It does not skip tombstones: given a tombstone's id it removes the row
+    /// and the transcript it keeps. Callers pass live ids only.
     pub fn delete(&self, id: &str) -> Result<bool, RigError> {
         let conn = self.lock();
         let changed = conn
@@ -841,6 +847,40 @@ mod tests {
         assert_eq!(status, "stopped");
         // And it did not take the name back.
         store.upsert(&named("id-2", "review-mr-42")).unwrap();
+    }
+
+    #[test]
+    fn a_late_upsert_after_the_name_was_taken_again_changes_nothing() {
+        // The order a create that settles after the delete meets in practice:
+        // the name is reused first, then the old id writes with its old name.
+        // The `ON CONFLICT(id)` target is checked before `name UNIQUE`, so the
+        // guarded update skips the row instead of failing on the name.
+        let (_dir, store) = store();
+        let mut old = named("id-1", "review-mr-42");
+        store.upsert(&old).unwrap();
+        store.tombstone("id-1", "2026-12-10T09:00:00.000Z").unwrap();
+        store.upsert(&named("id-2", "review-mr-42")).unwrap();
+
+        old.status = SessionStatus::Idle;
+        assert!(
+            !store.upsert(&old).unwrap(),
+            "the tombstone refuses the write"
+        );
+
+        assert_eq!(
+            store.get_by_name("review-mr-42").unwrap().unwrap().id,
+            "id-2"
+        );
+        let (name, status): (Option<String>, String) = store
+            .lock()
+            .query_row(
+                "SELECT name, status FROM sessions WHERE id = 'id-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, None);
+        assert_eq!(status, "stopped");
     }
 
     #[test]
