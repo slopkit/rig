@@ -279,6 +279,21 @@ impl SessionStore {
         Ok(true)
     }
 
+    /// Whether `id` is a tombstone ([`Self::tombstone`]): deleted, its
+    /// transcript kept.
+    pub fn is_tombstone(&self, id: &str) -> Result<bool, RigError> {
+        let found: Option<i64> = self
+            .lock()
+            .query_row(
+                "SELECT 1 FROM sessions WHERE id = ?1 AND deleted_at IS NOT NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| RigError::new(format!("cannot read session {id}: {e}")))?;
+        Ok(found.is_some())
+    }
+
     /// Whether `(agent, kind, key)` was already accepted.
     pub fn is_webhook_duplicate(
         &self,

@@ -258,9 +258,12 @@ impl SessionRegistry {
     /// without this the work POST hits a dead loopback port. Serialized with
     /// `resume`/recovery through the per-session runtime lock so a turn cannot
     /// read a half-started service's port.
-    async fn ensure_session_runtime(&self, record: &mut SessionRecord) {
+    ///
+    /// `false` when the session was deleted (kept as a tombstone) while its
+    /// runtime started: what started is stopped again, and no turn may run.
+    async fn ensure_session_runtime(&self, record: &mut SessionRecord) -> bool {
         let Some(backend) = self.backends.get(record.backend.as_str()) else {
-            return;
+            return true;
         };
         let lock = self.runtime_lock(&record.id);
         let _guard = lock.lock().await;
@@ -271,9 +274,36 @@ impl SessionRegistry {
                 record.id, err.message
             ));
         }
+        // A restart of a `Running` session changes no status, so no write
+        // would notice a tombstone; ask.
+        if self.db.is_tombstone(&record.id).unwrap_or(false) {
+            self.stop_deleted(backend.as_ref(), record, "a runtime restart")
+                .await;
+            return false;
+        }
         if record.status != before {
             let _ = self.db.upsert(record);
         }
+        true
+    }
+
+    /// A DELETE kept a tombstone while `record`'s processes were starting, so
+    /// no API can reach them any more: stop them and drop the session's
+    /// in-memory log ring and ACP state, as [`Self::delete`] does. Callers
+    /// hold the session's runtime lock.
+    async fn stop_deleted(&self, backend: &dyn Backend, record: &mut SessionRecord, during: &str) {
+        runtime_log(format!(
+            "session {} was deleted during {during}; stopping it",
+            record.id
+        ));
+        if let Err(err) = backend.stop(record).await {
+            runtime_log(format!(
+                "session {} stop after delete failed: {}",
+                record.id, err.message
+            ));
+        }
+        crate::session_logs::session_log_store().clear(&record.id);
+        crate::acp::acp_bridge().clear(&record.id);
     }
 
     /// Begin and run a create, returning the settled record.
@@ -298,25 +328,25 @@ impl SessionRegistry {
                     record.lifecycle = Some(lc);
                 }
                 record.last_active_at = Some(now_rfc3339_millis());
-                match self.db.upsert(&record) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        // Deleted while it was being created, and kept as a
-                        // tombstone: nothing can reach this session any more,
-                        // so stop what the create just started and run no work.
-                        runtime_log(format!(
-                            "session {label} was deleted while it was created; stopping it"
-                        ));
-                        if let Err(err) = backend.stop(&mut record).await {
-                            runtime_log(format!(
-                                "session {label} stop after delete failed: {}",
-                                err.message
-                            ));
-                        }
-                        crate::session_logs::session_log_store().clear(&record.id);
-                        crate::acp::acp_bridge().clear(&record.id);
-                        return record;
+                // Write under the runtime lock, which a tombstoning DELETE
+                // holds from its stop to its tombstone: the write lands either
+                // before (and that stop sees what the create started) or
+                // after (and is refused).
+                let written = {
+                    let runtime = self.runtime_lock(&record.id);
+                    let _runtime = runtime.lock().await;
+                    let written = self.db.upsert(&record);
+                    if matches!(written, Ok(false)) {
+                        // Deleted while it was being created: stop what the
+                        // create just started, and run no work.
+                        self.stop_deleted(backend.as_ref(), &mut record, "its create")
+                            .await;
                     }
+                    written
+                };
+                match written {
+                    Ok(true) => {}
+                    Ok(false) => return record,
                     Err(err) => {
                         runtime_log(format!("session {label} persist failed: {}", err.message))
                     }
@@ -450,7 +480,14 @@ impl SessionRegistry {
                 _ => {}
             }
         }
-        self.ensure_session_runtime(&mut session).await;
+        if !self.ensure_session_runtime(&mut session).await {
+            return crate::harness_runner::HarnessRunResult {
+                code: 1,
+                stop_reason: "error".into(),
+                output: format!("session '{}' not found", session.id),
+                ..Default::default()
+            };
+        }
         // A create that failed before the session got a filesystem can never
         // run a turn. Report why the create failed; "has no filesystem" hides
         // the cause and reads like a runtime bug.
@@ -504,7 +541,10 @@ impl SessionRegistry {
         self.refuse_when_draining(&record, "turn")?;
         // Bring the service up if a redeploy/crash killed it, so the turn does
         // not POST to a dead loopback port.
-        self.ensure_session_runtime(&mut record).await;
+        if !self.ensure_session_runtime(&mut record).await {
+            // Deleted meanwhile; the drain below would find no session either.
+            return Ok(());
+        }
         // Drain-and-run in the background: replaying an orphaned turn can take
         // as long as a turn, and the trigger that delivered this work should
         // not wait on it.
@@ -559,7 +599,8 @@ impl SessionRegistry {
             .ok_or_else(|| RigError::new(format!("session '{id_or_name}' not found")))?;
         let lock = self.runtime_lock(&record.id);
         let _guard = lock.lock().await;
-        if let Some(backend) = self.backends.get(record.backend.as_str()) {
+        let backend = self.backends.get(record.backend.as_str());
+        if let Some(backend) = backend {
             backend.resume(&mut record).await?;
         }
         // Re-anchor the idle clock and clear the archive mark so a session woken
@@ -568,7 +609,14 @@ impl SessionRegistry {
         // share this method.
         record.last_active_at = Some(now_rfc3339_millis());
         record.archived_at = None;
-        self.db.upsert(&record)?;
+        if !self.db.upsert(&record)? {
+            // Deleted (kept as a tombstone) before this resume took the lock.
+            if let Some(backend) = backend {
+                self.stop_deleted(backend.as_ref(), &mut record, "a resume")
+                    .await;
+            }
+            return Err(RigError::new(format!("session '{id_or_name}' not found")));
+        }
         crate::analytics::resume_session(&record);
         Ok(record)
     }
@@ -590,6 +638,18 @@ impl SessionRegistry {
     pub async fn delete(&self, id_or_name: &str) -> Result<bool, RigError> {
         let Some(mut record) = self.resolve(id_or_name)? else {
             return Ok(false);
+        };
+        // A tombstone hides the session from every lookup, so nothing could
+        // stop processes started after this stop. Hold the runtime lock from
+        // the stop to the tombstone: a resume, recovery or runtime restart
+        // then either finishes first (and this stop sees its processes) or
+        // starts after and finds the tombstone. Retention 0 takes no lock and
+        // stays as it was.
+        let runtime = self.runtime_lock(&record.id);
+        let _runtime = if self.transcript_retention().is_zero() {
+            None
+        } else {
+            Some(runtime.lock().await)
         };
         if let Some(backend) = self.backends.get(record.backend.as_str()) {
             let _ = backend.stop(&mut record).await;
@@ -1000,8 +1060,11 @@ impl SessionRegistry {
                     "session {} recovery failed: {}",
                     record.id, err.message
                 ));
+            } else if let Ok(false) = self.db.upsert(&running) {
+                // Deleted (kept as a tombstone) while it was being recovered.
+                self.stop_deleted(backend.as_ref(), &mut running, "its recovery")
+                    .await;
             } else {
-                let _ = self.db.upsert(&running);
                 // A redeploy that killed the runtime mid-turn left the turn
                 // pending. Replay it idempotently once the service is back so
                 // the work service attaches instead of losing the turn.
@@ -1571,18 +1634,53 @@ mod tests {
         );
     }
 
-    /// A backend whose `create` waits until the test releases it, and that
-    /// counts the `stop`s that come after a `create` returned.
-    struct GatedBackend {
-        release: Arc<tokio::sync::Notify>,
-        created: Arc<AtomicBool>,
-        stops_after_create: Arc<std::sync::atomic::AtomicUsize>,
+    /// One pause point: `pass` tells the test it arrived, then waits until
+    /// the test releases it. `Notify` keeps a permit, so either side may go
+    /// first.
+    #[derive(Default)]
+    struct Gate {
+        arrived: tokio::sync::Notify,
+        release: tokio::sync::Notify,
     }
 
+    impl Gate {
+        async fn pass(&self) {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    /// What the test sees of [`FakeBackend`]. Every start (`create`,
+    /// `resume`, `ensure_started`) waits at `start`; the first `stop` waits at
+    /// `first_stop` when there is one.
+    #[derive(Default)]
+    struct Fake {
+        start: Gate,
+        first_stop: Option<Gate>,
+        stopped: AtomicBool,
+        started: AtomicBool,
+        stops_after_start: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Fake {
+        fn mark_started(&self, record: &mut SessionRecord, status: SessionStatus) {
+            self.started.store(true, Ordering::SeqCst);
+            record.status = status;
+        }
+
+        /// How many times the backend was stopped after a start finished: what
+        /// stopping the processes that start left behind looks like here.
+        fn stops_after_start(&self) -> usize {
+            self.stops_after_start.load(Ordering::SeqCst)
+        }
+    }
+
+    struct FakeBackend(Arc<Fake>);
+
     #[async_trait::async_trait]
-    impl Backend for GatedBackend {
+    impl Backend for FakeBackend {
         fn id(&self) -> &'static str {
-            "gated"
+            "fake"
         }
 
         fn capabilities(&self) -> crate::backends::Capabilities {
@@ -1590,51 +1688,98 @@ mod tests {
         }
 
         async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError> {
-            self.release.notified().await;
-            self.created.store(true, Ordering::SeqCst);
+            self.0.start.pass().await;
             let mut record = SessionRecord::new(
                 spec.id.clone(),
                 spec.name.clone(),
                 spec.agent.clone(),
-                "gated".into(),
+                spec.backend.clone(),
                 now_rfc3339_millis(),
             );
-            record.status = SessionStatus::Idle;
+            self.0.mark_started(&mut record, SessionStatus::Idle);
             Ok(record)
         }
 
+        async fn resume(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+            self.0.start.pass().await;
+            self.0.mark_started(record, SessionStatus::Idle);
+            Ok(())
+        }
+
+        async fn ensure_started(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+            self.0.start.pass().await;
+            self.0.mark_started(record, SessionStatus::Running);
+            Ok(())
+        }
+
         async fn stop(&self, record: &mut SessionRecord) -> Result<(), RigError> {
-            if self.created.load(Ordering::SeqCst) {
-                self.stops_after_create.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.0.first_stop {
+                if !self.0.stopped.swap(true, Ordering::SeqCst) {
+                    gate.pass().await;
+                }
+            }
+            if self.0.started.load(Ordering::SeqCst) {
+                self.0.stops_after_start.fetch_add(1, Ordering::SeqCst);
             }
             record.status = SessionStatus::Stopped;
             Ok(())
         }
     }
 
-    /// Delete a session while its create is still running, then let the
-    /// create finish. Returns the registry, the spec and how many times the
-    /// backend was stopped after the create returned.
-    async fn delete_while_creating(
+    /// A registry whose backend `key` is the fake, keeping transcripts for
+    /// `retention`.
+    fn fake_registry(
         retention: Duration,
-    ) -> (tempfile::TempDir, Arc<SessionRegistry>, SessionSpec, usize) {
+        key: &'static str,
+        fake: Fake,
+    ) -> (tempfile::TempDir, Arc<SessionRegistry>, Arc<Fake>) {
         let (dir, mut registry) = registry();
-        let release = Arc::new(tokio::sync::Notify::new());
-        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fake = Arc::new(fake);
         Arc::get_mut(&mut registry)
             .expect("sole owner")
             .backends
-            .insert(
-                "gated",
-                Box::new(GatedBackend {
-                    release: release.clone(),
-                    created: Arc::new(AtomicBool::new(false)),
-                    stops_after_create: stops.clone(),
-                }),
-            );
+            .insert(key, Box::new(FakeBackend(fake.clone())));
         registry.set_transcript_retention(retention);
+        (dir, registry, fake)
+    }
+
+    /// A settled session on backend `backend`, named `review-mr-42`.
+    fn live_session(
+        registry: &SessionRegistry,
+        backend: &str,
+        status: SessionStatus,
+    ) -> SessionRecord {
+        let mut record = SessionRecord::new(
+            uuid::Uuid::new_v4().to_string(),
+            Some("review-mr-42".into()),
+            "agency-developer".into(),
+            backend.into(),
+            now_rfc3339_millis(),
+        );
+        record.status = status;
+        assert!(registry.db.upsert(&record).unwrap());
+        record
+    }
+
+    fn assert_unreachable(registry: &SessionRegistry, id: &str) {
+        assert!(registry.resolve(id).unwrap().is_none());
+        assert!(registry.resolve("review-mr-42").unwrap().is_none());
+        assert!(registry.list().unwrap().is_empty());
+    }
+
+    /// Delete a session while its create is still running, then let the
+    /// create finish.
+    async fn delete_while_creating(
+        retention: Duration,
+    ) -> (
+        tempfile::TempDir,
+        Arc<SessionRegistry>,
+        Arc<Fake>,
+        SessionSpec,
+    ) {
+        let (dir, registry, fake) = fake_registry(retention, "fake", Fake::default());
         let mut spec = spec_named("review-mr-42");
-        spec.backend = "gated".into();
+        spec.backend = "fake".into();
         registry.begin_create(&mut spec).unwrap();
         let create = tokio::spawn({
             let registry = registry.clone();
@@ -1643,34 +1788,168 @@ mod tests {
         });
 
         assert!(registry.delete(&spec.id).await.unwrap());
-        release.notify_one();
+        fake.start.release.notify_one();
         create.await.unwrap();
-        let stops = stops.load(Ordering::SeqCst);
-        (dir, registry, spec, stops)
+        (dir, registry, fake, spec)
     }
 
     #[tokio::test]
     async fn a_create_that_settles_after_a_tombstone_is_stopped_and_stays_unreachable() {
-        let (_dir, registry, spec, stops) = delete_while_creating(Duration::from_secs(3600)).await;
+        let (_dir, registry, fake, spec) = delete_while_creating(Duration::from_secs(3600)).await;
         assert_eq!(
-            stops, 1,
+            fake.stops_after_start(),
+            1,
             "the processes the late create started are stopped"
         );
-        assert!(registry.resolve(&spec.id).unwrap().is_none());
-        assert!(registry.resolve("review-mr-42").unwrap().is_none());
-        assert!(registry.list().unwrap().is_empty());
+        assert_unreachable(&registry, &spec.id);
     }
 
     #[tokio::test]
     async fn a_create_that_settles_after_a_delete_without_retention_comes_back_as_before() {
         // Retention 0 is unchanged: the late upsert re-inserts the row, so the
         // session stays reachable and a second DELETE can tear it down.
-        let (_dir, registry, spec, stops) = delete_while_creating(Duration::ZERO).await;
-        assert_eq!(stops, 0);
+        let (_dir, registry, fake, spec) = delete_while_creating(Duration::ZERO).await;
+        assert_eq!(fake.stops_after_start(), 0);
         assert_eq!(
             registry.resolve(&spec.id).unwrap().unwrap().status,
             SessionStatus::Idle
         );
+    }
+
+    #[tokio::test]
+    async fn a_resume_that_a_tombstone_overtakes_stops_what_it_started() {
+        let (_dir, registry, fake) =
+            fake_registry(Duration::from_secs(3600), "fake", Fake::default());
+        let record = live_session(&registry, "fake", SessionStatus::Idle);
+        let resume = tokio::spawn({
+            let registry = registry.clone();
+            let id = record.id.clone();
+            async move { registry.resume(&id).await }
+        });
+
+        // The tombstone lands while the backend is starting the session.
+        fake.start.arrived.notified().await;
+        assert!(registry
+            .db
+            .tombstone(&record.id, "2026-12-10T09:00:00.000Z")
+            .unwrap());
+        fake.start.release.notify_one();
+
+        let err = resume.await.unwrap().expect_err("the session is gone");
+        assert!(err.message.contains("not found"), "{}", err.message);
+        assert_eq!(
+            fake.stops_after_start(),
+            1,
+            "what the resume started is stopped"
+        );
+        assert_unreachable(&registry, &record.id);
+    }
+
+    #[tokio::test]
+    async fn a_runtime_restart_that_a_tombstone_overtakes_stops_what_it_started() {
+        let (_dir, registry, fake) =
+            fake_registry(Duration::from_secs(3600), "fake", Fake::default());
+        // `Running` before and after: the restart changes no status, so no
+        // write would notice the tombstone.
+        let record = live_session(&registry, "fake", SessionStatus::Running);
+        let ensure = tokio::spawn({
+            let registry = registry.clone();
+            let mut record = record.clone();
+            async move { registry.ensure_session_runtime(&mut record).await }
+        });
+
+        fake.start.arrived.notified().await;
+        assert!(registry
+            .db
+            .tombstone(&record.id, "2026-12-10T09:00:00.000Z")
+            .unwrap());
+        fake.start.release.notify_one();
+
+        assert!(!ensure.await.unwrap(), "no turn runs on a deleted session");
+        assert_eq!(fake.stops_after_start(), 1);
+        assert_unreachable(&registry, &record.id);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_that_a_tombstone_overtakes_stops_what_it_started() {
+        // Recovery only lifts `nix` sessions with a home on disk.
+        let (dir, registry, fake) =
+            fake_registry(Duration::from_secs(3600), "nix", Fake::default());
+        let mut record = live_session(&registry, "nix", SessionStatus::Running);
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        record.fs = Some(crate::session_fs::SessionFs {
+            home_dir: home.to_string_lossy().into_owned(),
+            workdir_host_path: String::new(),
+            guest_workdir: crate::bwrap::GUEST_WORKDIR.to_string(),
+            root_store_path: String::new(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+            materialize_path: None,
+        });
+        assert!(registry.db.upsert(&record).unwrap());
+        let recover = tokio::spawn({
+            let registry = registry.clone();
+            let record = record.clone();
+            async move { registry.recover_one(record).await }
+        });
+
+        fake.start.arrived.notified().await;
+        assert!(registry
+            .db
+            .tombstone(&record.id, "2026-12-10T09:00:00.000Z")
+            .unwrap());
+        fake.start.release.notify_one();
+
+        recover.await.unwrap();
+        assert_eq!(fake.stops_after_start(), 1);
+        assert_unreachable(&registry, &record.id);
+    }
+
+    #[tokio::test]
+    async fn a_delete_holds_off_a_resume_until_the_tombstone_is_written() {
+        // Without the runtime lock, a resume could start and write the live
+        // row between the delete's stop and its tombstone: the stop misses the
+        // new processes, and the tombstone then hides them.
+        let (_dir, registry, fake) = fake_registry(
+            Duration::from_secs(3600),
+            "fake",
+            Fake {
+                first_stop: Some(Gate::default()),
+                ..Fake::default()
+            },
+        );
+        let record = live_session(&registry, "fake", SessionStatus::Idle);
+        let delete = tokio::spawn({
+            let registry = registry.clone();
+            let id = record.id.clone();
+            async move { registry.delete(&id).await }
+        });
+        fake.first_stop.as_ref().unwrap().arrived.notified().await;
+
+        // The delete is inside its stop; a resume arrives now.
+        let resume = tokio::spawn({
+            let registry = registry.clone();
+            let id = record.id.clone();
+            async move { registry.resume(&id).await }
+        });
+        fake.start.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fake.first_stop.as_ref().unwrap().release.notify_one();
+
+        assert!(delete.await.unwrap().unwrap());
+        assert!(
+            resume.await.unwrap().is_err(),
+            "the resume finds a tombstone"
+        );
+        assert_eq!(
+            fake.stops_after_start(),
+            1,
+            "what the resume started is stopped"
+        );
+        assert_unreachable(&registry, &record.id);
     }
 
     #[tokio::test]
