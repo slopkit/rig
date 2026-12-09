@@ -952,7 +952,13 @@ mod tests {
             agent: "coder".into(),
             ..Default::default()
         };
-        let base = BTreeMap::from([("BASE".to_string(), "b".to_string())]);
+        // The create-time env (`session.env`, inside `base`) cannot spoof
+        // the identity; only the service's own declaration may override it.
+        let base = BTreeMap::from([
+            ("BASE".to_string(), "b".to_string()),
+            ("RIG_SESSION_ID".to_string(), "spoofed".to_string()),
+            ("RIG_SESSION_AGENT".to_string(), "spoofed".to_string()),
+        ]);
         let env = service_env(&session, &base, &service);
         assert_eq!(env["RIG_SESSION_ID"], "s1");
         assert_eq!(env["RIG_SESSION_NAME"], "mine");
