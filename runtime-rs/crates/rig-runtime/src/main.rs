@@ -52,6 +52,10 @@ pub(crate) struct AppState {
     pub(crate) transcript_dist: Option<PathBuf>,
     pub(crate) gc_grace_ms: u64,
     pub(crate) recycle_retention_ms: u64,
+    /// `RIG_TRANSCRIPT_TOKENS`: secrets that read `GET /v1/transcripts/{id}`
+    /// and nothing else. They are not in `tokens`, so every other route's
+    /// check refuses them.
+    pub(crate) transcript_tokens: Arc<Vec<String>>,
     /// One bound shared by the reaper and the manual `POST /v1/gc` handler, so
     /// scheduled and manual passes never run more than the configured number at
     /// once.
@@ -104,6 +108,11 @@ async fn main() {
         config.port,
         config.plain
     );
+    tracing::info!(
+        "transcript retention {} ms, {} transcript reader token(s)",
+        config.transcript_retention_ms,
+        config.transcript_tokens.len()
+    );
 
     // Resume persisted sessions in the background, before serving.
     let recover = registry.clone();
@@ -138,6 +147,7 @@ async fn main() {
         transcript_dist,
         gc_grace_ms: config.gc_grace_ms,
         recycle_retention_ms: config.recycle_retention_ms,
+        transcript_tokens: Arc::new(config.transcript_tokens.clone()),
         gc_permits: gc_permits.clone(),
         device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
         plain: config.plain,
@@ -378,6 +388,14 @@ fn router(state: AppState) -> Router {
             state.clone(),
             require_session_create,
         ));
+    // `GET /v1/transcripts/{id}` answers to the administrative token or to a
+    // `RIG_TRANSCRIPT_TOKENS` entry, and a transcript token answers nowhere else.
+    let transcripts = Router::new()
+        .route("/transcripts/{id}", get(get_transcript))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_transcript_read,
+        ));
     let api = Router::new()
         .route("/sessions", get(list_sessions))
         .route("/sessions/by-name/{name}", get(get_by_name))
@@ -432,7 +450,8 @@ fn router(state: AppState) -> Router {
                     post(store_push::import).layer(axum::extract::DefaultBodyLimit::disable()),
                 ),
         )
-        .merge(scoped);
+        .merge(scoped)
+        .merge(transcripts);
 
     let web = web::routes(state.clone());
     let acp = acp_transport::acp_router(
@@ -488,6 +507,25 @@ async fn require_bearer(
     next: Next,
 ) -> Response {
     if authorized_admin(&state, request.headers()) {
+        next.run(request).await
+    } else {
+        reject::unauthorized()
+    }
+}
+
+/// `GET /v1/transcripts/{id}`: the administrative token, or one of
+/// `RIG_TRANSCRIPT_TOKENS` compared in constant time. Session tokens, tickets
+/// and runner logins are refused here, whatever their scopes.
+async fn require_transcript_read(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let admin = authorized_admin(&state, request.headers());
+    let reader = presented_credential(request.headers()).is_some_and(|presented| {
+        rig_runtime_core::transcripts::token_matches(&state.transcript_tokens, &presented)
+    });
+    if admin || reader {
         next.run(request).await
     } else {
         reject::unauthorized()
@@ -721,6 +759,20 @@ async fn get_by_name(State(state): State<AppState>, Path(name): Path<String>) ->
         Ok(Some(record)) => Json(record).into_response(),
         Ok(None) => not_found("session", &name),
         Err(err) => internal(err),
+    }
+}
+
+/// `GET /v1/transcripts/{id}` — the session's stored transcript with each
+/// update's time, live or within `RIG_TRANSCRIPT_RETENTION_MS` of its delete.
+/// `404` once the window has passed or for an id the runtime never had.
+async fn get_transcript(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let registry = state.registry.clone();
+    let lookup = id.clone();
+    match tokio::task::spawn_blocking(move || registry.transcript(&lookup)).await {
+        Ok(Ok(Some(transcript))) => Json(transcript).into_response(),
+        Ok(Ok(None)) => not_found("transcript", &id),
+        Ok(Err(err)) => internal(err),
+        Err(err) => internal(RigError::new(format!("transcript task failed: {err}"))),
     }
 }
 
@@ -1566,6 +1618,7 @@ mod tests {
             transcript_dist: None,
             gc_grace_ms: 0,
             recycle_retention_ms: 0,
+            transcript_tokens: Arc::new(vec![READER_TOKEN.to_string()]),
             gc_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
             plain: true,
@@ -1573,10 +1626,14 @@ mod tests {
     }
 
     fn seed_session(state: &AppState) -> String {
+        seed_session_as(state, "repo.slopkit.dev/deepwriter:latest", None)
+    }
+
+    fn seed_session_as(state: &AppState, agent: &str, name: Option<&str>) -> String {
         let mut spec = SessionSpec {
             id: uuid::Uuid::new_v4().to_string(),
-            name: None,
-            agent: "repo.slopkit.dev/deepwriter:latest".to_string(),
+            name: name.map(str::to_string),
+            agent: agent.to_string(),
             backend: "nix".to_string(),
             work: None,
             workdir: None,
@@ -1624,6 +1681,55 @@ mod tests {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
         }
         builder.body(Body::empty()).expect("request")
+    }
+
+    /// The one `RIG_TRANSCRIPT_TOKENS` entry `test_state` configures.
+    const READER_TOKEN: &str = "transcript-reader-0123456789abcdef";
+
+    /// The agent mem's reader sees in a transcript.
+    const MEM_AGENT: &str = "agency-developer";
+
+    /// Frames slopkit/mem's reader is tested with (`crates/mem-core/tests/steps.rs`).
+    fn mem_frames() -> Vec<(&'static str, serde_json::Value)> {
+        vec![
+            (
+                "2026-12-09T09:00:01.000Z",
+                json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "go"}}),
+            ),
+            (
+                "2026-12-09T09:00:02.500Z",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}),
+            ),
+            (
+                "2026-12-09T09:00:03.000Z",
+                json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "bash", "status": "in_progress", "rawInput": {"command": "cargo test"}}),
+            ),
+            (
+                "2026-12-09T09:00:03.600Z",
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "ok: 3 passed"}}]}),
+            ),
+        ]
+    }
+
+    fn seed_frames(dir: &std::path::Path, id: &str) {
+        let store = rig_runtime_core::store::SessionStore::open(dir).expect("store");
+        for (at, update) in mem_frames() {
+            store
+                .append_session_update(id, at, &update)
+                .expect("append");
+        }
+    }
+
+    /// mem parses `at` with `chrono::DateTime::parse_from_rfc3339`; rig writes
+    /// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+    fn is_millis_rfc3339(value: &serde_json::Value) -> bool {
+        let Some(s) = value.as_str() else {
+            return false;
+        };
+        chrono::DateTime::parse_from_rfc3339(s).is_ok()
+            && s.len() == "2026-12-09T09:00:01.000Z".len()
+            && s.as_bytes()[19] == b'.'
+            && s.ends_with('Z')
     }
 
     #[tokio::test]
@@ -1681,6 +1787,235 @@ mod tests {
             store.session_updates(&id).unwrap().len(),
             1,
             "the transcript outlives the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_transcript_route_serves_what_mem_evaluate_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state
+            .registry
+            .set_transcript_retention(std::time::Duration::from_secs(3600));
+        let id = seed_session_as(&state, MEM_AGENT, Some("agency-1-2-developer"));
+        seed_frames(dir.path(), &id);
+
+        let (status, live) = call(
+            state.clone(),
+            get(&format!("/v1/transcripts/{id}"), Some(READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let keys: std::collections::BTreeSet<&str> = live
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "agent",
+                "createdAt",
+                "deletedAt",
+                "name",
+                "sessionId",
+                "status",
+                "updates"
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(live["sessionId"], json!(id));
+        assert_eq!(live["name"], json!("agency-1-2-developer"));
+        assert_eq!(live["agent"], json!("agency-developer"));
+        assert_eq!(live["status"], json!("creating"));
+        assert!(
+            is_millis_rfc3339(&live["createdAt"]),
+            "{}",
+            live["createdAt"]
+        );
+        assert_eq!(live["deletedAt"], serde_json::Value::Null);
+        let expected: Vec<serde_json::Value> = mem_frames()
+            .into_iter()
+            .map(|(at, update)| json!({"at": at, "update": update}))
+            .collect();
+        assert_eq!(
+            live["updates"],
+            json!(expected),
+            "frames unchanged, in append order"
+        );
+        assert!(live["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| is_millis_rfc3339(&u["at"])));
+
+        let response = router(state.clone())
+            .oneshot(delete(&format!("/v1/sessions/{id}"), Some("global-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let (status, kept) = call(
+            state,
+            get(&format!("/v1/transcripts/{id}"), Some(READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(kept["sessionId"], json!(id));
+        assert_eq!(kept["name"], json!("agency-1-2-developer"));
+        assert_eq!(
+            kept["status"],
+            json!("stopped"),
+            "mem: the session has ended"
+        );
+        assert!(
+            is_millis_rfc3339(&kept["deletedAt"]),
+            "{}",
+            kept["deletedAt"]
+        );
+        assert_eq!(kept["createdAt"], live["createdAt"]);
+        assert_eq!(kept["updates"], live["updates"]);
+    }
+
+    #[tokio::test]
+    async fn the_transcript_route_answers_404_for_unknown_and_purged_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call(
+            state.clone(),
+            get("/v1/transcripts/never-was", Some(READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        state
+            .registry
+            .set_transcript_retention(std::time::Duration::from_secs(3600));
+        let id = seed_session_as(&state, MEM_AGENT, Some("short-lived"));
+        seed_frames(dir.path(), &id);
+        let response = router(state.clone())
+            .oneshot(delete(&format!("/v1/sessions/{id}"), Some("global-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        // The window closes: with retention back at 0 the next pass purges it.
+        state
+            .registry
+            .set_transcript_retention(std::time::Duration::ZERO);
+        let (status, report) = call(state.clone(), post("/v1/gc", Some("global-token"), "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report["transcripts"], json!(1));
+
+        let (status, _) = call(
+            state,
+            get(&format!("/v1/transcripts/{id}"), Some(READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_transcript_route_takes_a_reader_token_or_the_admin_token_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session_as(&state, MEM_AGENT, Some("guarded"));
+        let uri = format!("/v1/transcripts/{id}");
+
+        let (status, _) = call(state.clone(), get(&uri, None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            state.clone(),
+            get(&uri, Some("transcript-reader-0123456789abcdeX")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // A session token is not a reader, whatever it was minted with.
+        let minted = state.tokens.mint(TokenSpec::session(
+            &id,
+            &[scope::ACP, scope::CONTEXT, scope::GIT],
+            60_000,
+        ));
+        let (status, _) = call(state.clone(), get(&uri, Some(&minted.token))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = call(state.clone(), get(&uri, Some(READER_TOKEN))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(state, get(&uri, Some("global-token"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_reader_token_opens_no_other_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        let requests = vec![
+            get("/v1/sessions", Some(READER_TOKEN)),
+            get(&format!("/v1/sessions/{id}"), Some(READER_TOKEN)),
+            get(&format!("/v1/sessions/{id}/context"), Some(READER_TOKEN)),
+            get(
+                &format!("/v1/sessions/{id}/context?access_token={READER_TOKEN}"),
+                None,
+            ),
+            get(&format!("/v1/sessions/{id}/files"), Some(READER_TOKEN)),
+            post(
+                &format!("/v1/sessions/{id}/acp"),
+                Some(READER_TOKEN),
+                r#"{"jsonrpc":"2.0","id":1,"method":"session/load"}"#,
+            ),
+            post("/v1/sessions", Some(READER_TOKEN), r#"{"agent":"echo"}"#),
+            post("/v1/gc", Some(READER_TOKEN), ""),
+            post("/v1/connect-tickets", Some(READER_TOKEN), ""),
+            post(&format!("/v1/sessions/{id}/token"), Some(READER_TOKEN), ""),
+            delete(&format!("/v1/sessions/{id}"), Some(READER_TOKEN)),
+        ];
+        for request in requests {
+            let label = format!("{} {}", request.method(), request.uri());
+            let (status, _) = call(state.clone(), request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
+        }
+        assert!(
+            state.registry.get(&id).unwrap().is_some(),
+            "the refused DELETE deleted nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn reading_a_transcript_never_wakes_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session_as(&state, MEM_AGENT, Some("parked"));
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
+        let mut record = store.get(&id).unwrap().unwrap();
+        record.status = SessionStatus::Archived;
+        record.archived_at = Some("2026-12-01T00:00:00.000Z".into());
+        record.last_active_at = Some("2026-11-30T00:00:00.000Z".into());
+        store.upsert(&record).unwrap();
+
+        let (status, body) = call(
+            state.clone(),
+            get(&format!("/v1/transcripts/{id}"), Some(READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], json!("archived"));
+
+        let after = state.registry.get(&id).unwrap().unwrap();
+        assert_eq!(after.status, SessionStatus::Archived);
+        assert_eq!(
+            after.archived_at.as_deref(),
+            Some("2026-12-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            after.last_active_at.as_deref(),
+            Some("2026-11-30T00:00:00.000Z")
         );
     }
 

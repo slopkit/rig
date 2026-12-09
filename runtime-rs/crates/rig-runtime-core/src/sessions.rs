@@ -161,6 +161,16 @@ impl SessionRegistry {
         self.db.list()
     }
 
+    /// The transcript `GET /v1/transcripts/{id}` serves. Reads the store only:
+    /// it never loads the session into the ACP bridge, resumes it, or touches
+    /// its idle clock.
+    pub fn transcript(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::transcripts::SessionTranscript>, RigError> {
+        self.db.transcript(id)
+    }
+
     pub fn is_webhook_duplicate(
         &self,
         agent: &str,

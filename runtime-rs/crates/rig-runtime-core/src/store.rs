@@ -13,6 +13,7 @@ use rig_core::core::time::now_millis;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::session::{SessionRecord, SessionStatus};
+use crate::transcripts::{SessionTranscript, TranscriptUpdate};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
@@ -305,6 +306,64 @@ impl SessionStore {
             .map_err(err)?;
         tx.commit().map_err(err)?;
         Ok(purged)
+    }
+
+    /// A session's transcript for `GET /v1/transcripts/{id}`, live or
+    /// tombstoned; `None` when the id is unknown or its tombstone was purged.
+    /// Updates come in append order, normalized as `session/load` serves them.
+    pub fn transcript(&self, id: &str) -> Result<Option<SessionTranscript>, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot read transcript {id}: {e}"));
+        let conn = self.lock();
+        let session = conn
+            .query_row(
+                "SELECT id, name, agent, status, created_at, deleted_at, record_json
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                |row| {
+                    let record_json: String = row.get(6)?;
+                    // A tombstone gave its name up for reuse; its record kept it.
+                    let name = row.get::<_, Option<String>>(1)?.or_else(|| {
+                        serde_json::from_str::<serde_json::Value>(&record_json)
+                            .ok()?
+                            .get("name")?
+                            .as_str()
+                            .map(str::to_string)
+                    });
+                    Ok(SessionTranscript {
+                        session_id: row.get(0)?,
+                        name,
+                        agent: row.get(2)?,
+                        status: row.get(3)?,
+                        created_at: row.get(4)?,
+                        deleted_at: row.get(5)?,
+                        updates: Vec::new(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(err)?;
+        let Some(mut session) = session else {
+            return Ok(None);
+        };
+        let mut stmt = conn
+            .prepare(
+                "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
+            )
+            .map_err(err)?;
+        session.updates = stmt
+            .query_map(params![id], |row| {
+                let json: String = row.get(1)?;
+                Ok(TranscriptUpdate {
+                    at: row.get(0)?,
+                    update: crate::acp::normalize_tool_update(
+                        serde_json::from_str(&json).unwrap_or(serde_json::Value::Null),
+                    ),
+                })
+            })
+            .map_err(err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err)?;
+        Ok(Some(session))
     }
 
     /// Whether `id` is a tombstone ([`Self::tombstone`]): deleted, its
@@ -892,6 +951,47 @@ mod tests {
         assert!(store.get("live").unwrap().is_some());
         assert_eq!(store.session_updates("live").unwrap().len(), 1);
         assert_eq!(log_rows(&store, "live"), 1);
+    }
+
+    #[test]
+    fn a_transcript_is_served_live_and_after_a_tombstone_in_append_order() {
+        let (_dir, store) = store();
+        store.upsert(&named("id-1", "review-mr-42")).unwrap();
+        // Appended out of time order: the transcript keeps append order.
+        store
+            .append_session_update("id-1", "2026-12-09T09:00:02.000Z", &chunk("b"))
+            .unwrap();
+        store
+            .append_session_update("id-1", "2026-12-09T09:00:01.000Z", &chunk("a"))
+            .unwrap();
+
+        let live = store.transcript("id-1").unwrap().unwrap();
+        assert_eq!(live.session_id, "id-1");
+        assert_eq!(live.name.as_deref(), Some("review-mr-42"));
+        assert_eq!(live.agent, "agency-developer");
+        assert_eq!(live.status, "idle");
+        assert_eq!(live.created_at, "2026-12-09T09:00:00.000Z");
+        assert_eq!(live.deleted_at, None);
+        let ats: Vec<&str> = live.updates.iter().map(|u| u.at.as_str()).collect();
+        assert_eq!(
+            ats,
+            ["2026-12-09T09:00:02.000Z", "2026-12-09T09:00:01.000Z"]
+        );
+        assert_eq!(live.updates[0].update, chunk("b"));
+
+        store.tombstone("id-1", "2026-12-10T09:00:00.000Z").unwrap();
+        let kept = store.transcript("id-1").unwrap().unwrap();
+        assert_eq!(kept.name.as_deref(), Some("review-mr-42"));
+        assert_eq!(kept.status, "stopped");
+        assert_eq!(kept.deleted_at.as_deref(), Some("2026-12-10T09:00:00.000Z"));
+        assert_eq!(kept.updates, live.updates);
+
+        assert!(store.transcript("unknown").unwrap().is_none());
+        assert_eq!(
+            store.purge_tombstones("2026-12-10T09:00:00.000Z").unwrap(),
+            1
+        );
+        assert!(store.transcript("id-1").unwrap().is_none());
     }
 
     #[test]
