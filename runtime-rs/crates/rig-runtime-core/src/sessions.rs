@@ -762,8 +762,9 @@ impl SessionRegistry {
     }
 
     /// Remove orphan session dirs, unreferenced workdirs, unreferenced store
-    /// paths older than `grace`, and expired recycled state when `retention`
-    /// is non-zero.
+    /// paths older than `grace`, expired recycled state when `retention` is
+    /// non-zero, and deleted sessions' transcripts past the transcript
+    /// retention.
     ///
     /// Store GC queries the destination store for the closure of every
     /// referenced root. When that closure cannot be computed (no store Nix DB,
@@ -903,7 +904,7 @@ impl SessionRegistry {
                         state.display()
                     )),
                 }
-                match self.db.delete(&id) {
+                match self.forget(&id) {
                     Ok(true) => {
                         report.recycled += 1;
                         runtime_log(format!("gc: deleted expired recycled session {id}"));
@@ -917,6 +918,20 @@ impl SessionRegistry {
                     )),
                 }
             }
+        }
+        let cutoff = transcript_cutoff(now, self.transcript_retention());
+        match self.db.purge_tombstones(&cutoff) {
+            Ok(0) => {}
+            Ok(purged) => {
+                report.transcripts = purged;
+                runtime_log(format!(
+                    "gc: purged {purged} deleted session transcript(s) deleted at or before {cutoff}"
+                ));
+            }
+            Err(err) => runtime_log(format!(
+                "gc: failed to purge deleted session transcripts: {}",
+                err.message
+            )),
         }
         report
     }
@@ -1538,6 +1553,17 @@ fn touch_last_active(db: &SessionStore, id: &str) {
     }
 }
 
+/// The latest `deleted_at` whose transcript has outlived `retention` at `now`.
+fn transcript_cutoff(now: std::time::SystemTime, retention: Duration) -> String {
+    let ms = now
+        .checked_sub(retention)
+        .unwrap_or(std::time::UNIX_EPOCH)
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    rig_core::core::time::rfc3339_millis(ms.div_euclid(1000), ms.rem_euclid(1000) as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1613,6 +1639,23 @@ mod tests {
 
     fn message() -> Value {
         serde_json::json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}})
+    }
+
+    #[test]
+    fn the_transcript_cutoff_is_now_minus_the_window() {
+        let now = std::time::UNIX_EPOCH + Duration::from_millis(86_400_000 + 1_250);
+        assert_eq!(
+            transcript_cutoff(now, Duration::from_millis(1_000)),
+            "1970-01-02T00:00:00.250Z"
+        );
+        assert_eq!(
+            transcript_cutoff(now, Duration::ZERO),
+            "1970-01-02T00:00:01.250Z"
+        );
+        assert_eq!(
+            transcript_cutoff(now, Duration::from_secs(10 * 86_400)),
+            "1970-01-01T00:00:00.000Z"
+        );
     }
 
     #[tokio::test]

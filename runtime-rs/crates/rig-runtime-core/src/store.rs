@@ -279,6 +279,34 @@ impl SessionStore {
         Ok(true)
     }
 
+    /// Delete every tombstone deleted at or before `cutoff` (RFC 3339, ms),
+    /// with its transcript and any log rows written after the delete, in one
+    /// transaction. Returns how many sessions were purged.
+    pub fn purge_tombstones(&self, cutoff: &str) -> Result<usize, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot purge deleted sessions: {e}"));
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(err)?;
+        let expired = "SELECT id FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1";
+        tx.execute(
+            &format!("DELETE FROM session_updates WHERE session_id IN ({expired})"),
+            params![cutoff],
+        )
+        .map_err(err)?;
+        tx.execute(
+            &format!("DELETE FROM session_logs WHERE session_id IN ({expired})"),
+            params![cutoff],
+        )
+        .map_err(err)?;
+        let purged = tx
+            .execute(
+                "DELETE FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
+                params![cutoff],
+            )
+            .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(purged)
+    }
+
     /// Whether `id` is a tombstone ([`Self::tombstone`]): deleted, its
     /// transcript kept.
     pub fn is_tombstone(&self, id: &str) -> Result<bool, RigError> {

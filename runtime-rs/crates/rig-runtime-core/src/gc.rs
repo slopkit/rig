@@ -9,6 +9,15 @@ pub struct GcReport {
     pub workdirs: usize,
     pub store_paths: usize,
     pub recycled: usize,
+    /// Deleted sessions whose kept transcript outlived
+    /// `RIG_TRANSCRIPT_RETENTION_MS`. Left out of the JSON when zero, so
+    /// `POST /v1/gc` answers as before on a runtime that keeps none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub transcripts: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Names from `(name, mtime)` whose mtime is older than `grace`.
@@ -316,5 +325,116 @@ mod tests {
             "the expired recycled DB row (and transcript) must be deleted"
         );
         assert_eq!(report.recycled, 1);
+    }
+
+    fn update() -> serde_json::Value {
+        serde_json::json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}})
+    }
+
+    #[test]
+    fn gc_pass_purges_tombstones_past_the_transcript_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        reg.set_transcript_retention(Duration::from_secs(3600));
+        for id in ["old", "new"] {
+            store
+                .upsert(&record(id, SessionStatus::Idle, None, None))
+                .unwrap();
+            store
+                .append_session_update(id, "2020-01-01T00:00:00.000Z", &update())
+                .unwrap();
+            std::fs::create_dir_all(dir.path().join("sessions").join(id)).unwrap();
+        }
+        assert!(store.tombstone("old", "2020-01-01T00:00:00.000Z").unwrap());
+        assert!(store
+            .tombstone("new", &rig_core::core::time::now_rfc3339_millis())
+            .unwrap());
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        assert_eq!(report.transcripts, 1);
+        assert!(
+            store.session_updates("old").unwrap().is_empty(),
+            "an expired transcript is purged"
+        );
+        assert_eq!(
+            store.session_updates("new").unwrap().len(),
+            1,
+            "a transcript inside its window is kept"
+        );
+        // A tombstone is not a live session: its working state goes as an
+        // orphan's does.
+        assert!(!dir.path().join("sessions/old").exists());
+        assert!(!dir.path().join("sessions/new").exists());
+        assert_eq!(report.sessions, 2);
+    }
+
+    #[test]
+    fn gc_pass_without_transcript_retention_purges_every_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        store
+            .upsert(&record("s1", SessionStatus::Idle, None, None))
+            .unwrap();
+        store
+            .append_session_update("s1", "2026-12-09T09:00:00.000Z", &update())
+            .unwrap();
+        // Left by an earlier run that kept transcripts; this one keeps none.
+        assert!(store
+            .tombstone("s1", &rig_core::core::time::now_rfc3339_millis())
+            .unwrap());
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        assert_eq!(report.transcripts, 1);
+        assert!(store.session_updates("s1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn gc_pass_keeps_an_expired_recycled_transcript_for_its_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        reg.set_transcript_retention(Duration::from_secs(3600));
+        let state = dir.path().join("sessions/s1/state");
+        std::fs::create_dir_all(&state).unwrap();
+        store
+            .upsert(&record(
+                "s1",
+                SessionStatus::Recycled,
+                Some("2020-01-01T00:00:00.000Z"),
+                None,
+            ))
+            .unwrap();
+        store
+            .append_session_update("s1", "2020-01-01T00:00:00.000Z", &update())
+            .unwrap();
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::from_millis(1));
+
+        assert!(!state.exists(), "expired recycled state is removed");
+        assert!(store.get("s1").unwrap().is_none());
+        assert_eq!(report.recycled, 1);
+        assert_eq!(
+            store.session_updates("s1").unwrap().len(),
+            1,
+            "the transcript waits out its own window"
+        );
+        assert_eq!(report.transcripts, 0);
+    }
+
+    #[test]
+    fn a_report_without_purged_transcripts_serializes_as_before() {
+        assert_eq!(
+            serde_json::to_value(GcReport::default()).unwrap(),
+            serde_json::json!({"sessions": 0, "workdirs": 0, "store_paths": 0, "recycled": 0})
+        );
+        let report = GcReport {
+            transcripts: 2,
+            ..GcReport::default()
+        };
+        assert_eq!(serde_json::to_value(&report).unwrap()["transcripts"], 2);
     }
 }
