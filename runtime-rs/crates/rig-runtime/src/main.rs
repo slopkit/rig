@@ -94,6 +94,9 @@ async fn main() {
         Ok(registry) => registry,
         Err(err) => exit_with(format!("{SERVICE}: {err}")),
     };
+    registry.set_transcript_retention(std::time::Duration::from_millis(
+        config.transcript_retention_ms,
+    ));
     tracing::info!(
         "{} {} listening on :{} (plain={})",
         SERVICE,
@@ -1613,6 +1616,72 @@ mod tests {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
         }
         builder.body(Body::empty()).expect("request")
+    }
+
+    fn delete(uri: &str, bearer: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().method("DELETE").uri(uri);
+        if let Some(bearer) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        builder.body(Body::empty()).expect("request")
+    }
+
+    #[tokio::test]
+    async fn a_deleted_session_is_gone_from_every_lookup_while_its_transcript_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state
+            .registry
+            .set_transcript_retention(std::time::Duration::from_secs(3600));
+        let id = seed_session(&state);
+        let name = state.registry.get(&id).unwrap().unwrap().name.unwrap();
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
+        store
+            .append_session_update(
+                &id,
+                "2026-12-09T09:00:01.000Z",
+                &json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "go"}}),
+            )
+            .unwrap();
+
+        let response = router(state.clone())
+            .oneshot(delete(&format!("/v1/sessions/{id}"), Some("global-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/by-name/{name}"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = call(
+            state.clone(),
+            get("/v1/sessions?include=all", Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["sessions"], json!([]));
+        let response = router(state)
+            .oneshot(delete(&format!("/v1/sessions/{id}"), Some("global-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            store.session_updates(&id).unwrap().len(),
+            1,
+            "the transcript outlives the session"
+        );
     }
 
     /// Seed a session and attach a filesystem (home + workdir) directly to the

@@ -164,7 +164,9 @@ impl SessionStore {
                 // TypeScript runtime have `turn_state TEXT NOT NULL` without a
                 // default, and `CREATE TABLE IF NOT EXISTS` cannot add one to an
                 // existing table. Omit it from the DO UPDATE so a future runtime
-                // turn state is preserved.
+                // turn state is preserved. Never touch a tombstone: a create or
+                // failure that settles after the delete must neither revive the
+                // row nor take its name back.
                 "INSERT INTO sessions (id, name, agent, backend, status, created_at, error, record_json, turn_state)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'idle')
                  ON CONFLICT(id) DO UPDATE SET
@@ -174,7 +176,8 @@ impl SessionStore {
                    status = excluded.status,
                    created_at = excluded.created_at,
                    error = excluded.error,
-                   record_json = excluded.record_json",
+                   record_json = excluded.record_json
+                 WHERE sessions.deleted_at IS NULL",
                 params![
                     record.id,
                     record.name,
@@ -191,17 +194,17 @@ impl SessionStore {
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {
-        self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE id = ?1", params![id])
+        self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE id = ?1 AND deleted_at IS NULL", params![id])
     }
 
     pub fn get_by_name(&self, name: &str) -> Result<Option<SessionRecord>, RigError> {
-        self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE name = ?1", params![name])
+        self.query_one("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE name = ?1 AND deleted_at IS NULL", params![name])
     }
 
     pub fn list(&self) -> Result<Vec<SessionRecord>, RigError> {
         let conn = self.lock();
         let mut stmt = conn
-            .prepare("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions ORDER BY created_at")
+            .prepare("SELECT id, name, agent, backend, status, created_at, error, record_json FROM sessions WHERE deleted_at IS NULL ORDER BY created_at")
             .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))?;
         let rows = stmt
             .query_map([], row_to_record)
@@ -211,6 +214,9 @@ impl SessionStore {
             .map_err(|e| RigError::new(format!("cannot read sessions: {e}")))
     }
 
+    /// Remove the session with its transcript and logs, at once. With
+    /// `RIG_TRANSCRIPT_RETENTION_MS` > 0 the registry calls
+    /// [`Self::tombstone`] instead.
     pub fn delete(&self, id: &str) -> Result<bool, RigError> {
         let conn = self.lock();
         let changed = conn
@@ -227,6 +233,44 @@ impl SessionStore {
             );
         }
         Ok(changed > 0)
+    }
+
+    /// Delete a session but keep its transcript. The row stays, invisible to
+    /// [`Self::get`], [`Self::get_by_name`] and [`Self::list`]. It has
+    /// `deleted_at` set and status `stopped`, gives its name up for reuse,
+    /// and keeps only that name in its record: the sealed env and the work spec
+    /// go. Its process logs go now; its `session_updates` stay until
+    /// [`Self::purge_tombstones`]. `false` when no live session has this id.
+    pub fn tombstone(&self, id: &str, deleted_at: &str) -> Result<bool, RigError> {
+        let err = |e: rusqlite::Error| RigError::new(format!("cannot delete session {id}: {e}"));
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(err)?;
+        let name: Option<Option<String>> = tx
+            .query_row(
+                "SELECT name FROM sessions WHERE id = ?1 AND deleted_at IS NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(err)?;
+        let Some(name) = name else {
+            return Ok(false);
+        };
+        let kept = serde_json::json!({ "name": name }).to_string();
+        tx.execute(
+            "UPDATE sessions SET deleted_at = ?2, name = NULL, status = 'stopped',
+                 work_json = NULL, record_json = ?3
+             WHERE id = ?1",
+            params![id, deleted_at, kept],
+        )
+        .map_err(err)?;
+        tx.execute(
+            "DELETE FROM session_logs WHERE session_id = ?1",
+            params![id],
+        )
+        .map_err(err)?;
+        tx.commit().map_err(err)?;
+        Ok(true)
     }
 
     /// Whether `(agent, kind, key)` was already accepted.
@@ -681,5 +725,142 @@ mod tests {
         let again = SessionStore::open(dir.path()).unwrap();
         assert!(has_column(&again, "deleted_at"));
         assert_eq!(again.list().unwrap().len(), 1);
+    }
+
+    fn named(id: &str, name: &str) -> SessionRecord {
+        let mut record = SessionRecord::new(
+            id.into(),
+            Some(name.into()),
+            "agency-developer".into(),
+            "nix".into(),
+            "2026-12-09T09:00:00.000Z".into(),
+        );
+        record.status = SessionStatus::Idle;
+        record
+            .env
+            .insert("GITLAB_TOKEN".into(), "glpat-secret".into());
+        record
+    }
+
+    fn chunk(text: &str) -> serde_json::Value {
+        serde_json::json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
+    }
+
+    fn log_rows(store: &SessionStore, id: &str) -> i64 {
+        store
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM session_logs WHERE session_id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_tombstone_hides_the_session_and_keeps_its_transcript() {
+        let (_dir, store) = store();
+        store.upsert(&named("id-1", "review-mr-42")).unwrap();
+        store
+            .append_session_update("id-1", "2026-12-09T09:00:01.000Z", &chunk("ok"))
+            .unwrap();
+        store
+            .import_session_rows(
+                "id-1",
+                &[],
+                &[(
+                    "2026-12-09T09:00:01.000Z".into(),
+                    "process".into(),
+                    "{}".into(),
+                )],
+            )
+            .unwrap();
+
+        assert!(store.tombstone("id-1", "2026-12-10T09:00:00.000Z").unwrap());
+
+        assert!(store.get("id-1").unwrap().is_none());
+        assert!(store.get_by_name("review-mr-42").unwrap().is_none());
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.session_updates("id-1").unwrap().len(), 1);
+        assert_eq!(log_rows(&store, "id-1"), 0, "process logs go at the delete");
+        let (deleted_at, name, status, record_json): (
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+        ) = store
+            .lock()
+            .query_row(
+                "SELECT deleted_at, name, status, record_json FROM sessions WHERE id = 'id-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(deleted_at.as_deref(), Some("2026-12-10T09:00:00.000Z"));
+        assert_eq!(name, None, "the name is free for a new session");
+        assert_eq!(status, "stopped");
+        assert_eq!(
+            record_json, r#"{"name":"review-mr-42"}"#,
+            "no sealed env, no work spec"
+        );
+
+        // A second tombstone, or one for an unknown id, changes nothing.
+        assert!(!store.tombstone("id-1", "2026-12-11T09:00:00.000Z").unwrap());
+        assert!(!store.tombstone("nope", "2026-12-11T09:00:00.000Z").unwrap());
+    }
+
+    #[test]
+    fn a_tombstoned_name_can_be_taken_again() {
+        let (_dir, store) = store();
+        store.upsert(&named("id-1", "review-mr-42")).unwrap();
+        store.tombstone("id-1", "2026-12-10T09:00:00.000Z").unwrap();
+        // `name TEXT UNIQUE` would refuse this if the tombstone kept its name.
+        store.upsert(&named("id-2", "review-mr-42")).unwrap();
+        assert_eq!(
+            store.get_by_name("review-mr-42").unwrap().unwrap().id,
+            "id-2"
+        );
+    }
+
+    #[test]
+    fn an_upsert_never_revives_a_tombstone() {
+        let (_dir, store) = store();
+        let mut record = named("id-1", "review-mr-42");
+        store.upsert(&record).unwrap();
+        store.tombstone("id-1", "2026-12-10T09:00:00.000Z").unwrap();
+        // A create or failure that settles after the delete writes the record.
+        record.status = SessionStatus::Failed;
+        store.upsert(&record).unwrap();
+        assert!(store.get("id-1").unwrap().is_none());
+        let status: String = store
+            .lock()
+            .query_row("SELECT status FROM sessions WHERE id = 'id-1'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "stopped");
+        // And it did not take the name back.
+        store.upsert(&named("id-2", "review-mr-42")).unwrap();
+    }
+
+    #[test]
+    fn delete_still_removes_the_row_transcript_and_logs() {
+        // Retention 0 is today's behaviour; this pins it.
+        let (_dir, store) = store();
+        store.upsert(&named("id-1", "review-mr-42")).unwrap();
+        store
+            .append_session_update("id-1", "2026-12-09T09:00:01.000Z", &chunk("ok"))
+            .unwrap();
+        store
+            .import_session_rows("id-1", &[], &[("t".into(), "process".into(), "{}".into())])
+            .unwrap();
+        assert!(store.delete("id-1").unwrap());
+        assert!(store.session_updates("id-1").unwrap().is_empty());
+        assert_eq!(log_rows(&store, "id-1"), 0);
+        let rows: i64 = store
+            .lock()
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 }

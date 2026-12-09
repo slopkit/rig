@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,9 @@ pub struct SessionRegistry {
     /// Set by `shutdown` before it drains. No new turn starts after this, so
     /// the drain converges instead of chasing work that arrived behind it.
     draining: AtomicBool,
+    /// `RIG_TRANSCRIPT_RETENTION_MS`: how long a deleted session's transcript
+    /// stays readable. Zero, the default, deletes it with the session.
+    transcript_retention_ms: AtomicU64,
 }
 
 impl SessionRegistry {
@@ -100,6 +103,7 @@ impl SessionRegistry {
             create_locks: std::sync::Mutex::new(HashMap::new()),
             runtime_locks: std::sync::Mutex::new(HashMap::new()),
             draining: AtomicBool::new(false),
+            transcript_retention_ms: AtomicU64::new(0),
         }))
     }
 
@@ -122,6 +126,27 @@ impl SessionRegistry {
 
     pub fn lifecycle_defaults(&self) -> LifecycleDefaults {
         self.lifecycle_defaults
+    }
+
+    /// Keep a deleted session's transcript for `retention`
+    /// (`RIG_TRANSCRIPT_RETENTION_MS`). Zero deletes it with the session.
+    pub fn set_transcript_retention(&self, retention: Duration) {
+        let ms = u64::try_from(retention.as_millis()).unwrap_or(u64::MAX);
+        self.transcript_retention_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn transcript_retention(&self) -> Duration {
+        Duration::from_millis(self.transcript_retention_ms.load(Ordering::Relaxed))
+    }
+
+    /// Remove a session's row: outright when no transcript is kept, else as a
+    /// tombstone that keeps the transcript for the retention window.
+    fn forget(&self, id: &str) -> Result<bool, RigError> {
+        if self.transcript_retention().is_zero() {
+            self.db.delete(id)
+        } else {
+            self.db.tombstone(id, &now_rfc3339_millis())
+        }
     }
 
     pub fn get(&self, id: &str) -> Result<Option<SessionRecord>, RigError> {
@@ -552,7 +577,7 @@ impl SessionRegistry {
         crate::analytics::complete_session(&record);
         crate::session_logs::session_log_store().clear(&record.id);
         crate::acp::acp_bridge().clear(&record.id);
-        self.db.delete(&record.id)
+        self.forget(&record.id)
     }
 
     /// Stop a due idle session's processes and park it as `archived`.
@@ -1455,6 +1480,77 @@ mod tests {
         record
     }
 
+    /// The one `SessionSpec` literal these tests build from.
+    fn session_spec(id: String, name: &str, agent: String) -> SessionSpec {
+        SessionSpec {
+            id,
+            name: Some(name.into()),
+            agent,
+            backend: "nix".into(),
+            work: None,
+            workdir: None,
+            guest_workdir: None,
+            env: Default::default(),
+            workspace: None,
+            pull: Default::default(),
+            home_seed: None,
+        }
+    }
+
+    fn spec_named(name: &str) -> SessionSpec {
+        session_spec(
+            uuid::Uuid::new_v4().to_string(),
+            name,
+            "agency-developer".into(),
+        )
+    }
+
+    fn message() -> Value {
+        serde_json::json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}})
+    }
+
+    #[tokio::test]
+    async fn delete_without_transcript_retention_removes_the_transcript() {
+        let (_dir, registry) = registry();
+        assert_eq!(registry.transcript_retention(), Duration::ZERO);
+        running_session(&registry, "s1");
+        registry
+            .db
+            .append_session_update("s1", "2026-12-09T09:00:01.000Z", &message())
+            .unwrap();
+        assert!(registry.delete("s1").await.unwrap());
+        assert!(registry.get("s1").unwrap().is_none());
+        assert!(registry.db.session_updates("s1").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_with_transcript_retention_tombstones_and_frees_the_name() {
+        let (_dir, registry) = registry();
+        registry.set_transcript_retention(Duration::from_secs(3600));
+        let first = registry
+            .begin_create(&mut spec_named("review-mr-42"))
+            .unwrap();
+        registry
+            .db
+            .append_session_update(&first.id, "2026-12-09T09:00:01.000Z", &message())
+            .unwrap();
+
+        assert!(registry.delete("review-mr-42").await.unwrap());
+
+        assert!(registry.resolve("review-mr-42").unwrap().is_none());
+        assert!(registry.resolve(&first.id).unwrap().is_none());
+        assert!(registry.list().unwrap().is_empty());
+        assert_eq!(registry.db.session_updates(&first.id).unwrap().len(), 1);
+        let second = registry
+            .begin_create(&mut spec_named("review-mr-42"))
+            .expect("the name is free again");
+        assert_ne!(second.id, first.id);
+        assert!(
+            !registry.delete(&first.id).await.unwrap(),
+            "a tombstone is not deleted twice"
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_create_reports_its_reason_instead_of_a_missing_filesystem() {
         let (_dir, registry) = registry();
@@ -1855,19 +1951,11 @@ mod tests {
             },
         )
         .unwrap();
-        let mut spec = SessionSpec {
-            id: "1a1a1a1a-0000-4000-8000-000000000000".to_string(),
-            name: Some("stub-repo-failure".to_string()),
-            agent: format!("{repo}/agents/ghost/tags/latest"),
-            backend: "nix".to_string(),
-            work: None,
-            workdir: None,
-            guest_workdir: None,
-            env: Default::default(),
-            workspace: None,
-            pull: Default::default(),
-            home_seed: None,
-        };
+        let mut spec = session_spec(
+            "1a1a1a1a-0000-4000-8000-000000000000".to_string(),
+            "stub-repo-failure",
+            format!("{repo}/agents/ghost/tags/latest"),
+        );
         registry.begin_create(&mut spec).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
