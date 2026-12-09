@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use regex::Regex;
 use serde_json::json;
@@ -530,6 +531,73 @@ in
     Ok(dir)
 }
 
+/// Where the eval export's source paths live when they come from a flake.
+const NIX_STORE_PREFIX: &str = "/nix/store/";
+
+/// Whether a source the eval export names under the Nix store is not on disk.
+///
+/// Nix 2.35 hashes flake sources without copying them ("Sources are copied to
+/// the store more lazily"): `toString` of a path in a flake input, or in the
+/// workspace flake itself, still names its content-addressed store path, but
+/// no store object is written until something asks for one. The export is a
+/// string without context, so nothing does, and every layer directory, skill
+/// path and file source it names can be missing. A path outside the store is
+/// not a lazy copy, and keeps the fall-through it has always had.
+fn store_sources_missing(layer: &LayerMeta, exists: impl Fn(&Path) -> bool) -> bool {
+    let skills = layer
+        .skills
+        .iter()
+        .filter_map(|skill| skill.path.as_deref());
+    let files = layer.files.iter().map(|file| file.source.as_str());
+    std::iter::once(layer.dir.as_str())
+        .chain(skills)
+        .chain(files)
+        .any(|path| path.starts_with(NIX_STORE_PREFIX) && !exists(Path::new(path)))
+}
+
+/// The exact `nix flake archive` argv: copy the workspace flake and every input
+/// it locks into the store, without touching the lock.
+fn flake_archive_argv(nix: &Path) -> Vec<String> {
+    let mut argv = command::prefix(nix);
+    argv.extend(
+        [
+            "flake",
+            "archive",
+            "--no-update-lock-file",
+            "--no-write-lock-file",
+            ".",
+        ]
+        .into_iter()
+        .map(String::from),
+    );
+    argv
+}
+
+/// Copy the workspace flake and its inputs into the store, once per root.
+///
+/// The layers of one publish run on their own threads; the lock is held across
+/// the copy so the others wait for it instead of starting their own.
+fn copy_flake_sources_to_store(root: &Path) -> Result<(), RigError> {
+    static COPIED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let mut copied = COPIED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if copied.contains(root) {
+        return Ok(());
+    }
+    let nix = resolve_nix()?;
+    let output = command::run(&flake_archive_argv(&nix), &command::cache_dir(), Some(root))?;
+    if !output.status.success() {
+        return Err(RigError::new(format!(
+            "could not copy the workspace flake sources to the store: {}",
+            failure_detail(&output)
+        )));
+    }
+    copied.insert(root.to_path_buf());
+    Ok(())
+}
+
 /// Source tree for the published flake. Never skip the archive.
 fn resolve_layer_source(root: &Path, layer: &LayerMeta) -> Result<ResolvedLayerSource, RigError> {
     if let Some(dir) = existing_layer_source(root, layer) {
@@ -554,6 +622,9 @@ pub(crate) fn archive_resolved_layer(
     root: &Path,
     layer: &LayerMeta,
 ) -> Result<LayerFlakeArchive, RigError> {
+    if store_sources_missing(layer, Path::exists) {
+        copy_flake_sources_to_store(root)?;
+    }
     let source = resolve_layer_source(root, layer)?;
     let result = archive_layer_flake(&source.dir, &layer.name);
     if source.ephemeral {
@@ -604,6 +675,79 @@ mod tests {
                 expected
             }
         );
+    }
+
+    #[test]
+    fn flake_archive_argv_copies_the_workspace_without_relocking() {
+        assert_eq!(flake_archive_argv(Path::new("/nix/bin/nix")), {
+            let mut expected = command::prefix(Path::new("/nix/bin/nix"));
+            expected.extend(
+                [
+                    "flake",
+                    "archive",
+                    "--no-update-lock-file",
+                    "--no-write-lock-file",
+                    ".",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+            expected
+        });
+    }
+
+    #[test]
+    fn a_lazily_hashed_store_source_needs_the_flake_copied() {
+        // Nix 2.35 names `/nix/store/<hash>-source/...` for a flake input it
+        // only hashed. Every source the archive reads is checked: the layer
+        // directory (kit `base`), a skill path, and a file source (agency's own
+        // `osmani-security` checklist).
+        let on_disk = |_: &Path| false;
+        let dir = LayerMeta {
+            name: "base".into(),
+            dir: "/nix/store/86q0dq5kbr5g8qmir4dzjqcz2kjgblfd-source/layers/base".into(),
+            ..LayerMeta::default()
+        };
+        assert!(store_sources_missing(&dir, on_disk));
+
+        let skill = LayerMeta {
+            name: "skilled".into(),
+            skills: vec![rig_nix::eval::Skill {
+                name: "s".into(),
+                path: Some("/nix/store/aaaa-source/layers/s/SKILL.md".into()),
+                ..Default::default()
+            }],
+            ..LayerMeta::default()
+        };
+        assert!(store_sources_missing(&skill, on_disk));
+
+        let file = LayerMeta {
+            name: "osmani-security".into(),
+            files: vec![rig_nix::eval::FileSpec {
+                path: "references/security-checklist.md".into(),
+                source: "/nix/store/1wm9-source/layers/fetched-skills/security-checklist.md".into(),
+                mergeable: true,
+            }],
+            ..LayerMeta::default()
+        };
+        assert!(store_sources_missing(&file, on_disk));
+        assert!(!store_sources_missing(&file, |_| true));
+    }
+
+    #[test]
+    fn a_source_outside_the_store_is_not_a_lazy_copy() {
+        let layer = LayerMeta {
+            name: "local".into(),
+            dir: "/w/layers/local".into(),
+            files: vec![rig_nix::eval::FileSpec {
+                path: "a.md".into(),
+                source: "/w/layers/local/a.md".into(),
+                mergeable: false,
+            }],
+            ..LayerMeta::default()
+        };
+        assert!(!store_sources_missing(&layer, |_| false));
+        assert!(!store_sources_missing(&LayerMeta::default(), |_| false));
     }
 
     #[test]
