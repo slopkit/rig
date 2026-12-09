@@ -919,7 +919,14 @@ impl SessionRegistry {
                 }
             }
         }
-        let cutoff = transcript_cutoff(now, self.transcript_retention());
+        // Keeping no transcripts means no tombstone survives, whatever its
+        // `deleted_at` (a clock step-back can leave one dated in the future).
+        let retention = self.transcript_retention();
+        let cutoff = if retention.is_zero() {
+            "9999-12-31T23:59:59.999Z".to_string()
+        } else {
+            transcript_cutoff(now, retention)
+        };
         match self.db.purge_tombstones(&cutoff) {
             Ok(0) => {}
             Ok(purged) => {

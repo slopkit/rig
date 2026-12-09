@@ -386,10 +386,17 @@ mod tests {
             .tombstone("s1", &rig_core::core::time::now_rfc3339_millis())
             .unwrap());
 
+        // Dated in the future, as after a clock step-back.
+        store
+            .upsert(&record("s2", SessionStatus::Idle, None, None))
+            .unwrap();
+        assert!(store.tombstone("s2", "9000-01-01T00:00:00.000Z").unwrap());
+
         let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
 
-        assert_eq!(report.transcripts, 1);
+        assert_eq!(report.transcripts, 2);
         assert!(store.session_updates("s1").unwrap().is_empty());
+        assert!(!store.is_tombstone("s2").unwrap());
     }
 
     #[test]

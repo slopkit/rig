@@ -859,6 +859,42 @@ mod tests {
     }
 
     #[test]
+    fn purge_tombstones_removes_only_expired_tombstones() {
+        let (_dir, store) = store();
+        let log = [(
+            "2026-12-09T09:00:01.000Z".to_string(),
+            "process".to_string(),
+            "{}".to_string(),
+        )];
+        for id in ["old", "edge", "new", "live"] {
+            store.upsert(&named(id, id)).unwrap();
+            store
+                .append_session_update(id, "2026-12-09T09:00:01.000Z", &chunk("ok"))
+                .unwrap();
+            store.import_session_rows(id, &[], &log).unwrap();
+        }
+        assert!(store.tombstone("old", "2026-12-10T08:00:00.000Z").unwrap());
+        assert!(store.tombstone("edge", "2026-12-10T09:00:00.000Z").unwrap());
+        assert!(store.tombstone("new", "2026-12-10T10:00:00.000Z").unwrap());
+        // A stream still running appends a log row after the delete.
+        store.import_session_rows("old", &[], &log).unwrap();
+
+        let purged = store.purge_tombstones("2026-12-10T09:00:00.000Z").unwrap();
+
+        assert_eq!(purged, 2, "older than the cutoff, and equal to it");
+        for id in ["old", "edge"] {
+            assert!(!store.is_tombstone(id).unwrap());
+            assert!(store.session_updates(id).unwrap().is_empty());
+            assert_eq!(log_rows(&store, id), 0);
+        }
+        assert!(store.is_tombstone("new").unwrap());
+        assert_eq!(store.session_updates("new").unwrap().len(), 1);
+        assert!(store.get("live").unwrap().is_some());
+        assert_eq!(store.session_updates("live").unwrap().len(), 1);
+        assert_eq!(log_rows(&store, "live"), 1);
+    }
+
+    #[test]
     fn a_tombstoned_name_can_be_taken_again() {
         let (_dir, store) = store();
         store.upsert(&named("id-1", "review-mr-42")).unwrap();
