@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     error TEXT,
     work_json TEXT,
     turn_state TEXT NOT NULL DEFAULT 'idle',
-    record_json TEXT NOT NULL DEFAULT '{}'
+    record_json TEXT NOT NULL DEFAULT '{}',
+    deleted_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS webhook_dedup (
@@ -52,6 +53,31 @@ CREATE TABLE IF NOT EXISTS session_logs (
 CREATE INDEX IF NOT EXISTS idx_session_logs_session ON session_logs (session_id);
 ";
 
+/// Columns added after their table first shipped. `CREATE TABLE IF NOT EXISTS`
+/// never alters an existing table, so an older data dir gets them here.
+///
+/// This is the one sanctioned on-disk migration: the deployed runtime's data
+/// dir predates `deleted_at`, so it must be upgraded in place.
+const ADDED_COLUMNS: [(&str, &str, &str); 1] = [
+    // Set when `DELETE /v1/sessions/{id}` keeps the transcript
+    // (`RIG_TRANSCRIPT_RETENTION_MS` > 0); NULL for a live session.
+    ("sessions", "deleted_at", "TEXT"),
+];
+
+fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
+    for (table, column, decl) in ADDED_COLUMNS {
+        let present: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
+            params![column],
+            |row| row.get(0),
+        )?;
+        if present == 0 {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct SessionStore {
     conn: Arc<Mutex<Connection>>,
@@ -69,6 +95,8 @@ impl SessionStore {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;")
             .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
         conn.execute_batch(SCHEMA)
+            .map_err(|e| RigError::new(format!("cannot migrate {}: {e}", path.display())))?;
+        add_missing_columns(&conn)
             .map_err(|e| RigError::new(format!("cannot migrate {}: {e}", path.display())))?;
         let identity = rig_core::runner::RunnerIdentity::load_or_create(&data_dir.join("runner"))?;
         Ok(Self {
@@ -585,5 +613,73 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    /// The schema as rig 0.5.10 wrote it, before `deleted_at`.
+    const SCHEMA_0_5_10: &str = "
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            name TEXT UNIQUE,
+            agent TEXT NOT NULL,
+            backend TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            error TEXT,
+            work_json TEXT,
+            turn_state TEXT NOT NULL DEFAULT 'idle',
+            record_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE TABLE session_updates (
+            session_id TEXT NOT NULL,
+            at TEXT NOT NULL,
+            update_json TEXT NOT NULL
+        );";
+
+    fn has_column(store: &SessionStore, column: &str) -> bool {
+        store
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = ?1",
+                params![column],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            == 1
+    }
+
+    #[test]
+    fn a_new_database_has_deleted_at() {
+        let (_dir, store) = store();
+        assert!(has_column(&store, "deleted_at"));
+    }
+
+    #[test]
+    fn adds_deleted_at_to_an_old_database_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let conn = rusqlite::Connection::open(dir.path().join("rigdb.sqlite")).unwrap();
+            conn.execute_batch(SCHEMA_0_5_10).unwrap();
+            conn.execute(
+                "INSERT INTO sessions (id, name, agent, backend, status, created_at, record_json)
+                 VALUES ('id-1', 'old-1', 'a', 'nix', 'idle', '2026-12-01T00:00:00.000Z', '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_updates (session_id, at, update_json)
+                 VALUES ('id-1', '2026-12-01T00:00:01.000Z', '{\"sessionUpdate\":\"plan\"}')",
+                [],
+            )
+            .unwrap();
+        }
+        let store = SessionStore::open(dir.path()).unwrap();
+        assert!(has_column(&store, "deleted_at"));
+        assert_eq!(store.get_by_name("old-1").unwrap().unwrap().id, "id-1");
+        assert_eq!(store.session_updates("id-1").unwrap().len(), 1);
+        drop(store);
+        // Opening again finds the column and changes nothing.
+        let again = SessionStore::open(dir.path()).unwrap();
+        assert!(has_column(&again, "deleted_at"));
+        assert_eq!(again.list().unwrap().len(), 1);
     }
 }
