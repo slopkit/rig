@@ -224,8 +224,9 @@ pub fn allocate_ephemeral_port(host: &str) -> Result<u16, RigError> {
         .port())
 }
 
-/// Replace the declared listen address everywhere the service refers to it.
-pub fn rebind_service(service: &SessionService, port: u16) -> SessionService {
+/// Move the service's `ready` and `work` to `port`. Env is `rebind_services`'s:
+/// it rewrites every service's references in one pass.
+fn rebind_service(service: &SessionService, port: u16) -> SessionService {
     let Some(declared) = service_address(service) else {
         return service.clone();
     };
@@ -238,13 +239,6 @@ pub fn rebind_service(service: &SessionService, port: u16) -> SessionService {
         return service.clone();
     }
     let mut out = service.clone();
-    if let Some(env) = &service.env {
-        out.env = Some(
-            env.iter()
-                .map(|(key, value)| (key.clone(), value.replace(&declared, &bound)))
-                .collect(),
-        );
-    }
     if let Some(ready) = &service.ready {
         out.ready = Some(ReadyTcp {
             tcp: bound.clone(),
@@ -275,6 +269,11 @@ pub fn rebind_services(
         let (Some(address), Some(port)) = (service_address(service), ports.get(name)) else {
             continue;
         };
+        if !is_host_port(&address) {
+            return Err(RigError::new(format!(
+                "services.json: {name} listens on {address:?}, which is not host:port"
+            )));
+        }
         if let Some(other) = owners.insert(address.clone(), name) {
             return Err(RigError::new(format!(
                 "services.json: {other} and {name} both listen on {address}"
@@ -308,19 +307,32 @@ pub fn rebind_services(
     Ok(bound)
 }
 
+/// `host:port` with a non-empty host and a numeric port.
+fn is_host_port(address: &str) -> bool {
+    address
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+}
+
 /// Replace each declared address in `value` with its bound address, left to
 /// right in one pass. A match must not continue a number or a host
-/// (`10.127.0.0.1:7341`) and must not be followed by a digit
+/// (`10.127.0.0.1:7341`, `notlocalhost:7341`) and must not be followed by a digit
 /// (`127.0.0.1:73410`). `addresses` is sorted longest first.
 fn replace_addresses(value: &str, addresses: &[(String, String)]) -> String {
     let bytes = value.as_bytes();
     let mut out = String::with_capacity(value.len());
     let mut i = 0;
     'scan: while i < value.len() {
-        let starts_token = i == 0 || !(bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.');
-        if starts_token {
+        let before = i.checked_sub(1).map(|at| bytes[at]);
+        let continues_number = before.is_some_and(|b| b.is_ascii_digit() || b == b'.');
+        let continues_name = before.is_some_and(|b| b.is_ascii_alphabetic() || b == b'-');
+        if !continues_number {
             for (from, to) in addresses {
                 let end = i + from.len();
+                let hostname = from.starts_with(|c: char| c.is_ascii_alphabetic());
+                if from.is_empty() || (hostname && continues_name) {
+                    continue;
+                }
                 if value[i..].starts_with(from.as_str())
                     && !bytes.get(end).is_some_and(u8::is_ascii_digit)
                 {
@@ -411,8 +423,6 @@ pub async fn start_session_services(
         }
     }
     let bound = rebind_services(&declared, &ports)?;
-    let mut opts = opts;
-    opts.env.extend(session_identity_env(session));
     pids()
         .lock()
         .expect("service pids")
@@ -446,6 +456,21 @@ fn rollback_services(session_id: &str, started: &[u32]) {
     stdins().lock().expect("service stdins").remove(session_id);
 }
 
+/// The environment a service starts with: the runtime's, then the session's
+/// identity, then the service's own (which wins).
+fn service_env(
+    session: &SessionRecord,
+    base: &BTreeMap<String, String>,
+    service: &SessionService,
+) -> BTreeMap<String, String> {
+    let mut env = base.clone();
+    env.extend(session_identity_env(session));
+    if let Some(own) = &service.env {
+        env.extend(own.clone());
+    }
+    env
+}
+
 async fn start_each(
     session: &SessionRecord,
     bound: &ServicesFile,
@@ -457,12 +482,7 @@ async fn start_each(
     let guest_workdir = fs.guest_workdir().to_string();
     let label = session.name.clone().unwrap_or_else(|| session.id.clone());
     for (name, service) in &bound.services {
-        let mut env = opts.env.clone();
-        if let Some(service_env) = &service.env {
-            for (key, value) in service_env {
-                env.insert(key.clone(), value.clone());
-            }
-        }
+        let env = service_env(session, &opts.env, service);
         let guard = apply_secret_guard(&ApplySecretGuardOpts {
             session_id: session.id.clone(),
             home_dir: fs.home_dir.clone(),
@@ -843,5 +863,101 @@ mod tests {
             err.to_string(),
             "error: services.json: a and b both listen on 127.0.0.1:7341"
         );
+    }
+
+    #[test]
+    fn an_address_that_is_not_host_port_is_refused() {
+        for bad in ["", ":", "127.0.0.1:", ":7341", "127.0.0.1:http", "7341"] {
+            let declared = services(serde_json::json!({ "services": {
+                "a": { "command": ["a"], "ready": { "tcp": bad } }
+            }}));
+            let ports = BTreeMap::from([("a".to_string(), 40001)]);
+            let err = rebind_services(&declared, &ports).err().unwrap();
+            assert_eq!(
+                err.to_string(),
+                format!("error: services.json: a listens on {bad:?}, which is not host:port"),
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_address_replaces_nothing() {
+        let addresses = vec![(String::new(), "127.0.0.1:1".to_string())];
+        assert_eq!(replace_addresses("abc", &addresses), "abc");
+    }
+
+    #[test]
+    fn a_hostname_address_stops_at_letters_and_hyphens() {
+        let declared = services(serde_json::json!({ "services": {
+            "mem": { "command": ["mem"], "ready": { "tcp": "localhost:7341" } },
+            "app": { "command": ["app"], "env": {
+                "A": "localhost:7341",
+                "B": "notlocalhost:7341",
+                "C": "my-localhost:7341",
+                "D": "http://localhost:7341/x"
+            } }
+        }}));
+        let ports = BTreeMap::from([("mem".to_string(), 40002)]);
+        let env = rebind_services(&declared, &ports).unwrap().services["app"]
+            .env
+            .clone()
+            .unwrap();
+        assert_eq!(env["A"], "localhost:40002");
+        assert_eq!(env["B"], "notlocalhost:7341");
+        assert_eq!(env["C"], "my-localhost:7341");
+        assert_eq!(env["D"], "http://localhost:40002/x");
+    }
+
+    #[test]
+    fn rebinding_the_published_file_again_follows_the_new_ports() {
+        let declared = services(serde_json::json!({ "services": {
+            "flue": {
+                "command": ["flue"],
+                "env": { "MEM_MCP_URL": "http://127.0.0.1:7341/mcp" },
+                "ready": { "tcp": "127.0.0.1:3583" }
+            },
+            "mem": { "command": ["mem"], "ready": { "tcp": "127.0.0.1:7341" } }
+        }}));
+        let first = rebind_services(
+            &declared,
+            &BTreeMap::from([("flue".to_string(), 40001), ("mem".to_string(), 40002)]),
+        )
+        .unwrap();
+        let second = rebind_services(
+            &first,
+            &BTreeMap::from([("flue".to_string(), 50001), ("mem".to_string(), 50002)]),
+        )
+        .unwrap();
+        let flue = &second.services["flue"];
+        assert_eq!(
+            flue.env.as_ref().unwrap()["MEM_MCP_URL"],
+            "http://127.0.0.1:50002/mcp"
+        );
+        assert_eq!(flue.ready.as_ref().unwrap().tcp, "127.0.0.1:50001");
+        assert_eq!(
+            second.services["mem"].ready.as_ref().unwrap().tcp,
+            "127.0.0.1:50002"
+        );
+    }
+
+    #[test]
+    fn a_service_gets_the_session_identity_and_its_own_env_wins() {
+        let service: SessionService = serde_json::from_value(serde_json::json!({
+            "command": ["serve"],
+            "env": { "RIG_SESSION_NAME": "mine", "OWN": "1" }
+        }))
+        .unwrap();
+        let session = SessionRecord {
+            id: "s1".into(),
+            agent: "coder".into(),
+            ..Default::default()
+        };
+        let base = BTreeMap::from([("BASE".to_string(), "b".to_string())]);
+        let env = service_env(&session, &base, &service);
+        assert_eq!(env["RIG_SESSION_ID"], "s1");
+        assert_eq!(env["RIG_SESSION_NAME"], "mine");
+        assert_eq!(env["RIG_SESSION_AGENT"], "coder");
+        assert_eq!(env["BASE"], "b");
+        assert_eq!(env["OWN"], "1");
     }
 }
