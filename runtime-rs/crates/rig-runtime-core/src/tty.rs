@@ -74,11 +74,22 @@ pub fn tty_env(
         set(&mut env, key, value);
     }
     set(&mut env, "CI_PROJECT_DIR", "/home/agent/workdir");
-    let name = session.name.clone().unwrap_or_else(|| session.id.clone());
-    set(&mut env, "RIG_SESSION_ID", &session.id);
-    set(&mut env, "RIG_SESSION_NAME", &name);
-    set(&mut env, "RIG_SESSION_AGENT", &session.agent);
+    for (key, value) in session_identity_env(session) {
+        set(&mut env, &key, &value);
+    }
     env
+}
+
+/// `RIG_SESSION_ID`, `RIG_SESSION_NAME` (the id when the session has no name)
+/// and `RIG_SESSION_AGENT`: which session a process belongs to. Terminals and
+/// session services get them.
+pub fn session_identity_env(session: &SessionRecord) -> [(String, String); 3] {
+    let name = session.name.clone().unwrap_or_else(|| session.id.clone());
+    [
+        ("RIG_SESSION_ID".to_string(), session.id.clone()),
+        ("RIG_SESSION_NAME".to_string(), name),
+        ("RIG_SESSION_AGENT".to_string(), session.agent.clone()),
+    ]
 }
 
 /// The full argv (`bwrap …`) that starts the session's terminal.
@@ -176,6 +187,29 @@ mod tests {
                 "bash".to_string(),
                 format!("{GUEST_HOME}/harness/opencode/tty.sh")
             ]
+        );
+    }
+
+    #[test]
+    fn session_identity_names_the_session_or_falls_back_to_its_id() {
+        let mut session = SessionRecord {
+            id: "s1".into(),
+            agent: "agency-developer".into(),
+            ..Default::default()
+        };
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(
+            session_identity_env(&session),
+            [
+                pair("RIG_SESSION_ID", "s1"),
+                pair("RIG_SESSION_NAME", "s1"),
+                pair("RIG_SESSION_AGENT", "agency-developer"),
+            ]
+        );
+        session.name = Some("mr-12".into());
+        assert_eq!(
+            session_identity_env(&session)[1],
+            pair("RIG_SESSION_NAME", "mr-12")
         );
     }
 }
