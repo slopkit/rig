@@ -200,7 +200,7 @@ release into `~/.local/bin`.
 
 ### Transcript retention
 
-`DELETE /v1/sessions/{id}` stops a session and removes it, and by default its transcript goes with it. When `RIG_TRANSCRIPT_RETENTION_MS` is above `0`, the runtime keeps the session's ACP updates for that long after the delete. The session disappears from every listing and lookup, and its name is free for a new session. `GET /v1/transcripts/{id}` still serves its transcript until the first GC pass after the window purges the session, with its updates and process logs. The sealed environment and work spec are dropped at the delete either way. Expiry of a recycled session (`RIG_RECYCLE_RETENTION_MS`) keeps its transcript the same way. With the default `0`, a GC pass also purges any tombstone left from an earlier retention setting.
+`DELETE /v1/sessions/{id}` stops a session and removes it, and by default its transcript goes with it. When `RIG_TRANSCRIPT_RETENTION_MS` is above `0`, the runtime keeps the session's ACP updates for that long after the delete. The session disappears from every listing and lookup, and its name is free for a new session. `GET /v1/transcripts/{id}` still serves its transcript until the first GC pass after the window purges the session with its updates. Process logs, the sealed environment and the work spec are removed at the delete either way. Expiry of a recycled session (`RIG_RECYCLE_RETENTION_MS`) keeps its transcript the same way. With the default `0`, a GC pass also purges any tombstone left from an earlier retention setting.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

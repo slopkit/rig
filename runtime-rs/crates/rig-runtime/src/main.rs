@@ -514,8 +514,9 @@ async fn require_bearer(
 }
 
 /// `GET /v1/transcripts/{id}`: the administrative token, or one of
-/// `RIG_TRANSCRIPT_TOKENS` compared in constant time. Session tokens, tickets
-/// and runner logins are refused here, whatever their scopes.
+/// `RIG_TRANSCRIPT_TOKENS` compared in constant time. Session tokens and
+/// tickets are refused here; a runner login counts only when it carries the
+/// admin scope (`*`), as on every admin route.
 ///
 /// The administrative token arrives as it does everywhere. A reader token is a
 /// machine credential and counts only as `Authorization: Bearer`: one pasted
