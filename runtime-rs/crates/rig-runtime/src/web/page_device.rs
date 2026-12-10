@@ -13,15 +13,18 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use rig_core::core::html::esc;
 
-use super::shell::{page_document, page_scripts, site_navbar, Page};
+use super::shell::{page_document, page_scripts, site_footer, site_navbar, Page};
 use super::{form_params, form_value, token_state};
 use crate::AppState;
 
 const CSS: &str = r#"
-.device-card { max-width: 32rem; margin: 2rem auto; display: grid; gap: 1rem; }
-.device-code { font: 600 1.6rem/1.2 var(--font-mono, ui-monospace, monospace); letter-spacing: .12em; }
-.device-actions { display: flex; gap: .75rem; }
-.device-meta { color: var(--muted, #666); }
+.device-card { max-width: 34rem; margin: 2rem auto 0; display: grid; gap: 1rem; }
+.device-card > p { margin: 0; }
+.device-code { justify-self: start; padding: 0.75rem 1.125rem; border: 1px solid var(--term-line); border-radius: 10px; background: var(--term-bg); font: 600 1.75rem/1.2 var(--sk-font-mono); letter-spacing: 0.14em; color: var(--term-accent); }
+.device-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 0.25rem 0 0; }
+.device-actions .input { flex: 1; min-width: 12rem; font-family: var(--sk-font-mono); letter-spacing: 0.1em; text-transform: uppercase; }
+.device-meta { color: var(--sk-ink-2); }
+.device-meta b { color: var(--sk-ink); }
 "#;
 
 pub(super) async fn page(
@@ -51,8 +54,8 @@ pub(super) async fn page(
       <p>Approve only if your own terminal shows this code.</p>
       <form method="post" action="/device" class="device-actions">
         <input type="hidden" name="code" value="{code}">
-        <button class="button" name="decision" value="approve">Approve</button>
-        <button class="button secondary" name="decision" value="deny">Deny</button>
+        <button class="sk-button sk-button--primary" name="decision" value="approve">Approve</button>
+        <button class="sk-button" name="decision" value="deny">Deny</button>
       </form>"#,
                 client = esc(&request.client),
                 scopes = esc(&describe(&request.scopes)),
@@ -64,7 +67,7 @@ pub(super) async fn page(
             let form = format!(
                 r#"<form method="get" action="/device" class="device-actions">
         <input class="input" name="code" value="{code}" placeholder="XXXX-XXXX" autocomplete="off" autofocus>
-        <button class="button">Continue</button>
+        <button class="sk-button sk-button--primary">Continue</button>
       </form>"#,
                 code = esc(&code),
             );
@@ -172,13 +175,14 @@ fn render(
     form: Option<&str>,
 ) -> Response {
     let body = format!(
-        r##"  <div class="page-shell">
-    <div class="hero device-card">
+        r##"  <main class="page-shell sk-main" id="main">
+    <div class="hero panel device-card">
       <h1 class="hero-title">{title}</h1>
       {lede}
       {form}
     </div>
-  </div>"##,
+  </main>
+  {footer}"##,
         title = esc(title),
         lede = if lede.is_empty() {
             String::new()
@@ -186,6 +190,7 @@ fn render(
             format!(r#"<p class="hero-lede">{}</p>"#, esc(lede))
         },
         form = form.unwrap_or_default(),
+        footer = site_footer(),
     );
     let page = page_document(Page {
         title,

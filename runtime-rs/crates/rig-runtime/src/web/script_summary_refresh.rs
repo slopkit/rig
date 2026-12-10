@@ -27,6 +27,9 @@ pub(super) const SUMMARY_REFRESH_SCRIPT: &str = r##"
             current.innerHTML = incoming.innerHTML;
           }
         }
+        // The server rendered the filter of the URL it was asked for; a click
+        // during the fetch may have changed it since.
+        if (typeof applySessionFilter === "function") applySessionFilter();
       } catch {} finally {
         refreshing = false;
       }

@@ -11,6 +11,9 @@ pub(super) const CHAT_SCRIPT: &str = r##"<script type="module" id="chat-script">
   const image = __IMAGE__;
   const status = __STATUS__;
   const valid = __VALID__;
+  // Follow the colour scheme as the page does, also when it changes.
+  const scheme = matchMedia("(prefers-color-scheme: dark)");
+  scheme.addEventListener("change", () => chat?.setAttribute("theme", scheme.matches ? "dark" : "light"));
   if (chat && !valid) chat.setAttribute("disabled", "");
   if (chat && valid) {
     // Same-origin page: the session data routes authenticate by cookie, so the

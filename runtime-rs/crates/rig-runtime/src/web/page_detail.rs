@@ -60,7 +60,7 @@ pub(super) fn render_detail_page(view: &SessionDetailView, token_state: &str) ->
         ""
     };
     let connect_button_inline = if valid {
-        r#"<button type="button" class="tab-btn connect-editor-open" data-open-connect-editor>Connect editor</button>"#
+        r#"<button type="button" class="btn connect-editor-open" data-open-connect-editor>Connect editor</button>"#
     } else {
         ""
     };
@@ -89,8 +89,8 @@ pub(super) fn render_detail_page(view: &SessionDetailView, token_state: &str) ->
       <div class="tabs" role="tablist">
         <button type="button" class="tab-btn" role="tab" data-tab="session" aria-selected="true">Session</button>
         <button type="button" class="tab-btn" role="tab" data-tab="process" aria-selected="false">Process</button>
-        {connect_button_inline}
       </div>
+      {connect_button_inline}
       {stop}
     </div>
   </header>
@@ -103,12 +103,16 @@ pub(super) fn render_detail_page(view: &SessionDetailView, token_state: &str) ->
     <slopkit-chat
       id="pane-session"
       class="log-pane active"
-      theme="dark"
       flush
       role="tabpanel"
       data-stream="session"
       {readonly}
     ></slopkit-chat>
+    <script>
+      // The chat takes "light" or "dark", not "auto": hand it the scheme the
+      // page follows before it upgrades, so it never paints the other one.
+      document.getElementById("pane-session")?.setAttribute("theme", matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+    </script>
     <pre id="pane-process" class="log-pane" role="tabpanel" data-stream="process"></pre>
   </div>
   {connect_editor_modal}"##,

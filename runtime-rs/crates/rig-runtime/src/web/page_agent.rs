@@ -4,7 +4,7 @@ use rig_core::core::html::{esc, NavItem};
 use rig_runtime_core::web::StartAgentOption;
 
 use super::connect_editor::connect_editor;
-use super::shell::{page_document, page_scripts, site_navbar, Page, DETAIL_CSS};
+use super::shell::{page_document, page_scripts, site_footer, site_navbar, Page, DETAIL_CSS};
 
 /// The agent card page: identity, what it declares, and the editor block.
 pub(super) fn render_agent_page(agent: &StartAgentOption, token_state: &str) -> String {
@@ -17,52 +17,68 @@ pub(super) fn render_agent_page(agent: &StartAgentOption, token_state: &str) -> 
             .iter()
             .map(|secret| {
                 format!(
-                    "<li><code>{}</code>{}</li>",
+                    "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
                     esc(&secret.name),
-                    if secret.required { " (required)" } else { "" }
+                    if secret.required {
+                        "<span class=\"req\">required</span>"
+                    } else {
+                        "optional"
+                    },
+                    esc(secret.description.as_deref().unwrap_or("")),
                 )
             })
             .collect();
         format!(
-            r#"<section class="agent-card-section"><h2>Secrets</h2><ul class="agent-card-list">{rows}</ul>
+            r#"<section class="agent-card-section"><h2>Secrets</h2>
+      <table class="fields"><thead><tr><th>Name</th><th>Need</th><th>Description</th></tr></thead><tbody>{rows}</tbody></table>
       <p class="agent-card-note">Declared by this agent's layers. The runtime resolves them from its own environment when a session starts.</p></section>"#
         )
     };
     let pull_note = if agent.pulled {
         String::new()
     } else {
-        "<p class=\"agent-card-note\">Not pulled yet. <code>rig pull</code> this image, or start it once, before connecting.</p>".to_string()
+        "<p class=\"callout\">Not pulled yet. <code>rig pull</code> this image, or start it once, before connecting.</p>".to_string()
+    };
+    let description = if agent.description.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p class=\"agent-card-desc\">{}</p>",
+            esc(&agent.description)
+        )
     };
     let body = format!(
-        r##"<main class="agent-card">
+        r##"<main class="agent-card sk-main" id="main">
+    <p class="agent-card-back"><a href="/">&larr; Back to sessions</a></p>
     <header class="agent-card-head">
       <img class="avatar avatar-lg" src="{avatar}" data-avatar-fallback="{fallback}" alt="" />
       <div>
         <h1>{name}</h1>
-        <span class="chip">{tag}</span>
+        <span class="tag">:{tag}</span>
       </div>
     </header>
-    <p class="agent-card-desc">{description}</p>
-    <p class="agent-card-note"><code>{image}</code></p>
+    {description}
+    <pre class="agent-card-image">{image}</pre>
     {pull_note}
     {connect}
     {secrets}
-    <p class="agent-card-note"><a href="/">Back to sessions</a></p>
-  </main>"##,
+  </main>
+  {footer}"##,
         avatar = esc(&agent.avatar_src),
         fallback = esc(&agent.avatar_src),
         name = esc(&agent.name),
         tag = esc(&agent.tag),
-        description = esc(&agent.description),
+        description = description,
         image = esc(&agent.image),
         pull_note = pull_note,
         connect = if valid {
             connect_editor_block(&agent.image)
         } else {
-            "<p class=\"agent-card-note\">Set an API token in Settings to mint a connect ticket.</p>"
+            "<p class=\"callout\">Set an API token in <button type=\"button\" class=\"link-btn\" data-open-settings>Settings</button> to mint a connect ticket.</p>"
                 .to_string()
         },
         secrets = secrets,
+        footer = site_footer(),
     );
     let title = format!("{} — SlopKit Rig", agent.name);
     page_document(Page {

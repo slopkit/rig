@@ -230,15 +230,21 @@ async fn summary(
     headers: HeaderMap,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let show_archived = params
+    // `?archived=1` is the old link to the archived list; it opens that filter.
+    let filter = if params
         .get("archived")
-        .is_some_and(|v| v.as_str() == "1" || v.as_str() == "true");
+        .is_some_and(|v| v.as_str() == "1" || v.as_str() == "true")
+    {
+        "archived"
+    } else {
+        page_summary::summary_filter(params.get("filter").map(String::as_str))
+    };
     let sessions: Vec<SessionRecord> = state
         .registry
         .list()
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| listed(s.status, show_archived))
+        .filter(|s| listed(s.status, true))
         .collect();
     let views: Vec<SessionSummaryView> = sessions.iter().map(summary_view).collect();
     // Awaited, not `block_on`: this handler already runs on a tokio worker, and
@@ -254,7 +260,7 @@ async fn summary(
         &views,
         token_state(&state, &headers),
         &agents,
-        show_archived,
+        filter,
     ))
     .into_response()
 }
@@ -776,6 +782,7 @@ fn detail_view(session: &SessionRecord) -> SessionDetailView {
 fn status_chip_class(status: &str) -> &'static str {
     match status {
         "creating" => "chip chip-creating",
+        "running" => "chip chip-running",
         "failed" => "chip chip-failed",
         "archived" | "stopped" | "recycled" => "chip chip-muted",
         _ => "chip",
@@ -936,7 +943,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             &[],
             "valid",
             &[start_agent_fixture("agency-operator", "latest", true)],
-            false,
+            "",
         );
         assert!(page.contains("name=\"env\""), "{page}");
         assert!(page.contains("for=\"start-env\""), "{page}");
@@ -964,7 +971,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
                 secret: false,
             },
         ];
-        let html = start_form("valid", &[agent]);
+        let html = start_form("valid", &[agent], false);
         let json = html
             .split("id=\"start-agent-options\">")
             .nth(1)
@@ -994,7 +1001,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         );
         let pages = [
             render_error_page("Not found", "no such session", "valid"),
-            render_summary_page(&[], "valid", &[], false),
+            render_summary_page(&[], "valid", &[], ""),
             render_detail_page(&session_detail_fixture(), "valid"),
             render_agent_page(&start_agent_fixture("deepwriter", "latest", true), "valid"),
         ];
@@ -1064,9 +1071,13 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         // The tokens, the reset and the navbar mark come from `rig_core`, so a
         // brand edit there repaints this page instead of drifting from it.
         assert!(page.contains(rig_core::core::html::CHROME_CSS));
-        assert!(page.contains(rig_core::core::html::MARK_RIG));
-        assert_eq!(page.matches(":root {").count(), 1, "one token block");
-        assert_eq!(page.matches("<linearGradient").count(), 1, "one mark");
+        assert!(page.contains(rig_core::core::html::BRAND_CHROME_CSS));
+        assert!(page.contains(&rig_core::core::html::slopkit_mark(28)));
+        assert_eq!(
+            page.matches("<header class=\"sk-header\">").count(),
+            1,
+            "one header"
+        );
         // The page's own rules follow the shared reset, and the detail page's
         // `html` override is the one that depends on that order.
         let reset = page
@@ -1171,11 +1182,11 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn session_page_compact_chrome_below_the_phone_breakpoint() {
         let block = media_block(DETAIL_CSS, "max-width: 640px");
         assert!(
-            block.contains(".session-nav { grid-template-columns: 1fr; padding: 0.3rem 0.6rem; }"),
+            block.contains(".session-nav { grid-template-columns: 1fr; padding: 0.45rem 0.9rem; }"),
             "{block}"
         );
         assert!(
-            block.contains(".session-nav-center { grid-column: 1; justify-content: flex-start; }"),
+            block.contains(".session-nav-center { justify-content: flex-start; }"),
             "{block}"
         );
         assert!(
@@ -1186,7 +1197,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
 
     #[test]
     fn phone_session_actions_ride_in_the_site_bar_menu() {
-        let block = media_block(DETAIL_CSS, "max-width: 768px");
+        let block = media_block(DETAIL_CSS, "max-width: 44rem");
         assert!(
             block.contains(".nav-session-actions { display: flex; flex-direction: column;"),
             "{block}"
@@ -1205,7 +1216,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             "<button type=\"button\" class=\"nav-link nav-tab\" role=\"tab\" data-tab=\"session\""
         ));
         assert!(
-            page.contains("navbar.removeAttribute(\"mobile-open\")"),
+            page.contains("moreMenu.open = false"),
             "a chosen session action closes the site bar menu"
         );
     }
@@ -1215,7 +1226,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let block = media_block(DETAIL_CSS, "max-width: 640px");
         assert!(
             block.contains(
-                ".tab-btn, .process-chip { min-height: 2rem; display: inline-flex; align-items: center; }"
+                ".tab-btn, .process-chip { min-height: 2.5rem; display: inline-flex; align-items: center; }"
             ),
             "{block}"
         );
@@ -1237,11 +1248,11 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn catalog_aside_gets_its_own_row_below_the_tablet_breakpoint() {
         let block = media_block(CSS, "max-width: 767px");
         assert!(
-            block.contains(".page-shell { padding: 1.1rem 0.9rem 3rem; }"),
+            block.contains(".page-shell { padding-top: 2rem; }"),
             "{block}"
         );
         assert!(
-            block.contains(".catalog-aside { grid-column: 1 / -1; align-items: flex-start; }"),
+            block.contains(".catalog-aside { grid-column: 2; flex-direction: row; align-items: center; justify-content: space-between; }"),
             "{block}"
         );
         assert!(
@@ -1250,7 +1261,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         );
         assert!(
             CSS.contains(
-                "@media (min-width: 768px) { .catalog-row { grid-template-columns: auto 1fr auto; align-items: center; } }"
+                "@media (min-width: 768px) { .catalog-row { grid-template-columns: 4.5rem minmax(0, 1fr) auto; } }"
             ),
             "desktop keeps the three-column row"
         );
@@ -1260,7 +1271,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn catalog_and_start_controls_meet_touch_height() {
         let block = media_block(CSS, "max-width: 767px");
         assert!(
-            block.contains(".logs-btn, .stop-btn, .start-btn { min-height: 2rem;"),
+            block.contains(".logs-btn, .stop-btn, .start-btn { min-height: 2.75rem; }"),
             "{block}"
         );
     }
@@ -1269,7 +1280,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn served_session_page_has_the_compact_chrome_hooks() {
         let page = render_detail_page(&session_detail_fixture(), "valid");
         for needle in [
-            "<body class=\"session-page\">",
+            "<body class=\"sk-page session-page\">",
             "<header class=\"session-nav\">",
             "<div class=\"session-nav-center\">",
             "<img class=\"avatar avatar-sm\" src=\"/avatars/deepwriter.svg\" data-avatar-fallback=\"/avatars/deepwriter.svg\"",
@@ -1302,8 +1313,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let page = render_detail_page(&session_detail_fixture(), "valid");
         assert!(page.contains("data-avatar-fallback=\"/avatars/deepwriter.svg\""));
         assert!(page.contains("const swapAvatar"));
-        let summary =
-            render_summary_page(&[summary_fixture("echo-one", "idle")], "valid", &[], false);
+        let summary = render_summary_page(&[summary_fixture("echo-one", "idle")], "valid", &[], "");
         assert!(summary.contains("data-avatar-fallback=\"/avatars/echo.svg\""));
     }
 
@@ -1353,7 +1363,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             start_agent_fixture("deepwriter", "latest", true),
             start_agent_fixture("operator", "latest", false),
         ];
-        let page = render_summary_page(&[], "valid", &agents, false);
+        let page = render_summary_page(&[], "valid", &agents, "");
         let options = embedded_options(&page);
         assert_eq!(options.len(), 2);
         assert_eq!(options[0]["label"], "deepwriter");
@@ -1378,7 +1388,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             start_agent_fixture("deepwriter", "latest", true),
             start_agent_fixture("operator", "latest", false),
         ];
-        let page = render_summary_page(&[], "valid", &agents, false);
+        let page = render_summary_page(&[], "valid", &agents, "");
         // The marker reaches the user on two surfaces, both in this form:
         // the option hint the combobox renders as list text, and the face note
         // for the selected row. Neither reaches into the combobox's shadow root.
@@ -1440,7 +1450,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
 
     #[test]
     fn the_summary_page_does_not_reload_itself() {
-        let page = render_summary_page(&[], "valid", &[], false);
+        let page = render_summary_page(&[], "valid", &[], "");
         assert!(
             !page.contains("http-equiv=\"refresh\""),
             "a full reload wipes the start form"
@@ -1483,7 +1493,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             &[],
             "valid",
             &[start_agent_fixture("echo", "latest", true)],
-            false,
+            "",
         );
         assert!(page.contains("id=\"start-agent-error\""));
         assert!(page.contains("Pick an agent before starting."));
@@ -1497,10 +1507,10 @@ GITLAB_HOST=gitlab.techtailors.net\n",
 
     #[test]
     fn the_start_form_points_to_settings_without_a_token() {
-        let missing = start_form("missing", &[]);
+        let missing = start_form("missing", &[], false);
         assert!(missing.contains("Set an API token in"));
         assert!(missing.contains("data-open-settings"));
-        let valid = start_form("valid", &[]);
+        let valid = start_form("valid", &[], false);
         assert!(!valid.contains("Set an API token in"));
     }
 
@@ -1510,7 +1520,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             &[],
             "valid",
             &[start_agent_fixture("echo", "latest", true)],
-            false,
+            "",
         );
         assert!(page.contains("label=\"Agent\""));
         assert!(!page.contains("for=\"start-agent-combo\""));
@@ -1540,7 +1550,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn failed_sessions_are_listed_and_carry_their_error() {
         let mut view = summary_fixture("echo-broken", "failed");
         view.error = Some("could not pull operator:latest: GET 404".to_string());
-        let page = render_summary_page(&[view], "valid", &[], false);
+        let page = render_summary_page(&[view], "valid", &[], "");
         assert!(page.contains("echo-broken"));
         assert!(page.contains("could not pull operator:latest"));
     }
@@ -1558,7 +1568,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn a_creating_session_can_be_stopped() {
         let mut view = summary_fixture("echo-stuck", "creating");
         view.progress = Some("pulling image".to_string());
-        let page = render_summary_page(&[view], "valid", &[], false);
+        let page = render_summary_page(&[view], "valid", &[], "");
         assert!(page.contains("action=\"/sessions/echo-stuck/stop\""));
         assert!(page.contains("Stop this session?"));
     }
@@ -1650,7 +1660,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
 
     #[test]
     fn the_summary_stats_sit_beside_the_title_on_a_wide_page() {
-        let page = render_summary_page(&[], "valid", &[], false);
+        let page = render_summary_page(&[], "valid", &[], "");
         assert!(
             page.contains("<div class=\"hero-row\">"),
             "the hero and the stats share one row container"
@@ -1659,15 +1669,64 @@ GITLAB_HOST=gitlab.techtailors.net\n",
         let stats = page.find("id=\"stats-row\"").expect("stats");
         assert!(hero < stats, "the stats follow the title in source order");
         assert!(
-            page.contains(".hero-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 2rem; }"),
+            page.contains(".hero-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 3rem; }"),
             "a wide page puts the stats on the right"
         );
     }
 
     #[test]
+    fn the_stats_filter_the_list_and_count_archived_sessions() {
+        let views = vec![
+            summary_fixture("echo-idle", "idle"),
+            summary_fixture("echo-old", "archived"),
+        ];
+        let page = render_summary_page(&views, "valid", &[], "");
+        assert!(
+            page.contains(r#"data-filter="" data-count="2" aria-pressed="true""#),
+            "All is the default"
+        );
+        assert!(page.contains(r#"data-filter="archived" data-count="1" aria-pressed="false""#));
+        assert!(
+            page.contains(r#"data-filter="failed" data-count="0" aria-pressed="false" disabled"#)
+        );
+        assert!(page.contains(r#"<div id="session-list" data-filter="">"#));
+        assert!(page.contains(r#"data-status="archived""#));
+        assert!(!page.contains("Show archived"));
+        assert!(!page.contains("Show all</button>"));
+        assert!(page.contains("applySessionFilter"));
+
+        let archived = render_summary_page(&views, "valid", &[], "archived");
+        assert!(archived.contains(r#"data-filter="archived" data-count="1" aria-pressed="true""#));
+        assert!(archived.contains(r#"data-filter="" data-count="2" aria-pressed="false""#));
+        assert_eq!(page_summary::summary_filter(Some("bogus")), "");
+    }
+
+    #[test]
+    fn new_session_opens_the_start_form_beside_the_list_heading() {
+        let empty = render_summary_page(&[], "valid", &[], "");
+        assert!(empty.contains(
+            r#"<section class="start-panel" id="start-panel" aria-label="Start a session">"#
+        ));
+        assert!(empty.contains(r#"aria-controls="start-panel" aria-expanded="true""#));
+        let busy = render_summary_page(&[summary_fixture("echo-idle", "idle")], "valid", &[], "");
+        assert!(busy.contains(r#"aria-label="Start a session" hidden>"#));
+        assert!(busy.contains(r#"aria-controls="start-panel" aria-expanded="false""#));
+        let heading = busy
+            .find(r#"<h2 class="list-title">Sessions</h2>"#)
+            .expect("heading");
+        let button = busy.find(r#"id="new-session""#).expect("button");
+        let panel = busy.find(r#"id="start-panel""#).expect("panel");
+        let list = busy.find(r#"id="session-list""#).expect("list");
+        assert!(heading < button && button < panel && panel < list);
+        let archived_only =
+            render_summary_page(&[summary_fixture("echo-old", "archived")], "valid", &[], "");
+        assert!(archived_only.contains(r#"aria-label="Start a session">"#));
+    }
+
+    #[test]
     fn the_session_name_links_to_the_session_page() {
         let view = summary_fixture("echo-one", "idle");
-        let page = render_summary_page(&[view], "valid", &[], false);
+        let page = render_summary_page(&[view], "valid", &[], "");
         assert!(page.contains("<a class=\"row-link\" href=\"/sessions/echo-one\">echo-one</a>"));
         assert!(page.contains(">Open</a>"));
     }
@@ -1718,10 +1777,18 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     }
 
     #[test]
-    fn the_chat_matches_the_dark_page() {
+    fn the_chat_follows_the_pages_colour_scheme() {
         let page = render_detail_page(&session_detail_fixture(), "valid");
         assert!(page.contains("<slopkit-chat"));
-        assert!(chat_tag(&page).contains("theme=\"dark\""));
+        // No fixed theme on the tag: a script sets it from the scheme before the
+        // element upgrades, and the chat script follows later changes.
+        assert!(!chat_tag(&page).contains("theme="));
+        let tag = page.find("id=\"pane-session\"").expect("chat");
+        let set = page
+            .find("getElementById(\"pane-session\")?.setAttribute(\"theme\"")
+            .expect("scheme script");
+        assert!(set > tag, "the scheme script follows the chat tag");
+        assert!(page.contains("scheme.addEventListener(\"change\""));
     }
 
     #[test]
@@ -1756,7 +1823,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
             summary_fixture("echo-idle", "idle"),
             summary_fixture("echo-creating", "creating"),
         ];
-        let page = render_summary_page(&views, "valid", &[], false);
+        let page = render_summary_page(&views, "valid", &[], "");
         let creating = page.find("echo-creating").expect("creating row");
         let idle = page.find("echo-idle").expect("idle row");
         let failed = page.find("echo-failed").expect("failed row");
@@ -1768,7 +1835,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     fn a_missing_token_hides_stop() {
         let view = summary_fixture("echo-idle", "idle");
         assert!(view.can_stop);
-        let page = render_summary_page(&[view], "missing", &[], false);
+        let page = render_summary_page(&[view], "missing", &[], "");
         assert!(!page.contains("class=\"stop-form\""));
     }
 

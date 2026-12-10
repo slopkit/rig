@@ -61,10 +61,39 @@ pub(super) const START_AGENT_SCRIPT: &str = r##"
         return { name: leaf, tag: "" };
       }
     }
+    // The command line under the form says what the same start looks like from
+    // a terminal, so the page teaches the CLI it stands in for.
+    const cmdAgent = document.getElementById("start-cmd-agent");
+    const cmdPrompt = document.getElementById("start-cmd-prompt");
+    const promptField = document.getElementById("start-prompt");
+    const shellQuote = (value) => "'" + value.replace(/'/g, "'\\''") + "'";
+    function paintCmd() {
+      if (cmdAgent) {
+        const image = agentField?.value || "";
+        const hit = agentOptions.find((a) => a.image === image);
+        const ref = hit ? (hit.tag ? hit.name + ":" + hit.tag : hit.name) : image;
+        cmdAgent.textContent = ref ? shellQuote(ref).replace(/^'([\w.:\/@-]+)'$/, "$1") : "<agent>";
+      }
+      if (cmdPrompt) {
+        const text = (promptField?.value || "").trim().replace(/\s+/g, " ");
+        cmdPrompt.replaceChildren();
+        if (text) {
+          const flag = document.createElement("span");
+          flag.className = "flag";
+          flag.textContent = "--prompt";
+          const str = document.createElement("span");
+          str.className = "str";
+          str.textContent = shellQuote(text.length > 140 ? text.slice(0, 140) + "…" : text);
+          cmdPrompt.append(" ", flag, " ", str);
+        }
+      }
+    }
+    promptField?.addEventListener("input", paintCmd);
     function paintAgent(image) {
       if (!agentField) return;
       agentField.value = image || "";
       paintEnv(image);
+      paintCmd();
       if (image) showAgentError("");
       if (!image) { agentFace?.classList.add("is-empty"); return; }
       const hit = agentOptions.find((a) => a.image === image);

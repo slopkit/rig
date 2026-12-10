@@ -152,6 +152,7 @@ pub(super) const PROCESS_SCRIPT: &str = r##"
         statusChip.className =
           "chip" +
           (status === "creating" ? " chip-creating" : "") +
+          (status === "running" ? " chip-running" : "") +
           (status === "failed" ? " chip-failed" : "") +
           (status === "archived" || status === "stopped" || status === "recycled" ? " chip-muted" : "");
         // The chat derives "running" from its local turn. If the ACP prompt
