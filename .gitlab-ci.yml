@@ -134,10 +134,12 @@ variables:
         # while it uploads, so the default 30 s attempt timeout aborts uploads
         # the server would have finished — and one such abort spends the whole
         # default write-stall budget, so every later blob in the job skips the
-        # remote. Give an attempt 120 s and keep the "a cache that is down costs
-        # about one timeout" bound by raising the budget with it.
+        # remote. Give an attempt 120 s. The budget is five attempts, not one:
+        # with budget == timeout a single 503 or stalled upload (the cache's
+        # database pool is sometimes busy) disabled publishing for the whole
+        # job, so nothing the job compiled reached the next one.
         export MBX_HTTP_TIMEOUT=120
-        export MBX_HTTP_WRITE_STALL_BUDGET=120
+        export MBX_HTTP_WRITE_STALL_BUDGET=600
         echo "mbx: remote cache $MBX_REMOTE_URL ($MBX_REMOTE_MODE)"
       else
         echo "mbx: no cache token in this pipeline; local cache only"
