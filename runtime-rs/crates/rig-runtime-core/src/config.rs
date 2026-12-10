@@ -18,6 +18,11 @@ pub struct RuntimeConfig {
     pub gc_max_concurrency: usize,
     pub gc_grace_ms: u64,
     pub recycle_retention_ms: u64,
+    /// How long a deleted session's transcript stays readable at
+    /// `GET /v1/transcripts/{id}`. `0` deletes it with the session.
+    pub transcript_retention_ms: u64,
+    /// Secrets that may read `GET /v1/transcripts/{id}` and nothing else.
+    pub transcript_tokens: Vec<String>,
 }
 
 fn env_u64(names: &[&str], default: u64) -> Result<u64, String> {
@@ -27,6 +32,20 @@ fn env_u64(names: &[&str], default: u64) -> Result<u64, String> {
             .map_err(|e| format!("invalid {}: {e}", names[0])),
         None => Ok(default),
     }
+}
+
+/// Shortest secret `RIG_TRANSCRIPT_TOKENS` accepts.
+pub const MIN_TRANSCRIPT_TOKEN_LEN: usize = 32;
+
+/// `RIG_TRANSCRIPT_TOKENS`: comma-separated, surrounding blanks and empty
+/// entries dropped.
+pub fn parse_transcript_tokens(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 impl RuntimeConfig {
@@ -78,6 +97,10 @@ impl RuntimeConfig {
                 &["RIG_RECYCLE_RETENTION_MS", "KIT_RECYCLE_RETENTION_MS"],
                 0,
             )?,
+            transcript_retention_ms: env_u64(&["RIG_TRANSCRIPT_RETENTION_MS"], 0)?,
+            transcript_tokens: parse_transcript_tokens(
+                env_first(&["RIG_TRANSCRIPT_TOKENS"]).as_deref(),
+            ),
         })
     }
 
@@ -96,6 +119,8 @@ impl RuntimeConfig {
             gc_max_concurrency: 1,
             gc_grace_ms: 3600000,
             recycle_retention_ms: 0,
+            transcript_retention_ms: 0,
+            transcript_tokens: Vec::new(),
         }
     }
 
@@ -110,6 +135,21 @@ impl RuntimeConfig {
                 "TLS requires RIG_TLS_CERT and RIG_TLS_KEY (or set RIG_RUNTIME_PLAIN=1)"
                     .to_string(),
             );
+        }
+        for (i, token) in self.transcript_tokens.iter().enumerate() {
+            // Name the entry, never the secret.
+            if token.len() < MIN_TRANSCRIPT_TOKEN_LEN {
+                return Err(format!(
+                    "RIG_TRANSCRIPT_TOKENS entry {} is shorter than {MIN_TRANSCRIPT_TOKEN_LEN} characters",
+                    i + 1
+                ));
+            }
+            if *token == self.token {
+                return Err(format!(
+                    "RIG_TRANSCRIPT_TOKENS entry {} is the runtime token; use a separate secret",
+                    i + 1
+                ));
+            }
         }
         Ok(())
     }
@@ -143,5 +183,42 @@ mod tests {
         assert_eq!(cfg.gc_max_concurrency, 1);
         assert_eq!(cfg.gc_grace_ms, 3600000);
         assert_eq!(cfg.recycle_retention_ms, 0);
+    }
+
+    #[test]
+    fn transcript_retention_is_off_by_default() {
+        let cfg = RuntimeConfig::defaults_for_test();
+        assert_eq!(cfg.transcript_retention_ms, 0);
+        assert!(cfg.transcript_tokens.is_empty());
+    }
+
+    #[test]
+    fn transcript_tokens_split_on_commas_and_drop_blanks() {
+        assert!(parse_transcript_tokens(None).is_empty());
+        assert!(parse_transcript_tokens(Some(" , ")).is_empty());
+        assert_eq!(parse_transcript_tokens(Some(" a ,,b,")), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_transcript_token_is_long_and_not_the_runtime_token() {
+        let mut cfg = RuntimeConfig::defaults_for_test();
+        cfg.transcript_tokens = vec!["tiny".into()];
+        let err = cfg.validate().unwrap_err();
+        assert_eq!(
+            err,
+            "RIG_TRANSCRIPT_TOKENS entry 1 is shorter than 32 characters"
+        );
+        assert!(!err.contains("tiny"), "an error never names the secret");
+
+        let runtime = "r".repeat(32);
+        cfg.token = runtime.clone();
+        cfg.transcript_tokens = vec!["x".repeat(40), runtime];
+        assert_eq!(
+            cfg.validate().unwrap_err(),
+            "RIG_TRANSCRIPT_TOKENS entry 2 is the runtime token; use a separate secret"
+        );
+
+        cfg.token = "t".into();
+        assert!(cfg.validate().is_ok());
     }
 }
