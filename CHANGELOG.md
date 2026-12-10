@@ -28,6 +28,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Added `GET /v1/tokens` and `DELETE /v1/tokens/{id}`, and `rig runner rm` revokes the removed runner's token.
 - Added `--runtime local` for every runtime command, the same runner as `@local`, and `./file.rig@runner` addresses.
 - Added `--pull missing|always|never` to `rig run` and `rig session create` (`pull` on `POST /v1/sessions`). Without it a digest pin resolves from the local inventory and a tag falls back to it when the registry is unreachable, so a pulled image runs offline. Sessions record the `imageDigest` they were created from.
+- Added `GET /v1/transcripts/{id}`: a session's stored transcript with each update's time (`sessionId`, `name`, `agent`, `status`, `createdAt`, `deletedAt`, `updates: [{at, update}]`), for a live session or one deleted within the retention window, and `404` after it. It answers to the runtime token or a `RIG_TRANSCRIPT_TOKENS` secret (at least 32 characters, as a bearer only); such a secret opens no other route.
+- Added `RIG_TRANSCRIPT_RETENTION_MS` (default `0`): how long `DELETE /v1/sessions/{id}` keeps a session's transcript readable at that route. The session itself is gone from every listing and lookup at once and its name is free again; a GC pass purges the transcript when the window ends. Kept transcripts hold the session's code and discussion for the whole window; see "Transcript retention" in the README.
 
 ### Changed
 
@@ -50,6 +52,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Changed a version mismatch during `rig runtime` startup to leave a runtime alone while sessions are running instead of recycling it mid-turn, and to say to use `rig runtime restart`.
 - Changed `rig publish`'s cache sync to upload only the closure it just built instead of the whole local cache, and to PUT a `narinfo` or `nix-cache-info` only when the remote copy is missing or its size differs, so a publish no longer re-uploads thousands of narinfos that already exist.
 - Changed the CI `mbx` settings to allow a 120 s request attempt and a 120 s upload stall budget, so a 62 MB compiler-cache blob uploaded while the runner is compiling is not aborted at 30 s and the rest of the job's uploads skipped as if the cache were down.
+- Changed `DELETE /v1/sessions/{id}`, when `RIG_TRANSCRIPT_RETENTION_MS` is above `0`, to keep the transcript and a hidden record of the session (its id, name, agent and times) until the window ends, and changed `POST /v1/gc` to report `transcripts` when it purged some. Expiry of a recycled session keeps its transcript the same way. With the default `0` both behave as before.
+- Changed the slopkit runtime's deployment to keep deleted sessions' transcripts for 30 days, readable with the `RIG_TRANSCRIPT_TOKENS` group variable.
 
 ### Removed
 

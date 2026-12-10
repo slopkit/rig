@@ -198,6 +198,32 @@ compiled from `mbx-cache.techtailors.net`; without it the store stays local unde
 `~/.cache/mbx`. Outside devenv, `bash scripts/install-mbx.sh` installs the same
 release into `~/.local/bin`.
 
+### Transcript retention
+
+`DELETE /v1/sessions/{id}` stops a session and removes it, and by default its transcript goes with it. When `RIG_TRANSCRIPT_RETENTION_MS` is above `0`, the runtime keeps the session's ACP updates for that long after the delete. The session disappears from every listing and lookup, and its name is free for a new session. `GET /v1/transcripts/{id}` still serves its transcript until the first GC pass after the window purges the session, with its updates and process logs. The sealed environment and work spec are dropped at the delete either way. Expiry of a recycled session (`RIG_RECYCLE_RETENTION_MS`) keeps its transcript the same way. With the default `0`, a GC pass also purges any tombstone left from an earlier retention setting.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `RIG_TRANSCRIPT_RETENTION_MS` | `0` | How long a deleted session's transcript stays readable. `0` deletes it with the session. |
+| `RIG_TRANSCRIPT_TOKENS` | empty | Comma-separated secrets that may call `GET /v1/transcripts/{id}` and nothing else. Each must be at least 32 characters and differ from `RIG_RUNTIME_TOKEN`. The runtime token works there too. |
+
+```
+GET /v1/transcripts/{id}      Authorization: Bearer <transcript token or runtime token>
+200 {"sessionId", "name", "agent", "status", "createdAt",
+     "deletedAt": null | "<YYYY-MM-DDTHH:MM:SS.mmmZ>",
+     "updates": [{"at": "<YYYY-MM-DDTHH:MM:SS.mmmZ>", "update": { …ACP update… }}]}
+401 any other credential
+404 the runtime never had the session, or its window has passed
+```
+
+A transcript token is accepted only as an `Authorization: Bearer` header on this route. The cookie and the query string are refused, and every other route answers a transcript token with `401`. `POST /v1/gc` reports `transcripts` (the number of purged sessions) only when it is non-zero.
+
+Updates come in the order the runtime stored them. A deleted session's `status` is `stopped`. The route reads the store only: it never resumes, wakes or loads a session. `mem evaluate` reads it to grade memory reads after agency has wiped the session. mem caps a response body at 64 MiB, so a very long transcript may be unreadable by mem.
+
+**Privacy.** A kept transcript holds everything the session saw and said: prompts, code, tool output, review discussion, and any secret a tool printed. With retention on, all of that stays on the runtime's disk for the whole window after the session is deleted. A transcript token reads every session's transcript, live or deleted, for every agent on the runtime. Keep the window as short as the reader needs. Give each reader its own token, so that one can be revoked by removing it from `RIG_TRANSCRIPT_TOKENS` and restarting the runtime. Guard a transcript token the way you guard the runtime token.
+
+A runtime older than this ignores the `deleted_at` column. If you roll back to one, sessions deleted under retention reappear as `stopped` and unnamed until they are deleted again.
+
 ## Direnv
 
 [`.envrc`](./.envrc) loads the **project** devenv when you `cd` into the repo
