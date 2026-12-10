@@ -516,13 +516,17 @@ async fn require_bearer(
 /// `GET /v1/transcripts/{id}`: the administrative token, or one of
 /// `RIG_TRANSCRIPT_TOKENS` compared in constant time. Session tokens, tickets
 /// and runner logins are refused here, whatever their scopes.
+///
+/// The administrative token arrives as it does everywhere. A reader token is a
+/// machine credential and counts only as `Authorization: Bearer`: one pasted
+/// into the web settings (the token cookie) or a URL opens nothing.
 async fn require_transcript_read(
     State(state): State<AppState>,
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
     let admin = authorized_admin(&state, request.headers());
-    let reader = presented_credential(request.headers()).is_some_and(|presented| {
+    let reader = bearer_credential(request.headers()).is_some_and(|presented| {
         rig_runtime_core::transcripts::token_matches(&state.transcript_tokens, &presented)
     });
     if admin || reader {
@@ -535,16 +539,21 @@ async fn require_transcript_read(
 /// The secret presented on this request: `Authorization: Bearer` or the token
 /// cookie. Resolving it is [`authenticate`]'s job, not this function's.
 pub(crate) fn presented_credential(headers: &HeaderMap) -> Option<String> {
-    if let Some(value) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(bearer) = value.strip_prefix("Bearer ") {
-            return Some(bearer.trim().to_string());
-        }
+    if let Some(bearer) = bearer_credential(headers) {
+        return Some(bearer);
     }
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
     rig_runtime_core::web::read_cookie(Some(cookie), rig_runtime_core::web::TOKEN_COOKIE)
+}
+
+/// The `Authorization: Bearer` secret alone, without the cookie fallback.
+fn bearer_credential(headers: &HeaderMap) -> Option<String> {
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    value
+        .strip_prefix("Bearer ")
+        .map(|bearer| bearer.trim().to_string())
 }
 
 /// The query-string keys a credential may arrive on. A WebSocket upgrade and a
@@ -1944,6 +1953,155 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let (status, _) = call(state, get(&uri, Some("global-token"))).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A GET carrying `token` in the web UI's token cookie, as a browser would.
+    fn get_with_cookie(uri: &str, token: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header(
+                header::COOKIE,
+                format!("{}={token}", rig_runtime_core::web::TOKEN_COOKIE),
+            )
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn a_reader_token_counts_only_as_a_bearer_on_the_transcript_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session_as(&state, MEM_AGENT, Some("bearer-only"));
+        let uri = format!("/v1/transcripts/{id}");
+
+        let (status, _) = call(state.clone(), get_with_cookie(&uri, READER_TOKEN)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "the token cookie");
+        for key in CREDENTIAL_QUERY_KEYS {
+            let (status, _) = call(
+                state.clone(),
+                get(&format!("{uri}?{key}={READER_TOKEN}"), None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "?{key}=");
+        }
+
+        // The administrative token keeps every path it had: the cookie too.
+        let (status, _) = call(state.clone(), get_with_cookie(&uri, "global-token")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(state, get(&uri, Some(READER_TOKEN))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The status a real HTTP/1.1 server answers a WebSocket handshake on `uri`
+    /// with. `oneshot` cannot test these routes: without hyper's upgrade hook
+    /// the extractor refuses (426) before the handler's own auth runs.
+    async fn ws_handshake_status(state: AppState, uri: &str, bearer: Option<&str>) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let auth = bearer
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "GET {uri} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{auth}\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut line = Vec::new();
+        let read = async {
+            let mut byte = [0u8; 1];
+            while !line.ends_with(b"\r\n") {
+                stream.read_exact(&mut byte).await.expect("read");
+                line.push(byte[0]);
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("a status line");
+        server.abort();
+        let line = String::from_utf8_lossy(&line).into_owned();
+        line.split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("no status in {line:?}"))
+    }
+
+    #[tokio::test]
+    async fn a_reader_token_opens_no_surface_that_checks_its_own_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session_as(&state, MEM_AGENT, Some("self-checked"));
+        let upgrade = |uri: &str, bearer: Option<&str>| {
+            let mut request = get(uri, bearer);
+            let headers = request.headers_mut();
+            headers.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+            headers.insert(header::UPGRADE, "websocket".parse().unwrap());
+            headers.insert(header::SEC_WEBSOCKET_VERSION, "13".parse().unwrap());
+            headers.insert(
+                header::SEC_WEBSOCKET_KEY,
+                "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+            );
+            request
+        };
+
+        // WebSocket routes, over a real loopback connection. The admin token is
+        // the control: the same handshake reaches the upgrade.
+        let logs = format!("/v1/sessions/{id}/logs/ws");
+        assert_eq!(
+            ws_handshake_status(
+                state.clone(),
+                &format!("{logs}?access_token={READER_TOKEN}"),
+                None
+            )
+            .await,
+            401
+        );
+        assert_eq!(
+            ws_handshake_status(state.clone(), &logs, Some(READER_TOKEN)).await,
+            401
+        );
+        assert_eq!(
+            ws_handshake_status(state.clone(), &logs, Some("global-token")).await,
+            101
+        );
+
+        // `/v1/acp` (`acp_auth`): its HTTP path, its query token, its subprotocol.
+        let mut subprotocol = upgrade("/v1/acp", None);
+        subprotocol.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            format!("rig.acp.token.{READER_TOKEN}").parse().unwrap(),
+        );
+        let refused = vec![
+            post(
+                "/v1/acp",
+                Some(READER_TOKEN),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#,
+            ),
+            upgrade(&format!("/v1/acp?access_token={READER_TOKEN}"), None),
+            upgrade("/v1/acp", Some(READER_TOKEN)),
+            subprotocol,
+            // `store_push` checks in the handler.
+            post("/v1/store/missing", Some(READER_TOKEN), r#"{"paths":[]}"#),
+            // A web page that refuses outright without an administrative cookie.
+            get_with_cookie("/device", READER_TOKEN),
+        ];
+        for request in refused {
+            let label = format!("{} {}", request.method(), request.uri());
+            let (status, _) = call(state.clone(), request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
+        }
+
+        // A web page that renders for anyone shows the cookie as not signed in.
+        let (status, page) = call_raw(state.clone(), get_with_cookie("/", READER_TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Token is invalid."), "{page}");
+        let (_, admin_page) = call_raw(state, get_with_cookie("/", "global-token")).await;
+        assert!(admin_page.contains("Token saved."));
     }
 
     #[tokio::test]

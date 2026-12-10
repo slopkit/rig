@@ -79,6 +79,26 @@ fn add_missing_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// One session's stored updates, `(at, update)` in append order, on a
+/// connection the caller already holds. An undecodable row reads as `null`.
+fn stored_updates(
+    conn: &Connection,
+    session_id: &str,
+) -> rusqlite::Result<Vec<(String, serde_json::Value)>> {
+    let mut stmt = conn.prepare(
+        "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
+    )?;
+    let rows = stmt.query_map(params![session_id], |row| {
+        let at: String = row.get(0)?;
+        let json: String = row.get(1)?;
+        Ok((
+            at,
+            serde_json::from_str(&json).unwrap_or(serde_json::Value::Null),
+        ))
+    })?;
+    rows.collect()
+}
+
 #[derive(Clone)]
 pub struct SessionStore {
     conn: Arc<Mutex<Connection>>,
@@ -345,24 +365,15 @@ impl SessionStore {
         let Some(mut session) = session else {
             return Ok(None);
         };
-        let mut stmt = conn
-            .prepare(
-                "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
-            )
-            .map_err(err)?;
-        session.updates = stmt
-            .query_map(params![id], |row| {
-                let json: String = row.get(1)?;
-                Ok(TranscriptUpdate {
-                    at: row.get(0)?,
-                    update: crate::acp::normalize_tool_update(
-                        serde_json::from_str(&json).unwrap_or(serde_json::Value::Null),
-                    ),
-                })
-            })
+        // Same guard as the session row: a purge cannot land in between.
+        session.updates = stored_updates(&conn, id)
             .map_err(err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(err)?;
+            .into_iter()
+            .map(|(at, update)| TranscriptUpdate {
+                at,
+                update: crate::acp::normalize_tool_update(update),
+            })
+            .collect();
         Ok(Some(session))
     }
 
@@ -437,21 +448,7 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<Vec<(String, serde_json::Value)>, RigError> {
-        let conn = self.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT at, update_json FROM session_updates WHERE session_id = ?1 ORDER BY rowid",
-            )
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
-        let rows = stmt
-            .query_map(params![session_id], |row| {
-                let at: String = row.get(0)?;
-                let json: String = row.get(1)?;
-                let update = serde_json::from_str(&json).unwrap_or(serde_json::Value::Null);
-                Ok((at, update))
-            })
-            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))?;
-        rows.collect::<Result<Vec<_>, _>>()
+        stored_updates(&self.lock(), session_id)
             .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
     }
 
