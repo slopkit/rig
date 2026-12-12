@@ -95,6 +95,13 @@ them.
 - Native links are not cached for these builds: `mbx` caches links only for the
   host, and both musl scripts pass an explicit `--target`.
 
+Byte identity is not checked by any job. A `runtime-reproducible` job built the
+runtime a second time in a different target dir and compared the bytes; it was
+dropped in the change that added the cache. The deploy gate already keys the
+image on those bytes, so a break reaches it as a changed tag that rolls the
+runtime out instead of as a red job: the two rules above, not a comparison, are
+what keep the shipped bytes stable.
+
 The darwin cross build (`cargo zigbuild`) is not wrapped: `mbx` wraps `build`,
 `check`, `test`, `clippy` and `run`, not third-party Cargo subcommands.
 
