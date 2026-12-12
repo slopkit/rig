@@ -5,7 +5,7 @@
 //! reflinked from the dest store, and the home is made writable.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -62,6 +62,10 @@ pub struct SessionFs {
     /// `/nix/store/…/bin` holding the runtime-provided `nix`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nix_bin: Option<String>,
+    /// Host path of the materialized home the session started from: the base
+    /// an overlay export diffs `$HOME` against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialize_path: Option<String>,
 }
 
 /// Older `meta.json` files carry no guest path; the default layout is still the
@@ -155,6 +159,49 @@ pub fn apply_home_copies(home_dir: &Path, root_store_path: &str) -> Result<(), R
         }
     }
     Ok(())
+}
+
+/// Lay a forked session's home files over the fresh home, then remove what
+/// the source session had deleted. Paths are home-relative; one that climbs
+/// out is refused.
+fn apply_home_seed(home: &Path, seed: &crate::session::HomeSeed) -> Result<(), RigError> {
+    let seed_dir = Path::new(&seed.dir);
+    if seed_dir.is_dir() {
+        let output = Command::new("cp")
+            .args(["-a", "--reflink=auto", "--"])
+            .arg(seed_dir.join("."))
+            .arg(home)
+            .output()
+            .map_err(|e| RigError::new(format!("cannot run cp: {e}")))?;
+        if !output.status.success() {
+            return Err(RigError::new(format!(
+                "cannot restore the home: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+    }
+    for rel in &seed.deleted {
+        let safe = !rel.is_empty()
+            && Path::new(rel)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !safe {
+            return Err(RigError::new(format!(
+                "overlay: invalid deleted path {rel}"
+            )));
+        }
+        let path = home.join(rel);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(_) => {}
+        }
+    }
+    make_writable(home).map_err(|e| RigError::new(format!("cannot make home writable: {e}")))
 }
 
 fn make_writable(path: &Path) -> std::io::Result<()> {
@@ -323,7 +370,7 @@ fn prepare_workdir(
     data_dir: &Path,
     clone_token: Option<&str>,
     gitlab_host: Option<&str>,
-) -> Result<String, RigError> {
+) -> Result<(String, Option<PendingClone>), RigError> {
     match workdir {
         WorkdirSpec::Host { path } => {
             if !Path::new(path).exists() {
@@ -331,7 +378,7 @@ fn prepare_workdir(
                     "host workdir does not exist: {path}"
                 )));
             }
-            Ok(path.clone())
+            Ok((path.clone(), None))
         }
         WorkdirSpec::Persistent { name } => {
             validate_workdir_name(name)?;
@@ -339,7 +386,7 @@ fn prepare_workdir(
             std::fs::create_dir_all(&workdir_host).map_err(|e| {
                 RigError::new(format!("cannot create {}: {e}", workdir_host.display()))
             })?;
-            Ok(workdir_host.to_string_lossy().into_owned())
+            Ok((workdir_host.to_string_lossy().into_owned(), None))
         }
         WorkdirSpec::Clone {
             url,
@@ -381,29 +428,70 @@ fn prepare_workdir(
                 },
                 gitlab_host.unwrap_or("(default)")
             ));
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
             let started = std::time::Instant::now();
-            let output = cmd
-                .output()
+            let child = cmd
+                .spawn()
                 .map_err(|e| RigError::new(format!("git clone failed: {e}")))?;
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                runtime_log(format!(
-                    "git clone failed ms={} stderr={}",
-                    started.elapsed().as_millis(),
-                    stderr.trim().chars().take(500).collect::<String>()
-                ));
-                return Err(RigError::new(format!(
-                    "git clone failed: {}",
-                    stderr.trim()
-                )));
-            }
-            runtime_log(format!(
-                "git clone ok ms={} path={}",
-                started.elapsed().as_millis(),
-                layout.workdir_dir.display()
-            ));
-            Ok(layout.workdir_dir.to_string_lossy().into_owned())
+            Ok((
+                layout.workdir_dir.to_string_lossy().into_owned(),
+                Some(PendingClone {
+                    child,
+                    started,
+                    workdir: layout.workdir_dir.clone(),
+                }),
+            ))
         }
+    }
+}
+
+/// A `git clone` still running into the session workdir.
+///
+/// The clone is the slowest step of a create and needs nothing the rest of the
+/// session setup produces, so it runs while the home is copied, the store DB is
+/// seeded and the agent server boots. The workdir is read per turn, not at
+/// boot, so the server may start over an empty directory, but no turn may: the
+/// create path waits for the clone before it returns the session.
+#[derive(Debug)]
+pub struct PendingClone {
+    child: std::process::Child,
+    started: std::time::Instant,
+    workdir: PathBuf,
+}
+
+impl PendingClone {
+    /// Block until the clone exits; an error carries git's stderr.
+    pub fn wait(self) -> Result<(), RigError> {
+        let output = self
+            .child
+            .wait_with_output()
+            .map_err(|e| RigError::new(format!("git clone failed: {e}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            runtime_log(format!(
+                "git clone failed ms={} stderr={}",
+                self.started.elapsed().as_millis(),
+                stderr.trim().chars().take(500).collect::<String>()
+            ));
+            return Err(RigError::new(format!(
+                "git clone failed: {}",
+                stderr.trim()
+            )));
+        }
+        runtime_log(format!(
+            "git clone ok ms={} path={}",
+            self.started.elapsed().as_millis(),
+            self.workdir.display()
+        ));
+        Ok(())
+    }
+
+    /// Stop a clone whose session failed before it was needed.
+    pub fn abort(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -441,6 +529,7 @@ pub struct PrepareInput {
     pub materialize_store_path: String,
     pub clone_token: Option<String>,
     pub gitlab_host: Option<String>,
+    pub home_seed: Option<crate::session::HomeSeed>,
 }
 
 /// The exact `nix copy --to local?root=<root> <store-path>` argv.
@@ -494,6 +583,20 @@ fn ensure_store_nix(root_store_path: &str) -> Option<String> {
 }
 
 pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<SessionFs, RigError> {
+    let (fs, clone) = prepare_session_fs_deferred(data_dir, input)?;
+    if let Some(clone) = clone {
+        clone.wait()?;
+    }
+    Ok(fs)
+}
+
+/// [`prepare_session_fs`] without waiting for a `clone` workdir: the clone runs
+/// alongside the rest of the setup and the caller must [`PendingClone::wait`]
+/// (or [`PendingClone::abort`]) before the session takes a turn.
+pub fn prepare_session_fs_deferred(
+    data_dir: &Path,
+    input: &PrepareInput,
+) -> Result<(SessionFs, Option<PendingClone>), RigError> {
     let layout = SessionFsLayout::new(data_dir, &input.session_id);
     std::fs::create_dir_all(&layout.session_dir).map_err(|e| {
         RigError::new(format!(
@@ -514,13 +617,15 @@ pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<Sessi
         None => crate::bwrap::GUEST_WORKDIR.to_string(),
     };
 
-    let workdir_host_path = prepare_workdir(
+    let (workdir_host_path, clone) = prepare_workdir(
         &input.workdir,
         &layout,
         data_dir,
         input.clone_token.as_deref(),
         input.gitlab_host.as_deref(),
     )?;
+    // Any early return below must not leave the clone running.
+    let mut clone_guard = CloneGuard(clone);
 
     copy_dir_contents(Path::new(&input.materialize_store_path), &layout.home_dir)
         .map_err(|e| RigError::new(format!("cannot copy materialized home: {e}")))?;
@@ -529,6 +634,9 @@ pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<Sessi
     apply_home_copies(&layout.home_dir, &input.root_store_path)?;
     make_writable(&layout.home_dir)
         .map_err(|e| RigError::new(format!("cannot make home writable: {e}")))?;
+    if let Some(seed) = &input.home_seed {
+        apply_home_seed(&layout.home_dir, seed)?;
+    }
     // The client-path layout points `$HOME/workdir` at the guest path. bwrap
     // cannot create that link: `/home/agent` is a writable bind of this home, so
     // what bwrap symlinks there persists, and the next spawn fails with
@@ -573,6 +681,7 @@ pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<Sessi
         nix_work: nix_work_s,
         nix_state: nix_state_s,
         nix_bin: ensure_store_nix(&input.root_store_path),
+        materialize_path: Some(input.materialize_store_path.clone()),
     };
 
     let meta = serde_json::json!({
@@ -586,7 +695,18 @@ pub fn prepare_session_fs(data_dir: &Path, input: &PrepareInput) -> Result<Sessi
     std::fs::write(&layout.meta_file, format!("{meta:#}"))
         .map_err(|e| RigError::new(format!("cannot write meta.json: {e}")))?;
 
-    Ok(fs)
+    Ok((fs, clone_guard.0.take()))
+}
+
+/// Kills a pending clone that was never handed to the caller.
+struct CloneGuard(Option<PendingClone>);
+
+impl Drop for CloneGuard {
+    fn drop(&mut self) {
+        if let Some(clone) = self.0.take() {
+            clone.abort();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -682,7 +802,73 @@ mod tests {
             materialize_store_path: dir.join("materialize").to_string_lossy().into_owned(),
             clone_token: None,
             gitlab_host: None,
+            home_seed: None,
         }
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    fn clone_input(dir: &Path, url: String) -> PrepareInput {
+        std::fs::create_dir_all(dir.join("materialize/workdir")).unwrap();
+        PrepareInput {
+            workdir: WorkdirSpec::Clone {
+                url,
+                git_ref: None,
+                depth: None,
+            },
+            ..prepare(dir, dir)
+        }
+    }
+
+    #[test]
+    fn a_deferred_clone_finishes_into_the_workdir_on_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let origin = dir.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q"]);
+        std::fs::write(origin.join("README.md"), "hi").unwrap();
+        git(&origin, &["add", "."]);
+        git(&origin, &["commit", "-qm", "init"]);
+
+        let input = clone_input(dir.path(), format!("file://{}", origin.display()));
+        let (fs, clone) = prepare_session_fs_deferred(dir.path(), &input).expect("prepare");
+        clone
+            .expect("a clone workdir hands back its clone")
+            .wait()
+            .expect("clone");
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&fs.workdir_host_path).join("README.md")).unwrap(),
+            "hi"
+        );
+    }
+
+    #[test]
+    fn a_failed_deferred_clone_fails_on_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = format!("file://{}", dir.path().join("nope").display());
+        let input = clone_input(dir.path(), missing.clone());
+        let (_, clone) = prepare_session_fs_deferred(dir.path(), &input).expect("prepare");
+        let err = clone.expect("clone").wait().expect_err("missing repo");
+        assert!(err.message.contains("git clone failed"), "{}", err.message);
+        // The blocking entry point reports the same failure.
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let input = clone_input(dir2.path(), missing);
+        assert!(prepare_session_fs(dir2.path(), &input).is_err());
     }
 
     #[test]

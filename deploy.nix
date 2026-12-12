@@ -41,6 +41,13 @@ in
       # Per-role PATs are NOT set here. The kit-relay passes each role's
       # `KIT_TOKEN_<ROLE>` in the trigger request's session env so the agent
       # session, not the shared runtime, holds the credential.
+      # Deleted sessions keep their transcript for 30 days so `mem evaluate`
+      # can grade agency sessions after their MR merges or closes
+      # (GET /v1/transcripts/{id}). Review apps keep none.
+      RIG_TRANSCRIPT_RETENTION_MS = "2592000000";
+      # Readers of that route and of nothing else: the group CI variable
+      # (masked, protected), comma-separated. Empty: the runtime token only.
+      RIG_TRANSCRIPT_TOKENS = variables.RIG_TRANSCRIPT_TOKENS or "";
       # In-cluster Postgres (db-operator → postgresql.postgresql.svc).
       # Group FLUE_DATABASE_URL stays @127.0.0.1 for discworld kubectl-postgres-tunnel.
       FLUE_DATABASE_URL =

@@ -9,11 +9,15 @@
 # agents, or bumps the release version produces the same bytes, so it deploys
 # nothing and restarts no session.
 #
-# The image tag is exported as `GIT_COMMIT`, which the Push component uses for
-# the image it builds and pushes (`ci/deploy.sh`: `$REGISTRY/$APP/$component:$COMMIT`).
+# The image tag is `GIT_COMMIT`, which the Push component uses for the image it
+# builds and pushes (`ci/deploy.sh`: `$REGISTRY/$APP/$component:$COMMIT`).
 #
-# Writes `deploy-image.env` for the `wait` job, so a skipped deploy does not
-# wait for a rollout that will not happen.
+# This script is a child process, so its own `export` cannot reach the deploy
+# that follows. It writes the tag to `deploy-image.env` instead, and the deploy
+# job sources that file: `RIG_DEPLOY_SKIPPED` for `wait`, `GIT_COMMIT` for the
+# Push component. Without that source the image is tagged with the commit SHA,
+# every push deploys, and the live tag can never equal the content-addressed one
+# — so the skip below never fires and each pipeline restarts the runtime.
 #
 # The gate is fail-open: with no artifact or no readable deployment it says why
 # and lets the deploy run.
@@ -30,8 +34,11 @@ finish() {
   printf 'RIG_DEPLOY_SKIPPED=%s\n' "$1" >"$env_file"
   if [ -n "${GIT_COMMIT:-}" ]; then
     printf 'RIG_RUNTIME_IMAGE_TAG=%s\n' "$GIT_COMMIT" >>"$env_file"
+    # `deploy` sources this file: the Push component tags the image with
+    # `$GIT_COMMIT`, and the skip check compares the live tag against it.
+    printf 'GIT_COMMIT=%s\n' "$GIT_COMMIT" >>"$env_file"
   fi
-  cat "$env_file"
+  printf 'deploy-gate: %s\n' "$(tr '\n' ' ' <"$env_file")"
   exit 0
 }
 

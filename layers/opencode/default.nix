@@ -43,5 +43,10 @@ in
     ready = { tcp = "127.0.0.1:4096"; timeoutMs = 60000; };
     work = { kind = "acp"; };
   };
+  tty = {
+    command = [ "bash" "./harness/opencode/tty.sh" ];
+    service = "opencode";
+  };
   files."harness/opencode/acp.sh".source = ./acp.sh;
+  files."harness/opencode/tty.sh".source = ./tty.sh;
 }

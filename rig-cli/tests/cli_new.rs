@@ -17,14 +17,6 @@ fn empty_workspace(tag: &str) -> (PathBuf, PathBuf) {
     (tree, dir)
 }
 
-fn stdout_of(assert: &assert_cmd::assert::Assert) -> String {
-    String::from_utf8_lossy(&assert.get_output().stdout).to_string()
-}
-
-fn stderr_of(assert: &assert_cmd::assert::Assert) -> String {
-    String::from_utf8_lossy(&assert.get_output().stderr).to_string()
-}
-
 #[test]
 fn workspace_new_writes_exact_template() {
     let (tree, dir) = empty_workspace("new-ws");
@@ -36,9 +28,9 @@ fn workspace_new_writes_exact_template() {
     let flake = std::fs::read_to_string(dir.join("ws/flake.nix")).unwrap();
     assert_eq!(flake, WORKSPACE_TEMPLATE);
     assert!(
-        stdout_of(&assert).contains("created workspace → ws"),
+        common::stdout_of(&assert).contains("created workspace → ws"),
         "got: {:?}",
-        stdout_of(&assert)
+        common::stdout_of(&assert)
     );
     let _ = std::fs::remove_dir_all(&tree);
 }
@@ -53,9 +45,9 @@ fn workspace_new_defaults_to_rig_workspace() {
         .success();
     assert!(dir.join("rig-workspace/flake.nix").exists());
     assert!(
-        stdout_of(&assert).contains("created workspace → rig-workspace"),
+        common::stdout_of(&assert).contains("created workspace → rig-workspace"),
         "got: {:?}",
-        stdout_of(&assert)
+        common::stdout_of(&assert)
     );
     let _ = std::fs::remove_dir_all(&tree);
 }
@@ -76,7 +68,7 @@ fn layer_new_initializes_workspace_then_writes_template() {
         std::fs::read_to_string(dir.join("layers/x/default.nix")).unwrap(),
         LAYER_TEMPLATE
     );
-    let stdout = stdout_of(&assert);
+    let stdout = common::stdout_of(&assert);
     assert!(
         stdout.contains("created layer x → ") && stdout.contains("layers/x"),
         "got: {stdout:?}"
@@ -141,9 +133,9 @@ fn unsafe_names_are_rejected() {
             .failure()
             .code(1);
         assert!(
-            stderr_of(&assert).contains(&format!("unsafe name '{bad}'")),
+            common::stderr_of(&assert).contains(&format!("unsafe name '{bad}'")),
             "name {bad:?} got: {:?}",
-            stderr_of(&assert)
+            common::stderr_of(&assert)
         );
     }
     let _ = std::fs::remove_dir_all(&tree);
@@ -164,9 +156,9 @@ fn existing_layer_is_rejected() {
         .failure()
         .code(1);
     assert!(
-        stderr_of(&assert).contains("layer 'x' already exists"),
+        common::stderr_of(&assert).contains("layer 'x' already exists"),
         "got: {:?}",
-        stderr_of(&assert)
+        common::stderr_of(&assert)
     );
     let _ = std::fs::remove_dir_all(&tree);
 }
@@ -186,9 +178,9 @@ fn existing_other_kind_is_rejected() {
         .failure()
         .code(1);
     assert!(
-        stderr_of(&assert).contains("layer 'x' already exists"),
+        common::stderr_of(&assert).contains("layer 'x' already exists"),
         "got: {:?}",
-        stderr_of(&assert)
+        common::stderr_of(&assert)
     );
     let _ = std::fs::remove_dir_all(&tree);
 }
@@ -205,9 +197,9 @@ fn workspace_new_rejects_non_empty_dir() {
         .failure()
         .code(1);
     assert!(
-        stderr_of(&assert).contains("exists and is not empty"),
+        common::stderr_of(&assert).contains("exists and is not empty"),
         "got: {:?}",
-        stderr_of(&assert)
+        common::stderr_of(&assert)
     );
     let _ = std::fs::remove_dir_all(&tree);
 }
@@ -222,9 +214,9 @@ fn workspace_new_rejects_escape() {
         .failure()
         .code(1);
     assert!(
-        stderr_of(&assert).contains("destination must stay within"),
+        common::stderr_of(&assert).contains("destination must stay within"),
         "got: {:?}",
-        stderr_of(&assert)
+        common::stderr_of(&assert)
     );
     let _ = std::fs::remove_dir_all(&tree);
 }
@@ -239,9 +231,9 @@ fn workspace_new_rejects_leading_dash() {
         .failure()
         .code(1);
     assert!(
-        stderr_of(&assert).contains("destination must not start with '-'"),
+        common::stderr_of(&assert).contains("destination must not start with '-'"),
         "got: {:?}",
-        stderr_of(&assert)
+        common::stderr_of(&assert)
     );
     let _ = std::fs::remove_dir_all(&tree);
 }

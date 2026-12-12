@@ -22,6 +22,7 @@ use rig_nix::system::{parse_nix_system, NixSystem};
 
 use crate::core::nix_system::{merge_card_systems, seed_systems};
 use crate::core::time::now_rfc3339_millis;
+use crate::registry::avatar::avatar_file;
 use crate::registry::pull::object_prefix;
 use crate::registry::s3::public_object_url;
 use rig_nix::eval::{
@@ -199,15 +200,15 @@ pub fn run_commands_for(kind: ImageKind, name: &str, image: &str) -> Vec<CardRun
         ],
         ImageKind::Agent => vec![
             CardRunCommand {
-                label: "Pull".to_string(),
-                command: format!("rig pull {image}"),
+                label: "Run it here".to_string(),
+                command: format!("rig run {image}"),
             },
             CardRunCommand {
-                label: "Create a session".to_string(),
-                command: format!("rig session create --agent {name} --workdir-host \"$PWD\""),
+                label: "Run one task".to_string(),
+                command: format!("rig run {image} \"summarize this repository\""),
             },
             CardRunCommand {
-                label: "Open a shell".to_string(),
+                label: "Open a shell in it".to_string(),
                 command: format!("rig shell {name}"),
             },
         ],
@@ -227,6 +228,7 @@ pub fn layer_ref(
         kind: ImageKind::Layer,
         name: name.to_string(),
         tag: tag.to_string(),
+        digest: None,
     };
     CardLayerRef {
         name: name.to_string(),
@@ -266,18 +268,6 @@ pub fn website_url(image_ref: &ImageRef) -> String {
     public_object_url(&image_ref.repo, &object_prefix(image_ref))
 }
 
-fn avatar_file(root: &Path, name: &str) -> String {
-    let png = root
-        .join("assets")
-        .join("avatars")
-        .join(format!("avatar-{name}.png"));
-    if png.exists() {
-        "avatar.png".to_string()
-    } else {
-        "avatar.svg".to_string()
-    }
-}
-
 /// Options for [`build_layer_card`].
 pub struct LayerCardOptions<'a> {
     pub root: &'a Path,
@@ -299,10 +289,11 @@ pub fn build_layer_card(opts: LayerCardOptions<'_>) -> ArtifactCard {
         kind: ImageKind::Layer,
         name: opts.layer.name.clone(),
         tag: opts.tag.to_string(),
+        digest: None,
     };
     let image = format_image_ref(&reference);
     let prefix = object_prefix(&reference);
-    let avatar = avatar_file(opts.root, &opts.layer.name);
+    let avatar = avatar_file(opts.root, &opts.layer.name).file.to_string();
     let secrets = layer_secrets(opts.layer);
     let skills: Vec<CardSkill> = opts.layer.skills.iter().map(card_skill).collect();
     let mcp = card_mcp(&opts.layer.mcp);
@@ -367,6 +358,7 @@ pub fn build_layer_card(opts: LayerCardOptions<'_>) -> ArtifactCard {
         materialize_store_path: None,
         home_size_bytes: None,
         system: None,
+        digest: None,
         systems: None,
         cache_url: Some(opts.cache_url.to_string()),
         nar_hash: opts.nar_hash.map(str::to_string),
@@ -405,15 +397,11 @@ pub fn build_agent_card(opts: AgentCardOptions<'_>) -> ArtifactCard {
         kind: ImageKind::Agent,
         name: opts.agent.name.clone(),
         tag: opts.tag.to_string(),
+        digest: None,
     };
     let image = format_image_ref(&reference);
     let prefix = object_prefix(&reference);
     let spec_avatar = spec_avatar_url(opts.agent.avatar.as_deref());
-    let avatar = if spec_avatar.is_some() {
-        "avatar.png".to_string()
-    } else {
-        avatar_file(opts.root, &opts.agent.name)
-    };
 
     let layers: Vec<CardLayerRef> = opts
         .layer_refs
@@ -552,9 +540,15 @@ pub fn build_agent_card(opts: AgentCardOptions<'_>) -> ArtifactCard {
         ),
     };
 
-    let avatar_url = spec_avatar
-        .clone()
-        .unwrap_or_else(|| public_object_url(opts.repo, &format!("{prefix}/{avatar}")));
+    // A spec avatar is the card's image; otherwise the card names the file
+    // `publish` uploads, asked of the one function that picks it.
+    let avatar_url = match &spec_avatar {
+        Some(url) => url.clone(),
+        None => public_object_url(
+            opts.repo,
+            &format!("{prefix}/{}", avatar_file(opts.root, &opts.agent.name).file),
+        ),
+    };
 
     ArtifactCard {
         kind: ImageKind::Agent,
@@ -589,6 +583,7 @@ pub fn build_agent_card(opts: AgentCardOptions<'_>) -> ArtifactCard {
         materialize_store_path: opts.materialize_store_path.map(str::to_string),
         home_size_bytes: opts.home_size_bytes,
         system: None,
+        digest: None,
         systems: None,
         cache_url: Some(opts.cache_url.to_string()),
         nar_hash: opts.nar_hash.map(str::to_string),
@@ -612,6 +607,7 @@ pub fn stamp_published_card(
     closure: crate::core::card::CardSystemClosure,
     previous: Option<&ArtifactCard>,
 ) -> ArtifactCard {
+    let digest = closure.digest.clone();
     let systems = merge_card_systems(seed_systems(previous).as_ref(), system, closure);
     let previous_system = previous
         .and_then(|card| card.system.as_deref())
@@ -623,6 +619,7 @@ pub fn stamp_published_card(
     if keep_top {
         let prev = previous.expect("keep_top implies a previous card");
         card.system = previous_system.map(|system| system.as_str().to_string());
+        card.digest = prev.digest.clone();
         card.store_path = prev.store_path.clone();
         card.materialize_store_path = prev.materialize_store_path.clone();
         card.size_bytes = prev.size_bytes;
@@ -634,6 +631,7 @@ pub fn stamp_published_card(
     }
 
     card.system = Some(system.as_str().to_string());
+    card.digest = digest;
     card.systems = Some(systems);
     card
 }
@@ -827,7 +825,10 @@ mod tests {
             flake: None,
         });
         assert!(card.store_path.is_none());
-        assert_eq!(card.image, "https://repo.slopkit.dev/layers/unslop@latest");
+        assert_eq!(
+            card.image,
+            "https://repo.slopkit.dev/layers/unslop/tags/latest"
+        );
         assert_eq!(card.pulls, fake_pulls("unslop", "latest"));
 
         // Serialized card.json must omit absent optionals (not emit null).
@@ -872,7 +873,7 @@ mod tests {
             size_bytes: 0,
             versions: Vec::new(),
             flake: Some(CardFlake {
-                url: "https://repo.slopkit.dev/layers/unslop@latest/flake.tar.gz".to_string(),
+                url: "https://repo.slopkit.dev/layers/unslop/tags/latest/flake.tar.gz".to_string(),
                 nar_hash: "sha256-y".to_string(),
             }),
         });
@@ -1019,7 +1020,10 @@ mod tests {
             card.avatar_url,
             "https://agency.slopkit.dev/avatars/richard.png"
         );
-        assert_eq!(card.image, "https://repo.slopkit.dev/agents/devops@1.2.0");
+        assert_eq!(
+            card.image,
+            "https://repo.slopkit.dev/agents/devops/tags/1.2.0"
+        );
         assert_eq!(card.compose, vec!["gitlab".to_string()]);
         assert_eq!(card.mcp, vec!["gitlab".to_string()]);
         assert_eq!(
@@ -1035,7 +1039,7 @@ mod tests {
         );
         assert_eq!(
             card.pull_command,
-            "rig pull https://repo.slopkit.dev/agents/devops@1.2.0"
+            "rig pull https://repo.slopkit.dev/agents/devops/tags/1.2.0"
         );
         assert_eq!(
             card.run_commands
@@ -1120,8 +1124,8 @@ mod tests {
             "tag": "latest",
             "description": "Base layer",
             "repo": "https://repo.slopkit.dev",
-            "image": "https://repo.slopkit.dev/layers/base@latest",
-            "avatarUrl": "https://repo.slopkit.dev/layers/base@latest/avatar.svg",
+            "image": "https://repo.slopkit.dev/layers/base/tags/latest",
+            "avatarUrl": "https://repo.slopkit.dev/layers/base/tags/latest/avatar.svg",
             "compose": [],
             "depends": [],
             "layers": [],
@@ -1143,7 +1147,7 @@ mod tests {
             "harnesses": [],
             "defaultModel": "deepseek/deepseek-chat",
             "runCommands": [
-                { "label": "Pull", "command": "rig pull https://repo.slopkit.dev/layers/base@latest" },
+                { "label": "Pull", "command": "rig pull https://repo.slopkit.dev/layers/base/tags/latest" },
                 { "label": "Inspect", "command": "rig inspect base" }
             ],
             "storePath": "/nix/store/aaa-base-root",
@@ -1153,7 +1157,7 @@ mod tests {
             "pulls": 8611,
             "versions": [],
             "publishedAt": "2026-10-02T00:00:00.000Z",
-            "pullCommand": "rig pull https://repo.slopkit.dev/layers/base@latest"
+            "pullCommand": "rig pull https://repo.slopkit.dev/layers/base/tags/latest"
         });
 
         assert_eq!(serde_json::to_value(&card).unwrap(), expected);
@@ -1299,11 +1303,12 @@ mod tests {
             kind: ImageKind::Layer,
             name: "base".to_string(),
             tag: "latest".to_string(),
+            digest: None,
         };
-        assert_eq!(object_prefix(&reference), "prefix/layers/base@latest");
+        assert_eq!(object_prefix(&reference), "prefix/layers/base/tags/latest");
         assert_eq!(
             website_url(&reference),
-            "https://bucket.s3.amazonaws.com/prefix/layers/base@latest"
+            "https://bucket.s3.amazonaws.com/prefix/layers/base/tags/latest"
         );
     }
 
@@ -1320,17 +1325,6 @@ mod tests {
             detail_from_layer(Path::new("/tmp"), reference.clone(), None),
             reference
         );
-    }
-
-    #[test]
-    fn avatar_file_prefers_generated_png() {
-        let dir = std::env::temp_dir().join(format!("rig-card-avatar-{}", std::process::id()));
-        let avatars = dir.join("assets").join("avatars");
-        std::fs::create_dir_all(&avatars).unwrap();
-        std::fs::write(avatars.join("avatar-png.png"), b"x").unwrap();
-        assert_eq!(avatar_file(&dir, "png"), "avatar.png");
-        assert_eq!(avatar_file(&dir, "missing"), "avatar.svg");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

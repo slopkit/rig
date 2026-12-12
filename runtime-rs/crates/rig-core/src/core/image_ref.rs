@@ -38,10 +38,13 @@ pub struct ImageRef {
     pub kind: ImageKind,
     pub name: String,
     pub tag: String,
+    /// `sha256:<hex>` when the ref is pinned to an image digest. A pinned ref
+    /// still carries a tag (`latest` unless one was given) for display.
+    pub digest: Option<String>,
 }
 
-/// Host fragment shared by `isImageRepoRef`/`parseImageRef` in the TS source.
-const HOST: &str = r"[A-Za-z0-9.-]+\.[A-Za-z0-9.-]+";
+/// Host fragment: a dotted name, optionally with a port, or `localhost[:port]`.
+const HOST: &str = r"(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost)(?::[0-9]+)?";
 /// Single safe path segment (name or tag).
 const SEG: &str = r"[A-Za-z0-9._-]+";
 
@@ -57,19 +60,26 @@ fn kind_from_plural(plural: &str) -> ImageKind {
     }
 }
 
-/// Case-insensitive `s3://` or `http(s)://` prefix, as in `isImageRepoRef`.
+fn plural(kind: ImageKind) -> &'static str {
+    match kind {
+        ImageKind::Agent => "agents",
+        ImageKind::Layer => "layers",
+    }
+}
+
+/// Case-insensitive `s3://` or `http(s)://` prefix.
 fn re_ci_scheme() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"(?i)^(?:s3|https?)://").unwrap())
 }
 
-/// Case-sensitive `s3://`, as in `withHttps`.
+/// Case-sensitive `s3://`, as in `with_https`.
 fn re_cs_s3() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"^s3://").unwrap())
 }
 
-/// Case-insensitive `http://` / `https://`, as in `withHttps`.
+/// Case-insensitive `http://` / `https://`, as in `with_https`.
 fn re_ci_http() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(r"(?i)^https?://").unwrap())
@@ -85,36 +95,25 @@ fn re_host_only() -> &'static Regex {
     R.get_or_init(|| Regex::new(&format!(r"^{HOST}$")).unwrap())
 }
 
-fn re_host_kind() -> &'static Regex {
+/// A bare `name[:tag][#sha256:hex]` with a tag or a digest.
+fn re_pinned_bare() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(&format!(r"^({HOST})/(agents|layers)/({SEG})(?::({SEG}))?$")).unwrap()
+        Regex::new(&format!(
+            r"^{SEG}(?::{SEG}(?:#sha256:[0-9a-f]+)?|#sha256:[0-9a-f]+)$"
+        ))
+        .unwrap()
     })
-}
-
-fn re_host_name() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(&format!(r"^({HOST})/({SEG})(?::({SEG}))?$")).unwrap())
-}
-
-fn re_slash_kind() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"/(agents|layers)/([^/]+)/([^/]+)$").unwrap())
-}
-
-fn re_kind_tail() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"/(agents|layers)/([^/]+)$").unwrap())
-}
-
-fn re_at_seg() -> &'static Regex {
-    static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(&format!(r"^{SEG}@{SEG}$")).unwrap())
 }
 
 fn re_segment_ok() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(&format!(r"^{SEG}$")).unwrap())
+}
+
+fn re_digest() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"^sha256:[0-9a-f]{64}$").unwrap())
 }
 
 /// True for s3://, https://, or `host.tld/…` image destinations (not `local/name`).
@@ -126,16 +125,17 @@ pub fn is_image_repo_ref(raw: &str) -> bool {
     re_host_slash().is_match(trimmed)
 }
 
-/// `--agent` that should pull from a registry instead of the workspace catalog.
+/// `--agent` that should pull from a registry instead of the workspace catalog:
+/// a repository ref, or a bare name pinned with `:tag` or `#sha256:…`.
 pub fn is_session_image_ref(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if is_image_repo_ref(trimmed) {
+    if is_image_repo_ref(trimmed) || crate::oci::registry::is_oci_ref(trimmed) {
         return true;
     }
-    re_at_seg().is_match(trimmed)
+    re_pinned_bare().is_match(trimmed)
 }
 
 /// Normalize a repository base: keep `s3://`/`http(s)://` as-is, otherwise
@@ -152,7 +152,55 @@ pub fn with_https(repo: &str) -> Result<String, RigError> {
     )))
 }
 
-/// Parse `s3://…/agents/name@tag`, `https://…/agents/name@tag`, `host/name:tag`, or `name@tag`.
+fn expected(raw: &str) -> RigError {
+    RigError::new(format!(
+        "invalid image '{raw}' — expected [registry/]name[:tag][#sha256:digest], \
+         https://host/agents/name[/tags/tag], or s3://bucket[/prefix]/agents/name[:tag]"
+    ))
+}
+
+/// Split `name[:tag][#sha256:hex]` into its parts. Tags default to `latest`.
+fn split_name_tag_digest(
+    raw: &str,
+    leaf: &str,
+) -> Result<(String, String, Option<String>), RigError> {
+    let (rest, digest) = match leaf.split_once('#') {
+        Some((rest, digest)) => (rest, Some(parse_digest(raw, digest)?)),
+        None => (leaf, None),
+    };
+    let (name, tag) = match rest.split_once(':') {
+        Some((name, tag)) if !tag.is_empty() => (name, tag),
+        Some((name, _)) => (name, "latest"),
+        None => (rest, "latest"),
+    };
+    assert_safe_segment("image name", name)?;
+    assert_safe_segment("tag", tag)?;
+    Ok((name.to_string(), tag.to_string(), digest))
+}
+
+fn parse_digest(raw: &str, digest: &str) -> Result<String, RigError> {
+    let digest = digest.to_ascii_lowercase();
+    let digest = match digest.strip_prefix("sha256-") {
+        Some(hex) => format!("sha256:{hex}"),
+        None => digest,
+    };
+    if !re_digest().is_match(&digest) {
+        return Err(RigError::new(format!(
+            "invalid digest in '{raw}' — expected sha256:<64 hex digits>"
+        )));
+    }
+    Ok(digest)
+}
+
+/// Parse an image ref:
+///
+/// - `name[:tag][#sha256:hex]`, which uses `fallback_repo`;
+/// - `host[/path]/name[:tag]` and `host[/path]/{agents|layers}/name[:tag]`;
+/// - `https://host[/prefix]/{agents|layers}/name[/tags/tag|/digests/sha256-hex]`
+///   (the card URL) or `…/name[:tag][#sha256:hex]`;
+/// - `s3://bucket[/prefix]/{agents|layers}/name[:tag]` (or the `/tags/` form).
+///
+/// `@` is not part of an image ref: it names a runner in an address.
 pub fn parse_image_ref(
     raw: &str,
     fallback_repo: Option<&str>,
@@ -162,122 +210,165 @@ pub fn parse_image_ref(
     if trimmed.is_empty() {
         return Err(RigError::new("empty image name"));
     }
-
     let normalized = strip_trailing_slash(trimmed);
-    let at_is_tag = match normalized.rfind('@') {
-        Some(i) if i > 0 => !normalized[i..].contains('/'),
-        _ => false,
+    let has_scheme = re_ci_scheme().is_match(&normalized);
+    let path_start = if has_scheme {
+        normalized.find("://").map(|i| i + 3).unwrap_or(0)
+    } else {
+        0
     };
-    if !at_is_tag {
-        if let Some(caps) = re_slash_kind().captures(&normalized) {
-            let whole = caps.get(0).unwrap();
-            let kind = kind_from_plural(&caps[1]);
-            let name = caps[2].to_string();
-            let tag = caps[3].to_string();
-            assert_safe_segment("image name", &name)?;
-            assert_safe_segment("tag", &tag)?;
-            let repo = with_https(&strip_trailing_slash(&normalized[..whole.start()]))?;
+    if normalized[path_start..].contains('@') {
+        return Err(RigError::new(format!(
+            "invalid image '{raw}' — tags use ':' (name:tag); '@' names a runner"
+        )));
+    }
+
+    let segments: Vec<&str> = normalized[path_start..].split('/').collect();
+    if segments.iter().any(|s| s.is_empty()) {
+        return Err(expected(raw));
+    }
+
+    // `…/{agents|layers}/name/tags/tag` and `…/digests/sha256-hex`: the card path.
+    if segments.len() >= 4 {
+        let n = segments.len();
+        if matches!(segments[n - 4], "agents" | "layers")
+            && matches!(segments[n - 2], "tags" | "digests")
+        {
+            let repo_end = segments[..n - 4].join("/");
+            let repo = repo_base(&normalized[..path_start], &repo_end, raw)?;
+            let name = segments[n - 3];
+            assert_safe_segment("image name", name)?;
+            let (tag, digest) = if segments[n - 2] == "tags" {
+                assert_safe_segment("tag", segments[n - 1])?;
+                (segments[n - 1].to_string(), None)
+            } else {
+                (
+                    "latest".to_string(),
+                    Some(parse_digest(raw, segments[n - 1])?),
+                )
+            };
             return Ok(ImageRef {
                 repo,
-                kind,
-                name,
+                kind: kind_from_plural(segments[n - 4]),
+                name: name.to_string(),
                 tag,
+                digest,
             });
         }
     }
 
-    if !re_ci_scheme().is_match(trimmed) {
-        if let Some(caps) = re_host_kind().captures(trimmed) {
-            let name = caps[3].to_string();
-            let tag = caps
-                .get(4)
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_else(|| "latest".to_string());
-            assert_safe_segment("image name", &name)?;
-            assert_safe_segment("tag", &tag)?;
-            return Ok(ImageRef {
-                repo: format!("https://{}", &caps[1]),
-                kind: kind_from_plural(&caps[2]),
-                name,
-                tag,
-            });
+    let leaf = segments[segments.len() - 1];
+    if segments.len() == 1 {
+        if has_scheme {
+            return Err(expected(raw));
         }
-
-        if let Some(caps) = re_host_name().captures(trimmed) {
-            let name = caps[2].to_string();
-            let tag = caps
-                .get(3)
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_else(|| "latest".to_string());
-            assert_safe_segment("image name", &name)?;
-            assert_safe_segment("tag", &tag)?;
-            return Ok(ImageRef {
-                repo: format!("https://{}", &caps[1]),
-                kind: default_kind,
-                name,
-                tag,
-            });
-        }
-    }
-
-    let mut body = trimmed.to_string();
-    let mut tag = "latest".to_string();
-    if let Some(at) = trimmed.rfind('@') {
-        if at > 0 {
-            body = trimmed[..at].to_string();
-            let rest = &trimmed[at + 1..];
-            if !rest.is_empty() {
-                tag = rest.to_string();
-            }
-        }
-    }
-    assert_safe_segment("tag", &tag)?;
-
-    if let Some(caps) = re_kind_tail().captures(&body) {
-        let whole = caps.get(0).unwrap();
-        let kind = kind_from_plural(&caps[1]);
-        let name = caps[2].to_string();
-        assert_safe_segment("image name", &name)?;
-        let repo = with_https(&strip_trailing_slash(&body[..whole.start()]))?;
+        let (name, tag, digest) = split_name_tag_digest(raw, leaf)?;
+        let Some(fallback) = fallback_repo else {
+            return Err(RigError::new(format!(
+                "image '{raw}' has no repository URL — pass https://host/agents/{name}, \
+                 s3://bucket/agents/{name}, or configure repositories in \
+                 $XDG_CONFIG_HOME/rig/config.toml"
+            )));
+        };
         return Ok(ImageRef {
-            repo,
-            kind,
+            repo: strip_trailing_slash(fallback),
+            kind: ImageKind::Agent,
             name,
             tag,
+            digest,
         });
     }
 
-    if body.contains('/') || body.contains(':') {
-        return Err(RigError::new(format!(
-            "invalid image '{raw}' — expected s3://bucket[/prefix]/{{agents|layers}}/name@tag or host/name[:tag]"
-        )));
+    // A path ref needs a repository: a scheme, or a host as its first segment.
+    if !has_scheme && !re_host_only().is_match(segments[0]) {
+        return Err(expected(raw));
     }
-    assert_safe_segment("image name", &body)?;
-    let Some(fallback) = fallback_repo else {
-        return Err(RigError::new(format!(
-            "image '{raw}' has no repository URL — pass s3://…/{{agents|layers}}/{body}@{tag} or configure repositories in $XDG_CONFIG_HOME/rig/config.toml"
-        )));
+    let (name, tag, digest) = split_name_tag_digest(raw, leaf)?;
+    let n = segments.len();
+    let (repo_segments, kind) = if n >= 3 && matches!(segments[n - 2], "agents" | "layers") {
+        (&segments[..n - 2], kind_from_plural(segments[n - 2]))
+    } else if has_scheme && !(n >= 2 && matches!(segments[n - 2], "agents" | "layers")) {
+        // A URL must name its collection; a host shorthand need not.
+        return Err(expected(raw));
+    } else {
+        (&segments[..n - 1], default_kind)
     };
+    for segment in repo_segments.iter().skip(1) {
+        if segment.contains(':') || segment.contains('#') {
+            return Err(expected(raw));
+        }
+    }
+    let repo = repo_base(&normalized[..path_start], &repo_segments.join("/"), raw)?;
     Ok(ImageRef {
-        repo: strip_trailing_slash(fallback),
-        kind: ImageKind::Agent,
-        name: body,
+        repo,
+        kind,
+        name,
         tag,
+        digest,
     })
 }
 
+fn repo_base(scheme: &str, rest: &str, raw: &str) -> Result<String, RigError> {
+    if rest.is_empty() {
+        return Err(expected(raw));
+    }
+    if scheme.is_empty() {
+        with_https(rest)
+    } else {
+        Ok(format!("{scheme}{rest}"))
+    }
+}
+
+/// The canonical identity of an image: its card location,
+/// `<repo>/<agents|layers>/<name>/tags/<tag>` (or `/digests/sha256-<hex>`).
 pub fn format_image_ref(image_ref: &ImageRef) -> String {
-    let kind_dir = match image_ref.kind {
-        ImageKind::Agent => "agents",
-        ImageKind::Layer => "layers",
-    };
     format!(
-        "{}/{}/{}@{}",
+        "{}/{}",
         strip_trailing_slash(&image_ref.repo),
-        kind_dir,
-        image_ref.name,
-        image_ref.tag
+        image_path(image_ref)
     )
+}
+
+/// `<agents|layers>/<name>/tags/<tag>`, or `/digests/sha256-<hex>` when pinned.
+pub fn image_path(image_ref: &ImageRef) -> String {
+    match &image_ref.digest {
+        Some(digest) => format!(
+            "{}/{}/digests/{}",
+            plural(image_ref.kind),
+            image_ref.name,
+            digest.replacen(':', "-", 1)
+        ),
+        None => format!(
+            "{}/{}/tags/{}",
+            plural(image_ref.kind),
+            image_ref.name,
+            image_ref.tag
+        ),
+    }
+}
+
+/// What a person types for this image: `name:tag` (or `name#sha256:…`) when the
+/// repository is `default_repo`, else `host/name:tag` / the full URL.
+pub fn short_image_ref(image_ref: &ImageRef, default_repo: Option<&str>) -> String {
+    let leaf = match &image_ref.digest {
+        Some(digest) => format!("{}#{digest}", image_ref.name),
+        None => format!("{}:{}", image_ref.name, image_ref.tag),
+    };
+    let leaf = match image_ref.kind {
+        ImageKind::Agent => leaf,
+        ImageKind::Layer => format!("layers/{leaf}"),
+    };
+    let repo = strip_trailing_slash(&image_ref.repo);
+    if default_repo.map(strip_trailing_slash).as_deref() == Some(repo.as_str()) {
+        return match image_ref.kind {
+            ImageKind::Agent => leaf,
+            ImageKind::Layer => format!("layer:{}", &leaf["layers/".len()..]),
+        };
+    }
+    match repo.strip_prefix("https://") {
+        Some(host) => format!("{host}/{leaf}"),
+        None => format!("{repo}/{leaf}"),
+    }
 }
 
 /// Single path segment for registry/layer/tag names (no slashes or `..`).
@@ -294,56 +385,26 @@ pub fn assert_safe_segment(kind: &str, value: &str) -> Result<(), RigError> {
 mod tests {
     use super::*;
 
+    const DIGEST: &str = "sha256:9f3c000000000000000000000000000000000000000000000000000000000000";
+
     #[test]
     fn classifies_refs() {
         assert!(is_image_repo_ref("repo.slopkit.dev/deepwriter:latest"));
-        assert!(is_image_repo_ref("https://host/agents/x@latest"));
+        assert!(is_image_repo_ref("https://host/agents/x/tags/latest"));
         assert!(is_image_repo_ref("s3://bucket/agents/x"));
         assert!(is_image_repo_ref("S3://bucket/agents/x"));
         assert!(!is_image_repo_ref("local/gitlab"));
         assert!(!is_image_repo_ref("deepwriter"));
-        assert!(is_session_image_ref("deepwriter@latest"));
+        assert!(is_session_image_ref("deepwriter:latest"));
+        assert!(is_session_image_ref(&format!("deepwriter#{DIGEST}")));
         assert!(!is_session_image_ref("deepwriter"));
+        assert!(!is_session_image_ref("deepwriter@latest"));
         assert!(!is_session_image_ref(""));
     }
 
     #[test]
-    fn parses_host_and_slash_forms() {
-        let r =
-            parse_image_ref("repo.slopkit.dev/deepwriter:latest", None, ImageKind::Agent).unwrap();
-        assert_eq!(
-            (r.repo.as_str(), r.kind, r.name.as_str(), r.tag.as_str()),
-            (
-                "https://repo.slopkit.dev",
-                ImageKind::Agent,
-                "deepwriter",
-                "latest"
-            )
-        );
-        let l = parse_image_ref(
-            "https://repo.slopkit.dev/layers/base@latest",
-            None,
-            ImageKind::Agent,
-        )
-        .unwrap();
-        assert_eq!(
-            (l.kind, l.name.as_str(), l.tag.as_str()),
-            (ImageKind::Layer, "base", "latest")
-        );
-        assert_eq!(
-            format_image_ref(&l),
-            "https://repo.slopkit.dev/layers/base@latest"
-        );
-    }
-
-    #[test]
-    fn bare_name_without_repo_is_an_error() {
-        assert!(parse_image_ref("deepwriter@latest", None, ImageKind::Agent).is_err());
-    }
-
-    #[test]
-    fn table_of_host_slash_and_at_forms() {
-        type ParseCase<'a> = (
+    fn table_of_forms() {
+        type Case<'a> = (
             &'a str,
             Option<&'a str>,
             ImageKind,
@@ -352,28 +413,74 @@ mod tests {
             &'a str,
             &'a str,
         );
-        let cases: &[ParseCase] = &[
-            // raw, fallback, default kind, repo, kind, name, tag
+        let def = Some("https://repo.slopkit.dev");
+        let cases: &[Case] = &[
+            // raw, fallback, default kind → repo, kind, name, tag
+            (
+                "deepwriter",
+                def,
+                ImageKind::Layer,
+                "https://repo.slopkit.dev",
+                ImageKind::Agent,
+                "deepwriter",
+                "latest",
+            ),
+            (
+                "deepwriter:v2",
+                def,
+                ImageKind::Agent,
+                "https://repo.slopkit.dev",
+                ImageKind::Agent,
+                "deepwriter",
+                "v2",
+            ),
+            (
+                "repo.slopkit.dev/deepwriter:latest",
+                None,
+                ImageKind::Agent,
+                "https://repo.slopkit.dev",
+                ImageKind::Agent,
+                "deepwriter",
+                "latest",
+            ),
+            (
+                "ghcr.io/acme/deepwriter:v2",
+                None,
+                ImageKind::Agent,
+                "https://ghcr.io/acme",
+                ImageKind::Agent,
+                "deepwriter",
+                "v2",
+            ),
+            (
+                "localhost:5000/deepwriter",
+                None,
+                ImageKind::Agent,
+                "https://localhost:5000",
+                ImageKind::Agent,
+                "deepwriter",
+                "latest",
+            ),
             (
                 "repo.slopkit.dev/agents/x",
                 None,
-                ImageKind::Agent,
+                ImageKind::Layer,
                 "https://repo.slopkit.dev",
                 ImageKind::Agent,
                 "x",
                 "latest",
             ),
             (
-                "s3://bucket/prefix/agents/x@1.2.3",
+                "repo.slopkit.dev/layers/base:dev",
                 None,
                 ImageKind::Agent,
-                "s3://bucket/prefix",
-                ImageKind::Agent,
-                "x",
-                "1.2.3",
+                "https://repo.slopkit.dev",
+                ImageKind::Layer,
+                "base",
+                "dev",
             ),
             (
-                "https://host/layers/y@dev",
+                "https://host/layers/y/tags/dev",
                 None,
                 ImageKind::Agent,
                 "https://host",
@@ -382,25 +489,52 @@ mod tests {
                 "dev",
             ),
             (
-                "https://host/agents/x@v1",
+                "https://host/prefix/agents/x/tags/v1/",
                 None,
                 ImageKind::Layer,
-                "https://host",
+                "https://host/prefix",
                 ImageKind::Agent,
                 "x",
                 "v1",
             ),
             (
-                "deepwriter@stable",
-                Some("https://repo.slopkit.dev"),
+                "https://host/agents/x:v3",
+                None,
                 ImageKind::Layer,
-                "https://repo.slopkit.dev",
+                "https://host",
                 ImageKind::Agent,
-                "deepwriter",
-                "stable",
+                "x",
+                "v3",
             ),
             (
-                "repo.slopkit.dev/agents/x@",
+                "https://host/agents/x",
+                None,
+                ImageKind::Layer,
+                "https://host",
+                ImageKind::Agent,
+                "x",
+                "latest",
+            ),
+            (
+                "s3://bucket/prefix/agents/x:1.2.3",
+                None,
+                ImageKind::Agent,
+                "s3://bucket/prefix",
+                ImageKind::Agent,
+                "x",
+                "1.2.3",
+            ),
+            (
+                "s3://bucket/agents/x/tags/1",
+                None,
+                ImageKind::Agent,
+                "s3://bucket",
+                ImageKind::Agent,
+                "x",
+                "1",
+            ),
+            (
+                "repo.slopkit.dev/agents/x:",
                 None,
                 ImageKind::Agent,
                 "https://repo.slopkit.dev",
@@ -415,42 +549,77 @@ mod tests {
             assert_eq!(got.kind, *kind, "kind for {raw}");
             assert_eq!(got.name, *name, "name for {raw}");
             assert_eq!(got.tag, *tag, "tag for {raw}");
+            assert_eq!(got.digest, None, "digest for {raw}");
         }
     }
 
     #[test]
-    fn parse_errors_match_ts_text() {
+    fn digests() {
+        let r = parse_image_ref(
+            &format!("deepwriter#{DIGEST}"),
+            Some("https://repo.slopkit.dev"),
+            ImageKind::Agent,
+        )
+        .unwrap();
+        assert_eq!(r.digest.as_deref(), Some(DIGEST));
+        assert_eq!(
+            format_image_ref(&r),
+            format!(
+                "https://repo.slopkit.dev/agents/deepwriter/digests/{}",
+                DIGEST.replace(':', "-")
+            )
+        );
+        let back = parse_image_ref(&format_image_ref(&r), None, ImageKind::Agent).unwrap();
+        assert_eq!(back, r);
+        let e = parse_image_ref("x#sha256:zz", Some("https://r"), ImageKind::Agent).unwrap_err();
+        assert!(e.message.contains("invalid digest"), "{}", e.message);
+    }
+
+    #[test]
+    fn format_round_trips() {
+        for raw in [
+            "https://repo.slopkit.dev/layers/base/tags/latest",
+            "https://host/prefix/agents/x/tags/v1",
+            "s3://bucket/agents/x/tags/1",
+        ] {
+            let r = parse_image_ref(raw, None, ImageKind::Agent).unwrap();
+            assert_eq!(format_image_ref(&r), raw);
+        }
+    }
+
+    #[test]
+    fn short_form() {
+        let def = Some("https://repo.slopkit.dev");
+        let r = parse_image_ref("deepwriter:v2", def, ImageKind::Agent).unwrap();
+        assert_eq!(short_image_ref(&r, def), "deepwriter:v2");
+        let r = parse_image_ref("repo.slopkit.dev/layers/base", None, ImageKind::Agent).unwrap();
+        assert_eq!(short_image_ref(&r, def), "layer:base:latest");
+        let r = parse_image_ref("ghcr.io/acme/x:1", None, ImageKind::Agent).unwrap();
+        assert_eq!(short_image_ref(&r, def), "ghcr.io/acme/x:1");
+    }
+
+    #[test]
+    fn errors_name_the_problem() {
         let e = parse_image_ref("  ", None, ImageKind::Agent).unwrap_err();
         assert_eq!(e.message, "empty image name");
 
         let e = parse_image_ref("deepwriter@latest", None, ImageKind::Agent).unwrap_err();
         assert_eq!(
             e.message,
-            "image 'deepwriter@latest' has no repository URL — pass s3://…/{agents|layers}/deepwriter@latest or configure repositories in $XDG_CONFIG_HOME/rig/config.toml"
+            "invalid image 'deepwriter@latest' — tags use ':' (name:tag); '@' names a runner"
         );
 
-        let e = parse_image_ref("a/b:c/d", None, ImageKind::Agent).unwrap_err();
-        assert_eq!(
-            e.message,
-            "invalid image 'a/b:c/d' — expected s3://bucket[/prefix]/{agents|layers}/name@tag or host/name[:tag]"
-        );
+        let e = parse_image_ref("deepwriter:latest", None, ImageKind::Agent).unwrap_err();
+        assert!(e.message.contains("has no repository URL"), "{}", e.message);
 
-        let e = parse_image_ref(
-            "lib/name@tag",
-            Some("https://repo.slopkit.dev"),
-            ImageKind::Agent,
-        )
-        .unwrap_err();
-        assert_eq!(
-            e.message,
-            "invalid image 'lib/name@tag' — expected s3://bucket[/prefix]/{agents|layers}/name@tag or host/name[:tag]"
-        );
-
-        let e = parse_image_ref("https://host/layers/y:dev", None, ImageKind::Agent).unwrap_err();
-        assert_eq!(
-            e.message,
-            "invalid image name 'y:dev' — use letters, digits, . _ - only (no path separators)"
-        );
+        for bad in ["lib/name:tag", "a/b:c/d", "https://host/x", "https://host"] {
+            let e = parse_image_ref(bad, Some("https://r"), ImageKind::Agent).unwrap_err();
+            assert!(
+                e.message.starts_with("invalid image"),
+                "{bad}: {}",
+                e.message
+            );
+        }
 
         let e = with_https("ftp://host/x").unwrap_err();
         assert_eq!(

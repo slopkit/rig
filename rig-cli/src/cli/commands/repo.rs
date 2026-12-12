@@ -7,7 +7,7 @@ use crate::registry::publish::{
     load_catalog, remove_repo_artifact, resolve_repo_remove_target, s3_client_for_repo,
     S3CatalogFetch, DEFAULT_REPOSITORY,
 };
-use crate::session::secrets_s3::load_s3_credentials;
+use rig_core::session::secrets_s3::load_s3_credentials;
 
 pub fn run(root: &Path, target: &str, repo: Option<&str>, dry_run: bool, out: &Output) -> i32 {
     let default_repo = repo.unwrap_or(DEFAULT_REPOSITORY);

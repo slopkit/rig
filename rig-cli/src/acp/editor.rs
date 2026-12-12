@@ -6,6 +6,7 @@
 //! values its "Local ACP command" wizard asks for instead of editing anything.
 
 use rig_core::core::error::RigError;
+use rig_nix::bin::which_on_path;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +29,7 @@ impl Editor {
     /// The editor a bare `--editor` flag means when the user wrote `auto`.
     pub fn detect() -> Self {
         for (binary, editor) in [("zed", Self::Zed), ("t3code", Self::T3)] {
-            if which(binary) {
+            if which_on_path(binary).is_some() {
                 return editor;
             }
         }
@@ -42,17 +43,6 @@ impl Editor {
             Self::None => "none",
         }
     }
-}
-
-fn which(binary: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|path| {
-            std::env::split_paths(&path).any(|dir| {
-                let candidate = dir.join(binary);
-                candidate.is_file()
-            })
-        })
-        .unwrap_or(false)
 }
 
 /// The ACP command line, with the flags the editor has to pass literally.

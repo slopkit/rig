@@ -83,6 +83,29 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          # Evaluation only: building the layer's browser takes about an hour.
+          bundled-hunt-layer = pkgs.runCommand "rig-bundled-hunt-layer" { } ''
+            test "${workspace.rig.layers.hunt.name}" = hunt
+            test "${builtins.concatStringsSep "," workspace.rig.layers.hunt.compose}" = "node,agent-browser"
+            test "${toString (builtins.length workspace.rig.layers.hunt.packages)}" = 1
+            test "${(builtins.head workspace.rig.layers.hunt.skills).name}" = hunt
+            test -f "${(builtins.head workspace.rig.layers.hunt.skills).path}/SKILL.md"
+            test -n "${workspace.rig.layers.hunt.secrets.HUNT_SDK.default}"
+            touch "$out"
+          '';
+          # Evaluation of the pinned decoy and jetlag sources; the packages
+          # build in the sandbox (see the layers' pins).
+          bundled-decoy-jetlag-layers = pkgs.runCommand "rig-bundled-decoy-jetlag-layers" { } ''
+            test "${workspace.rig.layers.decoy.name}" = decoy
+            test "${workspace.rig.layers.jetlag.name}" = jetlag
+            test "${toString (builtins.length workspace.rig.layers.decoy.packages)}" = 1
+            test "${toString (builtins.length workspace.rig.layers.jetlag.packages)}" = 1
+            test -f "${builtins.head workspace.rig.layers.decoy.packages}/bin/decoy"
+            test -f "${builtins.head workspace.rig.layers.jetlag.packages}/bin/jetlag"
+            test -n "${workspace.rig.layers.decoy.secrets.DECOY_SDK.default}"
+            test "${builtins.concatStringsSep "," catalog.agents.hunt.compose}" = "base,secret-guard,shell,git,node,chromium,agent-browser,hunt,decoy,jetlag"
+            touch "$out"
+          '';
         };
     in {
       lib = engine.lib;

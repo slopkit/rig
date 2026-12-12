@@ -114,7 +114,7 @@ fn check_unknown_agent_errors() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("agent 'ghost' not found (agents/ghost)"),
         "got: {stderr:?}"
@@ -130,7 +130,7 @@ fn check_requires_a_workspace() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(stderr.contains("needs a rig workspace"), "got: {stderr:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

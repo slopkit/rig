@@ -122,9 +122,9 @@ mod tests {
     #[test]
     fn image_refs_resolve_without_the_index() {
         let root = std::env::temp_dir();
-        let resolved = resolve_session_agent(&root, &root, "deepwriter@latest").unwrap();
+        let resolved = resolve_session_agent(&root, &root, "deepwriter:latest").unwrap();
         assert_eq!(resolved.source, SessionSource::Image);
-        assert_eq!(resolved.agent, "deepwriter@latest");
+        assert_eq!(resolved.agent, "deepwriter:latest");
     }
 
     #[test]

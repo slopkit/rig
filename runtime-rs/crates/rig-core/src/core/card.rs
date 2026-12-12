@@ -148,6 +148,9 @@ pub struct CardSystemLayer {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CardSystemClosure {
+    /// `sha256:<hex>` of this system's OCI image manifest: the image identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub store_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -236,6 +239,10 @@ pub struct ArtifactCard {
     /// Nix system of the top-level storePath. Set on every published card.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
+    /// `sha256:<hex>` OCI manifest digest of `system`'s image; every system's
+    /// digest is in `systems[*].digest`. A `name#sha256:…` ref matches either.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
     /// Per-system closures for the same name@tag. Pull uses the host entry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub systems: Option<CardSystems>,
@@ -337,7 +344,7 @@ mod tests {
             "tag": "latest",
             "description": "the base layer",
             "repo": "https://repo.slopkit.dev",
-            "image": "https://repo.slopkit.dev/layers/base@latest",
+            "image": "https://repo.slopkit.dev/layers/base/tags/latest",
             "avatarUrl": "https://repo.slopkit.dev/avatars/base.png",
             "compose": ["shell"],
             "depends": [],

@@ -1,6 +1,6 @@
-# The CLI workspace, pinned next to its manifest. Same date as the repo-root
+# The CLI workspace, pinned next to its manifest. Same release as the repo-root
 # rust-toolchain.toml (which is what runtime-rs/ resolves); editing one without
 # the other fails scripts/check-rust-toolchain.sh.
 [toolchain]
-channel = "nightly-2026-10-08"
+channel = "1.99.1"
 components = ["clippy", "rustfmt"]

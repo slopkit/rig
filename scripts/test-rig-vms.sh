@@ -27,7 +27,7 @@ VM_SELECTED=("${VM_GUESTS[@]}")
 VM_ARCHES=(x86_64 aarch64)
 VM_KEEP=0
 VM_BINARY=""
-VM_AGENT="${RIG_VM_AGENT:-agency-tester@latest}"
+VM_AGENT="${RIG_VM_AGENT:-agency-tester:latest}"
 VM_INSTALL_URL="${RIG_VM_INSTALL_URL:-https://rig.slopkit.dev/install.sh}"
 VM_SSH_USER="${RIG_VM_SSH_USER:-}"
 VM_LXC_BASE="${RIG_VM_LXC_BASE:-https://images.linuxcontainers.org/images}"
@@ -178,7 +178,7 @@ Usage: scripts/test-rig-vms.sh [options]
   --only ubuntu-latest,debian   Subset of guests
   --arch x86_64|aarch64       Default: both (KVM if native, else TCG)
   --binary PATH              Push this rig over install.sh's download
-  --agent name@tag          Default: agency-tester@latest
+  --agent name:tag          Default: agency-tester:latest
   --keep                     Leave VMs running (no overlay delete)
 
 Disks are Incus VM images (disk.qcow2) from images.linuxcontainers.org.

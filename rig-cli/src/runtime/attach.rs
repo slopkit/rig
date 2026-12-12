@@ -51,33 +51,16 @@ pub fn read_local_terminal_size() -> (u16, u16) {
     crossterm::terminal::size().unwrap_or((80, 24))
 }
 
-/// Build the authenticated WebSocket URL for a session's `websocketPath`.
+/// [`authenticated_ws_url`] for a session's `websocketPath`, plus the shell's
+/// `raw_secrets` flag. The scheme upgrade and the token live in that one
+/// function, so attach, shell, and exec cannot spell the URL differently.
 pub fn ws_url(
     endpoint: &RuntimeEndpoint,
     websocket_path: &str,
     surface: Surface,
     raw_secrets: bool,
 ) -> String {
-    let base = if let Some(rest) = endpoint.base_url.strip_prefix("https") {
-        format!("wss{rest}")
-    } else if let Some(rest) = endpoint.base_url.strip_prefix("http") {
-        format!("ws{rest}")
-    } else {
-        endpoint.base_url.clone()
-    };
-    let path = if websocket_path.starts_with('/') {
-        websocket_path.to_string()
-    } else {
-        format!("/{websocket_path}")
-    };
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    serializer.append_pair("access_token", &endpoint.token);
-    let mut url = format!(
-        "{}{}?{}",
-        base.trim_end_matches('/'),
-        path,
-        serializer.finish()
-    );
+    let mut url = authenticated_ws_url(endpoint, websocket_path);
     if surface == Surface::Shell && raw_secrets {
         url.push_str("&raw_secrets=1");
     }

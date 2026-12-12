@@ -46,20 +46,54 @@ pub(super) const START_AGENT_SCRIPT: &str = r##"
     }
     function parseAgentRef(image) {
       try {
-        const path = new URL(image).pathname.split("/").pop() || image;
-        const at = path.lastIndexOf("@");
-        if (at > 0) return { name: path.slice(0, at), tag: path.slice(at + 1) };
-        return { name: path, tag: "" };
+        // Card URL: …/agents/<name>/tags/<tag> or …/agents/<name>.
+        const parts = new URL(image).pathname.split("/").filter(Boolean);
+        const t = parts.lastIndexOf("tags");
+        if (t > 0 && t + 1 < parts.length) return { name: parts[t - 1], tag: parts[t + 1] };
+        const leaf = parts.pop() || image;
+        const c = leaf.lastIndexOf(":");
+        if (c > 0) return { name: leaf.slice(0, c), tag: leaf.slice(c + 1) };
+        return { name: leaf, tag: "" };
       } catch {
-        const at = image.lastIndexOf("@");
-        if (at > 0) return { name: image.slice(0, at), tag: image.slice(at + 1) };
-        return { name: image, tag: "" };
+        const leaf = image.split("@")[0].split("#")[0].split("/").pop() || image;
+        const c = leaf.lastIndexOf(":");
+        if (c > 0) return { name: leaf.slice(0, c), tag: leaf.slice(c + 1) };
+        return { name: leaf, tag: "" };
       }
     }
+    // The command line under the form says what the same start looks like from
+    // a terminal, so the page teaches the CLI it stands in for.
+    const cmdAgent = document.getElementById("start-cmd-agent");
+    const cmdPrompt = document.getElementById("start-cmd-prompt");
+    const promptField = document.getElementById("start-prompt");
+    const shellQuote = (value) => "'" + value.replace(/'/g, "'\\''") + "'";
+    function paintCmd() {
+      if (cmdAgent) {
+        const image = agentField?.value || "";
+        const hit = agentOptions.find((a) => a.image === image);
+        const ref = hit ? (hit.tag ? hit.name + ":" + hit.tag : hit.name) : image;
+        cmdAgent.textContent = ref ? shellQuote(ref).replace(/^'([\w.:\/@-]+)'$/, "$1") : "<agent>";
+      }
+      if (cmdPrompt) {
+        const text = (promptField?.value || "").trim().replace(/\s+/g, " ");
+        cmdPrompt.replaceChildren();
+        if (text) {
+          const flag = document.createElement("span");
+          flag.className = "flag";
+          flag.textContent = "--prompt";
+          const str = document.createElement("span");
+          str.className = "str";
+          str.textContent = shellQuote(text.length > 140 ? text.slice(0, 140) + "…" : text);
+          cmdPrompt.append(" ", flag, " ", str);
+        }
+      }
+    }
+    promptField?.addEventListener("input", paintCmd);
     function paintAgent(image) {
       if (!agentField) return;
       agentField.value = image || "";
       paintEnv(image);
+      paintCmd();
       if (image) showAgentError("");
       if (!image) { agentFace?.classList.add("is-empty"); return; }
       const hit = agentOptions.find((a) => a.image === image);
@@ -73,7 +107,7 @@ pub(super) const START_AGENT_SCRIPT: &str = r##"
         agentAvatar.setAttribute("initials", (name || "?").slice(0, 2).toUpperCase());
       }
       if (agentName) agentName.textContent = name;
-      if (agentTag) { agentTag.textContent = tag ? "@" + tag : ""; agentTag.hidden = !tag; }
+      if (agentTag) { agentTag.textContent = tag ? ":" + tag : ""; agentTag.hidden = !tag; }
       if (agentNote) {
         const pending = hit?.pulled === false;
         agentNote.textContent = pending ? "pulls on first start" : "";
@@ -83,10 +117,10 @@ pub(super) const START_AGENT_SCRIPT: &str = r##"
     function commitTyped(raw) {
       const value = (raw || "").trim();
       if (!value) return false;
-      const hit = agentOptions.find((a) => a.image === value || a.name === value || a.name + "@" + a.tag === value);
+      const hit = agentOptions.find((a) => a.image === value || a.name === value || a.name + ":" + a.tag === value);
       // A bare filter (for example "agency") is not an image. Only accept a
-      // known option, a name@tag, or something with a repo path.
-      if (!hit && !value.includes("/") && !value.includes("@")) return false;
+      // known option, a name:tag, or something with a repo path.
+      if (!hit && !value.includes("/") && !value.includes(":")) return false;
       paintAgent(hit ? hit.image : value);
       if (agentCombo && hit) agentCombo.setAttribute("value", hit.image);
       return true;

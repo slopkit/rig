@@ -206,15 +206,9 @@ fn ws_scope(tokens: &TokenStore, headers: &HeaderMap, query: &str) -> Option<Acp
             }
         }
     }
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
-        if key == "access_token" || key == "token" {
-            return session_scope(tokens, value);
-        }
-    }
-    None
+    // The `?access_token=`/`?token=` scan is `query_credential`'s job; this
+    // surface only decides what an offered token has to carry.
+    crate::query_credential(query).and_then(|token| session_scope(tokens, token))
 }
 
 fn session_scope(tokens: &TokenStore, token: &str) -> Option<AcpScope> {
@@ -679,6 +673,9 @@ fn new_session_spec(
         workdir,
         guest_workdir: Some(cwd),
         env: Default::default(),
+        workspace: None,
+        pull: Default::default(),
+        home_seed: None,
     })
 }
 
@@ -733,13 +730,12 @@ fn rig_meta(meta: &Option<Meta>) -> Result<RigMeta, agent_client_protocol::Error
         .map_err(|err| invalid_params(format!("invalid _meta.rig: {err}")))
 }
 
-/// `deepwriter` and `repo.slopkit.dev/deepwriter@latest` are the same agent.
+/// `deepwriter` and `repo.slopkit.dev/deepwriter:latest` are the same agent.
 fn same_agent(left: &str, right: &str) -> bool {
-    fn leaf(value: &str) -> &str {
-        let value = value.rsplit('/').next().unwrap_or(value);
-        value.split('@').next().unwrap_or(value)
+    fn leaf(value: &str) -> Option<String> {
+        rig_runtime_core::session_names::image_name_base(value).ok()
     }
-    left == right || leaf(left) == leaf(right)
+    left == right || (leaf(left).is_some() && leaf(left) == leaf(right))
 }
 
 /// What a client could have asked for, for the error when it asked for nothing.
@@ -1174,6 +1170,7 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         record
     }
@@ -1269,7 +1266,7 @@ mod tests {
             record("a", "deepwriter", "/home/dev/one", SessionStatus::Idle),
             record(
                 "b",
-                "repo.slopkit.dev/deepwriter@latest",
+                "repo.slopkit.dev/deepwriter:latest",
                 "/home/dev/one",
                 SessionStatus::Stopped,
             ),
@@ -1652,6 +1649,7 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         let meta = rig_fs_meta(&record).expect("paths");
         let rig = meta.get("rig").expect("rig key");

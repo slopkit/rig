@@ -346,15 +346,16 @@ caller spells `rig_nix::…` — `rig_nix::bin::resolve_nix`, `rig_nix::eval::ev
 `rig_nix::cache::copy_to_cache`, `rig_nix::source::declare_flake_input`. `grep -rn
 "crate::nix\|rig_core::nix" --include=*.rs .` returns no lines.
 
-**No output changed.** argv, the `error: …` / `hint: …` text, and the JSON rig reads
-are the same strings. The one place a type crossed the boundary is the flake-output
-kind: the crate answers the name it was given (`flake_output_kind` returns
-`Some("agent")` / `Some("layer")`) and `ImageKind::from_name` in
+**No output changed in the move.** argv, the `error: …` / `hint: …` text, and the
+JSON rig reads are the same strings. The one place a type crossed the boundary is
+the flake-output kind: the crate answers the name it was given (`flake_output_kind`
+returns `Some("agent")` / `Some("layer")`) and `ImageKind::from_name` in
 `rig-core/src/core/image_ref.rs` maps it back, because the crate does not know rig's
 types. `eval_local_path` takes that name and refuses any other with
 `unknown flake output kind '<kind>' (expected agent or layer)` — a message only
 reachable from a caller that passes a name the CLI never builds, since `inspect`
-branches on `ImageKind` first. That is also why `CHANGELOG.md` gains no entry.
+branches on `ImageKind` first. That is also why the move alone added no
+`CHANGELOG.md` entry.
 
 ### One command line (71ab9f1, merge !88)
 
@@ -374,8 +375,12 @@ and seven did not. `command` replaced both:
   caller that pipes to it.
 
 A call site appends its subcommand to a prefix and hands the result to `run`;
-nothing else in the tree names a flag. Every argv is a pure builder a test calls
-without a process.
+no other Rust code names a flag. The four hand-run build scripts
+(`scripts/build-rig-darwin.sh`, `scripts/build-rig-musl.sh`,
+`scripts/build-runtime-musl.sh`, `scripts/measure-rust-toolchains.sh`) still
+spell a one-token `"nix-command flakes"` sentence in their own `nix shell` line,
+which is not rig's argv. Every argv is a pure builder a test calls without a
+process.
 
 Two behaviour notes ride with it. The bundle write is memoized per cache
 directory, so a process holding two directories gets one bundle each instead of

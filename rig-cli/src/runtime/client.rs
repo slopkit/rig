@@ -16,19 +16,61 @@ pub struct Health {
     pub version: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceStart {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceGranted {
+    pub token: String,
+    pub runner: rig_core::runner::WellKnown,
+}
+
 pub struct RuntimeClient {
     http: reqwest::Client,
+    /// No total deadline: a streamed turn lasts as long as the agent works.
+    stream: reqwest::Client,
     endpoint: RuntimeEndpoint,
 }
 
+/// How a streamed turn ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnEnd {
+    /// The runtime's `stopReason` (`end_turn`, `cancelled`, `max_tokens`, …).
+    Stopped(String),
+    /// The turn failed; the runtime's message.
+    Failed(String),
+}
+
 impl RuntimeClient {
+    pub fn endpoint(&self) -> &RuntimeEndpoint {
+        &self.endpoint
+    }
+
     pub fn new(endpoint: RuntimeEndpoint) -> Result<Self, RigError> {
         let http = crate::core::tls::with_extra_roots(reqwest::Client::builder())
             .danger_accept_invalid_certs(endpoint.insecure_tls)
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| RigError::new(format!("cannot build HTTP client: {e}")))?;
-        Ok(Self { http, endpoint })
+        let stream = crate::core::tls::with_extra_roots(reqwest::Client::builder())
+            .danger_accept_invalid_certs(endpoint.insecure_tls)
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| RigError::new(format!("cannot build HTTP client: {e}")))?;
+        Ok(Self {
+            http,
+            stream,
+            endpoint,
+        })
     }
 
     fn url(&self, path: &str) -> String {
@@ -66,6 +108,35 @@ impl RuntimeClient {
             .bearer_auth(&self.endpoint.token)
     }
 
+    /// The runtime's answer decoded as `T`, or the failure it carried.
+    ///
+    /// A converted route answers one of two ways: a 2xx with a JSON body, or a
+    /// non-2xx whose text is the runtime's own explanation. `failed` and
+    /// `invalid` name the route in those two messages, so the status check and
+    /// the body read live here instead of at each call site. `find` and
+    /// `get_by_name` decide the 404 case before they hand the response over.
+    ///
+    /// The routes that answer a third way keep their own handling: `get` falls
+    /// back to `by-name`, `create_login_ticket` turns any failure into `None`,
+    /// `healthz` and `get_info` report the status with no body, and
+    /// `upload_file` / `redeem_connect_ticket` keep the text because they read
+    /// the JSON themselves.
+    async fn decoded<T: serde::de::DeserializeOwned>(
+        response: reqwest::Response,
+        failed: &str,
+        invalid: &str,
+    ) -> Result<T, RigError> {
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!("{failed}: {status} {body}")));
+        }
+        response
+            .json::<T>()
+            .await
+            .map_err(|e| RigError::new(format!("{invalid}: {e}")))
+    }
+
     pub async fn list(&self) -> Result<Vec<RuntimeSession>, RigError> {
         self.list_include(None).await
     }
@@ -80,23 +151,18 @@ impl RuntimeClient {
             .send()
             .await
             .map_err(connect_error)?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!(
-                "list sessions failed: {status} {body}"
-            )));
-        }
         #[derive(Deserialize)]
         struct Body {
             #[serde(default)]
             sessions: Vec<RuntimeSession>,
         }
-        response
-            .json::<Body>()
-            .await
-            .map(|body| body.sessions)
-            .map_err(|e| RigError::new(format!("invalid sessions response: {e}")))
+        let body = Self::decoded::<Body>(
+            response,
+            "list sessions failed",
+            "invalid sessions response",
+        )
+        .await?;
+        Ok(body.sessions)
     }
 
     pub async fn gc(&self) -> Result<serde_json::Value, RigError> {
@@ -105,15 +171,7 @@ impl RuntimeClient {
             .send()
             .await
             .map_err(connect_error)?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!("gc failed: {status} {body}")));
-        }
-        response
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| RigError::new(format!("invalid gc response: {e}")))
+        Self::decoded::<serde_json::Value>(response, "gc failed", "invalid gc response").await
     }
 
     pub async fn get_by_name(&self, name: &str) -> Result<RuntimeSession, RigError> {
@@ -128,17 +186,8 @@ impl RuntimeClient {
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(RigError::new(format!("session not found: {name}")));
         }
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!(
-                "get session failed: {status} {body}"
-            )));
-        }
-        response
-            .json::<RuntimeSession>()
+        Self::decoded::<RuntimeSession>(response, "get session failed", "invalid session response")
             .await
-            .map_err(|e| RigError::new(format!("invalid session response: {e}")))
     }
 
     /// `GET /v1/sessions/:id`, falling back to `by-name`.
@@ -176,20 +225,16 @@ impl RuntimeClient {
                 .send()
                 .await
                 .map_err(connect_error)?;
-            if response.status().is_success() {
-                return response
-                    .json::<RuntimeSession>()
-                    .await
-                    .map(Some)
-                    .map_err(|e| RigError::new(format!("invalid session response: {e}")));
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                continue;
             }
-            if response.status() != reqwest::StatusCode::NOT_FOUND {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                return Err(RigError::new(format!(
-                    "get session failed: {status} {body}"
-                )));
-            }
+            return Self::decoded::<RuntimeSession>(
+                response,
+                "get session failed",
+                "invalid session response",
+            )
+            .await
+            .map(Some);
         }
         Ok(None)
     }
@@ -201,17 +246,397 @@ impl RuntimeClient {
             .send()
             .await
             .map_err(connect_error)?;
+        Self::decoded::<RuntimeSession>(
+            response,
+            "create session failed",
+            "invalid session response",
+        )
+        .await
+    }
+
+    /// `POST /v1/sessions/:id/prompt`: run one turn, handing each streamed ACP
+    /// update to `on_update` as it arrives. Dropping the future closes the
+    /// response, which cancels the turn on the runtime.
+    pub async fn prompt_stream(
+        &self,
+        id: &str,
+        prompt: &str,
+        mut on_update: impl FnMut(&serde_json::Value),
+    ) -> Result<TurnEnd, RigError> {
+        let mut response = self
+            .stream
+            .post(self.url(&format!("/v1/sessions/{}/prompt", encode(id))))
+            .bearer_auth(&self.endpoint.token)
+            .json(&serde_json::json!({ "prompt": prompt }))
+            .send()
+            .await
+            .map_err(connect_error)?;
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
             return Err(RigError::new(format!(
-                "create session failed: {status} {text}"
+                "prompt failed: {status} {}",
+                text.trim()
+            )));
+        }
+        let mut lines = NdjsonLines::default();
+        loop {
+            let chunk = response
+                .chunk()
+                .await
+                .map_err(|e| RigError::new(format!("the turn stream broke: {e}")))?;
+            let Some(chunk) = chunk else {
+                return Err(RigError::new(
+                    "the runtime closed the turn stream before the turn ended",
+                ));
+            };
+            for value in lines.push(&chunk) {
+                if let Some(update) = value.get("update") {
+                    on_update(update);
+                } else if let Some(result) = value.get("result") {
+                    let reason = result
+                        .get("stopReason")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("end_turn");
+                    return Ok(TurnEnd::Stopped(reason.to_string()));
+                } else if let Some(error) = value.get("error") {
+                    let message = error
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("the turn failed");
+                    return Ok(TurnEnd::Failed(message.to_string()));
+                }
+            }
+        }
+    }
+
+    /// Stream a session's overlay parts (`POST /v1/sessions/{id}/export`)
+    /// into `sink`, which returns false to stop.
+    pub async fn export_overlay(
+        &self,
+        id_or_name: &str,
+        now: bool,
+        mut sink: impl FnMut(Vec<u8>) -> bool,
+    ) -> Result<(), RigError> {
+        let session = self.get(id_or_name).await?;
+        let mut response = self
+            .stream
+            .post(self.url(&format!("/v1/sessions/{}/export", encode(&session.id))))
+            .bearer_auth(&self.endpoint.token)
+            .json(&serde_json::json!({ "now": now }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::NOT_FOUND && text.trim().is_empty() {
+                return Err(RigError::new(
+                    "this runtime cannot export sessions; update it (`rig runtime restart` for a local one)",
+                ));
+            }
+            return Err(RigError::new(format!(
+                "export failed: {status} {}",
+                text.trim()
+            )));
+        }
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| RigError::new(format!("the export stream broke: {e}")))?
+        {
+            if !sink(chunk.to_vec()) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// `POST /v1/sessions/import`: start a new session from a plain overlay
+    /// parts stream. The body streams; nothing of it is buffered here.
+    pub async fn import_overlay(
+        &self,
+        name: Option<&str>,
+        body: reqwest::Body,
+    ) -> Result<RuntimeSession, RigError> {
+        let query = name
+            .map(|name| format!("?name={}", encode(name)))
+            .unwrap_or_default();
+        let response = self
+            .stream
+            .post(self.url(&format!("/v1/sessions/import{query}")))
+            .bearer_auth(&self.endpoint.token)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
+            .body(body)
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::NOT_FOUND && text.trim().is_empty() {
+                return Err(RigError::new(
+                    "this runtime cannot import sessions; update it (`rig runtime restart` for a local one)",
+                ));
+            }
+            return Err(RigError::new(format!(
+                "import failed: {status} {}",
+                text.trim()
             )));
         }
         response
             .json::<RuntimeSession>()
             .await
             .map_err(|e| RigError::new(format!("invalid session response: {e}")))
+    }
+
+    /// `POST /v1/store/missing`: which of `paths` the runner's store lacks.
+    pub async fn store_missing(&self, paths: &[String]) -> Result<Vec<String>, RigError> {
+        let response = self
+            .authed(reqwest::Method::POST, "/v1/store/missing")
+            .json(&serde_json::json!({ "paths": paths }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(RigError::new(
+                "this runner cannot take a closure push; update it",
+            ));
+        }
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(RigError::new(format!(
+                "the runner refused the closure push: {status} {}",
+                body.get("error").and_then(|e| e.as_str()).unwrap_or("")
+            )));
+        }
+        Ok(body
+            .get("missing")
+            .and_then(|m| m.as_array())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// `POST /v1/images`: an image file holding the layers the runner lacks.
+    pub async fn push_image(&self, body: reqwest::Body) -> Result<serde_json::Value, RigError> {
+        let response = self
+            .stream
+            .post(self.url("/v1/images"))
+            .bearer_auth(&self.endpoint.token)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/vnd.oci.image.layout.v1+tar",
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(connect_error)?;
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(RigError::new(format!(
+                "the runner refused the image: {status} {}",
+                body.get("error").and_then(|e| e.as_str()).unwrap_or("")
+            )));
+        }
+        Ok(body)
+    }
+
+    /// `POST /v1/sessions/import` with a sealed overlay file, for the runner
+    /// to open with its own key.
+    pub async fn import_sealed_overlay(
+        &self,
+        name: Option<&str>,
+        file: &std::path::Path,
+    ) -> Result<RuntimeSession, RigError> {
+        let query = name
+            .map(|name| format!("?name={}", encode(name)))
+            .unwrap_or_default();
+        let handle = tokio::fs::File::open(file)
+            .await
+            .map_err(|e| RigError::new(format!("cannot open {}: {e}", file.display())))?;
+        let stream = futures_util::stream::unfold(handle, |mut handle| async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = vec![0u8; 256 * 1024];
+            match handle.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((Ok::<_, std::io::Error>(buf), handle))
+                }
+                Err(e) => Some((Err(e), handle)),
+            }
+        });
+        let response = self
+            .stream
+            .post(self.url(&format!("/v1/sessions/import{query}")))
+            .bearer_auth(&self.endpoint.token)
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                "application/vnd.oci.image.layout.v1+tar",
+            )
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!(
+                "import failed: {status} {}",
+                text.trim()
+            )));
+        }
+        response
+            .json::<RuntimeSession>()
+            .await
+            .map_err(|e| RigError::new(format!("invalid session response: {e}")))
+    }
+
+    /// `DELETE /v1/sessions/:id`.
+    pub async fn delete(&self, id: &str) -> Result<(), RigError> {
+        let response = self
+            .authed(
+                reqwest::Method::DELETE,
+                &format!("/v1/sessions/{}", encode(id)),
+            )
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!(
+                "delete failed: {status} {}",
+                text.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// `GET /.well-known/rig`: the runner's DID and age recipient. Public.
+    /// `POST /v1/ssh-keys`: let `key` log in to the built-in SSH server as
+    /// this client's token.
+    pub async fn add_ssh_key(&self, key: &str, label: &str) -> Result<(), RigError> {
+        let response = self
+            .authed(reqwest::Method::POST, "/v1/ssh-keys")
+            .json(&serde_json::json!({ "key": key, "label": label }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        Err(RigError::new(format!(
+            "{status} {}",
+            body.get("error").and_then(|e| e.as_str()).unwrap_or("")
+        )))
+    }
+
+    pub async fn well_known(&self) -> Result<rig_core::runner::WellKnown, RigError> {
+        let response = self
+            .http
+            .get(self.url("/.well-known/rig"))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(RigError::new(format!(
+                "{} has no runner identity; update it",
+                self.endpoint.base_url
+            )));
+        }
+        if !response.status().is_success() {
+            return Err(RigError::new(format!(
+                "{}/.well-known/rig answered {}",
+                self.endpoint.base_url,
+                response.status()
+            )));
+        }
+        response
+            .json()
+            .await
+            .map_err(|e| RigError::new(format!("invalid /.well-known/rig: {e}")))
+    }
+
+    /// `POST /v1/device/authorize`: start a device login. Public.
+    pub async fn device_authorize(&self, client: &str) -> Result<DeviceStart, RigError> {
+        let response = self
+            .http
+            .post(self.url("/v1/device/authorize"))
+            .json(&serde_json::json!({ "client": client }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(RigError::new(format!(
+                "{} cannot log devices in; update it, or pass --token",
+                self.endpoint.base_url
+            )));
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(RigError::new(format!(
+                "device login failed: {status} {}",
+                text.trim()
+            )));
+        }
+        response
+            .json()
+            .await
+            .map_err(|e| RigError::new(format!("invalid device login response: {e}")))
+    }
+
+    /// `POST /v1/device/token`: one poll. `Ok(None)` while it waits.
+    pub async fn device_token(&self, device_code: &str) -> Result<Option<DeviceGranted>, RigError> {
+        let response = self
+            .http
+            .post(self.url("/v1/device/token"))
+            .json(&serde_json::json!({ "deviceCode": device_code }))
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if response.status().is_success() {
+            return response
+                .json()
+                .await
+                .map(Some)
+                .map_err(|e| RigError::new(format!("invalid device token response: {e}")));
+        }
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        match body["error"].as_str().unwrap_or_default() {
+            "authorization_pending" | "slow_down" => Ok(None),
+            "access_denied" => Err(RigError::new("the login was denied")),
+            "expired_token" => Err(RigError::new(
+                "the login code expired before it was approved; run it again",
+            )),
+            other => Err(RigError::new(format!("device login failed: {other}"))),
+        }
+    }
+
+    /// `DELETE /v1/tokens/{id}`.
+    pub async fn revoke_token(&self, id: &str) -> Result<bool, RigError> {
+        let response = self
+            .authed(
+                reqwest::Method::DELETE,
+                &format!("/v1/tokens/{}", encode(id)),
+            )
+            .send()
+            .await
+            .map_err(connect_error)?;
+        Ok(response.status().is_success())
+    }
+
+    pub async fn stop(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
+        self.post_session_action(id_or_name, "stop").await
     }
 
     pub async fn suspend(&self, id_or_name: &str) -> Result<RuntimeSession, RigError> {
@@ -236,15 +661,12 @@ impl RuntimeClient {
             .send()
             .await
             .map_err(connect_error)?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(RigError::new(format!("{action} failed: {status} {text}")));
-        }
-        response
-            .json::<RuntimeSession>()
-            .await
-            .map_err(|e| RigError::new(format!("invalid session response: {e}")))
+        Self::decoded::<RuntimeSession>(
+            response,
+            &format!("{action} failed"),
+            "invalid session response",
+        )
+        .await
     }
 
     /// Poll until the session leaves `creating`, reporting each change.
@@ -395,6 +817,27 @@ impl RuntimeClient {
     }
 }
 
+/// Splits a byte stream into JSON lines; a line split across chunks is held
+/// until its newline arrives, and a line that is not JSON is skipped.
+#[derive(Default)]
+pub struct NdjsonLines {
+    buffer: Vec<u8>,
+}
+
+impl NdjsonLines {
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<serde_json::Value> {
+        self.buffer.extend_from_slice(chunk);
+        let mut values = Vec::new();
+        while let Some(at) = self.buffer.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.buffer.drain(..=at).collect();
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) {
+                values.push(value);
+            }
+        }
+        values
+    }
+}
+
 pub fn include_query(include: Option<&str>) -> String {
     match include {
         Some(value) if !value.is_empty() => format!("?include={value}"),
@@ -413,6 +856,17 @@ fn connect_error(e: reqwest::Error) -> RigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ndjson_lines_survive_any_chunking() {
+        let mut lines = NdjsonLines::default();
+        assert!(lines.push(b"{\"update\":{\"a\"").is_empty());
+        let values = lines.push(b":1}}\nnot json\n{\"result\":{}}\n{\"x\"");
+        assert_eq!(values.len(), 2);
+        assert_eq!(values[0]["update"]["a"], 1);
+        assert!(values[1].get("result").is_some());
+        assert_eq!(lines.push(b":2}\n")[0]["x"], 2);
+    }
 
     #[test]
     fn include_query_params() {

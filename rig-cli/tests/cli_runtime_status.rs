@@ -10,8 +10,8 @@ fn status_down_reports_failure() {
         .code(1);
     let combined = format!(
         "{}{}",
-        String::from_utf8_lossy(&assert.get_output().stdout),
-        String::from_utf8_lossy(&assert.get_output().stderr)
+        common::stdout_of(&assert),
+        common::stderr_of(&assert)
     );
     assert!(combined.contains("runtime: down"), "got: {combined}");
 }

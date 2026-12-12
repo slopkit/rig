@@ -1,12 +1,9 @@
 //! Webhook auth: HMAC + shared-token verification. Vendor-blind.
 
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use rig_core::core::digest::hmac_sha256_hex;
 
 use super::catalog::TriggerProvider;
 use crate::constant_time;
-
-type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, Clone, Default)]
 pub struct AuthContext {
@@ -56,13 +53,6 @@ pub fn interpolate_message(template: &str, ctx: &AuthContext) -> String {
 
 const SUPPORTED_HMAC_ALGORITHM: &str = "sha256";
 
-fn hmac_sha256_hex(secret: &str, message: &str) -> String {
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC any key");
-    mac.update(message.as_bytes());
-    let bytes = mac.finalize().into_bytes();
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 pub fn verify_hmac(provider: &TriggerProvider, secret: &str, ctx: &AuthContext) -> bool {
     let Some(hmac) = &provider.auth.hmac else {
         return true;
@@ -78,7 +68,11 @@ pub fn verify_hmac(provider: &TriggerProvider, secret: &str, ctx: &AuthContext) 
         return false;
     };
     let message = interpolate_message(&hmac.message, ctx);
-    let expected = format!("{}{}", hmac.prefix, hmac_sha256_hex(secret, &message));
+    let expected = format!(
+        "{}{}",
+        hmac.prefix,
+        hmac_sha256_hex(secret.as_bytes(), message.as_bytes())
+    );
     constant_time::eq(header, &expected)
 }
 
@@ -147,7 +141,7 @@ mod tests {
         let mut c = ctx();
         c.headers.insert(
             "x-sig".into(),
-            format!("sha256={}", hmac_sha256_hex("s", "{\"a\":1}")),
+            format!("sha256={}", hmac_sha256_hex(b"s", b"{\"a\":1}")),
         );
         c.headers.insert("x-token".into(), "s".into());
         assert!(verify_provider_auth(&provider, "s", &c));

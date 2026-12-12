@@ -139,3 +139,13 @@ pub fn rig_with_user_config(base: &Path, body: Option<&str>) -> Command {
     cmd.env("RIG_USER_CONFIG", path);
     cmd
 }
+
+/// What a command wrote to stderr, lossily decoded.
+pub fn stderr_of(assert: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&assert.get_output().stderr).to_string()
+}
+
+/// What a command wrote to stdout, lossily decoded.
+pub fn stdout_of(assert: &assert_cmd::assert::Assert) -> String {
+    String::from_utf8_lossy(&assert.get_output().stdout).to_string()
+}

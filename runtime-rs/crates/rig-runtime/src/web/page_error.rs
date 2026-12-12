@@ -2,21 +2,23 @@
 
 use rig_core::core::html::{esc, NavItem};
 
-use super::shell::{page_document, page_scripts, site_navbar, Page};
+use super::shell::{page_document, page_scripts, site_footer, site_navbar, Page};
 
 /// A form or route failed. Render a page, not a bare text body: the browser
 /// keeps the session list and a link back.
 pub(super) fn render_error_page(title: &str, message: &str, token_state: &str) -> String {
     let body = format!(
-        r##"  <div class="page-shell">
-    <div class="hero">
+        r##"  <main class="page-shell sk-main" id="main">
+    <div class="hero panel is-error">
       <h1 class="hero-title">{title}</h1>
       <p class="hero-lede">{message}</p>
-      <p><a class="chip" href="/">Back to sessions</a></p>
+      <p class="panel-actions"><a class="sk-button" href="/">Back to sessions</a></p>
     </div>
-  </div>"##,
+  </main>
+  {footer}"##,
         title = esc(title),
         message = esc(message),
+        footer = site_footer(),
     );
     page_document(Page {
         title,

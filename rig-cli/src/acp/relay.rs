@@ -43,7 +43,7 @@ pub struct RelayOptions<'a> {
     /// binds the client path when it can.
     pub workdir: Option<Value>,
     /// File synchronization, for a runtime that does not share this machine.
-    pub sync: Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>>,
+    pub sync: Option<std::sync::Arc<dyn crate::sync::SyncControl>>,
     pub version: &'a str,
 }
 
@@ -77,7 +77,7 @@ struct Relay {
 struct RelayOptionsOwned {
     agent: Option<String>,
     workdir: Option<Value>,
-    sync: Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>>,
+    sync: Option<std::sync::Arc<dyn crate::sync::SyncControl>>,
     version: String,
 }
 
@@ -546,7 +546,7 @@ fn default_workdir(cwd: &str) -> Value {
 /// synced, and unique per absolute path so two projects named the same do not
 /// share a directory. The hash is FNV-1a rather than `DefaultHasher`, whose key
 /// is not guaranteed across builds.
-fn project_workdir_name(cwd: &str) -> String {
+pub(crate) fn project_workdir_name(cwd: &str) -> String {
     let path = cwd.trim_end_matches('/');
     let base = path
         .rsplit('/')
@@ -603,7 +603,7 @@ fn session_fs_update(frame: &Value) -> Option<(&str, SessionFs)> {
 /// and mirroring a project into it would be a surprise, so that case is left
 /// alone with one line.
 fn start_sync_with(
-    sync: &Option<std::sync::Arc<dyn crate::acp::sync::SyncControl>>,
+    sync: &Option<std::sync::Arc<dyn crate::sync::SyncControl>>,
     session: &str,
     client_cwd: &str,
     fs: &SessionFs,
@@ -814,7 +814,7 @@ mod tests {
     /// endpoint is remote.
     struct NoSync;
 
-    impl crate::acp::sync::SyncControl for NoSync {
+    impl crate::sync::SyncControl for NoSync {
         fn session_started(&self, _session: &str, _local: &str, _remote: &str) {}
         fn stopped(&self) {}
     }

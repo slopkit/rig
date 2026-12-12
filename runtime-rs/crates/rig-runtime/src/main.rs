@@ -26,7 +26,11 @@ use serde::Deserialize;
 use serde_json::json;
 
 mod acp_transport;
+mod prompt_stream;
 mod reject;
+mod runner;
+mod ssh_server;
+mod store_push;
 mod web;
 mod webhooks;
 mod ws;
@@ -48,10 +52,18 @@ pub(crate) struct AppState {
     pub(crate) transcript_dist: Option<PathBuf>,
     pub(crate) gc_grace_ms: u64,
     pub(crate) recycle_retention_ms: u64,
+    /// `RIG_TRANSCRIPT_TOKENS`: secrets that read `GET /v1/transcripts/{id}`
+    /// and nothing else. They are not in `tokens`, so every other route's
+    /// check refuses them.
+    pub(crate) transcript_tokens: Arc<Vec<String>>,
     /// One bound shared by the reaper and the manual `POST /v1/gc` handler, so
     /// scheduled and manual passes never run more than the configured number at
     /// once.
     pub(crate) gc_permits: Arc<tokio::sync::Semaphore>,
+    /// Pending `rig runner add` logins.
+    pub(crate) device: Arc<rig_runtime_core::tokens::DeviceFlow>,
+    /// The listener speaks plain HTTP (behind a proxy, or a test).
+    pub(crate) plain: bool,
 }
 
 #[tokio::main]
@@ -86,12 +98,20 @@ async fn main() {
         Ok(registry) => registry,
         Err(err) => exit_with(format!("{SERVICE}: {err}")),
     };
+    registry.set_transcript_retention(std::time::Duration::from_millis(
+        config.transcript_retention_ms,
+    ));
     tracing::info!(
         "{} {} listening on :{} (plain={})",
         SERVICE,
         runtime_version(),
         config.port,
         config.plain
+    );
+    tracing::info!(
+        "transcript retention {} ms, {} transcript reader token(s)",
+        config.transcript_retention_ms,
+        config.transcript_tokens.len()
     );
 
     // Resume persisted sessions in the background, before serving.
@@ -111,17 +131,26 @@ async fn main() {
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
-        tokens: Arc::new(TokenStore::new(
-            config.token.clone(),
-            TokenStore::DEFAULT_SESSION_TTL_MS,
-        )),
+        tokens: Arc::new(
+            match TokenStore::with_durable_file(
+                config.token.clone(),
+                TokenStore::DEFAULT_SESSION_TTL_MS,
+                &config.data_dir.join("runner").join("tokens.json"),
+            ) {
+                Ok(tokens) => tokens,
+                Err(err) => exit_with(format!("{SERVICE}: {err}")),
+            },
+        ),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         repositories: Arc::new(load_user_repositories()),
         data_dir: config.data_dir.clone(),
         transcript_dist,
         gc_grace_ms: config.gc_grace_ms,
         recycle_retention_ms: config.recycle_retention_ms,
+        transcript_tokens: Arc::new(config.transcript_tokens.clone()),
         gc_permits: gc_permits.clone(),
+        device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
+        plain: config.plain,
     };
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
@@ -169,6 +198,30 @@ async fn main() {
     });
 
     let shutdown_state = state.clone();
+    #[cfg(unix)]
+    {
+        let socket = rig_core::runner::runtime_socket_path(&config.data_dir);
+        let local = router(state.clone());
+        let token = config.token.clone();
+        tokio::spawn(async move {
+            if let Err(err) = serve_unix(&socket, local, token).await {
+                tracing::warn!("no Unix socket at {}: {err}", socket.display());
+            }
+        });
+    }
+    if let Some(addr) = std::env::var("RIG_SSH_LISTEN")
+        .ok()
+        .filter(|v| !v.is_empty())
+    {
+        let app = router(state.clone());
+        let tokens = state.tokens.clone();
+        let registry = state.registry.clone();
+        tokio::spawn(async move {
+            if let Err(err) = ssh_server::serve(addr, registry.identity(), tokens, app).await {
+                tracing::warn!("no SSH server: {err}");
+            }
+        });
+    }
     let app = router(state);
 
     let budget = ShutdownBudget {
@@ -284,6 +337,41 @@ async fn serve_tls(
         .map_err(|e| e.to_string())
 }
 
+/// The runtime's own Unix socket. Only this user can open it (mode 0600), so
+/// a peer is the operator: every request is administrative, exactly as if it
+/// carried the configured token. `rig runner dial-stdio` bridges it to stdio,
+/// which is how `ssh host rig runner dial-stdio` reaches a runner through the
+/// host's own sshd.
+#[cfg(unix)]
+async fn serve_unix(path: &std::path::Path, app: Router, token: String) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // A socket left by a runtime that died is in the way; a live one answers.
+    if tokio::net::UnixStream::connect(path).await.is_ok() {
+        return Err("another runtime is listening there".into());
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = tokio::net::UnixListener::bind(path).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    let bearer: axum::http::HeaderValue = format!("Bearer {token}")
+        .parse()
+        .map_err(|_| "the runtime token is not a valid header value".to_string())?;
+    let app = app.layer(middleware::from_fn(
+        move |mut request: axum::extract::Request, next: Next| {
+            let bearer = bearer.clone();
+            async move {
+                request.headers_mut().insert(header::AUTHORIZATION, bearer);
+                next.run(request).await
+            }
+        },
+    ));
+    tracing::info!("listening on {}", path.display());
+    axum::serve(listener, app).await.map_err(|e| e.to_string())
+}
+
 fn exit_with(message: String) -> ! {
     eprintln!("{message}");
     std::process::exit(1)
@@ -300,6 +388,14 @@ fn router(state: AppState) -> Router {
             state.clone(),
             require_session_create,
         ));
+    // `GET /v1/transcripts/{id}` answers to the administrative token or to a
+    // `RIG_TRANSCRIPT_TOKENS` entry, and a transcript token answers nowhere else.
+    let transcripts = Router::new()
+        .route("/transcripts/{id}", get(get_transcript))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_transcript_read,
+        ));
     let api = Router::new()
         .route("/sessions", get(list_sessions))
         .route("/sessions/by-name/{name}", get(get_by_name))
@@ -307,13 +403,21 @@ fn router(state: AppState) -> Router {
         .route("/sessions/{id}/suspend", post(suspend_session))
         .route("/sessions/{id}/resume", post(resume_session))
         .route("/sessions/{id}/stop", post(stop_session))
+        .route("/sessions/{id}/export", post(export_session))
+        .route(
+            "/sessions/import",
+            post(import_session).layer(axum::extract::DefaultBodyLimit::disable()),
+        )
         .route("/sessions/{id}/attach", get(attach_info))
         .route("/sessions/{id}/shell", get(shell_info))
         .route("/sessions/{id}/acp", post(acp_request))
+        .route("/sessions/{id}/prompt", post(prompt_stream::prompt_session))
         .route("/sessions/{id}/token", post(mint_session_token))
         .route("/login-tickets", post(mint_login_ticket))
         .route("/connect-tickets", post(mint_connect_ticket))
         .route("/gc", post(run_gc))
+        .route("/tokens", get(runner::list_tokens))
+        .route("/tokens/{id}", axum::routing::delete(runner::revoke_token))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
@@ -323,12 +427,31 @@ fn router(state: AppState) -> Router {
                 .route("/sessions/{id}/logs/ws", get(ws::logs_ws))
                 .route("/sessions/{id}/attach/ws", get(ws::attach_ws))
                 .route("/sessions/{id}/shell/ws", get(ws::shell_ws))
+                .route("/sessions/{id}/tty/ws", get(ws::tty_ws))
                 .route("/sessions/{id}/exec/ws", get(ws::exec_ws)),
         )
         // The ticket is the credential here, so this route sits outside the
         // bearer layer on purpose.
-        .merge(Router::new().route("/connect-tickets/redeem", post(redeem_connect_ticket)))
-        .merge(scoped);
+        .merge(
+            Router::new()
+                .route("/connect-tickets/redeem", post(redeem_connect_ticket))
+                // The device code is the poller's credential; authorize is
+                // public and bounded (`DeviceFlow::MAX_PENDING`).
+                .route("/device/authorize", post(runner::authorize))
+                .route("/device/token", post(runner::token))
+                // Any durable token may bind a key to itself; the handler
+                // checks the credential, because the bearer layer would also
+                // admit tokens that cannot hold one.
+                .route("/ssh-keys", post(runner::add_ssh_key))
+                // `store:write` or administrative, checked in the handlers.
+                .route("/store/missing", post(store_push::missing))
+                .route(
+                    "/images",
+                    post(store_push::import).layer(axum::extract::DefaultBodyLimit::disable()),
+                ),
+        )
+        .merge(scoped)
+        .merge(transcripts);
 
     let web = web::routes(state.clone());
     let acp = acp_transport::acp_router(
@@ -342,6 +465,7 @@ fn router(state: AppState) -> Router {
     ));
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/.well-known/rig", get(runner::well_known))
         .route("/v1/agents/{agent}/{*route}", post(webhooks::webhook))
         .nest("/v1", api)
         .merge(session_data_routes(state.clone()))
@@ -389,28 +513,62 @@ async fn require_bearer(
     }
 }
 
+/// `GET /v1/transcripts/{id}`: the administrative token, or one of
+/// `RIG_TRANSCRIPT_TOKENS` compared in constant time. Session tokens and
+/// tickets are refused here; a runner login counts only when it carries the
+/// admin scope (`*`), as on every admin route.
+///
+/// The administrative token arrives as it does everywhere. A reader token is a
+/// machine credential and counts only as `Authorization: Bearer`: one pasted
+/// into the web settings (the token cookie) or a URL opens nothing.
+async fn require_transcript_read(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let admin = authorized_admin(&state, request.headers());
+    let reader = bearer_credential(request.headers()).is_some_and(|presented| {
+        rig_runtime_core::transcripts::token_matches(&state.transcript_tokens, &presented)
+    });
+    if admin || reader {
+        next.run(request).await
+    } else {
+        reject::unauthorized()
+    }
+}
+
 /// The secret presented on this request: `Authorization: Bearer` or the token
 /// cookie. Resolving it is [`authenticate`]'s job, not this function's.
-fn presented_credential(headers: &HeaderMap) -> Option<String> {
-    if let Some(value) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(bearer) = value.strip_prefix("Bearer ") {
-            return Some(bearer.trim().to_string());
-        }
+pub(crate) fn presented_credential(headers: &HeaderMap) -> Option<String> {
+    if let Some(bearer) = bearer_credential(headers) {
+        return Some(bearer);
     }
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())?;
     rig_runtime_core::web::read_cookie(Some(cookie), rig_runtime_core::web::TOKEN_COOKIE)
 }
 
-/// Read a `access_token`/`token` value out of a query string.
+/// The `Authorization: Bearer` secret alone, without the cookie fallback.
+fn bearer_credential(headers: &HeaderMap) -> Option<String> {
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())?;
+    value
+        .strip_prefix("Bearer ")
+        .map(|bearer| bearer.trim().to_string())
+}
+
+/// The query-string keys a credential may arrive on. A WebSocket upgrade and a
+/// browser navigation cannot set an `Authorization` header, so both take the
+/// token in the URL; the list lives here so no surface guesses at it.
+pub(crate) const CREDENTIAL_QUERY_KEYS: [&str; 2] = ["access_token", "token"];
+
+/// Read a credential out of a raw query string.
 pub(crate) fn query_credential(query: &str) -> Option<&str> {
     for pair in query.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
             continue;
         };
-        if key == "access_token" || key == "token" {
+        if CREDENTIAL_QUERY_KEYS.contains(&key) {
             return Some(value);
         }
     }
@@ -504,12 +662,20 @@ async fn redeem_connect_ticket(
     if scopes.len() != CONNECT_SCOPES.len() {
         return (StatusCode::UNAUTHORIZED, "ticket is not a connect ticket\n").into_response();
     }
-    let minted = state.tokens.mint(TokenSpec {
-        session_id: None,
-        scopes: CONNECT_SCOPES.iter().map(|s| s.to_string()).collect(),
-        ttl_ms: CONNECT_TOKEN_TTL_MS,
-        one_time: false,
-    });
+    // Durable: an editor configured from a connect link keeps working across a
+    // runtime restart.
+    let minted = match state.tokens.mint_durable(
+        TokenSpec {
+            session_id: None,
+            scopes: CONNECT_SCOPES.iter().map(|s| s.to_string()).collect(),
+            ttl_ms: CONNECT_TOKEN_TTL_MS,
+            one_time: false,
+        },
+        "editor connect link",
+    ) {
+        Ok(minted) => minted,
+        Err(err) => return internal(err),
+    };
     (
         StatusCode::CREATED,
         Json(json!({
@@ -538,6 +704,13 @@ struct CreateSessionBody {
     #[serde(default)]
     guest_workdir: Option<String>,
     env: Option<BTreeMap<String, String>>,
+    /// Workspace directory a catalog agent builds from (`rig run` sends its
+    /// project root). Ignored for image refs.
+    #[serde(default)]
+    workspace: Option<String>,
+    /// `missing`, `always` or `never`; absent picks per ref.
+    #[serde(default)]
+    pull: Option<rig_core::registry::pull::PullPolicy>,
 }
 
 async fn create_session(
@@ -554,6 +727,9 @@ async fn create_session(
         workdir: body.workdir.as_ref().and_then(parse_workdir_spec),
         guest_workdir: body.guest_workdir,
         env: body.env.unwrap_or_default(),
+        workspace: body.workspace,
+        pull: body.pull,
+        home_seed: None,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -593,6 +769,20 @@ async fn get_by_name(State(state): State<AppState>, Path(name): Path<String>) ->
         Ok(Some(record)) => Json(record).into_response(),
         Ok(None) => not_found("session", &name),
         Err(err) => internal(err),
+    }
+}
+
+/// `GET /v1/transcripts/{id}` — the session's stored transcript with each
+/// update's time, live or within `RIG_TRANSCRIPT_RETENTION_MS` of its delete.
+/// `404` once the window has passed or for an id the runtime never had.
+async fn get_transcript(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let registry = state.registry.clone();
+    let lookup = id.clone();
+    match tokio::task::spawn_blocking(move || registry.transcript(&lookup)).await {
+        Ok(Ok(Some(transcript))) => Json(transcript).into_response(),
+        Ok(Ok(None)) => not_found("transcript", &id),
+        Ok(Err(err)) => internal(err),
+        Err(err) => internal(RigError::new(format!("transcript task failed: {err}"))),
     }
 }
 
@@ -973,6 +1163,173 @@ async fn stop_session(State(state): State<AppState>, Path(id): Path<String>) -> 
     }
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ExportBody {
+    /// Snapshot without waiting for the running turn.
+    #[serde(default)]
+    now: bool,
+}
+
+/// `POST /v1/sessions/{id}/export` — the session's overlay as a plain parts
+/// stream (`application/x-tar`). Administrative only: it carries the
+/// session's secrets, which the CLI encrypts before anything touches disk.
+async fn export_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    let body: ExportBody = if body.is_empty() {
+        ExportBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        }
+    };
+    let export = match state.registry.export_overlay(&id, body.now).await {
+        Ok(export) => export,
+        Err(err) => return bad_request_or_not_found(err),
+    };
+    let file = match tokio::fs::File::open(&export.path).await {
+        Ok(file) => file,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("cannot read the overlay: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    let length = file.metadata().await.map(|m| m.len()).ok();
+    // The export (and its snapshot directory) lives as long as the stream.
+    let stream = futures_util::stream::unfold((file, export), |(mut file, export)| async move {
+        use tokio::io::AsyncReadExt;
+        let mut buf = vec![0u8; 256 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((
+                    Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)),
+                    (file, export),
+                ))
+            }
+            Err(e) => Some((Err(e), (file, export))),
+        }
+    });
+    let mut response = Response::new(axum::body::Body::from_stream(stream));
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/x-tar"),
+    );
+    if let Some(length) = length {
+        headers.insert(axum::http::header::CONTENT_LENGTH, length.into());
+    }
+    response
+}
+
+/// The media type of a sealed overlay file, as `rig session export` writes it.
+const SEALED_OVERLAY_MEDIA_TYPE: &str = "application/vnd.oci.image.layout.v1+tar";
+
+#[derive(Deserialize, Default)]
+struct ImportQuery {
+    name: Option<String>,
+    backend: Option<String>,
+}
+
+/// `POST /v1/sessions/import` — start a new session from a plain overlay parts
+/// stream: the inverse of `export`. Administrative only, because the parts
+/// carry the session's env. The body is spooled to the data volume, then the
+/// fork answers `201` with the `creating` record and settles in the background.
+async fn import_session(
+    State(state): State<AppState>,
+    Query(query): Query<ImportQuery>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let spool = match state.registry.import_spool() {
+        Ok(path) => path,
+        Err(err) => return internal(err),
+    };
+    let written = async {
+        let mut file = tokio::fs::File::create(&spool).await?;
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            file.write_all(&chunk.map_err(std::io::Error::other)?)
+                .await?;
+        }
+        file.flush().await
+    }
+    .await;
+    if let Err(e) = written {
+        let _ = tokio::fs::remove_file(&spool).await;
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("the overlay upload broke: {e}\n"),
+        )
+            .into_response();
+    }
+    // Per-session env the caller adds on top of the overlay's, in the same
+    // JSON-object header shape trigger ingress uses.
+    let env: BTreeMap<String, String> = headers
+        .get("x-rig-session-env")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| serde_json::from_str(v).ok())
+        .unwrap_or_default();
+    let options = rig_runtime_core::session_overlay::ForkOptions {
+        name: query.name.filter(|n| !n.is_empty()),
+        env,
+        backend: query.backend.filter(|b| !b.is_empty()),
+    };
+    // A sealed overlay (`--to @this-runner`) is opened with the runner's own
+    // key; plain parts come from a CLI that already decrypted them.
+    let sealed = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with(SEALED_OVERLAY_MEDIA_TYPE));
+    let parts = if sealed {
+        let registry = state.registry.clone();
+        let from = spool.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            let to = registry.import_spool()?;
+            let identity = registry.identity().age_identity()?;
+            let file = std::fs::File::create(&to)
+                .map_err(|e| RigError::new(format!("cannot write {}: {e}", to.display())))?;
+            let result = rig_core::oci::overlay::unseal(&from, &[identity], file);
+            if result.is_err() {
+                let _ = std::fs::remove_file(&to);
+            }
+            result.map(|_| to)
+        })
+        .await
+        .map_err(|e| RigError::new(format!("the decryption task failed: {e}")))
+        .and_then(|r| r);
+        let _ = tokio::fs::remove_file(&spool).await;
+        match opened {
+            Ok(path) => path,
+            Err(err) => return bad_request_or_not_found(err),
+        }
+    } else {
+        spool
+    };
+    let forked = state.registry.fork_overlay(parts.clone(), options).await;
+    let _ = tokio::fs::remove_file(&parts).await;
+    match forked {
+        Ok(record) => (StatusCode::CREATED, Json(record)).into_response(),
+        Err(err) => bad_request_or_not_found(err),
+    }
+}
+
 /// Request body for minting a session token. Both fields are optional; the
 /// scopes default to the ACP transport scope and the TTL to the recommended
 /// five minutes (clamped to one hour).
@@ -1070,6 +1427,16 @@ async fn mint_login_ticket(State(state): State<AppState>) -> Response {
 }
 
 fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<String>) -> Response {
+    socket_info_with(session, websocket_path, note, None)
+}
+
+/// `tty`: the harness terminal's socket, when the agent declares one.
+fn socket_info_with(
+    session: &SessionRecord,
+    websocket_path: String,
+    note: Option<String>,
+    tty: Option<String>,
+) -> Response {
     if !session.status.is_live() {
         return (
             StatusCode::CONFLICT,
@@ -1085,6 +1452,7 @@ fn socket_info(session: &SessionRecord, websocket_path: String, note: Option<Str
         "websocketPath": websocket_path,
         "live": matches!(session.status, SessionStatus::Running | SessionStatus::Idle),
         "note": note,
+        "tty": tty,
     }))
     .into_response()
 }
@@ -1097,7 +1465,12 @@ async fn attach_info(State(state): State<AppState>, Path(id): Path<String>) -> R
                 rig_runtime_core::session_services::session_has_agent_process(&session.id)
                     || rig_runtime_core::session_processes::session_has_processes(&session.id);
             let note = (!has_process).then(|| "no agent process".to_string());
-            socket_info(&session, path, note)
+            let tty = session
+                .fs
+                .as_ref()
+                .and_then(|fs| rig_runtime_core::tty::read_tty(std::path::Path::new(&fs.home_dir)))
+                .map(|_| format!("/v1/sessions/{}/tty/ws", session.id));
+            socket_info_with(&session, path, note, tty)
         }
         Ok(None) => not_found("session", &id),
         Err(err) => internal(err),
@@ -1215,7 +1588,7 @@ fn bad_request_or_not_found(err: rig_core::core::error::RigError) -> Response {
     }
 }
 
-fn internal(err: rig_core::core::error::RigError) -> Response {
+pub(crate) fn internal(err: rig_core::core::error::RigError) -> Response {
     tracing::error!("{err}");
     (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}\n")).into_response()
 }
@@ -1241,30 +1614,44 @@ mod tests {
         AppState {
             token: Arc::new("global-token".to_string()),
             registry,
-            tokens: Arc::new(TokenStore::new(
-                "global-token",
-                TokenStore::DEFAULT_SESSION_TTL_MS,
-            )),
+            tokens: Arc::new(
+                TokenStore::with_durable_file(
+                    "global-token",
+                    TokenStore::DEFAULT_SESSION_TTL_MS,
+                    &dir.join("runner").join("tokens.json"),
+                )
+                .expect("tokens"),
+            ),
             catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
             repositories: Arc::new(Vec::new()),
             data_dir: dir.to_path_buf(),
             transcript_dist: None,
             gc_grace_ms: 0,
             recycle_retention_ms: 0,
+            transcript_tokens: Arc::new(vec![READER_TOKEN.to_string()]),
             gc_permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
+            plain: true,
         }
     }
 
     fn seed_session(state: &AppState) -> String {
+        seed_session_as(state, "repo.slopkit.dev/deepwriter:latest", None)
+    }
+
+    fn seed_session_as(state: &AppState, agent: &str, name: Option<&str>) -> String {
         let mut spec = SessionSpec {
             id: uuid::Uuid::new_v4().to_string(),
-            name: None,
-            agent: "repo.slopkit.dev/deepwriter@latest".to_string(),
+            name: name.map(str::to_string),
+            agent: agent.to_string(),
             backend: "nix".to_string(),
             work: None,
             workdir: None,
             guest_workdir: None,
             env: Default::default(),
+            workspace: None,
+            pull: Default::default(),
+            home_seed: None,
         };
         state.registry.begin_create(&mut spec).expect("create").id
     }
@@ -1298,6 +1685,499 @@ mod tests {
         builder.body(Body::empty()).expect("request")
     }
 
+    fn delete(uri: &str, bearer: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().method("DELETE").uri(uri);
+        if let Some(bearer) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+        }
+        builder.body(Body::empty()).expect("request")
+    }
+
+    /// The one `RIG_TRANSCRIPT_TOKENS` entry `test_state` configures.
+    const READER_TOKEN: &str = "transcript-reader-0123456789abcdef";
+
+    /// The agent mem's reader sees in a transcript.
+    const MEM_AGENT: &str = "agency-developer";
+
+    /// Frames slopkit/mem's reader is tested with (`crates/mem-core/tests/steps.rs`).
+    fn mem_frames() -> Vec<(&'static str, serde_json::Value)> {
+        vec![
+            (
+                "2026-12-09T09:00:01.000Z",
+                json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "go"}}),
+            ),
+            (
+                "2026-12-09T09:00:02.500Z",
+                json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ok"}}),
+            ),
+            (
+                "2026-12-09T09:00:03.000Z",
+                json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "bash", "status": "in_progress", "rawInput": {"command": "cargo test"}}),
+            ),
+            (
+                "2026-12-09T09:00:03.600Z",
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "ok: 3 passed"}}]}),
+            ),
+        ]
+    }
+
+    fn seed_frames(dir: &std::path::Path, id: &str) {
+        let store = rig_runtime_core::store::SessionStore::open(dir).expect("store");
+        for (at, update) in mem_frames() {
+            store
+                .append_session_update(id, at, &update)
+                .expect("append");
+        }
+    }
+
+    /// mem parses `at` with `chrono::DateTime::parse_from_rfc3339`; rig writes
+    /// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+    fn is_millis_rfc3339(value: &serde_json::Value) -> bool {
+        let Some(s) = value.as_str() else {
+            return false;
+        };
+        chrono::DateTime::parse_from_rfc3339(s).is_ok()
+            && s.len() == "2026-12-09T09:00:01.000Z".len()
+            && s.as_bytes()[19] == b'.'
+            && s.ends_with('Z')
+    }
+
+    #[tokio::test]
+    async fn a_deleted_session_is_gone_from_every_lookup_while_its_transcript_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state
+            .registry
+            .set_transcript_retention(std::time::Duration::from_secs(3600));
+        let id = seed_session(&state);
+        let name = state.registry.get(&id).unwrap().unwrap().name.unwrap();
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
+        store
+            .append_session_update(
+                &id,
+                "2026-12-09T09:00:01.000Z",
+                &json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "go"}}),
+            )
+            .unwrap();
+
+        let response = router(state.clone())
+            .oneshot(delete(&format!("/v1/sessions/{id}"), Some("global-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{id}"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            state.clone(),
+            get(
+                &format!("/v1/sessions/by-name/{name}"),
+                Some("global-token"),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) = call(
+            state.clone(),
+            get("/v1/sessions?include=all", Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["sessions"], json!([]));
+        let response = router(state)
+            .oneshot(delete(&format!("/v1/sessions/{id}"), Some("global-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            store.session_updates(&id).unwrap().len(),
+            1,
+            "the transcript outlives the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_transcript_route_serves_what_mem_evaluate_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state
+            .registry
+            .set_transcript_retention(std::time::Duration::from_secs(3600));
+        let id = seed_session_as(&state, MEM_AGENT, Some("agency-1-2-developer"));
+        seed_frames(dir.path(), &id);
+
+        let (status, live) = call(
+            state.clone(),
+            get(&format!("/v1/transcripts/{id}"), Some(READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let keys: std::collections::BTreeSet<&str> = live
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "agent",
+                "createdAt",
+                "deletedAt",
+                "name",
+                "sessionId",
+                "status",
+                "updates"
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(live["sessionId"], json!(id));
+        assert_eq!(live["name"], json!("agency-1-2-developer"));
+        assert_eq!(live["agent"], json!("agency-developer"));
+        assert_eq!(live["status"], json!("creating"));
+        assert!(
+            is_millis_rfc3339(&live["createdAt"]),
+            "{}",
+            live["createdAt"]
+        );
+        assert_eq!(live["deletedAt"], serde_json::Value::Null);
+        let expected: Vec<serde_json::Value> = mem_frames()
+            .into_iter()
+            .map(|(at, update)| json!({"at": at, "update": update}))
+            .collect();
+        assert_eq!(
+            live["updates"],
+            json!(expected),
+            "frames unchanged, in append order"
+        );
+        assert!(live["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|u| is_millis_rfc3339(&u["at"])));
+
+        let response = router(state.clone())
+            .oneshot(delete(&format!("/v1/sessions/{id}"), Some("global-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let (status, kept) = call(
+            state,
+            get(&format!("/v1/transcripts/{id}"), Some(READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(kept["sessionId"], json!(id));
+        assert_eq!(kept["name"], json!("agency-1-2-developer"));
+        assert_eq!(
+            kept["status"],
+            json!("stopped"),
+            "mem: the session has ended"
+        );
+        assert!(
+            is_millis_rfc3339(&kept["deletedAt"]),
+            "{}",
+            kept["deletedAt"]
+        );
+        assert_eq!(kept["createdAt"], live["createdAt"]);
+        assert_eq!(kept["updates"], live["updates"]);
+    }
+
+    #[tokio::test]
+    async fn the_transcript_route_answers_404_for_unknown_and_purged_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call(
+            state.clone(),
+            get("/v1/transcripts/never-was", Some(READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        state
+            .registry
+            .set_transcript_retention(std::time::Duration::from_secs(3600));
+        let id = seed_session_as(&state, MEM_AGENT, Some("short-lived"));
+        seed_frames(dir.path(), &id);
+        let response = router(state.clone())
+            .oneshot(delete(&format!("/v1/sessions/{id}"), Some("global-token")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        // The window closes: with retention back at 0 the next pass purges it.
+        state
+            .registry
+            .set_transcript_retention(std::time::Duration::ZERO);
+        let (status, report) = call(state.clone(), post("/v1/gc", Some("global-token"), "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(report["transcripts"], json!(1));
+
+        let (status, _) = call(
+            state,
+            get(&format!("/v1/transcripts/{id}"), Some(READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_transcript_route_takes_a_reader_token_or_the_admin_token_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session_as(&state, MEM_AGENT, Some("guarded"));
+        let uri = format!("/v1/transcripts/{id}");
+
+        let (status, _) = call(state.clone(), get(&uri, None)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            state.clone(),
+            get(&uri, Some("transcript-reader-0123456789abcdeX")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // A session token is not a reader, whatever it was minted with.
+        let minted = state.tokens.mint(TokenSpec::session(
+            &id,
+            &[scope::ACP, scope::CONTEXT, scope::GIT],
+            60_000,
+        ));
+        let (status, _) = call(state.clone(), get(&uri, Some(&minted.token))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = call(state.clone(), get(&uri, Some(READER_TOKEN))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(state, get(&uri, Some("global-token"))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A GET carrying `token` in the web UI's token cookie, as a browser would.
+    fn get_with_cookie(uri: &str, token: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header(
+                header::COOKIE,
+                format!("{}={token}", rig_runtime_core::web::TOKEN_COOKIE),
+            )
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn a_reader_token_counts_only_as_a_bearer_on_the_transcript_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session_as(&state, MEM_AGENT, Some("bearer-only"));
+        let uri = format!("/v1/transcripts/{id}");
+
+        let (status, _) = call(state.clone(), get_with_cookie(&uri, READER_TOKEN)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "the token cookie");
+        for key in CREDENTIAL_QUERY_KEYS {
+            let (status, _) = call(
+                state.clone(),
+                get(&format!("{uri}?{key}={READER_TOKEN}"), None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "?{key}=");
+        }
+
+        // The administrative token keeps every path it had: the cookie too.
+        let (status, _) = call(state.clone(), get_with_cookie(&uri, "global-token")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(state, get(&uri, Some(READER_TOKEN))).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The status a real HTTP/1.1 server answers a WebSocket handshake on `uri`
+    /// with. `oneshot` cannot test these routes: without hyper's upgrade hook
+    /// the extractor refuses (426) before the handler's own auth runs.
+    async fn ws_handshake_status(state: AppState, uri: &str, bearer: Option<&str>) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let auth = bearer
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "GET {uri} HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{auth}\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut line = Vec::new();
+        let read = async {
+            let mut byte = [0u8; 1];
+            while !line.ends_with(b"\r\n") {
+                stream.read_exact(&mut byte).await.expect("read");
+                line.push(byte[0]);
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("a status line");
+        server.abort();
+        let line = String::from_utf8_lossy(&line).into_owned();
+        line.split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or_else(|| panic!("no status in {line:?}"))
+    }
+
+    #[tokio::test]
+    async fn a_reader_token_opens_no_surface_that_checks_its_own_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session_as(&state, MEM_AGENT, Some("self-checked"));
+        let upgrade = |uri: &str, bearer: Option<&str>| {
+            let mut request = get(uri, bearer);
+            let headers = request.headers_mut();
+            headers.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+            headers.insert(header::UPGRADE, "websocket".parse().unwrap());
+            headers.insert(header::SEC_WEBSOCKET_VERSION, "13".parse().unwrap());
+            headers.insert(
+                header::SEC_WEBSOCKET_KEY,
+                "dGhlIHNhbXBsZSBub25jZQ==".parse().unwrap(),
+            );
+            request
+        };
+
+        // WebSocket routes, over a real loopback connection. The admin token is
+        // the control: the same handshake reaches the upgrade.
+        let logs = format!("/v1/sessions/{id}/logs/ws");
+        assert_eq!(
+            ws_handshake_status(
+                state.clone(),
+                &format!("{logs}?access_token={READER_TOKEN}"),
+                None
+            )
+            .await,
+            401
+        );
+        assert_eq!(
+            ws_handshake_status(state.clone(), &logs, Some(READER_TOKEN)).await,
+            401
+        );
+        assert_eq!(
+            ws_handshake_status(state.clone(), &logs, Some("global-token")).await,
+            101
+        );
+
+        // `/v1/acp` (`acp_auth`): its HTTP path, its query token, its subprotocol.
+        let mut subprotocol = upgrade("/v1/acp", None);
+        subprotocol.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            format!("rig.acp.token.{READER_TOKEN}").parse().unwrap(),
+        );
+        let refused = vec![
+            post(
+                "/v1/acp",
+                Some(READER_TOKEN),
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#,
+            ),
+            upgrade(&format!("/v1/acp?access_token={READER_TOKEN}"), None),
+            upgrade("/v1/acp", Some(READER_TOKEN)),
+            subprotocol,
+            // `store_push` checks in the handler.
+            post("/v1/store/missing", Some(READER_TOKEN), r#"{"paths":[]}"#),
+            // A web page that refuses outright without an administrative cookie.
+            get_with_cookie("/device", READER_TOKEN),
+        ];
+        for request in refused {
+            let label = format!("{} {}", request.method(), request.uri());
+            let (status, _) = call(state.clone(), request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
+        }
+
+        // A web page that renders for anyone shows the cookie as not signed in.
+        let (status, page) = call_raw(state.clone(), get_with_cookie("/", READER_TOKEN)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Token is invalid."), "{page}");
+        let (_, admin_page) = call_raw(state, get_with_cookie("/", "global-token")).await;
+        assert!(admin_page.contains("Token saved."));
+    }
+
+    #[tokio::test]
+    async fn a_reader_token_opens_no_other_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+
+        let requests = vec![
+            get("/v1/sessions", Some(READER_TOKEN)),
+            get(&format!("/v1/sessions/{id}"), Some(READER_TOKEN)),
+            get(&format!("/v1/sessions/{id}/context"), Some(READER_TOKEN)),
+            get(
+                &format!("/v1/sessions/{id}/context?access_token={READER_TOKEN}"),
+                None,
+            ),
+            get(&format!("/v1/sessions/{id}/files"), Some(READER_TOKEN)),
+            post(
+                &format!("/v1/sessions/{id}/acp"),
+                Some(READER_TOKEN),
+                r#"{"jsonrpc":"2.0","id":1,"method":"session/load"}"#,
+            ),
+            post("/v1/sessions", Some(READER_TOKEN), r#"{"agent":"echo"}"#),
+            post("/v1/gc", Some(READER_TOKEN), ""),
+            post("/v1/connect-tickets", Some(READER_TOKEN), ""),
+            post(&format!("/v1/sessions/{id}/token"), Some(READER_TOKEN), ""),
+            delete(&format!("/v1/sessions/{id}"), Some(READER_TOKEN)),
+        ];
+        for request in requests {
+            let label = format!("{} {}", request.method(), request.uri());
+            let (status, _) = call(state.clone(), request).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{label}");
+        }
+        assert!(
+            state.registry.get(&id).unwrap().is_some(),
+            "the refused DELETE deleted nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn reading_a_transcript_never_wakes_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let id = seed_session_as(&state, MEM_AGENT, Some("parked"));
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
+        let mut record = store.get(&id).unwrap().unwrap();
+        record.status = SessionStatus::Archived;
+        record.archived_at = Some("2026-12-01T00:00:00.000Z".into());
+        record.last_active_at = Some("2026-11-30T00:00:00.000Z".into());
+        store.upsert(&record).unwrap();
+
+        let (status, body) = call(
+            state.clone(),
+            get(&format!("/v1/transcripts/{id}"), Some(READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], json!("archived"));
+
+        let after = state.registry.get(&id).unwrap().unwrap();
+        assert_eq!(after.status, SessionStatus::Archived);
+        assert_eq!(
+            after.archived_at.as_deref(),
+            Some("2026-12-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            after.last_active_at.as_deref(),
+            Some("2026-11-30T00:00:00.000Z")
+        );
+    }
+
     /// Seed a session and attach a filesystem (home + workdir) directly to the
     /// store, so the data routes have something to read without a backend.
     fn seed_session_with_fs(
@@ -1315,6 +2195,9 @@ mod tests {
             workdir: None,
             guest_workdir: None,
             env: Default::default(),
+            workspace: None,
+            pull: Default::default(),
+            home_seed: None,
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
@@ -1329,9 +2212,281 @@ mod tests {
             nix_work: None,
             nix_state: None,
             nix_bin: None,
+            materialize_path: None,
         });
         store.upsert(&record).expect("upsert");
         id
+    }
+
+    #[tokio::test]
+    async fn the_runner_names_itself_at_the_well_known_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call(state.clone(), get("/.well-known/rig", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["v"], "rig1");
+        let did = body["did"].as_str().unwrap();
+        assert!(did.starts_with("did:key:z6Mk"));
+        assert_eq!(
+            rig_core::runner::did_ssh_public_key(did).unwrap(),
+            body["sshPublicKey"].as_str().unwrap()
+        );
+        // The same key across restarts of the same data directory.
+        let again = test_state(dir.path());
+        let (_, body) = call(again, get("/.well-known/rig", None)).await;
+        assert_eq!(body["did"].as_str().unwrap(), did);
+    }
+
+    #[tokio::test]
+    async fn the_store_answers_what_it_lacks_to_store_writers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let have = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-have";
+        let lack = "/nix/store/zyxwvsrqpnmlkjihgfdcba9876543210-lack";
+        std::fs::create_dir_all(rig_core::registry::local_images::realized_store_path(
+            &dir.path().join("store"),
+            have,
+        ))
+        .unwrap();
+        let body = serde_json::json!({ "paths": [have, lack] }).to_string();
+        let session = state
+            .tokens
+            .mint(TokenSpec::session("s1", &[scope::STORE_WRITE], 60_000));
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/store/missing", Some(&session.token), &body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a session-bound token pushes nothing"
+        );
+        let writer = state.tokens.mint(TokenSpec {
+            session_id: None,
+            scopes: vec![scope::STORE_WRITE.into()],
+            ttl_ms: 60_000,
+            one_time: false,
+        });
+        let (status, answer) = call(
+            state.clone(),
+            post("/v1/store/missing", Some(&writer.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["missing"], serde_json::json!([lack]));
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/store/missing",
+                Some("global-token"),
+                r#"{"paths":["/nix/store/../../etc/passwd"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(state, post("/v1/images", Some(&session.token), "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn only_a_durable_token_binds_an_ssh_key_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample me@laptop";
+        let body = serde_json::json!({ "key": key, "label": "laptop" }).to_string();
+        let durable = state
+            .tokens
+            .mint_durable(TokenSpec::session("s1", &[scope::ACP], 0), "rig on laptop")
+            .unwrap();
+        let session = state
+            .tokens
+            .mint(TokenSpec::session("s1", &[scope::ACP], 60_000));
+
+        let (status, _) = call(state.clone(), post("/v1/ssh-keys", None, &body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&session.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&durable.token), r#"{"key":"hello"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&durable.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let token = state.tokens.ssh_key_token(key).unwrap();
+        assert_eq!(token.session_id.as_deref(), Some("s1"));
+        assert_eq!(token.scopes, vec![scope::ACP.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_device_login_yields_a_durable_token_once_an_administrator_approves() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, started) = call(
+            state.clone(),
+            post(
+                "/v1/device/authorize",
+                None,
+                r#"{"client":"rig on laptop"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let device_code = started["deviceCode"].as_str().unwrap().to_string();
+        let user_code = started["userCode"].as_str().unwrap().to_string();
+        assert!(started["verificationUri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/device"));
+        let poll = format!(r#"{{"deviceCode":"{device_code}"}}"#);
+        let (status, pending) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(pending["error"], "authorization_pending");
+
+        // Without the administrative cookie nothing is approved.
+        let form = format!("code={user_code}&decision=approve");
+        let approve = |cookie: Option<&str>, origin: &str| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/device")
+                .header(header::HOST, "rig.test")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            if let Some(cookie) = cookie {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            builder.body(Body::from(form.clone())).unwrap()
+        };
+        let response = router(state.clone())
+            .oneshot(approve(None, "https://rig.test"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let cookie = format!("{}=global-token", rig_runtime_core::web::TOKEN_COOKIE);
+        let response = router(state.clone())
+            .oneshot(approve(Some(&cookie), "https://evil.example"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = router(state.clone())
+            .oneshot(approve(Some(&cookie), "https://rig.test"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (status, granted) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(status, StatusCode::OK, "{granted}");
+        let token = granted["token"].as_str().unwrap().to_string();
+        assert_eq!(
+            granted["runner"]["did"],
+            call(state.clone(), get("/.well-known/rig", None)).await.1["did"]
+        );
+        let (status, _) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        // One use of the device code.
+        let (_, again) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(again["error"], "expired_token");
+
+        // It survives a restart, and revoking it ends it.
+        let restarted = test_state(dir.path());
+        let (status, _) = call(restarted.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = call(restarted.clone(), get("/v1/tokens", Some("global-token"))).await;
+        assert_eq!(listed["tokens"][0]["label"], "rig on laptop");
+        let id = listed["tokens"][0]["id"].as_str().unwrap();
+        let response = router(restarted.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/tokens/{id}"))
+                    .header(header::AUTHORIZATION, "Bearer global-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let (status, _) = call(restarted, get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn the_prompt_stream_refuses_unknown_and_stopped_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/sessions/nope/prompt",
+                Some("global-token"),
+                r#"{"prompt":"hi"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let id = seed_session(&state);
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
+        let mut record = store.get(&id).expect("get").expect("record");
+        record.status = SessionStatus::Stopped;
+        store.upsert(&record).expect("upsert");
+        let response = router(state.clone())
+            .oneshot(post(
+                &format!("/v1/sessions/{id}/prompt"),
+                Some("global-token"),
+                r#"{"prompt":"hi"}"#,
+            ))
+            .await
+            .expect("router");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("resume it first"));
+
+        let (status, _) = call(
+            state,
+            post(
+                &format!("/v1/sessions/{id}/prompt"),
+                None,
+                r#"{"prompt":"hi"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn a_create_records_the_workspace_it_builds_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let mut spec = SessionSpec {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: None,
+            agent: "deepwriter".to_string(),
+            backend: "nix".to_string(),
+            work: None,
+            workdir: None,
+            guest_workdir: None,
+            env: Default::default(),
+            workspace: Some("/home/dev/project".to_string()),
+            pull: Default::default(),
+            home_seed: None,
+        };
+        let record = state.registry.begin_create(&mut spec).expect("create");
+        let stored = state.registry.get(&record.id).unwrap().unwrap();
+        assert_eq!(stored.workspace.as_deref(), Some("/home/dev/project"));
     }
 
     fn git_available() -> bool {
@@ -2102,7 +3257,7 @@ mod tests {
     async fn the_homepage_lists_catalog_only_agents() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
-        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator@latest","avatarUrl":""}],"layers":[]}"#;
+        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator/tags/latest","avatarUrl":""}],"layers":[]}"#;
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub repo");
         let port = listener.local_addr().expect("stub address").port();
         std::thread::spawn(move || {
@@ -2152,7 +3307,7 @@ mod tests {
             state.clone(),
             form_request(
                 "/sessions",
-                "agent=https%3A%2F%2Fnowhere.invalid%2Fagents%2Fghost%40latest&prompt=",
+                "agent=https%3A%2F%2Fnowhere.invalid%2Fagents%2Fghost%2Ftags%2Flatest&prompt=",
                 Some("global-token"),
             ),
         )
@@ -2163,9 +3318,12 @@ mod tests {
             .list()
             .expect("list")
             .into_iter()
-            .find(|record| record.agent.contains("ghost@latest"))
+            .find(|record| record.agent.contains("ghost/tags/latest"))
             .expect("the pasted ref was accepted");
-        assert_eq!(created.agent, "https://nowhere.invalid/agents/ghost@latest");
+        assert_eq!(
+            created.agent,
+            "https://nowhere.invalid/agents/ghost/tags/latest"
+        );
     }
 
     /// An unauthenticated form post is still refused.

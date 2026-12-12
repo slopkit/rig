@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 
 use crate::core::output::ColorChoice;
@@ -87,10 +89,15 @@ pub enum Command {
         #[command(subcommand)]
         cmd: SessionCmd,
     },
-    /// Manage the local runtime and saved runtimes.
+    /// Manage the local runtime.
     Runtime {
         #[command(subcommand)]
         cmd: RuntimeCmd,
+    },
+    /// The runners this machine talks to: add, list, remove, pick the default.
+    Runner {
+        #[command(subcommand)]
+        cmd: RunnerCmd,
     },
     /// Remove a published artifact from a registry.
     Repo {
@@ -137,20 +144,14 @@ pub enum Command {
         /// Serve one existing session instead of creating them.
         #[arg(long, value_name = "SESSION")]
         session: Option<String>,
-        /// Keep the files in a named directory on the runtime instead of binding
-        /// the editor's path.
-        #[arg(long = "workdir-persistent", value_name = "NAME")]
-        workdir_persistent: Option<String>,
-        /// Clone this repository on the runtime and work there.
-        #[arg(long = "workdir-clone", value_name = "URL")]
-        workdir_clone: Option<String>,
-        /// Branch or tag for `--workdir-clone`.
-        #[arg(long = "workdir-ref", value_name = "REF")]
-        workdir_ref: Option<String>,
-        /// Clone depth for `--workdir-clone`; 0 fetches the full history.
-        #[arg(long = "workdir-depth", value_name = "N")]
-        workdir_depth: Option<String>,
-        /// Runtime URL, or a name saved by `rig runtime use`.
+        /// Work in a runtime-side directory instead of binding the editor's
+        /// path: persistent:NAME or clone:URL[#REF].
+        #[arg(long, value_name = "KIND:ARG")]
+        workdir: Option<String>,
+        /// Clone depth for `--workdir clone:…`; 0 fetches the full history.
+        #[arg(long = "clone-depth", value_name = "N")]
+        clone_depth: Option<u32>,
+        /// Runtime URL, or a name saved by `rig runtime login`.
         #[arg(long)]
         runtime: Option<String>,
         /// Redeem a connect ticket from the runtime page, save the runtime, print
@@ -172,12 +173,66 @@ pub enum Command {
     AcpRsh {
         #[arg(long, value_name = "SESSION")]
         session: String,
-        /// Runtime URL, or a name saved by `rig runtime use`.
+        /// Runtime URL, or a name saved by `rig runtime login`.
         #[arg(long)]
         runtime: Option<String>,
         /// The `ssh` argv Autobahn would have passed.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
+    },
+    /// Run an agent: reuse, resume, or create its session, then chat or stream a turn.
+    ///
+    /// With a prompt (or piped stdin) it runs one headless turn: the reply on
+    /// stdout, tool calls and progress on stderr. In a terminal without a
+    /// prompt it opens a chat. Exit codes: 0 done, 1 failed, 2 usage, 130
+    /// cancelled.
+    Run {
+        /// `agent[:tag][@runner][/session]`, a registry ref, or a session name.
+        #[arg(value_name = "ADDRESS")]
+        address: String,
+        /// The turn to run. Without one, piped stdin is the prompt. Put text
+        /// that starts with `-` after `--`.
+        #[arg(value_name = "PROMPT")]
+        prompt: Vec<String>,
+        /// Create or resume the session and print its address, without a turn.
+        #[arg(short = 'd', long)]
+        detach: bool,
+        /// Start a new session even when one with the agent's name exists.
+        #[arg(long)]
+        new: bool,
+        /// Session name; an existing session with it is reused.
+        #[arg(long)]
+        name: Option<String>,
+        /// Workdir for a new session: host:PATH, clone:URL[#REF], persistent:NAME.
+        /// Default: cwd at the same path on a local runtime, a per-project
+        /// directory on a remote one.
+        #[arg(long, value_name = "KIND:ARG")]
+        workdir: Option<String>,
+        /// Clone depth for `--workdir clone:…`; 0 fetches the full history.
+        #[arg(long = "clone-depth", value_name = "N")]
+        clone_depth: Option<u32>,
+        /// Image fetch: missing (inventory first), always (registry), never
+        /// (offline). Default: missing for a digest pin, registry first with
+        /// an offline fallback for a tag.
+        #[arg(long, value_name = "POLICY", value_parser = crate::cli::commands::run::parse_pull)]
+        pull: Option<rig_core::registry::pull::PullPolicy>,
+        #[arg(long)]
+        backend: Option<String>,
+        /// Runtime URL, or a name saved by `rig runtime login` (or use @runner).
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Print a session's transcript; `-f` follows it.
+    Logs {
+        #[arg(value_name = "SESSION")]
+        target: String,
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Show the Process stream (stdout/stderr) instead of the transcript.
+        #[arg(long)]
+        process: bool,
+        #[arg(long)]
+        runtime: Option<String>,
     },
     /// Attach stdin/stdout to a session's agent process.
     Attach {
@@ -274,6 +329,51 @@ pub enum AgentCmd {
         #[arg(long)]
         system: Option<String>,
     },
+    /// Write an agent image to one file (an OCI image-layout tar).
+    ///
+    /// The file carries the image's whole closure and its card; `rig agent
+    /// import` or `rig run ./file.rig` on another machine runs it offline.
+    Export {
+        /// A pulled image (`deepwriter:v2`, `name#sha256:…`) or a workspace agent.
+        #[arg(value_name = "REF")]
+        reference: String,
+        /// The file to write.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: PathBuf,
+        /// Comma-separated systems to include (default: this host's).
+        #[arg(long, value_name = "SYSTEMS")]
+        system: Option<String>,
+        /// Also include an image `docker load` / `podman load` can run: the
+        /// closure grouped under Docker's layer cap, a root filesystem, and
+        /// the agent's work service as entrypoint. It runs without the rig
+        /// runtime's sandbox, secrets, sessions or triggers.
+        #[arg(long)]
+        runnable: bool,
+    },
+    /// Push an agent image to an OCI registry (`oci://host/repo:tag`).
+    ///
+    /// Blobs the registry already has are not sent, so two agents that share
+    /// glibc share its layer. Credentials come from `RIG_REGISTRY_USERNAME` /
+    /// `RIG_REGISTRY_PASSWORD`, else `docker login` / `podman login`.
+    Push {
+        /// A pulled image or a workspace agent.
+        #[arg(value_name = "REF")]
+        reference: String,
+        /// The registry ref to write, `oci://ghcr.io/acme/deepwriter:v2`.
+        #[arg(value_name = "OCI_REF")]
+        target: String,
+        /// Comma-separated systems to include (default: this host's).
+        #[arg(long, value_name = "SYSTEMS")]
+        system: Option<String>,
+        /// Also push a container image under the same tag, for `docker run`.
+        #[arg(long)]
+        runnable: bool,
+    },
+    /// Add an image file to the local store and inventory.
+    Import {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
     /// Delete a pulled agent.
     Remove {
         #[arg(value_name = "REF")]
@@ -297,17 +397,26 @@ pub enum SessionCmd {
         backend: Option<String>,
         #[arg(long)]
         prompt: Option<String>,
-        #[arg(long = "workdir-host")]
-        workdir_host: Option<String>,
-        #[arg(long = "workdir-clone")]
-        workdir_clone: Option<String>,
-        #[arg(long = "workdir-persistent")]
-        workdir_persistent: Option<String>,
-        #[arg(long = "workdir-ref")]
-        workdir_ref: Option<String>,
-        /// Clone depth for `--workdir-clone`; 0 fetches the full history.
-        #[arg(long = "workdir-depth")]
-        workdir_depth: Option<String>,
+        /// Workdir: host:PATH, clone:URL[#REF], or persistent:NAME.
+        #[arg(long, value_name = "KIND:ARG")]
+        workdir: Option<String>,
+        /// Clone depth for `--workdir clone:…`; 0 fetches the full history.
+        #[arg(long = "clone-depth", value_name = "N")]
+        clone_depth: Option<u32>,
+        /// Image fetch: missing (inventory first), always (registry), never
+        /// (offline). Default: missing for a digest pin, registry first with
+        /// an offline fallback for a tag.
+        #[arg(long, value_name = "POLICY", value_parser = crate::cli::commands::run::parse_pull)]
+        pull: Option<rig_core::registry::pull::PullPolicy>,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Run one turn in an existing session and stream it.
+    Prompt {
+        target: String,
+        /// The turn's text. Without it, piped stdin is the prompt.
+        #[arg(value_name = "TEXT")]
+        text: Vec<String>,
         #[arg(long)]
         runtime: Option<String>,
     },
@@ -338,6 +447,100 @@ pub enum SessionCmd {
         #[arg(long)]
         runtime: Option<String>,
     },
+    /// Write a session to an encrypted overlay file: its conversation, home,
+    /// workdir, transcript, secrets and added store paths, on top of its base
+    /// image, which the file names by digest but does not contain.
+    ///
+    /// Waits for the running turn to finish. `rig run <file>` continues it.
+    Export {
+        target: String,
+        /// The file to write.
+        #[arg(short = 'o', long = "output", value_name = "FILE")]
+        output: std::path::PathBuf,
+        /// Also encrypt to: `ssh-ed25519 …`, `ssh-rsa …`, `age1…`,
+        /// `github:<user>`, `gitlab:<user>`. Your own `~/.ssh/*.pub` keys are
+        /// always included.
+        #[arg(long = "to", value_name = "RECIPIENT")]
+        to: Vec<String>,
+        /// Snapshot now instead of waiting for the running turn; the
+        /// interrupted turn travels as a pending turn.
+        #[arg(long)]
+        now: bool,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Export a session and push the encrypted overlay to an OCI registry
+    /// (`oci://ghcr.io/me/review-42:snap1`).
+    Push {
+        target: String,
+        #[arg(value_name = "OCI_REF")]
+        destination: String,
+        /// Also encrypt to these recipients (see `rig session export`).
+        #[arg(long = "to", value_name = "RECIPIENT")]
+        to: Vec<String>,
+        #[arg(long)]
+        now: bool,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Move a session to another runner: export it, continue it there, and
+    /// stop it here once the copy is up.
+    ///
+    /// The overlay travels encrypted to your own keys and is decrypted on
+    /// this machine; the target pulls the base image by digest.
+    Move {
+        target: String,
+        /// Where to: `@name` (saved with `rig runtime login`), `@local`, or
+        /// `@[https://…]`.
+        #[arg(value_name = "@RUNNER")]
+        runner: String,
+        /// Snapshot now instead of waiting for the running turn.
+        #[arg(long)]
+        now: bool,
+        /// Leave the source session running.
+        #[arg(long)]
+        keep: bool,
+        /// The runtime the session is on now.
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RunnerCmd {
+    /// Add a runner: pin its identity and log in through its web UI.
+    ///
+    /// `rig runner add prod rig.acme.dev` prints a code and opens the
+    /// runner's approval page; once an operator approves it, rig saves a
+    /// token. `--token` skips the login (CI, or a runner without one).
+    Add {
+        name: String,
+        /// `https://…`, or a bare host.
+        url: String,
+        #[arg(long)]
+        token: Option<String>,
+        /// Make it the default runner.
+        #[arg(long)]
+        default: bool,
+    },
+    /// List saved runners; `*` marks the default.
+    #[command(alias = "list")]
+    Ls,
+    /// Forget a runner and revoke its token there.
+    Rm {
+        name: String,
+        /// Leave the token valid on the runner.
+        #[arg(long)]
+        keep_token: bool,
+    },
+    /// Make a saved runner the default.
+    Default { name: String },
+    /// Check a runner: its identity against the pinned one, version, sessions.
+    Show { name: String },
+    /// Bridge stdio to this host's runtime socket. `ssh host rig runner
+    /// dial-stdio` is how an SSH runner is reached through the host's sshd.
+    #[command(hide = true)]
+    DialStdio,
 }
 
 #[derive(Debug, Subcommand)]
@@ -355,18 +558,6 @@ pub enum RuntimeCmd {
     Stop,
     /// Show whether the runtime is up.
     Status,
-    /// Save a runtime and make it current.
-    Login {
-        url: String,
-        #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        token: Option<String>,
-    },
-    /// Switch the current runtime.
-    Switch { name: Option<String> },
-    /// List saved runtimes.
-    List,
     /// Run garbage collection now.
     Gc,
 }
@@ -414,7 +605,7 @@ pub struct PublishArgs {
     /// Publish every catalog layer then agent. `REF` is the repository.
     #[arg(long)]
     pub all: bool,
-    /// Tags to write with `--all`; a tag never implies `@latest`. Repeat to
+    /// Tags to write with `--all`; a tag never implies `:latest`. Repeat to
     /// write several tags (including `latest`). Default: `latest`.
     #[arg(long = "tag", value_name = "TAG")]
     pub tags: Vec<String>,

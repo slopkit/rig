@@ -36,18 +36,6 @@ pub fn read_cookie(header: Option<&str>, name: &str) -> Option<String> {
     None
 }
 
-fn percent_encode(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
 /// HttpOnly Set-Cookie for the page API token. Empty token clears the cookie.
 pub fn token_cookie_header(token: &str, secure: bool) -> String {
     let mut flags = vec!["Path=/", "HttpOnly", "SameSite=Lax"];
@@ -59,7 +47,7 @@ pub fn token_cookie_header(token: &str, secure: bool) -> String {
     } else {
         format!(
             "{TOKEN_COOKIE}={}; {}; Max-Age=31536000",
-            percent_encode(token),
+            rig_core::core::url::encode_cookie_value(token),
             flags.join("; ")
         )
     }
@@ -67,10 +55,10 @@ pub fn token_cookie_header(token: &str, secure: bool) -> String {
 
 /// Apparent file size of a tree. Skips symlinks so nix store links are not followed.
 pub fn directory_size_bytes(dir: &Path) -> Option<u64> {
-    let meta = std::fs::symlink_metadata(dir).ok()?;
+    // A path that is not there has no size; what it is does not matter.
+    std::fs::symlink_metadata(dir).ok()?;
     let mut total = 0u64;
     walk_size(dir, &mut total);
-    let _ = meta;
     Some(total)
 }
 
@@ -232,7 +220,7 @@ pub fn list_start_agent_options(
 }
 
 fn option_from_row(row: PulledAgentVersion) -> StartAgentOption {
-    let avatar_src = agent_avatar_src(&row.name, &row.image, row.avatar_url.as_deref());
+    let avatar_src = agent_avatar_src(&row.name, row.avatar_url.as_deref());
     StartAgentOption {
         avatar_src,
         // An avatar off the card's `avatarUrl` is the local truth; a derived
@@ -251,7 +239,6 @@ fn option_from_catalog(entry: &RepoCatalogEntry) -> StartAgentOption {
     let image = catalog_image_ref(entry);
     let avatar_src = agent_avatar_src(
         &entry.name,
-        &image,
         Some(entry.avatar_url.as_str()).filter(|url| !url.is_empty()),
     );
     StartAgentOption {
@@ -268,11 +255,11 @@ fn option_from_catalog(entry: &RepoCatalogEntry) -> StartAgentOption {
     }
 }
 
-/// The pullable ref for a catalog entry, falling back to `name@latest` when the
+/// The pullable ref for a catalog entry, falling back to `name:latest` when the
 /// entry carries no `image`.
 fn catalog_image_ref(entry: &RepoCatalogEntry) -> String {
     if entry.image.is_empty() {
-        format!("{}@{}", entry.name, entry.latest)
+        format!("{}:{}", entry.name, entry.latest)
     } else {
         entry.image.clone()
     }
@@ -283,11 +270,7 @@ fn catalog_image_ref(entry: &RepoCatalogEntry) -> String {
 /// the catalog's avatar when its own card carried none.
 fn fill_from_catalog(existing: &mut StartAgentOption, entry: &RepoCatalogEntry) {
     if !existing.avatar_from_card && !entry.avatar_url.is_empty() {
-        existing.avatar_src = agent_avatar_src(
-            &existing.name,
-            &existing.image,
-            Some(entry.avatar_url.as_str()),
-        );
+        existing.avatar_src = agent_avatar_src(&existing.name, Some(entry.avatar_url.as_str()));
         existing.avatar_from_card = true;
     }
     if existing.description.is_empty() {
@@ -316,12 +299,14 @@ fn latest_pulled_agent_rows(agents: Vec<PulledAgentVersion>) -> Vec<PulledAgentV
     picked
 }
 
-pub fn agent_avatar_src(name: &str, _image: &str, avatar_url: Option<&str>) -> String {
+/// The avatar a start-form row or a card shows: the supplied URL when it is
+/// absolute or rooted, else the generated mark for `name`.
+pub fn agent_avatar_src(name: &str, avatar_url: Option<&str>) -> String {
     let spec = avatar_url.unwrap_or("").trim();
     if spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with('/') {
         return spec.to_string();
     }
-    format!("/avatars/{}.svg", percent_encode(name))
+    rig_core::core::avatar::avatar_path(name)
 }
 
 #[cfg(test)]
@@ -428,7 +413,7 @@ mod tests {
         description: &str,
     ) {
         let repo = "https://repo.slopkit.dev";
-        let image = format!("{repo}/agents/{name}@{tag}");
+        let image = format!("{repo}/agents/{name}/tags/{tag}");
         let card = ArtifactCard {
             kind: ImageKind::Agent,
             name: name.to_string(),
@@ -471,7 +456,7 @@ mod tests {
             name: name.to_string(),
             latest: tag.to_string(),
             description: text.to_string(),
-            image: format!("https://repo.slopkit.dev/agents/{name}@{tag}"),
+            image: format!("https://repo.slopkit.dev/agents/{name}/tags/{tag}"),
             avatar_url: avatar.to_string(),
             ..Default::default()
         }
@@ -486,7 +471,7 @@ mod tests {
                 ImageKind::Agent,
                 "operator",
                 "latest",
-                "https://repo.slopkit.dev/agents/operator@latest/avatar.png",
+                "https://repo.slopkit.dev/agents/operator/tags/latest/avatar.png",
                 "the operator agent",
             )],
         );
@@ -494,12 +479,15 @@ mod tests {
         let row = &options[0];
         assert_eq!(row.name, "operator");
         assert_eq!(row.tag, "latest");
-        assert_eq!(row.image, "https://repo.slopkit.dev/agents/operator@latest");
+        assert_eq!(
+            row.image,
+            "https://repo.slopkit.dev/agents/operator/tags/latest"
+        );
         assert!(!row.pulled);
         assert_eq!(row.description, "the operator agent");
         assert_eq!(
             row.avatar_src,
-            "https://repo.slopkit.dev/agents/operator@latest/avatar.png"
+            "https://repo.slopkit.dev/agents/operator/tags/latest/avatar.png"
         );
     }
 
@@ -520,7 +508,7 @@ mod tests {
                 ImageKind::Agent,
                 "deepwriter",
                 "latest",
-                "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.png",
+                "https://repo.slopkit.dev/agents/deepwriter/tags/latest/avatar.png",
                 "writes deeply",
             )],
         );
@@ -529,7 +517,7 @@ mod tests {
         // The DB ref is what actually starts; the catalog only fills gaps.
         assert_eq!(
             row.image,
-            "https://repo.slopkit.dev/agents/deepwriter@latest"
+            "https://repo.slopkit.dev/agents/deepwriter/tags/latest"
         );
         assert_eq!(row.description, "writes deeply");
         assert!(row.pulled, "a local row is still what starts");
@@ -552,7 +540,7 @@ mod tests {
                 ImageKind::Agent,
                 "deepwriter",
                 "latest",
-                "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.png",
+                "https://repo.slopkit.dev/agents/deepwriter/tags/latest/avatar.png",
                 "catalog description",
             )],
         );
@@ -579,7 +567,7 @@ mod tests {
                 ImageKind::Agent,
                 "deepwriter",
                 "latest",
-                "https://repo.slopkit.dev/agents/deepwriter@latest/avatar.png",
+                "https://repo.slopkit.dev/agents/deepwriter/tags/latest/avatar.png",
                 "",
             )],
         );
@@ -598,13 +586,13 @@ mod tests {
                 ImageKind::Agent,
                 "operator",
                 "latest",
-                "https://repo.slopkit.dev/agents/operator@latest/avatar.png",
+                "https://repo.slopkit.dev/agents/operator/tags/latest/avatar.png",
                 "",
             )],
         );
         assert_eq!(
             options[0].avatar_src,
-            "https://repo.slopkit.dev/agents/operator@latest/avatar.png"
+            "https://repo.slopkit.dev/agents/operator/tags/latest/avatar.png"
         );
         assert!(options[0].avatar_from_card);
     }
@@ -833,7 +821,7 @@ mod tests {
 
     #[test]
     fn a_reachable_repository_lists_its_agents_alongside_the_pulled_ones() {
-        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator@latest","avatarUrl":""}],"layers":[]}"#;
+        let body = r#"{"repo":"https://repo.test","agents":[{"kind":"agent","name":"operator","latest":"latest","description":"d","image":"https://repo.test/agents/operator/tags/latest","avatarUrl":""}],"layers":[]}"#;
         let (url, hits) = stub_server("200 OK", body);
         let cache = CatalogCache::new(Duration::from_secs(300));
         let repos = vec![url];

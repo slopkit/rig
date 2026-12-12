@@ -284,7 +284,7 @@ mod tests {
         let tmp = Temp::new("resolve");
         tmp.write("layers/git/default.nix", "{ ... }: { }\n");
         let reference = resolve_push_image(
-            "repo.slopkit.dev/layers/git@latest",
+            "repo.slopkit.dev/layers/git/tags/latest",
             Some("layers/git"),
             tmp.path(),
             tmp.path(),
@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(reference.name, "git");
 
         let err = resolve_push_image(
-            "repo.slopkit.dev/layers/other@latest",
+            "repo.slopkit.dev/layers/other/tags/latest",
             Some("layers/git"),
             tmp.path(),
             tmp.path(),

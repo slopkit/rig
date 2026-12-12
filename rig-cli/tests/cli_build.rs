@@ -12,7 +12,7 @@ fn build_unknown_harness_errors_before_nix() {
         .assert()
         .failure()
         .code(1);
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
     assert!(
         stderr.contains("error: unknown harness 'nope' (supported: opencode, claude)"),
         "got: {stderr:?}"

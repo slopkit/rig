@@ -15,10 +15,8 @@ pub struct Output {
     pub json: bool,
     pub color: bool,
     pub quiet: bool,
-    /// Carried from `-v`. Nothing reads it yet, so `rig -v` prints the same text
-    /// as a plain run; the field stays so the flag keeps a home when verbose
-    /// output lands.
-    #[allow(dead_code)]
+    /// Carried from `-v`. Internals (store paths, cache URLs) print only when
+    /// it is set; see [`Output::detail`].
     pub verbose: u8,
 }
 
@@ -47,6 +45,14 @@ impl Output {
     pub fn human(&self, line: &str) {
         if !self.quiet {
             println!("{line}");
+        }
+    }
+
+    /// A line for `-v` only: store paths, cache URLs and other internals a user
+    /// does not need to run an agent. Goes to stderr so stdout stays the answer.
+    pub fn detail(&self, line: &str) {
+        if self.verbose > 0 && !self.quiet {
+            eprintln!("{line}");
         }
     }
 

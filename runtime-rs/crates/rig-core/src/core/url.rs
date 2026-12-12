@@ -58,6 +58,26 @@ pub fn form_component(value: &str) -> String {
     percent_decode(&value.replace('+', " "))
 }
 
+/// Percent-encode a value that goes into a `Set-Cookie` header.
+///
+/// Stricter than the RFC 6265 `cookie-octet` set on purpose: only unreserved
+/// bytes stay literal, so no caller has to reason about which punctuation a
+/// browser or a proxy will accept. The runtime's tokens are UUID hex, so the
+/// escaping never fires today; it is here so a future credential cannot break
+/// the header.
+pub fn encode_cookie_value(value: &str) -> String {
+    const KEEP: &[u8] = b"-_.~";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || KEEP.contains(&byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +115,13 @@ mod tests {
         assert_eq!(encode_path_segment("a/b"), "a%2Fb");
         assert_eq!(encode_path_segment("café"), "caf%C3%A9");
         assert_eq!(encode_path_segment("[::1]"), "%5B%3A%3A1%5D");
+    }
+
+    #[test]
+    fn encodes_a_cookie_value_down_to_the_unreserved_set() {
+        assert_eq!(encode_cookie_value("2f9a1c"), "2f9a1c");
+        assert_eq!(encode_cookie_value("a.b-c_d~e"), "a.b-c_d~e");
+        assert_eq!(encode_cookie_value("a;b=c d"), "a%3Bb%3Dc%20d");
+        assert_eq!(encode_cookie_value("é"), "%C3%A9");
     }
 }

@@ -1,10 +1,10 @@
 mod acp;
-mod analytics;
 mod cli;
 mod core;
 mod registry;
+mod render;
 mod runtime;
-mod session;
+mod sync;
 
 fn main() {
     // `args[0]` is the binary path; the analytics command path starts at `args[1]`.
@@ -13,9 +13,9 @@ fn main() {
     // empty/invalid value is sanitized to `unknown`. An absent build version
     // never falls back to the local `VERSION` file value.
     let cli_version = match std::env::var("RIG_VERSION") {
-        Ok(raw) => analytics::sanitize::sanitize_version(Some(&raw)),
+        Ok(raw) => rig_core::analytics::sanitize::sanitize_version(Some(&raw)),
         Err(_) => "dev".to_string(),
     };
-    let code = analytics::lifecycle::with_analytics(&args, &cli_version, cli::run);
+    let code = rig_core::analytics::lifecycle::with_analytics(&args, &cli_version, cli::run);
     std::process::exit(code);
 }

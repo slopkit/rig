@@ -89,10 +89,19 @@ pub struct CreateSession {
     pub work: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
+    /// Guest path the workdir is bound onto inside the sandbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_workdir: Option<String>,
+    /// Workspace a catalog agent builds from; the CLI's project root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// `missing`, `always` or `never`; absent lets the runtime pick per ref.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull: Option<rig_core::registry::pull::PullPolicy>,
 }
 
 /// `attachInfo` / `shellInfo` response.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachInfo {
     #[serde(default)]
@@ -109,4 +118,7 @@ pub struct AttachInfo {
     pub live: bool,
     #[serde(default)]
     pub note: Option<String>,
+    /// The harness terminal's socket, when the agent declares a `tty`.
+    #[serde(default)]
+    pub tty: Option<String>,
 }

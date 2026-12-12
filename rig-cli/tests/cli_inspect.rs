@@ -25,7 +25,7 @@ fn insert_pulled_agent(dir: &Path, name: &str, tag: &str) {
          );",
     )
     .unwrap();
-    let image = format!("https://repo.slopkit.dev/agents/{name}@{tag}");
+    let image = format!("https://repo.slopkit.dev/agents/{name}/tags/{tag}");
     let card = format!(
         r#"{{"kind":"agent","name":"{name}","tag":"{tag}","image":"{image}","description":"writes deeply","compose":["base","opencode"],"depends":["base"]}}"#
     );
@@ -47,8 +47,8 @@ fn inspect_absent_exits_one_with_unknown_error() {
         .code(1);
     let combined = format!(
         "{}{}",
-        String::from_utf8_lossy(&assert.get_output().stdout),
-        String::from_utf8_lossy(&assert.get_output().stderr)
+        common::stdout_of(&assert),
+        common::stderr_of(&assert)
     );
     assert!(
         combined.contains("unknown layer or agent 'nope'"),
@@ -65,7 +65,7 @@ fn inspect_pulled_agent_prints_card() {
         .args(["inspect", "deepwriter"])
         .assert()
         .success();
-    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
+    let stdout = common::stdout_of(&assert);
     assert!(
         stdout.contains("=== agent: deepwriter ==="),
         "got: {stdout:?}"

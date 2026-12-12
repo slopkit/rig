@@ -45,6 +45,7 @@ pub fn try_closure_for_system(card: &ArtifactCard, want: NixSystem) -> Option<Ca
     }
     if card.system.as_deref() == Some(want.as_str()) && card.store_path.is_some() {
         return Some(CardSystemClosure {
+            digest: card.digest.clone(),
             store_path: card.store_path.clone(),
             materialize_store_path: card.materialize_store_path.clone(),
             size_bytes: Some(card.size_bytes),
@@ -112,6 +113,7 @@ pub fn seed_systems(card: Option<&ArtifactCard>) -> Option<CardSystems> {
     out.insert(
         system.as_str().to_string(),
         CardSystemClosure {
+            digest: card.digest.clone(),
             store_path: Some(store_path.clone()),
             materialize_store_path: card.materialize_store_path.clone(),
             size_bytes: Some(card.size_bytes),
@@ -135,6 +137,8 @@ pub fn apply_host_closure(card: ArtifactCard, want: NixSystem) -> Result<Artifac
     let size_bytes = closure.size_bytes.unwrap_or(card.size_bytes);
     let mut next = card;
     next.system = Some(want.as_str().to_string());
+    // The top-level digest names the host system's image, like storePath.
+    next.digest = closure.digest.clone();
     next.store_path = closure.store_path.clone();
     next.materialize_store_path = closure
         .materialize_store_path

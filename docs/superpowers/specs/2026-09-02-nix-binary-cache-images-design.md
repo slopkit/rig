@@ -163,3 +163,43 @@ bubblewrap 0.11, which reaches the EROFS.
   and `/nix/store` and ro-binds the shared store there.
 - `writable_store_overlay_needs_a_writable_nix_parent` asserts `--tmpfs /nix` is present,
   `--dir /nix` is absent, and the overlay and state argv sequences appear in order.
+
+## As built (60e179e)
+
+The cache sync uploads the closure a publish copied, not the whole local cache
+([`rig-cli/src/registry/publish.rs`](../../../rig-cli/src/registry/publish.rs)).
+
+`sync_binary_cache_to_s3` walked the whole local `file://` cache dir. That dir keeps
+every image ever built on the machine, so publishing one agent re-PUT thousands of
+narinfos belonging to images it never touched, and every `.narinfo` / `nix-cache-info`
+was PUT unconditionally on each call. A `rig publish --all` synced the same closure
+again for each layer and for every agent composing it, because a layer publish and the
+agent publish each walked the dir: 2k-18k small uploads per publish, which truncated the
+4 MB CI job log.
+
+- `sync_binary_cache_to_s3` now takes the store paths the caller just copied and uploads
+  that closure only: each `<hash>.narinfo`, the `URL:` NAR beside it, and `nix-cache-info`.
+  A narinfo whose NAR is missing locally is left out — a narinfo with no NAR behind it is
+  the dangling entry a pull cannot realize.
+- Metadata is compared instead of trusted. A narinfo or `nix-cache-info` is PUT when the
+  remote object is missing or its size differs, and skipped when it matches, so the
+  stale-narinfo repair from 1147ac05 still happens on the publish that owns the path, and
+  an unchanged republish uploads nothing. `NarinfoEntry` now carries `url` (the old reader
+  only kept sizes), and `S3Client::head_size` answers a HEAD's `Content-Length`; it reports
+  `u64::MAX` when a server omits the header, so an unknown size never compares equal to a
+  local one. `head` is now `head_size().is_some()`.
+- `SyncedCache` records the keys one `rig publish` run has ensured, with the local size it
+  saw. The run publishes layers first and the agents that compose them next, so a layer
+  closure is probed once instead of once per agent. A file rewritten mid-run (a repair)
+  changes size and is probed again.
+- `closure_cache_files` is covered by `sync_covers_the_closure_not_the_whole_cache` (a
+  second image's narinfo in the same dir stays untouched), and `relative_cache_path` by
+  `a_narinfo_url_must_stay_inside_the_cache`; `a_narinfo_without_its_nar_is_not_published`
+  and `synced_cache_skips_a_key_until_its_size_changes` cover the two skips.
+  `sync_uploads_the_closure_once_and_replaces_only_what_differs` runs the sync against a
+  stub S3 on a local port: the first publish writes 5 objects, the run's own bookkeeping
+  answers a second unit with 0 uploads, a fresh run against the same remote uploads
+  nothing, a longer repaired narinfo is replaced, and a NAR deleted from the remote comes
+  back without a narinfo PUT.
+- The `uploaded` figure in a `published …` line now counts the files this image actually
+  added, so it drops to the real work instead of tracking the size of the local cache.

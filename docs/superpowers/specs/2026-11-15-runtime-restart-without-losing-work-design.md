@@ -86,8 +86,10 @@ the gate exits 0 before the component runs, and the `wait` job reads the
 
 For the tag to mean "same image", the binary must be reproducible:
 `scripts/build-runtime-musl.sh` remaps the checkout, cargo home and target dir
-(`--remap-path-prefix`), CI gzips with `-n`, and the `runtime-reproducible` job
-builds twice and compares. The release version is no longer compiled in: the
+(`--remap-path-prefix`) and CI gzips with `-n`. A `runtime-reproducible` job
+built the artifact twice and compared the bytes; it was dropped, since the gate
+already shows byte drift as a changed tag rather than as a red job, so nothing
+in CI verifies byte identity any more. The release version is no longer compiled in: the
 runtime reports `RIG_RELEASE_VERSION` when the environment sets it, which
 `deploy.nix` does, so a version bump alone is not an image change.
 

@@ -3,6 +3,7 @@ include:
     inputs:
       deploy_nix: deploy.nix
       push_root_domain: slopkit.dev
+      environment_url: https://rig-runtime.slopkit.dev
   - project: "slopkit/agency"
     ref: "main"
     file: "/templates/gitlab-ci/agentic.yml"
@@ -13,6 +14,13 @@ include:
 
 # One pipeline per change: when an MR is open, run the merge-request pipeline
 # only and skip the duplicate branch pipeline.
+#
+# A schedule is the daily agent maintenance run, not a release. Every
+# build/publish/deploy/version job below excludes `schedule`, so a scheduled
+# pipeline contains only its `kit:` job — the same split `slopkit/agency` uses.
+# Without it, two schedules at 07:03 each bumped the version and raced the
+# release commit, and a schedule re-ran the test job against the shared cargo
+# cache while another schedule was compiling.
 workflow:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
@@ -20,10 +28,20 @@ workflow:
       when: never
     - if: $CI_COMMIT_BRANCH
 
+# Mirrors templates/gitlab-ci/agentic.yml in slopkit/agency. It stays only
+# because this file includes that template from `main`; delete it once the
+# template's list is on `main` and the pipeline proves the inheritance.
 stages:
   - sync
+  - check
+  - test
+  - build
   - package
+  - publish
+  - release
   - deploy
+  - integration
+  - maintenance
 
 variables:
   KIT_WEBHOOK_URL: https://relay.slopkit.dev/hooks/gitlab
@@ -68,6 +86,64 @@ variables:
         - .dockerignore
         - .gitlab-ci.yml
         - VERSION
+
+# Rust compilation cache: mr boxington (`mbx`) restores compiler outputs from the
+# cache server on omega (`mbx-cache.techtailors.net`, nix-configs
+# kubenix/services/mbx-cache.nix), so a dependency is compiled once instead of
+# once per job and per pipeline. `scripts/install-mbx.sh` pins the client and
+# keeps the binary on the runner's home volume between jobs.
+#
+# A merge-request pipeline inherits the read-only `slopkit` group variable,
+# which is exactly what mbx would narrow itself to: it never publishes from a
+# merge request. Only a protected branch gets this project's write token. A
+# pipeline with neither (a fork) builds with a plain cargo build and the local
+# cache.
+.mbx-install:
+  before_script:
+    # A pinned path of its own, not $HOME/.local/bin: a checkout that predates
+    # this pin still rewrites that file in place, and starting mbx while it is
+    # being extracted fails with ETXTBSY.
+    - export MBX_BIN_DIR="$(bash scripts/install-mbx.sh --path)"
+    - export PATH="$MBX_BIN_DIR:$PATH"
+    - bash scripts/install-mbx.sh "$MBX_BIN_DIR"
+
+.mbx:
+  before_script:
+    - !reference [.mbx-install, before_script]
+    # One target directory per job. The shell runner runs up to four jobs at
+    # once, and a shared $HOME/.cache/rig-cargo target made them queue on
+    # cargo's "Blocking waiting for file lock on build directory", so a job
+    # compiled nothing while it waited and `mbx` had nothing to save. The
+    # checkout is per runner slot and GitLab cleans it (`git clean -ffdx`)
+    # before each job, so this starts empty and needs no pruning; the compiler
+    # outputs come back from the `mbx` cache instead. `CARGO_HOME` stays shared:
+    # cargo holds its package-cache lock only while it downloads.
+    - export CARGO_TARGET_DIR="$CI_PROJECT_DIR/target-ci"
+    - |
+      if [ -n "${MBX_CACHE_WRITE_TOKEN:-}" ]; then
+        export MBX_REMOTE_TOKEN="$MBX_CACHE_WRITE_TOKEN"
+        export MBX_REMOTE_MODE="read-write"
+      elif [ -n "${MBX_CACHE_TOKEN:-}" ]; then
+        export MBX_REMOTE_TOKEN="$MBX_CACHE_TOKEN"
+        export MBX_REMOTE_MODE="read-only"
+      fi
+      if [ -n "${MBX_REMOTE_TOKEN:-}" ]; then
+        export MBX_REMOTE_URL="https://mbx-cache.techtailors.net"
+        export MBX_REMOTE_NAMESPACE="slopkit/rig"
+        # A compiler-cache blob runs to 62 MB and the runner is busy compiling
+        # while it uploads, so the default 30 s attempt timeout aborts uploads
+        # the server would have finished — and one such abort spends the whole
+        # default write-stall budget, so every later blob in the job skips the
+        # remote. Give an attempt 120 s. The budget is five attempts, not one:
+        # with budget == timeout a single 503 or stalled upload (the cache's
+        # database pool is sometimes busy) disabled publishing for the whole
+        # job, so nothing the job compiled reached the next one.
+        export MBX_HTTP_TIMEOUT=120
+        export MBX_HTTP_WRITE_STALL_BUDGET=600
+        echo "mbx: remote cache $MBX_REMOTE_URL ($MBX_REMOTE_MODE)"
+      else
+        echo "mbx: no cache token in this pipeline; local cache only"
+      fi
 
 # Official bun installer on NixOS: unzip to unpack, patchelf so the glibc
 # binary can run (same as Dockerfile). Do not use nixpkgs.bun.
@@ -124,13 +200,17 @@ set-version:
       - package.json
       - client/package.json
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 commit-version:
   stage: sync
   tags:
     - nix
+  # Serialize the release commit across pipelines: it is a read-modify-write of
+  # the default branch, and two pipelines finishing together otherwise race the
+  # push (the loser reds main with "cannot lock ref").
+  resource_group: rig-version-bump
   needs:
     - set-version
   script:
@@ -151,14 +231,26 @@ commit-version:
       git config user.name "rig-ci"
       git commit -m "chore(release): ${RIG_RELEASE_VERSION} [skip ci]"
       remote="https://gitlab-ci-token:${token}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
-      # The auto-documenter can push a docs commit while this job runs. Rebase
-      # onto the current branch tip before pushing so a docs-only push does not
-      # lose the version bump.
-      git fetch "$remote" "$CI_DEFAULT_BRANCH"
-      git rebase FETCH_HEAD
-      git push "$remote" "HEAD:${CI_DEFAULT_BRANCH}"
+      # The auto-documenter can push a docs commit while this job runs, and two
+      # pipelines can finish together. Rebase onto the current branch tip and
+      # retry the push: a rejected push loses the bump and reds main for a race
+      # the job can win.
+      push_bump() {
+        git fetch "$remote" "$CI_DEFAULT_BRANCH"
+        git rebase FETCH_HEAD
+        git push "$remote" "HEAD:${CI_DEFAULT_BRANCH}"
+      }
+      for attempt in 1 2 3; do
+        if push_bump; then
+          exit 0
+        fi
+        echo "commit-version: push attempt ${attempt} lost a race; retrying" >&2
+        sleep $((attempt * 5))
+      done
+      echo "ERROR: commit-version could not push the version bump after 3 attempts" >&2
+      exit 1
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # Release artifacts for the Rust `rig` CLI and its runtime (replaces the old
@@ -176,6 +268,7 @@ commit-version:
     - set-version
     - test
   before_script:
+    - !reference [.mbx, before_script]
     - |
       set -euo pipefail
       export RIG_RUNTIME_DOWNLOAD_URL="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${RIG_RELEASE_VERSION}"
@@ -183,7 +276,7 @@ commit-version:
   artifacts:
     expire_in: 2 weeks
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # Linux: static musl CLI + runtime (the runtime driver needs Linux/bwrap).
@@ -260,78 +353,82 @@ publish-cli:
       if [ -n "${RIG_RELEASE_VERSION:-}" ]; then tags+=("${RIG_RELEASE_VERSION}"); fi
       for bin in rig-linux-x64 rig-linux-arm64 rig-darwin-arm64 rig-darwin-x64; do
         for tag in "${tags[@]}"; do
-          curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+          curl --fail --show-error --retry 8 --retry-delay 10 --retry-all-errors \
             --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "dist/${bin}" \
             "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/${bin}"
         done
       done
       for tag in "${tags[@]}"; do
-        curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+        curl --fail --show-error --retry 8 --retry-delay 10 --retry-all-errors \
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file install.sh \
           "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig/${tag}/install.sh"
       done
       for f in dist/rig-runtime-*.gz dist/rig-runtime-*.gz.sha256; do
-        curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+        curl --fail --show-error --retry 8 --retry-delay 10 --retry-all-errors \
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "$f" \
           "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${version}/$(basename "$f")"
       done
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # Native Rust checks for the rig CLI plus its path dependencies. The release
 # binaries are built (and measured) by the `build-cli-*` / `build-runtime-*`
 # jobs; this job only compiles for tests/lints.
-# Rust toolchain on the NixOS runner: rust-overlay's prebuilt nightly, pinned by
-# date and by flake rev (nixpkgs ships stable only, and the rustup `sh`
-# installer's `rustup-init` cannot run on NixOS — stub-ld). One date covers this
-# job, `rust-toolchain.toml`, scripts/build-*.sh, devenv.nix and layers/rust;
-# `rust-toolchain-drift` below fails when they disagree. The job prints the
-# versions it used, which is the per-path "after" row of the MR table.
+# Rust toolchain on the NixOS runner: rust-overlay's prebuilt stable release,
+# pinned by version and by flake rev (nixpkgs' rustc moves with the nixpkgs rev,
+# and the rustup `sh` installer's `rustup-init` cannot run on NixOS — stub-ld).
+# One release covers this job, `rust-toolchain.toml`, scripts/build-*.sh,
+# devenv.nix and layers/rust; `rust-toolchain-drift` below fails when they
+# disagree. The job prints the versions it used.
 test:
   stage: package
   tags:
     - nix
   needs: []
+  before_script:
+    - !reference [.mbx, before_script]
   script:
     - |
       set -euo pipefail
-      # Persistent host cargo caches: re-runs reuse compiled deps.
+      # Shared cargo registry; the target dir is per job (`.mbx`).
       export CARGO_HOME="$HOME/.cache/rig-cargo/home"
-      export CARGO_TARGET_DIR="$HOME/.cache/rig-cargo/host"
       nix --extra-experimental-features 'nix-command flakes' shell --impure --expr '
         let
-          overlay = import (builtins.getFlake "github:oxalica/rust-overlay/4ca2963243427cb86bd6b4d9ca6010db0162a619");
+          overlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
           pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { overlays = [ overlay ]; };
-        in [ pkgs.rust-bin.nightly."2026-10-08".default pkgs.gcc ]
+        in [ pkgs.rust-bin.stable."1.99.1".default pkgs.gcc ]
       ' -c bash -c '
           set -euo pipefail
           rustc -V
           cargo -V
+          mbx --version
           cargo clippy -V
           cargo fmt --version
           # Every lint verdict lands before either test build, so a rig-cli lint
-          # failure cannot hide whether runtime-rs compiles (job 74974).
+          # failure cannot hide whether runtime-rs compiles (job 74974). `mbx`
+          # wraps clippy and test with the same cache the release builds use.
           for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml; do
             echo "lint: $manifest"
-            cargo clippy --manifest-path "$manifest" --all-targets -- -D warnings
+            mbx clippy --manifest-path "$manifest" --all-targets -- -D warnings
             cargo fmt --manifest-path "$manifest" --all -- --check
           done
           for manifest in rig-cli/Cargo.toml runtime-rs/Cargo.toml; do
             echo "test: $manifest"
-            cargo test --manifest-path "$manifest"
+            mbx test --manifest-path "$manifest"
           done
         '
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
-    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
-# The one nightly date has to hold in eight places (see
-# scripts/check-rust-toolchain.sh), and every remote flake in a build script has
-# to carry a rev. Cheap, no nix, no cargo: it runs before anything compiles so a
-# drift shows up as its own red job.
+# The one stable release has to hold in six places (see
+# scripts/check-rust-toolchain.sh) — the release scripts read
+# scripts/lib/rust-toolchain.sh instead of carrying a pin each — and every
+# remote flake in a build script has to carry a rev. Cheap, no nix, no cargo: it
+# runs before anything compiles so a drift shows up as its own red job.
 rust-toolchain-drift:
   stage: package
   tags:
@@ -342,7 +439,25 @@ rust-toolchain-drift:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
-    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
+      changes: *rig_code_changes
+
+# The deploy gate decides whether a push restarts the production runtime, and
+# its verdict only counts when the content-addressed tag reaches the Push
+# component. When that handoff broke, every push tagged the image with the commit
+# SHA and the gate could never skip, so each pipeline restarted the runtime. The
+# check needs no cluster and no nix; a stub `kubectl` stands in for production.
+deploy-gate:
+  stage: package
+  tags:
+    - nix
+  needs: []
+  script:
+    - bash scripts/test-deploy-gate.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
+    - if: $CI_COMMIT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # Rust `rig` for hands-on testing. Exposed as an MR artifact link
@@ -352,6 +467,8 @@ rig-cli-mr-artifact:
   tags:
     - nix
   needs: []
+  before_script:
+    - !reference [.mbx, before_script]
   script:
     - |
       set -euo pipefail
@@ -398,33 +515,6 @@ rig-cli-mr-artifact-darwin:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
 
-# The deploy gate keys the runtime image on its bytes, which only works when the
-# build is reproducible. Rebuild the artifact the rest of the pipeline ships, in
-# a different persistent target dir (paths are remapped, so the two builds must
-# agree byte for byte), and compare. The dir stays warm on the runner.
-runtime-reproducible:
-  stage: package
-  tags:
-    - nix
-  needs:
-    - job: rig-runtime-mr-artifact
-  script:
-    - |
-      set -euo pipefail
-      export CARGO_HOME="$HOME/.cache/rig-cargo/home"
-      CARGO_TARGET_DIR="$HOME/.cache/rig-cargo/repro" \
-        bash scripts/build-runtime-musl.sh x86_64-unknown-linux-musl dist/repro-x64
-      nix shell nixpkgs#gzip nixpkgs#diffutils nixpkgs#coreutils -c bash -c '
-        set -euo pipefail
-        gunzip -c dist/rig-runtime-linux-x64.gz > dist/shipped-x64
-        sha256sum dist/shipped-x64 dist/repro-x64
-        cmp dist/shipped-x64 dist/repro-x64
-        echo "runtime build is reproducible"
-      '
-  rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: *rig_code_changes
-
 # Bun-compiled runtime, versioned by the commit SHA. The MR CLI bakes this URL,
 # so an MR CLI pulls the runtime built from the same commit.
 rig-runtime-mr-artifact:
@@ -432,6 +522,8 @@ rig-runtime-mr-artifact:
   tags:
     - nix
   needs: []
+  before_script:
+    - !reference [.mbx, before_script]
   script:
     - mkdir -p dist
     - |
@@ -450,7 +542,7 @@ rig-runtime-mr-artifact:
       set -euo pipefail
       base="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/rig-runtime/${CI_COMMIT_SHA}"
       for f in dist/rig-runtime-*.gz dist/rig-runtime-*.gz.sha256; do
-        curl --fail --show-error --retry 5 --retry-delay 5 --retry-all-errors \
+        curl --fail --show-error --retry 8 --retry-delay 10 --retry-all-errors \
           --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
           --upload-file "$f" "${base}/$(basename "$f")"
       done
@@ -471,6 +563,14 @@ publish-npm:
   tags:
     - nix
   stage: package
+  # A runner's source fetch can drop mid-job ("Connection reset by peer" after
+  # 30 minutes); a re-run is safe because the publish tolerates a republish.
+  # No `script_failure`: that is where a real test or publish verdict lands.
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
   needs:
     - set-version
   script:
@@ -497,7 +597,7 @@ publish-npm:
       fi
       bun publish --ignore-scripts --access public --registry "$registry" "${republish[@]}"
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes:
         - client/**/*
         - package.json
@@ -505,7 +605,7 @@ publish-npm:
         - .npmrc
         - .gitlab-ci.yml
 
-# Every kitCatalog layer, then every agent. @latest always considered; extra
+# Every kitCatalog layer, then every agent. `:latest` always considered; extra
 # --tag values (commit SHA) are written only when that image's storePath changes.
 publish-images:
   tags:
@@ -529,11 +629,12 @@ publish-images:
       chmod +x dist/rig-linux-x64
       dist/rig-linux-x64 publish --all https://repo.slopkit.dev --tag latest --tag "$CI_COMMIT_SHORT_SHA"
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 deploy:
-  extends: .push:deploy
+  # The Push component's `deploy` supplies the script, tags, variables, stage,
+  # rules and environment. This job adds the gate and what it must wait for.
   # Wait for the patch bump so the image reports the same release version, and
   # for the prebuilt runtime the Dockerfile copies in. Do not wait on
   # publish-images (catalog push is slow).
@@ -546,22 +647,29 @@ deploy:
   # skip flag the `wait` job reads.
   before_script:
     - !reference [.push:ci-before, before_script]
-    - bash scripts/deploy-gate.sh
+    # A child process cannot export into this shell, so the gate writes the
+    # content-addressed tag to `deploy-image.env` and we source it here. Without
+    # the source the Push component tags the image with the commit SHA, the live
+    # tag never equals the gate's fingerprint, and every push restarts the
+    # runtime.
+    - |
+      bash scripts/deploy-gate.sh
+      set -a
+      # shellcheck disable=SC1091
+      . ./deploy-image.env
+      set +a
+      echo "deploy-gate: image tag GIT_COMMIT=${GIT_COMMIT:-<commit>}"
   artifacts:
     reports:
       dotenv: deploy-image.env
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: *rig_code_changes
-  environment:
-    name: production
-    url: https://rig-runtime.slopkit.dev
 
 # The push component's `wait` needs `deploy`, but `deploy` is skipped on
 # docs-only changes. Gate `wait` on the same paths and make the need optional,
 # so a docs-only pipeline does not reference a job that was not created.
 wait:
-  extends: .push:wait
   needs:
     - job: deploy
       optional: true
@@ -574,11 +682,10 @@ wait:
     - !reference [.push:wait, script]
   rules:
     - if: $CI_PIPELINE_SOURCE == "web"
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 deploy_review:
-  extends: .push:review
   # Reuse the runtime built for this MR; the Dockerfile copies dist/.
   needs:
     - rig-runtime-mr-artifact
@@ -597,12 +704,4 @@ deploy_review:
       export RIG_RUNTIME_TOKEN
       # Preview pods report the MR they were built from, not a release.
       export RIG_RELEASE_VERSION="preview-${CI_COMMIT_SHORT_SHA}"
-  environment:
-    name: review/$CI_COMMIT_REF_SLUG
-    url: $PUSH_ENVIRONMENT_URL
-    on_stop: stop_review
-    auto_stop_in: 1 day
-
-stop_review:
-  extends: .push:stop-review
 

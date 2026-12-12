@@ -13,11 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use hmac::{Hmac, Mac};
+use rig_core::core::digest::hmac_sha256;
 use rig_core::core::error::RigError;
-use sha2::Sha256;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Longest first so `github_pat_` wins over `ghp_`.
 pub const SECRET_FAKE_PREFIXES: [&str; 5] = ["github_pat_", "glpat-", "gho_", "ghp_", "sk-"];
@@ -90,12 +87,6 @@ fn string_array(parsed: &serde_json::Value, key: &str) -> Result<Vec<String>, Ri
             "secretGuard.json: {key} must be a string array"
         ))),
     }
-}
-
-fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
-    mac.update(message);
-    mac.finalize().into_bytes().to_vec()
 }
 
 /// Stable, format-preserving fake for `(sessionId, name)`.

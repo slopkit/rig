@@ -2,55 +2,56 @@
 //!
 //! Ports `rig/src/lib/publish.ts` and `rig/src/lib/repo-remove.ts`: evaluate the
 //! workspace, build session roots, copy NARs into a local `file://` binary cache,
-//! sync that cache to S3, write each requested tag's business card, and upsert
-//! the repo catalog. Sizes come from the local cache's `narinfo` files.
+//! write each requested tag's business card, and upsert the repo catalog. It
+//! calls `layer_source` for a layer's tree and archive, and `cache_sync` for
+//! closure sizes and the upload.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 use regex::Regex;
-use serde_json::json;
 
 use crate::core::async_rt::block_on;
-use crate::core::avatar::svg_avatar;
 use crate::core::card::{
     ArtifactCard, CardFlake, CardSystemClosure, CardSystemLayer, CardVersion, RepoCatalog,
 };
 use crate::core::error::RigError;
-use crate::core::fs::chmod_tree_writable;
 use crate::core::image_ref::{format_image_ref, parse_image_ref, ImageKind, ImageRef};
 use rig_nix::system::{host_nix_system, parse_nix_system, NixSystem};
 
 use crate::core::nix_system::try_closure_for_system;
-use crate::core::paths::normalize_lexical;
 use crate::core::time::now_rfc3339_millis;
+use crate::registry::avatar::{avatar_file, AvatarFile};
+use crate::registry::cache_sync::{
+    agent_publish_pull_units, card_pull_sizes, local_closure_file_size, push_paths_to_cache,
+    CardPullSizes,
+};
+
+// `cli/commands/publish.rs` imports this from `publish`; the type lives with the cache sync.
+pub(crate) use crate::registry::cache_sync::SyncedCache;
+
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, layer_ref, stamp_published_card,
     upsert_catalog_entry, website_url, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
 use crate::registry::catalog::{list_agents, list_layers, AgentInfo, LayerInfo};
+use crate::registry::layer_source::{archive_resolved_layer, copy_dir_all};
 use crate::registry::pull::{
-    cache_object_prefix, cache_url, flake_metadata, object_prefix, parse_layer_ref,
-    write_flake_ref, FlakeRefRecord, KitConfig,
+    cache_url, flake_metadata, object_prefix, parse_layer_ref, write_flake_ref, FlakeRefRecord,
+    KitConfig,
 };
 use crate::registry::s3::{public_object_url, split_s3_repo, S3Client, S3Credentials};
-use crate::session::secrets_s3::load_s3_credentials;
-use rig_nix::bin::resolve_nix;
+use rig_core::session::secrets_s3::load_s3_credentials;
 use rig_nix::build::{build_out_path, flake_installable};
-use rig_nix::cache::{copy_to_cache, default_cache_dir};
-use rig_nix::command;
-use rig_nix::eval::{eval_agent, eval_catalog, eval_layer, LayerMeta};
-use rig_nix::narinfo::{parse_narinfo, store_path_hash, NarinfoEntry};
-use rig_nix::prefetch;
-use rig_nix::process::failure_detail;
+use rig_nix::cache::default_cache_dir;
+use rig_nix::eval::{eval_agent, eval_catalog, eval_layer};
 
 /// Default repository for bare image refs.
 pub const DEFAULT_REPOSITORY: &str = "https://repo.slopkit.dev";
 
-fn log(message: &str) {
+pub(crate) fn log(message: &str) {
     eprintln!("rig: {message}");
 }
 
@@ -157,8 +158,8 @@ pub fn parse_publish_args(
 }
 
 /// One URL per catalog layer/agent at the primary tag. The primary tag is the
-/// first requested tag, so `--tag v1` probes and publishes `@v1` — it never
-/// implies `@latest`.
+/// first requested tag, so `--tag v1` probes and publishes `:v1` — it never
+/// implies `:latest`.
 pub fn catalog_publish_images(
     repo: &str,
     layers: &[String],
@@ -168,10 +169,10 @@ pub fn catalog_publish_images(
     let base = repo.trim_end_matches('/');
     let mut images = Vec::new();
     for layer in layers {
-        images.push(format!("{base}/layers/{layer}@{tag}"));
+        images.push(format!("{base}/layers/{layer}/tags/{tag}"));
     }
     for agent in agents {
-        images.push(format!("{base}/agents/{agent}@{tag}"));
+        images.push(format!("{base}/agents/{agent}/tags/{tag}"));
     }
     images
 }
@@ -292,7 +293,8 @@ pub fn same_published_store(
     let Some(existing) = existing else {
         return false;
     };
-    if existing.store_path.as_deref() != Some(store_path) {
+    // A card without an image digest predates digests: republish it.
+    if existing.store_path.as_deref() != Some(store_path) || existing.digest.is_none() {
         return false;
     }
     if let Some(materialize) = materialize_store_path {
@@ -301,61 +303,56 @@ pub fn same_published_store(
     true
 }
 
-pub(crate) struct AvatarFile {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) content_type: &'static str,
-    pub(crate) file: &'static str,
-}
-
-pub(crate) fn avatar_file(root: &Path, name: &str) -> AvatarFile {
-    let png = root
-        .join("assets")
-        .join("avatars")
-        .join(format!("avatar-{name}.png"));
-    if png.exists() {
-        if let Ok(bytes) = std::fs::read(&png) {
-            return AvatarFile {
-                bytes,
-                content_type: "image/png",
-                file: "avatar.png",
-            };
-        }
-    }
-    AvatarFile {
-        bytes: svg_avatar(name),
-        content_type: "image/svg+xml",
-        file: "avatar.svg",
-    }
-}
-
 fn put_text(client: &S3Client, key: &str, text: &str, content_type: &str) -> Result<(), RigError> {
     block_on(client.put(key, text.as_bytes(), content_type))
 }
 
-/// Write `card.json`, the HTML page, and the avatar for one tag. Tags are
-/// authoritative: publishing `@v1` never writes `@latest` — pass `--tag latest`
+/// Write `card.json`, the HTML page, and the avatar for one tag, and again
+/// under `digests/sha256-<hex>` for every image digest the card names, so a
+/// pinned ref (`name#sha256:…`) finds its card after the tag moved. Tags are
+/// authoritative: publishing `:v1` never writes `:latest` — pass `--tag latest`
 /// (or a ref tagged `latest`) to move the moving tag.
+///
+/// `avatar` is the caller's one [`AvatarFile`] for this artifact, so the bytes
+/// written under a tag are the bytes the card named — a second look at the
+/// workspace could answer differently.
 fn write_card_objects(
     client: &S3Client,
-    root: &Path,
     image_ref: &ImageRef,
     card: &ArtifactCard,
+    avatar: &AvatarFile,
 ) -> Result<(), RigError> {
-    let prefix = object_prefix(image_ref);
     let html = render_artifact_card(card);
     let json = serde_json::to_string_pretty(card)
         .map_err(|e| RigError::new(format!("cannot encode card.json: {e}")))?;
-    put_text(
-        client,
-        &format!("{prefix}/card.json"),
-        &json,
-        "application/json",
-    )?;
-    put_text(client, &prefix, &html, "text/html; charset=utf-8")?;
-    let avatar = avatar_file(root, &image_ref.name);
-    let key = format!("{prefix}/{}", avatar.file);
-    block_on(client.put(&key, &avatar.bytes, avatar.content_type))?;
+    for prefix in card_prefixes(image_ref, card) {
+        put_text(
+            client,
+            &format!("{prefix}/card.json"),
+            &json,
+            "application/json",
+        )?;
+        put_text(client, &prefix, &html, "text/html; charset=utf-8")?;
+        let key = format!("{prefix}/{}", avatar.file);
+        block_on(client.put(&key, &avatar.bytes, avatar.content_type))?;
+    }
     Ok(())
+}
+
+/// The tag's object prefix, then one per distinct digest in the card.
+fn card_prefixes(image_ref: &ImageRef, card: &ArtifactCard) -> Vec<String> {
+    let mut prefixes = vec![object_prefix(image_ref)];
+    for (_, digest) in rig_core::registry::local_images::card_digests(card) {
+        let pinned = ImageRef {
+            digest: Some(digest),
+            ..image_ref.clone()
+        };
+        let prefix = object_prefix(&pinned);
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
+        }
+    }
+    prefixes
 }
 
 /// Write `catalog.json`, `index.html`, and the repo avatar.
@@ -386,765 +383,6 @@ pub fn write_repo_home(
         format!("{}/avatar.png", split.bucket_prefix)
     };
     block_on(client.put(&key, &avatar.bytes, avatar.content_type))
-}
-
-// ---------------------------------------------------------------------------
-// narinfo sizes
-// ---------------------------------------------------------------------------
-
-fn visit_local(
-    cache_dir: &Path,
-    hash: &str,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<NarinfoEntry>,
-) {
-    if !seen.insert(hash.to_string()) {
-        return;
-    }
-    let path = cache_dir.join(format!("{hash}.narinfo"));
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let mut entry = parse_narinfo(&text);
-    if entry.hash.is_empty() {
-        entry.hash = hash.to_string();
-    }
-    let references = entry.references.clone();
-    out.push(entry);
-    for reference in references {
-        visit_local(cache_dir, &reference, seen, out);
-    }
-}
-
-/// Unique narinfo closure from a local `file://` cache.
-pub fn walk_local_closure(cache_dir: &Path, store_path: &str) -> Vec<NarinfoEntry> {
-    let mut out = Vec::new();
-    visit_local(
-        cache_dir,
-        &store_path_hash(store_path),
-        &mut HashSet::new(),
-        &mut out,
-    );
-    out
-}
-
-pub fn closure_file_size(entries: &[NarinfoEntry]) -> u64 {
-    entries.iter().map(|entry| entry.file_size).sum()
-}
-
-pub fn local_closure_file_size(cache_dir: &Path, store_path: &str) -> u64 {
-    closure_file_size(&walk_local_closure(cache_dir, store_path))
-}
-
-/// First unit that needs a NAR keeps its FileSize; later units skip it.
-pub fn assign_incremental(units: Vec<(String, Vec<NarinfoEntry>)>) -> Vec<(String, u64)> {
-    let mut seen: HashSet<String> = HashSet::new();
-    units
-        .into_iter()
-        .map(|(name, entries)| {
-            let mut size = 0u64;
-            for entry in entries {
-                if seen.insert(entry.hash) {
-                    size += entry.file_size;
-                }
-            }
-            (name, size)
-        })
-        .collect()
-}
-
-/// One pull unit (layer, root, or home).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CardPullUnit {
-    pub name: String,
-    pub store_path: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CardPullSizes {
-    pub size_bytes: u64,
-    pub home_size_bytes: u64,
-    pub size_by_name: std::collections::BTreeMap<String, u64>,
-}
-
-/// Layer roots first, then agent root, then home.
-pub fn agent_publish_pull_units(
-    layers: &[(String, String)],
-    store_path: &str,
-    materialize_path: &str,
-) -> Vec<CardPullUnit> {
-    let mut units: Vec<CardPullUnit> = layers
-        .iter()
-        .map(|(name, store_path)| CardPullUnit {
-            name: name.clone(),
-            store_path: store_path.clone(),
-        })
-        .collect();
-    units.push(CardPullUnit {
-        name: "root".to_string(),
-        store_path: store_path.to_string(),
-    });
-    units.push(CardPullUnit {
-        name: "home".to_string(),
-        store_path: materialize_path.to_string(),
-    });
-    units
-}
-
-/// Incremental FileSize per unit from a local `file://` cache.
-pub fn card_pull_sizes(cache_dir: &Path, units: &[CardPullUnit]) -> CardPullSizes {
-    let incremental = assign_incremental(
-        units
-            .iter()
-            .map(|unit| {
-                (
-                    unit.name.clone(),
-                    walk_local_closure(cache_dir, &unit.store_path),
-                )
-            })
-            .collect(),
-    );
-    let size_by_name: std::collections::BTreeMap<String, u64> = incremental.into_iter().collect();
-    CardPullSizes {
-        size_bytes: size_by_name.values().sum(),
-        home_size_bytes: size_by_name.get("home").copied().unwrap_or(0),
-        size_by_name,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Binary-cache sync
-// ---------------------------------------------------------------------------
-
-fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RigError> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| RigError::new(format!("cannot read {}: {e}", dir.display())))?;
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| RigError::new(format!("cannot read {}: {e}", dir.display())))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|e| RigError::new(format!("cannot stat {}: {e}", path.display())))?;
-        if file_type.is_dir() {
-            walk_files(&path, out)?;
-        } else {
-            out.push(path);
-        }
-    }
-    Ok(())
-}
-
-/// Metadata files are tiny and must win over a stale remote copy: a narinfo
-/// that points at a missing NAR is exactly the break this repairs, and skipping
-/// it because the key already exists would preserve the break forever.
-fn cache_file_overwrites(rel: &str) -> bool {
-    rel.ends_with(".narinfo") || rel == "nix-cache-info"
-}
-
-/// Upload every file in a local binary cache once. Content-addressed files that
-/// already exist remotely are skipped.
-pub fn sync_binary_cache_to_s3(
-    client: &S3Client,
-    repo: &str,
-    local_dir: &Path,
-) -> Result<(u64, u64), RigError> {
-    if !local_dir.exists() {
-        return Err(RigError::new(format!(
-            "binary cache dir missing: {}",
-            local_dir.display()
-        )));
-    }
-    let prefix = cache_object_prefix(repo);
-    let mut files = Vec::new();
-    walk_files(local_dir, &mut files)?;
-    files.sort();
-    let mut uploaded = 0u64;
-    let mut skipped = 0u64;
-    for file in files {
-        let rel = file
-            .strip_prefix(local_dir)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let key = format!("{prefix}/{rel}");
-        if !cache_file_overwrites(&rel) && block_on(client.head(&key))? {
-            skipped += 1;
-            continue;
-        }
-        let bytes = std::fs::read(&file)
-            .map_err(|e| RigError::new(format!("cannot read {}: {e}", file.display())))?;
-        log(&format!("cache {rel}: uploading ({} B)", bytes.len()));
-        block_on(client.put(&key, &bytes, cache_content_type(&rel)))?;
-        uploaded += 1;
-    }
-    log(&format!(
-        "cache sync: uploaded {uploaded}, skipped {skipped}"
-    ));
-    Ok((uploaded, skipped))
-}
-
-fn cache_content_type(rel: &str) -> &'static str {
-    if rel.ends_with(".narinfo") || rel == "nix-cache-info" {
-        "text/plain"
-    } else if rel.ends_with(".nar.xz") || rel.ends_with(".nar") {
-        "application/x-nix-nar"
-    } else {
-        "application/octet-stream"
-    }
-}
-
-fn push_paths_to_cache(
-    client: &S3Client,
-    repo: &str,
-    store_paths: &[String],
-) -> Result<u64, RigError> {
-    let cache_dir = default_cache_dir();
-    copy_to_cache(&cache_dir, store_paths)?;
-    let (uploaded, _skipped) = sync_binary_cache_to_s3(client, repo, &cache_dir)?;
-    Ok(uploaded)
-}
-
-// ---------------------------------------------------------------------------
-// Layer flake archive
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayerFlakeArchive {
-    pub bytes: Vec<u8>,
-    pub nar_hash: String,
-    pub file_name: String,
-}
-
-fn safe_layer_rel(path: &str) -> Result<String, RigError> {
-    if path.is_empty()
-        || Path::new(path).is_absolute()
-        || path.split(['/', '\\']).any(|part| part == "..")
-    {
-        return Err(RigError::new(format!("unsafe layer path '{path}'")));
-    }
-    Ok(path.to_string())
-}
-
-/// Reject layer imports that escape the layer root. Pure, filesystem-read only
-/// (no `nix`), so it is directly testable. `root` must already be absolute.
-pub fn check_layer_imports(root: &Path, name: &str) -> Result<(), RigError> {
-    let root = normalize_lexical(root);
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut queue = vec![root.join("flake.nix")];
-    while let Some(file) = queue.pop() {
-        if !seen.insert(file.clone()) {
-            continue;
-        }
-        if !file.is_file() {
-            continue;
-        }
-        let body = std::fs::read_to_string(&file)
-            .map_err(|e| RigError::new(format!("cannot read {}: {e}", file.display())))?;
-        for raw in rig_nix::source::import_targets(&body) {
-            let base = file.parent().unwrap_or(Path::new("."));
-            let target = normalize_lexical(&base.join(&raw));
-            if target.strip_prefix(&root).is_err() {
-                return Err(RigError::new(format!(
-                    "layer '{name}' imports a path outside the layer ({}); the flake archive must be self-contained",
-                    target.display()
-                )));
-            }
-            if target.is_file() {
-                queue.push(target);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The exact `nix eval --impure --raw --expr <typeOf layer>` argv.
-pub fn layer_eval_argv(nix: &Path, source_dir: &Path) -> Vec<String> {
-    let expr = format!(
-        "builtins.typeOf ((builtins.getFlake \"path:{}\").layer)",
-        source_dir.display()
-    );
-    let mut argv = command::prefix(nix);
-    argv.push("eval".to_string());
-    argv.push("--impure".to_string());
-    argv.push("--raw".to_string());
-    argv.push("--expr".to_string());
-    argv.push(expr);
-    argv
-}
-
-/// The exact `nix hash path <local path>` argv.
-///
-/// A local-only command: it hashes a directory on this host and never touches a
-/// flake, so it asks for `nix-command` alone.
-pub fn hash_path_argv(nix: &Path, source: &Path) -> Vec<String> {
-    let mut argv = command::local_prefix(nix);
-    argv.push("hash".to_string());
-    argv.push("path".to_string());
-    argv.push(source.to_string_lossy().into_owned());
-    argv
-}
-
-/// Make sure the source tree is a self-contained, evaluable layer flake.
-pub fn validate_layer_flake(source_dir: &Path, name: &str) -> Result<(), RigError> {
-    let root = normalize_lexical(
-        &std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf()),
-    );
-    if !root.join("flake.nix").exists() {
-        return Err(RigError::new(format!(
-            "layer '{name}' cannot be published: missing flake.nix"
-        )));
-    }
-    check_layer_imports(&root, name)?;
-
-    let nix = resolve_nix()?;
-    let argv = layer_eval_argv(&nix, &root);
-    let output = command::run(&argv, &command::cache_dir(), None)?;
-    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "lambda" {
-        return Err(RigError::new(format!(
-            "layer '{name}' cannot be published: flake has no evaluable layer output"
-        )));
-    }
-    Ok(())
-}
-
-fn unique_staging(tag: &str) -> PathBuf {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    std::env::temp_dir().join(format!("rig-{tag}-{}-{n}", std::process::id()))
-}
-
-/// Remove publish staging, tolerating Nix's read-only trees.
-pub fn remove_publish_staging(path: &Path) {
-    if !path.exists() {
-        return;
-    }
-    chmod_tree_writable(path);
-    let _ = std::fs::remove_dir_all(path);
-}
-
-fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), RigError> {
-    std::fs::create_dir_all(dst)
-        .map_err(|e| RigError::new(format!("cannot create {}: {e}", dst.display())))?;
-    for entry in std::fs::read_dir(src)
-        .map_err(|e| RigError::new(format!("cannot read {}: {e}", src.display())))?
-    {
-        let entry =
-            entry.map_err(|e| RigError::new(format!("cannot read {}: {e}", src.display())))?;
-        let file_type = entry
-            .file_type()
-            .map_err(|e| RigError::new(format!("cannot stat {:?}: {e}", entry.path())))?;
-        let target = dst.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_dir_all(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)
-                .map_err(|e| RigError::new(format!("cannot copy {:?}: {e}", entry.path())))?;
-        }
-    }
-    Ok(())
-}
-
-fn run_nix_json(argv: &[String], label: &str) -> Result<Vec<u8>, RigError> {
-    let output = command::run(argv, &command::cache_dir(), None)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(RigError::new(format!("{label}: {}", stderr.trim())));
-    }
-    Ok(output.stdout)
-}
-
-/// Deterministic gzip archive of a layer flake plus its content lock.
-pub fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeArchive, RigError> {
-    validate_layer_flake(source_dir, name)?;
-    let staging = unique_staging("layer");
-    let archive = staging.join("flake.tar.gz");
-    let result = (|| {
-        std::fs::create_dir_all(staging.join("layer"))
-            .map_err(|e| RigError::new(format!("cannot create staging: {e}")))?;
-        copy_dir_all(source_dir, &staging.join("layer"))?;
-        let status = Command::new("tar")
-            .args([
-                "-czf",
-                archive.to_string_lossy().as_ref(),
-                "--sort=name",
-                "--mtime=@0",
-                "--owner=0",
-                "--group=0",
-                "--numeric-owner",
-                "-C",
-                staging.to_string_lossy().as_ref(),
-                "layer",
-            ])
-            .status()
-            .map_err(|e| RigError::new(format!("could not archive layer '{name}': {e}")))?;
-        if !status.success() {
-            return Err(RigError::new(format!(
-                "could not archive layer '{name}': tar exited with {status}"
-            )));
-        }
-        let bytes = std::fs::read(&archive)
-            .map_err(|e| RigError::new(format!("cannot read archive: {e}")))?;
-        let nix = resolve_nix()?;
-        let source = std::path::absolute(source_dir).unwrap_or_else(|_| source_dir.to_path_buf());
-        let argv = prefetch::argv(&nix, &format!("path:{}", source.display()));
-        let prefetched = run_nix_json(&argv, &format!("could not lock layer '{name}'"))
-            .ok()
-            .and_then(|stdout| prefetch::parse(&stdout).ok())
-            .and_then(|value| value.hash());
-        let nar_hash = match prefetched {
-            Some(hash) => hash,
-            None => {
-                let argv = hash_path_argv(&nix, &source);
-                let hashed = command::run(&argv, &command::cache_dir(), None)
-                    .map_err(|e| RigError::new(format!("could not hash layer '{name}': {e}")))?;
-                let printed = String::from_utf8_lossy(&hashed.stdout).trim().to_string();
-                if hashed.status.success() && printed.starts_with("sha256-") {
-                    printed
-                } else {
-                    return Err(RigError::new(format!(
-                        "could not lock layer '{name}': Nix returned no narHash"
-                    )));
-                }
-            }
-        };
-        Ok(LayerFlakeArchive {
-            bytes,
-            nar_hash,
-            file_name: "flake.tar.gz".to_string(),
-        })
-    })();
-    remove_publish_staging(&staging);
-    result
-}
-
-struct ResolvedLayerSource {
-    dir: PathBuf,
-    ephemeral: bool,
-}
-
-fn existing_layer_source(root: &Path, layer: &LayerMeta) -> Option<PathBuf> {
-    if !layer.dir.is_empty() {
-        let dir = PathBuf::from(&layer.dir);
-        if dir.exists() {
-            return Some(dir);
-        }
-    }
-    let checkout = root.join("layers").join(&layer.name);
-    if checkout.join("flake.nix").exists() {
-        return Some(checkout);
-    }
-    None
-}
-
-fn locked_input_url(locked: &serde_json::Value) -> Option<String> {
-    if let Some(url) = locked.get("url").and_then(serde_json::Value::as_str) {
-        if !url.is_empty() {
-            return Some(url.to_string());
-        }
-    }
-    let node_type = locked.get("type").and_then(serde_json::Value::as_str);
-    if node_type == Some("github") {
-        let owner = locked.get("owner").and_then(serde_json::Value::as_str)?;
-        let repo = locked.get("repo").and_then(serde_json::Value::as_str)?;
-        let rev = locked.get("rev").and_then(serde_json::Value::as_str)?;
-        return Some(format!("github:{owner}/{repo}/{rev}"));
-    }
-    None
-}
-
-/// The source tree of a layer's locked input, fetched when the workspace has no
-/// copy of it.
-///
-/// The answer has two shapes, and they are not the same question:
-///
-/// - `Ok(None)` — there is nothing remote to fetch: no lock, no node for the
-///   layer, or a `path` node that is not on this disk. The caller falls through
-///   to publishing the layer from its eval export, as it always has.
-/// - `Err` — the lock names something to fetch and the fetch did not produce a
-///   usable tree: nix missing, a non-zero exit, output that is not the prefetch
-///   JSON, no store path in it, or a store path without a `flake.nix`. The
-///   operator can act on every one of those, and none of them is "the layer has
-///   no source".
-///
-/// Collapsing the second into `.ok()?` is what used to turn a certificate
-/// failure into "layer '<name>' source directory is missing; cannot publish a
-/// flake archive", with nix's own words dropped on the floor.
-fn prefetch_locked_layer_input(root: &Path, name: &str) -> Result<Option<PathBuf>, RigError> {
-    let lock_path = root.join("flake.lock");
-    if !lock_path.exists() {
-        return Ok(None);
-    }
-    let Ok(text) = std::fs::read_to_string(&lock_path) else {
-        return Ok(None);
-    };
-    let Ok(lock) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Ok(None);
-    };
-    let Some(locked) = lock
-        .get("nodes")
-        .and_then(|nodes| nodes.get(name))
-        .and_then(|node| node.get("locked"))
-    else {
-        return Ok(None);
-    };
-    if locked.get("type").and_then(serde_json::Value::as_str) == Some("path") {
-        // A local path input: whatever is on disk is the answer, and its absence
-        // is the fall-through the caller has always taken.
-        return Ok(locked
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            .map(PathBuf::from)
-            .filter(|candidate| candidate.join("flake.nix").exists()));
-    }
-    let Some(url) = locked_input_url(locked) else {
-        return Ok(None);
-    };
-    let nix = resolve_nix().map_err(|err| locked_input_fetch_error(name, &url, &err.message))?;
-    let argv = prefetch::argv(&nix, &url);
-    let output = command::run(&argv, &command::cache_dir(), None)
-        .map_err(|err| locked_input_fetch_error(name, &url, &err.message))?;
-    if !output.status.success() {
-        return Err(locked_input_fetch_error(
-            name,
-            &url,
-            &failure_detail(&output),
-        ));
-    }
-    let parsed = prefetch::parse(&output.stdout).map_err(|err| {
-        locked_input_fetch_error(name, &url, &format!("unreadable prefetch output: {err}"))
-    })?;
-    let store_path = parsed
-        .store_path
-        .ok_or_else(|| locked_input_fetch_error(name, &url, "nix printed no store path"))?;
-    let candidate = PathBuf::from(&store_path);
-    if !candidate.join("flake.nix").exists() {
-        return Err(locked_input_fetch_error(
-            name,
-            &url,
-            &format!("the prefetched tree at {store_path} has no flake.nix"),
-        ));
-    }
-    Ok(Some(candidate))
-}
-
-/// Report a locked-input fetch that ran and failed, naming the layer, the ref as
-/// the lock holds it, and what nix said.
-fn locked_input_fetch_error(name: &str, url: &str, detail: &str) -> RigError {
-    RigError::new(format!(
-        "layer '{name}' cannot be published: could not fetch its locked input '{url}': {detail}"
-    ))
-}
-
-fn assert_reconstructable(layer: &LayerMeta) -> Result<(), RigError> {
-    let blocked = !layer.packages.is_empty()
-        || !layer.mcp.is_empty()
-        || !layer.models.providers.is_empty()
-        || layer.models.default.is_some()
-        || !layer.scripts.is_empty()
-        || !layer.triggers.is_empty()
-        || layer.trigger_provider.is_some();
-    if blocked {
-        return Err(RigError::new(format!(
-            "layer '{}' source directory is missing; cannot publish a flake archive",
-            layer.name
-        )));
-    }
-    Ok(())
-}
-
-/// Skill-only layers are fully described by the eval export; write that as a
-/// self-contained flake when no source tree exists.
-fn materialize_layer_source(layer: &LayerMeta) -> Result<PathBuf, RigError> {
-    assert_reconstructable(layer)?;
-    if !Regex::new(r"^[A-Za-z_][A-Za-z0-9_-]*$")
-        .unwrap()
-        .is_match(&layer.name)
-    {
-        return Err(RigError::new(format!("unsafe layer name '{}'", layer.name)));
-    }
-    let dir = unique_staging("layer-src");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
-    let mut skills = Vec::new();
-    for skill in &layer.skills {
-        safe_layer_rel(&skill.name)?;
-        let mut path_json = serde_json::Value::Null;
-        if let Some(path) = &skill.path {
-            let source = PathBuf::from(path);
-            if !source.exists() {
-                return Err(RigError::new(format!(
-                    "layer '{}' skill '{}' source is missing",
-                    layer.name, skill.name
-                )));
-            }
-            let rel = if source.is_dir() {
-                format!("skills/{}", skill.name)
-            } else {
-                let base = source
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                format!("skills/{}/{base}", skill.name)
-            };
-            let target = dir.join(&rel);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    RigError::new(format!("cannot create {}: {e}", parent.display()))
-                })?;
-            }
-            if source.is_dir() {
-                copy_dir_all(&source, &target)?;
-            } else {
-                std::fs::copy(&source, &target)
-                    .map_err(|e| RigError::new(format!("cannot copy {}: {e}", source.display())))?;
-            }
-            path_json = serde_json::Value::String(rel);
-        }
-        skills.push(json!({
-            "name": skill.name,
-            "repo": skill.repo,
-            "skill": skill.skill,
-            "rev": skill.rev,
-            "hash": skill.hash,
-            "path": path_json,
-        }));
-    }
-    let mut files = serde_json::Map::new();
-    for file in &layer.files {
-        let rel = format!("files/{}", safe_layer_rel(&file.path)?);
-        let source = PathBuf::from(&file.source);
-        if !source.exists() {
-            return Err(RigError::new(format!(
-                "layer '{}' file '{}' source is missing",
-                layer.name, file.path
-            )));
-        }
-        let target = dir.join(&rel);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
-        }
-        if source.is_dir() {
-            copy_dir_all(&source, &target)?;
-        } else {
-            std::fs::copy(&source, &target)
-                .map_err(|e| RigError::new(format!("cannot copy {}: {e}", source.display())))?;
-        }
-        files.insert(
-            file.path.clone(),
-            json!({ "source": rel, "mergeable": file.mergeable }),
-        );
-    }
-    let spec = json!({
-        "description": layer.description.clone(),
-        "compose": layer.depends.clone(),
-        "skills": skills,
-        "files": files,
-        "hooks": layer.hooks.iter().map(|hook| json!({ "id": hook.id, "command": hook.command })).collect::<Vec<_>>(),
-        "secrets": layer.secrets.iter().map(|(name, secret)| (name.clone(), json!({
-            "description": secret.description.clone(),
-            "required": secret.required,
-            "default": secret.default.clone(),
-            "secret": secret.secret,
-        }))).collect::<serde_json::Map<_, _>>(),
-        "sandbox": {
-            "networkAllow": layer.sandbox.network_allow.iter().map(|rule| json!({
-                "domain": rule.domain.clone(),
-                "ip": rule.ip.clone(),
-                "cidr": rule.cidr.clone(),
-            })).collect::<Vec<_>>(),
-            "networkDeny": layer.sandbox.network_deny.iter().map(|rule| json!({
-                "domain": rule.domain.clone(),
-                "ip": rule.ip.clone(),
-                "cidr": rule.cidr.clone(),
-            })).collect::<Vec<_>>(),
-            "fsWriteAllow": layer.sandbox.fs_write_allow.clone(),
-            "fsWriteDeny": layer.sandbox.fs_write_deny.clone(),
-        },
-    });
-    std::fs::write(
-        dir.join("spec.json"),
-        serde_json::to_string(&spec).unwrap_or_default(),
-    )
-    .map_err(|e| RigError::new(format!("cannot write spec.json: {e}")))?;
-    std::fs::write(
-        dir.join("flake.nix"),
-        "{\n  description = \"rig layer\";\n  outputs = { self, ... }: {\n    layer = import ./default.nix;\n  };\n}\n",
-    )
-    .map_err(|e| RigError::new(format!("cannot write flake.nix: {e}")))?;
-    const DEFAULT_NIX: &str = r#"{ lib, layers, ... }:
-let
-  spec = builtins.fromJSON (builtins.readFile ./spec.json);
-  rel = p: ./. + ("/" + p);
-  skill = s: {
-    inherit (s) name;
-  }
-  // lib.optionalAttrs (s.repo != null) { inherit (s) repo; }
-  // lib.optionalAttrs (s.skill != null) { inherit (s) skill; }
-  // lib.optionalAttrs (s.rev != null) { inherit (s) rev; }
-  // lib.optionalAttrs (s.hash != null) { inherit (s) hash; }
-  // lib.optionalAttrs (s.path != null) { path = rel s.path; };
-  file = f: {
-    source = rel f.source;
-    mergeable = f.mergeable;
-  };
-in
-{
-  description = spec.description;
-  skills = map skill spec.skills;
-  sandbox = {
-    network.allow = spec.sandbox.networkAllow;
-    network.deny = spec.sandbox.networkDeny;
-    fs.writeAllow = spec.sandbox.fsWriteAllow;
-    fs.writeDeny = spec.sandbox.fsWriteDeny;
-  };
-}
-// lib.optionalAttrs (spec.compose != [ ]) {
-  compose = map (name: layers.${name}) spec.compose;
-}
-// lib.optionalAttrs (spec.files != { }) {
-  files = lib.mapAttrs (_: file) spec.files;
-}
-// lib.optionalAttrs (spec.hooks != [ ]) {
-  hooks = spec.hooks;
-}
-// lib.optionalAttrs (spec.secrets != { }) {
-  secrets = spec.secrets;
-}
-"#;
-    std::fs::write(dir.join("default.nix"), DEFAULT_NIX)
-        .map_err(|e| RigError::new(format!("cannot write default.nix: {e}")))?;
-    Ok(dir)
-}
-
-/// Source tree for the published flake. Never skip the archive.
-fn resolve_layer_source(root: &Path, layer: &LayerMeta) -> Result<ResolvedLayerSource, RigError> {
-    if let Some(dir) = existing_layer_source(root, layer) {
-        return Ok(ResolvedLayerSource {
-            dir,
-            ephemeral: false,
-        });
-    }
-    if let Some(dir) = prefetch_locked_layer_input(root, &layer.name)? {
-        return Ok(ResolvedLayerSource {
-            dir,
-            ephemeral: false,
-        });
-    }
-    Ok(ResolvedLayerSource {
-        dir: materialize_layer_source(layer)?,
-        ephemeral: true,
-    })
-}
-
-fn archive_resolved_layer(root: &Path, layer: &LayerMeta) -> Result<LayerFlakeArchive, RigError> {
-    let source = resolve_layer_source(root, layer)?;
-    let result = archive_layer_flake(&source.dir, &layer.name);
-    if source.ephemeral {
-        remove_publish_staging(&source.dir);
-    }
-    result
 }
 
 // ---------------------------------------------------------------------------
@@ -1343,6 +581,7 @@ fn publish_layer_image(
     tags: &[String],
     catalog: &RepoCatalog,
     system: NixSystem,
+    synced: &SyncedCache,
 ) -> Result<PublishedLayer, RigError> {
     log(&format!("layer {name}: evaluating"));
     let layer = eval_layer(root, name)?;
@@ -1352,6 +591,7 @@ fn publish_layer_image(
         kind: ImageKind::Layer,
         name: name.to_string(),
         tag: tag.to_string(),
+        digest: None,
     };
     let versions = versions_for(catalog, ImageKind::Layer, name);
 
@@ -1395,16 +635,29 @@ fn publish_layer_image(
 
     let archive = archive_resolved_layer(root, &layer)?;
 
+    let mut digest = None;
     if !layer.packages.is_empty() {
-        uploaded = push_paths_to_cache(client, repo, std::slice::from_ref(&store_path))?;
+        uploaded = push_paths_to_cache(client, repo, std::slice::from_ref(&store_path), synced)?;
         size_bytes = local_closure_file_size(&default_cache_dir(), &store_path);
+        digest = Some(image_digest(
+            ImageKind::Layer,
+            name,
+            system,
+            &store_path,
+            None,
+        )?);
     }
+
+    // One decision for the whole artifact: the file name the card promises and
+    // the bytes written under each tag come from this.
+    let avatar = avatar_file(root, name);
 
     let next_versions = next_card_versions(tags, versions, size_bytes);
     let mut card: Option<ArtifactCard> = None;
     for tag in tags.iter() {
         let tag_ref = ImageRef {
             tag: tag.clone(),
+            digest: None,
             ..reference.clone()
         };
         let flake_url = public_object_url(
@@ -1429,13 +682,13 @@ fn publish_layer_image(
         let stamped = stamp_published_card(
             built,
             system,
-            layer_closure(&store_path, size_bytes),
+            layer_closure(&store_path, size_bytes, digest.clone()),
             remote_prev.as_ref(),
         );
-        log(&format!("layer {name}: writing card @{tag}"));
+        log(&format!("layer {name}: writing card :{tag}"));
         let archive_key = format!("{}/{}", object_prefix(&tag_ref), archive.file_name);
         block_on(client.put(&archive_key, &archive.bytes, "application/gzip"))?;
-        write_card_objects(client, root, &tag_ref, &stamped)?;
+        write_card_objects(client, &tag_ref, &stamped, &avatar)?;
         card = Some(stamped);
     }
     let card = card.expect("at least one tag");
@@ -1446,6 +699,7 @@ fn publish_layer_image(
     Ok(PublishedLayer {
         reference: ImageRef {
             tag: first_tag,
+            digest: None,
             ..reference
         },
         store_path,
@@ -1455,8 +709,35 @@ fn publish_layer_image(
     })
 }
 
-fn layer_closure(store_path: &str, size_bytes: u64) -> CardSystemClosure {
+/// Encode the image for `roots` and return its manifest digest. Layers are
+/// cached per store path, so a path already encoded (by an earlier publish,
+/// or by another image sharing it) costs nothing.
+pub fn image_digest(
+    kind: ImageKind,
+    name: &str,
+    system: NixSystem,
+    store_path: &str,
+    materialize_store_path: Option<&str>,
+) -> Result<String, RigError> {
+    let config = rig_core::oci::image::ImageConfig {
+        kind: match kind {
+            ImageKind::Agent => "agent".into(),
+            ImageKind::Layer => "layer".into(),
+        },
+        name: name.to_string(),
+        system: system.as_str().to_string(),
+        store_path: Some(store_path.to_string()),
+        materialize_store_path: materialize_store_path.map(str::to_string),
+    };
+    log(&format!("{name}: encoding image layers"));
+    let blobs = rig_core::oci::image::BlobStore::in_cache(&rig_nix::command::cache_dir());
+    let manifest = rig_core::oci::image::image_from_store(&blobs, &config, None, None)?;
+    Ok(rig_core::oci::image::manifest_digest(&manifest))
+}
+
+fn layer_closure(store_path: &str, size_bytes: u64, digest: Option<String>) -> CardSystemClosure {
     CardSystemClosure {
+        digest,
         store_path: (!store_path.is_empty()).then_some(store_path.to_string()),
         size_bytes: Some(size_bytes),
         ..CardSystemClosure::default()
@@ -1464,10 +745,14 @@ fn layer_closure(store_path: &str, size_bytes: u64) -> CardSystemClosure {
 }
 
 /// Publish one image (parsed from `image`) to its repository.
+///
+/// `synced` is shared by every image one command publishes, so a path an image
+/// already uploaded is not probed again by the next.
 pub fn publish_image(
     root: &Path,
     image: &str,
     opts: PublishOpts,
+    synced: &SyncedCache,
 ) -> Result<PublishResult, RigError> {
     let reference = parse_image_ref(image, None, ImageKind::Agent)?;
     let system = match opts.system {
@@ -1478,7 +763,7 @@ pub fn publish_image(
     log("loading S3 credentials");
     let creds = load_s3_credentials(root)?;
     let client = S3Client::for_repo(&reference.repo, creds)?;
-    publish_image_with_client(root, &reference, &client, opts, system)
+    publish_image_with_client(root, &reference, &client, opts, system, synced)
 }
 
 fn publish_image_with_client(
@@ -1487,6 +772,7 @@ fn publish_image_with_client(
     client: &S3Client,
     opts: PublishOpts,
     system: NixSystem,
+    synced: &SyncedCache,
 ) -> Result<PublishResult, RigError> {
     let tags_to_write = normalize_publish_tags(
         opts.tags
@@ -1507,6 +793,7 @@ fn publish_image_with_client(
             &tags_to_write,
             &catalog,
             system,
+            synced,
         )?;
         if !published.unchanged {
             upsert_catalog_entry(&mut catalog, catalog_entry_from_card(&published.card));
@@ -1552,6 +839,7 @@ fn publish_image_with_client(
                         tags_ref,
                         catalog_ref,
                         system,
+                        synced,
                     )
                 })
             })
@@ -1627,12 +915,17 @@ fn publish_image_with_client(
         });
     }
 
-    let root_push =
-        push_paths_to_cache(client, &reference.repo, std::slice::from_ref(&store_path))?;
+    let root_push = push_paths_to_cache(
+        client,
+        &reference.repo,
+        std::slice::from_ref(&store_path),
+        synced,
+    )?;
     let home_push = push_paths_to_cache(
         client,
         &reference.repo,
         std::slice::from_ref(&materialize_path),
+        synced,
     )?;
 
     let cache_dir = default_cache_dir();
@@ -1651,12 +944,20 @@ fn publish_image_with_client(
         &materialize_path,
     );
     let sizes = card_pull_sizes(&cache_dir, &units);
+    let digest = image_digest(
+        ImageKind::Agent,
+        &reference.name,
+        system,
+        &store_path,
+        Some(&materialize_path),
+    )?;
     let size_bytes = sizes.size_bytes;
     let home_size_bytes = sizes.home_size_bytes;
 
     let totals = publish_totals(&layer_results);
     let uploaded = totals.uploaded + root_push + home_push;
 
+    let avatar = avatar_file(root, &reference.name);
     let next_versions = next_card_versions(
         &tags_to_write,
         versions_for(&catalog, ImageKind::Agent, &reference.name),
@@ -1714,6 +1015,7 @@ fn publish_image_with_client(
             })
             .collect();
         let closure = CardSystemClosure {
+            digest: Some(digest.clone()),
             store_path: Some(store_path.clone()),
             materialize_store_path: Some(materialize_path.clone()),
             size_bytes: Some(size_bytes),
@@ -1721,12 +1023,13 @@ fn publish_image_with_client(
             layers: Some(layers_map),
         };
         let stamped = stamp_published_card(built, system, closure, remote_prev.as_ref());
-        log(&format!("writing card @{tag}"));
+        log(&format!("writing card :{tag}"));
         let tag_ref = ImageRef {
             tag: tag.clone(),
+            digest: None,
             ..reference.clone()
         };
-        write_card_objects(client, root, &tag_ref, &stamped)?;
+        write_card_objects(client, &tag_ref, &stamped, &avatar)?;
         card = Some(stamped);
     }
     let card = card.expect("at least one tag");
@@ -1737,10 +1040,12 @@ fn publish_image_with_client(
     Ok(PublishResult {
         image: format_image_ref(&ImageRef {
             tag: primary_tag.clone(),
+            digest: None,
             ..reference.clone()
         }),
         website: website_url(&ImageRef {
             tag: primary_tag,
+            digest: None,
             ..reference.clone()
         }),
         store_path,
@@ -1781,6 +1086,7 @@ pub fn publish_all(
         .unwrap_or_else(|| "latest".to_string());
     let images = catalog_publish_images(repo, &selection.layers, &selection.agents, &primary);
     let mut results = Vec::new();
+    let synced = SyncedCache::default();
     for image in images {
         results.push(publish_image(
             root,
@@ -1789,6 +1095,7 @@ pub fn publish_all(
                 tags: Some(publish_tags.clone()),
                 system: opts.system,
             },
+            &synced,
         )?);
     }
     Ok(results)
@@ -1901,7 +1208,7 @@ fn host_prefix_regex() -> &'static Regex {
 
 fn kind_path_regex() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| Regex::new(r"^(layers|agents)/([^/@]+)(?:@[^/]*)?$").unwrap())
+    R.get_or_init(|| Regex::new(r"^(layers|agents)/([^/:]+)(?::[^/]*)?$").unwrap())
 }
 
 /// Resolve a full/short image ref, a kind path, or a bare catalog name.
@@ -1940,7 +1247,7 @@ pub fn resolve_repo_remove_target(
             name: reference.name,
         });
     }
-    let name = match trimmed.rfind('@') {
+    let name = match trimmed.rfind(':') {
         Some(at) if at > 0 => &trimmed[..at],
         _ => trimmed,
     };
@@ -2015,6 +1322,7 @@ pub fn remove_repo_artifact(
             kind,
             name: name.to_string(),
             tag: tag.clone(),
+            digest: None,
         };
         let prefix = object_prefix(&reference);
         keys.insert(prefix.clone());
@@ -2083,46 +1391,10 @@ pub fn s3_client_for_repo(repo: &str, creds: S3Credentials) -> Result<S3Client, 
 mod tests {
     use super::*;
     use crate::core::card::{CardSystemClosure, RepoCatalogEntry};
+    use std::collections::BTreeMap;
 
-    #[test]
-    fn layer_eval_argv_asks_for_the_layer_output() {
-        assert_eq!(
-            layer_eval_argv(Path::new("/nix/bin/nix"), Path::new("/w/layers/x")),
-            {
-                let mut expected = command::prefix(Path::new("/nix/bin/nix"));
-                expected.extend(
-                    [
-                        "eval",
-                        "--impure",
-                        "--raw",
-                        "--expr",
-                        "builtins.typeOf ((builtins.getFlake \"path:/w/layers/x\").layer)",
-                    ]
-                    .into_iter()
-                    .map(String::from),
-                );
-                expected
-            }
-        );
-    }
-
-    #[test]
-    fn hash_path_argv_asks_for_nix_command_only() {
-        assert_eq!(
-            hash_path_argv(Path::new("/nix/bin/nix"), Path::new("/w/layers/x")),
-            {
-                let mut expected = command::local_prefix(Path::new("/nix/bin/nix"));
-                expected.extend(
-                    ["hash", "path", "/w/layers/x"]
-                        .into_iter()
-                        .map(String::from),
-                );
-                expected
-            }
-        );
-    }
     use crate::registry::pull::{RegistryDecl, RegistryLayers};
-    use rig_nix::eval::{Trigger, TriggerProvider};
+    use crate::registry::test_support::TempTree;
 
     fn layer(name: &str, compose: &[&str], publish: bool) -> LayerInfo {
         LayerInfo {
@@ -2229,14 +1501,6 @@ mod tests {
         assert_eq!(skipped_names(&selection), vec!["agent:quiet"]);
     }
 
-    #[test]
-    fn cache_metadata_is_always_overwritten() {
-        assert!(cache_file_overwrites("abc.narinfo"));
-        assert!(cache_file_overwrites("nix-cache-info"));
-        assert!(!cache_file_overwrites("nar/abc.nar.xz"));
-        assert!(!cache_file_overwrites("nar/abc.nar.zst"));
-    }
-
     fn cfg_with_layer_registry(registry: &str, base_url: &str) -> KitConfig {
         let mut registries = std::collections::BTreeMap::new();
         registries.insert(
@@ -2321,8 +1585,8 @@ mod tests {
     #[test]
     fn format_publish_line_exact() {
         let same = PublishResult {
-            image: "https://repo.slopkit.dev/agents/x@latest".into(),
-            website: "https://repo.slopkit.dev/agents/x@latest".into(),
+            image: "https://repo.slopkit.dev/agents/x/tags/latest".into(),
+            website: "https://repo.slopkit.dev/agents/x/tags/latest".into(),
             store_path: "/nix/store/a".into(),
             cache_url: "https://repo.slopkit.dev/cache".into(),
             uploaded: 3,
@@ -2330,12 +1594,12 @@ mod tests {
         };
         assert_eq!(
             format_publish_line(&same),
-            "published https://repo.slopkit.dev/agents/x@latest storePath=/nix/store/a cache=https://repo.slopkit.dev/cache uploaded=3 layers=base,git"
+            "published https://repo.slopkit.dev/agents/x/tags/latest storePath=/nix/store/a cache=https://repo.slopkit.dev/cache uploaded=3 layers=base,git"
         );
 
         let different = PublishResult {
-            image: "s3://bucket/agents/x@1".into(),
-            website: "https://bucket.s3.amazonaws.com/agents/x@1".into(),
+            image: "s3://bucket/agents/x/tags/1".into(),
+            website: "https://bucket.s3.amazonaws.com/agents/x/tags/1".into(),
             store_path: String::new(),
             cache_url: "c".into(),
             uploaded: 0,
@@ -2343,7 +1607,7 @@ mod tests {
         };
         assert_eq!(
             format_publish_line(&different),
-            "published https://bucket.s3.amazonaws.com/agents/x@1 image=s3://bucket/agents/x@1 storePath= cache=c uploaded=0 layers=(none new)"
+            "published https://bucket.s3.amazonaws.com/agents/x/tags/1 image=s3://bucket/agents/x/tags/1 storePath= cache=c uploaded=0 layers=(none new)"
         );
     }
 
@@ -2357,8 +1621,8 @@ mod tests {
                 "v1"
             ),
             vec![
-                "https://repo.slopkit.dev/layers/base@v1".to_string(),
-                "https://repo.slopkit.dev/agents/devops@v1".to_string(),
+                "https://repo.slopkit.dev/layers/base/tags/v1".to_string(),
+                "https://repo.slopkit.dev/agents/devops/tags/v1".to_string(),
             ]
         );
     }
@@ -2379,6 +1643,7 @@ mod tests {
                 kind: ImageKind::Layer,
                 name: name.into(),
                 tag: "v1".into(),
+                digest: None,
             },
             store_path: format!("/nix/store/{name}"),
             uploaded,
@@ -2452,8 +1717,20 @@ mod tests {
             store_path: Some("/nix/store/root".into()),
             materialize_store_path: Some("/nix/store/home".into()),
             size_bytes: 1,
+            digest: Some("sha256:00".into()),
             ..ArtifactCard::default()
         };
+        // A card from before image digests is republished.
+        let undigested = ArtifactCard {
+            digest: None,
+            ..card.clone()
+        };
+        assert!(!same_published_store(
+            Some(&undigested),
+            "/nix/store/root",
+            NixSystem::X86_64Linux,
+            Some("/nix/store/home")
+        ));
         assert!(same_published_store(
             Some(&card),
             "/nix/store/root",
@@ -2568,45 +1845,6 @@ mod tests {
     }
 
     #[test]
-    fn narinfo_sizes_are_incremental() {
-        let dir = std::env::temp_dir().join(format!("rig-narinfo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let write = |hash: &str, file_size: u64, refs: &str| {
-            std::fs::write(
-                dir.join(format!("{hash}.narinfo")),
-                format!(
-                    "StorePath: /nix/store/{hash}-x\nFileSize: {file_size}\nReferences: {refs}\n"
-                ),
-            )
-            .unwrap();
-        };
-        let home = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let root = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let shared = "cccccccccccccccccccccccccccccccc";
-        write(home, 10, shared);
-        write(root, 20, shared);
-        write(shared, 5, "");
-        let sizes = card_pull_sizes(
-            &dir,
-            &[
-                CardPullUnit {
-                    name: "root".into(),
-                    store_path: format!("/nix/store/{root}-x"),
-                },
-                CardPullUnit {
-                    name: "home".into(),
-                    store_path: format!("/nix/store/{home}-x"),
-                },
-            ],
-        );
-        assert_eq!(sizes.size_by_name.get("root"), Some(&25));
-        assert_eq!(sizes.home_size_bytes, 10);
-        assert_eq!(sizes.size_bytes, 35);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn resolve_repo_remove_target_forms() {
         let mut catalog = empty_repo();
         catalog.layers.push(RepoCatalogEntry {
@@ -2623,7 +1861,7 @@ mod tests {
         });
 
         assert_eq!(
-            resolve_repo_remove_target("layers/base@1", "https://repo.slopkit.dev", &catalog)
+            resolve_repo_remove_target("layers/base:1", "https://repo.slopkit.dev", &catalog)
                 .unwrap(),
             RepoRemoveTarget {
                 repo: "https://repo.slopkit.dev".into(),
@@ -2640,14 +1878,14 @@ mod tests {
             }
         );
         assert_eq!(
-            resolve_repo_remove_target("devops@latest", "https://repo.slopkit.dev", &catalog)
+            resolve_repo_remove_target("devops:latest", "https://repo.slopkit.dev", &catalog)
                 .unwrap()
                 .kind,
             ImageKind::Agent
         );
         assert_eq!(
             resolve_repo_remove_target(
-                "https://repo.slopkit.dev/agents/devops@1",
+                "https://repo.slopkit.dev/agents/devops/tags/1",
                 "https://repo.slopkit.dev",
                 &catalog
             )
@@ -2692,9 +1930,9 @@ mod tests {
 
     #[test]
     fn layer_closure_omits_empty_store_path() {
-        let closure = layer_closure("", 0);
+        let closure = layer_closure("", 0, None);
         assert!(closure.store_path.is_none());
-        let closure = layer_closure("/nix/store/x", 5);
+        let closure = layer_closure("/nix/store/x", 5, None);
         assert_eq!(closure.store_path.as_deref(), Some("/nix/store/x"));
     }
 
@@ -2703,44 +1941,14 @@ mod tests {
         assert_eq!(CardSystemClosure::default().store_path, None);
     }
 
-    struct ImportTemp(PathBuf);
-
-    impl ImportTemp {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("rig-layer-imports-{tag}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn write(&self, rel: &str, body: &str) {
-            let path = self.0.join(rel);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
-            std::fs::write(path, body).unwrap();
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for ImportTemp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[test]
     fn push_layer_rejects_unknown_http_and_non_flake_sources() {
-        let tmp = ImportTemp::new("push-layer");
+        let tmp = TempTree::new("push-layer");
         tmp.write("src/default.nix", "{ ... }: { }\n");
 
         let err = push_layer(
             &tmp.path().join("src"),
-            "nope/git@v1",
+            "nope/git:v1",
             &KitConfig::default(),
         )
         .unwrap_err();
@@ -2748,67 +1956,59 @@ mod tests {
 
         let mut no_base = cfg_with_layer_registry("local", "");
         no_base.registries.get_mut("local").unwrap().layers = None;
-        let err = push_layer(&tmp.path().join("src"), "local/git@v1", &no_base).unwrap_err();
+        let err = push_layer(&tmp.path().join("src"), "local/git:v1", &no_base).unwrap_err();
         assert_eq!(err.message, "registry 'local' has no layers.baseUrl");
 
         let http = cfg_with_layer_registry("web", "https://example.test/layers");
-        let err = push_layer(&tmp.path().join("src"), "web/git@v1", &http).unwrap_err();
+        let err = push_layer(&tmp.path().join("src"), "web/git:v1", &http).unwrap_err();
         assert!(err.message.contains("push to http(s) registry 'web'"));
 
         let fs = cfg_with_layer_registry("fs", tmp.path().to_string_lossy().as_ref());
-        let err = push_layer(&tmp.path().join("src"), "fs/git@v1", &fs).unwrap_err();
+        let err = push_layer(&tmp.path().join("src"), "fs/git:v1", &fs).unwrap_err();
         assert!(err.message.contains("missing flake.nix"));
     }
 
     #[test]
-    fn reconstructable_rejects_layers_with_triggers() {
-        let mut triggers = LayerMeta {
-            name: "webhook".into(),
-            ..LayerMeta::default()
+    fn a_digested_card_is_written_under_its_tag_and_each_digest() {
+        let image_ref = ImageRef {
+            repo: "https://repo.slopkit.dev".into(),
+            kind: ImageKind::Agent,
+            name: "deepwriter".into(),
+            tag: "v1".into(),
+            digest: None,
         };
-        triggers
-            .triggers
-            .insert("mention".into(), Trigger::default());
-        assert!(assert_reconstructable(&triggers).is_err());
-
-        let provider = LayerMeta {
-            name: "webhook".into(),
-            trigger_provider: Some(TriggerProvider::default()),
-            ..LayerMeta::default()
-        };
-        assert!(assert_reconstructable(&provider).is_err());
-
-        // A skill-only layer is still reconstructable.
-        let skills_only = LayerMeta {
-            name: "skills-only".into(),
-            ..LayerMeta::default()
-        };
-        assert!(assert_reconstructable(&skills_only).is_ok());
-    }
-
-    #[test]
-    fn transitive_dotdot_import_inside_root_is_accepted() {
-        let tmp = ImportTemp::new("inside");
-        tmp.write("flake.nix", "import ./sub/x.nix\n");
-        tmp.write("sub/x.nix", "import ../common.nix\n");
-        tmp.write("common.nix", "{ }\n");
-        assert!(check_layer_imports(tmp.path(), "inside").is_ok());
-    }
-
-    #[test]
-    fn dotdot_import_escaping_root_is_rejected() {
-        // `outside.nix` sits next to (not inside) the layer root.
-        let parent = ImportTemp::new("outside");
-        parent.write("outside.nix", "{ }\n");
-        let root = parent.path().join("layer");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(root.join("flake.nix"), "import ./sub/x.nix\n").unwrap();
-        std::fs::write(root.join("sub/x.nix"), "import ../../outside.nix\n").unwrap();
-        let err = check_layer_imports(&root, "escape").unwrap_err();
-        assert!(
-            err.message.contains("imports a path outside the layer"),
-            "got: {}",
-            err.message
+        let host = format!("sha256:{}", "a".repeat(64));
+        let arm = format!("sha256:{}", "b".repeat(64));
+        let mut systems = BTreeMap::new();
+        systems.insert(
+            "aarch64-linux".to_string(),
+            CardSystemClosure {
+                digest: Some(arm.clone()),
+                ..Default::default()
+            },
         );
+        systems.insert(
+            "x86_64-linux".to_string(),
+            CardSystemClosure {
+                digest: Some(host.clone()),
+                ..Default::default()
+            },
+        );
+        let card = ArtifactCard {
+            system: Some("x86_64-linux".into()),
+            digest: Some(host.clone()),
+            systems: Some(systems),
+            ..Default::default()
+        };
+        let prefixes = card_prefixes(&image_ref, &card);
+        assert_eq!(prefixes.len(), 3, "{prefixes:?}");
+        assert!(prefixes[0].ends_with("agents/deepwriter/tags/v1"));
+        assert!(prefixes
+            .iter()
+            .any(|p| p.ends_with(&format!("digests/sha256-{}", "a".repeat(64)))));
+        assert!(prefixes
+            .iter()
+            .any(|p| p.ends_with(&format!("digests/sha256-{}", "b".repeat(64)))));
+        assert_eq!(card_prefixes(&image_ref, &ArtifactCard::default()).len(), 1);
     }
 }

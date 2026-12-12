@@ -64,6 +64,9 @@ pub async fn exec_stream(
                     return;
                 }
             }
+            // The input ended: the command reads EOF, as it would over ssh.
+            let eof = serde_json::json!({ "eof": true }).to_string();
+            let _ = outgoing.send(Message::Text(eof)).await;
         });
     }
 

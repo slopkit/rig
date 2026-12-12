@@ -1,0 +1,23 @@
+# Hunt end-to-end tests for the Rig runtime's web UI. The Environment under
+# test is a running runtime, named by RIG_RUNTIME_URL and RIG_RUNTIME_TOKEN
+# (see README.md). `scripts/test-e2e.sh` starts a local one.
+features = "features"
+steps = ["steps/**/*.ts"]
+runtime = ["node"]
+# Starting a Session can pull an image first.
+step_timeout_secs = 600
+
+[snapshots]
+# A Screen's screenshot carries the runtime version and uptimes in places Hunt
+# cannot mask (inside web components), so a release must not fail it.
+tolerance_percent = 1.0
+
+[browser]
+adapter = "agent-browser"
+command = ["agent-browser"]
+# Hunt puts `traceparent` and `baggage` on every request the page makes, and
+# the runtime loads its UI kit cross-origin (ui.slopkit.dev), whose CORS
+# preflight does not allow them: without this the kit never loads and Settings
+# does not open. Drop the flag once the kit host allows those two headers or
+# Hunt scopes its headers per origin (hunt docs/browser.md, "Known limit").
+args = ["--args", "--disable-web-security"]

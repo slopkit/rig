@@ -7,12 +7,12 @@
 use std::path::Path;
 use std::time::Instant;
 
-use crate::analytics::event::{AnalyticsErrorCategory, AnalyticsResult};
-use crate::analytics::lifecycle::{self, BuildCompleted};
-use crate::analytics::sanitize::sanitize_agent_ref;
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::root::require_kit_root;
+use rig_core::analytics::event::{AnalyticsErrorCategory, AnalyticsResult};
+use rig_core::analytics::lifecycle::{self, BuildCompleted};
+use rig_core::analytics::sanitize::sanitize_agent_ref;
 use rig_nix::build::{build_out_path, flake_installable, materialize};
 use rig_nix::eval::eval_agent;
 use rig_nix::system::{host_nix_system, parse_nix_system};
@@ -130,7 +130,7 @@ fn build(
 }
 
 fn emit_build(name: &str, result: AnalyticsResult, error: Option<&RigError>, started: Instant) {
-    let Some((name, tag)) = sanitize_agent_ref(&format!("{name}@latest")) else {
+    let Some((name, tag)) = sanitize_agent_ref(&format!("{name}:latest")) else {
         return;
     };
     lifecycle::record_build(BuildCompleted {

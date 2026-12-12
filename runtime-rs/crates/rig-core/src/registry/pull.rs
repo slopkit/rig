@@ -156,21 +156,11 @@ pub fn resolve_image_name(
         return Ok(vec![parsed]);
     }
 
-    // Bare `name@tag` — walk the configured repositories, then the kinds.
-    let (name, tag) = match raw.rfind('@') {
-        Some(at) if at > 0 => {
-            let tag = &raw[at + 1..];
-            (
-                raw[..at].to_string(),
-                if tag.is_empty() {
-                    "latest".to_string()
-                } else {
-                    tag.to_string()
-                },
-            )
-        }
-        _ => (raw.to_string(), "latest".to_string()),
-    };
+    // Bare `name[:tag][#sha256:…]` — walk the configured repositories, then
+    // the kinds. Parse against a placeholder repo so the name, tag and digest
+    // rules stay in `parse_image_ref`.
+    let bare = parse_image_ref(raw, Some("https://repositories.invalid"), default_kind)?;
+    let (name, tag, digest) = (bare.name, bare.tag, bare.digest);
     let kinds: Vec<ImageKind> = match kind {
         Some(kind) => vec![kind],
         None => vec![ImageKind::Agent, ImageKind::Layer],
@@ -183,6 +173,7 @@ pub fn resolve_image_name(
                 kind: *k,
                 name: name.clone(),
                 tag: tag.clone(),
+                digest: digest.clone(),
             });
         }
     }
@@ -194,19 +185,16 @@ pub fn resolve_image_name(
     Ok(candidates)
 }
 
-/// Object key prefix for an image: `[bucketPrefix/]agents|layers/name@tag`.
+/// Object key prefix for an image:
+/// `[bucketPrefix/]agents|layers/<name>/tags/<tag>` (or `/digests/sha256-<hex>`).
 pub fn object_prefix(image_ref: &ImageRef) -> String {
     let split = split_s3_repo(&image_ref.repo);
-    let kind_dir = match image_ref.kind {
-        ImageKind::Agent => "agents",
-        ImageKind::Layer => "layers",
-    };
     let base = if split.bucket_prefix.is_empty() {
         String::new()
     } else {
         format!("{}/", split.bucket_prefix)
     };
-    format!("{base}{kind_dir}/{}@{}", image_ref.name, image_ref.tag)
+    format!("{base}{}", crate::core::image_ref::image_path(image_ref))
 }
 
 /// Object key prefix of a repository's binary cache (`[bucketPrefix/]cache`).
@@ -290,6 +278,9 @@ fn pull_image_with_kind(
     };
 
     let selected = apply_host_closure(card, system)?;
+    if let Some(pinned) = &image_ref.digest {
+        verify_pinned_digest(&selected, pinned, system)?;
+    }
     if selected.store_path.is_none() && selected.kind != ImageKind::Layer {
         return Err(RigError::new(format!(
             "card for {} has no storePath — republish the image",
@@ -316,6 +307,135 @@ fn pull_image_with_kind(
     })
 }
 
+/// A digest-pinned ref must name this host's image, not another system's.
+pub fn verify_pinned_digest(
+    card: &ArtifactCard,
+    pinned: &str,
+    system: NixSystem,
+) -> Result<(), RigError> {
+    if card.digest.as_deref() == Some(pinned) {
+        return Ok(());
+    }
+    let other = card.systems.as_ref().and_then(|systems| {
+        systems
+            .iter()
+            .find(|(_, closure)| closure.digest.as_deref() == Some(pinned))
+            .map(|(name, _)| name.clone())
+    });
+    Err(RigError::new(match other {
+        Some(other) => format!(
+            "{pinned} is the {other} image of {}; this host is {} — pin {} instead",
+            card.name,
+            system.as_str(),
+            card.digest.as_deref().unwrap_or("its digest")
+        ),
+        None => format!(
+            "{} does not have image {pinned} (its {} image is {})",
+            card.name,
+            system.as_str(),
+            card.digest.as_deref().unwrap_or("not digested")
+        ),
+    }))
+}
+
+/// How a run gets its image: `missing` uses the local inventory and pulls
+/// only what is absent, `always` asks the registry first, `never` stays
+/// offline. No policy at all means `missing` for a digest pin and, for a
+/// moving tag, the registry first with the inventory as the offline fallback
+/// ([`PullPlan::for_ref`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PullPolicy {
+    Missing,
+    Always,
+    Never,
+}
+
+impl PullPolicy {
+    pub fn parse(raw: &str) -> Result<Self, RigError> {
+        match raw {
+            "missing" => Ok(Self::Missing),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            other => Err(RigError::new(format!(
+                "--pull takes missing, always or never, not '{other}'"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// What a resolver does for one ref.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullPlan {
+    /// The inventory, else the registry.
+    LocalFirst,
+    /// The registry, else (offline) the inventory.
+    RemoteFirst,
+    /// The registry only.
+    RemoteOnly,
+    /// The inventory only.
+    LocalOnly,
+}
+
+impl PullPlan {
+    pub fn for_ref(policy: Option<PullPolicy>, pinned: bool) -> Self {
+        match policy {
+            Some(PullPolicy::Missing) => Self::LocalFirst,
+            Some(PullPolicy::Always) => Self::RemoteOnly,
+            Some(PullPolicy::Never) => Self::LocalOnly,
+            None if pinned => Self::LocalFirst,
+            None => Self::RemoteFirst,
+        }
+    }
+}
+
+/// A pull result from the local inventory, no network: the recorded card with
+/// this host's closure applied.
+pub fn local_pull_result(
+    image: &str,
+    card: ArtifactCard,
+    system: NixSystem,
+) -> Result<PullResult, RigError> {
+    let selected = apply_host_closure(card, system)?;
+    let cache_url = selected.cache_url.clone().unwrap_or_default();
+    Ok(PullResult {
+        image: image.to_string(),
+        store_path: selected.store_path.clone(),
+        materialize_store_path: selected.materialize_store_path.clone(),
+        cache_url,
+        flake_path: None,
+        card: selected,
+    })
+}
+
+/// The realized paths when every store path is already in `dest_store`.
+pub fn realized_if_present(pulled: &PullResult, dest_store: &Path) -> Option<RealizedImage> {
+    let root_path = pulled.store_path.as_ref()?;
+    let root = realized_store_path(dest_store, root_path);
+    if !root.exists() {
+        return None;
+    }
+    let materialize = match &pulled.materialize_store_path {
+        Some(home) => {
+            let path = realized_store_path(dest_store, home);
+            if !path.exists() {
+                return None;
+            }
+            path
+        }
+        None => outputs_from_unpacked_image(&root),
+    };
+    Some(RealizedImage { root, materialize })
+}
+
 /// Validate a published layer flake archive URL.
 pub fn validate_card_flake_url(raw: &str) -> Result<(), RigError> {
     fn invalid(raw: &str) -> RigError {
@@ -337,7 +457,10 @@ pub fn validate_card_flake_url(raw: &str) -> Result<(), RigError> {
 fn layer_flake_path() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
-        Regex::new(r"^/(?:[^/]+/)?layers/[A-Za-z0-9._-]+@[A-Za-z0-9._-]+/flake\.tar\.gz$").unwrap()
+        Regex::new(
+            r"^/(?:[^/]+/)?layers/[A-Za-z0-9._-]+/(?:tags/[A-Za-z0-9._-]+|digests/sha256-[0-9a-f]{64})/flake\.tar\.gz$",
+        )
+        .unwrap()
     })
 }
 
@@ -541,11 +664,16 @@ pub fn load_user_repositories() -> Vec<String> {
 
 /// Parse `registry/name@tag` (tag defaults to `latest`).
 pub fn parse_layer_ref(reference: &str) -> Result<LayerRef, RigError> {
-    let (body, tag) = match reference.rfind('@') {
-        Some(at) if at > 0 => {
-            let tag = &reference[at + 1..];
+    if reference.contains('@') {
+        return Err(RigError::new(format!(
+            "invalid layer '{reference}' — tags use ':' (registry/name:tag)"
+        )));
+    }
+    let (body, tag) = match reference.rfind(':') {
+        Some(colon) if colon > 0 => {
+            let tag = &reference[colon + 1..];
             (
-                &reference[..at],
+                &reference[..colon],
                 if tag.is_empty() { "latest" } else { tag },
             )
         }
@@ -761,6 +889,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_pull_plan_follows_the_policy_and_the_pin() {
+        assert_eq!(PullPlan::for_ref(None, true), PullPlan::LocalFirst);
+        assert_eq!(PullPlan::for_ref(None, false), PullPlan::RemoteFirst);
+        assert_eq!(
+            PullPlan::for_ref(Some(PullPolicy::Missing), false),
+            PullPlan::LocalFirst
+        );
+        assert_eq!(
+            PullPlan::for_ref(Some(PullPolicy::Always), true),
+            PullPlan::RemoteOnly
+        );
+        assert_eq!(
+            PullPlan::for_ref(Some(PullPolicy::Never), false),
+            PullPlan::LocalOnly
+        );
+        for raw in ["missing", "always", "never"] {
+            assert_eq!(PullPolicy::parse(raw).unwrap().as_str(), raw);
+        }
+        assert!(PullPolicy::parse("sometimes").is_err());
+    }
+
+    #[test]
+    fn a_pin_must_name_this_hosts_image() {
+        use crate::core::card::CardSystemClosure;
+        let host = format!("sha256:{}", "a".repeat(64));
+        let arm = format!("sha256:{}", "b".repeat(64));
+        let mut systems = BTreeMap::new();
+        systems.insert(
+            "aarch64-linux".to_string(),
+            CardSystemClosure {
+                digest: Some(arm.clone()),
+                ..Default::default()
+            },
+        );
+        let card = ArtifactCard {
+            name: "deepwriter".into(),
+            digest: Some(host.clone()),
+            systems: Some(systems),
+            ..Default::default()
+        };
+        let system = rig_nix::system::parse_nix_system("x86_64-linux").unwrap();
+        assert!(verify_pinned_digest(&card, &host, system).is_ok());
+        let err = verify_pinned_digest(&card, &arm, system).unwrap_err();
+        assert!(err.message.contains("aarch64-linux"), "{}", err.message);
+        let err = verify_pinned_digest(&card, "sha256:00", system).unwrap_err();
+        assert!(
+            err.message.contains("does not have image"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
     fn flake_metadata_argv_is_the_feature_prefix_then_the_ref() {
         assert_eq!(
             flake_metadata_argv(Path::new("/nix/bin/nix"), "git+https://example/rig"),
@@ -797,7 +978,7 @@ mod tests {
 
         let some = cfg(&["https://repo.slopkit.dev"]);
         assert!(is_image_pull_ref("deepwriter", &some));
-        assert!(is_image_pull_ref("deepwriter@v1", &some));
+        assert!(is_image_pull_ref("deepwriter:v1", &some));
         assert!(!is_image_pull_ref("a/b", &some));
     }
 
@@ -815,7 +996,7 @@ mod tests {
     #[test]
     fn resolve_image_name_returns_a_single_direct_ref() {
         let config = cfg(&["https://a"]);
-        let got = resolve_image_name("s3://bucket/agents/x@v1", &config, None).unwrap();
+        let got = resolve_image_name("s3://bucket/agents/x:v1", &config, None).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].repo, "s3://bucket");
         assert_eq!(got[0].kind, ImageKind::Agent);
@@ -838,7 +1019,7 @@ mod tests {
     #[test]
     fn resolve_image_name_walks_repositories_times_kinds() {
         let config = cfg(&["https://a", "https://b"]);
-        let got = resolve_image_name("deepwriter@stable", &config, None).unwrap();
+        let got = resolve_image_name("deepwriter:stable", &config, None).unwrap();
         assert_eq!(got.len(), 4);
         assert_eq!(got[0].repo, "https://a");
         assert_eq!(got[0].kind, ImageKind::Agent);
@@ -853,7 +1034,7 @@ mod tests {
             .all(|c| c.name == "deepwriter" && c.tag == "stable"));
 
         let layers =
-            resolve_image_name("deepwriter@stable", &config, Some(ImageKind::Layer)).unwrap();
+            resolve_image_name("deepwriter:stable", &config, Some(ImageKind::Layer)).unwrap();
         assert_eq!(layers.len(), 2);
         assert!(layers.iter().all(|c| c.kind == ImageKind::Layer));
 
@@ -864,10 +1045,10 @@ mod tests {
     #[test]
     fn resolve_image_name_errors_without_repositories() {
         let empty = cfg(&[]);
-        let err = resolve_image_name("deepwriter@stable", &empty, None).unwrap_err();
+        let err = resolve_image_name("deepwriter:stable", &empty, None).unwrap_err();
         assert_eq!(
             err.message,
-            "image 'deepwriter@stable' has no repository URL and $XDG_CONFIG_HOME/rig/config.toml repositories is empty"
+            "image 'deepwriter:stable' has no repository URL and $XDG_CONFIG_HOME/rig/config.toml repositories is empty"
         );
     }
 
@@ -878,8 +1059,9 @@ mod tests {
             kind: ImageKind::Agent,
             name: "deepwriter".to_string(),
             tag: "latest".to_string(),
+            digest: None,
         };
-        assert_eq!(object_prefix(&image_ref), "agents/deepwriter@latest");
+        assert_eq!(object_prefix(&image_ref), "agents/deepwriter/tags/latest");
         assert_eq!(
             cache_url("https://repo.slopkit.dev"),
             "https://repo.slopkit.dev/cache"
@@ -890,8 +1072,9 @@ mod tests {
             kind: ImageKind::Layer,
             name: "base".to_string(),
             tag: "1".to_string(),
+            digest: None,
         };
-        assert_eq!(object_prefix(&s3_ref), "prefix/layers/base@1");
+        assert_eq!(object_prefix(&s3_ref), "prefix/layers/base/tags/1");
         assert_eq!(
             cache_url("s3://bucket/prefix"),
             "https://bucket.s3.amazonaws.com/prefix/cache"
@@ -901,7 +1084,7 @@ mod tests {
     #[test]
     fn parse_layer_ref_splits_registry_and_defaults_tag() {
         assert_eq!(
-            parse_layer_ref("slopkit/gitlab@1.2.0").unwrap(),
+            parse_layer_ref("slopkit/gitlab:1.2.0").unwrap(),
             LayerRef {
                 registry: "slopkit".to_string(),
                 name: "gitlab".to_string(),
@@ -917,10 +1100,11 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_layer_ref("slopkit/gitlab@").unwrap().tag,
+            parse_layer_ref("slopkit/gitlab:").unwrap().tag,
             "latest".to_string()
         );
         assert!(parse_layer_ref("slopkit/../x").is_err());
+        assert!(parse_layer_ref("slopkit/gitlab@1").is_err());
     }
 
     #[test]
@@ -937,17 +1121,17 @@ mod tests {
     #[test]
     fn validate_card_flake_url_accepts_published_layers_only() {
         assert!(validate_card_flake_url(
-            "https://repo.slopkit.dev/layers/base@latest/flake.tar.gz"
+            "https://repo.slopkit.dev/layers/base/tags/latest/flake.tar.gz"
         )
         .is_ok());
         assert!(validate_card_flake_url(
-            "https://repo.slopkit.dev/x/layers/base@latest/flake.tar.gz"
+            "https://repo.slopkit.dev/x/layers/base/tags/latest/flake.tar.gz"
         )
         .is_ok());
         for bad in [
-            "http://repo.slopkit.dev/layers/base@latest/flake.tar.gz",
-            "https://repo.slopkit.dev/agents/base@latest/flake.tar.gz",
-            "https://repo.slopkit.dev/layers/base@latest/flake.tar.gz?x=1",
+            "http://repo.slopkit.dev/layers/base/tags/latest/flake.tar.gz",
+            "https://repo.slopkit.dev/agents/base/tags/latest/flake.tar.gz",
+            "https://repo.slopkit.dev/layers/base/tags/latest/flake.tar.gz?x=1",
             "not a url",
         ] {
             assert!(

@@ -16,12 +16,12 @@ use crate::core::output::Output;
 use crate::core::root::require_kit_root;
 use crate::core::time::now_rfc3339_millis;
 use crate::core::url::percent_decode;
+use crate::registry::avatar::{avatar_file, AvatarFile};
 use crate::registry::card_build::{
     build_agent_card, build_layer_card, catalog_entry_from_card, empty_catalog, layer_ref,
-    upsert_catalog_entry, AgentCardOptions, LayerCardOptions,
+    spec_avatar_url, upsert_catalog_entry, AgentCardOptions, LayerCardOptions,
 };
 use crate::registry::card_html::{render_artifact_card, render_repo_home};
-use crate::registry::publish::avatar_file as avatar_asset;
 use rig_nix::eval::{eval_catalog, Catalog};
 
 /// Default preview repository, matching `generateLocalCards`.
@@ -103,16 +103,16 @@ pub fn generate_cards_from_catalog(
             }],
             flake: None,
         });
-        let avatar = avatar_asset(root, name);
+        let avatar = avatar_file(root, name);
         card.avatar_url = avatar.file.to_string();
         for dep in &mut card.layers {
-            dep.card_url = format!("../../layers/{}@{tag}", dep.name);
+            dep.card_url = format!("../../../../layers/{}/tags/{tag}", dep.name);
         }
         write_artifact(out_dir, "layers", name, tag, &card, &avatar)?;
         upsert_catalog_entry(
             &mut catalog,
             crate::core::card::RepoCatalogEntry {
-                avatar_url: format!("layers/{name}@{tag}/{}", avatar.file),
+                avatar_url: format!("layers/{name}/tags/{tag}/{}", avatar.file),
                 ..catalog_entry_from_card(&card)
             },
         );
@@ -153,16 +153,27 @@ pub fn generate_cards_from_catalog(
                 pulls: fake_pulls(name, tag),
             }],
         });
-        let avatar = avatar_asset(root, name);
-        card.avatar_url = avatar.file.to_string();
+        let avatar = avatar_file(root, name);
+        // A spec avatar is the card's image, and `publish` keeps it there, so the
+        // preview keeps it too. The generated file is only named here when the
+        // card has no spec avatar: `publish` writes an absolute URL and the
+        // preview needs a sibling file name.
+        let spec_avatar = spec_avatar_url(agent.avatar.as_deref()).is_some();
+        if !spec_avatar {
+            card.avatar_url = avatar.file.to_string();
+        }
         for dep in &mut card.layers {
-            dep.card_url = format!("../../layers/{}@{tag}", dep.name);
+            dep.card_url = format!("../../../../layers/{}/tags/{tag}", dep.name);
         }
         write_artifact(out_dir, "agents", name, tag, &card, &avatar)?;
         upsert_catalog_entry(
             &mut catalog,
             crate::core::card::RepoCatalogEntry {
-                avatar_url: format!("agents/{name}@{tag}/{}", avatar.file),
+                avatar_url: if spec_avatar {
+                    card.avatar_url.clone()
+                } else {
+                    format!("agents/{name}/tags/{tag}/{}", avatar.file)
+                },
                 ..catalog_entry_from_card(&card)
             },
         );
@@ -175,7 +186,7 @@ pub fn generate_cards_from_catalog(
         &out_dir.join("index.html"),
         render_repo_home(&catalog).as_bytes(),
     )?;
-    let repo_avatar = avatar_asset(root, "repo");
+    let repo_avatar = avatar_file(root, "repo");
     write_file(&out_dir.join(repo_avatar.file), &repo_avatar.bytes)?;
 
     Ok(catalog)
@@ -187,9 +198,9 @@ fn write_artifact(
     name: &str,
     tag: &str,
     card: &crate::core::card::ArtifactCard,
-    avatar: &crate::registry::publish::AvatarFile,
+    avatar: &AvatarFile,
 ) -> Result<(), RigError> {
-    let dir = out_dir.join(kind_dir).join(format!("{name}@{tag}"));
+    let dir = out_dir.join(kind_dir).join(name).join("tags").join(tag);
     let json = serde_json::to_string_pretty(card)
         .map_err(|e| RigError::new(format!("cannot encode card.json: {e}")))?;
     write_file(&dir.join("card.json"), json.as_bytes())?;
@@ -413,14 +424,14 @@ mod tests {
         .unwrap();
 
         for file in [
-            "layers/base@latest/card.json",
-            "layers/base@latest/index.html",
-            "layers/base@latest/avatar.svg",
-            "layers/alpha@latest/card.json",
-            "layers/alpha@latest/avatar.svg",
-            "agents/bravo@latest/card.json",
-            "agents/bravo@latest/index.html",
-            "agents/bravo@latest/avatar.svg",
+            "layers/base/tags/latest/card.json",
+            "layers/base/tags/latest/index.html",
+            "layers/base/tags/latest/avatar.svg",
+            "layers/alpha/tags/latest/card.json",
+            "layers/alpha/tags/latest/avatar.svg",
+            "agents/bravo/tags/latest/card.json",
+            "agents/bravo/tags/latest/index.html",
+            "agents/bravo/tags/latest/avatar.svg",
             "catalog.json",
             "index.html",
             "avatar.svg",
@@ -429,7 +440,7 @@ mod tests {
         }
 
         let layer_card: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(out_dir.join("layers/alpha@latest/card.json")).unwrap(),
+            &std::fs::read(out_dir.join("layers/alpha/tags/latest/card.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(layer_card["name"], "alpha");
@@ -441,11 +452,11 @@ mod tests {
         assert_eq!(layer_card["avatarUrl"], "avatar.svg");
         assert_eq!(
             layer_card["layers"][0]["cardUrl"],
-            "../../layers/base@latest"
+            "../../../../layers/base/tags/latest"
         );
 
         let agent_card: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(out_dir.join("agents/bravo@latest/card.json")).unwrap(),
+            &std::fs::read(out_dir.join("agents/bravo/tags/latest/card.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(
@@ -462,10 +473,10 @@ mod tests {
             .iter()
             .find(|entry| entry.name == "alpha")
             .unwrap();
-        assert_eq!(alpha.avatar_url, "layers/alpha@latest/avatar.svg");
+        assert_eq!(alpha.avatar_url, "layers/alpha/tags/latest/avatar.svg");
         assert_eq!(
             catalog.agents[0].avatar_url,
-            "agents/bravo@latest/avatar.svg"
+            "agents/bravo/tags/latest/avatar.svg"
         );
 
         let written: serde_json::Value =
@@ -478,27 +489,52 @@ mod tests {
     }
 
     #[test]
+    fn preview_keeps_a_spec_avatar_url() {
+        // `publish` writes the spec avatar URL into the card, so the preview and
+        // the catalog entry must name it too instead of the generated file.
+        let root = tmp("spec-avatar-root");
+        let out_dir = tmp("spec-avatar-out");
+        let mut catalog = preview_catalog();
+        let spec = "https://agency.slopkit.dev/avatars/bravo.png".to_string();
+        catalog.agents.get_mut("bravo").unwrap().avatar = Some(spec.clone());
+
+        let generated =
+            generate_cards_from_catalog(&root, &out_dir, &catalog, DEFAULT_REPO, DEFAULT_TAG)
+                .unwrap();
+
+        let card: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out_dir.join("agents/bravo/tags/latest/card.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(card["avatarUrl"], spec);
+        assert_eq!(generated.agents[0].avatar_url, spec);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
     fn resolve_file_applies_ts_path_mapping() {
         let out_dir = tmp("resolve");
         write_file(&out_dir.join("index.html"), b"home").unwrap();
-        write_file(&out_dir.join("layers/base@latest/index.html"), b"card").unwrap();
-        write_file(&out_dir.join("layers/base@latest/card.json"), b"{}").unwrap();
+        write_file(&out_dir.join("layers/base/tags/latest/index.html"), b"card").unwrap();
+        write_file(&out_dir.join("layers/base/tags/latest/card.json"), b"{}").unwrap();
 
         assert_eq!(
             resolve_file(&out_dir, "/").unwrap(),
             out_dir.join("index.html")
         );
         assert_eq!(
-            resolve_file(&out_dir, "/layers/base@latest/").unwrap(),
-            out_dir.join("layers/base@latest/index.html")
+            resolve_file(&out_dir, "/layers/base/tags/latest/").unwrap(),
+            out_dir.join("layers/base/tags/latest/index.html")
         );
         assert_eq!(
-            resolve_file(&out_dir, "/layers/base@latest/card.json?x=1").unwrap(),
-            out_dir.join("layers/base@latest/card.json")
+            resolve_file(&out_dir, "/layers/base/tags/latest/card.json?x=1").unwrap(),
+            out_dir.join("layers/base/tags/latest/card.json")
         );
         assert_eq!(
-            resolve_file(&out_dir, "/layers/base%40latest/card.json").unwrap(),
-            out_dir.join("layers/base@latest/card.json")
+            resolve_file(&out_dir, "/layers/base/tags/latest").unwrap(),
+            out_dir.join("layers/base/tags/latest/index.html")
         );
         assert!(resolve_file(&out_dir, "/nope").is_none());
         assert!(resolve_file(&out_dir, "/../secret").is_none());
@@ -543,7 +579,7 @@ mod tests {
     fn server_returns_200_for_known_and_404_for_unknown() {
         let out_dir = tmp("http");
         write_file(&out_dir.join("index.html"), b"home").unwrap();
-        write_file(&out_dir.join("layers/base@latest/card.json"), b"{}").unwrap();
+        write_file(&out_dir.join("layers/base/tags/latest/card.json"), b"{}").unwrap();
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -552,7 +588,7 @@ mod tests {
             let _ = serve_listener(listener, &dir);
         });
 
-        let ok = http_get(port, "/layers/base@latest/card.json");
+        let ok = http_get(port, "/layers/base/tags/latest/card.json");
         assert!(ok.starts_with("HTTP/1.1 200 OK"), "got: {ok:?}");
         assert!(ok.contains("application/json"), "got: {ok:?}");
 

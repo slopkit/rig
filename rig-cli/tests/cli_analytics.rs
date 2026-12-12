@@ -98,7 +98,7 @@ fn version_never_posts_even_when_enabled() {
         .success();
     let elapsed = started.elapsed();
 
-    let stdout = String::from_utf8_lossy(&assert.get_output().stdout).to_string();
+    let stdout = common::stdout_of(&assert);
     assert!(stdout.starts_with("version: "), "got: {stdout:?}");
     assert_eq!(
         count.load(Ordering::SeqCst),
@@ -138,7 +138,7 @@ fn first_run_prints_the_four_line_telemetry_notice() {
         .args(["inspect", "nope"])
         .assert()
         .failure();
-    let stderr = String::from_utf8_lossy(&assert.get_output().stderr).to_string();
+    let stderr = common::stderr_of(&assert);
 
     for line in [
         "rig: anonymous telemetry is enabled by default.",
