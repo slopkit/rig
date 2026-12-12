@@ -231,6 +231,7 @@ fn archive_layer_flake(source_dir: &Path, name: &str) -> Result<LayerFlakeArchiv
     result
 }
 
+#[derive(Debug)]
 struct ResolvedLayerSource {
     dir: PathBuf,
     ephemeral: bool,
@@ -800,5 +801,161 @@ mod tests {
             "got: {}",
             err.message
         );
+    }
+
+    fn catalog_layer(name: &str, dir: &str) -> LayerMeta {
+        LayerMeta {
+            name: name.to_string(),
+            dir: dir.to_string(),
+            ..LayerMeta::default()
+        }
+    }
+
+    fn write_lock_node(root: &Path, name: &str, locked: serde_json::Value) {
+        let lock = serde_json::json!({ "nodes": { name: { "locked": locked } } });
+        std::fs::write(root.join("flake.lock"), lock.to_string()).unwrap();
+    }
+
+    #[test]
+    fn resolve_layer_source_prefers_the_eval_exported_dir() {
+        let tmp = TempTree::new("resolve-exported");
+        tmp.write("layers/demo/flake.nix", "{ }\n");
+        tmp.write("elsewhere/demo/flake.nix", "{ }\n");
+
+        // The catalog's `dir` is where the composed layer came from.
+        let resolved = resolve_layer_source(
+            tmp.path(),
+            &catalog_layer("demo", tmp.path().join("elsewhere/demo").to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("elsewhere/demo"));
+        assert!(!resolved.ephemeral);
+
+        // A stale export falls back to the workspace checkout.
+        let resolved = resolve_layer_source(
+            tmp.path(),
+            &catalog_layer("demo", tmp.path().join("gone/demo").to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("layers/demo"));
+        assert!(!resolved.ephemeral);
+    }
+
+    #[test]
+    fn resolve_layer_source_prefers_the_workspace_copy_over_the_locked_input() {
+        let tmp = TempTree::new("resolve-workspace");
+        tmp.write("layers/demo/flake.nix", "{ }\n");
+        tmp.write("vendor/demo/flake.nix", "{ }\n");
+        write_lock_node(
+            tmp.path(),
+            "demo",
+            serde_json::json!({
+                "type": "path",
+                "path": tmp.path().join("vendor/demo").to_str().unwrap(),
+            }),
+        );
+
+        let resolved = resolve_layer_source(tmp.path(), &catalog_layer("demo", "")).unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("layers/demo"));
+        assert!(!resolved.ephemeral);
+    }
+
+    #[test]
+    fn resolve_layer_source_falls_back_to_the_locked_input() {
+        let tmp = TempTree::new("resolve-locked");
+        tmp.write("vendor/demo/flake.nix", "{ }\n");
+        write_lock_node(
+            tmp.path(),
+            "demo",
+            serde_json::json!({
+                "type": "path",
+                "path": tmp.path().join("vendor/demo").to_str().unwrap(),
+            }),
+        );
+
+        let resolved = resolve_layer_source(tmp.path(), &catalog_layer("demo", "")).unwrap();
+        assert_eq!(resolved.dir, tmp.path().join("vendor/demo"));
+        assert!(!resolved.ephemeral);
+    }
+
+    #[test]
+    fn resolve_layer_source_synthesizes_a_flake_for_a_skill_only_layer() {
+        let tmp = TempTree::new("resolve-synth");
+
+        let resolved = resolve_layer_source(tmp.path(), &catalog_layer("skills-only", "")).unwrap();
+
+        assert!(resolved.ephemeral);
+        assert!(resolved.dir.join("flake.nix").is_file());
+        assert!(resolved.dir.join("default.nix").is_file());
+        let spec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(resolved.dir.join("spec.json")).unwrap())
+                .unwrap();
+        assert_eq!(spec["skills"], serde_json::json!([]));
+        assert_eq!(spec["files"], serde_json::json!({}));
+
+        // The synthesized tree is publish staging: it does not outlive the run.
+        remove_publish_staging(&resolved.dir);
+        assert!(!resolved.dir.exists());
+    }
+
+    #[test]
+    fn a_layer_with_packages_and_no_source_is_not_synthesized() {
+        let tmp = TempTree::new("resolve-blocked");
+        let layer = LayerMeta {
+            name: "git".into(),
+            packages: vec!["git".into()],
+            ..LayerMeta::default()
+        };
+
+        let err = resolve_layer_source(tmp.path(), &layer).unwrap_err();
+
+        assert_eq!(
+            err.message,
+            "layer 'git' source directory is missing; cannot publish a flake archive"
+        );
+    }
+
+    #[test]
+    fn archive_layer_flake_is_stable_for_the_same_tree() {
+        if resolve_nix().is_err() {
+            eprintln!("skipping archive_layer_flake_is_stable_for_the_same_tree: no nix on PATH");
+            return;
+        }
+        let tmp = TempTree::new("archive");
+        tmp.write(
+            "flake.nix",
+            "{ outputs = { self, ... }: { layer = import ./default.nix; }; }\n",
+        );
+        tmp.write(
+            "default.nix",
+            "{ lib, layers, ... }: { description = \"demo\"; }\n",
+        );
+        tmp.write("files/b.txt", "b\n");
+        tmp.write("files/a.txt", "a\n");
+
+        let first = archive_layer_flake(tmp.path(), "demo").unwrap();
+
+        // Tar records whole seconds and `copy_dir_all` stamps the staged copy
+        // with the wall clock, so two archives taken inside one second are
+        // byte-identical even with `--mtime=@0` gone — the assertion below would
+        // pass for the wrong reason. Cross the next second boundary so the
+        // second archive is stamped later than the first, and matching bytes can
+        // only come from the flag.
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        std::thread::sleep(
+            std::time::Duration::from_secs(1)
+                - std::time::Duration::from_nanos(since_epoch.subsec_nanos().into())
+                + std::time::Duration::from_millis(50),
+        );
+
+        let second = archive_layer_flake(tmp.path(), "demo").unwrap();
+
+        // A republish of an unchanged tree must not move the cache bytes.
+        assert_eq!(first.nar_hash, second.nar_hash);
+        assert_eq!(first.bytes, second.bytes);
+        assert_eq!(first.file_name, "flake.tar.gz");
+        assert!(first.nar_hash.starts_with("sha256-"));
     }
 }

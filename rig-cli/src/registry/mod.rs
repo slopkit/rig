@@ -1,6 +1,7 @@
 pub use rig_core::registry::{local_images, pull, s3};
 
 pub mod avatar;
+pub mod cache_sync;
 pub mod card_build;
 pub mod card_html;
 pub mod catalog;
