@@ -511,3 +511,18 @@ deploy_review:
     - export RIG_RUNTIME_TOKEN
     # Preview pods report the MR they were built from, not a release.
     - export RIG_RELEASE_VERSION="preview-${CI_COMMIT_SHORT_SHA}"
+
+# The component's `wait_review` and `stop_review` run on every MR and only
+# optionally need `deploy_review`. On a docs-only MR `deploy_review` is not
+# created, so `wait_review` polls a review namespace that never existed and
+# the MR stays red (rig!99). Gate them on the same paths.
+wait_review:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
+
+stop_review:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *rig_code_changes
+      when: manual
