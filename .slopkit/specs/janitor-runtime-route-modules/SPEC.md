@@ -38,10 +38,10 @@ route reuses the existing auth and upload plumbing instead of copying it.
 
 ## Delivery shape
 
-- Size: medium
+- Size: tiny
 - Shape: single-task
 - Rationale: one mechanical split of one module with no behavior change and one
-  reviewable diff.
+  reviewable diff, hours of work in one crate.
 
 ## User Stories
 
