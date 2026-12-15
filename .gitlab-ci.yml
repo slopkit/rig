@@ -475,8 +475,10 @@ deploy:
   artifacts:
     reports:
       dotenv: deploy-image.env
+  # A schedule creates no set-version or build-linux-x64, so a deploy created on
+  # a schedule fails the whole pipeline before any `kit:` lane starts.
   rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
 # The push component's `wait` needs `deploy`, but `deploy` is skipped on
