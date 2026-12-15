@@ -19,6 +19,9 @@ use rig_core::oci::manifest::ImageManifest;
 use rig_core::oci::runnable::build_runnable;
 use rig_nix::system::{host_nix_system, parse_nix_system, NixSystem};
 
+use crate::cli::commands::transfer::{
+    body_from_chunks, human_bytes, ChannelWriter, Progress, CHUNK,
+};
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::paths::Paths;
@@ -114,7 +117,7 @@ pub fn push(
 ) -> i32 {
     let pushed = rig_core::oci::distribution::OciRef::parse(target).and_then(|target| {
         let prepared = prepare(out, reference, systems, runnable)?;
-        progress(out, &format!("pushing to {target}"));
+        out.progress(&format!("pushing to {target}"));
         let pushed = rig_core::oci::registry::push_image(
             &prepared.blobs,
             &target,
@@ -242,10 +245,7 @@ pub fn prepare(
                     &pulled.store_path,
                     &pulled.materialize_store_path,
                 );
-                progress(
-                    out,
-                    &format!("encoding {} for {}", found.image, system.as_str()),
-                );
+                out.progress(&format!("encoding {} for {}", found.image, system.as_str()));
                 images.push(SystemImage::encode(
                     &blobs,
                     *system,
@@ -265,13 +265,10 @@ pub fn prepare(
         let key = image.system.as_str().to_string();
         if card.system.as_deref() == Some(image.system.as_str()) {
             if let Some(published) = card.digest.as_deref().filter(|d| *d != digest) {
-                progress(
-                    out,
-                    &format!(
-                        "note: {} encodes to {digest}, not the published {published}; republish to match",
-                        image.system.as_str()
-                    ),
-                );
+                out.progress(&format!(
+                    "note: {} encodes to {digest}, not the published {published}; republish to match",
+                    image.system.as_str()
+                ));
             }
             card.digest = Some(digest.clone());
         }
@@ -302,10 +299,10 @@ pub fn prepare(
     let mut runnables = Vec::new();
     if runnable {
         for image in &images {
-            progress(
-                out,
-                &format!("building the runnable image for {}", image.system.as_str()),
-            );
+            out.progress(&format!(
+                "building the runnable image for {}",
+                image.system.as_str()
+            ));
             let manifest = build_runnable(
                 &blobs,
                 &image.config,
@@ -450,7 +447,7 @@ fn catalog_image(
         )));
     }
     let name = reference.split(':').next().unwrap_or(reference).to_string();
-    progress(out, &format!("building {name}"));
+    out.progress(&format!("building {name}"));
     let installable = |suffix: &str| format!("{}#agents-{name}{suffix}", root.display());
     let home = rig_nix::build::build_out_path(&root, &installable(""))
         .map_err(|e| RigError::new(e.message))?;
@@ -467,7 +464,7 @@ fn catalog_image(
         ..Default::default()
     };
     let config = config_for(&card, host, &card.store_path, &card.materialize_store_path);
-    progress(out, &format!("encoding {name} for {}", host.as_str()));
+    out.progress(&format!("encoding {name} for {}", host.as_str()));
     let image = SystemImage::encode(blobs, host, config, None)?;
     Ok((card, vec![image]))
 }
@@ -510,22 +507,19 @@ pub fn push_to_runner(
         .filter(|(path, _)| missing.contains(path))
         .map(|(_, layer)| layer.size)
         .sum();
-    progress(
-        out,
-        &format!(
-            "pushing {} of {} store paths ({}) to the runner",
-            missing.len(),
-            layers.len(),
-            human_bytes(total)
-        ),
-    );
+    out.progress(&format!(
+        "pushing {} of {} store paths ({}) to the runner",
+        missing.len(),
+        layers.len(),
+        human_bytes(total)
+    ));
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(32);
     let show = !out.quiet && std::io::IsTerminal::is_terminal(&std::io::stderr()) && total > 0;
     let writer_thread = std::thread::spawn(move || {
         let writer = Progress {
-            inner: crate::cli::commands::overlay::ChannelWriter {
+            inner: ChannelWriter {
                 tx: tx.clone(),
-                buf: Vec::with_capacity(crate::cli::commands::overlay::CHUNK),
+                buf: Vec::with_capacity(CHUNK),
             },
             sent: 0,
             total,
@@ -559,9 +553,7 @@ pub fn push_to_runner(
         }
         result
     });
-    let body = reqwest::Body::wrap_stream(futures_util::stream::unfold(rx, |mut rx| async {
-        rx.recv().await.map(|chunk| (chunk, rx))
-    }));
+    let body = body_from_chunks(rx);
     let pushed = crate::core::async_rt::block_on(client.push_image(body));
     let written = writer_thread
         .join()
@@ -586,7 +578,7 @@ pub fn push_file_to_runner(
         .map_err(|e| RigError::new(format!("cannot open {}: {e}", file.display())))?;
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(32);
     std::thread::spawn(move || loop {
-        let mut chunk = vec![0u8; crate::cli::commands::overlay::CHUNK];
+        let mut chunk = vec![0u8; CHUNK];
         match input.read(&mut chunk) {
             Ok(0) => return,
             Ok(n) => {
@@ -601,44 +593,13 @@ pub fn push_file_to_runner(
             }
         }
     });
-    let body = reqwest::Body::wrap_stream(futures_util::stream::unfold(rx, |mut rx| async {
-        rx.recv().await.map(|chunk| (chunk, rx))
-    }));
+    let body = body_from_chunks(rx);
     let pushed = crate::core::async_rt::block_on(client.push_image(body))?;
     pushed
         .get("address")
         .and_then(|a| a.as_str())
         .map(str::to_string)
         .ok_or_else(|| RigError::new("the runner took the image but named no address"))
-}
-
-/// Counts what a push wrote, redrawing one progress line on a terminal.
-struct Progress<W> {
-    inner: W,
-    sent: u64,
-    total: u64,
-    shown: u64,
-    show: bool,
-}
-
-impl<W: Write> Write for Progress<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.sent += n as u64;
-        if self.show && self.sent - self.shown >= 1 << 20 {
-            self.shown = self.sent;
-            eprint!(
-                "\r  {} / {}",
-                human_bytes(self.sent.min(self.total)),
-                human_bytes(self.total)
-            );
-        }
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 /// What an import recorded.
@@ -662,7 +623,7 @@ pub fn import_file(out: &Output, file: &Path) -> Result<ImportedFile, RigError> 
         .data_dir()
         .join("tmp")
         .join(format!("import-{}", std::process::id()));
-    progress(out, &format!("importing {}", file.display()));
+    out.progress(&format!("importing {}", file.display()));
     let imported = import_archive(BufReader::new(input), system.as_str(), &store, &staging)?;
     let digest = imported.archive.manifest_digest();
     let card = imported.card.clone();
@@ -700,27 +661,6 @@ fn partial_path(output: &Path) -> PathBuf {
     output.with_file_name(name)
 }
 
-fn progress(out: &Output, line: &str) {
-    if !out.quiet {
-        eprintln!("{line}");
-    }
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1000.0 && unit + 1 < UNITS.len() {
-        value /= 1000.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,11 +675,5 @@ mod tests {
         assert_eq!(both.len(), 2);
         assert!(parse_systems(Some("riscv-plan9")).is_err());
         assert!(parse_systems(Some(" , ")).is_err());
-    }
-
-    #[test]
-    fn bytes_read_like_a_person_wrote_them() {
-        assert_eq!(human_bytes(512), "512 B");
-        assert_eq!(human_bytes(119_667_712), "119.7 MB");
     }
 }

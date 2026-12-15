@@ -10,6 +10,8 @@ use rig_core::core::env::env_first;
 use rig_core::core::error::RigError;
 use rig_nix::bin::which_on_path;
 
+use crate::session_fs::SessionFs;
+
 /// Guest path the session home is bound onto.
 pub const GUEST_HOME: &str = "/home/agent";
 /// Guest working directory — the bind of the session's workdir.
@@ -269,6 +271,22 @@ pub struct BwrapOpts {
     pub extra_args: Vec<String>,
     /// When set, `/nix/store` is a writable per-session overlay.
     pub nix_store: Option<NixStoreMount>,
+}
+
+impl BwrapOpts {
+    /// The fields every process in a session root takes from its filesystem:
+    /// root store, home, workdir host path and guest workdir. Callers add the
+    /// command, environment and flags this process needs.
+    pub fn for_session(fs: &SessionFs, command: Vec<String>) -> Self {
+        Self {
+            root_store_path: fs.root_store_path.clone(),
+            home_dir: fs.home_dir.clone(),
+            workdir_host_path: fs.workdir_host_path.clone(),
+            guest_workdir: Some(fs.guest_workdir().to_string()),
+            command,
+            ..Self::default()
+        }
+    }
 }
 
 /// Full `bwrap ...` argv for entering a session root.

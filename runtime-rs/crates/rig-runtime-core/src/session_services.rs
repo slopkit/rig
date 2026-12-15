@@ -492,17 +492,13 @@ async fn start_each(
             raw: false,
         })?;
         let argv = bwrap_enter_args(&BwrapOpts {
-            root_store_path: fs.root_store_path.clone(),
-            home_dir: fs.home_dir.clone(),
-            workdir_host_path: fs.workdir_host_path.clone(),
-            guest_workdir: Some(fs.guest_workdir().to_string()),
-            command: service.command.clone(),
             clear_env: Some(true),
             env: guard.env,
             unshare_pid: true,
             die_with_parent: true,
             extra_args: guard.extra_args,
             nix_store: fs.nix_store_mount(),
+            ..BwrapOpts::for_session(fs, service.command.clone())
         })?;
         let ready_note = service
             .ready

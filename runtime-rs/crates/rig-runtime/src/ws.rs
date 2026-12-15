@@ -292,11 +292,6 @@ fn spawn_exec(
         .as_ref()
         .ok_or_else(|| rig_core::core::error::RigError::new("session has no filesystem"))?;
     let argv = bwrap_enter_args(&BwrapOpts {
-        root_store_path: fs.root_store_path.clone(),
-        home_dir: fs.home_dir.clone(),
-        workdir_host_path: fs.workdir_host_path.clone(),
-        guest_workdir: Some(fs.guest_workdir().to_string()),
-        command: request.command.clone(),
         // `--clearenv`: exec sees the layout variables and the caller's env
         // only. Layer secrets are for the harness and the services, not for
         // whatever the ACP proxy decides to run.
@@ -306,7 +301,7 @@ fn spawn_exec(
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
-        ..Default::default()
+        ..BwrapOpts::for_session(fs, request.command.clone())
     })?;
     tokio::process::Command::new(&argv[0])
         .args(&argv[1..])
@@ -492,14 +487,12 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
     ];
     let guest_workdir = fs.guest_workdir().to_string();
     let argv = match bwrap_enter_args(&BwrapOpts {
-        root_store_path: fs.root_store_path.clone(),
-        home_dir: fs.home_dir.clone(),
-        workdir_host_path: fs.workdir_host_path.clone(),
-        guest_workdir: Some(guest_workdir.clone()),
-        command: vec![shell, "--noprofile".into(), "--norc".into(), "-i".into()],
         clear_env: Some(true),
         env,
-        ..Default::default()
+        ..BwrapOpts::for_session(
+            &fs,
+            vec![shell, "--noprofile".into(), "--norc".into(), "-i".into()],
+        )
     }) {
         Ok(argv) => argv,
         Err(_) => return,

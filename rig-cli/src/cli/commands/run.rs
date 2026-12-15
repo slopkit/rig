@@ -457,20 +457,17 @@ fn run_file_address(
     if !local {
         // The runner reads past the layers its store has; the rest unpack
         // there, checked against their NAR hashes.
-        progress(out, &format!("sending {} to the runner", file.display()));
+        out.progress(&format!("sending {} to the runner", file.display()));
         let address = crate::cli::commands::image_file::push_file_to_runner(client, file)
             .map_err(|e| (e, EXIT_FAILED))?;
         return parse_address(&address).map_err(|err| (err, EXIT_FAILED));
     }
     let imported =
         crate::cli::commands::image_file::import_file(out, file).map_err(|e| (e, EXIT_FAILED))?;
-    progress(
-        out,
-        &format!(
-            "{}: {} store paths unpacked, {} already present",
-            imported.address, imported.copied, imported.skipped
-        ),
-    );
+    out.progress(&format!(
+        "{}: {} store paths unpacked, {} already present",
+        imported.address, imported.copied, imported.skipped
+    ));
     parse_address(&imported.address).map_err(|err| (err, EXIT_FAILED))
 }
 
@@ -503,32 +500,23 @@ fn fork_overlay(
     workdir: bool,
 ) -> Result<RuntimeSession, (RigError, i32)> {
     if workdir {
-        progress(
-            out,
-            "warning: --workdir is ignored; the overlay carries its own workdir",
-        );
+        out.progress("warning: --workdir is ignored; the overlay carries its own workdir");
     }
     let name = address.session.as_deref().or(args.name);
-    progress(out, &format!("decrypting {}", file.display()));
+    out.progress(&format!("decrypting {}", file.display()));
     let (record, created) =
         crate::cli::commands::overlay::import(client, file, name).map_err(|e| (e, EXIT_FAILED))?;
     match &record {
-        Some(record) => progress(
-            out,
-            &format!(
-                "continuing {} as {} on {}",
-                record.name.as_deref().unwrap_or(&record.session_id),
-                created.label(),
-                record.agent
-            ),
-        ),
-        None => progress(
-            out,
-            &format!(
-                "the runner opened the overlay; continuing as {}",
-                created.label()
-            ),
-        ),
+        Some(record) => out.progress(&format!(
+            "continuing {} as {} on {}",
+            record.name.as_deref().unwrap_or(&record.session_id),
+            created.label(),
+            record.agent
+        )),
+        None => out.progress(&format!(
+            "the runner opened the overlay; continuing as {}",
+            created.label()
+        )),
     }
     settle(out, client, created)
 }
@@ -554,7 +542,7 @@ fn fork_overlay_ref(
         )))
     })?;
     let file = dir.join(format!("overlay-{}.rig", std::process::id()));
-    progress(out, &format!("fetching the overlay {reference}"));
+    out.progress(&format!("fetching the overlay {reference}"));
     let result = rig_core::oci::overlay::fetch(&reference, &file)
         .map_err(failed)
         .and_then(|()| fork_overlay(out, client, &file, address, args, false));
@@ -596,19 +584,16 @@ fn ensure_session(
 
     if let Some(session) = existing {
         if workdir.is_some() {
-            progress(
-                out,
-                &format!(
-                    "warning: session {} exists; --workdir applies to new sessions only (use --new)",
-                    session.label()
-                ),
-            );
+            out.progress(&format!(
+                "warning: session {} exists; --workdir applies to new sessions only (use --new)",
+                session.label()
+            ));
         }
         if is_live(&session.status) {
             return settle(out, client, session);
         }
         if is_resumable(&session.status) {
-            progress(out, &format!("resuming {}", session.label()));
+            out.progress(&format!("resuming {}", session.label()));
             let resumed = block_on(client.resume(&session.id)).map_err(failed)?;
             return settle(out, client, resumed);
         }
@@ -676,7 +661,7 @@ fn ensure_session(
         workspace,
         pull: args.pull,
     };
-    progress(out, &format!("starting {image}"));
+    out.progress(&format!("starting {image}"));
     let created = block_on(client.create_session(&body)).map_err(failed)?;
     let id = created.id.clone();
     match settle(out, client, created) {
@@ -703,7 +688,7 @@ pub(crate) fn settle(
     let session = if session.status == "creating" {
         block_on(client.wait_for_session(&session.id, |current| {
             if let Some(detail) = current.progress.as_deref() {
-                progress(out, &format!("{} {detail}", current.label()));
+                out.progress(&format!("{} {detail}", current.label()));
             }
         }))
         .map_err(|e| (e, EXIT_FAILED))?
@@ -721,12 +706,6 @@ pub(crate) fn settle(
         ));
     }
     Ok(session)
-}
-
-fn progress(out: &Output, line: &str) {
-    if !out.quiet {
-        eprintln!("{line}");
-    }
 }
 
 /// Deliver one turn and stream it; the exit code follows the turn.
@@ -958,7 +937,7 @@ pub fn session_prompt(out: &Output, target: &str, words: &[String], runtime: Opt
         Err(code) => return code,
     };
     let session = if is_resumable(&session.status) {
-        progress(out, &format!("resuming {}", session.label()));
+        out.progress(&format!("resuming {}", session.label()));
         match block_on(client.resume(&session.id))
             .map_err(|e| (e, EXIT_FAILED))
             .and_then(|s| settle(out, &client, s))
