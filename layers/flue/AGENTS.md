@@ -13,6 +13,18 @@ stack this layer ship their role modules only; they must not vendor `@flue`.
 optional persistence adapter module. Tool cwd stays `CI_PROJECT_DIR`
 (`/home/agent/workdir`) — the service's own module root is under `/lib`.
 
+## Shared database, scoped recovery
+
+Sessions may share one `FLUE_DB_MODULE` database (Agency's Postgres), while
+Flue's Node coordinator assumes it owns every row: each pass lists every
+orphaned submission in the table. `src/submission-scope.mjs` wraps the adapter
+so those listings return only rows of this server's agent **and** of an
+instance id this process has served (`conversationId` of a request). Without
+it, a server of another agent logs `agent_unavailable` for a dead session's
+turn on every pass, and a server of the same agent replays another instance's
+turn in its own workdir. An interrupted turn is recovered when its own session
+is contacted again; the runtime's replay after a restart does that.
+
 ## Portable hooks
 
 Materialize writes supported `layer.hooks` into `$HOME/harness.json`. The warm

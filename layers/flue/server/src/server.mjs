@@ -16,6 +16,7 @@ import { acpUpdateFromChunk, acpUpdatesFromChunks } from "./acp-updates.mjs";
 import { describeError } from "./describe-error.mjs";
 import { installPortableHooks, loadModel } from "./portable-hooks.mjs";
 import { loadProviderConfigs, registerProviders } from "./providers.mjs";
+import { createSubmissionScope, scopeAdapter } from "./submission-scope.mjs";
 
 const DEFAULT_LISTEN = "127.0.0.1:3583";
 const DEFAULT_AGENT_MODULE_ROOTS = "/lib/node_modules";
@@ -54,8 +55,16 @@ register("./hooks.mjs", {
 const agents = collectAgents(await importModule(agentModulePath));
 if (agents.length === 0) fail(`no exported agents in ${agentModulePath}`);
 
+// Sessions share one database; recovery must only touch this session's own
+// instances (see submission-scope.mjs).
+const submissionScope = createSubmissionScope(
+  agents.map((agent) => agent.agentName ?? agent.name),
+);
 const db = process.env.FLUE_DB_MODULE
-  ? await importAdapter(process.env.FLUE_DB_MODULE)
+  ? scopeAdapter(
+      await importAdapter(process.env.FLUE_DB_MODULE),
+      submissionScope,
+    )
   : undefined;
 
 // Register the composed layer providers (`models.providers`) with Flue's Pi
@@ -111,6 +120,7 @@ async function handle(request, response) {
   const agent = init(agents[0], {
     ...(body.conversationId ? { id: body.conversationId } : {}),
   });
+  submissionScope.claim(agent.id);
   const chunks = [];
   const stream = requestAcceptsNdjson(request);
   let receipt;

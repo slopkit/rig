@@ -28,12 +28,12 @@ nixpkgs_ref="github:NixOS/nixpkgs/$nixpkgs_rev"
 
 # Every place that names the compiler. A half-pinned tree, one release moved and
 # the rest left behind, is exactly what this list exists to catch. The release
-# scripts are not on it: they carry no pin of their own, they source
-# scripts/lib/rust-toolchain.sh, so its single entry covers all three.
+# scripts and the CI rust job (scripts/ci/rust-checks.sh) are not on it: they
+# carry no pin of their own, they source scripts/lib/rust-toolchain.sh, so its
+# single entry covers all of them.
 places=(
   rust-toolchain.toml
   rig-cli/rust-toolchain.toml
-  .gitlab-ci.yml
   scripts/lib/rust-toolchain.sh
   devenv.nix
   layers/rust/default.nix
@@ -43,7 +43,6 @@ places=(
 # name re-resolves on every run, so the toolchain and the cross linker can move
 # under a build; a stale rev elsewhere leaves the toolchains disagreeing.
 flake_files=(
-  .gitlab-ci.yml
   scripts/lib/rust-toolchain.sh
   scripts/measure-rust-toolchains.sh
 )
@@ -142,6 +141,7 @@ release_scripts=(
   scripts/build-rig-musl.sh
   scripts/build-runtime-musl.sh
   scripts/build-rig-darwin.sh
+  scripts/ci/rust-checks.sh
 )
 
 for script in "${release_scripts[@]}"; do

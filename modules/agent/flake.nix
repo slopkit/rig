@@ -615,6 +615,9 @@
               grep -q 'registerProviders' "$flueServer/lib/layers/flue/server/src/server.mjs"
               test -f "$flueServer/lib/layers/flue/server/src/providers.mjs"
               test -f "$flueServer/lib/modules/harness/hook-meta.mjs"
+              # Recovery is scoped to this session's own instances.
+              grep -q 'scopeAdapter' "$flueServer/lib/layers/flue/server/src/server.mjs"
+              test -f "$flueServer/lib/layers/flue/server/src/submission-scope.mjs"
               touch "$out"
             '';
           flue-hooks-unit = pkgs.runCommand "rig-flue-hooks-unit"
@@ -634,6 +637,15 @@
               cp ${../../layers/flue/server/src/providers.mjs} layers/flue/server/src/providers.mjs
               cp ${../../layers/flue/server/test/providers.test.mjs} layers/flue/server/test/providers.test.mjs
               node --test layers/flue/server/test/providers.test.mjs
+              touch "$out"
+            '';
+          flue-submission-scope-unit = pkgs.runCommand "rig-flue-submission-scope-unit"
+            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+            ''
+              mkdir -p layers/flue/server/src layers/flue/server/test
+              cp ${../../layers/flue/server/src/submission-scope.mjs} layers/flue/server/src/submission-scope.mjs
+              cp ${../../layers/flue/server/test/submission-scope.test.mjs} layers/flue/server/test/submission-scope.test.mjs
+              node --test layers/flue/server/test/submission-scope.test.mjs
               touch "$out"
             '';
           triggers-behavior = pkgs.runCommand "rig-triggers-behavior"
