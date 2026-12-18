@@ -4,6 +4,18 @@ let
     (variables.PUSH_PREVIEW or "") == "1"
     || (variables.PUSH_PREVIEW or "") == "true";
   storageSize = if preview then "5Gi" else "20Gi";
+  # Push refuses an empty env value, and the protected group secrets
+  # (DEEPSEEK_API_KEY, GITLAB_TOKEN, GITLAB_WEBHOOK_TOKEN) never reach an MR
+  # pipeline, so every review deploy went red on them. A preview leaves an
+  # unset secret out instead; the runtime still starts and answers /healthz,
+  # only the features behind that secret are off. Production keeps every key,
+  # so a missing secret there still fails the deploy.
+  dropEmptyOnPreview =
+    env:
+    if preview then
+      builtins.removeAttrs env (builtins.filter (n: env.${n} == "") (builtins.attrNames env))
+    else
+      env;
 in
 {
   app = {
@@ -11,7 +23,7 @@ in
     type = "dockerfile";
     domain = "rig-runtime.slopkit.dev";
 
-    env = {
+    env = dropEmptyOnPreview ({
       RIG_RUNTIME_PLAIN = "1";
       RIG_RUNTIME_PORT = "80";
       RIG_RUNTIME_TOKEN = variables.RIG_RUNTIME_TOKEN;
@@ -25,7 +37,7 @@ in
       RIG_SHUTDOWN_TURN_GRACE_MS = "60000";
       RIG_SHUTDOWN_GRACE_MS = "25000";
       GITLAB_HOST = "gitlab.techtailors.net";
-      DEEPSEEK_API_KEY = variables.DEEPSEEK_API_KEY;
+      DEEPSEEK_API_KEY = variables.DEEPSEEK_API_KEY or "";
       SLACK_SIGNING_SECRET = variables.SLACK_SIGNING_SECRET;
       SLACK_BOT_TOKEN = variables.SLACK_BOT_TOKEN;
       # Trigger provider auth: kit-relay POSTs webhooks with x-gitlab-token.
@@ -36,7 +48,7 @@ in
       # `gawk` layer needs it to push the dashboard repo). Set it on preview
       # too so the gawk agent-mode review app can push.
       GITLAB_TOKEN = variables.GITLAB_GROUP_ACCESS_TOKEN or
-        variables.GITLAB_TOKEN;
+        variables.GITLAB_TOKEN or "";
     } // (if preview then {} else {
       # Per-role PATs are NOT set here. The kit-relay passes each role's
       # `KIT_TOKEN_<ROLE>` in the trigger request's session env so the agent
@@ -54,7 +66,7 @@ in
         "postgres://${variables.FLUE_PG_USER}:${variables.FLUE_PG_PASSWORD}@postgresql.postgresql.svc.cluster.local:5432/${variables.FLUE_PG_DATABASE}?sslmode=disable";
       DATABASE_URL =
         "postgres://${variables.FLUE_PG_USER}:${variables.FLUE_PG_PASSWORD}@postgresql.postgresql.svc.cluster.local:5432/${variables.FLUE_PG_DATABASE}?sslmode=disable";
-    });
+    }));
 
     # Production must stay 20Gi (fast-essential cannot expand). Preview is 5Gi
     # in a unique slopkit-rig-rev-* namespace; stop_review deletes that namespace.
