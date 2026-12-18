@@ -29,3 +29,9 @@ deploy-image.env
 /target-ci/
 # Local runtime state of scripts/test-e2e.sh.
 .rig-e2e/
+
+# Protector: generated, never committed. Committed: .protector/stack.nix,
+# flake.nix, flake.lock, expect.nix, proofs/, metrics/.
+/.protector/build
+/.protector/cache
+/.protector/reports
