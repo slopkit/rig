@@ -103,7 +103,7 @@ Promoted 2026-12-19. ADRs: [T3 Code box](../adr/2026-12-19-t3-code-box-adr.md), 
 
 - [ ] **M1** agents as ACP models — [spec](./specs/2026-12-19-acp-agents-as-models-design.md)
 - [x] **M2a** `claude-code` layer — [spec](./specs/2026-12-19-claude-code-codex-layers-design.md)
-- [ ] **M2b** `codex` layer — same spec
+- [x] **M2b** `codex` layer — same spec (`layers/codex`, `agents/codex`)
 - [x] **M3** stopped-session aging, soft fallback on load, `rig shell .` — [spec](./specs/2026-12-19-t3-session-lifecycle-design.md)
 - [ ] **M4a** NixOS module `services.rig-box` — [spec](./specs/2026-12-19-rig-box-design.md)
 - [ ] **M4b** `rig box setup` for other Linux — same spec
