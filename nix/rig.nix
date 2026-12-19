@@ -5,15 +5,18 @@
 # so the box runs the CLI and runtime of the same commit and their versions
 # always agree (a CLI that finds a runtime of another version restarts it).
 #
-# nixpkgs' rustc is used, not the pinned release in rust-toolchain.toml: the
-# crates declare `rust-version = "1.85"`, and the box needs no reproducible
-# release bytes.
+# nixpkgs' rustc builds them (1.99.1 at the pinned nixpkgs, the release in
+# rust-toolchain.toml), not the rust-overlay toolchain the release scripts use;
+# the box needs no reproducible release bytes.
 {
   lib,
   rustPlatform,
   makeWrapper,
   pkg-config,
   dbus,
+  aws-lc,
+  zstd,
+  sqlite,
   bubblewrap,
   git,
   nix,
@@ -28,7 +31,14 @@ let
       pkg-config
       makeWrapper
     ];
-    buildInputs = [ dbus ];
+    # nixpkgs' rustPlatform makes -sys crates link system libraries
+    # (aws-lc, zstd, sqlite) instead of building their vendored copies.
+    buildInputs = [
+      dbus
+      aws-lc
+      zstd
+      sqlite
+    ];
     # Unit tests run in CI with the pinned toolchain; several need a nix
     # daemon or network.
     doCheck = false;

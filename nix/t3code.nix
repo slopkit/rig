@@ -1,7 +1,7 @@
 # T3 Code's `t3` CLI and server, from the upstream release archive.
 #
-# nixpkgs' `t3code` is the desktop app at 0.0.x, far behind the CLI a box
-# needs (`t3 serve`, `t3 connect`, `t3 thread`). Upstream ships a Linux
+# nixpkgs' `t3code` (0.1.8 at the pinned nixpkgs) is behind the release
+# line the box seeds (0.1.10 and later) and the pinned nightly. Upstream ships a Linux
 # archive per architecture: a Node single-executable `t3`, the web client,
 # and node_modules with prebuilt native addons. autoPatchelf points them at
 # the store's glibc and libstdc++; the musl builds of two addons are dropped
@@ -11,8 +11,8 @@
 #
 # Bump: change `version`, then take both hashes from the release's SHA256SUMS
 # (`nix hash to-sri --type sha256 <hex>`). The box seeds T3 settings only for
-# versions listed in `testedVersions` of nix/rig-box/seed-t3.py, so add the
-# new version there once the VM test passes with it.
+# the release lines in TESTED_MIN..TESTED_MAX of nix/rig-box/seed-t3.py (and
+# rig-cli/src/rigbox/t3_settings.rs); widen both once the VM test passes.
 {
   lib,
   stdenv,
@@ -23,15 +23,16 @@
   git,
 }:
 let
-  version = "0.1.17";
+  # The nightly the box design pins (same as `rig box setup`).
+  version = "0.1.17-nightly.20261219.6451";
   archives = {
     x86_64-linux = {
       key = "linux-x64";
-      hash = "sha256-v09ftCfMxE2YD2eIQlL+vI809ZAqwHc0wcrCsrM/My4=";
+      hash = "sha256-byZJHLxs4dO3hXjEzBNfS5JSXcantfGqEpCF2WVkFjA=";
     };
     aarch64-linux = {
       key = "linux-arm64";
-      hash = "sha256-FuPyLcrQoyY9jIkIlhqwhafM38vGmr2UAPJip97w+TE=";
+      hash = "sha256-l8aw0AfCGD0/7pC4zz2ivgbSCfsuqp0FzOrvyJPgtaA=";
     };
   };
   archive =
