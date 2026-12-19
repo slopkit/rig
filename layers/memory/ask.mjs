@@ -29,8 +29,11 @@ import { pathToFileURL } from "node:url";
 
 export const NO_MEMORY = "NO_MEMORY";
 const PROTOCOL_VERSION = "2025-06-18";
-// The guest path the memory-ask session runs in. It never touches files.
-const ASK_CWD = "/workspace/memory-ask";
+// The guest path the memory-ask session runs in: the sandbox's own workdir
+// inside the agent home, where the persistent `memory-ask` workdir is bound.
+// The guest root is read-only, so a path outside the home (`/workspace/…`)
+// fails to start. The agent never touches files.
+export const ASK_CWD = "/home/agent/workdir";
 
 export function config(env = process.env) {
   const num = (value, fallback) => {
@@ -77,15 +80,28 @@ export function sessionName(slug, nowMs, refreshSeconds) {
   return `memory-ask-${slug}-${stamp}`;
 }
 
-/** A session of this store from an earlier window. */
+/** A session of this store from an earlier window (any generation). */
 export function isEarlierWindow(title, slug, current) {
-  return (
-    typeof title === "string" &&
-    title !== current &&
-    title.startsWith(`memory-ask-${slug}-`) &&
-    /^\d{12}$/.test(title.slice(`memory-ask-${slug}-`.length))
-  );
+  const prefix = `memory-ask-${slug}-`;
+  if (typeof title !== "string" || !title.startsWith(prefix)) return false;
+  const m = title.slice(prefix.length).match(/^(\d{12})(?:-\d+)?$/);
+  return Boolean(m) && `${prefix}${m[1]}` !== current;
 }
+
+/**
+ * Which generation of the window's session a title names: the window's name
+ * is the first, `<name>-2` the one that replaced it when it failed, and so on;
+ * 0 for any other title. A failed session keeps its name, so a replacement
+ * needs a new one.
+ */
+export function generationOf(title, name) {
+  if (title === name) return 1;
+  if (typeof title !== "string" || !title.startsWith(`${name}-`)) return 0;
+  const rest = title.slice(name.length + 1);
+  return /^[1-9]\d*$/.test(rest) && Number(rest) >= 2 ? Number(rest) : 0;
+}
+
+const generationName = (name, generation) => (generation === 1 ? name : `${name}-${generation}`);
 
 export function loadPrompt(dump, takenAt) {
   return [
@@ -243,37 +259,60 @@ async function listByTitle(acp, cfg) {
 }
 
 /**
- * The memory-ask session of the current window: found by name, or created
- * and loaded with a fresh dump. Creating one closes earlier windows' sessions.
+ * The memory-ask session of the current window: its newest generation above
+ * `failed`, or a new generation created for a fresh dump. A new one is not
+ * loaded yet (`fresh` holds its dump); `ask` loads it.
  */
-async function currentSession(acp, cfg, deps, name, slug) {
-  const found = (await listByTitle(acp, cfg)).find((s) => s.title === name);
-  if (found) return found.sessionId;
+async function currentSession(acp, cfg, deps, name, failed = 0) {
+  const newest = (sessions) =>
+    sessions
+      .map((s) => ({ id: s.sessionId, generation: generationOf(s.title, name) }))
+      .filter((s) => s.generation > failed)
+      .sort((a, b) => b.generation - a.generation)[0];
+  const sessions = await listByTitle(acp, cfg);
+  const found = newest(sessions);
+  if (found) return found;
+  const generation =
+    Math.max(failed, ...sessions.map((s) => generationOf(s.title, name))) + 1;
   const dump = await deps.dump(cfg);
-  let created;
   try {
-    created = await acp.call("session/new", {
+    const created = await acp.call("session/new", {
       cwd: ASK_CWD,
       mcpServers: [],
       _meta: {
-        rig: { agent: cfg.agent, name, workdir: { kind: "persistent", name: "memory-ask" } },
+        rig: {
+          agent: cfg.agent,
+          name: generationName(name, generation),
+          workdir: { kind: "persistent", name: "memory-ask" },
+        },
       },
     });
+    return { id: created.sessionId, generation, fresh: dump };
   } catch (error) {
     // Another asker created it first; it loads the memory.
     if (!/already exists/.test(error.message)) throw error;
-    const raced = (await listByTitle(acp, cfg)).find((s) => s.title === name);
+    const raced = newest(await listByTitle(acp, cfg));
     if (!raced) throw error;
-    return raced.sessionId;
+    return raced;
   }
-  const id = created.sessionId;
-  await acp.prompt(id, loadPrompt(dump, new Date(deps.now()).toISOString()));
-  for (const old of await listByTitle(acp, cfg)) {
-    if (isEarlierWindow(old.title, slug, name)) {
-      await acp.call("session/close", { sessionId: old.sessionId }).catch(() => {});
+}
+
+/** Ask one session, loading it first when it is new. */
+async function askSession(acp, cfg, deps, session, text) {
+  const stamp = () => new Date(deps.now()).toISOString();
+  if (session.fresh !== undefined) await acp.prompt(session.id, loadPrompt(session.fresh, stamp()));
+  let answer = await acp.prompt(session.id, text);
+  if (answer === NO_MEMORY) {
+    // The session was created a moment ago and its loading turn has not run
+    // yet, or the turn that loaded it failed: wait once, then load it here.
+    await deps.sleep(5000);
+    answer = await acp.prompt(session.id, text);
+    if (answer === NO_MEMORY) {
+      await acp.prompt(session.id, loadPrompt(await deps.dump(cfg), stamp()));
+      answer = await acp.prompt(session.id, text);
     }
   }
-  return id;
+  return answer;
 }
 
 /** Answer one question. Errors come back as `{ error }`, not thrown. */
@@ -296,17 +335,23 @@ export async function ask(question, cfg, deps = {}) {
   try {
     acp = await deps.connect(cfg);
     await acp.call("initialize", { protocolVersion: 1, clientCapabilities: {} });
-    const id = await currentSession(acp, cfg, deps, name, slug);
     const text = questionPrompt(question.trim(), cfg.role);
-    let answer = await acp.prompt(id, text);
-    if (answer === NO_MEMORY) {
-      // The session was created a moment ago and its loading turn has not run
-      // yet, or the turn that loaded it failed: wait once, then load it here.
-      await deps.sleep(5000);
-      answer = await acp.prompt(id, text);
-      if (answer === NO_MEMORY) {
-        await acp.prompt(id, loadPrompt(await deps.dump(cfg), new Date(deps.now()).toISOString()));
-        answer = await acp.prompt(id, text);
+    let session = await currentSession(acp, cfg, deps, name);
+    let answer;
+    try {
+      answer = await askSession(acp, cfg, deps, session, text);
+    } catch (error) {
+      // The session failed (its harness died, say). It keeps the window's
+      // name, so stop it and ask a new generation once.
+      await acp.call("session/close", { sessionId: session.id }).catch(() => {});
+      session = await currentSession(acp, cfg, deps, name, session.generation);
+      answer = await askSession(acp, cfg, deps, session, text);
+    }
+    if (session.fresh !== undefined) {
+      for (const old of await listByTitle(acp, cfg)) {
+        if (isEarlierWindow(old.title, slug, name)) {
+          await acp.call("session/close", { sessionId: old.sessionId }).catch(() => {});
+        }
       }
     }
     if (!answer || answer === NO_MEMORY) return { error: "the memory-ask session gave no answer" };
