@@ -67,17 +67,27 @@ changes. Root-only fixes are printed, never run.
   `user.max_user_namespaces` and `kernel.apparmor_restrict_unprivileged_userns`
   to explain it. The AppArmor fix is a `userns` profile for the bwrap path
   (or the global sysctl).
-- **Runtime unit.** `ExecStart=<rig> runtime start --foreground`, which uses
-  the CLI auto-start's port, token and TLS. Deviation from the table above:
-  no `RIG_RUNTIME_PLAIN=1`. The `rig acp` that T3 launches does not inherit
-  the unit's environment, so a plain runtime would look down to it and it would
-  start a second one. The unit records the rig runtime version, so rerunning
-  setup after `rig update` rewrites and restarts it.
-- **T3.** `curl -fsSL https://t3.codes/install.sh | sh` with
-  `T3CODE_VERSION=0.1.14` (the pin; `--t3-version latest` drops it), then
+- **Runtime access** (decided 2026-12-19, same convention as the NixOS
+  module): plain HTTP on `127.0.0.1:7443` (`RIG_RUNTIME_PLAIN=1`,
+  `RIG_RUNTIME_PORT`), the administrative token generated once into
+  `~/.config/rig/box-runtime-token` (hex, mode 0600) and read by the unit
+  at start, `runtime.json` written by the runtime start. T3's server gets
+  `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN` in its environment (on other Linux
+  through `~/.t3/service.env`), and the `rig acp` it starts per thread inherits
+  them; the provider instance carries no environment of its own. Not a minted
+  JWT (`rig token mint --scope acp --scope session:create`): it would need the
+  runtime up during setup, `upload` for image attachments, and a re-mint when
+  the runner key changes, and both installers would have to do it the same way.
+  The unit records the rig runtime version, so rerunning setup after
+  `rig update` rewrites and restarts it.
+- **T3** (decided 2026-12-19): pinned to the nightly
+  `0.1.17-nightly.20261219.6451` (tag `v0.1.17-nightly.20261219.6451`):
+  `curl -fsSL https://t3.codes/install.sh | sh` with that `T3CODE_VERSION`
+  (`--t3-version` overrides; `latest` drops the pin), then
   `t3 up --yes --no-connect --no-lan` when `t3 status --json` says no service is
-  installed. `--no-connect` keeps the browser sign-in away; `--no-lan` because
-  every route reaches T3 on loopback.
+  installed, or `t3 service restart` when an installed one has to read a
+  changed `service.env`. `--no-connect` keeps the browser sign-in away;
+  `--no-lan` because every route reaches T3 on loopback.
 - **Routes.** The Caddy site proxies to the port in
   `<T3 home>/userdata/server-runtime.json` (default 3773).
 
@@ -101,7 +111,10 @@ As implemented: `<stateDir>` is `${T3CODE_HOME:-~/.t3}/userdata`
 `registry|local`, `commandPath`, `commandArgs`, plus `agentId`,
 `authMethodId`, `distribution`, `customModels` that rig keeps). Tested range:
 0.1.10 (the first release that keeps an ACP provider listed after custom models
-are named) up to, not including, 0.2.0. A `rig` instance of another driver, a
+are named) up to, not including, 0.2.0; a nightly or preview build
+(`-nightly.<yyyymmdd>.<n>`, T3's `cliRelease.ts` format) counts as its
+release line, so the pinned `0.1.17-nightly.20261219.6451` passes. Its
+`acpRegistry` settings and `providerInstances` schema match 0.1.14's. A `rig` instance of another driver, a
 config field of another type, or a file that is not a JSON object is left alone.
 `displayName` is set only when missing, so a rename survives a rerun.
 
