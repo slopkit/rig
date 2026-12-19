@@ -13,6 +13,7 @@ pub mod overlay;
 pub mod publish;
 pub mod pull;
 pub mod repo;
+pub mod rigbox;
 pub mod run;
 pub mod runner;
 pub mod runtime;

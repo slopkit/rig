@@ -124,6 +124,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
+    /// Make this Linux host a rig box: runtime and T3 Code side by side.
+    #[command(name = "box")]
+    RigBox {
+        #[command(subcommand)]
+        cmd: BoxCmd,
+    },
 
     /// Show metadata for a layer or agent ref/path.
     Inspect {
@@ -567,6 +573,35 @@ pub enum RuntimeCmd {
     Status,
     /// Run garbage collection now.
     Gc,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BoxCmd {
+    /// Set up this host (not NixOS: use `services.rig-box` there). Each step
+    /// is checked first, skipped when done, and asked for before it changes
+    /// anything.
+    Setup {
+        /// Answer yes to every question (scripts, CI). Root-only steps are
+        /// still printed, never run.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Agents T3's model picker offers, written to `[acp] agents` in the
+        /// rig config. Comma-separated or repeated.
+        #[arg(long, value_name = "AGENT,...")]
+        agents: Vec<String>,
+        /// Hostname for the direct URL route: prints a Caddy site for it.
+        #[arg(long, value_name = "HOST")]
+        hostname: Option<String>,
+        /// Ask this T3 account to add the host through T3 Connect
+        /// (`t3 connect --for`).
+        #[arg(long = "connect-for", value_name = "EMAIL")]
+        connect_for: Option<String>,
+        /// T3 Code version to install when `t3` is missing, or `latest`.
+        #[arg(long = "t3-version", value_name = "VERSION", default_value = crate::cli::commands::rigbox::T3_PINNED_VERSION)]
+        t3_version: String,
+    },
+    /// Show each setup step's state.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]

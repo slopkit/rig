@@ -1,7 +1,7 @@
 use clap::Parser;
 
 use crate::cli::args::{
-    AgentCmd, CardCmd, Cli, Command, LayerCmd, RepoCmd, SecretsCmd, WorkspaceCmd,
+    AgentCmd, BoxCmd, CardCmd, Cli, Command, LayerCmd, RepoCmd, SecretsCmd, WorkspaceCmd,
 };
 use crate::cli::commands::catalog::{self, ArtifactKind};
 use crate::cli::commands::inspect;
@@ -86,6 +86,25 @@ pub fn run() -> i32 {
             }
         },
         Some(Command::Config { cmd }) => crate::cli::commands::config::dispatch(&cmd, &out),
+        Some(Command::RigBox { cmd }) => match cmd {
+            BoxCmd::Setup {
+                yes,
+                agents,
+                hostname,
+                connect_for,
+                t3_version,
+            } => crate::cli::commands::rigbox::setup(
+                &out,
+                &crate::cli::commands::rigbox::SetupOpts {
+                    yes,
+                    agents: crate::rigbox::acp_config::parse_agent_list(&agents),
+                    hostname,
+                    connect_for,
+                    t3_version,
+                },
+            ),
+            BoxCmd::Status => crate::cli::commands::rigbox::status(&out),
+        },
         Some(Command::Secrets { cmd }) => match cmd {
             SecretsCmd::Check { agent } => {
                 let root = workspace_root();
