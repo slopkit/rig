@@ -573,6 +573,8 @@ Materialize applies the Claude and Flue harness modules, plus the stacked OpenCo
 
 Cursor, Windsurf, Pi, Codex — add a module when needed (`docs/superpowers/roadmap.md`).
 
+**OpenCode is held at 1.18.25.** `layers/opencode` takes `opencode` from the nixpkgs revision the locks pinned before the 2026-12-19 update (`builtins.fetchTree` with its `narHash`), not from `pkgs`: OpenCode 2.x dropped `opencode acp --cwd/--hostname/--port` and `opencode attach`, which `acp.sh`, `tty.sh` and the init-home ready probe use. Port the layer to the 2.x server before switching it back to `pkgs.opencode`.
+
 **Codex (`layers/codex`).** `pkgs.codex` (the TUI) and `pkgs.codex-acp` (Zed's Rust adapter, which links its own codex-core and never calls the CLI) from the flake's nixpkgs. `services.codex` runs `codex-acp` on stdio with no `ready` probe; it advertises `loadSession`, and conversations live in `~/.codex/sessions`, so `~/.codex` is on `lifecycle.keepPaths`. codex-acp reads credentials only from `~/.codex/auth.json`: it ignores `OPENAI_API_KEY` in env unless a client calls ACP `authenticate`, which the runtime does not, and `session/new` then fails with `auth_required`. `harness/codex/acp.sh` therefore writes `CODEX_AUTH` verbatim, or `{"OPENAI_API_KEY": …}`, to that file with mode 0600 before exec. Codex rewrites the file in place when it refreshes ChatGPT tokens and the old refresh token dies, so the wrapper keeps a hash of the env value it last wrote (`~/.codex/.rig-auth-source`) and rewrites only when the file is missing or the env value changed. `service:codex` is on the secret-guard privileged list, because a fake written into a file is never swapped back. Skills and `AGENTS.md` for Codex wait for a `modules/harness/codex.nix`.
 
 ### Sandbox (default deny)
