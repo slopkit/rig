@@ -33,6 +33,9 @@ use crate::store::SessionStore;
 /// settle before giving up. Kept below the agent chat's readiness timeout.
 const CREATE_SETTLE_TIMEOUT_MS: u64 = 120_000;
 
+/// `RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS` default: one hour.
+pub const DEFAULT_STOPPED_ARCHIVE_AFTER_MS: u64 = 3_600_000;
+
 /// Fallback lifecycle policy when the agent `runtime.json` declares none.
 #[derive(Debug, Clone, Copy)]
 pub struct LifecycleDefaults {
@@ -69,6 +72,9 @@ pub struct SessionRegistry {
     unbound_ttl_ms: AtomicU64,
     /// Harness models per agent, for the ACP `model` option.
     models: crate::acp_catalog::ModelCache,
+    /// `RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`: how long a stopped session waits
+    /// before the reaper archives it.
+    stopped_archive_after_ms: AtomicU64,
 }
 
 /// Default for `RIG_UNBOUND_SESSION_TTL_MS`: ten minutes.
@@ -117,6 +123,7 @@ impl SessionRegistry {
             transcript_retention_ms: AtomicU64::new(0),
             unbound_ttl_ms: AtomicU64::new(DEFAULT_UNBOUND_TTL_MS),
             models: crate::acp_catalog::ModelCache::new(data_dir),
+            stopped_archive_after_ms: AtomicU64::new(DEFAULT_STOPPED_ARCHIVE_AFTER_MS),
         }))
     }
 
@@ -172,6 +179,13 @@ impl SessionRegistry {
     /// The runner's ACP catalog: `[acp] agents`, else the local agents.
     pub fn acp_catalog(&self) -> Vec<crate::acp_catalog::CatalogAgent> {
         crate::acp_catalog::catalog(&self.data_dir)
+    }
+
+    /// Archive a stopped session `after` it stopped
+    /// (`RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`, default one hour).
+    pub fn set_stopped_archive_after(&self, after: Duration) {
+        let ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+        self.stopped_archive_after_ms.store(ms, Ordering::Relaxed);
     }
 
     /// Remove a session's row: outright when no transcript is kept, else as a
@@ -889,6 +903,7 @@ impl SessionRegistry {
         // share this method.
         record.last_active_at = Some(now_rfc3339_millis());
         record.archived_at = None;
+        record.stopped_at = None;
         if !self.db.upsert(&record)? {
             // Deleted (kept as a tombstone) before this resume took the lock.
             if let Some(backend) = backend {
@@ -914,6 +929,9 @@ impl SessionRegistry {
             backend.stop(&mut record).await?;
         } else {
             record.status = SessionStatus::Stopped;
+        }
+        if record.status == SessionStatus::Stopped {
+            record.stopped_at = Some(now_rfc3339_millis());
         }
         self.db.upsert(&record)?;
         crate::analytics::complete_session(&record);
@@ -959,15 +977,23 @@ impl SessionRegistry {
         }
     }
 
-    /// Stop a due idle session's processes and park it as `archived`.
+    /// Park a due session as `archived`: an idle one has its processes
+    /// stopped first, a stopped one has none left to stop.
     pub async fn archive_session(&self, id: &str, now: &str) -> Result<bool, RigError> {
         let lock = self.runtime_lock(id);
         let _guard = lock.lock().await;
         let Some(mut fresh) = self.db.get(id)? else {
             return Ok(false);
         };
-        if fresh.status != SessionStatus::Idle {
-            return Ok(false);
+        match fresh.status {
+            SessionStatus::Idle => {}
+            SessionStatus::Stopped => {
+                fresh.status = SessionStatus::Archived;
+                fresh.archived_at = Some(now.to_string());
+                self.db.upsert(&fresh)?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
         }
         // Fail closed: a backend that cannot park (the trait default errors)
         // must not let the record flip to `archived` while processes keep
@@ -1015,6 +1041,7 @@ impl SessionRegistry {
             now,
             self.lifecycle_defaults.idle_timeout_ms,
             self.lifecycle_defaults.recycle_after_ms,
+            self.stopped_archive_after_ms.load(Ordering::Relaxed),
         );
         let unbound = crate::lifecycle::due_unbound(
             &records,
@@ -2861,6 +2888,76 @@ mod tests {
         assert_eq!(report.archived, 0);
         assert_eq!(report.recycled, 0);
         assert_eq!(status(&store), SessionStatus::Idle);
+    }
+
+    /// A session an editor closed is `stopped`; the reaper archives it after
+    /// the stopped window and then recycles it on the agent's own timer.
+    #[tokio::test]
+    async fn a_stopped_session_is_archived_then_recycled() {
+        let (dir, store) = store();
+        let home = dir.path().join("sessions/s1/home");
+        std::fs::create_dir_all(&home).unwrap();
+        archived_record(&store, home.to_str().unwrap(), vec![]);
+        {
+            let mut record = store.get("s1").unwrap().unwrap();
+            record.status = SessionStatus::Stopped;
+            record.stopped_at = Some("2026-10-05T00:00:00.000Z".into());
+            record.lifecycle.as_mut().unwrap().recycle_after_ms = 7 * 86_400_000;
+            store.upsert(&record).unwrap();
+        }
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 1,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        registry.set_stopped_archive_after(Duration::from_millis(3_600_000));
+        let at = |t: &str| crate::lifecycle::parse_time(t).unwrap();
+
+        let report = registry
+            .run_lifecycle_pass(at("2026-10-05T00:30:00.000Z"))
+            .await
+            .unwrap();
+        assert_eq!(report.archived, 0, "still inside the stopped window");
+        assert_eq!(status(&store), SessionStatus::Stopped);
+
+        let report = registry
+            .run_lifecycle_pass(at("2026-10-05T01:00:00.000Z"))
+            .await
+            .unwrap();
+        assert_eq!(report.archived, 1);
+        assert_eq!(status(&store), SessionStatus::Archived);
+
+        let report = registry
+            .run_lifecycle_pass(at("2026-10-07T01:00:00.000Z"))
+            .await
+            .unwrap();
+        assert_eq!(report.recycled, 0, "the agent keeps it for 7 days");
+
+        let report = registry
+            .run_lifecycle_pass(at("2026-10-12T01:00:00.000Z"))
+            .await
+            .unwrap();
+        assert_eq!(report.recycled, 1);
+        assert_eq!(status(&store), SessionStatus::Recycled);
+        assert!(!home.exists());
+    }
+
+    #[tokio::test]
+    async fn stop_anchors_the_stopped_clock_and_resume_clears_it() {
+        let (_dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let record = live_session(&registry, "fake", SessionStatus::Idle);
+        let stopped = registry.stop(&record.id).await.unwrap();
+        assert_eq!(stopped.status, SessionStatus::Stopped);
+        assert!(stopped.stopped_at.is_some());
+        let persisted = registry.get(&record.id).unwrap().unwrap();
+        assert_eq!(persisted.stopped_at, stopped.stopped_at);
+        fake.start.release.notify_one();
+        let resumed = registry.resume(&record.id).await.unwrap();
+        assert!(resumed.stopped_at.is_none());
     }
 
     #[test]
