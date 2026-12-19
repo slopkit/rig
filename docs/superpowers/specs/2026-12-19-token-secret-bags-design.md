@@ -1,6 +1,6 @@
 # Design: JWT runtime tokens, secret bags, file secrets
 
-**Status:** Implemented in part (see "Status of the implementation")
+**Status:** Implemented, except the Firecracker backend's env and Agency's move to child tokens (see "What's left")
 **Date:** 2026-12-19
 **Track:** M6 (independent; M2 uses file secrets when available)
 **Related:** [ADR: JWT tokens and secret bags](../../adr/2026-12-19-jwt-tokens-secret-bags-adr.md), [Flue hooks and session tokens](./2026-10-08-flue-hooks-and-session-tokens-design.md), [run, export, overlays](./2026-11-29-run-export-overlays-design.md)
@@ -114,6 +114,56 @@ Agency mints one child token per client or role with `agents` restricted and
 the role's `KIT_TOKEN_<ROLE>` in the bag, then creates sessions with that child
 instead of the admin token and per-request `env`.
 
+### What Agency calls (ready for its repository)
+
+Everything below exists on the runtime today; the change is Agency's alone.
+`R` is the runner URL, `ADMIN` the administrative token Agency holds now.
+
+1. **Once per runner, by an operator:** mint Agency's own root token and give
+   it to Agency in place of `ADMIN`:
+
+   ```sh
+   rig token mint --runtime R --label agency \
+     --scope session:create --scope acp --scope tokens:mint --scope secrets:write \
+     --agent <every agent Agency runs> --json
+   ```
+
+   (`POST R/v1/tokens` with `Authorization: Bearer ADMIN` and
+   `{ "label": "agency", "scopes": [...], "agents": [...] }`; the answer's
+   `token` is shown once, `id` is its `jti`.) Agency keeps the token as a
+   secret, e.g. `RIG_AGENCY_TOKEN`.
+2. **Once per client or role, by Agency** with its root token
+   (`Authorization: Bearer $RIG_AGENCY_TOKEN`):
+   - `POST R/v1/tokens` `{ "label": "<client>/<role>", "scopes":
+     ["session:create", "acp"], "agents": ["<role's agents>"], "copyBag":
+     false }` → `{ "token", "id" }`. Store `token` per role; `id` names it.
+     A child can never hold more than the root: scopes, agents, expiry.
+   - `PUT R/v1/tokens/{id}/secrets/KIT_TOKEN_<ROLE>` `{ "value": "<PAT>" }`
+     (and any other per-role secret). The root writes its descendants' bags
+     with `secrets:write`; no value is ever returned.
+3. **Per piece of work, with the role's token:** `POST R/v1/sessions`
+   `{ "agent", "name"?, "work": { "prompt", "context" }, "workdir"? }`
+   without the PAT in `env`. The session gets the role's bag (below
+   create-time `env`, above runner secrets) and belongs to that token: it
+   lists (`GET R/v1/sessions`), reads, resumes (`POST
+   R/v1/sessions/{id}/resume`) and drives only its own sessions, and over
+   ACP (`/v1/acp`, WebSocket or HTTP POST) loads, prompts and closes them.
+   `POST R/v1/sessions/{id}/prompt`, `/stop` and `DELETE` stay
+   administrative; a later turn goes over ACP `session/prompt`, a stop over
+   `session/close`.
+4. **Rotation:** `PUT` the new value as in step 2. A running session takes it
+   at its next start, resume or turn after a request with the role's token
+   names it (any `/v1/sessions/{id}/…` route, or `/v1/acp` at most every 30
+   seconds).
+5. **Offboarding a client:** `DELETE R/v1/tokens/{id}` with the root (`rig
+   token revoke <id>`). Its descendants go too, and every session they
+   created is stopped, archived and loses its copy of the bag; the answer
+   lists them as `sessions`.
+
+Webhook-triggered sessions (`/v1/agents/{agent}/…`) are created by the
+runtime, not a token, and get no bag; per-role secrets there still come from
+the runner or the trigger's `env`.
+
 ## Tests
 
 - Mint, validate, expire, revoke cascade, subset rules for children.
@@ -145,7 +195,10 @@ Landed: token format and validation, storage and denylist with cascade,
 copy, `agents` at `POST /v1/sessions`, bag injection with precedence, sealed
 copy and reseal, file secrets (Nix option, `secretFiles.json`, written at
 start and resume), `rig token mint|list|show|revoke` and
-`rig token secrets set|unset`.
+`rig token secrets set|unset`; then JWTs on ACP over WebSocket and HTTP, the
+web start form, SSH keys that carry their JWT's bag, revocation that retires
+the revoked tokens' sessions, `rig runner rm` for JWT logins, and one
+ownership rule for every token bound to no session.
 
 Rules the spec left open, as built:
 
@@ -154,9 +207,32 @@ Rules the spec left open, as built:
   minter's less `*`, `tokens:mint` and `secrets:write`; omitted `agents`,
   expiry and session default to the minter's.
 - A JWT lists, shows and revokes itself and its descendants; the administrator
-  sees every token, opaque ones included.
-- Revoking empties the revoked bags and their SSH key bindings. Sessions the
-  token created keep their sealed copy and keep running.
+  sees every token, opaque ones included. Any token also revokes itself by its
+  own id, the first 16 hex characters of the SHA-256 of its secret (what `rig
+  runner rm` sends, since it cannot read a JWT's `jti`).
+- Revoking empties the revoked bags, their SSH key bindings and the bag key
+  kept for them. Every session the revoked tokens created (`tokenJti` for a
+  JWT and its descendants, `creatorToken` for an opaque token) is **stopped
+  and archived**, and its sealed copy of the bag is dropped first; an unbound
+  one is deleted, one still being created is waited for. Files and the
+  transcript stay for the administrator, who may still export or resume it
+  (with no bag). Rationale: a revoked credential's work is over, nothing but
+  the administrator could reach the session afterwards, and secrets must not
+  outlive the token that brought them. `DELETE /v1/tokens/{id}` answers
+  `{ "revoked": [ids], "sessions": [ids] }`.
+- **Who reaches a session** is one function, `Token::reaches_session`, used
+  by the HTTP routes (`require_bearer`'s enter routes, the session data
+  routes), the WebSockets (`ws::may_enter`), the SSH server and ACP: the
+  administrative token every session; a session-bound token its session; a
+  JWT bound to none the sessions it created; any other token bound to none
+  (a connect link, a non-administrative runner login) the sessions it
+  created, recorded on the session as `creatorToken` (that token's id), and
+  the sessions handed to it (`handedTo`): a connect ticket minted with
+  `{ "session" }`, as a session page's "Connect an editor" does, hands that
+  session to the token it redeems into, so the pinned `rig acp --session`
+  the page shows keeps working.
+  Sessions created before this rule have no `creatorToken` and only the
+  administrator reaches them.
 - Reseal happens on any request that carries the creating JWT on a
   `/v1/sessions/{id}/…` route, whatever that route then answers, and on
   `/v1/acp` for all of the token's sessions at most every 30 seconds (the
@@ -177,14 +253,32 @@ Rules the spec left open, as built:
   goes into the session at `session/new`; an unbound session keeps it on the
   row until the bind. `session/load`, `session/prompt` and a bind reseal the
   bag from the caller. A recycled session restarts with its sealed bag and
-  stays the token's. The HTTP (POST) transport of `/v1/acp` stays
+  stays the token's. The HTTP (POST) transport of `/v1/acp` takes the same
+  tokens (bearer, cookie or query; the subprotocol and first-message forms are
+  WebSocket-only) under the same rules: each token gets its own ACP router,
+  built for its scope as an upgrade's is, so its `acp-connection-id`s live
+  there and another token's requests cannot reach them; every request
+  validates the token first, and at most 256 tokens keep a router (the least
+  recently used goes).
+- The web UI's start form takes the administrative cookie, or a token bound to
+  no session that holds `web` and `session:create` (a JWT pasted in Settings).
+  The form offers that token's agents only, refuses others, and the session
+  gets its bag and belongs to it. Prompting and stopping from the pages stay
   administrative.
+- An SSH key bound to a JWT (`POST /v1/ssh-keys` with the JWT) keeps that
+  JWT's bag key sealed to the runner key in the token's record
+  (`sshBagKey`), so a session the key starts over SSH gets the bag at once,
+  and entering one of the JWT's sessions over SSH reseals it. The sealed key
+  goes with the last bound key and on revocation. A key bound before this
+  change logs in without it until it is bound again (`rig runner add` does).
+  See the ADR's amendment for the threat model.
 
-Left:
+## What's left
 
-- The web UI's create form is administrative-only (cookie must be the admin
-  token), so there is no caller bag or `agents` list to apply; accepting a JWT
-  cookie there is a separate change.
-- A JWT does not reach sessions its descendants created over ACP.
-- The Firecracker backend passes no env, so neither bags nor file secrets.
-- Agency moving to child tokens (its own repository).
+- The Firecracker backend passes no env, so neither bags nor file secrets (it
+  is a stub; sessions it records are still owned by their creator).
+- Agency moving to child tokens: its own repository; the calls are in "What
+  Agency calls" above.
+- A JWT does not reach sessions its descendants created.
+- `POST /v1/sessions/{id}/prompt`, `/stop` and `DELETE` stay administrative;
+  a non-administrative token drives turns and stops over ACP.

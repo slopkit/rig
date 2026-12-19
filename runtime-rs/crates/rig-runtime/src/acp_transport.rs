@@ -172,9 +172,13 @@ fn build_router(
 /// cookie keep the exact behavior they had; on top of them, a WebSocket
 /// handshake may present a session token. When a session token wins, we serve
 /// the handshake from a router whose agent is bound to that one session, so the
-/// token cannot reach anything else. The HTTP (POST) path stays global-only,
-/// and non-upgrade requests (including `OPTIONS`) still require the global
-/// credential exactly as `require_bearer` did.
+/// token cannot reach anything else.
+///
+/// The HTTP (POST) transport takes the same non-administrative tokens, as a
+/// bearer, the cookie or the query, under the same rules (see
+/// [`HttpRouters`]); only the subprotocol and the first-message forms are
+/// WebSocket-only. A request without a credential (a CORS preflight included)
+/// is refused.
 pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
     // The WebSocket subprotocol also carries the session token. A browser fails
     // the handshake unless the server echoes the protocol it selected, so keep
@@ -183,6 +187,9 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
     let protocol = negotiated_subprotocol(request.headers());
     if crate::authorized_admin(&state, request.headers()) {
         return select_subprotocol(next.run(request).await, protocol.as_deref());
+    }
+    if !wants_upgrade(request.headers()) {
+        return http_scoped(&state, request).await;
     }
     let Some(scope) = ws_scope(
         &state.tokens,
@@ -194,6 +201,95 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
     let router = build_router(state.registry.clone(), state.tokens.clone(), scope);
     match router.oneshot(request).await {
         Ok(response) => select_subprotocol(response, protocol.as_deref()),
+        Err(err) => {
+            tracing::error!("acp scoped router failed: {err}");
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal error\n").into_response()
+        }
+    }
+}
+
+/// The HTTP transport's routers for non-administrative tokens, one per token.
+///
+/// The HTTP transport keeps its connections (`acp-connection-id`) in the
+/// router that answered `initialize`, so a token's requests must keep
+/// reaching the same router. Each token gets its own, built for its scope
+/// exactly as a WebSocket upgrade's is, so a connection id that leaks to
+/// another token's holder opens nothing. Every request validates its token
+/// first, so a revoked or expired one reaches no router. The cache is bounded:
+/// past [`Self::MAX`] tokens the least recently used router (and its
+/// connections) goes.
+#[derive(Default)]
+pub struct HttpRouters {
+    routers: Mutex<HashMap<String, CachedRouter>>,
+}
+
+struct CachedRouter {
+    router: Router,
+    used: std::time::Instant,
+}
+
+impl HttpRouters {
+    pub const MAX: usize = 256;
+
+    /// The router for the token whose secret hashes to `key`, built by
+    /// `build` the first time.
+    fn get_or_build(&self, key: &str, build: impl FnOnce() -> Router) -> Router {
+        let mut routers = self.routers.lock().expect("acp http routers");
+        let now = std::time::Instant::now();
+        if let Some(cached) = routers.get_mut(key) {
+            cached.used = now;
+            return cached.router.clone();
+        }
+        if routers.len() >= Self::MAX {
+            if let Some(oldest) = routers
+                .iter()
+                .min_by_key(|(_, cached)| cached.used)
+                .map(|(key, _)| key.clone())
+            {
+                routers.remove(&oldest);
+            }
+        }
+        let router = build();
+        routers.insert(
+            key.to_string(),
+            CachedRouter {
+                router: router.clone(),
+                used: now,
+            },
+        );
+        router
+    }
+
+    fn forget(&self, key: &str) {
+        self.routers.lock().expect("acp http routers").remove(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.routers.lock().expect("acp http routers").len()
+    }
+}
+
+/// A non-upgrade `/v1/acp` request from a non-administrative token: served by
+/// that token's router ([`HttpRouters`]) under the scope a WebSocket upgrade
+/// with the same token gets ([`token_scope`]).
+async fn http_scoped(state: &AppState, request: Request) -> Response {
+    let presented = crate::presented_credential(request.headers()).or_else(|| {
+        crate::query_credential(request.uri().query().unwrap_or("")).map(str::to_string)
+    });
+    let Some(presented) = presented else {
+        return crate::reject::unauthorized();
+    };
+    let key = rig_runtime_core::tokens::durable_id(&presented);
+    let Some(scope) = state.tokens.validate(&presented).and_then(token_scope) else {
+        state.acp_http.forget(&key);
+        return crate::reject::unauthorized();
+    };
+    let router = state.acp_http.get_or_build(&key, || {
+        build_router(state.registry.clone(), state.tokens.clone(), scope)
+    });
+    match router.oneshot(request).await {
+        Ok(response) => response,
         Err(err) => {
             tracing::error!("acp scoped router failed: {err}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error\n").into_response()
@@ -413,13 +509,10 @@ fn caller_of(shared: &SharedScope) -> Option<Token> {
     }
 }
 
-/// Whether a caller may reach `record`: a JWT the sessions it created, any
-/// other unbound token every session (as it does over HTTP).
+/// Whether a caller may reach `record`: the sessions it created
+/// ([`Token::reaches_session`], the rule every surface shares).
 fn reaches(token: &Token, record: &SessionRecord) -> bool {
-    match &token.jti {
-        Some(jti) => record.token_jti.as_deref() == Some(jti.as_str()),
-        None => true,
-    }
+    token.reaches_session(record)
 }
 
 /// The runner's agent catalog as `caller` may see it.
@@ -610,6 +703,14 @@ fn build_agent(
                             record = adopted;
                         }
                     }
+                    if let Some(creator) = caller.as_ref().and_then(Token::creator_token) {
+                        if let Some(adopted) = registry
+                            .adopt_creator(&id, &creator)
+                            .map_err(|err| internal_error(err.message))?
+                        {
+                            record = adopted;
+                        }
+                    }
                     return responder.respond(session_answer(
                         json!({"sessionId": id}),
                         &registry,
@@ -619,6 +720,7 @@ fn build_agent(
                 };
                 let mut spec = new_session_spec(agent, backend, workdir, cwd, id);
                 spec.bag = bag;
+                spec.creator_token = caller.as_ref().and_then(Token::creator_token);
                 // An editor's `session/new` must not wait for an image pull or
                 // a build. The record exists as `creating` right away; the first
                 // prompt waits for it to settle, and the paths arrive as a
@@ -1294,6 +1396,7 @@ fn new_session_spec(
         pull: Default::default(),
         home_seed: None,
         bag: None,
+        creator_token: None,
     }
 }
 

@@ -181,6 +181,17 @@ pub struct SessionRecord {
     pub bag: BTreeMap<String, String>,
     #[serde(default, skip_serializing)]
     pub bag_sealed: Option<String>,
+    /// The opaque token that created this session (its id, as `GET
+    /// /v1/tokens` lists it): a connect link or a runner login. Such a token
+    /// reaches only the sessions it created ([`crate::tokens::Token::reaches_session`]).
+    /// Not a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_token: Option<String>,
+    /// Opaque tokens (their ids) this session was handed to: a connect
+    /// ticket minted on the session's page redeems into a token that reaches
+    /// this session as well as the ones it creates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed_to: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -260,6 +271,13 @@ impl SessionRecord {
         self.bag = bag.map(|bag| bag.values.clone()).unwrap_or_default();
     }
 
+    /// Take the creator a spec names: the creating JWT's bag and the
+    /// creating opaque token's id.
+    pub fn own_as(&mut self, spec: &SessionSpec) {
+        self.set_bag(spec.bag.as_ref());
+        self.creator_token = spec.creator_token.clone();
+    }
+
     /// The bag a re-created session (resume, replay) carries.
     pub fn session_bag(&self) -> Option<SessionBag> {
         self.token_jti.as_ref().map(|jti| SessionBag {
@@ -334,6 +352,8 @@ pub struct SessionSpec {
     pub home_seed: Option<HomeSeed>,
     /// The creating JWT token's secret bag, resolved at create.
     pub bag: Option<SessionBag>,
+    /// The creating opaque token's id ([`crate::tokens::Token::creator_token`]).
+    pub creator_token: Option<String>,
 }
 
 /// A JWT token's secret bag as a session holds it.

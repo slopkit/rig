@@ -167,7 +167,14 @@ async fn mint(
 }
 
 /// `DELETE /v1/tokens/{id}`: revoke a JWT with its descendants, or (the
-/// administrator only) an opaque durable token by id prefix.
+/// administrator only) an opaque durable token by id prefix. Any token also
+/// revokes itself by its own id, the first 16 hex characters (or more) of the
+/// SHA-256 of its secret: what `rig runner rm` computes for a runner login,
+/// opaque or JWT, without asking the runner for its `jti`.
+///
+/// The sessions the revoked tokens created are retired
+/// ([`retire_sessions`]); the answer names them:
+/// `{ "revoked": [ids], "sessions": [ids] }`.
 async fn revoke(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -177,24 +184,69 @@ async fn revoke(
         Some(caller) => caller,
         None => return crate::reject::unauthorized(),
     };
-    if let Some(bags) = state.tokens.jwt().filter(|bags| bags.contains(&id)) {
-        return match bags.revoke(&token, &id) {
-            Ok(revoked) => Json(json!({ "revoked": revoked })).into_response(),
+    let own_hash = crate::presented_credential(&headers)
+        .map(|presented| rig_runtime_core::tokens::durable_id(&presented))
+        .filter(|hash| id.len() >= 16 && hash.starts_with(&id.to_ascii_lowercase()));
+    let jwt_target = match state.tokens.jwt() {
+        Some(bags) if bags.contains(&id) => Some(id.clone()),
+        _ if own_hash.is_some() => token.jti.clone(),
+        _ => None,
+    };
+    if let (Some(bags), Some(jti)) = (state.tokens.jwt(), jwt_target) {
+        return match bags.revoke(&token, &jti) {
+            Ok(revoked) => {
+                let sessions = retire_sessions(&state, &revoked, None).await;
+                Json(json!({ "revoked": revoked, "sessions": sessions })).into_response()
+            }
             Err(err) => error(err),
         };
     }
-    if kind != "admin" {
-        return error(TokenError::NotFound(format!("no token {id}")));
-    }
-    match state.tokens.revoke_durable(&id) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
+    let prefix = match (&own_hash, kind) {
+        (Some(hash), _) => hash.clone(),
+        (None, "admin") => id.clone(),
+        (None, _) => return error(TokenError::NotFound(format!("no token {id}"))),
+    };
+    match state.tokens.revoke_durable(&prefix) {
+        Ok(Some(revoked)) => {
+            let sessions = retire_sessions(&state, &[], Some(&revoked)).await;
+            Json(json!({ "revoked": [revoked], "sessions": sessions })).into_response()
+        }
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             format!("no single token matches '{id}'\n"),
         )
             .into_response(),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}\n")).into_response(),
     }
+}
+
+/// Retire the sessions revoked credentials created (JWTs `jtis`, or the
+/// opaque token `opaque_id`): drop their copy of the bag, stop them and
+/// archive them ([`rig_runtime_core::sessions::SessionRegistry::retire`]),
+/// and revoke the session tokens minted for them. A revoked credential's
+/// work is over; the files stay for an administrator. Returns their ids.
+pub(crate) async fn retire_sessions(
+    state: &AppState,
+    jtis: &[String],
+    opaque_id: Option<&str>,
+) -> Vec<String> {
+    let ids = match state.registry.sessions_created_by(jtis, opaque_id) {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::warn!(
+                "cannot list the sessions of a revoked token: {}",
+                err.message
+            );
+            return Vec::new();
+        }
+    };
+    for id in &ids {
+        if let Err(err) = state.registry.retire(id).await {
+            tracing::warn!("session {id}: cannot retire it: {}", err.message);
+        }
+        state.tokens.revoke_session(id);
+    }
+    ids
 }
 
 #[derive(Deserialize)]

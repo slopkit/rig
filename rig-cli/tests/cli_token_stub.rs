@@ -50,8 +50,21 @@ async fn show(AxumPath(id): AxumPath<String>) -> Response {
     }
 }
 
-async fn revoke() -> Response {
-    Json(json!({ "revoked": ["j1", "j2"] })).into_response()
+async fn revoke(
+    State(seen): State<Seen>,
+    AxumPath(id): AxumPath<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    seen.0
+        .lock()
+        .unwrap()
+        .push(json!({ "revoke": id, "bearer": bearer }));
+    Json(json!({ "revoked": ["j1", "j2"], "sessions": ["s1"] })).into_response()
 }
 
 async fn set_secret(
@@ -214,4 +227,42 @@ fn token_commands_round_trip_against_a_stub_runtime() {
             .success(),
     );
     assert!(revoked.contains("revoked j1, j2"), "{revoked}");
+    assert!(
+        revoked.contains("stopped and archived 1 session it created: s1"),
+        "{revoked}"
+    );
+}
+
+/// `rig runner rm` revokes the runner login it held, a JWT included: it
+/// cannot read the JWT's `jti`, so it names the token by the hash prefix the
+/// runtime also accepts for a token revoking itself.
+#[test]
+fn runner_rm_revokes_a_jwt_login_by_its_own_id() {
+    use sha2::{Digest, Sha256};
+    let seen = Seen::default();
+    let (url, _runtime) = start_stub(seen.clone());
+    let dir = common::temp_dir("stub-runner-rm");
+    let login = "rigjwt1.abcd.LOGIN";
+    std::fs::create_dir_all(dir.join("config")).unwrap();
+    std::fs::write(
+        dir.join("config/runners.toml"),
+        format!("[runners.box]\nurl = \"{url}\"\ntoken = \"{login}\"\n"),
+    )
+    .unwrap();
+    let removed = common::rig_in(&dir)
+        .args(["runner", "rm", "box"])
+        .assert()
+        .success();
+    let stderr = common::stderr_of(&removed);
+    assert!(
+        stderr.contains("removed runner box and revoked its token"),
+        "{stderr}"
+    );
+    let id: String = Sha256::digest(login.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let recorded = seen.0.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(recorded["revoke"], json!(id));
+    assert_eq!(recorded["bearer"], json!(format!("Bearer {login}")));
 }

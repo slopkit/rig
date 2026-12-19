@@ -214,19 +214,12 @@ pub async fn shell_ws(
 /// Whether `token` may run commands in `session`: a shell, an exec, or (over
 /// SSH) a forward to the loopback those commands reach.
 ///
-/// The administrative token may. Any other needs `acp` and must admit the
-/// session: prompting an agent already runs arbitrary commands, so a shell is
-/// the same authority. A JWT bound to no session reaches only the sessions it
-/// created, as on the ACP transport.
+/// The administrative token may. Any other needs `acp` and must reach the
+/// session ([`Token::reaches_session`]: its own session, or one it created):
+/// prompting an agent already runs arbitrary commands, so a shell is the same
+/// authority.
 pub(crate) fn may_enter(token: &Token, session: &SessionRecord) -> bool {
-    if token.is_administrative() {
-        return true;
-    }
-    let owner = match (&token.session_id, &token.jti) {
-        (None, Some(jti)) => session.token_jti.as_deref() == Some(jti.as_str()),
-        _ => true,
-    };
-    owner && token.admits(&session.id) && token.allows(scope::ACP)
+    token.is_administrative() || (token.reaches_session(session) && token.allows(scope::ACP))
 }
 
 #[cfg(test)]

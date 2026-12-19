@@ -104,6 +104,9 @@ pub(super) fn site_navbar(current: Option<html::NavItem>, extra: &str) -> String
 pub(super) fn settings_panel(token_state: &str) -> String {
     let status = match token_state {
         "valid" => "Token saved.",
+        "creator" => {
+            "Token saved. It starts sessions; stopping and prompting take the administrative token."
+        }
         "invalid" => "Token is invalid.",
         _ => "Enter an API token to start and stop agents.",
     };

@@ -35,8 +35,14 @@ All notable changes to this project are documented here. The format follows [Kee
 - Added `GET /v1/transcripts/{id}`: a session's stored transcript with each update's time (`sessionId`, `name`, `agent`, `status`, `createdAt`, `deletedAt`, `updates: [{at, update}]`), for a live session or one deleted within the retention window, and `404` after it. It answers to the runtime token or a `RIG_TRANSCRIPT_TOKENS` secret (at least 32 characters, as a bearer only); such a secret opens no other route.
 - Added `RIG_TRANSCRIPT_RETENTION_MS` (default `0`): how long `DELETE /v1/sessions/{id}` keeps a session's transcript readable at that route. The session itself is gone from every listing and lookup at once and its name is free again; a GC pass purges the transcript when the window ends. Kept transcripts hold the session's code and discussion for the whole window; see "Transcript retention" in the README.
 
+- Added JWT runtime tokens with secret bags: `rig token mint|list|show|revoke` and `rig token secrets set|unset` (`/v1/tokens`). A token may be limited to some agents, mint narrower children (`tokens:mint`) and own a bag of secrets that only it opens; sessions it creates get the bag in their environment, below create-time `env`. It works on every surface: `POST /v1/sessions`, ACP over WebSocket and over HTTP POST, the web UI's start form (a token with `web` and `session:create` pasted in Settings) and the built-in SSH server, where a key bound to the token brings the bag too.
+- Added `sessions` to the answer of `DELETE /v1/tokens/{id}`, and `rig token revoke` names them.
+
 ### Changed
 
+- Changed a token bound to no session that is not the administrator's (an editor connect link's, a non-administrative runner login) to list, read, resume and enter only the sessions it created, on HTTP, WebSockets, SSH and ACP alike. A session page's "Connect an editor" hands that session to the token its link redeems into, so the pinned `rig acp --session` it shows still works. Sessions created before this change are reached by the administrative token only.
+- Changed revoking a token to stop and archive the sessions it and the tokens it minted created, dropping their copy of the token's secrets; unbound ACP sessions it opened are deleted.
+- Changed `DELETE /v1/tokens/{id}` for an opaque token to answer `200` with `{ "revoked", "sessions" }` instead of `204`.
 - Changed long-lived runtime tokens (runner logins, editor connect links) to survive a runtime restart; they were held in memory and lost on every redeploy.
 - Changed the runtime to keep a session's create-time environment encrypted to its runner key at rest instead of in plain text.
 - Changed the saved runtimes file to `~/.config/rig/runners.toml`, written with mode 0600. `runtimes.json` is no longer read: add a saved runtime again with `rig runner add <name> <url> --token <token>`.
@@ -64,6 +70,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Removed `rig runtime login`, `rig runtime switch` and `rig runtime list`; use `rig runner add`, `rig runner default` and `rig runner ls`.
 
 ### Fixed
+
+- Fixed `rig runner rm` leaving a runner login that is a JWT (or a non-administrative token) unrevoked: a token now revokes itself by the hash prefix rig computes.
 
 - Fixed session services not reaching each other: when the runtime rebinds a service to a free port, every service's env that names that service's declared address (`MEM_MCP_URL=http://127.0.0.1:7341/mcp`) gets the bound one. Two services declaring one address are refused.
 - Fixed the exec channel (`/v1/sessions/{id}/exec/ws`) never closing a command's stdin, so a remote command that reads its input to the end (Autobahn's agent upload) waited forever; the client now sends `{"eof":true}`. The server also no longer spins once the command's output has closed.

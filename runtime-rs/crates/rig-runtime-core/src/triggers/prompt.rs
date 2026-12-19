@@ -283,6 +283,7 @@ async fn create_trigger_session(
         pull: Default::default(),
         home_seed: None,
         bag: None,
+        creator_token: None,
     };
     match registry.create(&mut spec).await {
         Ok(session) if session.status == SessionStatus::Failed => {

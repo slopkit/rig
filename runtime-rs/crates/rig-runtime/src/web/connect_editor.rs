@@ -32,7 +32,11 @@ __AGENT_CARD__      <script>
           button.addEventListener("click", async () => {
             button.disabled = true;
             try {
-              const response = await fetch("/v1/connect-tickets", { method: "POST", credentials: "same-origin" });
+              // On a session page the ticket also hands that session to the
+              // token, so the pinned command below reaches it.
+              const response = await fetch("/v1/connect-tickets", session
+                ? { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ session }) }
+                : { method: "POST", credentials: "same-origin" });
               if (!response.ok) throw new Error("the runtime refused to mint a ticket");
               const { ticket } = await response.json();
               const runtime = location.origin;
@@ -95,5 +99,6 @@ mod tests {
         assert!(block.contains("rig acp --runtime "));
         assert!(block.contains("--session "));
         assert!(block.contains("/agents/deepwriter\">Agent card</a>"));
+        assert!(block.contains("JSON.stringify({ session })"));
     }
 }

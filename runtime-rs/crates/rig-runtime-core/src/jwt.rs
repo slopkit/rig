@@ -144,7 +144,13 @@ impl RunnerKeys {
         ))
     }
 
-    fn unseal(&self, sealed: &[u8]) -> Option<Vec<u8>> {
+    /// Seal `plain` to this runner's key, as a token's claims are sealed.
+    pub fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, RigError> {
+        self.identity.seal(plain)
+    }
+
+    /// Open what [`Self::seal`] sealed.
+    pub fn unseal(&self, sealed: &[u8]) -> Option<Vec<u8>> {
         let decryptor = age::Decryptor::new_buffered(sealed).ok()?;
         let mut reader = decryptor
             .decrypt(std::iter::once(

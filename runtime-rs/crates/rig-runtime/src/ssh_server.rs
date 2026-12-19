@@ -584,6 +584,19 @@ impl Job {
         match addressed(&self.state, &self.user).map_err(Refusal::failed)? {
             Some(session) => {
                 self.authorize(&session)?;
+                // A key bound to the JWT that created the session carries its
+                // bag key: reseal, as the JWT's own request would.
+                if let Err(err) =
+                    self.state
+                        .registry
+                        .reseal_from(&self.state.tokens, &self.token, &session.id)
+                {
+                    tracing::warn!(
+                        "session {}: cannot reseal its token bag: {}",
+                        session.id,
+                        err.message
+                    );
+                }
                 self.ready(session, write).await
             }
             None => {
@@ -594,15 +607,14 @@ impl Job {
     }
 
     /// A shell and a command take the same authority, on the WebSockets too:
-    /// [`ws::may_enter`]. A session the token may not reach at all (a JWT's
-    /// stranger) reads as unknown, as on the ACP transport.
+    /// [`ws::may_enter`]. A session the token may not reach at all (one it
+    /// did not create, `Token::reaches_session`) reads as unknown, as on the
+    /// ACP transport.
     fn authorize(&self, session: &SessionRecord) -> Result<(), Refusal> {
         if ws::may_enter(&self.token, session) {
             return Ok(());
         }
-        let stranger = self.token.session_id.is_none()
-            && self.token.jti.is_some()
-            && session.token_jti != self.token.jti;
+        let stranger = self.token.session_id.is_none() && !self.token.reaches_session(session);
         if stranger {
             return Err(Refusal::usage(Some(&self.user)));
         }
@@ -653,6 +665,7 @@ impl Job {
             pull: Default::default(),
             home_seed: None,
             bag,
+            creator_token: self.token.creator_token(),
         };
         match self.state.registry.begin_create(&mut spec) {
             Ok(record) => {
@@ -1082,6 +1095,7 @@ mod tests {
             pull: Default::default(),
             home_seed: None,
             bag: None,
+            creator_token: None,
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let home = dir.join(format!("{name}-home"));
@@ -1156,6 +1170,36 @@ mod tests {
 
         fn admin_key(&self) -> russh::keys::PrivateKey {
             self.key("admin", "global-token")
+        }
+
+        /// A key for a durable token of `scopes`, bound to no session, that
+        /// created the sessions `created` (`Token::reaches_session`).
+        fn creator_key(
+            &self,
+            label: &str,
+            scopes: &[&str],
+            created: &[&str],
+        ) -> russh::keys::PrivateKey {
+            let minted = self
+                .state
+                .tokens
+                .mint_durable(
+                    TokenSpec {
+                        session_id: None,
+                        scopes: scopes.iter().map(|s| s.to_string()).collect(),
+                        ttl_ms: 0,
+                        one_time: false,
+                    },
+                    label,
+                )
+                .unwrap();
+            let store = rig_runtime_core::store::SessionStore::open(self.dir.path()).unwrap();
+            for id in created {
+                let mut record = store.get(id).unwrap().unwrap();
+                record.creator_token = minted.record.opaque_id.clone();
+                store.upsert(&record).unwrap();
+            }
+            self.key(label, &minted.token)
         }
 
         /// A key for a durable token of `scopes`, bound to `session` if any.
@@ -1667,15 +1711,22 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port() as u32;
         tokio::spawn(async move { while listener.accept().await.is_ok() {} });
-        seed(
+        let id = seed(
             &runner.state,
             runner.dir.path(),
             "box",
             "/nix/store/none",
             SessionStatus::Idle,
         );
-        let acp = runner.scoped_key("acp", &[scope::ACP], None);
+        let acp = runner.creator_key("acp", &[scope::ACP], &[&id]);
         let context = runner.scoped_key("context", &[scope::CONTEXT], None);
+        // `acp` on a session another token created forwards nothing.
+        let stranger = runner.scoped_key("stranger", &[scope::ACP], None);
+        let handle = runner.connect("box", &stranger).await;
+        assert!(handle
+            .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
+            .await
+            .is_err());
 
         let handle = runner.connect("box", &acp).await;
         assert!(handle
@@ -1818,12 +1869,23 @@ mod tests {
             SessionStatus::Idle,
         );
 
-        // No `acp`: no command.
-        let context = runner.scoped_key("context", &[scope::CONTEXT], None);
+        // No `acp`: no command, even in a session the token created.
+        let context = runner.creator_key("context", &[scope::CONTEXT], &[&id]);
         let handle = runner.connect("box", &context).await;
         let outcome = exec(&handle, "true", b"").await;
         assert_eq!(outcome.code, Some(1), "{outcome:?}");
         assert!(outcome.stderr.contains("permission denied"), "{outcome:?}");
+
+        // `acp` bound to no session reaches only what it created: a session
+        // another token created reads as unknown (a connect link's token).
+        let connect = runner.creator_key("connect", &[scope::ACP], &[&id]);
+        let handle = runner.connect("other", &connect).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert_eq!(outcome.code, Some(2), "{outcome:?}");
+        assert!(
+            outcome.stderr.contains("no session or agent named 'other'"),
+            "{outcome:?}"
+        );
 
         // `acp` bound to another session: no command here.
         let bound = runner.scoped_key("bound", &[scope::ACP], Some(&other));
@@ -2016,6 +2078,68 @@ mod tests {
             "{outcome:?}"
         );
         assert!(runner.state.registry.resolve("echo").unwrap().is_none());
+    }
+
+    /// A session a JWT's SSH key starts gets the JWT's bag at once: binding
+    /// the key kept the bag key, sealed to the runner. A later value reaches
+    /// the session when the key comes back.
+    #[tokio::test]
+    async fn a_jwt_key_brings_the_bag_into_what_it_starts() {
+        let runner = runner().await;
+        let bags = runner.state.tokens.jwt().expect("the runtime issues JWTs");
+        let request: rig_runtime_core::token_bags::MintRequest =
+            serde_json::from_value(serde_json::json!({
+                "label": "laptop",
+                "scopes": [scope::ACP, scope::SESSION_CREATE],
+            }))
+            .unwrap();
+        let minted = bags.mint(&Token::administrative(), request).unwrap();
+        bags.set_secret(
+            &Token::administrative(),
+            &minted.jti,
+            "GITLAB_TOKEN",
+            "glpat-ssh",
+        )
+        .unwrap();
+        let key = runner.key("laptop", &minted.token);
+
+        let handle = runner.connect("echo", &key).await;
+        exec(&handle, "true", b"").await;
+        let started = runner.state.registry.resolve("echo").unwrap().unwrap();
+        assert_eq!(started.token_jti.as_deref(), Some(minted.jti.as_str()));
+        assert_eq!(started.secret_env()["GITLAB_TOKEN"], "glpat-ssh");
+
+        bags.set_secret(
+            &Token::administrative(),
+            &minted.jti,
+            "GITLAB_TOKEN",
+            "glpat-rotated",
+        )
+        .unwrap();
+        let handle = runner.connect("echo", &key).await;
+        exec(&handle, "true", b"").await;
+        let again = runner.state.registry.resolve("echo").unwrap().unwrap();
+        assert_eq!(again.secret_env()["GITLAB_TOKEN"], "glpat-rotated");
+    }
+
+    /// An opaque key (a connect link's token) records itself on what it
+    /// starts, so it reaches that session and no other.
+    #[tokio::test]
+    async fn an_opaque_key_reaches_what_it_starts() {
+        let runner = runner().await;
+        let key = runner.creator_key("connect", &[scope::ACP, scope::SESSION_CREATE], &[]);
+        let handle = runner.connect("echo", &key).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert!(
+            outcome.stderr.contains("starting echo-agent as echo"),
+            "{outcome:?}"
+        );
+        let started = runner.state.registry.resolve("echo").unwrap().unwrap();
+        assert!(started.creator_token.is_some());
+        assert!(started.token_jti.is_none());
+        let handle = runner.connect("echo", &key).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert!(!outcome.stderr.contains("no session"), "{outcome:?}");
     }
 
     #[test]
