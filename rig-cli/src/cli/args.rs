@@ -672,7 +672,8 @@ pub enum TokenCmd {
         #[arg(long)]
         runtime: Option<String>,
     },
-    /// Revoke a token and every token it minted.
+    /// Revoke a token and every token it minted. The sessions they created
+    /// are stopped and archived.
     Revoke {
         id: String,
         #[arg(long)]

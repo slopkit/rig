@@ -129,10 +129,28 @@ fn run(cmd: &TokenCmd, client: &RuntimeClient, out: &Output) -> Result<(), RigEr
                         .collect()
                 })
                 .unwrap_or_else(|| vec![id.clone()]);
+            // Sessions the revoked tokens created are stopped and archived.
+            let sessions: Vec<String> = answer
+                .as_ref()
+                .and_then(|a| a["sessions"].as_array())
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
             if out.json {
-                out.print_json(&json!({ "revoked": revoked }));
+                out.print_json(&json!({ "revoked": revoked, "sessions": sessions }));
             } else {
                 out.human(&format!("revoked {}", revoked.join(", ")));
+                if !sessions.is_empty() {
+                    out.human(&format!(
+                        "stopped and archived {} session{} it created: {}",
+                        sessions.len(),
+                        if sessions.len() == 1 { "" } else { "s" },
+                        sessions.join(", ")
+                    ));
+                }
             }
         }
         TokenCmd::Secrets { cmd } => match cmd {
