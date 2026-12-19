@@ -162,9 +162,24 @@ async fn mint(
             };
             body["token"] = json!(minted.token);
             if let Some(old) = &minted.replaced {
+                // The replaced token's sessions move first, so retiring its
+                // descendants' below never reaches them.
+                let moved = hand_over(&state, old, &minted.jti).await;
+                let descendants: Vec<String> = minted
+                    .revoked
+                    .iter()
+                    .filter(|jti| *jti != old)
+                    .cloned()
+                    .collect();
+                let retired = if descendants.is_empty() {
+                    Vec::new()
+                } else {
+                    retire_sessions(&state, &descendants, None).await
+                };
                 body["replaced"] = json!({
                     "id": old,
-                    "sessions": hand_over(&state, old, &minted.jti).await,
+                    "sessions": moved,
+                    "retired": retired,
                 });
             }
             (StatusCode::CREATED, Json(body)).into_response()

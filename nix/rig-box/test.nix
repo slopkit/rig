@@ -17,9 +17,10 @@
 #   secret) drives a second `rig acp --runtime http://127.0.0.1:7443` client:
 #   codex is refused, echo binds, and the session has the bag value in its
 #   environment;
-# - revoking T3's token and rerunning rig-box-t3-token mints a replacement
-#   that owns the thread's session: T3 restarts with it, the thread's next
-#   turn runs in the same session, and `rig shell .` still reaches it.
+# - revoking T3's token archives the thread's session; rerunning
+#   rig-box-t3-token mints a replacement that owns it: T3 restarts with it,
+#   the thread's next turn resumes and runs in the same session, and
+#   `rig shell .` still reaches it.
 #
 # The VM has no network. The runtime builds agents from a workspace checkout
 # (services.rig-box.runtime.workspace): a copy of this repo cut down to the
@@ -373,10 +374,15 @@ pkgs.testers.runNixOSTest {
         assert record["agent"] == "echo", record
 
     with subtest("a revoked T3 token is re-minted and keeps T3's threads"):
-        as_alice(f"rig token revoke {t3_token_id}")
+        # Revoking retires what the token created: the thread's session is
+        # stopped and archived, its files stay.
+        out = as_alice(f"rig token revoke {t3_token_id}")
+        print(out)
         box.fail(
             f"curl -sf -H 'Authorization: Bearer {t3_token}' http://127.0.0.1:7443/v1/tokens"
         )
+        record = admin_get(f"/v1/sessions/{thread_session['id']}")
+        assert record["status"] == "archived", record["status"]
         box.succeed("systemctl restart rig-box-t3-token.service")
         wait_t3()
         journal = box.succeed("journalctl -u rig-box-t3-token.service -o cat")
@@ -392,9 +398,12 @@ pkgs.testers.runNixOSTest {
         minted = t3_tokens()
         assert len(minted) == 1 and minted[0]["id"] != t3_token_id, minted
         new_id = minted[0]["id"]
+        # The replacement owns the archived session; it does not wake it.
         record = admin_get(f"/v1/sessions/{thread_session['id']}")
         assert record.get("tokenJti") == new_id, record
-        # The thread's next turn loads its session under the new token.
+        assert record["status"] == "archived", record["status"]
+        # The thread's next turn loads (and so resumes) its session under the
+        # new token.
         out = box.wait_until_succeeds(
             f"su - alice -c 't3 thread send {thread_id} again --wait --json'",
             timeout=300,
@@ -404,6 +413,7 @@ pkgs.testers.runNixOSTest {
         assert turn["status"] == "completed" and turn["reply"], turn
         bound = [s for s in sessions() if s.get("agent") == "echo" and s.get("tokenJti") == new_id]
         assert [s["id"] for s in bound] == [thread_session["id"]], bound
+        assert bound[0]["status"] != "archived", bound
         out = as_alice(
             f"cd {shlex.quote(worktree)} && RIG_RUNTIME_TOKEN={new_token}"
             " rig shell . --script 'echo id=$RIG_SESSION_ID'"
