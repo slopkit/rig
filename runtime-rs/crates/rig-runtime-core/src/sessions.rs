@@ -288,6 +288,7 @@ impl SessionRegistry {
         record.work = spec.work.clone();
         record.workdir = spec.workdir.clone();
         record.env = spec.env.clone();
+        record.set_bag(spec.bag.as_ref());
         record.workspace = spec.workspace.clone();
         self.db.upsert(&record)?;
         crate::analytics::begin_session(&record);
@@ -418,6 +419,7 @@ impl SessionRegistry {
             workspace: record.workspace.clone(),
             pull: None,
             home_seed: None,
+            bag: record.session_bag(),
         };
         let this = self.clone();
         tokio::spawn(async move {
@@ -601,6 +603,11 @@ impl SessionRegistry {
                 // while the create ran.
                 if let Ok(Some(stored)) = self.db.get(&record.id) {
                     record.acp = stored.acp;
+                    // A request carrying the token may have resealed the bag
+                    // while the create ran.
+                    if stored.token_jti.is_some() && stored.token_jti == record.token_jti {
+                        record.bag = stored.bag;
+                    }
                 }
                 // Write under the runtime lock, which a tombstoning DELETE
                 // holds from its stop to its tombstone: the write lands either
@@ -1095,6 +1102,9 @@ impl SessionRegistry {
             }
             acp
         });
+        // The sealed bag is the creating token's, not the old home's: the
+        // fresh start gets it back, and the token keeps owning the session.
+        record.set_bag(spec.bag.as_ref());
         self.db.upsert(&record)?;
         runtime_log(format!(
             "session {} was recycled; starting it over in a fresh home",
@@ -1809,6 +1819,7 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         workspace: record.workspace.clone(),
         pull: Default::default(),
         home_seed: None,
+        bag: record.session_bag(),
     })
 }
 
@@ -2134,6 +2145,7 @@ mod tests {
             workspace: None,
             pull: Default::default(),
             home_seed: None,
+            bag: None,
         }
     }
 
@@ -2272,6 +2284,7 @@ mod tests {
                 spec.backend.clone(),
                 now_rfc3339_millis(),
             );
+            record.set_bag(spec.bag.as_ref());
             self.0.mark_started(&mut record, SessionStatus::Idle);
             Ok(record)
         }
@@ -2416,6 +2429,59 @@ mod tests {
         assert!(acp.selectable);
         assert_eq!(acp.inner_model.as_deref(), Some("small"));
         assert_eq!(acp.guest_workdir.as_deref(), Some("/home/dev/project"));
+    }
+
+    /// The token that opened an unbound session brings its bag; the bind's
+    /// create carries it into the session, where the start puts the values in
+    /// env and writes the declared file secrets.
+    #[tokio::test]
+    async fn a_bind_carries_the_creating_tokens_bag_into_the_session() {
+        let (_dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let record = unbound(&registry);
+        let bag = crate::session::SessionBag {
+            jti: "j1".into(),
+            values: [
+                ("GITLAB_TOKEN".to_string(), "glpat-bag".to_string()),
+                ("CODEX_AUTH".to_string(), "{\"t\":1}".to_string()),
+            ]
+            .into(),
+        };
+        let adopted = registry.adopt_bag(&record.id, &bag).unwrap().unwrap();
+        assert_eq!(adopted.token_jti.as_deref(), Some("j1"));
+        let other = crate::session::SessionBag {
+            jti: "j2".into(),
+            values: Default::default(),
+        };
+        let kept = registry.adopt_bag(&record.id, &other).unwrap().unwrap();
+        assert_eq!(
+            kept.token_jti.as_deref(),
+            Some("j1"),
+            "another token cannot take it"
+        );
+
+        fake.start.release.notify_one();
+        registry
+            .bind_agent(&record.id, "echo", None)
+            .await
+            .expect("bind");
+        let settled = registry.when_settled(&record.id, 5_000).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+        assert_eq!(settled.token_jti.as_deref(), Some("j1"));
+
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join(crate::session_secrets::SECRET_FILES_JSON),
+            r#"{ "CODEX_AUTH": { "file": ".codex/auth.json" } }"#,
+        )
+        .unwrap();
+        let env = crate::session_secrets::session_secret_env(&settled, home.path());
+        assert!(env.contains(&("GITLAB_TOKEN".to_string(), "glpat-bag".to_string())));
+        assert!(env.iter().all(|(name, _)| name != "CODEX_AUTH"));
+        crate::session_secrets::write_secret_files(&settled, home.path());
+        assert_eq!(
+            std::fs::read_to_string(home.path().join(".codex/auth.json")).unwrap(),
+            "{\"t\":1}"
+        );
     }
 
     #[tokio::test]
@@ -3198,6 +3264,10 @@ mod tests {
             context: None,
         });
         old.recycled_at = Some("2026-10-05T00:00:00.000Z".into());
+        old.set_bag(Some(&crate::session::SessionBag {
+            jti: "j1".into(),
+            values: [("GITLAB_TOKEN".to_string(), "glpat-bag".to_string())].into(),
+        }));
         registry.db.upsert(&old).unwrap();
         let session_dir = dir.path().join("sessions").join(&old.id);
         std::fs::create_dir_all(session_dir.join("state")).unwrap();
@@ -3212,16 +3282,27 @@ mod tests {
         assert_eq!(spec.agent, old.agent);
         assert_eq!(spec.workdir, old.workdir);
         assert!(spec.work.is_none(), "initial work is not replayed");
+        assert_eq!(
+            record.token_jti.as_deref(),
+            Some("j1"),
+            "the token still owns it"
+        );
+        assert_eq!(
+            spec.bag
+                .as_ref()
+                .map(|bag| bag.values["GITLAB_TOKEN"].as_str()),
+            Some("glpat-bag"),
+            "the fresh start gets the sealed bag back"
+        );
         assert!(session_dir.join("state/context.json").exists());
         assert!(!session_dir.join("nix").exists());
 
         fake.start.release.notify_one();
         let settled = registry.run_create(spec).await;
         assert_eq!(settled.status, SessionStatus::Idle);
-        assert_eq!(
-            registry.resolve("review-mr-42").unwrap().unwrap().id,
-            old.id
-        );
+        let stored = registry.resolve("review-mr-42").unwrap().unwrap();
+        assert_eq!(stored.id, old.id);
+        assert_eq!(stored.secret_env()["GITLAB_TOKEN"], "glpat-bag");
 
         assert!(
             registry.renew_recycled(&old.id).await.is_err(),

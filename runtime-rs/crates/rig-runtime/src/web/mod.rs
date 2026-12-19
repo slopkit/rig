@@ -412,6 +412,7 @@ async fn create_from_form(
         workspace: None,
         pull: Default::default(),
         home_seed: None,
+        bag: None,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,

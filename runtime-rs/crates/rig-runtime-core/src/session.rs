@@ -169,6 +169,18 @@ pub struct SessionRecord {
     /// The store opens it into `env` on read; it is never serialized.
     #[serde(default, skip_serializing)]
     pub env_sealed: Option<String>,
+    /// The JWT token whose secret bag this session holds (see
+    /// [`crate::token_bags`]). Not a secret: the id names the token, it does
+    /// not open anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_jti: Option<String>,
+    /// That token's bag as last resolved. Like `env`, never serialized; the
+    /// store keeps it sealed to the runner key (`bagSealed`) so the session
+    /// resumes without its caller.
+    #[serde(skip_serializing)]
+    pub bag: BTreeMap<String, String>,
+    #[serde(default, skip_serializing)]
+    pub bag_sealed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,6 +244,28 @@ impl SessionRecord {
             created_at,
             ..Default::default()
         }
+    }
+
+    /// Caller-supplied secrets in precedence order: the token bag, then the
+    /// create-time `env` on top. Runner-level (layer) secrets sit below both;
+    /// context env and fixed values above, where each surface builds its env.
+    pub fn secret_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.bag.clone();
+        env.extend(self.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        env
+    }
+
+    pub fn set_bag(&mut self, bag: Option<&SessionBag>) {
+        self.token_jti = bag.map(|bag| bag.jti.clone());
+        self.bag = bag.map(|bag| bag.values.clone()).unwrap_or_default();
+    }
+
+    /// The bag a re-created session (resume, replay) carries.
+    pub fn session_bag(&self) -> Option<SessionBag> {
+        self.token_jti.as_ref().map(|jti| SessionBag {
+            jti: jti.clone(),
+            values: self.bag.clone(),
+        })
     }
 
     /// `name` if set, else the id — the CLI/UI address for this session.
@@ -298,6 +332,24 @@ pub struct SessionSpec {
     /// Files laid over the materialized home before anything starts: how a
     /// session forked from an overlay gets its conversation back.
     pub home_seed: Option<HomeSeed>,
+    /// The creating JWT token's secret bag, resolved at create.
+    pub bag: Option<SessionBag>,
+}
+
+/// A JWT token's secret bag as a session holds it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SessionBag {
+    pub jti: String,
+    pub values: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SessionBag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionBag")
+            .field("jti", &self.jti)
+            .field("names", &self.values.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// A home overlay to apply at create.

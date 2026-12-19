@@ -622,6 +622,36 @@ impl RuntimeClient {
         }
     }
 
+    /// One `/v1/tokens…` call: the JSON it answered (`None` for a 204), or the
+    /// runtime's `error` text.
+    pub async fn tokens_call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>, RigError> {
+        let mut request = self.authed(method, path);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(connect_error)?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let message = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| text.trim().to_string());
+            return Err(RigError::new(format!("{status}: {message}")));
+        }
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| RigError::new(format!("invalid token response: {e}")))
+    }
+
     /// `DELETE /v1/tokens/{id}`.
     pub async fn revoke_token(&self, id: &str) -> Result<bool, RigError> {
         let response = self

@@ -108,7 +108,7 @@ Promoted 2026-12-19. ADRs: [T3 Code box](../adr/2026-12-19-t3-code-box-adr.md), 
 - [ ] **M4a** NixOS module `services.rig-box` — [spec](./specs/2026-12-19-rig-box-design.md)
 - [ ] **M4b** `rig box setup` for other Linux — same spec
 - [ ] **M4c** built-in SSH server: session-addressed `exec`, `shell`, `direct-tcpip` — same spec
-- [ ] **M6** JWT tokens, secret bags, file secrets, child tokens — [spec](./specs/2026-12-19-token-secret-bags-design.md)
+- [ ] **M6** JWT tokens, secret bags, file secrets, child tokens — [spec](./specs/2026-12-19-token-secret-bags-design.md). Partial: format, bags, children, session injection and reseal, file secrets and the CLI landed; ACP `session/new` and the bind apply `agents` and bags; left: the web create form (admin-only today), Agency moving to child tokens.
 - [ ] Later: session isolation (network namespaces with loopback forwarding for previews, Landlock), T3 inside a rig session, confidential VMs with attestation, T3 upstream wishes (per-provider terminal command, "Add environment → Rig")
 
 ## Protocols & clients

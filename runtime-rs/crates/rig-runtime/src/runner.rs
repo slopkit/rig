@@ -7,7 +7,7 @@
 //! receives the token. Both sit outside the bearer layer: the first is public
 //! by design, the second's secret is the device code.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -215,40 +215,5 @@ pub(crate) async fn add_ssh_key(
             Json(json!({ "error": err.message })),
         )
             .into_response(),
-    }
-}
-
-/// `GET /v1/tokens` (administrative): durable tokens, never their secrets.
-pub(crate) async fn list_tokens(State(state): State<AppState>) -> Response {
-    let tokens: Vec<serde_json::Value> = state
-        .tokens
-        .durable_tokens()
-        .into_iter()
-        .map(|(id, entry)| {
-            json!({
-                "id": id,
-                "label": entry.label,
-                "scopes": entry.scopes,
-                "createdAt": entry.created_at,
-                "expiresAt": entry.expires_at,
-            })
-        })
-        .collect();
-    Json(json!({ "tokens": tokens })).into_response()
-}
-
-/// `DELETE /v1/tokens/{id}` (administrative).
-pub(crate) async fn revoke_token(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
-    match state.tokens.revoke_durable(&id) {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => (
-            StatusCode::NOT_FOUND,
-            format!("no single token matches '{id}'\n"),
-        )
-            .into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}\n")).into_response(),
     }
 }

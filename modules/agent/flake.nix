@@ -334,6 +334,11 @@
                   required = true;
                   secret = true;
                 };
+                secrets.CODEX_AUTH = {
+                  description = "Codex auth.json";
+                  file = ".codex/auth.json";
+                  mode = "0640";
+                };
                 services.opencode.command = [ "opencode" ];
               };
             };
@@ -679,6 +684,10 @@
               jq -e '.protect | index("API_TOKEN")' "$mat/secretGuard.json" >/dev/null
               jq -e '.privileged | index("service:opencode")' "$mat/secretGuard.json" >/dev/null
               jq -e '.services.opencode.privileged == true' "$mat/services.json" >/dev/null
+              # File secrets: declared for the runtime, still in the manifest.
+              jq -e '.CODEX_AUTH == { file: ".codex/auth.json", mode: "0640" }' "$mat/secretFiles.json" >/dev/null
+              jq -e 'has("API_TOKEN") | not' "$mat/secretFiles.json" >/dev/null
+              grep -q CODEX_AUTH "$mat/secrets/protected.secretspec.toml"
               touch "$out"
             '';
           roots-behavior = pkgs.runCommand "rig-roots-behavior" { root = rootAgent; } ''

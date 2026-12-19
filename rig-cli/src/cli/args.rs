@@ -114,6 +114,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: SecretsCmd,
     },
+    /// Runtime tokens (JWT): mint, list, show, revoke, and their secret bags.
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
     /// Show or change configuration.
     Config {
         #[command(subcommand)]
@@ -589,6 +594,105 @@ pub enum CardCmd {
 pub enum SecretsCmd {
     /// Run the secretspec check for an agent.
     Check { agent: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokenCmd {
+    /// Mint a token. With the runner's administrative token it is a root;
+    /// with a token holding tokens:mint it is a child no wider than that one,
+    /// starting with a copy of its secret bag.
+    Mint {
+        /// Who or what holds it (`agency acme reviewer`).
+        #[arg(long)]
+        label: Option<String>,
+        /// A scope to grant (repeat). Default: the minter's, less
+        /// tokens:mint and secrets:write.
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// An agent the token may create sessions of (repeat). Default: the
+        /// minter's list, or every agent.
+        #[arg(long = "agent", value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Lifetime: `90s`, `15m`, `12h`, `30d`. Default: the minter's expiry,
+        /// or none.
+        #[arg(long, value_name = "DURATION", value_parser = parse_ttl)]
+        ttl: Option<i64>,
+        /// Bind the token to one session.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Start with an empty bag instead of a copy of the minter's.
+        #[arg(long)]
+        empty_bag: bool,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// List the tokens you can see, with secret names (never values).
+    List {
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Show one token: scopes, agents, expiry, parent, secret names.
+    Show {
+        id: String,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Revoke a token and every token it minted.
+    Revoke {
+        id: String,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Write or remove values in a token's secret bag.
+    Secrets {
+        #[command(subcommand)]
+        cmd: TokenSecretsCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokenSecretsCmd {
+    /// Set NAME in token ID's bag. The value comes from stdin, or from
+    /// --from-file, never from the command line.
+    Set {
+        id: String,
+        name: String,
+        /// Read the value from this file (a Codex auth.json, say).
+        #[arg(long, value_name = "PATH")]
+        from_file: Option<PathBuf>,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Remove NAME from token ID's bag.
+    Unset {
+        id: String,
+        name: String,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+}
+
+/// `90s`, `15m`, `12h`, `30d` (or bare seconds) in milliseconds.
+pub fn parse_ttl(text: &str) -> Result<i64, String> {
+    let text = text.trim();
+    let (number, unit) = match text.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((at, _)) => text.split_at(at),
+        None => (text, "s"),
+    };
+    let number: i64 = number
+        .parse()
+        .map_err(|_| format!("{text:?} is not a duration like 30d, 12h, 15m or 90s"))?;
+    let unit_ms = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return Err(format!("{text:?}: the unit is one of s, m, h, d")),
+    };
+    match number.checked_mul(unit_ms) {
+        Some(ms) if ms > 0 => Ok(ms),
+        _ => Err(format!("{text:?} is not a positive duration")),
+    }
 }
 
 #[derive(Debug, Subcommand)]

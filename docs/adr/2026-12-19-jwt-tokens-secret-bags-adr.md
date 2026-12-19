@@ -22,9 +22,10 @@ session.
 
 ## Decision
 
-New runtime tokens are nested JWTs: signed by the runner's ed25519 identity
-(EdDSA), then encrypted to the runner's X25519 key (JWE). Clients hold them as
-opaque strings; only the issuing runner can read them. Each token may own a
+New runtime tokens are JWTs: signed by the runner's ed25519 identity
+(EdDSA), then encrypted to the runner (age to its key, the seal create-time
+env already uses; see "Amendment"). Clients hold them as opaque strings; only
+the issuing runner can read them. Each token may own a
 **secret bag** stored on the runner, encrypted to a key pair whose private half
 only the token carries.
 
@@ -94,10 +95,21 @@ T3 Code box ADR, future work.
 5. **Hard cut to JWT.** Rejected: no major release is planned; both formats
    are accepted until a later decision.
 
+## Amendment (2026-12-19, implementation)
+
+The token is a JWS sealed with age, not a JWE: the spec's fallback. `josekit`,
+the one maintained Rust crate with JWE `ECDH-ES` on X25519, builds only with
+OpenSSL, aws-lc, or every one of its RustCrypto backends (47 new crates,
+RSA and the NIST curves among them); the runtime links ring and no C crypto
+library. The seal gives the same property (only the runner opens the claims)
+and the JWS inside is standard (`jwt::compact_jws` rebuilds it). Tokens start
+`rigjwt1.` and stay under a kilobyte. Details in the spec.
+
 ## Consequences
 
 - Agency can stop using the admin token and stop sending PATs per request.
 - A laptop driving a VPS carries its own credentials in a bag instead of the
   VPS's `.env`.
-- The runtime gains a JWE dependency and a second token format to validate.
+- The runtime gains a second token format to validate (and no JOSE library:
+  `ed25519-dalek` and `age` were already in the tree).
 - Bags are lost if a token is lost; the admin rewrites them for a new token.
