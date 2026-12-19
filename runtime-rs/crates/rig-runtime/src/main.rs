@@ -217,10 +217,9 @@ async fn main() {
         .filter(|v| !v.is_empty())
     {
         let app = router(state.clone());
-        let tokens = state.tokens.clone();
-        let registry = state.registry.clone();
+        let ssh_state = state.clone();
         tokio::spawn(async move {
-            if let Err(err) = ssh_server::serve(addr, registry.identity(), tokens, app).await {
+            if let Err(err) = ssh_server::serve(addr, ssh_state, app).await {
                 tracing::warn!("no SSH server: {err}");
             }
         });
@@ -1639,14 +1638,14 @@ pub(crate) fn internal(err: rig_core::core::error::RigError) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
     use rig_runtime_core::sessions::LifecycleDefaults;
     use tower::ServiceExt;
 
-    fn test_state(dir: &std::path::Path) -> AppState {
+    pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         let registry = SessionRegistry::new(
             dir,
             dir,
