@@ -640,14 +640,10 @@ async fn pinned_session(
     pinned: &str,
 ) -> Result<(String, Option<SessionFs>), RigError> {
     match client.find(pinned).await {
-        Ok(Some(record)) => {
-            if record.status == "recycled" {
-                return Err(RigError::new(format!(
-                    "session {pinned} was recycled and cannot be resumed"
-                )));
-            }
-            Ok((record.id, record.fs))
-        }
+        // A recycled session starts over on the runtime's `session/load`, in a
+        // fresh home whose paths arrive as `_rig/session_fs`.
+        Ok(Some(record)) if record.status == "recycled" => Ok((record.id, None)),
+        Ok(Some(record)) => Ok((record.id, record.fs)),
         Ok(None) => Err(RigError::new(format!(
             "no session named '{pinned}' on the runtime; \
              check the name with `rig session list`"
@@ -1236,10 +1232,11 @@ mod tests {
                 .expect_err("an unknown name is an error");
             assert!(err.message.contains("missing"), "{}", err.message);
 
-            let err = pinned_session(&client, "recycled")
+            let (id, fs) = pinned_session(&client, "recycled")
                 .await
-                .expect_err("a recycled session cannot be reopened");
-            assert!(err.message.contains("recycled"), "{}", err.message);
+                .expect("a recycled session starts over on load");
+            assert_eq!(id, "s2");
+            assert!(fs.is_none(), "the old paths are gone");
 
             server.abort();
         });

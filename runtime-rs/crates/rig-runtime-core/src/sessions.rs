@@ -1030,6 +1030,65 @@ impl SessionRegistry {
         Ok(true)
     }
 
+    /// Start a recycled session over under the same id: same agent, backend,
+    /// workdir, guest workdir, name and create-time env, a fresh home.
+    ///
+    /// Reusing the id (rather than creating a new session and aliasing the old
+    /// id to it) keeps every address the client holds working: an editor
+    /// thread, a session-scoped token, and the name all still resolve, and the
+    /// transcript stays one log under one id. What recycle kept in `state/`
+    /// stays where it is; nothing is restored from it. Initial `work` is not
+    /// replayed. Returns the `creating` record and the spec to hand to
+    /// [`Self::run_create`].
+    pub async fn renew_recycled(&self, id: &str) -> Result<(SessionRecord, SessionSpec), RigError> {
+        let lock = self.runtime_lock(id);
+        let _guard = lock.lock().await;
+        let old = self
+            .db
+            .get(id)?
+            .ok_or_else(|| RigError::new(format!("session '{id}' not found")))?;
+        if old.status != SessionStatus::Recycled {
+            return Err(RigError::new(format!(
+                "session '{id}' is {}, not recycled",
+                old.status.as_str()
+            )));
+        }
+        if !self.backends.contains_key(old.backend.as_str()) {
+            return Err(RigError::new(format!("unknown backend '{}'", old.backend)));
+        }
+        let mut spec = spec_from_record(&old)
+            .ok_or_else(|| RigError::new(format!("session '{id}' cannot be recreated")))?;
+        spec.work = None;
+        // Leftovers recycle does not trim (the per-session Nix overlay, the
+        // dev env record) belong to the old start; only `state/` survives.
+        let session_dir = crate::session_fs::SessionFsLayout::new(&self.data_dir, id).session_dir;
+        let protected = protected_workdir(&old);
+        for (name, path) in crate::gc::list_dir(&session_dir) {
+            if name != "state" {
+                remove_contained(&path, protected.as_deref());
+            }
+        }
+        let mut record = SessionRecord::new(
+            old.id.clone(),
+            old.name.clone(),
+            old.agent.clone(),
+            old.backend.clone(),
+            now_rfc3339_millis(),
+        );
+        record.workdir = old.workdir.clone();
+        record.env = old.env.clone();
+        record.workspace = old.workspace.clone();
+        record.avatar_url = old.avatar_url.clone();
+        record.extra = old.extra.clone();
+        self.db.upsert(&record)?;
+        runtime_log(format!(
+            "session {} was recycled; starting it over in a fresh home",
+            record.address()
+        ));
+        crate::analytics::begin_session(&record);
+        Ok((record, spec))
+    }
+
     /// One reaper pass: archive then recycle everything due at `now`.
     pub async fn run_lifecycle_pass(
         &self,
@@ -3110,6 +3169,49 @@ mod tests {
         remove_contained(&tree, Some(&protected));
         assert!(project.join("src/lib.rs").exists());
         assert!(!tree.join("scratch.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn renewing_a_recycled_session_keeps_its_id_name_and_workdir() {
+        let (dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let mut old = live_session(&registry, "fake", SessionStatus::Recycled);
+        old.workdir = Some(crate::schemas::WorkdirSpec::Persistent {
+            name: "t3-project".into(),
+        });
+        old.work = Some(SessionWork {
+            prompt: Some("first prompt".into()),
+            context: None,
+        });
+        old.recycled_at = Some("2026-10-05T00:00:00.000Z".into());
+        registry.db.upsert(&old).unwrap();
+        let session_dir = dir.path().join("sessions").join(&old.id);
+        std::fs::create_dir_all(session_dir.join("state")).unwrap();
+        std::fs::write(session_dir.join("state/context.json"), "{}").unwrap();
+        std::fs::create_dir_all(session_dir.join("nix/upper")).unwrap();
+
+        let (record, spec) = registry.renew_recycled(&old.id).await.unwrap();
+        assert_eq!(record.id, old.id);
+        assert_eq!(record.status, SessionStatus::Creating);
+        assert_eq!(record.name.as_deref(), Some("review-mr-42"));
+        assert!(record.recycled_at.is_none());
+        assert_eq!(spec.agent, old.agent);
+        assert_eq!(spec.workdir, old.workdir);
+        assert!(spec.work.is_none(), "initial work is not replayed");
+        assert!(session_dir.join("state/context.json").exists());
+        assert!(!session_dir.join("nix").exists());
+
+        fake.start.release.notify_one();
+        let settled = registry.run_create(spec).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+        assert_eq!(
+            registry.resolve("review-mr-42").unwrap().unwrap().id,
+            old.id
+        );
+
+        assert!(
+            registry.renew_recycled(&old.id).await.is_err(),
+            "only a recycled session starts over"
+        );
     }
 
     #[test]

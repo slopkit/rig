@@ -579,10 +579,11 @@ fn build_agent(
                 let requested = req.session_id.clone();
                 let mut session = authorized_session(&load_scope, &registry, &requested)?;
                 let id = session.id.clone();
-                if session.status == SessionStatus::Recycled {
-                    return Err(invalid_params(format!(
-                        "session {id} was recycled and cannot be resumed"
-                    )));
+                // A recycled session lost its home, not its thread: start it
+                // over under the same id and say so once.
+                let renewed = session.status == SessionStatus::Recycled;
+                if renewed {
+                    session = renew_recycled(&registry, &id).await?;
                 }
                 // An editor reopens a thread long after the session settled.
                 // Attaching to a dead session would answer prompts into
@@ -610,10 +611,26 @@ fn build_agent(
                 // Push the session data tabs (Context/Files/Git/Diff) their
                 // initial state when the transcript attaches.
                 send_rig_notifications(&cx, &session);
+                if renewed {
+                    if let Some(notice) = expired_notice(&requested) {
+                        let _ = cx.send_notification(notice);
+                    }
+                }
                 let answer =
                     serde_json::to_value(LoadSessionResponse::new().meta(rig_fs_meta(&session)))
                         .unwrap_or_else(|_| json!({}));
                 responder.respond(session_answer(answer, &registry, &session))?;
+                if renewed {
+                    // Like `session/new`: the fresh home's paths arrive once
+                    // the create settles.
+                    let watcher = cx.clone();
+                    let watch_registry = registry.clone();
+                    let watch_id = id.clone();
+                    cx.spawn(async move {
+                        watch_session_fs(watch_registry, watcher, watch_id).await;
+                        Ok::<(), agent_client_protocol::Error>(())
+                    })?;
+                }
 
                 // A browser refresh drops the connection mid-turn. Without a
                 // relay the new connection only sees the replay snapshot and
@@ -945,6 +962,38 @@ async fn apply_model(
             .await
             .map_err(|err| invalid_params(err.message)),
     }
+}
+
+/// What a client sees, once, when it loads a session that was recycled.
+const EXPIRED_NOTICE: &str = "The previous session expired. This thread continues in a fresh \
+     session; earlier tool state is gone, the files are unchanged.";
+
+/// Start a recycled session over under its own id and begin its create in the
+/// background, as `session/new` does. The first prompt waits for it to settle.
+async fn renew_recycled(
+    registry: &Arc<SessionRegistry>,
+    id: &str,
+) -> Result<SessionRecord, agent_client_protocol::Error> {
+    let (record, spec) = registry
+        .renew_recycled(id)
+        .await
+        .map_err(|err| internal_error(format!("cannot restart session {id}: {}", err.message)))?;
+    let create = registry.clone();
+    tokio::spawn(async move {
+        create.run_create(spec).await;
+    });
+    Ok(record)
+}
+
+/// The one agent message that tells the client its session started over.
+fn expired_notice(session_id: &SessionId) -> Option<SessionNotification> {
+    notification_for(
+        session_id,
+        &json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": EXPIRED_NOTICE },
+        }),
+    )
 }
 
 /// How often the fs watcher checks whether a create settled, and for how long.
@@ -2355,6 +2404,27 @@ mod tests {
             json!("This thread runs echo. Start a new thread to use deepwriter.")
         );
         std::env::remove_var("RIG_USER_CONFIG");
+    }
+
+    /// Loading a recycled session tells the client once, as an agent message
+    /// on the id it asked for, that the thread continues in a fresh session.
+    #[test]
+    fn the_expired_notice_is_one_agent_message() {
+        let requested = SessionId::from("thread-7".to_string());
+        let notice = expired_notice(&requested).expect("the notice parses as a session update");
+        let frame = serde_json::to_value(&notice).unwrap();
+        assert_eq!(frame["sessionId"], json!("thread-7"));
+        assert_eq!(
+            frame["update"]["sessionUpdate"],
+            json!("agent_message_chunk")
+        );
+        assert_eq!(
+            frame["update"]["content"]["text"],
+            json!(
+                "The previous session expired. This thread continues in a fresh session; \
+                 earlier tool state is gone, the files are unchanged."
+            )
+        );
     }
 
     #[tokio::test]
