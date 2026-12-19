@@ -53,6 +53,34 @@ Interactive by default, `--yes` for scripts. Steps, each skipped when done:
 6. Print the three routes: SSH host for the desktop launcher, the Caddy snippet,
    and `t3 connect --for`.
 
+### As implemented (M4b)
+
+`rig box setup [--yes] [--agents a,b] [--hostname h] [--connect-for email] [--t3-version v|latest]`
+and `rig box status [--json]` (`rig-cli/src/cli/commands/rigbox.rs`,
+`rig-cli/src/rigbox/`). Seven steps, in this order: sandbox, runtime unit,
+T3, browser (printed), `[acp] agents` (from `--agents`), provider seed, routes.
+Every change is asked for; `--yes` answers, and without a terminal nothing
+changes. Root-only fixes are printed, never run.
+
+- **Sandbox.** The check runs `bwrap --unshare-user --ro-bind / / … true`;
+  only a failure reads `kernel.unprivileged_userns_clone`,
+  `user.max_user_namespaces` and `kernel.apparmor_restrict_unprivileged_userns`
+  to explain it. The AppArmor fix is a `userns` profile for the bwrap path
+  (or the global sysctl).
+- **Runtime unit.** `ExecStart=<rig> runtime start --foreground`, which uses
+  the CLI auto-start's port, token and TLS. Deviation from the table above:
+  no `RIG_RUNTIME_PLAIN=1`. The `rig acp` that T3 launches does not inherit
+  the unit's environment, so a plain runtime would look down to it and it would
+  start a second one. The unit records the rig runtime version, so rerunning
+  setup after `rig update` rewrites and restarts it.
+- **T3.** `curl -fsSL https://t3.codes/install.sh | sh` with
+  `T3CODE_VERSION=0.1.14` (the pin; `--t3-version latest` drops it), then
+  `t3 up --yes --no-connect --no-lan` when `t3 status --json` says no service is
+  installed. `--no-connect` keeps the browser sign-in away; `--no-lan` because
+  every route reaches T3 on loopback.
+- **Routes.** The Caddy site proxies to the port in
+  `<T3 home>/userdata/server-runtime.json` (default 3773).
+
 ## Seeding the T3 provider
 
 Upsert into T3's `<stateDir>/settings.json` (T3 reloads it live):
@@ -66,6 +94,16 @@ Guarded: T3's version must be one rig was tested with and the existing
 `acpRegistry` config, if any, must parse. On mismatch print the wizard rows
 instead (`rig-cli/src/acp/editor.rs` `t3_fields`). Idempotent; never touches
 other provider instances.
+
+As implemented: `<stateDir>` is `${T3CODE_HOME:-~/.t3}/userdata`
+(`apps/server/src/config.ts`). The field names above are T3's own
+(`packages/provider-acp-registry/src/settings.ts`: `source`
+`registry|local`, `commandPath`, `commandArgs`, plus `agentId`,
+`authMethodId`, `distribution`, `customModels` that rig keeps). Tested range:
+0.1.10 (the first release that keeps an ACP provider listed after custom models
+are named) up to, not including, 0.2.0. A `rig` instance of another driver, a
+config field of another type, or a file that is not a JSON object is left alone.
+`displayName` is set only when missing, so a rename survives a rerun.
 
 ## Routes
 
@@ -211,5 +249,14 @@ Does not work, or unverified:
   `~/.t3/userdata/server-runtime.json`. Decide whether the box should then
   follow desktop versions or document "use Connect or the URL route".
 - `t3 browser setup` on NixOS (AppArmor is not used there).
-- Whether a T3 Nix package exists upstream or rig packages the release archive
-  (autoPatchelf).
+- ~~Whether a T3 Nix package exists upstream~~ Resolved: nixpkgs (unstable)
+  ships `pkgs.t3code`, which includes the `t3` command (T3's
+  `docs/user/install.md`, "NixOS / Home Manager").
+- ~~How `t3 up` runs without questions or a browser~~ Resolved:
+  `t3 up --yes --no-connect --no-lan`. `--yes` alone turns T3 Connect on for a
+  new machine, which signs in through a browser.
+- ~~Where `sudo t3 browser setup` finds `t3` and the T3 home~~ Resolved: sudo's
+  `PATH` usually lacks `~/.local/bin`, so the printed command uses the absolute
+  path; under sudo T3 resolves the invoking user's `~/.t3` from `SUDO_USER`,
+  and a moved home needs `--base-dir`, which setup adds when `T3CODE_HOME`
+  is set.
