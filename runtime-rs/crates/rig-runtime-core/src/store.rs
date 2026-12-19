@@ -136,14 +136,7 @@ impl SessionStore {
     /// so, instead of failing every read of the session.
     fn open_env(&self, mut record: SessionRecord) -> SessionRecord {
         if let Some(sealed) = record.env_sealed.take() {
-            let opened = base64::engine::general_purpose::STANDARD
-                .decode(sealed.as_bytes())
-                .map_err(|e| RigError::new(e.to_string()))
-                .and_then(|bytes| self.identity.open(&bytes))
-                .and_then(|plain| {
-                    serde_json::from_slice(&plain).map_err(|e| RigError::new(e.to_string()))
-                });
-            match opened {
+            match self.open_map(&sealed) {
                 Ok(env) => record.env = env,
                 Err(err) => crate::log::runtime_log(format!(
                     "session {}: cannot open its stored env ({}); it starts without it",
@@ -151,7 +144,39 @@ impl SessionStore {
                 )),
             }
         }
+        if let Some(sealed) = record.bag_sealed.take() {
+            match self.open_map(&sealed) {
+                Ok(bag) => record.bag = bag,
+                Err(err) => crate::log::runtime_log(format!(
+                    "session {}: cannot open its stored token bag ({}); it starts without it",
+                    record.id, err.message
+                )),
+            }
+        }
         record
+    }
+
+    fn open_map(
+        &self,
+        sealed: &str,
+    ) -> Result<std::collections::BTreeMap<String, String>, RigError> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(sealed.as_bytes())
+            .map_err(|e| RigError::new(e.to_string()))?;
+        let plain = self.identity.open(&bytes)?;
+        serde_json::from_slice(&plain).map_err(|e| RigError::new(e.to_string()))
+    }
+
+    fn seal_map(
+        &self,
+        map: &std::collections::BTreeMap<String, String>,
+    ) -> Result<serde_json::Value, RigError> {
+        let plain = serde_json::to_vec(map)
+            .map_err(|e| RigError::new(format!("cannot encode session env: {e}")))?;
+        let sealed = self.identity.seal(&plain)?;
+        Ok(serde_json::Value::String(
+            base64::engine::general_purpose::STANDARD.encode(sealed),
+        ))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -166,17 +191,14 @@ impl SessionStore {
         // resume/replay keeps the create-time env.
         let mut value = serde_json::to_value(record)
             .map_err(|e| RigError::new(format!("cannot encode session record: {e}")))?;
-        if !record.env.is_empty() {
-            let plain = serde_json::to_vec(&record.env)
-                .map_err(|e| RigError::new(format!("cannot encode session env: {e}")))?;
-            let sealed = self.identity.seal(&plain)?;
-            if let serde_json::Value::Object(map) = &mut value {
-                map.insert(
-                    "envSealed".to_string(),
-                    serde_json::Value::String(
-                        base64::engine::general_purpose::STANDARD.encode(sealed),
-                    ),
-                );
+        if let serde_json::Value::Object(map) = &mut value {
+            if !record.env.is_empty() {
+                map.insert("envSealed".to_string(), self.seal_map(&record.env)?);
+            }
+            // A token bag is sealed apart from `env`: an export carries `env`
+            // and never a bag.
+            if !record.bag.is_empty() {
+                map.insert("bagSealed".to_string(), self.seal_map(&record.bag)?);
             }
         }
         let extra = serde_json::to_string(&value)

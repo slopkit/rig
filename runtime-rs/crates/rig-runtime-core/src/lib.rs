@@ -29,6 +29,7 @@ pub mod session_names;
 pub mod session_overlay;
 pub mod session_part;
 pub mod session_processes;
+pub mod session_secrets;
 pub mod session_services;
 pub mod session_turn;
 pub mod sessions;

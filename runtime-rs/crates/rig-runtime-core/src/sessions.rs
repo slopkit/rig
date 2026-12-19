@@ -288,6 +288,7 @@ impl SessionRegistry {
         record.work = spec.work.clone();
         record.workdir = spec.workdir.clone();
         record.env = spec.env.clone();
+        record.set_bag(spec.bag.as_ref());
         record.workspace = spec.workspace.clone();
         self.db.upsert(&record)?;
         crate::analytics::begin_session(&record);
@@ -1809,6 +1810,7 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         workspace: record.workspace.clone(),
         pull: Default::default(),
         home_seed: None,
+        bag: record.session_bag(),
     })
 }
 
@@ -2134,6 +2136,7 @@ mod tests {
             workspace: None,
             pull: Default::default(),
             home_seed: None,
+            bag: None,
         }
     }
 

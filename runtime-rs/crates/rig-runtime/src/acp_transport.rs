@@ -1088,6 +1088,7 @@ fn new_session_spec(
         workspace: None,
         pull: Default::default(),
         home_seed: None,
+        bag: None,
     }
 }
 

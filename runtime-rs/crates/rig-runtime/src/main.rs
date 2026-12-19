@@ -31,6 +31,7 @@ mod reject;
 mod runner;
 mod ssh_server;
 mod store_push;
+mod token_routes;
 mod web;
 mod webhooks;
 mod ws;
@@ -134,19 +135,14 @@ async fn main() {
     let gc_permits = Arc::new(tokio::sync::Semaphore::new(
         config.gc_max_concurrency.max(1),
     ));
+    let tokens = match open_tokens(&config.token, &config.data_dir, &registry) {
+        Ok(tokens) => tokens,
+        Err(err) => exit_with(format!("{SERVICE}: {err}")),
+    };
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
-        tokens: Arc::new(
-            match TokenStore::with_durable_file(
-                config.token.clone(),
-                TokenStore::DEFAULT_SESSION_TTL_MS,
-                &config.data_dir.join("runner").join("tokens.json"),
-            ) {
-                Ok(tokens) => tokens,
-                Err(err) => exit_with(format!("{SERVICE}: {err}")),
-            },
-        ),
+        tokens: Arc::new(tokens),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         repositories: Arc::new(load_user_repositories()),
         data_dir: config.data_dir.clone(),
@@ -379,6 +375,24 @@ async fn serve_unix(path: &std::path::Path, app: Router, token: String) -> Resul
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }
 
+/// Every credential store: opaque durable tokens in `runner/tokens.json`, JWT
+/// tokens and their bags in `runner/tokens/` and `runner/revoked.json`.
+fn open_tokens(
+    global: &str,
+    data_dir: &std::path::Path,
+    registry: &SessionRegistry,
+) -> Result<TokenStore, RigError> {
+    let runner_dir = data_dir.join("runner");
+    let bags =
+        rig_runtime_core::token_bags::TokenBags::load(registry.identity().clone(), &runner_dir)?;
+    Ok(TokenStore::with_durable_file(
+        global.to_string(),
+        TokenStore::DEFAULT_SESSION_TTL_MS,
+        &runner_dir.join("tokens.json"),
+    )?
+    .with_jwt(bags))
+}
+
 fn exit_with(message: String) -> ! {
     eprintln!("{message}");
     std::process::exit(1)
@@ -423,8 +437,6 @@ fn router(state: AppState) -> Router {
         .route("/login-tickets", post(mint_login_ticket))
         .route("/connect-tickets", post(mint_connect_ticket))
         .route("/gc", post(run_gc))
-        .route("/tokens", get(runner::list_tokens))
-        .route("/tokens/{id}", axum::routing::delete(runner::revoke_token))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
@@ -437,6 +449,9 @@ fn router(state: AppState) -> Router {
                 .route("/sessions/{id}/tty/ws", get(ws::tty_ws))
                 .route("/sessions/{id}/exec/ws", get(ws::exec_ws)),
         )
+        // `/v1/tokens`: administrative, or a JWT acting on itself and its
+        // descendants; checked in the handlers.
+        .merge(token_routes::routes())
         // The ticket is the credential here, so this route sits outside the
         // bearer layer on purpose.
         .merge(
@@ -471,8 +486,14 @@ fn router(state: AppState) -> Router {
         .nest("/v1", api)
         .merge(session_data_routes(state.clone()))
         .merge(web)
-        .with_state(state)
+        .with_state(state.clone())
         .merge(acp)
+        // A request carrying the JWT a session was created with reseals that
+        // session's copy of the token's bag.
+        .layer(middleware::from_fn_with_state(
+            state,
+            token_routes::refresh_bags,
+        ))
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -716,8 +737,30 @@ struct CreateSessionBody {
 
 async fn create_session(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<CreateSessionBody>,
 ) -> Response {
+    // The layer already admitted the caller; a JWT also limits the agents and
+    // brings its bag.
+    let caller = authenticate(&state, &headers);
+    if let Some(caller) = &caller {
+        if !caller.admits_agent(&body.agent) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(
+                    json!({ "error": format!("this token cannot create {} sessions", body.agent) }),
+                ),
+            )
+                .into_response();
+        }
+    }
+    let bag = match caller.as_ref() {
+        Some(caller) => match token_routes::session_bag(&state, caller) {
+            Ok(bag) => bag,
+            Err(err) => return internal(err),
+        },
+        None => None,
+    };
     let backend = body.backend.unwrap_or_else(|| "nix".to_string());
     let mut spec = SessionSpec {
         id: uuid::Uuid::new_v4().to_string(),
@@ -731,6 +774,7 @@ async fn create_session(
         workspace: body.workspace,
         pull: body.pull,
         home_seed: None,
+        bag,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -1612,17 +1656,11 @@ mod tests {
             },
         )
         .expect("registry");
+        let tokens = open_tokens("global-token", dir, &registry).expect("tokens");
         AppState {
             token: Arc::new("global-token".to_string()),
             registry,
-            tokens: Arc::new(
-                TokenStore::with_durable_file(
-                    "global-token",
-                    TokenStore::DEFAULT_SESSION_TTL_MS,
-                    &dir.join("runner").join("tokens.json"),
-                )
-                .expect("tokens"),
-            ),
+            tokens: Arc::new(tokens),
             catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
             repositories: Arc::new(Vec::new()),
             data_dir: dir.to_path_buf(),
@@ -1653,6 +1691,7 @@ mod tests {
             workspace: None,
             pull: Default::default(),
             home_seed: None,
+            bag: None,
         };
         state.registry.begin_create(&mut spec).expect("create").id
     }
@@ -2199,6 +2238,7 @@ mod tests {
             workspace: None,
             pull: Default::default(),
             home_seed: None,
+            bag: None,
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
@@ -2484,6 +2524,7 @@ mod tests {
             workspace: Some("/home/dev/project".to_string()),
             pull: Default::default(),
             home_seed: None,
+            bag: None,
         };
         let record = state.registry.begin_create(&mut spec).expect("create");
         let stored = state.registry.get(&record.id).unwrap().unwrap();
@@ -3419,5 +3460,150 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(body.contains("Login link expired"), "{body}");
         assert!(body.contains("Back to sessions"), "{body}");
+    }
+
+    fn put(uri: &str, bearer: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(Body::from(body.to_string()))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn a_jwt_token_carries_its_bag_into_the_sessions_it_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, minted) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some("global-token"),
+                &json!({
+                    "label": "agency acme",
+                    "scopes": ["session:create", "tokens:mint", "secrets:write"],
+                    "agents": ["deepwriter"],
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{minted}");
+        let token = minted["token"].as_str().unwrap().to_string();
+        let jti = minted["id"].as_str().unwrap().to_string();
+        assert!(token.starts_with("rigjwt1."));
+
+        // The token writes its own bag; names are visible, values never.
+        let (status, _) = call(
+            state.clone(),
+            put(
+                &format!("/v1/tokens/{jti}/secrets/GITLAB_TOKEN"),
+                &token,
+                r#"{"value":"glpat-from-bag"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, shown) = call(
+            state.clone(),
+            get(&format!("/v1/tokens/{jti}"), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(shown["secrets"], json!(["GITLAB_TOKEN"]));
+        let (_, listed) = call(state.clone(), get("/v1/tokens", Some("global-token"))).await;
+        assert!(!listed.to_string().contains("glpat-from-bag"));
+        assert!(listed.to_string().contains("GITLAB_TOKEN"));
+
+        // The agents list holds at create.
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/sessions", Some(&token), r#"{"agent":"coder"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, created) = call(
+            state.clone(),
+            post(
+                "/v1/sessions",
+                Some(&token),
+                r#"{"agent":"deepwriter","env":{"OTHER":"from-create"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(!created.to_string().contains("glpat-from-bag"));
+        let id = created["id"].as_str().unwrap().to_string();
+        let record = state.registry.get(&id).unwrap().unwrap();
+        assert_eq!(record.token_jti.as_deref(), Some(jti.as_str()));
+        assert_eq!(record.secret_env()["GITLAB_TOKEN"], "glpat-from-bag");
+        assert_eq!(record.secret_env()["OTHER"], "from-create");
+
+        // A rotated value reaches the session on the next request that carries
+        // the token for it.
+        let (status, _) = call(
+            state.clone(),
+            put(
+                &format!("/v1/tokens/{jti}/secrets/GITLAB_TOKEN"),
+                &token,
+                r#"{"value":"glpat-rotated"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            state.registry.get(&id).unwrap().unwrap().bag["GITLAB_TOKEN"],
+            "glpat-from-bag"
+        );
+        let _ = call(
+            state.clone(),
+            post(&format!("/v1/sessions/{id}/resume"), Some(&token), ""),
+        )
+        .await;
+        assert_eq!(
+            state.registry.get(&id).unwrap().unwrap().bag["GITLAB_TOKEN"],
+            "glpat-rotated"
+        );
+
+        // A child starts with a copy and dies with its parent.
+        let (status, child) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some(&token),
+                r#"{"label":"reviewer","scopes":["session:create"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{child}");
+        assert_eq!(child["secrets"], json!(["GITLAB_TOKEN"]));
+        assert_eq!(child["agents"], json!(["deepwriter"]));
+        let child_token = child["token"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some(&child_token),
+                r#"{"scopes":["session:create"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "no tokens:mint");
+        let (status, _) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{jti}"), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for revoked in [&token, &child_token] {
+            let (status, _) = call(
+                state.clone(),
+                post("/v1/sessions", Some(revoked), r#"{"agent":"deepwriter"}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
     }
 }
