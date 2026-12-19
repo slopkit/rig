@@ -4163,9 +4163,12 @@ dependencies = [
 name = "rig-runtime-core"
 version = "0.0.0"
 dependencies = [
+ "age",
  "async-trait",
  "base64 0.22.1",
+ "bech32",
  "chrono",
+ "ed25519-dalek",
  "futures-util",
  "hex",
  "libc",

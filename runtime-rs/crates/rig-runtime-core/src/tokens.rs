@@ -38,31 +38,74 @@ pub mod scope {
     pub const WEB: &str = "web";
     /// Pushing store paths and registering images (closure push).
     pub const STORE_WRITE: &str = "store:write";
+    /// Writing secrets into the bag of this JWT token or a descendant's.
+    pub const SECRETS_WRITE: &str = "secrets:write";
+    /// Minting child JWT tokens (`POST /v1/tokens`).
+    pub const TOKENS_MINT: &str = "tokens:mint";
 
     /// Every scope a grant may name. `*` is not one: only configuration and an
     /// administrator's device approval carry it.
-    pub const KNOWN: [&str; 7] = [ACP, CONTEXT, GIT, UPLOAD, SESSION_CREATE, WEB, STORE_WRITE];
+    pub const KNOWN: [&str; 9] = [
+        ACP,
+        CONTEXT,
+        GIT,
+        UPLOAD,
+        SESSION_CREATE,
+        WEB,
+        STORE_WRITE,
+        SECRETS_WRITE,
+        TOKENS_MINT,
+    ];
 }
 
 /// A credential the runtime has issued, or the administrative token from
 /// configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Token {
     /// Session this token is bound to. `None` reaches every session.
     pub session_id: Option<String>,
     pub scopes: Vec<String>,
     /// Expiry in Unix milliseconds. `0` never expires.
     pub expires_at: i64,
+    /// A JWT token's id (`jti`). Opaque tokens have none.
+    pub jti: Option<String>,
+    /// Agents a JWT token may create sessions of. `None` allows every agent.
+    pub agents: Option<Vec<String>>,
+    /// The key that opens a JWT token's secret bag.
+    pub bag: Option<BagKey>,
+}
+
+/// The private half of a token's bag key (an age X25519 identity). It comes
+/// from the token's claims and lives only as long as the request does.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BagKey(pub(crate) String);
+
+impl std::fmt::Debug for BagKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BagKey(<redacted>)")
+    }
 }
 
 impl Token {
     /// The administrative token: every scope, no session binding, no expiry.
     pub fn administrative() -> Self {
         Self {
-            session_id: None,
             scopes: vec![scope::ALL.to_string()],
-            expires_at: 0,
+            ..Self::default()
         }
+    }
+
+    /// Whether this token may create a session of `agent`. A token without an
+    /// `agents` list may create any. A listed name matches the requested agent
+    /// exactly, or its last path segment without a tag or digest
+    /// (`reviewer` admits `ghcr.io/acme/reviewer:1`).
+    pub fn admits_agent(&self, agent: &str) -> bool {
+        let Some(allowed) = &self.agents else {
+            return true;
+        };
+        let base = agent.rsplit('/').next().unwrap_or(agent);
+        let base = base.split(['@', ':']).next().unwrap_or(base);
+        allowed.iter().any(|name| name == agent || name == base)
     }
 
     pub fn allows(&self, wanted: &str) -> bool {
@@ -157,6 +200,8 @@ pub struct TokenStore {
     /// caller.
     global: String,
     default_ttl_ms: i64,
+    /// JWT tokens and their bags, once the runner identity is known.
+    jwt: Option<crate::token_bags::TokenBags>,
 }
 
 impl TokenStore {
@@ -175,7 +220,19 @@ impl TokenStore {
             durable_path: None,
             global: global.into(),
             default_ttl_ms,
+            jwt: None,
         }
+    }
+
+    /// Accept and mint JWT tokens (see [`crate::token_bags`]).
+    pub fn with_jwt(mut self, bags: crate::token_bags::TokenBags) -> Self {
+        self.jwt = Some(bags);
+        self
+    }
+
+    /// The JWT side of the store, when enabled.
+    pub fn jwt(&self) -> Option<&crate::token_bags::TokenBags> {
+        self.jwt.as_ref()
     }
 
     /// A store whose durable tokens live in `path` (mode 0600). A missing file
@@ -221,6 +278,7 @@ impl TokenStore {
             } else {
                 now_millis() + spec.ttl_ms
             },
+            ..Token::default()
         };
         let id = durable_id(&token);
         let mut durable = self.durable.lock().expect("token store");
@@ -279,6 +337,20 @@ impl TokenStore {
     pub fn bind_ssh_key(&self, presented: &str, key: &str, label: &str) -> Result<bool, RigError> {
         let key = normalize_ssh_key(key)
             .ok_or_else(|| RigError::new("not an SSH public key line (`ssh-ed25519 AAAA…`)"))?;
+        if crate::jwt::looks_like_jwt(presented) {
+            let Some(jwt) = &self.jwt else {
+                return Ok(false);
+            };
+            if !jwt.bind_ssh_key(presented, &key)? {
+                return Ok(false);
+            }
+            let mut durable = self.durable.lock().expect("token store");
+            for entry in durable.values_mut() {
+                entry.ssh_keys.retain(|bound| bound != &key);
+            }
+            self.persist(&durable)?;
+            return Ok(true);
+        }
         let id = if constant_time::eq(&self.global, presented) {
             let minted = self.mint_durable(
                 TokenSpec {
@@ -300,6 +372,9 @@ impl TokenStore {
         for entry in durable.values_mut() {
             entry.ssh_keys.retain(|bound| bound != &key);
         }
+        if let Some(jwt) = &self.jwt {
+            jwt.unbind_ssh_key(&key)?;
+        }
         durable
             .get_mut(&id)
             .expect("checked above")
@@ -313,13 +388,17 @@ impl TokenStore {
     pub fn ssh_key_token(&self, key: &str) -> Option<Token> {
         let key = normalize_ssh_key(key)?;
         let now = now_millis();
-        self.durable
+        let durable = self
+            .durable
             .lock()
             .expect("token store")
             .values()
             .find(|entry| entry.ssh_keys.contains(&key))
-            .map(DurableEntry::token)
-            .filter(|token| !token.is_expired(now))
+            .map(DurableEntry::token);
+        match durable {
+            Some(token) => (!token.is_expired(now)).then_some(token),
+            None => self.jwt.as_ref()?.ssh_key_token(&key),
+        }
     }
 
     /// Forget one reusable in-memory token (an SSH connection's, when it ends).
@@ -352,6 +431,7 @@ impl TokenStore {
             } else {
                 now_millis() + spec.ttl_ms
             },
+            ..Token::default()
         };
         self.entries.lock().expect("token store").insert(
             token.clone(),
@@ -371,6 +451,9 @@ impl TokenStore {
     pub fn validate(&self, presented: &str) -> Option<Token> {
         if constant_time::eq(&self.global, presented) {
             return Some(Token::administrative());
+        }
+        if crate::jwt::looks_like_jwt(presented) {
+            return self.jwt.as_ref()?.validate(presented);
         }
         let mut entries = self.entries.lock().expect("token store");
         let Some(entry) = entries.get(presented) else {
@@ -475,15 +558,16 @@ impl DurableEntry {
             session_id: self.session_id.clone(),
             scopes: self.scopes.clone(),
             expires_at: self.expires_at,
+            ..Token::default()
         }
     }
 }
 
-fn durable_id(secret: &str) -> String {
+pub(crate) fn durable_id(secret: &str) -> String {
     hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
