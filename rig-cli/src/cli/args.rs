@@ -602,6 +602,26 @@ pub enum BoxCmd {
     },
     /// Show each setup step's state.
     Status,
+    /// Make sure T3's runtime token (`~/.config/rig/box-runtime-token`) is a
+    /// scoped JWT the runtime accepts; mint one with the administrative token
+    /// when it is not. The new token takes over the old one's sessions.
+    Token {
+        /// The box runtime (default `http://127.0.0.1:$RIG_RUNTIME_PORT`, 7443).
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// The administrative token's file (default `~/.config/rig/box-admin-token`).
+        #[arg(long = "admin-token-file", value_name = "PATH")]
+        admin_token_file: Option<std::path::PathBuf>,
+        /// T3's token file (default `~/.config/rig/box-runtime-token`).
+        #[arg(long = "token-file", value_name = "PATH")]
+        token_file: Option<std::path::PathBuf>,
+        /// The token's label (default `t3 on <hostname>`).
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
+        /// Seconds to wait for the runtime to answer.
+        #[arg(long, value_name = "SECS", default_value_t = 60)]
+        wait: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
