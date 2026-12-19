@@ -398,6 +398,15 @@ pub(crate) async fn refresh_bags(
     next.run(request).await
 }
 
+/// Reseal one session (id or name) with the bag of the JWT `raw`, when that
+/// JWT created it: what a `/v1/sessions/{id}/…` request does, for a route that
+/// names the session elsewhere (a trigger's `session` query).
+pub(crate) fn refresh_session_bag(state: &AppState, raw: &str, session: &str) {
+    if rig_runtime_core::jwt::looks_like_jwt(raw) {
+        refresh(state, raw, Reach::Session(session.to_string()));
+    }
+}
+
 fn refresh(state: &AppState, raw: &str, reach: Reach) {
     let Some(token) = state.tokens.validate(raw) else {
         return;

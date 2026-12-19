@@ -622,7 +622,7 @@ pub(crate) fn presented_credential(headers: &HeaderMap) -> Option<String> {
 }
 
 /// The `Authorization: Bearer` secret alone, without the cookie fallback.
-fn bearer_credential(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer_credential(headers: &HeaderMap) -> Option<String> {
     let value = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())?;
