@@ -17,6 +17,7 @@ use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::version::RUNTIME_VERSION;
 use crate::rigbox::t3_settings::{self, Seed};
+use crate::rigbox::t3_token;
 use crate::rigbox::{unit, userns};
 use rig_core::acp_config;
 
@@ -244,6 +245,7 @@ impl Systemd {
 
 struct RuntimeUnit {
     path: PathBuf,
+    /// The administrative token's file (`box-admin-token`).
     token_path: PathBuf,
     desired: String,
     current: bool,
@@ -260,7 +262,7 @@ impl RuntimeUnit {
 
 fn runtime_unit(systemd: &Systemd) -> RuntimeUnit {
     let path = unit::unit_path();
-    let token_path = unit::token_path(&Paths::from_env());
+    let token_path = unit::admin_token_path(&Paths::from_env());
     let desired = unit::render(
         &rig_binary(),
         RUNTIME_VERSION,
@@ -286,9 +288,9 @@ fn shell_hint(out: &Output) {
     line(
         out,
         &format!(
-            "runtime at {} (token in {}); for shells on this box add to your profile:",
+            "runtime at {} (administrative token in {}, which `rig` reads from runtime.json); for shells on this box add to your profile:",
             unit::runtime_url(unit::port()),
-            unit::token_path(&Paths::from_env()).display()
+            unit::admin_token_path(&Paths::from_env()).display()
         ),
     );
     line(
@@ -399,8 +401,8 @@ fn step_runtime(out: &Output, prompt: &Prompt) -> State {
         crate::runtime::supervisor::stop_and_wait(&paths, &endpoint);
     }
     let mut current = unit_state.current;
-    match unit::ensure_token(&unit_state.token_path) {
-        Ok((_, true)) => {
+    match unit::ensure_admin_token(&unit_state.token_path, &unit::token_path(&paths)) {
+        Ok((_, unit::AdminToken::Generated)) => {
             line(
                 out,
                 &format!("generated {}", unit_state.token_path.display()),
@@ -408,7 +410,14 @@ fn step_runtime(out: &Output, prompt: &Prompt) -> State {
             // A running runtime still has the old token.
             current = false;
         }
-        Ok((_, false)) => {}
+        Ok((_, unit::AdminToken::Moved)) => line(
+            out,
+            &format!(
+                "moved the administrative token to {}; T3 gets a scoped token in step 3",
+                unit_state.token_path.display()
+            ),
+        ),
+        Ok((_, unit::AdminToken::Kept)) => {}
         Err(err) => {
             line(
                 out,
@@ -509,14 +518,119 @@ fn install_t3(out: &Output, prompt: &Prompt, version: &str) -> Option<PathBuf> {
     find_t3()
 }
 
+/// The box runtime and the files of its two tokens, as setup and
+/// `rig box token` use them.
+fn t3_token_target() -> t3_token::Target {
+    let paths = Paths::from_env();
+    t3_token::Target {
+        url: unit::runtime_url(unit::port()),
+        admin_token_file: unit::admin_token_path(&paths),
+        token_file: unit::token_path(&paths),
+        label: t3_token::label(&host_name()),
+    }
+}
+
 /// The entries T3's service needs so the `rig acp` it starts reaches the box
-/// runtime, or `None` before step 2 made a token.
+/// runtime with T3's scoped token, or `None` before one was minted.
 fn t3_runtime_env() -> Option<[(&'static str, String); 2]> {
-    let token = unit::read_token(&unit::token_path(&Paths::from_env()))?;
+    let token = unit::read_token(&unit::token_path(&Paths::from_env()))
+        .filter(|token| t3_token::is_jwt(token))?;
     Some([
         ("RIG_RUNTIME_URL", unit::runtime_url(unit::port())),
         ("RIG_RUNTIME_TOKEN", token),
     ])
+}
+
+/// How long setup waits for the runtime before it checks T3's token:
+/// `RIG_BOX_RUNTIME_WAIT_SECS`, else [`t3_token::DEFAULT_WAIT`] when step 2
+/// left the runtime running and two seconds when it did not.
+fn runtime_wait(runtime: State) -> std::time::Duration {
+    crate::core::env::env_first(&["RIG_BOX_RUNTIME_WAIT_SECS"])
+        .and_then(|secs| secs.trim().parse().ok())
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(if runtime == State::Ok {
+            t3_token::DEFAULT_WAIT
+        } else {
+            std::time::Duration::from_secs(2)
+        })
+}
+
+/// T3's scoped token: kept when the runtime accepts it, minted (after asking)
+/// otherwise. `Err` is the state step 3 ends in when there is none.
+fn ensure_t3_token(out: &Output, prompt: &Prompt, runtime: State) -> Result<(), State> {
+    let target = t3_token_target();
+    let not_ready = if runtime == State::Ok {
+        State::Blocked
+    } else {
+        State::Todo
+    };
+    let Some(admin) = unit::read_token(&target.admin_token_file) else {
+        line(
+            out,
+            "no box runtime token yet (step 2), so T3 cannot be pointed at the runtime",
+        );
+        return Err(State::Todo);
+    };
+    if let Err(err) = t3_token::wait_healthy(&target.url, runtime_wait(runtime)) {
+        line(out, &format!("cannot check T3's token: {}", err.message));
+        return Err(not_ready);
+    }
+    let current = unit::read_token(&target.token_file);
+    let reason = match t3_token::check(&target.url, current.as_deref(), &admin) {
+        Ok(t3_token::Check::Valid) => {
+            line(
+                out,
+                &format!(
+                    "{} holds T3's token ({}), and the runtime accepts it",
+                    target.token_file.display(),
+                    t3_token::SCOPES.join(", ")
+                ),
+            );
+            return Ok(());
+        }
+        Ok(t3_token::Check::Mint(reason)) => reason,
+        Err(err) => {
+            line(
+                out,
+                &format!("failed: cannot check T3's token: {}", err.message),
+            );
+            return Err(State::Blocked);
+        }
+    };
+    line(out, &reason);
+    if !prompt.confirm(
+        out,
+        &format!(
+            "Mint a token for T3 ({}) into {}?",
+            t3_token::SCOPES.join(", "),
+            target.token_file.display()
+        ),
+    ) {
+        return Err(State::Todo);
+    }
+    match t3_token::ensure(&target, std::time::Duration::ZERO) {
+        Ok(outcome) => {
+            line(
+                out,
+                &format!(
+                    "minted T3's token {} into {}",
+                    outcome.id.as_deref().unwrap_or(""),
+                    target.token_file.display()
+                ),
+            );
+            if let Some(replaced) = t3_token::describe_replaced(&outcome) {
+                line(out, &replaced);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            line(
+                out,
+                &format!("failed: cannot mint T3's token: {}", err.message),
+            );
+            Err(State::Blocked)
+        }
+    }
 }
 
 fn service_env_current(path: &Path, entries: &[(&str, &str)]) -> bool {
@@ -547,7 +661,12 @@ fn write_service_env(path: &Path, entries: &[(&str, &str)]) -> std::io::Result<b
     Ok(true)
 }
 
-fn step_t3(out: &Output, prompt: &Prompt, version: &str) -> (State, Option<PathBuf>) {
+fn step_t3(
+    out: &Output,
+    prompt: &Prompt,
+    version: &str,
+    runtime: State,
+) -> (State, Option<PathBuf>) {
     header(out, 3, "T3 Code: install and background service");
     let t3 = match find_t3() {
         Some(t3) => {
@@ -567,18 +686,16 @@ fn step_t3(out: &Output, prompt: &Prompt, version: &str) -> (State, Option<PathB
         _ => line(out, "t3 --version did not answer"),
     }
 
-    // The runtime's URL and token in the server's environment, as the NixOS
-    // module gives `t3 serve`: every `rig acp` T3 starts inherits them.
+    // The runtime's URL and T3's scoped token in the server's environment, as
+    // the NixOS module gives `t3 serve`: every `rig acp` T3 starts inherits
+    // them.
     let mut state = State::Ok;
     let mut env_changed = false;
     let env_path = t3_settings::service_env_path(&t3_settings::t3_home());
-    match t3_runtime_env() {
+    let token_state = ensure_t3_token(out, prompt, runtime);
+    match t3_runtime_env().filter(|_| token_state.is_ok()) {
         None => {
-            line(
-                out,
-                "no box runtime token yet (step 2), so T3 cannot be pointed at the runtime",
-            );
-            state = State::Todo;
+            state = token_state.err().unwrap_or(State::Todo);
         }
         Some(entries) => {
             let entries: Vec<(&str, &str)> =
@@ -935,8 +1052,9 @@ pub fn setup(out: &Output, opts: &SetupOpts) -> i32 {
     ));
     let mut states = Vec::new();
     states.push(step_sandbox(out));
-    states.push(step_runtime(out, &prompt));
-    let (t3_state, t3) = step_t3(out, &prompt, &opts.t3_version);
+    let runtime = step_runtime(out, &prompt);
+    states.push(runtime);
+    let (t3_state, t3) = step_t3(out, &prompt, &opts.t3_version, runtime);
     states.push(t3_state);
     states.push(step_browser(out, t3.as_deref()));
     states.push(step_agents(out, &prompt, &opts.agents));
@@ -960,6 +1078,80 @@ pub fn setup(out: &Output, opts: &SetupOpts) -> i32 {
         out.human("box ready. `rig box status` shows each step.");
         0
     }
+}
+
+/// Whether T3's token is one the runtime accepts, and a word on it for
+/// `rig box status`. A runtime that does not answer is not checked (and does
+/// not fail the row: step 2 reports the runtime).
+fn t3_token_status() -> (bool, String) {
+    let target = t3_token_target();
+    let Some(admin) = unit::read_token(&target.admin_token_file) else {
+        return (false, "no administrative token".into());
+    };
+    if t3_token::wait_healthy(&target.url, std::time::Duration::ZERO).is_err() {
+        return (true, "T3 token not checked (runtime down)".into());
+    }
+    let current = unit::read_token(&target.token_file);
+    match t3_token::check(&target.url, current.as_deref(), &admin) {
+        Ok(t3_token::Check::Valid) => (true, "T3 token valid".into()),
+        Ok(t3_token::Check::Mint(reason)) => (false, format!("T3 token needs minting: {reason}")),
+        Err(err) => (false, format!("T3 token not checked: {}", err.message)),
+    }
+}
+
+/// `rig box token`: make sure T3's token is one the runtime accepts, minting
+/// and writing it when not. The NixOS module runs it as a oneshot between the
+/// runtime and T3; setup does the same in step 3. Never prints the token.
+pub fn token(out: &Output, opts: &TokenOpts) -> i32 {
+    let mut target = t3_token_target();
+    if let Some(url) = &opts.url {
+        target.url = url.trim_end_matches('/').to_string();
+    }
+    if let Some(path) = &opts.admin_token_file {
+        target.admin_token_file = path.clone();
+    }
+    if let Some(path) = &opts.token_file {
+        target.token_file = path.clone();
+    }
+    if let Some(label) = &opts.label {
+        target.label = label.clone();
+    }
+    let wait = std::time::Duration::from_secs(opts.wait_secs);
+    match t3_token::ensure(&target, wait) {
+        Ok(outcome) => {
+            if out.json {
+                out.print_json(&outcome);
+            } else if outcome.changed() {
+                out.human(&format!(
+                    "minted T3's token {} into {} ({})",
+                    outcome.id.as_deref().unwrap_or(""),
+                    target.token_file.display(),
+                    outcome.reason.as_deref().unwrap_or("")
+                ));
+                if let Some(replaced) = t3_token::describe_replaced(&outcome) {
+                    out.human(&replaced);
+                }
+            } else {
+                out.human(&format!(
+                    "T3's token in {} is valid; kept",
+                    target.token_file.display()
+                ));
+            }
+            0
+        }
+        Err(err) => {
+            out.error(&err);
+            1
+        }
+    }
+}
+
+pub struct TokenOpts {
+    pub url: Option<String>,
+    pub admin_token_file: Option<PathBuf>,
+    pub token_file: Option<PathBuf>,
+    pub label: Option<String>,
+    pub wait_secs: u64,
 }
 
 pub fn status(out: &Output) -> i32 {
@@ -1045,15 +1237,16 @@ pub fn status(out: &Output) -> i32 {
                     &entries,
                 )
             });
+            let (token_ok, token) = t3_token_status();
             StepStatus {
                 step: "t3",
-                state: if installed && env_ok {
+                state: if installed && env_ok && token_ok {
                     State::Ok
                 } else {
                     State::Todo
                 },
                 detail: format!(
-                    "{} ({version}), background service {}, service.env {}",
+                    "{} ({version}), background service {}, {token}, service.env {}",
                     path.display(),
                     if installed {
                         "installed"

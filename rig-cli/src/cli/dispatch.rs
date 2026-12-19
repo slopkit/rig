@@ -104,6 +104,22 @@ pub fn run() -> i32 {
                 },
             ),
             BoxCmd::Status => crate::cli::commands::rigbox::status(&out),
+            BoxCmd::Token {
+                url,
+                admin_token_file,
+                token_file,
+                label,
+                wait,
+            } => crate::cli::commands::rigbox::token(
+                &out,
+                &crate::cli::commands::rigbox::TokenOpts {
+                    url,
+                    admin_token_file,
+                    token_file,
+                    label,
+                    wait_secs: wait,
+                },
+            ),
         },
         Some(Command::Secrets { cmd }) => match cmd {
             SecretsCmd::Check { agent } => {

@@ -182,6 +182,23 @@ pub struct MintRequest {
     /// minter has a bag.
     #[serde(default)]
     pub copy_bag: Option<bool>,
+    /// A token this one replaces (administrative minter only): the new token
+    /// starts with the old one's bag, the old one is revoked, and the route
+    /// hands the old one's sessions to the new one. A token this runner did
+    /// not issue (another key, a wiped record) replaces nothing.
+    #[serde(default)]
+    pub replaces: Option<ReplacedToken>,
+}
+
+/// The token string a mint replaces. Never printed.
+#[derive(Clone, Default, Deserialize)]
+#[serde(transparent)]
+pub struct ReplacedToken(pub String);
+
+impl std::fmt::Debug for ReplacedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplacedToken(..)")
+    }
 }
 
 /// A freshly minted JWT: the token (returned once) and its record.
@@ -190,6 +207,12 @@ pub struct MintedJwt {
     pub token: String,
     pub jti: String,
     pub record: TokenRecord,
+    /// The `jti` of the token this one replaced, now revoked.
+    pub replaced: Option<String>,
+    /// Every token the replacement revoked: the replaced one and its
+    /// descendants. The replaced one's sessions move to the new token; its
+    /// descendants' are the caller's to retire, as on any revocation.
+    pub revoked: Vec<String>,
 }
 
 #[derive(Default)]
@@ -421,10 +444,25 @@ impl TokenBags {
                 "copyBag needs a minter with a bag (a JWT token)".into(),
             ));
         }
+        let replaced = match &request.replaces {
+            Some(_) if !admin => {
+                return Err(TokenError::Forbidden(
+                    "replacing a token takes the administrative token".into(),
+                ))
+            }
+            Some(old) => self.issued(&old.0),
+            None => None,
+        };
 
         let bag_identity = age::x25519::Identity::generate();
         let bag_recipient = bag_identity.to_public();
         let mut secrets = BTreeMap::new();
+        // A replaced token's bag first, so a value the minter also holds wins.
+        if let Some(old) = &replaced {
+            for (name, value) in self.bag_values(old)? {
+                secrets.insert(name, seal_value(&bag_recipient, value.as_bytes())?);
+            }
+        }
         if copy_bag {
             for (name, value) in self.bag_values(minter)? {
                 secrets.insert(name, seal_value(&bag_recipient, value.as_bytes())?);
@@ -465,15 +503,65 @@ impl TokenBags {
             ssh_keys: Vec::new(),
             ssh_bag_key: None,
         };
-        let mut state = self.lock();
-        if let Some(parent) = &minter.jti {
-            if state.is_revoked(parent) {
-                return Err(TokenError::Forbidden("the minting token is revoked".into()));
+        let mut record = record;
+        {
+            let mut state = self.lock();
+            // SSH keys bound to a live replaced token log in as its
+            // successor, with the successor's bag key sealed as a binding
+            // seals it. Revoking the old token below unbinds them there.
+            if let Some(old) = replaced.as_ref().and_then(|old| old.jti.as_ref()) {
+                let keys = state
+                    .records
+                    .get(old)
+                    .filter(|_| !state.is_revoked(old))
+                    .map(|old| old.ssh_keys.clone())
+                    .unwrap_or_default();
+                if !keys.is_empty() {
+                    record.ssh_keys = keys;
+                    record.ssh_bag_key =
+                        Some(STANDARD.encode(self.keys.seal(claims.bag_identity.as_bytes())?));
+                }
             }
+            if let Some(parent) = &minter.jti {
+                if state.is_revoked(parent) {
+                    return Err(TokenError::Forbidden("the minting token is revoked".into()));
+                }
+            }
+            self.persist_record(&jti, &record)?;
+            state.records.insert(jti.clone(), record.clone());
         }
-        self.persist_record(&jti, &record)?;
-        state.records.insert(jti.clone(), record.clone());
-        Ok(MintedJwt { token, jti, record })
+        // Revoking here (not through `DELETE /v1/tokens`) does not retire
+        // the old token's sessions: they move to this one.
+        let (replaced, revoked) = match replaced.and_then(|old| old.jti) {
+            Some(old) => {
+                let revoked = self.revoke(minter, &old)?;
+                (Some(old), revoked)
+            }
+            None => (None, Vec::new()),
+        };
+        Ok(MintedJwt {
+            token,
+            jti,
+            record,
+            replaced,
+            revoked,
+        })
+    }
+
+    /// The token `presented` is, when this runner issued it and still keeps
+    /// its record, whether or not it expired or was revoked: what a
+    /// replacement takes over. Its bag key comes along, so a bag that a
+    /// revocation did not empty can be copied.
+    fn issued(&self, presented: &str) -> Option<Token> {
+        let claims = self.keys.open(presented).ok()?;
+        let state = self.lock();
+        let record = state.records.get(&claims.jti)?;
+        if !crate::constant_time::eq(&record.hash, &durable_id(presented)) {
+            return None;
+        }
+        let mut token = record.grant(&claims.jti);
+        token.bag = Some(BagKey(claims.bag_identity));
+        Some(token)
     }
 
     /// Every value in `token`'s bag, decrypted with the key it carries. Empty
@@ -954,6 +1042,66 @@ mod tests {
             .revoke(&admin, root.jti.as_deref().unwrap())
             .unwrap();
         assert!(restarted.validate(&sibling_raw).is_none());
+    }
+
+    #[test]
+    fn a_replacement_takes_the_bag_and_revokes_the_old_token() {
+        let r = runner();
+        let (old_raw, old) = r.mint(&r.admin(), request(&[scope::ACP]));
+        let old_jti = old.jti.clone().unwrap();
+        r.bags()
+            .set_secret(&r.admin(), &old_jti, "KEPT", "kept-value")
+            .unwrap();
+        let replaces = |raw: &str| MintRequest {
+            replaces: Some(ReplacedToken(raw.to_string())),
+            ..request(&[scope::ACP, scope::SESSION_CREATE])
+        };
+
+        // Only the administrator replaces.
+        let (_, minter) = r.mint(
+            &r.admin(),
+            request(&[scope::TOKENS_MINT, scope::ACP, scope::SESSION_CREATE]),
+        );
+        assert!(matches!(
+            r.bags().mint(&minter, replaces(&old_raw)),
+            Err(TokenError::Forbidden(_))
+        ));
+        assert!(r.store.validate(&old_raw).is_some());
+
+        // An SSH key bound to the old token moves with it.
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKeyOfTheT3Box box";
+        assert!(r.bags().bind_ssh_key(&old_raw, key).unwrap());
+
+        let minted = r.bags().mint(&r.admin(), replaces(&old_raw)).unwrap();
+        assert_eq!(minted.replaced.as_deref(), Some(old_jti.as_str()));
+        assert_eq!(minted.revoked, vec![old_jti.clone()]);
+        assert!(
+            r.store.validate(&old_raw).is_none(),
+            "the old token is revoked"
+        );
+        let new = r.store.validate(&minted.token).expect("validates");
+        assert_eq!(r.bags().bag_values(&new).unwrap()["KEPT"], "kept-value");
+        let by_key = r.bags().ssh_key_token(key).expect("the key logs in");
+        assert_eq!(by_key.jti, new.jti);
+        assert_eq!(by_key.bag, new.bag, "with the new token's bag key");
+
+        // A revoked token still names its id; its emptied bag copies nothing.
+        let again = r.bags().mint(&r.admin(), replaces(&old_raw)).unwrap();
+        assert_eq!(again.replaced.as_deref(), Some(old_jti.as_str()));
+        let again_token = r.store.validate(&again.token).unwrap();
+        assert!(r.bags().bag_values(&again_token).unwrap().is_empty());
+
+        // Another runner's token, or no token at all, replaces nothing.
+        let other = runner();
+        let foreign = other
+            .bags()
+            .mint(&other.admin(), request(&[scope::ACP]))
+            .unwrap();
+        for raw in [foreign.token.as_str(), "not-a-token"] {
+            let minted = r.bags().mint(&r.admin(), replaces(raw)).unwrap();
+            assert_eq!(minted.replaced, None);
+        }
+        assert!(other.store.validate(&foreign.token).is_some());
     }
 
     #[test]

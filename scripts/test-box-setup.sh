@@ -4,8 +4,11 @@
 # A non-root user runs setup twice in debian:stable-slim with stub `systemctl`,
 # `loginctl`, `t3` and (unless --apt) `bwrap` on PATH, then checks what a real
 # host would end up with: the systemd user unit, T3's settings.json with the Rig
-# provider, the runtime token and T3's service.env pointing at the runtime,
-# `[acp] agents` in the rig config, and a second run that changes nothing.
+# provider, the administrative token, T3's scoped token and T3's service.env
+# pointing at the runtime, `[acp] agents` in the rig config, and a second run
+# that changes nothing. The runtime is a stub on the host's loopback
+# (`/healthz` and `/v1/tokens` in Python, the container on the host network):
+# it mints a JWT-shaped token for any 64-hex administrative token.
 # No systemd, T3 download or network is involved, except `--apt`,
 # which installs Debian's real bubblewrap so the sandbox check probes a real
 # user namespace (a rootless container usually refuses one; the step then
@@ -54,9 +57,15 @@ binary="$(cd "$(dirname "$binary")" && pwd)/$(basename "$binary")"
 [ -x "$binary" ] || { echo "test-box-setup: $binary is not executable" >&2; exit 2; }
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+stub=""
+trap '[ -n "$stub" ] && kill "$stub" 2>/dev/null; rm -rf "$work"' EXIT
 mkdir -p "$work/stubs" "$work/rig"
 cp "$binary" "$work/rig/rig"
+
+python3 "$root/scripts/box-stub-runtime.py" "$work/port" &
+stub=$!
+for _ in $(seq 50); do [ -s "$work/port" ] && break; sleep 0.1; done
+port="$(cat "$work/port")"
 
 cat > "$work/stubs/systemctl" <<'EOF'
 #!/bin/sh
@@ -108,6 +117,7 @@ cat > /tmp/run.sh <<'INNER'
 set -eu
 fail() { echo "FAIL: $*" >&2; exit 1; }
 export HOME=/home/box USER=box PATH=/opt/stubs:/usr/local/bin:/usr/bin:/bin STUB_STATE=/tmp/state
+export RIG_RUNTIME_PORT="$BOX_PORT" RIG_BOX_RUNTIME_WAIT_SECS=10
 mkdir -p "$HOME/.config/rig"
 printf '[analytics]\nenabled = false\n' > "$HOME/.config/rig/config.toml"
 set +e
@@ -126,12 +136,17 @@ else
 fi
 unit="$HOME/.config/systemd/user/rig-runtime.service"
 grep -q 'Environment="RIG_RUNTIME_PLAIN=1"' "$unit" || fail "unit: $(cat "$unit")"
-grep -q 'runtime start --foreground" "/home/box/.config/rig/box-runtime-token" "/opt/rig/rig"' "$unit" || fail "unit: $(cat "$unit")"
+grep -q 'runtime start --foreground" "/home/box/.config/rig/box-admin-token" "/opt/rig/rig"' "$unit" || fail "unit: $(cat "$unit")"
+admin="$(cat "$HOME/.config/rig/box-admin-token")"
+[ "${#admin}" = 64 ] || fail "admin token: $admin"
 token="$(cat "$HOME/.config/rig/box-runtime-token")"
-[ "${#token}" = 64 ] || fail "token: $token"
-[ "$(stat -c %a "$HOME/.config/rig/box-runtime-token")" = 600 ] || fail "token file mode"
-grep -qx "RIG_RUNTIME_URL=http://127.0.0.1:7443" "$HOME/.t3/service.env" || fail "service.env: $(cat "$HOME/.t3/service.env")"
+[ "$token" = rigjwt1.stub.1 ] || fail "T3 token: $token"
+for file in box-admin-token box-runtime-token; do
+  [ "$(stat -c %a "$HOME/.config/rig/$file")" = 600 ] || fail "$file mode"
+done
+grep -qx "RIG_RUNTIME_URL=http://127.0.0.1:$BOX_PORT" "$HOME/.t3/service.env" || fail "service.env: $(cat "$HOME/.t3/service.env")"
 grep -qx "RIG_RUNTIME_TOKEN=$token" "$HOME/.t3/service.env" || fail "service.env token"
+if grep -q "$admin" "$HOME/.t3/service.env"; then fail "the administrative token reached T3"; fi
 grep -q -- '--user start rig-runtime.service' /tmp/state/systemctl.log || fail "runtime not started"
 grep -q 'up --yes --no-connect --no-lan' /tmp/state/t3.log || fail "t3 up not run"
 grep -q '"commandPath": "/opt/rig/rig"' "$HOME/.t3/userdata/settings.json" || fail "settings: $(cat "$HOME/.t3/userdata/settings.json")"
@@ -150,11 +165,12 @@ set -e
 tail -n +"$((before + 1))" /tmp/state/systemctl.log | grep -Eq '^--user (daemon-reload|enable|start|restart)( |$)' && fail "second run touched systemd"
 [ "$(grep -c '^up ' /tmp/state/t3.log)" = 1 ] || fail "t3 up ran twice"
 [ "$(cat "$HOME/.t3/userdata/settings.json")" = "$settings" ] || fail "settings rewritten"
+[ "$(cat "$HOME/.config/rig/box-runtime-token")" = "$token" ] || fail "a valid T3 token was re-minted"
 /opt/rig/rig box status
 echo "test-box-setup: ok"
 INNER
 chmod +x /tmp/run.sh
-su box -s /bin/sh -c "BOX_APT=$BOX_APT /tmp/run.sh"
+su box -s /bin/sh -c "BOX_APT=$BOX_APT BOX_PORT=$BOX_PORT /tmp/run.sh"
 EOF
 chmod +x "$work/inside.sh"
 
@@ -162,4 +178,4 @@ mounts=(-v "$work/stubs:/opt/stubs:ro" -v "$work/rig:/opt/rig:ro" -v "$work/insi
 if grep -q '/nix/store' <(head -c 4096 "$binary" | tr -c '[:print:]' '\n'); then
   mounts+=(-v /nix:/nix:ro)
 fi
-"$engine" run --rm -e BOX_APT="$apt" "${mounts[@]}" "$image" /bin/sh /opt/inside.sh
+"$engine" run --rm --network host -e BOX_APT="$apt" -e BOX_PORT="$port" "${mounts[@]}" "$image" /bin/sh /opt/inside.sh

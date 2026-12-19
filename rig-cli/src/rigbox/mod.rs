@@ -4,5 +4,6 @@
 //! `cli::commands::rigbox`. Design: `docs/superpowers/specs/2026-12-19-rig-box-design.md`.
 
 pub mod t3_settings;
+pub mod t3_token;
 pub mod unit;
 pub mod userns;

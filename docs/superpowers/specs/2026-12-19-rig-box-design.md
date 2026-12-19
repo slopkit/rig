@@ -15,7 +15,7 @@ the box's agents, and the user can reach it from T3 desktop, web or mobile.
 
 | Component | How it runs | Notes |
 |---|---|---|
-| `rig-runtime` | user service | plain HTTP on loopback `127.0.0.1:7443` (`RIG_RUNTIME_PLAIN=1`), token in `~/.config/rig/box-runtime-token` (ADR rule 1 as amended) |
+| `rig-runtime` | user service | plain HTTP on loopback `127.0.0.1:7443` (`RIG_RUNTIME_PLAIN=1`), administrative token in `~/.config/rig/box-admin-token`, T3's scoped JWT in `~/.config/rig/box-runtime-token` (ADR rule 1 as amended; see [T3's scoped token](#t3s-scoped-token)) |
 | `t3` | user service (`t3 serve`, or `t3 up` on non-NixOS) | pinned version |
 | T3 browser | `t3 browser setup` once | headless Chromium for previews |
 | Caddy (optional) | system service | one hostname, ACME HTTP-01, proxies to T3 |
@@ -69,15 +69,13 @@ changes. Root-only fixes are printed, never run.
   (or the global sysctl).
 - **Runtime access** (decided 2026-12-19, same convention as the NixOS
   module): plain HTTP on `127.0.0.1:7443` (`RIG_RUNTIME_PLAIN=1`,
-  `RIG_RUNTIME_PORT`), the administrative token generated once into
-  `~/.config/rig/box-runtime-token` (hex, mode 0600) and read by the unit
-  at start, `runtime.json` written by the runtime start. T3's server gets
-  `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN` in its environment (on other Linux
-  through `~/.t3/service.env`), and the `rig acp` it starts per thread inherits
-  them; the provider instance carries no environment of its own. Not a minted
-  JWT (`rig token mint --scope acp --scope session:create`): it would need the
-  runtime up during setup, `upload` for image attachments, and a re-mint when
-  the runner key changes, and both installers would have to do it the same way.
+  `RIG_RUNTIME_PORT`), the administrative token generated once and read by
+  the unit at start, `runtime.json` written by the runtime start. T3's server
+  gets `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN` in its environment (on other
+  Linux through `~/.t3/service.env`), and the `rig acp` it starts per thread
+  inherits them; the provider instance carries no environment of its own.
+  ~~Not a minted JWT~~ Superseded: T3's token is a minted JWT, see
+  [T3's scoped token](#t3s-scoped-token).
   The unit records the rig runtime version, so rerunning setup after
   `rig update` rewrites and restarts it.
 - **T3** (decided 2026-12-19): pinned to the nightly
@@ -306,14 +304,16 @@ not settle:
   `rig-box-t3` start at boot without lingering and order against each other.
   The T3 unit `Requires` the runtime.
 - **Runtime access, the same as `rig box setup`.** Plain HTTP on
-  `127.0.0.1` on `runtime.port` (7443). The unit generates the token once into
-  `~/.config/rig/box-runtime-token` (32 random bytes as 64 hex characters, no
-  newline, mode 0600), exports it as `RIG_RUNTIME_TOKEN` and runs
+  `127.0.0.1` on `runtime.port` (7443). The unit generates the administrative
+  token once into `~/.config/rig/box-admin-token` (32 random bytes as 64 hex
+  characters, no newline, mode 0600; until T3 got its own token this file was
+  `box-runtime-token`), exports it as `RIG_RUNTIME_TOKEN` and runs
   `rig runtime start --foreground`, so `runtime.json` is written by the same
   code as on other Linux and `supervisor::background`'s plain-loopback
   fallback finds it. `RIG_RUNTIME_BIN` names the packaged runtime. T3's unit
-  carries `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN`; the system also sets
-  `RIG_RUNTIME_URL` for shells.
+  carries `RIG_RUNTIME_URL` and T3's scoped `RIG_RUNTIME_TOKEN`, minted by
+  `rig-box-t3-token` ([T3's scoped token](#t3s-scoped-token)); the system also
+  sets `RIG_RUNTIME_URL` for shells.
 - **`runtime.ssh.listen`** (default off) sets `RIG_SSH_LISTEN` for the
   runtime's built-in SSH server. Not exercised by the VM test.
 - **Provider command.** `commandPath` is `/run/current-system/sw/bin/rig`, so
@@ -337,12 +337,18 @@ not settle:
 - **VM test** (`checks.x86_64-linux.rig-box`, `nix/rig-box/test.nix`), the
   end-to-end check of the stack, offline: services up as the user, seeded
   provider next to a user's own instance, idempotent seeding, `[acp] agents`,
-  the token file and `runtime.json`, `rig` in a shell with and without
+  the token files and `runtime.json` (T3's environment holds the JWT, never
+  the administrative token; rerunning `rig-box-t3-token` keeps a valid
+  token), `rig` in a shell with and without
   `RIG_RUNTIME_URL` (one runtime process), the `model` option of `rig acp`
   listing echo, claude-code and codex, a T3 thread turn (`t3 thread start …
   --provider rig --model echo --worktree main --wait`) with exactly one
   `echo` session whose host workdir is the thread's worktree at the same
-  guest path, `rig shell .` in that worktree reaching that session, and a JWT
+  guest path and owned by T3's token, `rig shell .` in that worktree reaching
+  that session with the owner's administrative token and with T3's token, a
+  revoked T3 token re-minted by `rig-box-t3-token` (T3 restarts with the new
+  one, the thread's next turn runs in the same session, which the new token
+  owns, and `rig shell .` reaches it), and a JWT
   minted on the box (`acp`, `session:create`, `--agent echo`, a bag secret)
   used by a second `rig acp --runtime http://127.0.0.1:7443` client: codex is
   refused, echo binds, and during a held prompt the bag value is in the
@@ -351,3 +357,92 @@ not settle:
   the test reads `/proc/<pid>/environ`. claude-code and codex are listed
   only: no credentials, no turn. Not covered: Caddy, Connect, the browser,
   the desktop SSH launcher, the SSH server.
+
+## T3's scoped token
+
+Decided 2026-12-19, both installers. The first version gave T3 the
+runtime's administrative token; T3's server environment is inherited by
+every thread terminal, preview browser and other provider T3 starts, so the
+token that can stop any session, read every transcript and mint tokens sat
+in all of them.
+
+- **Two files.** `~/.config/rig/box-admin-token` holds the administrative
+  token (64 hex, mode 0600). The runtime unit reads it, and
+  `rig runtime start --foreground` writes it into `runtime.json`, so the box
+  owner's `rig` (an SSH login, a shell on the box) stays administrator:
+  `rig runtime`, `rig token`, `rig session` and `rig shell` on any session
+  keep working. `~/.config/rig/box-runtime-token` (mode 0600) holds T3's JWT,
+  and T3's environment carries only that. A box set up before the split kept
+  the administrative token in `box-runtime-token`; both installers move it
+  to `box-admin-token` unchanged (`runtime.json`, runner logins and sessions
+  are unaffected) and then mint T3's token over it.
+- **Scopes.** `acp` (the `/v1/acp` WebSocket: `session/new`, `session/load`,
+  prompts, `_rig/agents`, `session/set_config_option`; and `rig shell`, which
+  takes `acp` on the sessions the token reaches), `session:create` (the
+  bind that creates the session), `upload` (an image attachment,
+  `POST /v1/sessions/{id}/files`). Nothing else: `rig acp` calls no other
+  route on a local runtime.
+- **No `agents` claim.** The runner's `[acp] agents` catalog already decides
+  what T3's picker offers; a copy in the token would need a re-mint and a T3
+  restart whenever that list changes, for no gain on a one-user box. No
+  expiry: the token is re-minted when it stops validating.
+- **Label** `t3 on <hostname>`.
+- **Idempotent check, one implementation.** `rig box token` (`rigbox::t3_token`)
+  waits for `/healthz`, presents T3's token to `GET /v1/tokens` and keeps it
+  when the runtime answers with exactly these scopes and no agent list. A
+  401 (revoked, expired, minted with another runner key, record wiped),
+  other scopes, a missing file or the administrative token of the old layout
+  mint a new one with the administrative token. Setup does this in step 3
+  (asking first) and writes the new token into `service.env`, which restarts
+  an installed T3 service; `rig box status` reports a token that needs
+  minting. The NixOS module runs it as the oneshot `rig-box-t3-token`
+  (`User=` the box user, `After=`/`Requires=` the runtime, `PartOf=` it so a
+  runtime restart reruns the check), and `rig-box-t3` `Requires=` and orders
+  after it: rerunning the oneshot (`systemctl restart rig-box-t3-token`)
+  restarts T3, so a new token always reaches T3's environment.
+- **Ownership survives a re-mint.** A JWT reaches only the sessions it
+  created (`token_jti` on the session), so a fresh token would strand every
+  T3 thread: `session/load` would answer "unknown session". The mint carries
+  `replaces: <old token>` (administrator only): the runtime opens the old
+  token (signature and record, ignoring expiry and revocation), copies its
+  bag into the new one, revokes it, and moves every session whose
+  `token_jti` is the old `jti` to the new one
+  (`SessionRegistry::transfer_token_sessions`), so `Token::reaches_session`
+  (the one ownership rule, which matches a JWT by `token_jti`) gives them to
+  the new token on every surface. SSH keys bound to a live old token move to
+  the new one, with its bag key sealed as a binding seals it. A replacement
+  is not a revocation of the old token's work: its sessions are not retired
+  (stopped and archived) as `DELETE /v1/tokens/{id}` retires them. Tokens the
+  old one minted are revoked with it and their sessions retired. The answer
+  reports `replaced: { id, sessions, retired }`.
+- **Revoking T3's token by hand retires its threads, and re-minting gives
+  them back.** `rig token revoke` on T3's token is a revocation: its sessions
+  stop and are archived, with their files. The next `rig box token` (setup,
+  or the oneshot) replaces the revoked token, the archived sessions move to
+  the new one as they are, and each thread's next turn resumes its session
+  through `session/load`, as for any archived session. Nothing is woken
+  eagerly; a thread nobody opens stays archived and ages out as usual. Alternatives: a stable parent minting
+  children does not help, because a JWT does not reach sessions its
+  descendants or siblings created; matching ownership by `sub` would make
+  every token with the same label share sessions. A token the runner cannot
+  open (its key changed, which means its data directory was replaced)
+  replaces nothing; its sessions, if any survived, stay reachable by the
+  administrator only.
+- **Shells.** The owner's shell uses the administrative token from
+  `runtime.json` and reaches every session. A T3 thread terminal inherits
+  T3's environment, so `rig` there uses T3's JWT: `rig shell .` reaches the
+  thread's session (T3's token created it), administrative commands do not
+  work there.
+- **A JWT never starts a runtime.** When `RIG_RUNTIME_URL` names a runtime
+  that does not answer, `supervisor::background` used to start one with
+  `RIG_RUNTIME_TOKEN` as its administrative secret and rewrite `runtime.json`.
+  It now refuses when that variable holds a JWT (`rigjwt1.…`), so a `rig acp`
+  T3 starts while the runtime is down fails with a message instead of
+  starting a runtime whose administrator is T3's token.
+- **Trust boundary.** Unchanged: the box user can read both files. The split
+  keeps the administrative token out of T3's process tree and environment,
+  not away from code running as that user.
+- **Not migrated.** Sessions T3 created with the administrative token before
+  the split have no `token_jti`; T3's new token does not reach them, so those
+  threads fail to load in T3. `rig shell` from the owner's shell still
+  reaches them. The box shipped the same day, so no adoption path exists.

@@ -652,6 +652,24 @@ impl RuntimeClient {
             .map_err(|e| RigError::new(format!("invalid token response: {e}")))
     }
 
+    /// `GET /v1/tokens` with this client's token: the listing when the runtime
+    /// accepts the token (a JWT sees itself first, then what it minted),
+    /// `None` when it answers 401 (revoked, expired, another runner's, or
+    /// not a token at all).
+    pub async fn own_tokens(&self) -> Result<Option<Vec<serde_json::Value>>, RigError> {
+        let response = self
+            .authed(reqwest::Method::GET, "/v1/tokens")
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(None);
+        }
+        let body: serde_json::Value =
+            Self::decoded(response, "token listing failed", "invalid token listing").await?;
+        Ok(Some(body["tokens"].as_array().cloned().unwrap_or_default()))
+    }
+
     /// `DELETE /v1/tokens/{id}`.
     pub async fn revoke_token(&self, id: &str) -> Result<bool, RigError> {
         let response = self

@@ -136,7 +136,8 @@ async fn show(
 
 /// `POST /v1/tokens`: mint. The administrator mints anything; a JWT with
 /// `tokens:mint` mints a child no wider than itself. The token is in this
-/// response and nowhere else.
+/// response and nowhere else. With `replaces` (administrator only) the new
+/// token also takes over the old one's sessions: `replaced: { id, sessions }`.
 async fn mint(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -160,9 +161,51 @@ async fn mint(
                 Err(_) => json!({ "id": minted.jti }),
             };
             body["token"] = json!(minted.token);
+            if let Some(old) = &minted.replaced {
+                // The replaced token's sessions move first, so retiring its
+                // descendants' below never reaches them.
+                let moved = hand_over(&state, old, &minted.jti).await;
+                let descendants: Vec<String> = minted
+                    .revoked
+                    .iter()
+                    .filter(|jti| *jti != old)
+                    .cloned()
+                    .collect();
+                let retired = if descendants.is_empty() {
+                    Vec::new()
+                } else {
+                    retire_sessions(&state, &descendants, None).await
+                };
+                body["replaced"] = json!({
+                    "id": old,
+                    "sessions": moved,
+                    "retired": retired,
+                });
+            }
             (StatusCode::CREATED, Json(body)).into_response()
         }
         Err(err) => error(err),
+    }
+}
+
+/// Move the sessions the replaced token `old` owned to `new`, so a client
+/// whose token was rotated keeps its threads. Returns how many moved; a store
+/// failure is logged and counts none.
+async fn hand_over(state: &AppState, old: &str, new: &str) -> usize {
+    let registry = state.registry.clone();
+    let (old, new) = (old.to_string(), new.to_string());
+    let moved = tokio::task::spawn_blocking(move || {
+        registry.transfer_token_sessions(&old, &new).map_err(|err| {
+            tracing::warn!(
+                "token {new} replaces {old}: sessions not moved: {}",
+                err.message
+            );
+        })
+    })
+    .await;
+    match moved {
+        Ok(Ok(ids)) => ids.len(),
+        _ => 0,
     }
 }
 

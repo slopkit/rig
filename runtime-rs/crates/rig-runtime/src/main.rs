@@ -4364,4 +4364,151 @@ pub(crate) mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(state.tokens.validate(&first).is_none());
     }
+
+    /// Replacing a live token is not a revocation of its work: its sessions
+    /// move to the new token and keep their status. Tokens it minted are
+    /// revoked with it, and their sessions retired as on any revocation.
+    #[tokio::test]
+    async fn a_replacement_keeps_the_old_tokens_sessions_and_retires_its_childrens() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (old, jti) = mint_jwt(
+            &state,
+            json!({"scopes": ["acp", "session:create", "tokens:mint"]}),
+        )
+        .await;
+        let (status, child) = call(
+            state.clone(),
+            post("/v1/tokens", Some(&old), r#"{"scopes":["session:create"]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{child}");
+        let child_jti = child["id"].as_str().unwrap().to_string();
+        let bag = |jti: &str| {
+            Some(rig_runtime_core::session::SessionBag {
+                jti: jti.to_string(),
+                values: Default::default(),
+            })
+        };
+        let olds = seed_owned(&state, dir.path(), bag(&jti), None, SessionStatus::Stopped);
+        let childs = seed_owned(
+            &state,
+            dir.path(),
+            bag(&child_jti),
+            None,
+            SessionStatus::Stopped,
+        );
+
+        let (status, answer) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some("global-token"),
+                &json!({ "scopes": ["acp", "session:create"], "replaces": old }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(
+            answer["replaced"],
+            json!({ "id": jti, "sessions": 1, "retired": [childs] })
+        );
+        let kept = state.registry.get(&olds).unwrap().unwrap();
+        assert_eq!(kept.status, SessionStatus::Stopped, "not retired");
+        assert_eq!(kept.token_jti.as_deref(), answer["id"].as_str());
+        let retired = state.registry.get(&childs).unwrap().unwrap();
+        assert_eq!(retired.status, SessionStatus::Archived);
+        assert!(state.tokens.validate(&old).is_none());
+    }
+
+    /// A box re-mints T3's token when it stops validating: the replacement
+    /// owns the sessions the old one created, so the editor's threads load.
+    #[tokio::test]
+    async fn a_replacement_token_owns_the_sessions_of_the_one_it_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let mint = |body: serde_json::Value, bearer: &'static str| {
+            post("/v1/tokens", Some(bearer), &body.to_string())
+        };
+        let scopes = json!(["acp", "session:create", "upload"]);
+        let (status, first) = call(
+            state.clone(),
+            mint(
+                json!({ "label": "t3 on box", "scopes": scopes }),
+                "global-token",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let old = first["token"].as_str().unwrap().to_string();
+        let old_id = first["id"].as_str().unwrap().to_string();
+        let (status, created) = call(
+            state.clone(),
+            post("/v1/sessions", Some(&old), r#"{"agent":"deepwriter"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let session = created["id"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{old_id}"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Only the administrator replaces a token.
+        let (status, child) = call(
+            state.clone(),
+            mint(
+                json!({ "scopes": ["tokens:mint", "acp", "session:create"] }),
+                "global-token",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let minter = child["token"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some(&minter),
+                &json!({ "scopes": ["acp"], "replaces": old }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, second) = call(
+            state.clone(),
+            mint(
+                json!({ "label": "t3 on box", "scopes": scopes, "replaces": old }),
+                "global-token",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{second}");
+        assert_eq!(
+            second["replaced"],
+            json!({ "id": old_id, "sessions": 1, "retired": [] })
+        );
+        let new = second["token"].as_str().unwrap().to_string();
+        let new_id = second["id"].as_str().unwrap().to_string();
+        // Revoking retired the session; the replacement owns it as it is,
+        // archived, and a resume or `session/load` brings it back.
+        let record = state.registry.get(&session).unwrap().unwrap();
+        assert_eq!(record.token_jti.as_deref(), Some(new_id.as_str()));
+        assert_eq!(record.status, SessionStatus::Archived);
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{session}"), Some(&new)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{session}"), Some(&old)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
 }

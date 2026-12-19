@@ -3,17 +3,140 @@
 //! scripts that record their arguments. Nothing reaches the real systemd, T3
 //! install or settings: with `PATH` limited to the stubs, a step that called a
 //! program the test did not stub would fail instead of touching the host.
+//!
+//! The runtime is an in-process stub of `/healthz` and `/v1/tokens` on a free
+//! port (`RIG_RUNTIME_PORT`): it mints `rigjwt1.stub.<n>` tokens for the
+//! administrative token in the box's `box-admin-token`, answers a JWT's own
+//! listing, and records what each mint asked for.
 #![cfg(unix)]
 
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{json, Value};
 
 struct Host {
     base: PathBuf,
     stubs: PathBuf,
     state: PathBuf,
+    runtime: Runtime,
+    _tokio: tokio::runtime::Runtime,
+}
+
+#[derive(Clone)]
+struct Runtime {
+    port: u16,
+    admin_file: PathBuf,
+    inner: Arc<Mutex<Minted>>,
+}
+
+#[derive(Default)]
+struct Minted {
+    /// `(token, id, scopes, revoked)`.
+    tokens: Vec<(String, String, Value, bool)>,
+    /// Every mint body, `replaces` swapped for the id of the token it named.
+    requests: Vec<Value>,
+}
+
+fn bearer(headers: &HeaderMap) -> String {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("")
+        .to_string()
+}
+
+async fn healthz() -> Response {
+    Json(json!({ "ok": true, "service": "rig-runtime", "version": "stub" })).into_response()
+}
+
+async fn list(State(rt): State<Runtime>, headers: HeaderMap) -> Response {
+    let presented = bearer(&headers);
+    let inner = rt.inner.lock().unwrap();
+    match inner
+        .tokens
+        .iter()
+        .find(|(token, _, _, revoked)| *token == presented && !revoked)
+    {
+        Some((_, id, scopes, _)) => Json(json!({ "tokens": [{
+            "id": id, "kind": "jwt", "label": "t3", "scopes": scopes,
+            "createdAt": 1, "expiresAt": 0, "secrets": [], "revoked": false,
+        }] }))
+        .into_response(),
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+async fn mint(State(rt): State<Runtime>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let admin = std::fs::read_to_string(&rt.admin_file).unwrap_or_default();
+    if admin.trim().is_empty() || bearer(&headers) != admin.trim() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut inner = rt.inner.lock().unwrap();
+    let n = inner.tokens.len() + 1;
+    let (token, id) = (format!("rigjwt1.stub.{n}"), format!("t{n}"));
+    let mut answer = json!({ "id": id, "kind": "jwt", "token": token });
+    let mut seen = body.clone();
+    if let Some(old) = body["replaces"].as_str() {
+        if let Some(entry) = inner.tokens.iter_mut().find(|entry| entry.0 == old) {
+            entry.3 = true;
+            answer["replaced"] = json!({ "id": entry.1, "sessions": 2 });
+            seen["replaces"] = json!(entry.1);
+        }
+    }
+    inner.requests.push(seen);
+    inner
+        .tokens
+        .push((token, id, body["scopes"].clone(), false));
+    (StatusCode::CREATED, Json(answer)).into_response()
+}
+
+impl Runtime {
+    fn start(admin_file: PathBuf) -> (Self, tokio::runtime::Runtime) {
+        let tokio = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = tokio
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let runtime = Runtime {
+            port,
+            admin_file,
+            inner: Arc::default(),
+        };
+        let app = Router::new()
+            .route("/healthz", get(healthz))
+            .route("/v1/tokens", get(list).post(mint))
+            .with_state(runtime.clone());
+        tokio.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (runtime, tokio)
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.inner.lock().unwrap().requests.clone()
+    }
+
+    fn revoke_all(&self) {
+        for entry in self.inner.lock().unwrap().tokens.iter_mut() {
+            entry.3 = true;
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
 }
 
 const SYSTEMCTL: &str = r#"#!/bin/sh
@@ -72,7 +195,14 @@ impl Host {
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        Self { base, stubs, state }
+        let (runtime, tokio) = Runtime::start(base.join("config/box-admin-token"));
+        Self {
+            base,
+            stubs,
+            state,
+            runtime,
+            _tokio: tokio,
+        }
     }
 
     fn rig(&self, t3_version: &str) -> assert_cmd::Command {
@@ -81,6 +211,8 @@ impl Host {
             .env("STUB_STATE", &self.state)
             .env("STUB_T3_VERSION", t3_version)
             .env("USER", "boxuser")
+            .env("RIG_RUNTIME_PORT", self.runtime.port.to_string())
+            .env("RIG_BOX_RUNTIME_WAIT_SECS", "5")
             .env("T3CODE_HOME", self.t3_home())
             .env_remove("T3CODE_INSTALL_BIN_DIR")
             .env_remove("RIG_BWRAP")
@@ -106,6 +238,18 @@ impl Host {
         std::fs::read_to_string(self.state.join(name)).unwrap_or_default()
     }
 
+    fn admin_token_file(&self) -> PathBuf {
+        self.base.join("config/box-admin-token")
+    }
+
+    fn t3_token_file(&self) -> PathBuf {
+        self.base.join("config/box-runtime-token")
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_default()
+    }
+
     fn user_config(&self) -> String {
         std::fs::read_to_string(common::user_config_path(&self.base)).unwrap()
     }
@@ -113,6 +257,12 @@ impl Host {
 
 fn stdout(assert: &assert_cmd::assert::Assert) -> String {
     String::from_utf8(assert.get_output().stdout.clone()).unwrap()
+}
+
+fn host_name() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|name| name.trim().to_string())
+        .unwrap_or_default()
 }
 
 fn rig_bin() -> PathBuf {
@@ -138,33 +288,54 @@ fn setup_with_yes_does_every_step_once() {
     let out = stdout(&assert);
 
     let unit = std::fs::read_to_string(host.unit()).expect("unit written");
-    let token_file = host.base.join("config/box-runtime-token");
+    let admin_file = host.admin_token_file();
+    let url = host.runtime.url();
     assert!(
         unit.contains("Environment=\"RIG_RUNTIME_PLAIN=1\""),
         "{unit}"
     );
     assert!(
-        unit.contains("Environment=\"RIG_RUNTIME_PORT=7443\""),
+        unit.contains(&format!(
+            "Environment=\"RIG_RUNTIME_PORT={}\"",
+            host.runtime.port
+        )),
         "{unit}"
     );
+    // The runtime runs with the administrative token; T3 never sees it.
     assert!(
         unit.contains(&format!(
             "runtime start --foreground\" \"{}\" \"{}\"",
-            token_file.display(),
+            admin_file.display(),
             rig_bin().display()
         )),
         "{unit}"
     );
-    let token = std::fs::read_to_string(&token_file).expect("token written");
-    assert_eq!(token.len(), 64, "{token:?}");
-    assert!(!unit.contains(&token), "the token stays out of the unit");
+    let admin = std::fs::read_to_string(&admin_file).expect("admin token written");
+    assert_eq!(admin.len(), 64, "{admin:?}");
+    assert!(!unit.contains(&admin), "the token stays out of the unit");
+    let mode = std::fs::metadata(&admin_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let token = Host::read(&host.t3_token_file());
+    assert_eq!(token, "rigjwt1.stub.1", "T3 holds the minted JWT");
+    let mode = std::fs::metadata(host.t3_token_file())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(
+        host.runtime.requests(),
+        vec![
+            json!({ "label": format!("t3 on {}", host_name()), "scopes": ["acp", "session:create", "upload"] })
+        ]
+    );
     let service_env = std::fs::read_to_string(host.t3_home().join("service.env")).unwrap();
     assert_eq!(
         service_env,
-        format!("RIG_RUNTIME_URL=http://127.0.0.1:7443\nRIG_RUNTIME_TOKEN={token}\n")
+        format!("RIG_RUNTIME_URL={url}\nRIG_RUNTIME_TOKEN={token}\n")
     );
+    assert!(!service_env.contains(&admin));
     assert!(
-        out.contains("export RIG_RUNTIME_URL=http://127.0.0.1:7443"),
+        out.contains(&format!("export RIG_RUNTIME_URL={url}")),
         "{out}"
     );
     let systemctl = host.log("systemctl.log");
@@ -239,10 +410,16 @@ fn setup_with_yes_does_every_step_once() {
     assert_eq!(host.log("t3.log").matches("up --yes").count(), 1);
     assert!(!host.log("t3.log").contains("service restart"));
     assert_eq!(
-        std::fs::read_to_string(&token_file).unwrap(),
-        token,
+        Host::read(&admin_file),
+        admin,
         "the token is generated once"
     );
+    assert_eq!(
+        Host::read(&host.t3_token_file()),
+        token,
+        "a valid token is kept"
+    );
+    assert_eq!(host.runtime.requests().len(), 1, "no second mint");
 
     let assert = host
         .rig(NIGHTLY)
@@ -316,7 +493,9 @@ fn without_yes_or_a_terminal_nothing_changes() {
     );
     assert!(!host.unit().exists());
     assert!(!host.settings().exists());
-    assert!(!host.base.join("config/box-runtime-token").exists());
+    assert!(!host.admin_token_file().exists());
+    assert!(!host.t3_token_file().exists());
+    assert!(host.runtime.requests().is_empty());
     assert!(!host.t3_home().join("service.env").exists());
     assert!(!host.user_config().contains("[acp]"));
     let t3 = host.log("t3.log");
@@ -406,4 +585,137 @@ fn an_unknown_prerelease_suffix_is_not_seeded() {
         .success();
     assert!(stdout(&assert).contains("Argument 1: acp"));
     assert!(!host.settings().exists());
+}
+
+#[test]
+fn a_revoked_t3_token_is_replaced_and_t3_restarted() {
+    let host = Host::new("box-revoked");
+    host.rig(NIGHTLY)
+        .args(["box", "setup", "--yes"])
+        .assert()
+        .success();
+    assert_eq!(Host::read(&host.t3_token_file()), "rigjwt1.stub.1");
+    host.runtime.revoke_all();
+
+    let assert = host
+        .rig(NIGHTLY)
+        .args(["--json", "box", "status"])
+        .assert()
+        .success();
+    let rows: Value = serde_json::from_str(&stdout(&assert)).unwrap();
+    let t3 = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["step"] == "t3")
+        .unwrap();
+    assert_eq!(t3["state"], "todo", "{t3}");
+    assert!(
+        t3["detail"]
+            .as_str()
+            .unwrap()
+            .contains("T3 token needs minting"),
+        "{t3}"
+    );
+
+    let assert = host
+        .rig(NIGHTLY)
+        .args(["box", "setup", "--yes"])
+        .assert()
+        .success();
+    let out = stdout(&assert);
+    assert!(out.contains("the runtime refuses T3's token"), "{out}");
+    assert!(
+        out.contains("it replaces token t1 and owns its 2 session(s)"),
+        "{out}"
+    );
+    assert_eq!(Host::read(&host.t3_token_file()), "rigjwt1.stub.2");
+    assert_eq!(host.runtime.requests()[1]["replaces"], "t1");
+    let env = Host::read(&host.t3_home().join("service.env"));
+    assert!(env.contains("RIG_RUNTIME_TOKEN=rigjwt1.stub.2\n"), "{env}");
+    // T3's service was installed by the first run; it restarts onto the token.
+    assert!(host.log("t3.log").contains("service restart"));
+}
+
+#[test]
+fn a_box_from_before_the_split_keeps_its_admin_token_and_gives_t3_a_jwt() {
+    let host = Host::new("box-legacy");
+    let legacy = "cd".repeat(32);
+    std::fs::create_dir_all(host.base.join("config")).unwrap();
+    std::fs::write(host.t3_token_file(), &legacy).unwrap();
+    std::fs::create_dir_all(host.t3_home()).unwrap();
+    std::fs::write(
+        host.t3_home().join("service.env"),
+        format!(
+            "RIG_RUNTIME_URL={}\nRIG_RUNTIME_TOKEN={legacy}\n",
+            host.runtime.url()
+        ),
+    )
+    .unwrap();
+    let assert = host
+        .rig(NIGHTLY)
+        .args(["box", "setup", "--yes"])
+        .assert()
+        .success();
+    let out = stdout(&assert);
+    assert!(out.contains("moved the administrative token"), "{out}");
+    assert!(out.contains("T3 held the administrative token"), "{out}");
+    assert_eq!(Host::read(&host.admin_token_file()), legacy);
+    assert_eq!(Host::read(&host.t3_token_file()), "rigjwt1.stub.1");
+    // The administrative token is not a JWT: nothing to replace.
+    assert!(host.runtime.requests()[0].get("replaces").is_none());
+    let env = Host::read(&host.t3_home().join("service.env"));
+    assert!(!env.contains(&legacy), "{env}");
+}
+
+#[test]
+fn box_token_mints_once_then_keeps() {
+    let host = Host::new("box-token");
+    let admin = "ef".repeat(32);
+    std::fs::create_dir_all(host.base.join("config")).unwrap();
+    std::fs::write(host.admin_token_file(), &admin).unwrap();
+    let token_file = host.base.join("elsewhere/t3-token");
+    let run = || {
+        let assert = host
+            .rig(NIGHTLY)
+            .args([
+                "--json",
+                "box",
+                "token",
+                "--url",
+                &host.runtime.url(),
+                "--token-file",
+                token_file.to_str().unwrap(),
+                "--label",
+                "t3 on vm",
+                "--wait",
+                "5",
+            ])
+            .assert()
+            .success();
+        serde_json::from_str::<Value>(&stdout(&assert)).unwrap()
+    };
+    let first = run();
+    assert_eq!(first["state"], "minted", "{first}");
+    assert_eq!(first["id"], "t1");
+    let written = Host::read(&token_file);
+    assert_eq!(written, "rigjwt1.stub.1");
+    assert!(
+        !first.to_string().contains(&written),
+        "the token is not printed"
+    );
+    assert_eq!(host.runtime.requests()[0]["label"], "t3 on vm");
+    assert_eq!(run()["state"], "kept");
+    host.runtime.revoke_all();
+    let third = run();
+    assert_eq!(third["state"], "minted");
+    assert_eq!(third["replaced"], json!({ "id": "t1", "sessions": 2 }));
+    assert_eq!(Host::read(&token_file), "rigjwt1.stub.2");
+
+    // Without its administrative token there is nothing to mint with.
+    std::fs::remove_file(host.admin_token_file()).unwrap();
+    host.rig(NIGHTLY)
+        .args(["box", "token", "--url", &host.runtime.url(), "--wait", "1"])
+        .assert()
+        .failure();
 }

@@ -23,6 +23,11 @@ let
 
   runtimeUrl = "http://127.0.0.1:${toString cfg.runtime.port}";
   rigConfigDir = "${home}/.config/rig";
+  # The runtime's administrative token: the runtime unit and the box owner's
+  # `rig` (through runtime.json) use it, T3 never does.
+  adminTokenFile = "${rigConfigDir}/box-admin-token";
+  # T3's scoped JWT (acp, session:create, upload), minted by
+  # rig-box-t3-token. Before the split this file held the administrative token.
   tokenFile = "${rigConfigDir}/box-runtime-token";
   # The rig on the system PATH, not a store path: a rig upgrade then needs no
   # change to T3's settings and no T3 restart.
@@ -44,12 +49,18 @@ let
     set -euo pipefail
     umask 077
     mkdir -p ${lib.escapeShellArg rigConfigDir}
-    # The box token, as `rig box setup` writes it: 32 random bytes as 64 hex
-    # characters, no newline, mode 0600, generated once.
-    if [ ! -s ${lib.escapeShellArg tokenFile} ]; then
-      ${pkgs.coreutils}/bin/head -c 32 /dev/urandom | ${pkgs.coreutils}/bin/od -An -tx1 \
-        | ${pkgs.coreutils}/bin/tr -d ' \n' > ${lib.escapeShellArg tokenFile}.tmp
-      mv ${lib.escapeShellArg tokenFile}.tmp ${lib.escapeShellArg tokenFile}
+    # The administrative token, as `rig box setup` writes it: 32 random bytes
+    # as 64 hex characters, no newline, mode 0600, generated once. A box set
+    # up before T3 got its own token kept the administrative one in
+    # box-runtime-token: it moves here unchanged.
+    if [ ! -s ${lib.escapeShellArg adminTokenFile} ]; then
+      if ${pkgs.gnugrep}/bin/grep -qxE '[0-9a-f]{64}' ${lib.escapeShellArg tokenFile} 2>/dev/null; then
+        cp ${lib.escapeShellArg tokenFile} ${lib.escapeShellArg adminTokenFile}.tmp
+      else
+        ${pkgs.coreutils}/bin/head -c 32 /dev/urandom | ${pkgs.coreutils}/bin/od -An -tx1 \
+          | ${pkgs.coreutils}/bin/tr -d ' \n' > ${lib.escapeShellArg adminTokenFile}.tmp
+      fi
+      mv ${lib.escapeShellArg adminTokenFile}.tmp ${lib.escapeShellArg adminTokenFile}
     fi
     ${lib.optionalString (cfg.agents != null) ''
       ${python}/bin/python3 -I ${./acp-agents.py} ${lib.escapeShellArg "${rigConfigDir}/config.toml"} \
@@ -63,7 +74,7 @@ let
   # finds the box runtime even without RIG_RUNTIME_URL.
   startRuntime = pkgs.writeShellScript "rig-box-runtime" ''
     set -euo pipefail
-    RIG_RUNTIME_TOKEN="$(cat ${lib.escapeShellArg tokenFile})"
+    RIG_RUNTIME_TOKEN="$(cat ${lib.escapeShellArg adminTokenFile})"
     export RIG_RUNTIME_TOKEN
     exec ${lib.getExe cfg.package} runtime start --foreground
   '';
@@ -76,10 +87,23 @@ let
       --rig ${lib.escapeShellArg rigCommand}
   '';
 
+  # T3's token, as `rig box setup` keeps it: kept while the runtime accepts
+  # it, else minted with the administrative token, replacing the old one so
+  # its sessions (T3's threads) move to the new token.
+  mintT3Token = pkgs.writeShellScript "rig-box-t3-token" ''
+    set -euo pipefail
+    exec ${lib.getExe cfg.package} box token \
+      --url ${lib.escapeShellArg runtimeUrl} \
+      --admin-token-file ${lib.escapeShellArg adminTokenFile} \
+      --token-file ${lib.escapeShellArg tokenFile} \
+      --wait 120
+  '';
+
   startT3 = pkgs.writeShellScript "rig-box-t3" ''
     set -euo pipefail
     # `rig acp`, which T3 starts per thread, inherits these and uses the box
-    # runtime instead of starting a background runtime of its own.
+    # runtime instead of starting a background runtime of its own. The token
+    # is T3's scoped JWT, never the administrative one.
     RIG_RUNTIME_TOKEN="$(cat ${lib.escapeShellArg tokenFile})"
     export RIG_RUNTIME_TOKEN
     exec ${lib.getExe cfg.t3.package} serve \
@@ -319,7 +343,9 @@ in
       pkgs.git
     ];
     # `rig` in a shell on the box talks to the box runtime; the token comes
-    # from ~/.config/rig/runtime.json.
+    # from ~/.config/rig/runtime.json, the administrative one: the box's
+    # owner. A T3 terminal inherits T3's scoped token instead, which still
+    # reaches T3's sessions (`rig shell .`).
     environment.variables.RIG_RUNTIME_URL = runtimeUrl;
 
     systemd.services.rig-box-runtime = {
@@ -360,11 +386,41 @@ in
       };
     };
 
-    systemd.services.rig-box-t3 = {
-      description = "T3 Code server (rig box)";
+    # Between the runtime and T3: make sure T3's token validates, mint it
+    # when not. It reruns whenever the runtime restarts (partOf), and T3
+    # restarts whenever it reruns (T3 requires it), so a new token always
+    # reaches T3's environment.
+    systemd.services.rig-box-t3-token = {
+      description = "T3's scoped runtime token (rig box)";
       wantedBy = [ "multi-user.target" ];
       requires = [ "rig-box-runtime.service" ];
       after = [ "rig-box-runtime.service" ];
+      partOf = [ "rig-box-runtime.service" ];
+      environment = {
+        HOME = home;
+        PATH = lib.mkForce userPath;
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        User = cfg.user;
+        Group = group;
+        UMask = "0077";
+        ExecStart = mintT3Token;
+      };
+    };
+
+    systemd.services.rig-box-t3 = {
+      description = "T3 Code server (rig box)";
+      wantedBy = [ "multi-user.target" ];
+      requires = [
+        "rig-box-runtime.service"
+        "rig-box-t3-token.service"
+      ];
+      after = [
+        "rig-box-runtime.service"
+        "rig-box-t3-token.service"
+      ];
       environment = {
         HOME = home;
         PATH = lib.mkForce userPath;
