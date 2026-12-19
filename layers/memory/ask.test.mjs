@@ -6,6 +6,7 @@ import {
   NO_MEMORY,
   ask,
   config,
+  generationOf,
   handle,
   isEarlierWindow,
   sessionName,
@@ -82,6 +83,57 @@ test("a store's sessions are named by the refresh window they start in", () => {
   assert.ok(!isEarlierWindow(current, slug, current));
   assert.ok(!isEarlierWindow("memory-ask-slopkit-kit-memory-tiered-x-202612191300", slug, current));
   assert.ok(!isEarlierWindow("memory-ask-other-202612191300", slug, current));
+  // A replacement generation belongs to its window.
+  assert.ok(isEarlierWindow("memory-ask-slopkit-kit-memory-tiered-202612191300-2", slug, current));
+  assert.ok(!isEarlierWindow(`${current}-2`, slug, current));
+  assert.equal(generationOf(current, current), 1);
+  assert.equal(generationOf(`${current}-3`, current), 3);
+  assert.equal(generationOf(`${current}-1`, current), 0);
+  assert.equal(generationOf(`${current}-x`, current), 0);
+  assert.equal(generationOf("memory-ask-slopkit-kit-memory-tiered-202612191300", current), 0);
+});
+
+test("a failed session is stopped and replaced by the next generation", async () => {
+  const name = "memory-ask-slopkit-kit-memory-tiered-202612191400";
+  // A real list still shows a stopped session, so the fake keeps it listed.
+  const sessions = [{ id: "dead", title: name }];
+  const runtime = fakeRuntime({
+    sessions,
+    reply: (id) => {
+      if (id === "dead") throw new Error("ACP request cancelled");
+      return "an answer";
+    },
+  });
+  const listed = runtime.connect;
+  runtime.connect = async () => {
+    const acp = await listed();
+    const call = acp.call.bind(acp);
+    acp.call = async (method, params) => {
+      if (method === "session/list") {
+        return { sessions: sessions.map(({ id, title }) => ({ sessionId: id, title })) };
+      }
+      return call(method, params);
+    };
+    return acp;
+  };
+  const out = await ask("Why?", cfg(), deps(runtime, ["MEMORY"]));
+  assert.deepEqual(out, { answer: "an answer" });
+  assert.deepEqual(
+    runtime.log.filter(([m]) => m === "session/close").map(([, p]) => p.sessionId),
+    ["dead"],
+  );
+  const created = runtime.log.find(([m]) => m === "session/new")[1];
+  assert.equal(created._meta.rig.name, `${name}-2`);
+  const prompts = runtime.log.filter(([m]) => m === "prompt").map(([, id, text]) => [id, text.slice(0, 20)]);
+  assert.equal(prompts[0][0], "dead");
+  assert.equal(prompts[1][0], "s1");
+  assert.match(prompts[1][1], /^You are memory-ask/);
+  assert.equal(prompts[2][0], "s1");
+
+  // The next ask goes straight to generation 2.
+  runtime.log.length = 0;
+  assert.deepEqual(await ask("Again?", cfg(), deps(runtime)), { answer: "an answer" });
+  assert.deepEqual(runtime.log.filter(([m]) => m === "prompt").map(([, id]) => id), ["s1"]);
 });
 
 test("the first ask of a window loads the memory, then closes earlier windows", async () => {
@@ -99,6 +151,9 @@ test("the first ask of a window loads the memory, then closes earlier windows", 
   assert.match(prompts[1][2], /^Question from the developer agent:\nWhich port does the relay use\?/);
   const created = runtime.log.find(([m]) => m === "session/new")[1];
   assert.equal(created._meta.rig.agent, "memory-ask");
+  // The guest root is read-only: only the agent home's workdir can be created.
+  assert.equal(created.cwd, "/home/agent/workdir");
+  assert.deepEqual(created._meta.rig.workdir, { kind: "persistent", name: "memory-ask" });
   assert.equal(created._meta.rig.name, "memory-ask-slopkit-kit-memory-tiered-202612191400");
   assert.deepEqual(
     runtime.log.filter(([m]) => m === "session/close").map(([, p]) => p.sessionId),

@@ -24,9 +24,9 @@
 # runtime's host. Without them `ask` answers that it is not configured.
 { lib, layers, pkgs, ... }:
 let
-  # slopkit/mem with `mem dump` and flat-wiki's `grep`.
+  # slopkit/mem 0.6.0: `mem dump` and flat-wiki's `grep`.
   memFlake = builtins.getFlake
-    "git+https://gitlab.techtailors.net/slopkit/mem?ref=main&rev=26f3059305a5a7240b068333f965e20339bf829b";
+    "git+https://gitlab.techtailors.net/slopkit/mem?ref=refs/tags/mem-v0.6.0&rev=aa62b1c71e7625a7be8166a86063294bdfc55b11";
   mem = memFlake.packages.${pkgs.stdenv.hostPlatform.system}.mem;
   memEnv = builtins.readFile ./mem-env.sh;
 
