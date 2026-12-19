@@ -1,20 +1,25 @@
 # End-to-end NixOS VM test of services.rig-box, and with it of the T3 box
 # design's tracks (agents as models, session lifecycle, tokens and bags):
 #
-# - the runtime and `t3 serve` run as one user; the box token and runtime.json
-#   follow the convention `rig box setup` shares; `rig` in a shell reaches the
-#   box runtime with or without RIG_RUNTIME_URL;
+# - the runtime and `t3 serve` run as one user; the administrative token,
+#   T3's scoped JWT and runtime.json follow the convention `rig box setup`
+#   shares; T3's environment holds the JWT, never the administrative token;
+#   `rig` in a shell reaches the box runtime with or without RIG_RUNTIME_URL;
 # - T3's settings get the Rig provider (the user's other instances kept,
 #   idempotent), and `[acp] agents` lands in the rig config;
 # - `rig acp` offers those agents (echo, claude-code, codex) as the `model`
 #   option;
 # - a T3 thread turn (`t3 thread start --provider rig --model echo
 #   --worktree main --wait`) runs echo in exactly one rig session bound to the
-#   thread's worktree, and `rig shell .` in that worktree enters it;
+#   thread's worktree, owned by T3's token, and `rig shell .` in that worktree
+#   enters it with the owner's administrative token and with T3's token;
 # - a JWT minted on the box (acp, session:create, agents = [echo], a bag
 #   secret) drives a second `rig acp --runtime http://127.0.0.1:7443` client:
 #   codex is refused, echo binds, and the session has the bag value in its
-#   environment.
+#   environment;
+# - revoking T3's token and rerunning rig-box-t3-token mints a replacement
+#   that owns the thread's session: T3 restarts with it, the thread's next
+#   turn runs in the same session, and `rig shell .` still reaches it.
 #
 # The VM has no network. The runtime builds agents from a workspace checkout
 # (services.rig-box.runtime.workspace): a copy of this repo cut down to the
@@ -156,13 +161,35 @@ pkgs.testers.runNixOSTest {
     def as_alice(command):
         return box.succeed(f"su - alice -c {shlex.quote(command)}")
 
-    def sessions():
+    def admin_get(path):
         return json.loads(
             box.succeed(
-                "curl -sf -H \"Authorization: Bearer $(cat /home/alice/.config/rig/box-runtime-token)\""
-                " http://127.0.0.1:7443/v1/sessions"
+                "curl -sf -H \"Authorization: Bearer $(cat /home/alice/.config/rig/box-admin-token)\""
+                f" http://127.0.0.1:7443{path}"
             )
-        )["sessions"]
+        )
+
+    def sessions():
+        return admin_get("/v1/sessions")["sessions"]
+
+    def t3_env_token():
+        pid = box.succeed("systemctl show -p MainPID --value rig-box-t3").strip()
+        environ = box.succeed(f"cat /proc/{pid}/environ").split("\0")
+        found = [e.split("=", 1)[1] for e in environ if e.startswith("RIG_RUNTIME_TOKEN=")]
+        assert len(found) == 1, f"T3 has {len(found)} RIG_RUNTIME_TOKEN entries"
+        return found[0]
+
+    def t3_tokens():
+        return [
+            t for t in admin_get("/v1/tokens")["tokens"]
+            if t.get("label") == "t3 on box" and not t.get("revoked")
+        ]
+
+    def wait_t3():
+        box.wait_for_unit("rig-box-t3.service")
+        box.wait_until_succeeds(
+            "curl -sf http://127.0.0.1:3773/.well-known/t3/environment", timeout=120
+        )
 
     box.wait_for_unit("rig-box-runtime.service")
     box.wait_for_unit("rig-box-t3.service")
@@ -209,13 +236,32 @@ pkgs.testers.runNixOSTest {
         ).strip()
         assert agents == "['echo', 'claude-code', 'codex']", agents
 
-    with subtest("the runtime token and record follow the box convention"):
-        token = box.succeed("cat /home/alice/.config/rig/box-runtime-token")
-        assert len(token) == 64 and all(c in "0123456789abcdef" for c in token), repr(token)
-        mode = box.succeed("stat -c %a /home/alice/.config/rig/box-runtime-token").strip()
-        assert mode == "600", mode
+    with subtest("the runtime tokens and record follow the box convention"):
+        admin = box.succeed("cat /home/alice/.config/rig/box-admin-token")
+        assert len(admin) == 64 and all(c in "0123456789abcdef" for c in admin), repr(admin)
+        t3_token = box.succeed("cat /home/alice/.config/rig/box-runtime-token")
+        assert t3_token.startswith("rigjwt1."), t3_token[:12]
+        for name in ["box-admin-token", "box-runtime-token"]:
+            mode = box.succeed(f"stat -c %a /home/alice/.config/rig/{name}").strip()
+            assert mode == "600", (name, mode)
+        # The owner's shell holds the administrative token...
         record = json.loads(box.succeed("cat /home/alice/.config/rig/runtime.json"))
-        assert record["url"] == "http://127.0.0.1:7443" and record["token"] == token, record
+        assert record["url"] == "http://127.0.0.1:7443" and record["token"] == admin, record
+        # ...and T3's server the scoped JWT, never the administrative token.
+        assert t3_env_token() == t3_token
+        assert admin not in box.succeed(
+            "cat /proc/$(systemctl show -p MainPID --value rig-box-t3)/environ"
+        )
+        minted = t3_tokens()
+        assert len(minted) == 1, minted
+        assert minted[0]["scopes"] == ["acp", "session:create", "upload"], minted
+        assert "agents" not in minted[0], minted
+        t3_token_id = minted[0]["id"]
+        # The oneshot is idempotent: a valid token is kept, T3 restarts with it.
+        box.succeed("systemctl restart rig-box-t3-token.service")
+        wait_t3()
+        assert box.succeed("cat /home/alice/.config/rig/box-runtime-token") == t3_token
+        assert len(t3_tokens()) == 1
 
     with subtest("rig in the user's shell reaches the box runtime"):
         as_alice("rig session list --json")
@@ -246,6 +292,8 @@ pkgs.testers.runNixOSTest {
         print(out)
         turn = json.loads(out)
         assert turn["status"] == "completed" and turn["reply"], turn
+        thread_id = turn.get("threadId") or turn.get("thread", {}).get("id")
+        assert thread_id, turn
         bound = [s for s in sessions() if s.get("agent") == "echo"]
         print(json.dumps(bound, indent=2))
         assert len(bound) == 1, bound
@@ -257,6 +305,8 @@ pkgs.testers.runNixOSTest {
         assert workdir["kind"] == "host", workdir
         assert worktree.startswith("/home/alice/.t3/worktrees/demo/"), worktree
         assert thread_session["fs"]["guestWorkdir"] == worktree, thread_session["fs"]
+        # T3's token created it, so the JWT's ownership rules apply.
+        assert thread_session.get("tokenJti") == t3_token_id, thread_session
         as_alice(f"git -C {shlex.quote(worktree)} rev-parse --is-inside-work-tree")
 
     with subtest("rig shell . in the thread's worktree enters that thread's session"):
@@ -267,6 +317,12 @@ pkgs.testers.runNixOSTest {
         print(out)
         assert f"id={thread_session['id']}" in out, out
         assert worktree in out, out
+        # A T3 terminal inherits T3's token, which owns the session.
+        out = as_alice(
+            f"cd {shlex.quote(worktree)} && RIG_RUNTIME_TOKEN={t3_token}"
+            " rig shell . --script 'echo id=$RIG_SESSION_ID'"
+        )
+        assert f"id={thread_session['id']}" in out, out
 
     with subtest("a JWT client gets its bag and only its agents"):
         # (b) A token minted on the box for a second client: acp and
@@ -313,10 +369,45 @@ pkgs.testers.runNixOSTest {
             chain = " ".join(holder["chain"])
             assert client_id in chain, holder
             assert thread_session["id"] not in chain, holder
-        record = json.loads(box.succeed(
-            "curl -sf -H \"Authorization: Bearer $(cat /home/alice/.config/rig/box-runtime-token)\""
-            f" http://127.0.0.1:7443/v1/sessions/{client_id}"
-        ))
+        record = admin_get(f"/v1/sessions/{client_id}")
         assert record["agent"] == "echo", record
+
+    with subtest("a revoked T3 token is re-minted and keeps T3's threads"):
+        as_alice(f"rig token revoke {t3_token_id}")
+        box.fail(
+            f"curl -sf -H 'Authorization: Bearer {t3_token}' http://127.0.0.1:7443/v1/tokens"
+        )
+        box.succeed("systemctl restart rig-box-t3-token.service")
+        wait_t3()
+        journal = box.succeed("journalctl -u rig-box-t3-token.service -o cat")
+        print(journal)
+        assert f"replaces token {t3_token_id}" in journal, journal
+        new_token = box.succeed("cat /home/alice/.config/rig/box-runtime-token")
+        assert new_token.startswith("rigjwt1.") and new_token != t3_token
+        box.wait_until_succeeds(
+            "tr '\\0' '\\n' < /proc/$(systemctl show -p MainPID --value rig-box-t3)/environ"
+            f" | grep -qx RIG_RUNTIME_TOKEN={shlex.quote(new_token)}",
+            timeout=60,
+        )
+        minted = t3_tokens()
+        assert len(minted) == 1 and minted[0]["id"] != t3_token_id, minted
+        new_id = minted[0]["id"]
+        record = admin_get(f"/v1/sessions/{thread_session['id']}")
+        assert record.get("tokenJti") == new_id, record
+        # The thread's next turn loads its session under the new token.
+        out = box.wait_until_succeeds(
+            f"su - alice -c 't3 thread send {thread_id} again --wait --json'",
+            timeout=300,
+        )
+        print(out)
+        turn = json.loads(out)
+        assert turn["status"] == "completed" and turn["reply"], turn
+        bound = [s for s in sessions() if s.get("agent") == "echo" and s.get("tokenJti") == new_id]
+        assert [s["id"] for s in bound] == [thread_session["id"]], bound
+        out = as_alice(
+            f"cd {shlex.quote(worktree)} && RIG_RUNTIME_TOKEN={new_token}"
+            " rig shell . --script 'echo id=$RIG_SESSION_ID'"
+        )
+        assert f"id={thread_session['id']}" in out, out
   '';
 }
