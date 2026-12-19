@@ -38,9 +38,10 @@ As built (`layers/claude-code`, M2a):
 - The adapter was renamed: `@zed-industries/claude-code-acp` is deprecated in
   favour of `@agentclientprotocol/claude-agent-acp`
   (github.com/agentclientprotocol/claude-agent-acp). The layer takes
-  `claude-agent-acp` 0.70.0 and `claude-code` 2.1.245 from the flake's pinned
-  nixpkgs, so a `flake.lock` bump moves both. npm had 0.118.1 and 2.1.353 on
-  2026-12-19. nixpkgs wraps the adapter with `CLAUDE_CODE_EXECUTABLE` set to
+  `claude-agent-acp` and `claude-code` from the flake's pinned nixpkgs, so a
+  `flake.lock` bump moves both: 0.70.0 and 2.1.245 when the layer was
+  written, 0.117.0 and 2.1.347 after the 2026-12-19 lock update (nixpkgs
+  2026-12-16). npm had 0.118.1 and 2.1.353 on 2026-12-19. nixpkgs wraps the adapter with `CLAUDE_CODE_EXECUTABLE` set to
   its `claude`, so the service and the terminal run one CLI; the layer drops
   the SDK's own bundled native CLI (about 300 MB) from the adapter.
 - `claude-code` is unfree. The layer re-imports nixpkgs with an
@@ -63,21 +64,23 @@ As built (`layers/claude-code`, M2a):
 
 ## Codex
 
-- Adapter: `codex-acp` (Rust), built with Nix. The layer takes
-  `pkgs.codex-acp` 0.13.0 from the flake's nixpkgs (Zed's adapter, which
-  links codex-core `rust-v0.128.0` and does not call the CLI).
-  `zed-industries/codex-acp` is archived (last release v0.16.0); development
-  moved to `agentclientprotocol/codex-acp`, a TypeScript adapter (v2.16.1)
-  over `codex app-server` that needs `@openai/codex` ^0.178. Moving to it is
-  a follow-up: it needs a Nix build of the npm package and a newer `codex`
-  than nixpkgs pins.
-- CLI: `codex` (`pkgs.codex` 0.149.0), the `tty` surface. It shares
-  `~/.codex` with the service but opens its own conversation.
+- Adapter: `codex-acp`. The layer takes `pkgs.codex-acp` 2.9.0 from the
+  flake's nixpkgs: the ACP project's TypeScript adapter
+  (github.com/agentclientprotocol/codex-acp, npm
+  `@agentclientprotocol/codex-acp`), which runs `codex app-server` and maps
+  it to ACP. nixpkgs drops the npm-bundled Codex binaries and wraps the
+  adapter with `CODEX_PATH` set to `pkgs.codex`. Zed's Rust adapter
+  (`zed-industries/codex-acp`, 0.13.0 in the earlier lock) is archived and
+  was replaced by the 2026-12-19 lock update. Upstream was at v2.16.1 that
+  day; a lock bump moves the layer.
+- CLI: `codex` (`pkgs.codex` 0.177.4), both the adapter's app-server and the
+  `tty` surface, so they share one binary and one `~/.codex`. The terminal
+  opens its own conversation.
 - Credentials: `~/.codex/auth.json` as a file secret (`CODEX_AUTH`), or
   `OPENAI_API_KEY`. Until M6 lands file secrets, a service wrapper writes
   `CODEX_AUTH` from env to `~/.codex/auth.json` with mode 0600. It writes
-  `{"OPENAI_API_KEY": …}` the same way when only the key is set, because
-  codex-acp reads no credentials from env (see below). It rewrites the file
+  `{"OPENAI_API_KEY": …}` the same way when only the key is set, because the
+  service reads no credentials from env (see below). It rewrites the file
   only when the file is missing or the env value differs from the one it last
   wrote (a hash in `~/.codex/.rig-auth-source`), so tokens codex refreshed
   survive a restart with the same secret. `service:codex` is privileged under
@@ -97,6 +100,8 @@ plus the common development layers, so a box has something to list.
   `initialize` handshake (no network call). For Claude this is the
   `bundled-claude-code-layer` flake check: it runs the materialized agent's
   `harness/claude/acp.sh` on the agent's package PATH in the build sandbox.
+  For Codex it is `bundled-codex-layer`: auth.json seeding with a stub, then
+  `initialize` and `session/new` against the agent's adapter with a fake key.
 - Manual: a real turn with real credentials, before announcing the layers.
 
 ## To verify
@@ -108,28 +113,41 @@ plus the common development layers, so a box has something to list.
   client-side `providers/set` or gateway `authenticate` blanks it, and the
   runtime sends neither. Not yet proven with a real token (manual test below).
 - `codex-acp` reads `~/.codex/auth.json` and refreshes it in place (the file
-  must stay writable in the session home). **Yes** (codex-acp 0.13.0 source,
-  codex-login `rust-v0.128.0`). `CodexAgent::new` builds
-  `AuthManager::shared(codex_home, enable_codex_api_key_env = false, …)` with
-  the default `file` credential store, so the only source is
-  `$CODEX_HOME/auth.json`. `OPENAI_API_KEY` and `CODEX_API_KEY` in env are
-  read only by ACP `authenticate`, which then writes auth.json; the runtime
-  never calls it, so without the file `session/new` returns "Authentication
-  required". `AuthManager::auth()` refreshes stale ChatGPT tokens and
-  `persist_tokens` saves them through `FileAuthStorage::save`, which opens the
-  file with truncate (mode 0600 on create), so the file is rewritten in place
-  and must be writable, not a store symlink.
+  must stay writable in the session home). **Yes** (codex-acp 2.9.0 source,
+  codex 0.177.4, both from nixpkgs 2026-12-16). The adapter keeps no credentials;
+  `codex app-server` does, with
+  `AuthManager::shared_from_config(&config, enable_codex_api_key_env = false)`
+  and the default `file` store, so the only source is `$CODEX_HOME/auth.json`.
+  Before `session/new` the adapter sends `account/read`; with no account it
+  throws `auth_required` unless `DEFAULT_AUTH_REQUEST` is set. `OPENAI_API_KEY`
+  and `CODEX_API_KEY` in env are read only by ACP `authenticate` (method
+  `api-key`), which logs the app-server in and so writes auth.json; the
+  runtime never calls it. Measured: with only `OPENAI_API_KEY` in env,
+  `session/new` returns "Authentication required"; with the wrapper's file it
+  returns a session. Codex refreshes stale ChatGPT tokens and saves them
+  through `FileAuthStorage::save`, which now writes a 0600 temp file in
+  `~/.codex` and renames it over auth.json under a lock sidecar, so
+  `~/.codex` must be writable and auth.json a plain file, not a store
+  symlink. The adapter and the terminal run the same codex, so they share
+  that lock.
 - Both adapters advertise `loadSession` so `session/load` resumes the harness
   conversation. **Claude: yes.** `initialize` returns
   `agentCapabilities.loadSession: true` (plus `sessionCapabilities` `resume`,
   `list`, `fork`, `close`), checked by the `bundled-claude-code-layer` flake
   check. The ACP session id is the Claude Code session id; `session/load`
-  resumes it through the SDK and replays the history as `session/update`s. **Codex: yes.** `initialize` returns
-  `agentCapabilities.loadSession = true` (also `sessionCapabilities.list` and
-  `close`); `load_session` finds the rollout under `~/.codex/sessions` by id.
-  Checked live by the `bundled-codex-layer` flake check.
+  resumes it through the SDK and replays the history as `session/update`s.
+  **Codex: yes.** `initialize` returns `agentCapabilities.loadSession: true`
+  (plus `sessionCapabilities` `resume`, `list`, `close`, `delete`, `fork`,
+  `title`); `session/load` resumes the app-server thread, whose rollout lives
+  under `~/.codex/sessions`. Checked by the `bundled-codex-layer` flake check.
+- Codex models (for M1's composite ids): `session/new` returns
+  `models.availableModels` from the model list built into codex, ids with the
+  reasoning effort in brackets (`gpt-6.3-astra[low]`, `…[medium]`, …), also
+  offline and with a fake key. `session/new` takes about 0.3 s online and
+  about 9 s with no network (network timeouts), under the runtime's 30 s
+  handshake step.
 
-Measured on 2026-12-19 with a fake token: `initialize` answers in about 0.3 s
+Claude Code, measured on 2026-12-19 with a fake token: `initialize` answers in about 0.3 s
 with or without network. `session/new` takes about 1 s online and about 19 s
 with no network (CLI network timeouts), under the runtime's 30 s handshake
 step, so a box with a slow or blocked egress still starts the service.

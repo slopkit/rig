@@ -1,8 +1,9 @@
 { pkgs, ... }:
 {
   description = "Codex harness: the codex CLI, a codex-acp ACP session service, and credentials from OPENAI_API_KEY or CODEX_AUTH.";
-  # Both pinned by the flake's nixpkgs. codex-acp is Zed's Rust adapter; it
-  # links codex-core itself and does not call the CLI. The CLI is the tty.
+  # Both pinned by the flake's nixpkgs. codex-acp is the ACP project's
+  # TypeScript adapter; it runs `codex app-server` from this same `codex`
+  # (nixpkgs sets CODEX_PATH), which is also the tty.
   packages = [ pkgs.codex pkgs.codex-acp ];
   # auth.json (refreshed in place), conversations (`session/load` reads
   # ~/.codex/sessions), config and history.

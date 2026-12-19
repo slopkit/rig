@@ -59,12 +59,13 @@
           '';
           # The codex service: credentials written from env, kept when codex
           # refreshed them, and an ACP handshake plus `session/new` against
-          # the pinned codex-acp with a fake API key. No network in the
-          # sandbox; neither call needs it.
+          # the agent's codex-acp with a fake API key. No network in the
+          # sandbox; neither call needs it (`session/new` waits out network
+          # timeouts, about 10 s, and lists the models built into codex).
           bundled-codex-layer = pkgs.runCommand "rig-bundled-codex-layer"
             {
               agent = workspace.packages.${system}.agents-codex;
-              nativeBuildInputs = [ pkgs.codex-acp pkgs.jq ];
+              nativeBuildInputs = [ pkgs.jq ];
             }
             ''
               acp="$agent/harness/codex/acp.sh"
@@ -76,9 +77,7 @@
 
               # Seeding, with a stub in place of codex-acp.
               mkdir stub
-              printf '#!%s
-exit 0
-' "$(command -v bash)" > stub/codex-acp
+              printf '#!%s\nexit 0\n' "$(command -v bash)" > stub/codex-acp
               chmod +x stub/codex-acp
               seed() { PATH="$PWD/stub:$PATH" bash "$acp" </dev/null; }
               export HOME="$PWD/seed"
@@ -95,22 +94,34 @@ exit 0
               test "$(cat "$auth")" = '{"tokens":{"refresh_token":"c"}}'
               test -w "$auth"
 
-              # Handshake against the real adapter.
+              # Handshake against the agent's adapter and the codex it runs.
               export HOME="$PWD/home"
               mkdir -p "$HOME/workdir"
               err="$PWD/acp.err"
-              coproc ACP { cd "$HOME/workdir" && OPENAI_API_KEY=sk-fake NO_BROWSER=1 exec bash "$acp" 2>"$err"; }
-              send() { printf '%s\n' "$1" >&"''${ACP[1]}"; IFS= read -r -t 60 line <&"''${ACP[0]}" || { cat "$err" >&2; exit 1; }; printf '%s\n' "$line"; }
-              send '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"check","version":"0"}}}' > init.json
-              send '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"'"$HOME/workdir"'","mcpServers":[]}}' > new.json
+              coproc ACP { cd "$HOME/workdir" && PATH="$agent/packages/bin:$PATH" OPENAI_API_KEY=sk-fake NO_BROWSER=1 exec bash "$acp" 2>"$err"; }
+              # Send a request and print its response, skipping notifications.
+              call() {
+                printf '%s\n' "$2" >&"''${ACP[1]}"
+                while IFS= read -r -t 90 line <&"''${ACP[0]}"; do
+                  if jq -e --argjson id "$1" '.id == $id' <<<"$line" >/dev/null 2>&1; then
+                    printf '%s\n' "$line"
+                    return 0
+                  fi
+                done
+                cat "$err" >&2
+                exit 1
+              }
+              call 1 '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"check","version":"0"}}}' > init.json
+              call 2 '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"'"$HOME/workdir"'","mcpServers":[]}}' > new.json
               kill "$ACP_PID" || true
               jq -e '.result.protocolVersion == 1' init.json >/dev/null
               jq -e '.result.agentCapabilities.loadSession == true' init.json >/dev/null
-              jq -e '.result.agentInfo.name == "codex-acp"' init.json >/dev/null
-              jq -e '.result.sessionId | length > 0' new.json >/dev/null
+              jq -e '.result.agentInfo.name == "@agentclientprotocol/codex-acp"' init.json >/dev/null
+              jq -e '.result.sessionId | length > 0' new.json >/dev/null || { cat new.json "$err" >&2; exit 1; }
+              jq -e '.result.models.availableModels | length > 0' new.json >/dev/null
               test "$(cat "$HOME/.codex/auth.json")" = '{"OPENAI_API_KEY":"sk-fake"}'
               touch "$out"
-            '';
+          '';
           bundled-agent-lifecycle = pkgs.runCommand "rig-bundled-agent-lifecycle"
             {
               agent = workspace.packages.${system}.agents-devops;
