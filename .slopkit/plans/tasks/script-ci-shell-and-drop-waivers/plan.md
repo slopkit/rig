@@ -5,6 +5,7 @@ kind: task
 spec: guardian-ci-shell-and-dead-code
 source_mr_iid: 144
 split_from_mr_iid: 144
+mr_iid: 145
 ---
 # Script the CI shell and drop five protector waivers
 
