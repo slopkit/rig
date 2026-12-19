@@ -35,3 +35,6 @@ deploy-image.env
 /.protector/build
 /.protector/cache
 /.protector/reports
+
+# The MR preview token from deploy_review artifacts (docs/e2e.md).
+/preview-runtime-token

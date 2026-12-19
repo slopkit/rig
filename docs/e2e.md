@@ -34,6 +34,15 @@ or call Hunt directly from `e2e/` (`npm ci` once, with `hunt` and `agent-browser
 $ cd e2e && RIG_RUNTIME_URL=… RIG_RUNTIME_TOKEN=… hunt run
 ```
 
+Against a merge request's preview (the `review/<branch>` environment `deploy_review` creates). The preview's token is in that job's artifacts, readable by the project's developers:
+
+```console
+$ glab job artifact refs/merge-requests/<iid>/head deploy_review   # writes ./preview-runtime-token
+$ cd e2e && RIG_RUNTIME_URL=<preview URL> RIG_RUNTIME_TOKEN="$(cat ../preview-runtime-token)" hunt run
+```
+
+The preview URL is the MR's environment link, or `PUSH_ENVIRONMENT_URL` in the job's `push-environment.env`. When `@slopkit/hunt` cannot be installed from the registry, link the copy the Rig `hunt` layer ships instead of `npm ci`: `mkdir -p node_modules/@slopkit && ln -s "$HUNT_SDK" node_modules/@slopkit/hunt`.
+
 The runtime needs the `echo` agent, started by name: pulled (`rig agent import`) or in a catalog the runtime lists. The Scenario starts it and stops it again when it ends, so it leaves no running Session behind. The URL and token are read from the environment only; the token is the runtime's administrative token, the one Settings asks for.
 
 `hunt` comes from `$HUNT_BIN`, `PATH`, or the released binary, which the script downloads once into `.rig-e2e/`. `@slopkit/hunt` comes from the slopkit/hunt npm registry (`e2e/.npmrc`).
@@ -46,4 +55,4 @@ A Screen's screenshot is compared with the Baseline in `e2e/features/__snapshots
 
 - **`--disable-web-security`.** Hunt puts `traceparent` and `baggage` on every request the page makes. The pages load the UI kit from `ui.slopkit.dev`, whose CORS preflight does not allow those headers, so without the flag the kit never loads and Settings does not open. `e2e/hunt.toml` passes it to the browser. It goes when the kit host allows `traceparent, baggage` or Hunt scopes its headers per origin (Hunt's `docs/browser.md`, "Known limit").
 - **The chat is in a shadow DOM**, so text selectors do not see its messages. The Steps read the text of every open shadow root with `ctx.browser.eval`.
-- **Not in CI.** A review deploy (`deploy_review`) generates its `RIG_RUNTIME_TOKEN` for that job only and does not export it, and nothing says its catalog lists `echo`, so a Hunt job (the `slopkit/hunt` catalog component) has no token to sign in with and may have no agent to start. Wiring one needs the review job to hand its token to a later job, and a catalog that lists `echo`. Until then the suite is run by hand, as `tests/e2e/` is.
+- **Not in CI.** A review deploy (`deploy_review`) keeps its `RIG_RUNTIME_TOKEN` in a developer-only artifact for a person or the agency tester to download, but nothing says its catalog lists `echo`, so a Hunt job (the `slopkit/hunt` catalog component) may have no agent to start. Until a catalog lists `echo` the suite is run by hand, or by the agency tester on a merge request's preview.
