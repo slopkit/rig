@@ -5,6 +5,7 @@
 //! invoking nix lives beside this crate in `rig-nix`. The runtime must not
 //! reimplement any of this.
 
+pub mod acp_config;
 pub mod analytics;
 pub mod core;
 pub mod oci;

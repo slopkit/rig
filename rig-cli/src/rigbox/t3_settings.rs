@@ -43,12 +43,33 @@ pub fn settings_path(t3_home: &Path) -> PathBuf {
     t3_home.join("userdata").join("settings.json")
 }
 
-/// The `major.minor.patch` of `t3 --version` output (`t3 v0.1.16-nightly.…`).
-/// A pre-release counts as its release numbers.
+/// The `major.minor.patch` of `t3 --version` output (`t3 v0.1.14`,
+/// `t3 v0.1.17-nightly.20261219.6451`). T3's own release format
+/// (`packages/shared/src/cliRelease.ts`): a release, or a release followed by
+/// `-nightly.<yyyymmdd>.<n>` / `-preview.<yyyymmdd>.<n>`, which counts as that
+/// release's line. Any other suffix is not a version rig knows.
 pub fn parse_t3_version(output: &str) -> Option<(u64, u64, u64)> {
     output.split_whitespace().find_map(|word| {
         let word = word.strip_prefix('v').unwrap_or(word);
-        let core = word.split(['-', '+']).next()?;
+        let (core, suffix) = match word.split_once('-') {
+            Some((core, suffix)) => (core, Some(suffix)),
+            None => (word, None),
+        };
+        if let Some(suffix) = suffix {
+            let mut parts = suffix.split('.');
+            let channel = parts.next()?;
+            let date = parts.next()?;
+            let build = parts.next()?;
+            let known = matches!(channel, "nightly" | "preview")
+                && date.len() == 8
+                && date.bytes().all(|b| b.is_ascii_digit())
+                && !build.is_empty()
+                && build.bytes().all(|b| b.is_ascii_digit())
+                && parts.next().is_none();
+            if !known {
+                return None;
+            }
+        }
         let mut parts = core.split('.');
         let major = parts.next()?.parse().ok()?;
         let minor = parts.next()?.parse().ok()?;
@@ -66,6 +87,57 @@ pub fn version_tested(version: (u64, u64, u64)) -> bool {
 
 pub fn format_version(version: (u64, u64, u64)) -> String {
     format!("{}.{}.{}", version.0, version.1, version.2)
+}
+
+/// `<t3 home>/service.env`: `KEY=VALUE` lines T3's background service adds to
+/// the server's environment, which the providers it starts (`rig acp`) inherit.
+pub fn service_env_path(t3_home: &Path) -> PathBuf {
+    t3_home.join("service.env")
+}
+
+/// Set `entries` in `service.env` text, keeping every other line (comments,
+/// T3's own `T3CODE_LAN`) as written, like T3's `upsertServiceEnv`. A key is
+/// matched with an optional `export ` prefix. `None` when nothing changes.
+pub fn upsert_service_env(contents: &str, entries: &[(&str, &str)]) -> Option<String> {
+    let key_of = |line: &str| -> Option<String> {
+        let trimmed = line.trim_start();
+        let trimmed = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+        let (key, _) = trimmed.split_once('=')?;
+        let key = key.trim_end();
+        (!key.is_empty() && !key.starts_with('#')).then(|| key.to_string())
+    };
+    let mut written: Vec<&str> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for line in contents.lines() {
+        match key_of(line).and_then(|key| entries.iter().find(|(k, _)| *k == key)) {
+            Some((key, value)) => {
+                if !written.contains(key) {
+                    written.push(key);
+                    lines.push(format!("{key}={value}"));
+                }
+            }
+            None => lines.push(line.to_string()),
+        }
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    for (key, value) in entries {
+        if !written.contains(key) {
+            lines.push(format!("{key}={value}"));
+        }
+    }
+    let next = if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", lines.join("\n"))
+    };
+    (next != contents).then_some(next)
+}
+
+/// Whether `service.env` text already holds every entry.
+pub fn service_env_has(contents: &str, entries: &[(&str, &str)]) -> bool {
+    upsert_service_env(contents, entries).is_none()
 }
 
 /// What an upsert did, or why it would not.
@@ -357,6 +429,17 @@ mod tests {
             parse_t3_version("t3 v0.1.16-nightly.20261211.6042\n"),
             Some((0, 1, 16))
         );
+        assert_eq!(
+            parse_t3_version("t3 v0.1.17-nightly.20261219.6451"),
+            Some((0, 1, 17))
+        );
+        assert_eq!(
+            parse_t3_version("t3 v0.1.17-preview.20261219.1"),
+            Some((0, 1, 17))
+        );
+        assert_eq!(parse_t3_version("t3 v0.1.17-rc.1"), None);
+        assert_eq!(parse_t3_version("t3 v0.1.17-nightly.2026121.1"), None);
+        assert_eq!(parse_t3_version("t3 v0.1.17+build"), None);
         assert_eq!(parse_t3_version("0.1.14"), Some((0, 1, 14)));
         assert_eq!(parse_t3_version("t3 dev"), None);
         assert!(version_tested((0, 1, 14)));
@@ -364,6 +447,29 @@ mod tests {
         assert!(!version_tested((0, 1, 9)));
         assert!(!version_tested((0, 2, 0)));
         assert!(!version_tested((1, 0, 0)));
+    }
+
+    #[test]
+    fn service_env_entries_are_set_and_other_lines_kept() {
+        let entries = [
+            ("RIG_RUNTIME_URL", "http://127.0.0.1:7443"),
+            ("RIG_RUNTIME_TOKEN", "abc"),
+        ];
+        let fresh = upsert_service_env("", &entries).expect("changed");
+        assert_eq!(
+            fresh,
+            "RIG_RUNTIME_URL=http://127.0.0.1:7443\nRIG_RUNTIME_TOKEN=abc\n"
+        );
+        assert!(upsert_service_env(&fresh, &entries).is_none());
+        assert!(service_env_has(&fresh, &entries));
+
+        let theirs = "# mine\nT3CODE_LAN=false\nexport RIG_RUNTIME_TOKEN=old\n";
+        let updated = upsert_service_env(theirs, &entries).expect("changed");
+        assert_eq!(
+            updated,
+            "# mine\nT3CODE_LAN=false\nRIG_RUNTIME_TOKEN=abc\nRIG_RUNTIME_URL=http://127.0.0.1:7443\n"
+        );
+        assert!(!service_env_has(theirs, &entries));
     }
 
     #[test]

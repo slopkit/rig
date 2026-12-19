@@ -4,8 +4,9 @@
 # A non-root user runs setup twice in debian:stable-slim with stub `systemctl`,
 # `loginctl`, `t3` and (unless --apt) `bwrap` on PATH, then checks what a real
 # host would end up with: the systemd user unit, T3's settings.json with the Rig
-# provider, `[acp] agents` in the rig config, and a second run that changes
-# nothing. No systemd, T3 download or network is involved, except `--apt`,
+# provider, the runtime token and T3's service.env pointing at the runtime,
+# `[acp] agents` in the rig config, and a second run that changes nothing.
+# No systemd, T3 download or network is involved, except `--apt`,
 # which installs Debian's real bubblewrap so the sandbox check probes a real
 # user namespace (a rootless container usually refuses one; the step then
 # reports `blocked` with its fix, which is what the test checks).
@@ -77,12 +78,13 @@ cat > "$work/stubs/t3" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$STUB_STATE/t3.log"
 case "$1" in
-  --version) echo "t3 v0.1.14"; exit 0 ;;
+  --version) echo "t3 v0.1.17-nightly.20261219.6451"; exit 0 ;;
   status)
     if [ -e "$STUB_STATE/t3-up" ]; then installed=true; else installed=false; fi
     echo "{\"service\": {\"supported\": true, \"installed\": $installed}}"
     exit 0 ;;
   up) : > "$STUB_STATE/t3-up"; exit 0 ;;
+  service) exit 0 ;;
 esac
 exit 1
 EOF
@@ -123,7 +125,13 @@ else
   [ "$first" = 0 ] || fail "first run exited $first"
 fi
 unit="$HOME/.config/systemd/user/rig-runtime.service"
-grep -q 'ExecStart="/opt/rig/rig" runtime start --foreground' "$unit" || fail "unit: $(cat "$unit")"
+grep -q 'Environment="RIG_RUNTIME_PLAIN=1"' "$unit" || fail "unit: $(cat "$unit")"
+grep -q 'runtime start --foreground" "/home/box/.config/rig/box-runtime-token" "/opt/rig/rig"' "$unit" || fail "unit: $(cat "$unit")"
+token="$(cat "$HOME/.config/rig/box-runtime-token")"
+[ "${#token}" = 64 ] || fail "token: $token"
+[ "$(stat -c %a "$HOME/.config/rig/box-runtime-token")" = 600 ] || fail "token file mode"
+grep -qx "RIG_RUNTIME_URL=http://127.0.0.1:7443" "$HOME/.t3/service.env" || fail "service.env: $(cat "$HOME/.t3/service.env")"
+grep -qx "RIG_RUNTIME_TOKEN=$token" "$HOME/.t3/service.env" || fail "service.env token"
 grep -q -- '--user start rig-runtime.service' /tmp/state/systemctl.log || fail "runtime not started"
 grep -q 'up --yes --no-connect --no-lan' /tmp/state/t3.log || fail "t3 up not run"
 grep -q '"commandPath": "/opt/rig/rig"' "$HOME/.t3/userdata/settings.json" || fail "settings: $(cat "$HOME/.t3/userdata/settings.json")"

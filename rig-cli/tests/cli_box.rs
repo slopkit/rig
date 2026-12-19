@@ -29,6 +29,9 @@ esac
 exit 1
 "#;
 
+/// The T3 build `rig box setup` pins.
+const NIGHTLY: &str = "0.1.17-nightly.20261219.6451";
+
 const LOGINCTL: &str = "#!/bin/sh\necho no\n";
 
 const BWRAP: &str = "#!/bin/sh\nexit 0\n";
@@ -46,6 +49,7 @@ case "$1" in
     exit 0 ;;
   up) : > "$STUB_STATE/t3-up"; exit 0 ;;
   connect) exit 0 ;;
+  service) exit 0 ;;
 esac
 exit 1
 "#;
@@ -119,7 +123,7 @@ fn rig_bin() -> PathBuf {
 fn setup_with_yes_does_every_step_once() {
     let host = Host::new("box-setup");
     let assert = host
-        .rig("0.1.14")
+        .rig(NIGHTLY)
         .args([
             "box",
             "setup",
@@ -134,12 +138,34 @@ fn setup_with_yes_does_every_step_once() {
     let out = stdout(&assert);
 
     let unit = std::fs::read_to_string(host.unit()).expect("unit written");
+    let token_file = host.base.join("config/box-runtime-token");
+    assert!(
+        unit.contains("Environment=\"RIG_RUNTIME_PLAIN=1\""),
+        "{unit}"
+    );
+    assert!(
+        unit.contains("Environment=\"RIG_RUNTIME_PORT=7443\""),
+        "{unit}"
+    );
     assert!(
         unit.contains(&format!(
-            "ExecStart=\"{}\" runtime start --foreground",
+            "runtime start --foreground\" \"{}\" \"{}\"",
+            token_file.display(),
             rig_bin().display()
         )),
         "{unit}"
+    );
+    let token = std::fs::read_to_string(&token_file).expect("token written");
+    assert_eq!(token.len(), 64, "{token:?}");
+    assert!(!unit.contains(&token), "the token stays out of the unit");
+    let service_env = std::fs::read_to_string(host.t3_home().join("service.env")).unwrap();
+    assert_eq!(
+        service_env,
+        format!("RIG_RUNTIME_URL=http://127.0.0.1:7443\nRIG_RUNTIME_TOKEN={token}\n")
+    );
+    assert!(
+        out.contains("export RIG_RUNTIME_URL=http://127.0.0.1:7443"),
+        "{out}"
     );
     let systemctl = host.log("systemctl.log");
     for call in [
@@ -187,7 +213,7 @@ fn setup_with_yes_does_every_step_once() {
     let settings_before = std::fs::read_to_string(host.settings()).unwrap();
     let systemctl_before = host.log("systemctl.log");
     let assert = host
-        .rig("0.1.14")
+        .rig(NIGHTLY)
         .args([
             "box",
             "setup",
@@ -211,9 +237,15 @@ fn setup_with_yes_does_every_step_once() {
         );
     }
     assert_eq!(host.log("t3.log").matches("up --yes").count(), 1);
+    assert!(!host.log("t3.log").contains("service restart"));
+    assert_eq!(
+        std::fs::read_to_string(&token_file).unwrap(),
+        token,
+        "the token is generated once"
+    );
 
     let assert = host
-        .rig("0.1.14")
+        .rig(NIGHTLY)
         .args(["--json", "box", "status"])
         .assert()
         .success();
@@ -249,7 +281,7 @@ fn a_malformed_settings_file_is_left_alone() {
     std::fs::create_dir_all(host.settings().parent().unwrap()).unwrap();
     std::fs::write(host.settings(), "{ not json").unwrap();
     let assert = host
-        .rig("0.1.14")
+        .rig(NIGHTLY)
         .args(["box", "setup", "--yes"])
         .assert()
         .success();
@@ -266,7 +298,7 @@ fn a_malformed_settings_file_is_left_alone() {
 fn without_yes_or_a_terminal_nothing_changes() {
     let host = Host::new("box-no-yes");
     let assert = host
-        .rig("0.1.14")
+        .rig(NIGHTLY)
         .args([
             "box",
             "setup",
@@ -284,6 +316,8 @@ fn without_yes_or_a_terminal_nothing_changes() {
     );
     assert!(!host.unit().exists());
     assert!(!host.settings().exists());
+    assert!(!host.base.join("config/box-runtime-token").exists());
+    assert!(!host.t3_home().join("service.env").exists());
     assert!(!host.user_config().contains("[acp]"));
     let t3 = host.log("t3.log");
     assert!(!t3.contains("up "), "{t3}");
@@ -301,7 +335,7 @@ fn without_yes_or_a_terminal_nothing_changes() {
 #[test]
 fn connect_for_runs_t3_connect_when_confirmed() {
     let host = Host::new("box-connect");
-    host.rig("0.1.14")
+    host.rig(NIGHTLY)
         .args(["box", "setup", "--yes", "--connect-for", "me@example.com"])
         .assert()
         .success();
@@ -313,7 +347,7 @@ fn a_missing_bwrap_blocks_setup_with_a_fix() {
     let host = Host::new("box-no-bwrap");
     std::fs::remove_file(host.stubs.join("bwrap")).unwrap();
     let assert = host
-        .rig("0.1.14")
+        .rig(NIGHTLY)
         .args(["box", "setup", "--yes"])
         .assert()
         .failure()
@@ -321,4 +355,55 @@ fn a_missing_bwrap_blocks_setup_with_a_fix() {
     let out = stdout(&assert);
     assert!(out.contains("bwrap is not installed"), "{out}");
     assert!(out.contains("apt-get install bubblewrap"), "{out}");
+}
+
+#[test]
+fn an_installed_t3_service_is_restarted_onto_the_box_runtime() {
+    let host = Host::new("box-t3-installed");
+    std::fs::write(host.state.join("t3-up"), "").unwrap();
+    std::fs::create_dir_all(host.t3_home()).unwrap();
+    std::fs::write(
+        host.t3_home().join("service.env"),
+        "# mine\nT3CODE_LAN=false\n",
+    )
+    .unwrap();
+    host.rig(NIGHTLY)
+        .args(["box", "setup", "--yes"])
+        .assert()
+        .success();
+    let t3 = host.log("t3.log");
+    assert!(t3.contains("service restart"), "{t3}");
+    assert!(!t3.contains("up --yes"), "{t3}");
+    let env = std::fs::read_to_string(host.t3_home().join("service.env")).unwrap();
+    assert!(
+        env.starts_with("# mine\nT3CODE_LAN=false\nRIG_RUNTIME_URL="),
+        "{env}"
+    );
+    let mode = std::fs::metadata(host.t3_home().join("service.env"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn a_stable_release_of_the_tested_line_is_seeded_too() {
+    let host = Host::new("box-stable-t3");
+    host.rig("0.1.17")
+        .args(["box", "setup", "--yes"])
+        .assert()
+        .success();
+    assert!(host.settings().exists());
+}
+
+#[test]
+fn an_unknown_prerelease_suffix_is_not_seeded() {
+    let host = Host::new("box-rc-t3");
+    let assert = host
+        .rig("0.1.17-rc.1")
+        .args(["box", "setup", "--yes"])
+        .assert()
+        .success();
+    assert!(stdout(&assert).contains("Argument 1: acp"));
+    assert!(!host.settings().exists());
 }

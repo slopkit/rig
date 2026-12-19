@@ -97,7 +97,7 @@ pub fn run() -> i32 {
                 &out,
                 &crate::cli::commands::rigbox::SetupOpts {
                     yes,
-                    agents: crate::rigbox::acp_config::parse_agent_list(&agents),
+                    agents: rig_core::acp_config::normalize_agents(&agents),
                     hostname,
                     connect_for,
                     t3_version,

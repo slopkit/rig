@@ -1,12 +1,70 @@
-//! The systemd user unit that keeps a box's runtime up.
+//! The systemd user unit that keeps a box's runtime up, and the token it runs
+//! with.
 //!
-//! The unit runs `rig runtime start --foreground`, the same runtime, port, token
-//! and TLS settings the CLI's own auto-start uses, so `rig acp` launched by T3
-//! finds a runtime of its own version and never spawns a second one.
+//! Same convention as the NixOS module (`nix/rig-box/module.nix`): plain HTTP
+//! on `127.0.0.1:<port>` (`RIG_RUNTIME_PLAIN=1`, `RIG_RUNTIME_PORT`, default
+//! 7443), the administrative token generated once into
+//! `~/.config/rig/box-runtime-token` (64 hex characters, mode 0600) and passed
+//! as `RIG_RUNTIME_TOKEN`. `rig runtime start --foreground` then writes the
+//! CLI's `runtime.json` (`url`, `token`, `port`) itself. T3's server gets
+//! `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN` in its environment, so the
+//! `rig acp` it starts per thread uses this runtime.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use crate::core::paths::Paths;
+
 pub const UNIT_NAME: &str = "rig-runtime.service";
+
+/// The box runtime's port, as in the NixOS module's `runtime.port`.
+pub const DEFAULT_PORT: u16 = 7443;
+
+/// `$RIG_RUNTIME_PORT` when the shell that runs setup sets one, else 7443.
+pub fn port() -> u16 {
+    crate::core::env::env_first(&["RIG_RUNTIME_PORT"])
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(DEFAULT_PORT)
+}
+
+/// `http://127.0.0.1:<port>`.
+pub fn runtime_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+/// `<config dir>/box-runtime-token` (`~/.config/rig/box-runtime-token`).
+pub fn token_path(paths: &Paths) -> PathBuf {
+    paths.config_dir().join("box-runtime-token")
+}
+
+/// The token in `path`, when the file holds one.
+pub fn read_token(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+/// Read the token, or generate one (32 random bytes as hex, mode 0600) when
+/// the file is missing or empty. Returns the token and whether it is new.
+pub fn ensure_token(path: &Path) -> std::io::Result<(String, bool)> {
+    if let Some(token) = read_token(path) {
+        return Ok((token, false));
+    }
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let token = hex::encode(bytes);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::core::atomic::write(path, &token)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok((token, true))
+}
 
 /// `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/rig-runtime.service`.
 pub fn unit_path() -> PathBuf {
@@ -40,10 +98,17 @@ pub fn quote(word: &str) -> String {
 
 /// The unit text. `version` is the runtime version this rig expects: it is
 /// written into the file, so a rig of another version sees a changed unit and
-/// restarts the service. `env` is copied as `Environment=` lines (PATH, so
-/// `nix` and `bwrap` in `~/.local/bin` resolve; the `RIG_*` directories when
-/// the operator moved them).
-pub fn render(rig: &Path, version: &str, env: &[(String, String)]) -> String {
+/// restarts the service. The token is read from `token_file` when the service
+/// starts, so it never appears in the unit. `env` is copied as `Environment=`
+/// lines (PATH, so `nix` and `bwrap` in `~/.local/bin` resolve; the `RIG_*`
+/// directories when the operator moved them).
+pub fn render(
+    rig: &Path,
+    version: &str,
+    token_file: &Path,
+    port: u16,
+    env: &[(String, String)],
+) -> String {
     let mut text = String::new();
     text.push_str("# Written by `rig box setup`. Rerun it to update; edits are replaced.\n");
     text.push_str(&format!("# rig runtime {version}\n"));
@@ -53,9 +118,10 @@ pub fn render(rig: &Path, version: &str, env: &[(String, String)]) -> String {
     text.push_str("Wants=network-online.target\n\n");
     text.push_str("[Service]\n");
     text.push_str("Type=simple\n");
+    text.push_str(&format!("Environment={}\n", quote("RIG_RUNTIME_PLAIN=1")));
     text.push_str(&format!(
-        "ExecStart={} runtime start --foreground\n",
-        quote(&rig.to_string_lossy())
+        "Environment={}\n",
+        quote(&format!("RIG_RUNTIME_PORT={port}"))
     ));
     for (key, value) in env {
         text.push_str(&format!(
@@ -63,6 +129,13 @@ pub fn render(rig: &Path, version: &str, env: &[(String, String)]) -> String {
             quote(&format!("{key}={value}"))
         ));
     }
+    // `$$` is systemd's literal `$`; the paths are the script's $0 and $1.
+    text.push_str(&format!(
+        "ExecStart=/bin/sh -c {} {} {}\n",
+        quote("RIG_RUNTIME_TOKEN=\"$$(cat \"$$0\")\" && export RIG_RUNTIME_TOKEN && exec \"$$1\" runtime start --foreground"),
+        quote(&token_file.to_string_lossy()),
+        quote(&rig.to_string_lossy())
+    ));
     text.push_str("Restart=on-failure\n");
     text.push_str("RestartSec=5\n");
     // The runtime drains sessions on SIGTERM (turn grace + shutdown grace, 85 s
@@ -82,7 +155,6 @@ pub fn carried_env() -> Vec<(String, String)> {
         "RIG_CONFIG_DIR",
         "RIG_CACHE_DIR",
         "RIG_USER_CONFIG",
-        "RIG_RUNTIME_PORT",
         "RIG_BWRAP",
         "NP_LOCATION",
     ] {
@@ -99,16 +171,30 @@ pub fn carried_env() -> Vec<(String, String)> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_unit_runs_the_foreground_runtime_with_quoted_paths() {
-        let text = render(
-            Path::new("/home/me/my bin/rig"),
-            "0.5.17",
+    fn unit(rig: &str, version: &str) -> String {
+        render(
+            Path::new(rig),
+            version,
+            Path::new("/home/me/.config/rig/box-runtime-token"),
+            7443,
             &[("PATH".into(), "/home/me/.local/bin:/usr/bin".into())],
-        );
+        )
+    }
+
+    #[test]
+    fn the_unit_runs_a_plain_loopback_runtime_with_the_token_file() {
+        let text = unit("/home/me/my bin/rig", "0.5.17");
         assert!(text.contains("# rig runtime 0.5.17\n"));
-        assert!(text.contains("ExecStart=\"/home/me/my bin/rig\" runtime start --foreground\n"));
+        assert!(text.contains("Environment=\"RIG_RUNTIME_PLAIN=1\"\n"));
+        assert!(text.contains("Environment=\"RIG_RUNTIME_PORT=7443\"\n"));
         assert!(text.contains("Environment=\"PATH=/home/me/.local/bin:/usr/bin\"\n"));
+        assert!(text.contains(
+            "ExecStart=/bin/sh -c \"RIG_RUNTIME_TOKEN=\\\"$$(cat \\\"$$0\\\")\\\" && export RIG_RUNTIME_TOKEN && exec \\\"$$1\\\" runtime start --foreground\" \"/home/me/.config/rig/box-runtime-token\" \"/home/me/my bin/rig\"\n"
+        ), "{text}");
+        assert!(
+            !text.contains("Environment=\"RIG_RUNTIME_TOKEN"),
+            "no token value in the unit"
+        );
         assert!(text.contains("WantedBy=default.target"));
     }
 
@@ -119,7 +205,25 @@ mod tests {
 
     #[test]
     fn another_version_is_another_unit() {
-        let path = Path::new("/r");
-        assert_ne!(render(path, "1", &[]), render(path, "2", &[]));
+        assert_ne!(unit("/r", "1"), unit("/r", "2"));
+    }
+
+    #[test]
+    fn the_token_is_generated_once_and_private() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rig/box-runtime-token");
+        let (token, new) = ensure_token(&path).expect("token");
+        assert!(new);
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        let (again, new) = ensure_token(&path).expect("token");
+        assert!(!new);
+        assert_eq!(again, token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }

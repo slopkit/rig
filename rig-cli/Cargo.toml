@@ -27,7 +27,6 @@ hmac = "0.12"
 hex = "0.4"
 
 toml = "0.8"
-toml_edit = "0.22"
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }

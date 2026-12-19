@@ -17,10 +17,12 @@ use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::version::RUNTIME_VERSION;
 use crate::rigbox::t3_settings::{self, Seed};
-use crate::rigbox::{acp_config, unit, userns};
+use crate::rigbox::{unit, userns};
+use rig_core::acp_config;
 
-/// The T3 release `rig box setup` installs unless told otherwise.
-pub const T3_PINNED_VERSION: &str = "0.1.14";
+/// The T3 release `rig box setup` installs unless told otherwise: the nightly
+/// the box was set up against (GitHub tag `v0.1.17-nightly.20261219.6451`).
+pub const T3_PINNED_VERSION: &str = "0.1.17-nightly.20261219.6451";
 const T3_INSTALLER: &str = "https://t3.codes/install.sh";
 const T3_DEFAULT_PORT: u16 = 3773;
 const STEPS: usize = 7;
@@ -242,23 +244,60 @@ impl Systemd {
 
 struct RuntimeUnit {
     path: PathBuf,
+    token_path: PathBuf,
     desired: String,
     current: bool,
+    has_token: bool,
     enabled: bool,
     active: bool,
 }
 
+impl RuntimeUnit {
+    fn done(&self) -> bool {
+        self.current && self.has_token && self.enabled && self.active
+    }
+}
+
 fn runtime_unit(systemd: &Systemd) -> RuntimeUnit {
     let path = unit::unit_path();
-    let desired = unit::render(&rig_binary(), RUNTIME_VERSION, &unit::carried_env());
+    let token_path = unit::token_path(&Paths::from_env());
+    let desired = unit::render(
+        &rig_binary(),
+        RUNTIME_VERSION,
+        &token_path,
+        unit::port(),
+        &unit::carried_env(),
+    );
     let current = std::fs::read_to_string(&path).is_ok_and(|text| text == desired);
     RuntimeUnit {
+        has_token: unit::read_token(&token_path).is_some(),
         path,
+        token_path,
         desired,
         current,
         enabled: systemd.query("is-enabled") == "enabled",
         active: systemd.query("is-active") == "active",
     }
+}
+
+/// `rig` in a shell on the box finds the runtime through `runtime.json`; an
+/// exported URL also keeps it from looking for a TLS runtime of its own.
+fn shell_hint(out: &Output) {
+    line(
+        out,
+        &format!(
+            "runtime at {} (token in {}); for shells on this box add to your profile:",
+            unit::runtime_url(unit::port()),
+            unit::token_path(&Paths::from_env()).display()
+        ),
+    );
+    line(
+        out,
+        &format!(
+            "  export RIG_RUNTIME_URL={}",
+            unit::runtime_url(unit::port())
+        ),
+    );
 }
 
 /// `Some(true)` when lingering is on, `Some(false)` when off, `None` when
@@ -310,7 +349,7 @@ fn step_runtime(out: &Output, prompt: &Prompt) -> State {
         return State::Manual;
     };
     let unit_state = runtime_unit(&systemd);
-    if unit_state.current && unit_state.enabled && unit_state.active {
+    if unit_state.done() {
         line(
             out,
             &format!(
@@ -318,6 +357,7 @@ fn step_runtime(out: &Output, prompt: &Prompt) -> State {
                 unit_state.path.display()
             ),
         );
+        shell_hint(out);
         linger_hint(out);
         return State::Ok;
     }
@@ -358,6 +398,28 @@ fn step_runtime(out: &Output, prompt: &Prompt) -> State {
             });
         crate::runtime::supervisor::stop_and_wait(&paths, &endpoint);
     }
+    let mut current = unit_state.current;
+    match unit::ensure_token(&unit_state.token_path) {
+        Ok((_, true)) => {
+            line(
+                out,
+                &format!("generated {}", unit_state.token_path.display()),
+            );
+            // A running runtime still has the old token.
+            current = false;
+        }
+        Ok((_, false)) => {}
+        Err(err) => {
+            line(
+                out,
+                &format!(
+                    "failed: cannot write {}: {err}",
+                    unit_state.token_path.display()
+                ),
+            );
+            return State::Blocked;
+        }
+    }
     let mut ok = true;
     if !unit_state.current {
         if let Err(err) = crate::core::atomic::write(&unit_state.path, &unit_state.desired) {
@@ -379,9 +441,10 @@ fn step_runtime(out: &Output, prompt: &Prompt) -> State {
     } else {
         "start"
     };
-    if !unit_state.active || !unit_state.current {
+    if !unit_state.active || !current {
         ok &= systemd.run(out, &[verb, unit::UNIT_NAME]);
     }
+    shell_hint(out);
     linger_hint(out);
     if ok {
         State::Ok
@@ -446,6 +509,44 @@ fn install_t3(out: &Output, prompt: &Prompt, version: &str) -> Option<PathBuf> {
     find_t3()
 }
 
+/// The entries T3's service needs so the `rig acp` it starts reaches the box
+/// runtime, or `None` before step 2 made a token.
+fn t3_runtime_env() -> Option<[(&'static str, String); 2]> {
+    let token = unit::read_token(&unit::token_path(&Paths::from_env()))?;
+    Some([
+        ("RIG_RUNTIME_URL", unit::runtime_url(unit::port())),
+        ("RIG_RUNTIME_TOKEN", token),
+    ])
+}
+
+fn service_env_current(path: &Path, entries: &[(&str, &str)]) -> bool {
+    let contents = std::fs::read_to_string(path).unwrap_or_default();
+    t3_settings::service_env_has(&contents, entries)
+}
+
+/// Write the runtime entries into T3's `service.env` (mode 0600: it holds the
+/// token). Returns whether the file changed.
+fn write_service_env(path: &Path, entries: &[(&str, &str)]) -> std::io::Result<bool> {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
+    let Some(next) = t3_settings::upsert_service_env(&contents, entries) else {
+        return Ok(false);
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::core::atomic::write(path, next)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(true)
+}
+
 fn step_t3(out: &Output, prompt: &Prompt, version: &str) -> (State, Option<PathBuf>) {
     header(out, 3, "T3 Code: install and background service");
     let t3 = match find_t3() {
@@ -461,16 +562,84 @@ fn step_t3(out: &Output, prompt: &Prompt, version: &str) -> (State, Option<PathB
             }
         }
     };
-    match t3_version(&t3) {
-        Some(v) => line(out, &format!("t3 {}", t3_settings::format_version(v))),
-        None => line(out, "t3 --version did not answer with a version"),
+    match capture_stdout(&t3, &["--version"]) {
+        Some(text) if !text.is_empty() => line(out, &text),
+        _ => line(out, "t3 --version did not answer"),
     }
+
+    // The runtime's URL and token in the server's environment, as the NixOS
+    // module gives `t3 serve`: every `rig acp` T3 starts inherits them.
+    let mut state = State::Ok;
+    let mut env_changed = false;
+    let env_path = t3_settings::service_env_path(&t3_settings::t3_home());
+    match t3_runtime_env() {
+        None => {
+            line(
+                out,
+                "no box runtime token yet (step 2), so T3 cannot be pointed at the runtime",
+            );
+            state = State::Todo;
+        }
+        Some(entries) => {
+            let entries: Vec<(&str, &str)> =
+                entries.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            if service_env_current(&env_path, &entries) {
+                line(
+                    out,
+                    &format!(
+                        "{} points T3's server at {}",
+                        env_path.display(),
+                        unit::runtime_url(unit::port())
+                    ),
+                );
+            } else if prompt.confirm(
+                out,
+                &format!(
+                    "Set RIG_RUNTIME_URL and RIG_RUNTIME_TOKEN in {} (T3's server environment)?",
+                    env_path.display()
+                ),
+            ) {
+                match write_service_env(&env_path, &entries) {
+                    Ok(changed) => {
+                        env_changed = changed;
+                        line(out, &format!("wrote {}", env_path.display()));
+                    }
+                    Err(err) => {
+                        line(
+                            out,
+                            &format!("failed: cannot write {}: {err}", env_path.display()),
+                        );
+                        state = State::Blocked;
+                    }
+                }
+            } else {
+                state = State::Todo;
+            }
+        }
+    }
+
     if t3_service_installed(&t3) == Some(true) {
         line(
             out,
             "T3's background service is installed (`t3 service status` for details)",
         );
-        return (State::Ok, Some(t3));
+        if env_changed {
+            let shown = format!("{} service restart", t3.display());
+            if !prompt.confirm(
+                out,
+                &format!(
+                    "Restart T3's service so it reads service.env ({shown}; running agent turns stop)?"
+                ),
+            ) {
+                return (State::Todo, Some(t3));
+            }
+            let mut cmd = Command::new(&t3);
+            cmd.args(["service", "restart"]).stdin(Stdio::null());
+            if !run_attached(out, cmd, &shown) {
+                return (State::Blocked, Some(t3));
+            }
+        }
+        return (state, Some(t3));
     }
     // --no-connect: Connect is the third route, opt-in (`--connect-for`), and
     // signing in here would open a browser. --no-lan: the routes reach T3 over
@@ -486,7 +655,7 @@ fn step_t3(out: &Output, prompt: &Prompt, version: &str) -> (State, Option<PathB
     let mut cmd = Command::new(&t3);
     cmd.args(args).stdin(Stdio::null());
     if run_attached(out, cmd, &shown) {
-        (State::Ok, Some(t3))
+        (state, Some(t3))
     } else {
         (State::Blocked, Some(t3))
     }
@@ -523,7 +692,7 @@ fn step_browser(out: &Output, t3: Option<&Path>) -> State {
 
 fn current_agents(path: &Path) -> Result<Option<Vec<String>>, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => acp_config::read_agents(&text).map_err(|err| err.message),
+        Ok(text) => acp_config::configured_agents(&text).map_err(|err| err.message),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!("cannot read {}: {err}", path.display())),
     }
@@ -823,13 +992,19 @@ pub fn status(out: &Output) -> i32 {
         },
         Some(systemd) => {
             let unit_state = runtime_unit(&systemd);
-            let ok = unit_state.current && unit_state.enabled && unit_state.active;
+            let ok = unit_state.done();
             StepStatus {
                 step: "runtime",
                 state: if ok { State::Ok } else { State::Todo },
                 detail: format!(
-                    "{}: {}, {}, {}",
+                    "{}: {}, {}, {}, {}, {}",
                     unit::UNIT_NAME,
+                    unit::runtime_url(unit::port()),
+                    if unit_state.has_token {
+                        "token file present"
+                    } else {
+                        "no token file"
+                    },
                     if unit_state.current {
                         "unit current"
                     } else {
@@ -858,20 +1033,37 @@ pub fn status(out: &Output) -> i32 {
             detail: "t3 is not installed".into(),
         },
         Some(path) => {
-            let version = t3_version(path)
-                .map(t3_settings::format_version)
+            let version = capture_stdout(path, &["--version"])
+                .filter(|text| !text.is_empty())
                 .unwrap_or_else(|| "unknown version".into());
             let installed = t3_service_installed(path) == Some(true);
+            let env_ok = t3_runtime_env().is_some_and(|entries| {
+                let entries: Vec<(&str, &str)> =
+                    entries.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                service_env_current(
+                    &t3_settings::service_env_path(&t3_settings::t3_home()),
+                    &entries,
+                )
+            });
             StepStatus {
                 step: "t3",
-                state: if installed { State::Ok } else { State::Todo },
+                state: if installed && env_ok {
+                    State::Ok
+                } else {
+                    State::Todo
+                },
                 detail: format!(
-                    "{} ({version}), background service {}",
+                    "{} ({version}), background service {}, service.env {}",
                     path.display(),
                     if installed {
                         "installed"
                     } else {
                         "not installed"
+                    },
+                    if env_ok {
+                        "points at the box runtime"
+                    } else {
+                        "does not point at the box runtime"
                     }
                 ),
             }

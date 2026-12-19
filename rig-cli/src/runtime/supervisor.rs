@@ -285,6 +285,16 @@ pub fn background_with(
         });
     }
 
+    // A rig box (`rig box setup`, the NixOS module) runs the runtime as a
+    // service on plain loopback HTTP and records it in the connect file. A
+    // shell there may not export RIG_RUNTIME_URL; that runtime is still the
+    // one to use, and preparing a TLS one would overwrite its record.
+    if !overridden && port.is_none() && token.is_none() {
+        if let Some(found) = recorded_plain_runtime(paths) {
+            return Ok(found);
+        }
+    }
+
     let prepared = prepare(paths, port, token)?;
     let first = probe(&prepared.endpoint);
     if runtime_version_matches(&first, RUNTIME_VERSION) {
@@ -352,6 +362,25 @@ pub fn background_with(
         started: true,
         url: prepared.connect.url,
         connect_path: prepared.connect_path,
+    })
+}
+
+/// The runtime the connect file names, when it is a plain `http://` loopback
+/// URL answering with this CLI's runtime version.
+fn recorded_plain_runtime(paths: &Paths) -> Option<EnsureResult> {
+    let recorded = connect::read(paths)?;
+    if !recorded.url.starts_with("http://") || !endpoint::is_local_url(&recorded.url) {
+        return None;
+    }
+    let endpoint = RuntimeEndpoint {
+        base_url: recorded.url.clone(),
+        token: recorded.token.clone(),
+        insecure_tls: false,
+    };
+    runtime_version_matches(&probe(&endpoint), RUNTIME_VERSION).then(|| EnsureResult {
+        started: false,
+        url: recorded.url,
+        connect_path: paths.runtime_connect_path(),
     })
 }
 

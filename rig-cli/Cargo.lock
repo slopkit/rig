@@ -3730,7 +3730,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.24.0",
  "toml 0.8.23",
- "toml_edit 0.22.27",
  "url",
  "uuid",
 ]
@@ -3763,6 +3762,7 @@ dependencies = [
  "tar",
  "tokio",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "url",
  "uuid",
  "webpki-roots 1.0.9",
