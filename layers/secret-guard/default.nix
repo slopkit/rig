@@ -11,10 +11,13 @@ in
     # a dynamic libssl and stays off this list. `service:claude` is the
     # claude-code layer's ACP adapter: Node itself, but it spawns the Bun
     # `claude` binary, which inherits the adapter's env.
+    # The codex service writes its secrets into ~/.codex/auth.json, where no
+    # wrap can swap a fake back.
     # See docs/superpowers/research/2026-09-12-secret-guard-harness-stacks.md
     privileged = [
       "harness:opencode"
       "service:opencode"
+      "service:codex"
       "harness:claude"
       "service:claude"
     ];
