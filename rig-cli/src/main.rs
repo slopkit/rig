@@ -3,6 +3,7 @@ mod cli;
 mod core;
 mod registry;
 mod render;
+mod rigbox;
 mod runtime;
 mod sync;
 

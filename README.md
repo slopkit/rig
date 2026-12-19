@@ -198,6 +198,17 @@ compiled from `mbx-cache.techtailors.net`; without it the store stays local unde
 `~/.cache/mbx`. Outside devenv, `bash scripts/install-mbx.sh` installs the same
 release into `~/.local/bin`.
 
+### Rig box (T3 Code environment)
+
+On a Linux host you reach from T3 Code (desktop, web, mobile), `rig box setup` runs the runtime as a systemd user service, installs T3 and its background service, adds a "Rig" provider whose models are the host's agents, and prints the SSH, Caddy and T3 Connect routes. It asks before each change and prints anything that needs root.
+
+```bash
+rig box setup --agents wito-opencode,claude-code --hostname t3.box.example.com
+rig box status
+```
+
+NixOS hosts use the `services.rig-box` module instead. Details: [`AGENTS.md`](./AGENTS.md#rig-boxes-rig-box-setup).
+
 ### Transcript retention
 
 `DELETE /v1/sessions/{id}` stops a session and removes it, and by default its transcript goes with it. When `RIG_TRANSCRIPT_RETENTION_MS` is above `0`, the runtime keeps the session's ACP updates for that long after the delete. The session disappears from every listing and lookup, and its name is free for a new session. `GET /v1/transcripts/{id}` still serves its transcript until the first GC pass after the window purges the session with its updates. Process logs, the sealed environment and the work spec are removed at the delete either way. Expiry of a recycled session (`RIG_RECYCLE_RETENTION_MS`) keeps its transcript the same way. With the default `0`, a GC pass also purges any tombstone left from an earlier retention setting.

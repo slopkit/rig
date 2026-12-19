@@ -11,9 +11,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rig_core::core::env::env_first;
-use rig_core::core::error::RigError;
-use rig_core::core::paths::Paths;
 use serde::{Deserialize, Serialize};
 
 use crate::acp_work::HarnessModel;
@@ -56,40 +53,8 @@ pub fn same_agent(left: &str, right: &str) -> bool {
     left == right || (leaf(left).is_some() && leaf(left) == leaf(right))
 }
 
-/// The runner's user-global config: `$RIG_USER_CONFIG`, else
-/// `<config_dir>/config.toml`.
-fn user_config_path() -> PathBuf {
-    if let Some(path) = env_first(&["RIG_USER_CONFIG", "KIT_USER_CONFIG"]) {
-        return PathBuf::from(path);
-    }
-    Paths::from_env().config_dir().join("config.toml")
-}
-
-/// `[acp] agents = [ … ]`, or `None` when the list is not set.
-///
-/// An empty list counts as set: an operator who writes `agents = []` offers
-/// nothing, which is different from not choosing.
-pub fn configured_agents(text: &str) -> Result<Option<Vec<String>>, RigError> {
-    let value: toml::Value = toml::from_str(text)
-        .map_err(|err| RigError::new(format!("invalid runner config: {err}")))?;
-    let Some(agents) = value.get("acp").and_then(|acp| acp.get("agents")) else {
-        return Ok(None);
-    };
-    let items = agents
-        .as_array()
-        .ok_or_else(|| RigError::new("acp.agents must be a list of agent names"))?;
-    let mut out = Vec::new();
-    for item in items {
-        let name = item
-            .as_str()
-            .ok_or_else(|| RigError::new("acp.agents must be a list of agent names"))?
-            .trim();
-        if !name.is_empty() && !out.iter().any(|known: &String| known == name) {
-            out.push(name.to_string());
-        }
-    }
-    Ok(Some(out))
-}
+/// `[acp] agents` is read (and written by `rig box setup`) in one place.
+pub use rig_core::acp_config::{configured_agents, user_config_path};
 
 /// Every agent built (`rig add`) or pulled into this runner's inventory.
 /// Nothing here needs a pull to start.

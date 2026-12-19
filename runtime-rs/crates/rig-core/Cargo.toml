@@ -28,6 +28,7 @@ bs58 = "0.5"
 getrandom = "0.2"
 
 toml = "0.8"
+toml_edit = "0.22"
 flate2 = "1"
 tar = "0.4"
 zstd = "0.13"
