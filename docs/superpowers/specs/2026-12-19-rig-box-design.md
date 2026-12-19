@@ -84,6 +84,116 @@ agent name creates a session from the agent's defaults. Auth stays public keys
 bound to tokens. This makes `ssh <session>@runner` and
 `ProxyCommand ssh vps rig runner dial-stdio` useful without the box.
 
+This extends the server the runtime already runs (opt-in `RIG_SSH_LISTEN`);
+it adds no daemon, so the editor ACP proxy ADR's rule 6 (no `openssh` or
+`dropbear`) stands. Implemented in M4c.
+
+### Decisions
+
+- **Username.** Resolved per channel, not at login, so a `rig-api`
+  connection never creates anything: a session id, then a session name
+  (an `unbound` session from an editor's agentless `session/new` has no root
+  and is skipped), then an agent of the runner's ACP catalog (M1's list, what
+  the model picker offers, by name or ref). An agent gets a session named
+  after it with the agent's defaults (persistent workdir named after the
+  session id), which is what `rig run <agent>` does remotely minus the
+  project workdir; the next login finds that session. Two logins racing for
+  one agent end in the same session. `rig` or an empty name addresses the
+  runner and answers usage (exit 2), as before; an unknown name says so and
+  exits 2.
+- **Creating follows ACP `session/new` (M6).** `session:create` and `acp`
+  on a token bound to no session (or the administrative token); the
+  token's `agents` claim must admit the agent; the session gets the
+  token's bag. An SSH key logs in with its JWT's grant but never its bag
+  key (the key lives only in the JWT), so `TokenStore::creation_bag` gives
+  the session the JWT's `jti` with an empty bag: the JWT owns it, and its
+  values arrive when the JWT itself next reaches the session (a prompt, a
+  `session/load`, any `/v1/sessions/{id}/…` request), which reseals it.
+- **`rig-api` ignores the username.** `ssh -s host rig-api` sends the local
+  account's name, and `ssh://me@box` runner URLs carry an arbitrary one.
+- **exec** runs `$SHELL -c '<command>'` (`SHELL=/bin/bash`, or
+  `RIG_ATTACH_SHELL`) through the same bwrap entry as `/exec/ws`: cleared
+  env, the layout variables, `RIG_SESSION_ID`/`_NAME`/`_AGENT`, the client's
+  `LANG`/`LC_*` (other `env` requests are refused), `TERM` with a PTY. Exit
+  status is the command's (`128 + n` for a signal). stdin is written by its
+  own task, so a command that floods stdout before reading stdin cannot
+  deadlock; output still buffered when it exits is flushed until 250 ms of
+  silence, so a background process that kept stdout does not hold the
+  channel.
+- **shell** with `pty-req` is `rig shell`'s bash (`--noprofile --norc -i`)
+  at the requested size, resized on `window-change`; without a PTY it is
+  `bash --noprofile --norc -s` reading stdin.
+- **direct-tcpip** connects to `127.0.0.0/8`, `::1` (also IPv4-mapped) or
+  `localhost` and nothing else; a refused or unreachable destination is a
+  channel-open failure. It is the host's loopback until sessions get a
+  network namespace.
+- **Authority: one rule for exec, shell and forwards, on SSH and the
+  WebSockets** (`ws::may_enter`). The administrative token, or a token
+  with `acp` that admits the session; a JWT bound to no session reaches
+  only the sessions it created, and another reads as unknown, as on the ACP
+  transport. A shell used to take the administrative token on
+  `/shell/ws`; the user chose the better UX, since `acp` already runs any
+  command (`ssh -t s@runner bash`, `/exec/ws`). For `rig shell` and
+  `rig shell .` to work with such a token, `GET /v1/sessions` lists the
+  sessions it may enter and `GET /v1/sessions/{id}`, `/by-name/{name}`,
+  `/{id}/shell` and `POST /{id}/resume` answer for those (another is a
+  404). A forward takes the same rule because a command in the session
+  reaches the same loopback; with `rig` only the administrative token
+  forwards. The `rig-api` subsystem carries the key's whole grant
+  (`TokenStore::mint_grant`: scopes, `agents`, the JWT's `jti`), so the API
+  over SSH is no wider than the token's own bearer.
+- **States**: `creating` is waited for (15 min); `recycled` starts over
+  under its id (`renew_recycled`, as ACP `session/load` does since M3);
+  `stopped`, `suspended` and `archived` are resumed (as `rig run` and
+  `rig shell .`), each with a stderr line; `failed` is refused with exit 1.
+  All refusals print `rig: …` on stderr.
+- **Not done:** `sftp`/`scp`, the `+shell` suffix and attaching to the
+  harness TTY on a plain login (the [run/export
+  spec](./2026-11-29-run-export-overlays-design.md#transports) plan: a plain
+  login is the shell here), `-R` (`tcpip-forward`), agent and X11
+  forwarding, signals to the command.
+
+### T3 desktop SSH launcher against this server
+
+Checked against `t3code/packages/ssh/src` (`command.ts`, `tunnel.ts`) and in
+`openssh_drives_the_t3_launcher_shape` with the system OpenSSH client.
+
+Works:
+
+- Target: a host alias with `Port <ssh port>` and `User <session or agent>`;
+  `BatchMode=yes` public-key login with a key bound by `rig runner add`.
+  `ssh -G` and `-O check` are client-side.
+- Launch: `ssh host sh -c '<case "${SHELL##*/}" … exec "$SHELL" -l -c
+  "exec sh -s -- <key>">'` with the script on stdin. `SHELL` is bash, so it
+  takes the login-shell branch; stdin EOF, stdout's last line and the exit
+  status come through. `RemoteCommand=none`, `RequestTTY=no` change nothing.
+- Tunnel: `-n -N -L local:127.0.0.1:port` (direct-tcpip) with
+  `ExitOnForwardFailure=yes`; through a ControlMaster, `-T -L …` beside a
+  held `sh -c 'exec cat >/dev/null'` exec. `-O cancel -L` is the master's own
+  business. `ServerAliveInterval` keepalives get a reply (russh answers
+  unknown global requests with failure, which OpenSSH counts).
+- The background `nohup … serve` the script starts outlives the exec channel
+  (exec does not use `--die-with-parent` or a PID namespace) and listens on
+  the host loopback, where the forward reaches it.
+
+Does not work, or unverified:
+
+- The script's tools must exist in the session root: `sh`, coreutils,
+  `ps` (procps), `nohup`, `kill`, and `node` on PATH or archive mode. A
+  minimal agent image lacks some; no real agent image was tried.
+- Archive mode downloads T3's release build into `/home/agent/.t3`. It is
+  linked for an FHS system and a session root has no `/lib64` loader, so it
+  most likely does not start (the nix-ld question above, inside a session).
+- The T3 server it starts is invisible to rig: stopping or recycling the
+  session does not stop it, and its port is on the shared host loopback.
+- A first login as an agent creates the session inside the launch; a pull
+  or build longer than T3's launch timeout fails the launch (retrying finds
+  the session).
+- A connect-link token or a runner JWT (`acp`, `session:create`) can
+  launch, forward and open a shell. A JWT reaches only sessions it created
+  (over SSH, ACP or the API), and a session it creates over SSH gets its bag
+  only once the JWT itself next reaches it.
+
 ## Tests
 
 - NixOS VM test (`nix flake check`): boots the module with the `echo` agent,

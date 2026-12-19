@@ -250,6 +250,24 @@ impl TokenStore {
         }))
     }
 
+    /// The bag a session `token` creates starts with: its [`Self::session_bag`],
+    /// or an empty one under its `jti` when the token's bag key is not at hand
+    /// (an SSH key logs in with the grant, never the key). Either way a JWT
+    /// owns what it creates; the values arrive when the JWT itself next
+    /// reaches the session and reseals it.
+    pub fn creation_bag(
+        &self,
+        token: &Token,
+    ) -> Result<Option<crate::session::SessionBag>, RigError> {
+        if let Some(bag) = self.session_bag(token)? {
+            return Ok(Some(bag));
+        }
+        Ok(token.jti.as_ref().map(|jti| crate::session::SessionBag {
+            jti: jti.clone(),
+            values: Default::default(),
+        }))
+    }
+
     /// A store whose durable tokens live in `path` (mode 0600). A missing file
     /// is an empty store; an unreadable one is an error, because starting
     /// without it would silently log every runner out.
@@ -432,6 +450,26 @@ impl TokenStore {
 
     pub fn default_ttl_ms(&self) -> i64 {
         self.default_ttl_ms
+    }
+
+    /// An in-memory secret that carries `grant` as it is (session, scopes,
+    /// expiry, `jti` and `agents`; never a bag key), for a channel that
+    /// speaks for the grant's holder: the SSH server's `rig-api` subsystem.
+    /// Revoke it with [`Self::revoke`] when the channel ends.
+    pub fn mint_grant(&self, grant: &Token) -> MintedToken {
+        let token = random_token();
+        let record = Token {
+            bag: None,
+            ..grant.clone()
+        };
+        self.entries.lock().expect("token store").insert(
+            token.clone(),
+            Entry {
+                record: record.clone(),
+                one_time: false,
+            },
+        );
+        MintedToken { token, record }
     }
 
     /// Mint a token from `spec`. A `ttl_ms` of `0` never expires; everything else
