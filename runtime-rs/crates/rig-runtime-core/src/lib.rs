@@ -3,6 +3,7 @@
 //! `rig-runtime`.
 
 pub mod acp;
+pub mod acp_catalog;
 pub mod acp_work;
 pub mod analytics;
 pub mod backends;
