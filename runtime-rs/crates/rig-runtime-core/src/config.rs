@@ -23,6 +23,9 @@ pub struct RuntimeConfig {
     pub transcript_retention_ms: u64,
     /// Secrets that may read `GET /v1/transcripts/{id}` and nothing else.
     pub transcript_tokens: Vec<String>,
+    /// How long an ACP session created without an agent may stay unbound
+    /// before the reaper deletes it (`RIG_UNBOUND_SESSION_TTL_MS`).
+    pub unbound_session_ttl_ms: u64,
 }
 
 fn env_u64(names: &[&str], default: u64) -> Result<u64, String> {
@@ -101,6 +104,10 @@ impl RuntimeConfig {
             transcript_tokens: parse_transcript_tokens(
                 env_first(&["RIG_TRANSCRIPT_TOKENS"]).as_deref(),
             ),
+            unbound_session_ttl_ms: env_u64(
+                &["RIG_UNBOUND_SESSION_TTL_MS"],
+                crate::sessions::DEFAULT_UNBOUND_TTL_MS,
+            )?,
         })
     }
 
@@ -121,6 +128,7 @@ impl RuntimeConfig {
             recycle_retention_ms: 0,
             transcript_retention_ms: 0,
             transcript_tokens: Vec::new(),
+            unbound_session_ttl_ms: crate::sessions::DEFAULT_UNBOUND_TTL_MS,
         }
     }
 

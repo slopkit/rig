@@ -14,6 +14,24 @@ pub enum LifecycleAction {
 pub struct LifecycleReport {
     pub archived: usize,
     pub recycled: usize,
+    /// Unbound ACP sessions deleted because nobody picked an agent in time.
+    pub unbound: usize,
+}
+
+/// Unbound sessions older than `ttl_ms` at `now`, aged from `created_at`.
+///
+/// An editor probe (T3 Code opens a session to read its model list) leaves one
+/// behind every time, and it owns nothing but its row, so it simply goes.
+pub fn due_unbound(records: &[SessionRecord], now: DateTime<Utc>, ttl_ms: u64) -> Vec<String> {
+    records
+        .iter()
+        .filter(|record| record.status == SessionStatus::Unbound)
+        .filter(|record| {
+            let created = parse_time(&record.created_at).unwrap_or(now);
+            now - created >= Duration::milliseconds(saturating_millis(ttl_ms))
+        })
+        .map(|record| record.id.clone())
+        .collect()
 }
 
 /// Pure selection of sessions due for a lifecycle transition at `now`.
@@ -154,6 +172,25 @@ mod tests {
         assert_eq!(
             due_actions(&[record], now, 900000, 82800000),
             vec![LifecycleAction::Archive("s1".into())]
+        );
+    }
+
+    #[test]
+    fn unbound_sessions_go_after_their_ttl() {
+        let now = parse_time("2026-12-19T00:10:00.000Z").unwrap();
+        let mut young = record(SessionStatus::Unbound, None, None);
+        young.id = "young".into();
+        young.created_at = "2026-12-19T00:05:00.000Z".into();
+        let mut old = record(SessionStatus::Unbound, None, None);
+        old.id = "old".into();
+        old.created_at = "2026-12-19T00:00:00.000Z".into();
+        let mut bound = record(SessionStatus::Idle, Some("2026-12-19T00:09:00.000Z"), None);
+        bound.created_at = "2026-12-19T00:00:00.000Z".into();
+        let records = vec![young, old, bound];
+        assert_eq!(due_unbound(&records, now, 600_000), vec!["old".to_string()]);
+        assert!(
+            due_actions(&records, now, 900000, 82800000).is_empty(),
+            "archive and recycle never touch an unbound session"
         );
     }
 
