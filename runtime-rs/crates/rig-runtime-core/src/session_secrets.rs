@@ -227,6 +227,29 @@ impl crate::sessions::SessionRegistry {
             .collect())
     }
 
+    /// Hand every session token `from` owns to token `to` (a replacement,
+    /// `POST /v1/tokens` with `replaces`): ownership over ACP, shells and
+    /// reseal follow `token_jti`. The stored bag stays until a request with
+    /// `to` reseals it. Returns the ids moved.
+    pub fn transfer_token_sessions(&self, from: &str, to: &str) -> Result<Vec<String>, RigError> {
+        let mut moved = Vec::new();
+        for mut record in self.store().list()? {
+            if record.token_jti.as_deref() != Some(from) {
+                continue;
+            }
+            record.token_jti = Some(to.to_string());
+            self.store().upsert(&record)?;
+            moved.push(record.id);
+        }
+        if !moved.is_empty() {
+            runtime_log(format!(
+                "token {to} replaces {from}: {} session(s) moved",
+                moved.len()
+            ));
+        }
+        Ok(moved)
+    }
+
     /// Ids of the sessions token `jti` created.
     pub fn sessions_of_token(&self, jti: &str) -> Result<Vec<String>, RigError> {
         Ok(self
@@ -526,5 +549,35 @@ mod tests {
         let record = registry.get(&id).unwrap().unwrap();
         assert_eq!(record.bag, next);
         assert_eq!(record.secret_env()["GITLAB_TOKEN"], "from-create");
+    }
+
+    #[test]
+    fn a_replacement_token_takes_over_the_sessions_and_their_bag() {
+        let (_dir, registry) = registry();
+        let mut mine = spec_with_bag(&[("A", "1")]);
+        let mine = registry.begin_create(&mut mine).unwrap().id;
+        let mut other = spec_with_bag(&[]);
+        other.bag.as_mut().unwrap().jti = "j-other".into();
+        let other = registry.begin_create(&mut other).unwrap().id;
+
+        assert_eq!(
+            registry.transfer_token_sessions("j1", "j2").unwrap(),
+            vec![mine.clone()]
+        );
+        assert!(registry.sessions_of_token("j1").unwrap().is_empty());
+        assert_eq!(
+            registry.sessions_of_token("j2").unwrap(),
+            vec![mine.clone()]
+        );
+        assert_eq!(
+            registry.sessions_of_token("j-other").unwrap(),
+            vec![other.clone()]
+        );
+        // The stored bag stays until the new token reseals it.
+        let record = registry.get(&mine).unwrap().unwrap();
+        assert_eq!(record.bag["A"], "1");
+        let next: BTreeMap<String, String> = BTreeMap::new();
+        assert!(!registry.refresh_bag(&mine, "j1", &next).unwrap());
+        assert!(registry.refresh_bag(&mine, "j2", &next).unwrap());
     }
 }
