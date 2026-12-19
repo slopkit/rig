@@ -44,28 +44,28 @@ let
     set -euo pipefail
     umask 077
     mkdir -p ${lib.escapeShellArg rigConfigDir}
+    # The box token, as `rig box setup` writes it: 32 random bytes as 64 hex
+    # characters, no newline, mode 0600, generated once.
     if [ ! -s ${lib.escapeShellArg tokenFile} ]; then
       ${pkgs.coreutils}/bin/head -c 32 /dev/urandom | ${pkgs.coreutils}/bin/od -An -tx1 \
         | ${pkgs.coreutils}/bin/tr -d ' \n' > ${lib.escapeShellArg tokenFile}.tmp
       mv ${lib.escapeShellArg tokenFile}.tmp ${lib.escapeShellArg tokenFile}
     fi
-    token="$(cat ${lib.escapeShellArg tokenFile})"
-    # The CLI's local runtime record: `rig` in a shell on the box resolves the
-    # runtime URL from RIG_RUNTIME_URL and the token from here.
-    printf '{\n  "url": "%s",\n  "token": "%s",\n  "port": %s\n}\n' \
-      ${lib.escapeShellArg runtimeUrl} "$token" ${toString cfg.runtime.port} \
-      > ${lib.escapeShellArg rigConfigDir}/runtime.json
     ${lib.optionalString (cfg.agents != null) ''
       ${python}/bin/python3 -I ${./acp-agents.py} ${lib.escapeShellArg "${rigConfigDir}/config.toml"} \
         ${lib.escapeShellArgs cfg.agents}
     ''}
   '';
 
+  # `rig runtime start --foreground` as `rig box setup`'s unit runs it: it
+  # writes ~/.config/rig/runtime.json (url, token, port) from the same
+  # environment before it starts the runtime, so `rig` in a shell on the box
+  # finds the box runtime even without RIG_RUNTIME_URL.
   startRuntime = pkgs.writeShellScript "rig-box-runtime" ''
     set -euo pipefail
     RIG_RUNTIME_TOKEN="$(cat ${lib.escapeShellArg tokenFile})"
     export RIG_RUNTIME_TOKEN
-    exec ${lib.getExe cfg.runtime.package}
+    exec ${lib.getExe cfg.package} runtime start --foreground
   '';
 
   seedT3 = pkgs.writeShellScript "rig-box-seed-t3" ''
@@ -187,6 +187,20 @@ in
           `rig.lib.workspace`). When set, the runtime runs there and builds the
           agents it names from it; otherwise it starts in the user's home and
           runs published agents (`name:latest`, `rig pull`).
+        '';
+      };
+
+      ssh.listen = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "0.0.0.0:2222";
+        description = ''
+          Run the runtime's built-in SSH server on this `host:port`
+          (`RIG_SSH_LISTEN`): `ssh <session>@box` for exec, shells and
+          loopback forwards, with keys bound to runtime tokens
+          (`rig runner add`). A token with `acp` may open shells in the
+          sessions it reaches. Off by default; open the port in the firewall
+          yourself.
         '';
       };
 
@@ -326,7 +340,12 @@ in
         ]}:${userPath}";
         RIG_RUNTIME_PLAIN = "1";
         RIG_RUNTIME_PORT = toString cfg.runtime.port;
-      } // cfg.runtime.environment;
+        RIG_RUNTIME_BIN = lib.getExe cfg.runtime.package;
+      }
+      // lib.optionalAttrs (cfg.runtime.ssh.listen != null) {
+        RIG_SSH_LISTEN = cfg.runtime.ssh.listen;
+      }
+      // cfg.runtime.environment;
       serviceConfig = {
         User = cfg.user;
         Group = group;

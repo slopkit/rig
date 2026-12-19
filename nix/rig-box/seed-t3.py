@@ -12,9 +12,10 @@ Writes, and changes nothing else in the file:
 
 Guarded, because T3's settings shape is T3's to change:
 
-- `t3 --version` must be a version this script was tested with
-  (TESTED_VERSIONS). The acpRegistry field names were read from that
-  release's bundle.
+- `t3 --version` must be in [TESTED_MIN, TESTED_MAX), the range
+  `rig box setup` accepts (rig-cli/src/rigbox/t3_settings.rs). A
+  `-nightly.<yyyymmdd>.<n>` or `-preview.<yyyymmdd>.<n>` build counts as its
+  release line (T3's cliRelease.ts format); any other suffix is refused.
 - settings.json, when present, must be a JSON object whose
   `providerInstances` is an object.
 - An existing `rig` instance must use the acpRegistry driver, and its
@@ -31,14 +32,17 @@ with the same inputs leaves the file byte for byte as it was.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 
-# T3 releases whose acpRegistry settings schema this script was checked
-# against (packages/provider-acp-registry/src/settings.ts). Add a version
-# only after the rig-box VM test passed with it.
-TESTED_VERSIONS = {"0.1.17"}
+# T3 release lines whose acpRegistry settings schema was checked
+# (packages/provider-acp-registry/src/settings.ts). Same range and parse as
+# `rig box setup` (rig-cli/src/rigbox/t3_settings.rs); change both together.
+TESTED_MIN = (0, 1, 10)
+TESTED_MAX = (0, 2, 0)
+VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-(?:nightly|preview)\.\d{8}\.\d+)?$")
 
 COMMAND_ARGS = ["acp"]
 
@@ -59,13 +63,22 @@ class Refused(Exception):
     pass
 
 
-def t3_version(t3: str) -> str:
+def parse_t3_version(output: str):
+    """`t3 v0.1.17-nightly.20261219.6451` -> (0, 1, 17); None when unknown."""
+    for word in output.split():
+        match = VERSION_RE.match(word)
+        if match:
+            return tuple(int(part) for part in match.groups())
+    return None
+
+
+def t3_version(t3: str) -> tuple:
     out = subprocess.run([t3, "--version"], capture_output=True, text=True, check=False)
     text = out.stdout.strip()
-    # `t3 v0.1.17`
-    if out.returncode != 0 or not text.startswith("t3 v"):
-        raise Refused(f"`{t3} --version` printed {text!r} (exit {out.returncode})")
-    return text[len("t3 v"):]
+    version = parse_t3_version(text) if out.returncode == 0 else None
+    if version is None:
+        raise Refused(f"`{t3} --version` printed {text!r} (exit {out.returncode}), not a T3 version rig knows")
+    return version
 
 
 def check_config(config: object) -> None:
@@ -142,10 +155,10 @@ def main() -> int:
 
     try:
         version = t3_version(args.t3)
-        if version not in TESTED_VERSIONS:
+        if not TESTED_MIN <= version < TESTED_MAX:
             raise Refused(
-                f"T3 {version} is not a version rig-box was tested with "
-                f"({', '.join(sorted(TESTED_VERSIONS))})"
+                f"T3 {'.'.join(map(str, version))} is outside the tested range "
+                f"{'.'.join(map(str, TESTED_MIN))} to before {'.'.join(map(str, TESTED_MAX))}"
             )
         settings: dict = {}
         if os.path.exists(args.settings):
