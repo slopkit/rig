@@ -91,14 +91,24 @@ it adds no daemon, so the editor ACP proxy ADR's rule 6 (no `openssh` or
 ### Decisions
 
 - **Username.** Resolved per channel, not at login, so a `rig-api`
-  connection never creates anything: a session id, then a session name, then
-  an agent the runner lists (pulled images plus the configured catalogs, the
-  start form's list). An agent gets a session named after it with the
-  agent's defaults (persistent workdir named after the session id), which is
-  what `rig run <agent>` does remotely minus the project workdir; the next
-  login finds that session. Two logins racing for one agent end in the same
-  session. `rig` or an empty name addresses the runner and answers usage
-  (exit 2), as before; an unknown name says so and exits 2.
+  connection never creates anything: a session id, then a session name
+  (an `unbound` session from an editor's agentless `session/new` has no root
+  and is skipped), then an agent of the runner's ACP catalog (M1's list, what
+  the model picker offers, by name or ref). An agent gets a session named
+  after it with the agent's defaults (persistent workdir named after the
+  session id), which is what `rig run <agent>` does remotely minus the
+  project workdir; the next login finds that session. Two logins racing for
+  one agent end in the same session. `rig` or an empty name addresses the
+  runner and answers usage (exit 2), as before; an unknown name says so and
+  exits 2.
+- **Creating follows ACP `session/new` (M6).** `session:create` and `acp`
+  on a token bound to no session (or the administrative token); the
+  token's `agents` claim must admit the agent; the session gets the
+  token's bag. An SSH key logs in with its JWT's grant but never its bag
+  key (the key lives only in the JWT), so `TokenStore::creation_bag` gives
+  the session the JWT's `jti` with an empty bag: the JWT owns it, and its
+  values arrive when the JWT itself next reaches the session (a prompt, a
+  `session/load`, any `/v1/sessions/{id}/…` request), which reseals it.
 - **`rig-api` ignores the username.** `ssh -s host rig-api` sends the local
   account's name, and `ssh://me@box` runner URLs carry an arbitrary one.
 - **exec** runs `$SHELL -c '<command>'` (`SHELL=/bin/bash`, or
@@ -117,19 +127,26 @@ it adds no daemon, so the editor ACP proxy ADR's rule 6 (no `openssh` or
   `localhost` and nothing else; a refused or unreachable destination is a
   channel-open failure. It is the host's loopback until sessions get a
   network namespace.
-- **Authority**, kept equal to the WebSocket rules: exec needs `acp` and a
-  token that admits the session (`/exec/ws`); shell needs the administrative
-  token (`/shell/ws`); creating an agent's session also needs what
-  `POST /v1/sessions` needs (administrative, or unbound with
-  `session:create`); a forward needs the exec authority on the session the
-  username names, because a command there reaches the same loopback, and
-  the administrative token for `rig`. `ssh -t <session>@runner bash` with
-  `acp` is still a terminal: the shell line mirrors the WebSockets, not a
-  different authority. Aligning both surfaces (shell for `acp`) is open.
-- **States**, as `rig run`: `creating` is waited for (15 min), `stopped`,
-  `suspended` and `archived` are resumed, each with a stderr line;
-  `failed` and `recycled` are refused with exit 1. All refusals print
-  `rig: …` on stderr.
+- **Authority: one rule for exec, shell and forwards, on SSH and the
+  WebSockets** (`ws::may_enter`). The administrative token, or a token
+  with `acp` that admits the session; a JWT bound to no session reaches
+  only the sessions it created, and another reads as unknown, as on the ACP
+  transport. A shell used to take the administrative token on
+  `/shell/ws`; the user chose the better UX, since `acp` already runs any
+  command (`ssh -t s@runner bash`, `/exec/ws`). For `rig shell` and
+  `rig shell .` to work with such a token, `GET /v1/sessions` lists the
+  sessions it may enter and `GET /v1/sessions/{id}`, `/by-name/{name}`,
+  `/{id}/shell` and `POST /{id}/resume` answer for those (another is a
+  404). A forward takes the same rule because a command in the session
+  reaches the same loopback; with `rig` only the administrative token
+  forwards. The `rig-api` subsystem carries the key's whole grant
+  (`TokenStore::mint_grant`: scopes, `agents`, the JWT's `jti`), so the API
+  over SSH is no wider than the token's own bearer.
+- **States**: `creating` is waited for (15 min); `recycled` starts over
+  under its id (`renew_recycled`, as ACP `session/load` does since M3);
+  `stopped`, `suspended` and `archived` are resumed (as `rig run` and
+  `rig shell .`), each with a stderr line; `failed` is refused with exit 1.
+  All refusals print `rig: …` on stderr.
 - **Not done:** `sftp`/`scp`, the `+shell` suffix and attaching to the
   harness TTY on a plain login (the [run/export
   spec](./2026-11-29-run-export-overlays-design.md#transports) plan: a plain
@@ -172,8 +189,10 @@ Does not work, or unverified:
 - A first login as an agent creates the session inside the launch; a pull
   or build longer than T3's launch timeout fails the launch (retrying finds
   the session).
-- A connect-link token (`acp`, `session:create`) can launch and forward; it
-  cannot open a `shell`, which the launcher does not use.
+- A connect-link token or a runner JWT (`acp`, `session:create`) can
+  launch, forward and open a shell. A JWT reaches only sessions it created
+  (over SSH, ACP or the API), and a session it creates over SSH gets its bag
+  only once the JWT itself next reaches it.
 
 ## Tests
 
