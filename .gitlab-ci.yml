@@ -1,4 +1,12 @@
 include:
+  # Run the Protector build `.protector/stack.nix` pins: bump its protector
+  # `rev` and `version` here together, to a short SHA published under
+  # `packages/generic/protector`.
+  - component: $CI_SERVER_FQDN/slopkit/protector/check@main
+    inputs:
+      stage: check
+      gate: ci
+      version: "540841b1"
   - component: $CI_SERVER_FQDN/slopkit/push/deploy@main
     inputs:
       deploy_nix: deploy.nix
@@ -540,3 +548,9 @@ stop_review:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
       when: manual
+
+# Run Protector's check on the Nix runner, as slopkit/cram does: the Execution
+# Shell is substituted from cache.slopkit.dev, which other runners cannot use.
+protector:check:
+  tags:
+    - nix
