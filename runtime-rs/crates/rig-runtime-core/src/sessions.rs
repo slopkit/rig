@@ -1030,8 +1030,10 @@ impl SessionRegistry {
         Ok(true)
     }
 
-    /// Start a recycled session over under the same id: same agent, backend,
-    /// workdir, guest workdir, name and create-time env, a fresh home.
+    /// Start a recycled session over under the same id: same agent, inner
+    /// model, backend, workdir, guest workdir, name and create-time env, a
+    /// fresh home. The ACP binding (`acp`) is carried over, so the create's
+    /// harness start puts the harness back on the picked model.
     ///
     /// Reusing the id (rather than creating a new session and aliasing the old
     /// id to it) keeps every address the client holds working: an editor
@@ -1055,6 +1057,13 @@ impl SessionRegistry {
         }
         if !self.backends.contains_key(old.backend.as_str()) {
             return Err(RigError::new(format!("unknown backend '{}'", old.backend)));
+        }
+        // Only a bound session ever ran, so only a bound one can have been
+        // recycled; one without an agent has nothing to start over with.
+        if old.agent.is_empty() {
+            return Err(RigError::new(format!(
+                "session '{id}' has no agent to start over with"
+            )));
         }
         let mut spec = spec_from_record(&old)
             .ok_or_else(|| RigError::new(format!("session '{id}' cannot be recreated")))?;
@@ -1080,6 +1089,12 @@ impl SessionRegistry {
         record.workspace = old.workspace.clone();
         record.avatar_url = old.avatar_url.clone();
         record.extra = old.extra.clone();
+        record.acp = old.acp.clone().map(|mut acp| {
+            if acp.guest_workdir.is_none() {
+                acp.guest_workdir = spec.guest_workdir.clone();
+            }
+            acp
+        });
         self.db.upsert(&record)?;
         runtime_log(format!(
             "session {} was recycled; starting it over in a fresh home",
@@ -3212,6 +3227,62 @@ mod tests {
             registry.renew_recycled(&old.id).await.is_err(),
             "only a recycled session starts over"
         );
+    }
+
+    /// A thread whose agent and harness model were picked with
+    /// `session/set_config_option` comes back from recycle on both.
+    #[tokio::test]
+    async fn a_model_picked_session_restarts_after_recycle_on_its_agent_and_inner_model() {
+        let (_dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let record = unbound(&registry);
+        fake.start.release.notify_one();
+        registry
+            .bind_agent(&record.id, "echo", Some("small".into()))
+            .await
+            .expect("bind");
+        let settled = registry.when_settled(&record.id, 10_000).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+
+        registry.stop(&record.id).await.unwrap();
+        assert!(registry
+            .archive_session(&record.id, "2026-12-19T01:00:00.000Z")
+            .await
+            .unwrap());
+        assert!(registry
+            .recycle_session(&record.id, "2026-12-20T01:00:00.000Z")
+            .await
+            .unwrap());
+
+        let (renewed, spec) = registry.renew_recycled(&record.id).await.unwrap();
+        assert_eq!(renewed.agent, "echo");
+        assert_eq!(spec.agent, "echo");
+        assert_eq!(spec.guest_workdir.as_deref(), Some("/home/dev/project"));
+        let inner =
+            |record: &SessionRecord| record.acp.as_ref().and_then(|acp| acp.inner_model.clone());
+        assert_eq!(inner(&renewed).as_deref(), Some("small"));
+        assert!(renewed.acp.as_ref().is_some_and(|acp| acp.selectable));
+
+        fake.start.release.notify_one();
+        let settled = registry.run_create(spec).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+        assert_eq!(settled.agent, "echo");
+        assert_eq!(
+            inner(&registry.get(&record.id).unwrap().unwrap()).as_deref(),
+            Some("small"),
+            "the harness start re-applies the stored model"
+        );
+    }
+
+    /// A session without an agent never reaches recycle; if a row says
+    /// otherwise, it is not started over with no agent.
+    #[tokio::test]
+    async fn a_recycled_row_without_an_agent_does_not_start_over() {
+        let (_dir, registry, _fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let mut record = unbound(&registry);
+        record.status = SessionStatus::Recycled;
+        registry.db.upsert(&record).unwrap();
+        let err = registry.renew_recycled(&record.id).await.unwrap_err();
+        assert!(err.message.contains("no agent"), "{}", err.message);
     }
 
     #[test]

@@ -234,7 +234,8 @@ enum WorkdirPick<'a> {
 }
 
 /// Pick the session working in `path`: its guest workdir, or the host path a
-/// `host` workdir binds. Failed and recycled sessions cannot be entered. A
+/// `host` workdir binds. Failed and recycled sessions cannot be entered, and
+/// an unbound one (no agent picked yet) has no files or processes to enter. A
 /// live session wins over a stopped or archived one; within the winning group
 /// exactly one match is taken, several are listed newest first.
 fn pick_by_workdir<'a>(
@@ -254,7 +255,7 @@ fn pick_by_workdir<'a>(
     };
     let mut matches: Vec<_> = sessions
         .iter()
-        .filter(|session| !matches!(session.status.as_str(), "failed" | "recycled"))
+        .filter(|session| !matches!(session.status.as_str(), "failed" | "recycled" | "unbound"))
         .filter(|session| works_in(session))
         .collect();
     // RFC 3339 timestamps from one runtime sort as strings.
@@ -339,6 +340,18 @@ mod tests {
         }
     }
 
+    /// An ACP session nobody picked an agent for: no files, but its `host`
+    /// workdir already names the editor's directory.
+    fn unbound(id: &str, path: &str, created_at: &str) -> crate::runtime::session::RuntimeSession {
+        crate::runtime::session::RuntimeSession {
+            id: id.into(),
+            status: "unbound".into(),
+            workdir: Some(crate::runtime::session::WorkdirSpec::Host { path: path.into() }),
+            created_at: Some(created_at.into()),
+            ..Default::default()
+        }
+    }
+
     fn picked(pick: WorkdirPick<'_>) -> Vec<String> {
         match pick {
             WorkdirPick::None => vec![],
@@ -379,6 +392,7 @@ mod tests {
                 "/home/dev/repo",
                 "2026-12-19T12:00:00.000Z",
             ),
+            unbound("probe", "/home/dev/repo", "2026-12-19T13:00:00.000Z"),
         ];
         let path = std::path::Path::new("/home/dev/repo");
         assert_eq!(picked(pick_by_workdir(&sessions, path)), ["mine"]);
