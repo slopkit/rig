@@ -288,7 +288,7 @@ impl SessionRegistry {
         record.work = spec.work.clone();
         record.workdir = spec.workdir.clone();
         record.env = spec.env.clone();
-        record.set_bag(spec.bag.as_ref());
+        record.own_as(spec);
         record.workspace = spec.workspace.clone();
         self.db.upsert(&record)?;
         crate::analytics::begin_session(&record);
@@ -420,6 +420,7 @@ impl SessionRegistry {
             pull: None,
             home_seed: None,
             bag: record.session_bag(),
+            creator_token: record.creator_token.clone(),
         };
         let this = self.clone();
         tokio::spawn(async move {
@@ -601,8 +602,15 @@ impl SessionRegistry {
                 // The backend builds the record from the spec; the ACP model
                 // selection lives only on the stored row, and may have changed
                 // while the create ran.
+                // Who created the session is the spec's, whatever the
+                // backend copied.
+                record.creator_token = spec.creator_token.clone();
+                if record.token_jti.is_none() {
+                    record.set_bag(spec.bag.as_ref());
+                }
                 if let Ok(Some(stored)) = self.db.get(&record.id) {
                     record.acp = stored.acp;
+                    record.handed_to = stored.handed_to;
                     // A request carrying the token may have resealed the bag
                     // while the create ran.
                     if stored.token_jti.is_some() && stored.token_jti == record.token_jti {
@@ -945,6 +953,45 @@ impl SessionRegistry {
         Ok(record)
     }
 
+    /// End a session whose creating token was revoked. Its sealed copy of the
+    /// token's bag goes first (the values must not outlive the token), then
+    /// its processes stop and it is archived. One still being created is
+    /// waited for; an unbound one is deleted. The files and the transcript
+    /// stay, so an administrator can still read, export or resume it; a
+    /// resume starts with no bag.
+    pub async fn retire(&self, id: &str) -> Result<(), RigError> {
+        // A create in flight holds this lock until its record is written.
+        let create = self.lock_for(id);
+        let create_guard = create.lock().await;
+        let Some(mut record) = self.db.get(id)? else {
+            return Ok(());
+        };
+        if record.status == SessionStatus::Unbound {
+            drop(create_guard);
+            self.delete_unbound(id).await?;
+            return Ok(());
+        }
+        if !record.bag.is_empty() {
+            record.bag.clear();
+            self.db.upsert(&record)?;
+        }
+        if matches!(
+            record.status,
+            SessionStatus::Archived | SessionStatus::Recycled
+        ) {
+            return Ok(());
+        }
+        if let Err(err) = self.stop(id).await {
+            runtime_log(format!(
+                "session {id}: its token was revoked but it did not stop: {}",
+                err.message
+            ));
+        }
+        drop(create_guard);
+        self.archive_session(id, &now_rfc3339_millis()).await?;
+        Ok(())
+    }
+
     pub async fn delete(&self, id_or_name: &str) -> Result<bool, RigError> {
         let Some(mut record) = self.resolve(id_or_name)? else {
             return Ok(false);
@@ -1096,6 +1143,7 @@ impl SessionRegistry {
         record.workspace = old.workspace.clone();
         record.avatar_url = old.avatar_url.clone();
         record.extra = old.extra.clone();
+        record.handed_to = old.handed_to.clone();
         record.acp = old.acp.clone().map(|mut acp| {
             if acp.guest_workdir.is_none() {
                 acp.guest_workdir = spec.guest_workdir.clone();
@@ -1104,7 +1152,7 @@ impl SessionRegistry {
         });
         // The sealed bag is the creating token's, not the old home's: the
         // fresh start gets it back, and the token keeps owning the session.
-        record.set_bag(spec.bag.as_ref());
+        record.own_as(&spec);
         self.db.upsert(&record)?;
         runtime_log(format!(
             "session {} was recycled; starting it over in a fresh home",
@@ -1820,6 +1868,7 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         pull: Default::default(),
         home_seed: None,
         bag: record.session_bag(),
+        creator_token: record.creator_token.clone(),
     })
 }
 
@@ -2146,6 +2195,7 @@ mod tests {
             pull: Default::default(),
             home_seed: None,
             bag: None,
+            creator_token: None,
         }
     }
 

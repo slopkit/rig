@@ -264,11 +264,10 @@ pub(super) fn start_form(
     agents: &[StartAgentOption],
     has_sessions: bool,
 ) -> String {
-    let disabled = if token_state == "valid" {
-        ""
-    } else {
-        " disabled"
-    };
+    // The administrative token and a token that only starts sessions both
+    // use the form.
+    let may_start = matches!(token_state, "valid" | "creator");
+    let disabled = if may_start { "" } else { " disabled" };
     let options: Vec<serde_json::Value> = agents
         .iter()
         .map(|agent| {
@@ -311,7 +310,7 @@ pub(super) fn start_form(
         ),
         None => "initials=\"?\"".to_string(),
     };
-    let hint = if token_state == "valid" {
+    let hint = if may_start {
         String::new()
     } else {
         r#"<p class="start-hint">Set an API token in <button type="button" class="link-btn" data-open-settings>Settings</button> to start a session.</p>"#.to_string()

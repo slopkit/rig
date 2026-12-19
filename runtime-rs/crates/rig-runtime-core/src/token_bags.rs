@@ -68,6 +68,13 @@ pub struct TokenRecord {
     /// SSH public keys that log in as this token.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_keys: Vec<String>,
+    /// The token's bag key (`bagIdentity`) sealed to the runner key (base64
+    /// age), kept only while an SSH key is bound to the token: the holder
+    /// bound the key so it logs in as the token, and a session it creates
+    /// over SSH gets the token's bag. Dropped with the last key and on
+    /// revocation. See the ADR's threat model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_bag_key: Option<String>,
 }
 
 impl std::fmt::Debug for TokenRecord {
@@ -85,7 +92,7 @@ impl std::fmt::Debug for TokenRecord {
 
 impl TokenRecord {
     /// The token's grant as the record states it, without the bag key: what an
-    /// SSH key bound to the token logs in with.
+    /// SSH key bound to the token logs in with, before the bag key is opened.
     fn grant(&self, jti: &str) -> Token {
         Token {
             session_id: self.session_id.clone(),
@@ -94,6 +101,7 @@ impl TokenRecord {
             jti: Some(jti.to_string()),
             agents: self.agents.clone(),
             bag: None,
+            opaque_id: None,
         }
     }
 
@@ -329,6 +337,7 @@ impl TokenBags {
             jti: Some(claims.jti),
             agents: claims.agents,
             bag: Some(BagKey(claims.bag_identity)),
+            opaque_id: None,
         })
     }
 
@@ -454,6 +463,7 @@ impl TokenBags {
             bag_recipient: bag_recipient.to_string(),
             secrets,
             ssh_keys: Vec::new(),
+            ssh_bag_key: None,
         };
         let mut state = self.lock();
         if let Some(parent) = &minter.jti {
@@ -600,12 +610,16 @@ impl TokenBags {
             let Some(record) = state.records.get_mut(id) else {
                 continue;
             };
-            if record.secrets.is_empty() && record.ssh_keys.is_empty() {
+            if record.secrets.is_empty()
+                && record.ssh_keys.is_empty()
+                && record.ssh_bag_key.is_none()
+            {
                 continue;
             }
             let mut next = record.clone();
             next.secrets.clear();
             next.ssh_keys.clear();
+            next.ssh_bag_key = None;
             self.persist_record(id, &next)?;
             *record = next;
         }
@@ -662,11 +676,21 @@ impl TokenBags {
 
     /// Bind `key` (normalized) to the JWT `presented`. `false` when the token
     /// does not validate.
+    ///
+    /// The token's bag key is sealed to the runner key next to the binding,
+    /// so a session the key creates over SSH gets the bag without the token
+    /// travelling. That is the one place the runner keeps a bag key: the
+    /// holder asked for it by binding the key, and it goes with the last key
+    /// and on revocation.
     pub fn bind_ssh_key(&self, presented: &str, key: &str) -> Result<bool, RigError> {
         let Some(token) = self.validate(presented) else {
             return Ok(false);
         };
         let jti = token.jti.expect("a validated JWT has a jti");
+        let sealed_key = match &token.bag {
+            Some(bag) => Some(STANDARD.encode(self.keys.seal(bag.0.as_bytes())?)),
+            None => None,
+        };
         self.unbind_ssh_key(key)?;
         let mut state = self.lock();
         let Some(record) = state.records.get_mut(&jti) else {
@@ -674,6 +698,7 @@ impl TokenBags {
         };
         let mut next = record.clone();
         next.ssh_keys.push(key.to_string());
+        next.ssh_bag_key = sealed_key;
         self.persist_record(&jti, &next)?;
         *record = next;
         Ok(true)
@@ -692,22 +717,43 @@ impl TokenBags {
             let record = state.records.get_mut(&jti).expect("listed above");
             let mut next = record.clone();
             next.ssh_keys.retain(|bound| bound != key);
+            if next.ssh_keys.is_empty() {
+                next.ssh_bag_key = None;
+            }
             self.persist_record(&jti, &next)?;
             *record = next;
         }
         Ok(())
     }
 
-    /// The grant an SSH key logs in with, if a live JWT record holds it. The
-    /// grant has no bag key: SSH never carries the token.
+    /// The grant an SSH key logs in with, if a live JWT record holds it, with
+    /// the bag key the binding sealed to the runner. A key bound before the
+    /// runner kept one logs in without it (an empty bag until the JWT itself
+    /// reaches the session); binding it again adds it.
     pub fn ssh_key_token(&self, key: &str) -> Option<Token> {
         let state = self.lock();
         let (jti, record) = state
             .records
             .iter()
             .find(|(_, record)| record.ssh_keys.iter().any(|bound| bound == key))?;
-        let token = record.grant(jti);
-        (!token.is_expired(now_millis()) && !state.is_revoked(jti)).then_some(token)
+        let mut token = record.grant(jti);
+        if token.is_expired(now_millis()) || state.is_revoked(jti) {
+            return None;
+        }
+        token.bag = record.ssh_bag_key.as_deref().and_then(|sealed| {
+            let opened = STANDARD
+                .decode(sealed.as_bytes())
+                .ok()
+                .and_then(|bytes| self.keys.unseal(&bytes))
+                .and_then(|plain| String::from_utf8(plain).ok());
+            if opened.is_none() {
+                crate::log::runtime_log(format!(
+                    "token {jti}: the bag key kept for its SSH keys does not open; logging in without it"
+                ));
+            }
+            opened.map(BagKey)
+        });
+        Some(token)
     }
 }
 
@@ -1155,12 +1201,22 @@ mod tests {
     fn an_ssh_key_bound_to_a_jwt_logs_in_until_it_is_revoked() {
         let r = runner();
         let (raw, token) = r.mint(&r.admin(), request(&[scope::ACP]));
+        let jti = token.jti.clone().unwrap();
+        r.bags()
+            .set_secret(&r.admin(), &jti, "GITLAB_TOKEN", "glpat-over-ssh")
+            .unwrap();
         let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample me@laptop";
         assert!(r.store.bind_ssh_key(&raw, key, "laptop").unwrap());
         let restarted = open(r.dir.path());
         let grant = restarted.ssh_key_token(key).unwrap();
         assert_eq!(grant.jti, token.jti);
-        assert!(grant.bag.is_none());
+        // The binding kept the bag key, sealed to the runner: a session the
+        // key creates gets the bag.
+        assert_eq!(grant.bag, token.bag);
+        assert_eq!(
+            restarted.creation_bag(&grant).unwrap().unwrap().values["GITLAB_TOKEN"],
+            "glpat-over-ssh"
+        );
         let admin = restarted.validate("admin").unwrap();
         restarted
             .jwt()
@@ -1168,6 +1224,59 @@ mod tests {
             .revoke(&admin, token.jti.as_deref().unwrap())
             .unwrap();
         assert!(restarted.ssh_key_token(key).is_none());
+        let record = restarted.jwt().unwrap().lock().records[&jti].clone();
+        assert!(record.ssh_bag_key.is_none() && record.ssh_keys.is_empty());
+    }
+
+    /// The runner keeps a token's bag key only while an SSH key is bound to
+    /// it, sealed to the runner key: with the runner identity, the data
+    /// directory then opens that token's bag (the ADR's threat model), and
+    /// no other.
+    #[test]
+    fn the_bag_key_kept_for_ssh_keys_goes_with_the_last_key() {
+        let r = runner();
+        let (raw, token) = r.mint(&r.admin(), request(&[scope::ACP]));
+        let jti = token.jti.clone().unwrap();
+        let (_, other) = r.mint(&r.admin(), request(&[scope::ACP]));
+        let other_jti = other.jti.clone().unwrap();
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample me@laptop";
+        let second = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISecondSecondSecondSecondSe me@desk";
+        assert!(r.store.bind_ssh_key(&raw, key, "laptop").unwrap());
+        assert!(r.store.bind_ssh_key(&raw, second, "desk").unwrap());
+
+        let record = r.bags().lock().records[&jti].clone();
+        let sealed = STANDARD
+            .decode(record.ssh_bag_key.as_deref().expect("kept for the keys"))
+            .unwrap();
+        let identity =
+            rig_core::runner::RunnerIdentity::load_or_create(&r.dir.path().join("runner")).unwrap();
+        let opened = String::from_utf8(identity.open(&sealed).unwrap()).unwrap();
+        assert_eq!(Some(BagKey(opened)), token.bag);
+        assert!(r.bags().lock().records[&other_jti].ssh_bag_key.is_none());
+
+        // One key goes: the other still logs in with the bag key.
+        r.bags()
+            .unbind_ssh_key(&crate::tokens::normalize_ssh_key(key).unwrap())
+            .unwrap();
+        assert!(r.store.ssh_key_token(second).unwrap().bag.is_some());
+        // The last key goes, and the bag key with it. A key moved to an
+        // opaque token unbinds it from the JWT the same way.
+        let opaque = r
+            .store
+            .mint_durable(
+                TokenSpec {
+                    session_id: None,
+                    scopes: vec![scope::ACP.into()],
+                    ttl_ms: 0,
+                    one_time: false,
+                },
+                "desk",
+            )
+            .unwrap();
+        assert!(r.store.bind_ssh_key(&opaque.token, second, "desk").unwrap());
+        let record = r.bags().lock().records[&jti].clone();
+        assert!(record.ssh_keys.is_empty());
+        assert!(record.ssh_bag_key.is_none());
     }
 
     #[test]

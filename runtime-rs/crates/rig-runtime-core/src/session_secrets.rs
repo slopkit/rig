@@ -129,6 +129,24 @@ impl crate::sessions::SessionRegistry {
         Ok(true)
     }
 
+    /// Reseal session `id`'s bag from `token`, when that JWT created the
+    /// session and its bag key is at hand (the token itself, or an SSH key
+    /// bound to it). Returns whether the stored copy changed.
+    pub fn reseal_from(
+        &self,
+        tokens: &crate::tokens::TokenStore,
+        token: &crate::tokens::Token,
+        id: &str,
+    ) -> Result<bool, RigError> {
+        let Some(jti) = token.jti.as_deref() else {
+            return Ok(false);
+        };
+        let Some(bag) = tokens.session_bag(token)? else {
+            return Ok(false);
+        };
+        self.refresh_bag(id, jti, &bag.values)
+    }
+
     /// Give a session that no token owns yet the bag of the token that just
     /// created it (an ACP `session/new` without an agent: the row exists before
     /// the create does). A session another token owns is left alone. Returns
@@ -151,6 +169,62 @@ impl crate::sessions::SessionRegistry {
         record.set_bag(Some(bag));
         self.store().upsert(&record)?;
         Ok(Some(record))
+    }
+
+    /// Record the opaque token `creator` (its id) on a session no token
+    /// created yet (an ACP `session/new` without an agent: the row exists
+    /// before the create does), so the token reaches it. Returns the updated
+    /// record.
+    pub fn adopt_creator(
+        &self,
+        id: &str,
+        creator: &str,
+    ) -> Result<Option<SessionRecord>, RigError> {
+        let Some(mut record) = self.store().get(id)? else {
+            return Ok(None);
+        };
+        if record.token_jti.is_some() || record.creator_token.is_some() {
+            return Ok(Some(record));
+        }
+        record.creator_token = Some(creator.to_string());
+        self.store().upsert(&record)?;
+        Ok(Some(record))
+    }
+
+    /// Hand session `id` to the opaque token `token_id`, so it reaches the
+    /// session ([`crate::tokens::Token::reaches_session`]). Returns whether
+    /// the session exists.
+    pub fn hand_to(&self, id: &str, token_id: &str) -> Result<bool, RigError> {
+        let Some(mut record) = self.store().get(id)? else {
+            return Ok(false);
+        };
+        if !record.handed_to.iter().any(|held| held == token_id) {
+            record.handed_to.push(token_id.to_string());
+            self.store().upsert(&record)?;
+        }
+        Ok(true)
+    }
+
+    /// Ids of the sessions a revoked credential created: a JWT in `jtis`
+    /// (the token and its descendants) or the opaque token `opaque_id`.
+    pub fn sessions_created_by(
+        &self,
+        jtis: &[String],
+        opaque_id: Option<&str>,
+    ) -> Result<Vec<String>, RigError> {
+        Ok(self
+            .store()
+            .list()?
+            .into_iter()
+            .filter(|record| {
+                record
+                    .token_jti
+                    .as_ref()
+                    .is_some_and(|jti| jtis.contains(jti))
+                    || (opaque_id.is_some() && record.creator_token.as_deref() == opaque_id)
+            })
+            .map(|record| record.id)
+            .collect())
     }
 
     /// Ids of the sessions token `jti` created.
@@ -393,6 +467,7 @@ mod tests {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
             }),
+            creator_token: None,
         }
     }
 
