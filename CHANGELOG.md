@@ -80,6 +80,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Fixed the `agent-browser` layer starting Chromium with no fonts, which hung pages that load web fonts: the layer now ships an `/etc/fonts/fonts.conf` that points at DejaVu.
 - Fixed `rig runner rm` leaving a runner login that is a JWT (or a non-administrative token) unrevoked: a token now revokes itself by the hash prefix rig computes.
 
 - Fixed session services not reaching each other: when the runtime rebinds a service to a free port, every service's env that names that service's declared address (`MEM_MCP_URL=http://127.0.0.1:7341/mcp`) gets the bound one. Two services declaring one address are refused.

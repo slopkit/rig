@@ -59,6 +59,7 @@ variables:
         - scripts/**/*
         - tests/**/*
         - .cargo/**/*
+        - .gitlab-ci.yml
         - Dockerfile
         - deploy.nix
         - devenv.nix
@@ -511,8 +512,19 @@ deploy_review:
     - !reference [.push:ci-before, before_script]
     - RIG_RUNTIME_TOKEN="$(bash scripts/ci/generate-runtime-token.sh)"
     - export RIG_RUNTIME_TOKEN
+    # The Hunt suite (e2e/) signs in to the preview with this token: the
+    # agency tester and a person running it by hand download it from this
+    # job's artifacts (docs/e2e.md). Developers only, and it dies with the
+    # preview.
+    - printf '%s\n' "$RIG_RUNTIME_TOKEN" > preview-runtime-token
     # Preview pods report the MR they were built from, not a release.
     - export RIG_RELEASE_VERSION="preview-${CI_COMMIT_SHORT_SHA}"
+  # Merged over the component's artifacts, which keep their dotenv report.
+  artifacts:
+    access: developer
+    expire_in: 1 week
+    paths:
+      - preview-runtime-token
 
 # The component's `wait_review` and `stop_review` run on every MR and only
 # optionally need `deploy_review`. On a docs-only MR `deploy_review` is not
