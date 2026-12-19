@@ -258,8 +258,10 @@
             ''
               export HOME="$TMPDIR"
               node --test "$src/ask.test.mjs" "$src/service.test.mjs"
-              jq -e '.permission["*"] == "deny"' "$agent/opencode.json" >/dev/null
-              jq -e '[.permission[] | select(. != "deny")] | length == 0' "$agent/opencode.json" >/dev/null
+              # OpenCode 2.x: ordered rules, last match wins. Deny everything,
+              # and allow nothing back.
+              jq -e '.permissions[0] == {"action":"*","resource":"*","effect":"deny"}' "$agent/opencode.json" >/dev/null
+              jq -e '[.permissions[] | select(.effect != "deny")] | length == 0' "$agent/opencode.json" >/dev/null
               test "${builtins.concatStringsSep "," catalog.agents.memory-ask.compose}" = "base,opencode,deepseek"
               touch "$out"
             '';
