@@ -527,10 +527,60 @@ async fn require_bearer(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if authorized_admin(&state, request.headers()) {
-        next.run(request).await
-    } else {
-        reject::unauthorized()
+    let Some(token) = authenticate(&state, request.headers()) else {
+        return reject::unauthorized();
+    };
+    if token.is_administrative() {
+        return next.run(request).await;
+    }
+    // What `rig shell <session>` and `rig shell .` call, for a token that may
+    // enter the session (`ws::may_enter`). One it may not enter reads as
+    // missing, as on the ACP transport.
+    match enter_route(request.method(), request.uri().path()) {
+        Some(EnterRoute::List) if token.allows(scope::ACP) => next.run(request).await,
+        Some(EnterRoute::Session(target)) if token.allows(scope::ACP) => {
+            match state.registry.resolve(&target) {
+                Ok(Some(session)) if ws::may_enter(&token, &session) => next.run(request).await,
+                _ => not_found("session", &target),
+            }
+        }
+        _ => reject::unauthorized(),
+    }
+}
+
+/// An administrative route a token that may enter a session also reaches.
+#[derive(Debug, PartialEq)]
+enum EnterRoute {
+    /// `GET /v1/sessions`, answered with the sessions the token may enter.
+    List,
+    /// A read, the shell info or a resume of one session (id or name).
+    Session(String),
+}
+
+fn enter_route(method: &axum::http::Method, path: &str) -> Option<EnterRoute> {
+    use axum::http::Method;
+    let path = path.strip_prefix("/v1").unwrap_or(path);
+    let rest = path.strip_prefix("/sessions")?;
+    let segments: Vec<String> = rest
+        .split('/')
+        .skip(1)
+        .map(|segment| {
+            url::form_urlencoded::parse(format!("v={segment}").as_bytes())
+                .next()
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match (method, segments.as_slice()) {
+        (&Method::GET, []) | (&Method::GET, [""]) => Some(EnterRoute::List),
+        (&Method::GET, ["by-name", name]) => Some(EnterRoute::Session(name.to_string())),
+        (&Method::GET, [id]) | (&Method::GET, [id, "shell"]) | (&Method::POST, [id, "resume"])
+            if !id.is_empty() && *id != "by-name" && *id != "import" =>
+        {
+            Some(EnterRoute::Session(id.to_string()))
+        }
+        _ => None,
     }
 }
 
@@ -754,7 +804,7 @@ async fn create_session(
         }
     }
     let bag = match caller.as_ref() {
-        Some(caller) => match token_routes::session_bag(&state, caller) {
+        Some(caller) => match state.tokens.creation_bag(caller) {
             Ok(bag) => bag,
             Err(err) => return internal(err),
         },
@@ -787,11 +837,23 @@ async fn create_session(
 
 async fn list_sessions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let include = params.get("include").map(String::as_str).unwrap_or("");
+    // `require_bearer` let a non-administrative token through only to list
+    // the sessions it may enter.
+    let caller = authenticate(&state, &headers).filter(|token| !token.is_administrative());
     match state.registry.list() {
         Ok(sessions) => {
+            let sessions: Vec<SessionRecord> = sessions
+                .into_iter()
+                .filter(|session| {
+                    caller
+                        .as_ref()
+                        .is_none_or(|token| ws::may_enter(token, session))
+                })
+                .collect();
             let sessions =
                 rig_runtime_core::session::filter_sessions_for_include(sessions, include);
             Json(json!({ "sessions": sessions })).into_response()
@@ -2651,6 +2713,94 @@ pub(crate) mod tests {
     /// Every scope against the routes that exist today. The matrix is the guard
     /// for the one-token-model refactor: a route that stops checking a scope, or
     /// a token that starts satisfying one it was not minted with, fails here.
+    #[test]
+    fn enter_routes_are_the_ones_rig_shell_calls() {
+        use axum::http::Method;
+        assert_eq!(
+            enter_route(&Method::GET, "/sessions"),
+            Some(EnterRoute::List)
+        );
+        assert_eq!(
+            enter_route(&Method::GET, "/v1/sessions"),
+            Some(EnterRoute::List)
+        );
+        for (method, path) in [
+            (Method::GET, "/sessions/s1"),
+            (Method::GET, "/sessions/by-name/s1"),
+            (Method::GET, "/sessions/s1/shell"),
+            (Method::POST, "/sessions/s1/resume"),
+        ] {
+            assert_eq!(
+                enter_route(&method, path),
+                Some(EnterRoute::Session("s1".to_string())),
+                "{method} {path}"
+            );
+        }
+        assert_eq!(
+            enter_route(&Method::GET, "/sessions/by-name/a%20b"),
+            Some(EnterRoute::Session("a b".to_string()))
+        );
+        for (method, path) in [
+            (Method::DELETE, "/sessions/s1"),
+            (Method::POST, "/sessions/s1/stop"),
+            (Method::POST, "/sessions/s1/export"),
+            (Method::GET, "/sessions/s1/attach"),
+            (Method::POST, "/sessions/s1/token"),
+            (Method::POST, "/sessions/import"),
+            (Method::POST, "/gc"),
+            (Method::GET, "/tokens"),
+        ] {
+            assert_eq!(enter_route(&method, path), None, "{method} {path}");
+        }
+    }
+
+    /// `rig shell <session>` and `rig shell .` with a token that may enter
+    /// the session: its info, the session, the listing, the WebSocket.
+    #[tokio::test]
+    async fn a_token_that_may_enter_a_session_opens_its_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+        let other = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+        let acp = state
+            .tokens
+            .mint(TokenSpec::session(&id, &[scope::ACP], 60_000))
+            .token;
+        let context = state
+            .tokens
+            .mint(TokenSpec::session(&id, &[scope::CONTEXT], 60_000))
+            .token;
+
+        for uri in [
+            format!("/v1/sessions/{id}"),
+            format!("/v1/sessions/{id}/shell"),
+        ] {
+            let (status, _) = call(state.clone(), get(&uri, Some(&acp))).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let (status, _) = call(state.clone(), get(&uri, Some(&context))).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        // Another session reads as missing.
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{other}/shell"), Some(&acp)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let query: std::collections::HashMap<String, String> =
+            [("access_token".to_string(), acp.clone())].into();
+        assert!(ws::enterable_for_test(&state, &id, &query).is_ok());
+        assert!(ws::enterable_for_test(&state, &other, &query).is_err());
+        let query: std::collections::HashMap<String, String> =
+            [("access_token".to_string(), context)].into();
+        assert!(ws::enterable_for_test(&state, &id, &query).is_err());
+    }
+
     #[tokio::test]
     async fn scope_matrix_against_routes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2691,12 +2841,27 @@ pub(crate) mod tests {
 
             // The administrative API is never reachable with a session token,
             // whatever it was minted with.
-            let (status, _) = call(state.clone(), get("/v1/sessions", Some(&minted.token))).await;
+            let (status, _) = call(state.clone(), post("/v1/gc", Some(&minted.token), "")).await;
             assert_eq!(
                 status,
                 StatusCode::UNAUTHORIZED,
                 "admin route with scope {granted}"
             );
+            // The listing `rig shell .` reads answers to `acp` alone, with the
+            // one session the token is bound to.
+            let (status, body) =
+                call(state.clone(), get("/v1/sessions", Some(&minted.token))).await;
+            if granted == scope::ACP {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(body["sessions"][0]["id"], id.as_str());
+                assert_eq!(body["sessions"].as_array().map(Vec::len), Some(1));
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "list with scope {granted}"
+                );
+            }
         }
 
         // The administrative token still reaches both.
@@ -3124,9 +3289,12 @@ pub(crate) mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
 
+        // ...lists the sessions it may enter (with `acp`, every one: it may
+        // exec in any of them)...
+        let (status, body) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["sessions"].as_array().map(Vec::len), Some(1));
         // ...and nothing administrative.
-        let (status, _) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
         let (status, _) = call(state.clone(), post("/v1/gc", Some(&token), "")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 

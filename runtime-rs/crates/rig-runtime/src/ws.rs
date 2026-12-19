@@ -30,6 +30,7 @@ use futures_util::{SinkExt, StreamExt};
 use rig_runtime_core::bwrap::{bwrap_enter_args, BwrapOpts};
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
 use rig_runtime_core::session_logs::{session_log_store, LogStream};
+use rig_runtime_core::tokens::{scope, Token};
 
 use crate::AppState;
 
@@ -190,6 +191,8 @@ async fn attach_loop(mut socket: WebSocket, session: SessionRecord) {
     }
 }
 
+/// `GET /v1/sessions/{id}/shell/ws` — `rig shell`'s bash under a PTY. The
+/// same authority as exec ([`may_enter`]).
 pub async fn shell_ws(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -197,27 +200,81 @@ pub async fn shell_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if !ws_authorized(&state, &headers, &query) {
-        return crate::reject::unauthorized();
-    }
-    let Ok(Some(session)) = state.registry.resolve(&id) else {
-        return crate::reject::session_not_found();
+    let session = match enterable(&state, &id, &query, &headers) {
+        Ok(session) => session,
+        Err(response) => return *response,
     };
-    if matches!(
-        session.status,
-        SessionStatus::Stopped | SessionStatus::Failed | SessionStatus::Suspended
-    ) {
-        return (
-            axum::http::StatusCode::CONFLICT,
-            format!("session {} is {}\n", session.id, session.status.as_str()),
-        )
-            .into_response();
-    }
     let raw_secrets = query
         .get("raw_secrets")
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false);
     ws.on_upgrade(move |socket| shell_loop(socket, session, raw_secrets))
+}
+
+/// Whether `token` may run commands in `session`: a shell, an exec, or (over
+/// SSH) a forward to the loopback those commands reach.
+///
+/// The administrative token may. Any other needs `acp` and must admit the
+/// session: prompting an agent already runs arbitrary commands, so a shell is
+/// the same authority. A JWT bound to no session reaches only the sessions it
+/// created, as on the ACP transport.
+pub(crate) fn may_enter(token: &Token, session: &SessionRecord) -> bool {
+    if token.is_administrative() {
+        return true;
+    }
+    let owner = match (&token.session_id, &token.jti) {
+        (None, Some(jti)) => session.token_jti.as_deref() == Some(jti.as_str()),
+        _ => true,
+    };
+    owner && token.admits(&session.id) && token.allows(scope::ACP)
+}
+
+#[cfg(test)]
+pub(crate) fn enterable_for_test(
+    state: &AppState,
+    id: &str,
+    query: &HashMap<String, String>,
+) -> Result<SessionRecord, ()> {
+    enterable(state, id, query, &HeaderMap::new()).map_err(|_| ())
+}
+
+/// The session a shell or exec WebSocket enters, or the answer that refuses
+/// it. One that the caller may not enter reads as unauthorized.
+fn enterable(
+    state: &AppState,
+    id: &str,
+    query: &HashMap<String, String>,
+    headers: &HeaderMap,
+) -> Result<SessionRecord, Box<Response>> {
+    let Some(token) = query_token(query)
+        .and_then(|presented| state.tokens.validate(presented))
+        .or_else(|| crate::authenticate(state, headers))
+    else {
+        return Err(Box::new(crate::reject::unauthorized()));
+    };
+    let Ok(Some(session)) = state.registry.resolve(id) else {
+        return Err(Box::new(crate::reject::session_not_found()));
+    };
+    if !may_enter(&token, &session) {
+        return Err(Box::new(crate::reject::unauthorized()));
+    }
+    if matches!(
+        session.status,
+        SessionStatus::Stopped
+            | SessionStatus::Failed
+            | SessionStatus::Suspended
+            | SessionStatus::Recycled
+            | SessionStatus::Unbound
+    ) {
+        return Err(Box::new(
+            (
+                axum::http::StatusCode::CONFLICT,
+                format!("session {} is {}\n", session.id, session.status.as_str()),
+            )
+                .into_response(),
+        ));
+    }
+    Ok(session)
 }
 
 /// A command to run inside the session root over the exec channel.
@@ -231,13 +288,6 @@ struct ExecRequest {
 const EXEC_STDOUT: u8 = 0x01;
 const EXEC_STDERR: u8 = 0x02;
 
-/// `GET /v1/sessions/{id}/exec/ws` — run one command in the session root with
-/// pipes, no terminal.
-///
-/// The administrative token passes. A session token passes when it carries the
-/// `acp` scope and is bound to this session: prompting an agent already runs
-/// arbitrary commands, so exec is the same authority, and the ACP proxy needs it
-/// as a transport.
 /// The client's `{"eof":true}`: its input ended.
 fn is_eof_frame(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text)
@@ -246,6 +296,9 @@ fn is_eof_frame(text: &str) -> bool {
         == Some(true)
 }
 
+/// `GET /v1/sessions/{id}/exec/ws` — run one command in the session root with
+/// pipes, no terminal. Who passes is [`may_enter`]'s call; the ACP proxy needs
+/// exec as a transport.
 pub async fn exec_ws(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -253,30 +306,10 @@ pub async fn exec_ws(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    use rig_runtime_core::tokens::scope;
-    let Some(token) = query_token(&query)
-        .and_then(|presented| state.tokens.validate(presented))
-        .or_else(|| crate::authenticate(&state, &headers))
-    else {
-        return crate::reject::unauthorized();
-    };
-    let Ok(Some(session)) = state.registry.resolve(&id) else {
-        return crate::reject::session_not_found();
-    };
-    if !(token.admits(&session.id) && token.allows(scope::ACP)) {
-        return crate::reject::unauthorized();
+    match enterable(&state, &id, &query, &headers) {
+        Ok(session) => ws.on_upgrade(move |socket| exec_loop(socket, session)),
+        Err(response) => *response,
     }
-    if matches!(
-        session.status,
-        SessionStatus::Stopped | SessionStatus::Failed | SessionStatus::Suspended
-    ) {
-        return (
-            axum::http::StatusCode::CONFLICT,
-            format!("session {} is {}\n", session.id, session.status.as_str()),
-        )
-            .into_response();
-    }
-    ws.on_upgrade(move |socket| exec_loop(socket, session))
 }
 
 /// Spawn `command` inside the session root with pipes.

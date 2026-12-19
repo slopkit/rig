@@ -27,7 +27,7 @@ use axum::middleware::{self, Next};
 use axum::Router;
 use futures_util::future::BoxFuture;
 use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
-use rig_runtime_core::tokens::{scope, Token, TokenSpec};
+use rig_runtime_core::tokens::{scope, Token};
 use russh::server::{Auth, Handler, Msg, Server, Session};
 use russh::{Channel, ChannelId, ChannelMsg, ChannelWriteHalf};
 use tokio::sync::mpsc;
@@ -49,7 +49,7 @@ const SETTLE_TIMEOUT_MS: u64 = 15 * 60 * 1000;
 /// hold the channel open for as long as it runs.
 const OUTPUT_GRACE: Duration = Duration::from_millis(250);
 
-/// Finds the image an agent name starts, as the web start form lists them.
+/// Finds the agent a username names: the value a session is created from.
 type AgentLookup =
     Arc<dyn Fn(AppState, String) -> BoxFuture<'static, Option<String>> + Send + Sync>;
 
@@ -65,23 +65,22 @@ impl Options {
     fn from_env() -> Self {
         Self {
             shell: ws::session_shell(),
-            agents: Arc::new(|state, name| Box::pin(catalog_agent(state, name))),
+            agents: Arc::new(|state, name| Box::pin(async move { catalog_agent(&state, &name) })),
         }
     }
 }
 
-/// The image of the pulled or published agent called `name`.
-async fn catalog_agent(state: AppState, name: String) -> Option<String> {
-    let catalog = state
-        .catalog
-        .refresh_async(state.repositories.as_slice(), |repo, err| {
-            tracing::warn!("catalog fetch failed for {repo}: {}", err.message);
-        })
-        .await;
-    rig_runtime_core::web::list_start_agent_options(&state.data_dir, &catalog)
+/// The agent of the runner's ACP catalog (the agents an editor's model
+/// picker offers) that `name` names, by its name or its ref.
+fn catalog_agent(state: &AppState, name: &str) -> Option<String> {
+    state
+        .registry
+        .acp_catalog()
         .into_iter()
-        .find(|agent| agent.name == name)
-        .map(|agent| agent.image)
+        .find(|agent| {
+            agent.name == name || rig_runtime_core::acp_catalog::same_agent(&agent.value, name)
+        })
+        .map(|agent| agent.value)
 }
 
 /// Listen on `addr` until the process exits.
@@ -221,7 +220,7 @@ impl Connection {
     }
 
     /// A forward reaches what a command in the session could reach, so it
-    /// takes the same authority as exec there. Without a session in the
+    /// takes the same authority ([`ws::may_enter`]). Without a session in the
     /// username only the administrative token forwards.
     fn may_forward(&self, token: &Token) -> bool {
         if token.is_administrative() {
@@ -230,11 +229,21 @@ impl Connection {
         if RUNNER_USERS.contains(&self.user.as_str()) {
             return false;
         }
-        match self.state.registry.resolve(&self.user) {
-            Ok(Some(session)) => token.admits(&session.id) && token.allows(scope::ACP),
+        match addressed(&self.state, &self.user) {
+            Ok(Some(session)) => ws::may_enter(token, &session),
             _ => false,
         }
     }
+}
+
+/// The session `user` names, by id or name. One that has no agent yet
+/// (`unbound`) has no root to enter, so it does not count.
+fn addressed(state: &AppState, user: &str) -> Result<Option<SessionRecord>, String> {
+    Ok(state
+        .registry
+        .resolve(user)
+        .map_err(|err| err.message)?
+        .filter(|session| session.status != SessionStatus::Unbound))
 }
 
 impl Handler for Connection {
@@ -353,12 +362,9 @@ impl Handler for Connection {
             session.channel_failure(id)?;
             return Ok(());
         };
-        let minted = self.state.tokens.mint(TokenSpec {
-            session_id: token.session_id.clone(),
-            scopes: token.scopes.clone(),
-            ttl_ms: 0,
-            one_time: false,
-        });
+        // The whole grant: a JWT's `agents` and the sessions it owns hold over
+        // the API exactly as over its own bearer.
+        let minted = self.state.tokens.mint_grant(&token);
         self.minted.push(minted.token.clone());
         session.channel_success(id)?;
         let app = with_bearer(self.app.clone(), &minted.token);
@@ -575,75 +581,69 @@ impl Job {
         if RUNNER_USERS.contains(&self.user.as_str()) {
             return Err(Refusal::usage(None));
         }
-        let existing = self
-            .state
-            .registry
-            .resolve(&self.user)
-            .map_err(|err| Refusal::failed(err.message))?;
-        let session = match existing {
+        match addressed(&self.state, &self.user).map_err(Refusal::failed)? {
             Some(session) => {
                 self.authorize(&session)?;
-                session
+                self.ready(session, write).await
             }
-            None => self.create(write).await?,
-        };
-        self.ready(session, write).await
-    }
-
-    /// exec needs what `/exec/ws` needs (`acp` on the session); a shell needs
-    /// what `/shell/ws` needs (the administrative token).
-    fn may_run(&self, session_id: Option<&str>) -> bool {
-        match self.mode {
-            Mode::Exec(_) => {
-                session_id.is_none_or(|id| self.token.admits(id)) && self.token.allows(scope::ACP)
+            None => {
+                let session = self.create(write).await?;
+                self.ready(session, write).await
             }
-            Mode::Shell => self.token.is_administrative(),
         }
     }
 
-    fn denied(&self, what: &str) -> Refusal {
-        let needs = match self.mode {
-            Mode::Exec(_) => "`acp` on the session",
-            Mode::Shell => "the administrative token",
-        };
-        Refusal::failed(format!(
-            "permission denied: this key cannot {what} (a {} needs {needs})",
-            match self.mode {
-                Mode::Exec(_) => "command",
-                Mode::Shell => "shell",
-            }
-        ))
-    }
-
+    /// A shell and a command take the same authority, on the WebSockets too:
+    /// [`ws::may_enter`]. A session the token may not reach at all (a JWT's
+    /// stranger) reads as unknown, as on the ACP transport.
     fn authorize(&self, session: &SessionRecord) -> Result<(), Refusal> {
-        if self.may_run(Some(&session.id)) {
-            Ok(())
-        } else {
-            Err(self.denied(&format!("use session {}", session.address())))
+        if ws::may_enter(&self.token, session) {
+            return Ok(());
         }
+        let stranger = self.token.session_id.is_none()
+            && self.token.jti.is_some()
+            && session.token_jti != self.token.jti;
+        if stranger {
+            return Err(Refusal::usage(Some(&self.user)));
+        }
+        Err(Refusal::failed(format!(
+            "permission denied: this key cannot enter session {} (needs `acp` on it)",
+            session.address()
+        )))
     }
 
-    /// A session of the agent the username names, named after it.
+    /// A session of the agent the username names, named after it, under the
+    /// rules of ACP `session/new`: `session:create`, the token's `agents`
+    /// claim, and its bag (a JWT owns the session).
     async fn create(&self, write: &Writer) -> Result<SessionRecord, Refusal> {
-        let Some(image) = (self.options.agents)(self.state.clone(), self.user.clone()).await else {
+        let Some(agent) = (self.options.agents)(self.state.clone(), self.user.clone()).await else {
             return Err(Refusal::usage(Some(&self.user)));
         };
-        // `POST /v1/sessions`'s rule, plus what the channel itself needs.
-        let may_create = self.token.is_administrative()
-            || (self.token.session_id.is_none() && self.token.allows(scope::SESSION_CREATE));
+        let admin = self.token.is_administrative();
+        let may_create = admin
+            || (self.token.session_id.is_none()
+                && self.token.allows(scope::SESSION_CREATE)
+                && self.token.allows(scope::ACP));
         if !may_create {
             return Err(Refusal::failed(format!(
-                "permission denied: this key cannot start a session of {} (needs `session:create`)",
+                "permission denied: this key cannot start a session of {} (needs `session:create` and `acp`)",
                 self.user
             )));
         }
-        if !self.may_run(None) {
-            return Err(self.denied(&format!("use a session of {}", self.user)));
+        if !self.token.admits_agent(&agent) {
+            return Err(Refusal::failed(format!(
+                "permission denied: this token cannot create {agent} sessions"
+            )));
         }
+        let bag = self
+            .state
+            .tokens
+            .creation_bag(&self.token)
+            .map_err(|err| Refusal::failed(err.message))?;
         let mut spec = SessionSpec {
             id: uuid::Uuid::new_v4().to_string(),
             name: Some(self.user.clone()),
-            agent: image.clone(),
+            agent: agent.clone(),
             backend: "nix".to_string(),
             work: None,
             workdir: None,
@@ -652,17 +652,18 @@ impl Job {
             workspace: None,
             pull: Default::default(),
             home_seed: None,
+            bag,
         };
         match self.state.registry.begin_create(&mut spec) {
             Ok(record) => {
-                self.progress(write, &format!("starting {image} as {}", self.user))
+                self.progress(write, &format!("starting {agent} as {}", self.user))
                     .await;
                 let registry = self.state.registry.clone();
                 tokio::spawn(async move { registry.run_create(spec).await });
                 Ok(record)
             }
             // Another connection created it first.
-            Err(err) => match self.state.registry.resolve(&self.user) {
+            Err(err) => match addressed(&self.state, &self.user) {
                 Ok(Some(session)) => {
                     self.authorize(&session)?;
                     Ok(session)
@@ -672,13 +673,37 @@ impl Job {
         }
     }
 
-    /// Wait out a create and resume a stopped session, as `rig run` does.
+    /// Wait out a create, start a recycled session over under its id (as ACP
+    /// `session/load` does), and resume a stopped, suspended or archived one
+    /// (as `rig run` and `rig shell .` do).
     async fn ready(
         &self,
         session: SessionRecord,
         write: &Writer,
     ) -> Result<SessionRecord, Refusal> {
         let mut session = session;
+        if session.status == SessionStatus::Recycled {
+            self.progress(
+                write,
+                &format!("{} was recycled; starting it over", session.address()),
+            )
+            .await;
+            let (record, spec) = self
+                .state
+                .registry
+                .renew_recycled(&session.id)
+                .await
+                .map_err(|err| {
+                    Refusal::failed(format!(
+                        "cannot restart {}: {}",
+                        session.address(),
+                        err.message
+                    ))
+                })?;
+            let registry = self.state.registry.clone();
+            tokio::spawn(async move { registry.run_create(spec).await });
+            session = record;
+        }
         if session.status == SessionStatus::Creating {
             self.progress(
                 write,
@@ -952,6 +977,7 @@ pub(crate) fn advertised() -> Option<String> {
 mod tests {
     use super::*;
     use rig_runtime_core::session_fs::SessionFs;
+    use rig_runtime_core::tokens::TokenSpec;
     use russh::client;
     use russh::keys::PrivateKeyWithHashAlg;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1055,6 +1081,7 @@ mod tests {
             workspace: None,
             pull: Default::default(),
             home_seed: None,
+            bag: None,
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let home = dir.join(format!("{name}-home"));
@@ -1547,7 +1574,10 @@ mod tests {
             &root,
             SessionStatus::Running,
         );
-        let handle = runner.connect("box", &runner.admin_key()).await;
+        // `acp` on the session is enough for a shell, as on `/shell/ws`.
+        let id = runner.state.registry.resolve("box").unwrap().unwrap().id;
+        let acp = runner.scoped_key("acp", &[scope::ACP], Some(&id));
+        let handle = runner.connect("box", &acp).await;
 
         let mut channel = handle.channel_open_session().await.unwrap();
         channel
@@ -1730,33 +1760,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_and_recycled_sessions_are_refused() {
+    async fn failed_sessions_are_refused_and_recycled_ones_start_over() {
         let runner = runner().await;
         let key = runner.admin_key();
-        for (name, status) in [
-            ("dead", SessionStatus::Failed),
-            ("gone", SessionStatus::Recycled),
-        ] {
-            seed(
-                &runner.state,
-                runner.dir.path(),
-                name,
-                "/nix/store/none",
-                status,
-            );
-            let handle = runner.connect(name, &key).await;
-            let outcome = exec(&handle, "true", b"").await;
-            assert_eq!(outcome.code, Some(1), "{outcome:?}");
-            assert!(
-                outcome
-                    .stderr
-                    .contains(&format!("session {name} is {}", status.as_str())),
-                "{outcome:?}"
-            );
-        }
+        seed(
+            &runner.state,
+            runner.dir.path(),
+            "dead",
+            "/nix/store/none",
+            SessionStatus::Failed,
+        );
         let handle = runner.connect("dead", &key).await;
         let outcome = exec(&handle, "true", b"").await;
-        assert!(outcome.stderr.contains("is failed: boom"), "{outcome:?}");
+        assert_eq!(outcome.code, Some(1), "{outcome:?}");
+        assert!(
+            outcome.stderr.contains("session dead is failed: boom"),
+            "{outcome:?}"
+        );
+
+        // A recycled session starts over under its id, as ACP `session/load`
+        // does. This one's agent cannot build here, so the restart fails.
+        let id = seed(
+            &runner.state,
+            runner.dir.path(),
+            "gone",
+            "/nix/store/none",
+            SessionStatus::Recycled,
+        );
+        let handle = runner.connect("gone", &key).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert!(
+            outcome
+                .stderr
+                .starts_with("gone was recycled; starting it over\n"),
+            "{outcome:?}"
+        );
+        let after = runner.state.registry.get(&id).unwrap().unwrap();
+        assert_ne!(after.status, SessionStatus::Recycled);
+        assert_eq!(after.name.as_deref(), Some("gone"));
     }
 
     #[tokio::test]
@@ -1791,17 +1832,14 @@ mod tests {
         assert_eq!(outcome.code, Some(1), "{outcome:?}");
         assert!(outcome.stderr.contains("permission denied"), "{outcome:?}");
 
-        // `acp` is enough for a command but not for a shell, as on the WebSockets.
+        // `acp` on the session passes for a shell as for a command (the fake
+        // root has no shell, so it fails past the check).
         let acp = runner.scoped_key("acp", &[scope::ACP], Some(&id));
         let handle = runner.connect("box", &acp).await;
         let mut channel = handle.channel_open_session().await.unwrap();
         channel.request_shell(true).await.unwrap();
         let outcome = collect(&mut channel).await;
-        assert_eq!(outcome.code, Some(1), "{outcome:?}");
-        assert!(
-            outcome.stderr.contains("needs the administrative token"),
-            "{outcome:?}"
-        );
+        assert!(!outcome.stderr.contains("permission denied"), "{outcome:?}");
 
         // Starting an agent's session takes `session:create` as well.
         let handle = runner
@@ -1847,5 +1885,148 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(runner.state.tokens.len() < before);
+    }
+
+    /// A JWT the administrator minted, and a key bound to it.
+    fn jwt_key(
+        runner: &Runner,
+        label: &str,
+        scopes: &[&str],
+        agents: Option<&[&str]>,
+    ) -> (String, russh::keys::PrivateKey) {
+        let request: rig_runtime_core::token_bags::MintRequest =
+            serde_json::from_value(serde_json::json!({
+                "label": label,
+                "scopes": scopes,
+                "agents": agents,
+            }))
+            .unwrap();
+        let minted = runner
+            .state
+            .tokens
+            .jwt()
+            .expect("the runtime issues JWTs")
+            .mint(&Token::administrative(), request)
+            .expect("mint");
+        let key = runner.key(label, &minted.token);
+        (minted.jti, key)
+    }
+
+    #[tokio::test]
+    async fn a_jwt_key_owns_what_it_starts_and_reaches_nothing_else() {
+        let runner = runner().await;
+        let (jti, key) = jwt_key(
+            &runner,
+            "laptop",
+            &[scope::ACP, scope::SESSION_CREATE],
+            Some(&["echo-agent"]),
+        );
+
+        // The agent it may start: a session the JWT owns.
+        let handle = runner.connect("echo", &key).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert!(
+            outcome.stderr.contains("starting echo-agent as echo"),
+            "{outcome:?}"
+        );
+        let started = runner.state.registry.resolve("echo").unwrap().unwrap();
+        assert_eq!(started.token_jti.as_deref(), Some(jti.as_str()));
+
+        // A session someone else started reads as unknown.
+        seed(
+            &runner.state,
+            runner.dir.path(),
+            "theirs",
+            "/nix/store/none",
+            SessionStatus::Idle,
+        );
+        let handle = runner.connect("theirs", &key).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert_eq!(outcome.code, Some(2), "{outcome:?}");
+        assert!(
+            outcome
+                .stderr
+                .contains("no session or agent named 'theirs'"),
+            "{outcome:?}"
+        );
+        // And forwards follow ownership.
+        let port = echo_server().await as u32;
+        assert!(handle
+            .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
+            .await
+            .is_err());
+        let mine = seed(
+            &runner.state,
+            runner.dir.path(),
+            "mine",
+            "/nix/store/none",
+            SessionStatus::Idle,
+        );
+        let store = rig_runtime_core::store::SessionStore::open(runner.dir.path()).unwrap();
+        let mut record = store.get(&mine).unwrap().unwrap();
+        record.token_jti = Some(jti.clone());
+        store.upsert(&record).unwrap();
+        let handle = runner.connect("mine", &key).await;
+        assert!(handle
+            .channel_open_direct_tcpip("127.0.0.1", port, "127.0.0.1", 1)
+            .await
+            .is_ok());
+
+        // The API over SSH carries the same grant: it lists only its own.
+        let channel = handle.channel_open_session().await.unwrap();
+        channel
+            .request_subsystem(true, API_SUBSYSTEM)
+            .await
+            .unwrap();
+        let mut stream = channel.into_stream();
+        stream
+            .write_all(b"GET /v1/sessions HTTP/1.1\r\nHost: rig\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            stream.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        assert!(response.contains("\"mine\""), "{response}");
+        assert!(response.contains("\"echo\""), "{response}");
+        assert!(!response.contains("\"theirs\""), "{response}");
+    }
+
+    #[tokio::test]
+    async fn a_jwt_key_starts_only_the_agents_it_names() {
+        let runner = runner().await;
+        let (_, key) = jwt_key(
+            &runner,
+            "narrow",
+            &[scope::ACP, scope::SESSION_CREATE],
+            Some(&["other"]),
+        );
+        let handle = runner.connect("echo", &key).await;
+        let outcome = exec(&handle, "true", b"").await;
+        assert_eq!(outcome.code, Some(1), "{outcome:?}");
+        assert!(
+            outcome
+                .stderr
+                .contains("this token cannot create echo-agent sessions"),
+            "{outcome:?}"
+        );
+        assert!(runner.state.registry.resolve("echo").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unbound_session_is_not_an_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::tests::test_state(dir.path());
+        let record = state
+            .registry
+            .begin_unbound("u1", "nix", None, None)
+            .unwrap();
+        assert_eq!(record.status, SessionStatus::Unbound);
+        assert!(addressed(&state, "u1").unwrap().is_none());
     }
 }

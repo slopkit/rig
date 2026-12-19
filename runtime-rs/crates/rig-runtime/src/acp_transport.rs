@@ -438,7 +438,7 @@ fn caller_bag(
 ) -> Result<Option<rig_runtime_core::session::SessionBag>, agent_client_protocol::Error> {
     match caller {
         Some(token) => tokens
-            .session_bag(token)
+            .creation_bag(token)
             .map_err(|err| internal_error(err.message)),
         None => Ok(None),
     }
