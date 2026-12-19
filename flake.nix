@@ -139,6 +139,59 @@
               jq -e '.lifecycle.keepPaths | index("~/.local/share/opencode")' "$deepwriter/runtime.json" >/dev/null
               touch "$out"
             '';
+          # The opencode layer as the runtime starts it, offline: slack-agent's
+          # `harness/opencode/acp.sh` on the agent's package PATH, ACP
+          # `initialize`, `session/new` and one `session/prompt` against a fake
+          # OpenAI-compatible model on loopback. The model calls the layer
+          # tool, so the turn also proves OpenCode loads the generated 2.x
+          # plugins. Then the terminal surface forks that conversation.
+          bundled-opencode-layer = pkgs.runCommand "rig-bundled-opencode-layer"
+            {
+              agent = workspace.packages.${system}.agents-slack-agent;
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.slack-agent.compose}" = "base,secret-guard,opencode,deepseek,slack-triggers,slack-mention-reactions,slack-chat"
+              jq -e '.services.opencode == { command: ["bash", "./harness/opencode/acp.sh"], env: {}, privileged: true, work: { kind: "acp" } }' "$agent/services.json" >/dev/null
+              jq -e '.tty == { command: ["bash", "./harness/opencode/tty.sh"], env: {}, service: "opencode" }' "$agent/runtime.json" >/dev/null
+              jq -e '.lifecycle.keepPaths | index("~/.local/share/opencode")' "$agent/runtime.json" >/dev/null
+              test -x "$agent/packages/bin/opencode"
+
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              cp -a "$agent/." "$HOME/"
+              chmod -R u+w "$HOME"
+              export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
+                XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+              export PATH="$agent/packages/bin:$PATH" DEEPSEEK_API_KEY=sk-fake
+              port=18555
+              jq --arg url "http://127.0.0.1:$port/v1" '.providers.deepseek.settings.baseURL = $url' \
+                "$HOME/opencode.json" > opencode.json
+              cp opencode.json "$HOME/opencode.json"
+              cd "$HOME"
+              test "$(opencode --version)" = 'opencode v${pkgs.opencode.version}'
+
+              python3 ${./tests/opencode/acp-turn.py} "$port" slack-send-message "$TMPDIR"
+              grep -q 'SLACK_BOT_TOKEN is not set' "$TMPDIR/tool-result.txt"
+
+              # `rig attach`: the TUI opens a fork of the recorded conversation
+              # on its own private server. A stub stands in for the TUI.
+              mkdir "$TMPDIR/stub"
+              printf '#!%s\nif [ "$1" = api ]; then exec %s "$@"; fi\nprintf "%%s\\n" "$@" > %s\n' \
+                "$(command -v bash)" "$agent/packages/bin/opencode" "$TMPDIR/tty.args" > "$TMPDIR/stub/opencode"
+              chmod +x "$TMPDIR/stub/opencode"
+              PATH="$TMPDIR/stub:$PATH" bash "$HOME/harness/opencode/tty.sh"
+              original="$(jq -r .sessionId "$HOME/acp-session.json")"
+              test "$(sed -n 1p "$TMPDIR/tty.args")" = --standalone
+              test "$(sed -n 2p "$TMPDIR/tty.args")" = --session
+              fork="$(sed -n 3p "$TMPDIR/tty.args")"
+              case "$fork" in ses_*) ;; *) cat "$TMPDIR/tty.args" >&2; exit 1 ;; esac
+              test "$fork" != "$original"
+
+              # Nothing started OpenCode's background service.
+              test ! -e "$HOME/.local/state/opencode/service.json"
+              touch "$out"
+            '';
           # The claude-code layer as the runtime starts it: the materialized
           # agent's `harness/claude/acp.sh` on the agent's package PATH, then the
           # ACP `initialize` the runtime sends first. A fake token and no

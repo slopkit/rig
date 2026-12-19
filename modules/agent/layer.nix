@@ -229,7 +229,7 @@
           };
           source = lib.mkOption {
             type = lib.types.path;
-            description = "TypeScript implementation. Export `default tool({...})` from `@opencode-ai/plugin`. Keep this a path (not `toString`) so materialize can `cp` it.";
+            description = "TypeScript implementation: `export default { description, input, execute }`, an OpenCode 2.x tool without `name` (`input` is JSON Schema; `execute(input, context)` returns a string or `{ content }`). No npm imports. Keep this a path (not `toString`) so materialize can `cp` it.";
           };
         };
       }));
@@ -239,7 +239,8 @@
         same name. The attr key is the tool name (e.g. `slack-send-message`).
         Names must match [a-zA-Z0-9_-]+ (OpenAI/DeepSeek function names).
         Do not put `opencode.json` or MCP servers here. The opencode layer
-        installs each collected source as `.opencode/tools/<name>.ts`.
+        installs each collected source as `.opencode/tools/<name>.ts` and
+        registers it from its generated `.opencode/plugins/kit-tools.ts`.
       '';
     };
 

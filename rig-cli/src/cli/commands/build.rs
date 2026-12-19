@@ -150,9 +150,9 @@ fn check_harness(harness: &str, out_dir: &Path, out: &Output) -> Result<(), RigE
     match harness {
         "opencode" => {
             let path = out_dir
-                .join("harness")
-                .join("opencode")
-                .join("opencode-kit-hooks.js");
+                .join(".opencode")
+                .join("plugins")
+                .join("kit-hooks.js");
             if !path.exists() {
                 return Err(RigError::new(format!(
                     "expected OpenCode hooks at {}",
