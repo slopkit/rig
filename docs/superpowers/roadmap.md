@@ -49,7 +49,7 @@ Still deferred (add a harness module; do not special-case in `materialize.nix`):
 - [ ] Windsurf Cascade
 - [ ] Pi extensions
 - [ ] Codex hooks.json / adapters
-- [ ] Port `layers/opencode` to OpenCode 2.x (`opencode serve` / background service; `acp` lost `--cwd/--hostname/--port`, `attach` is gone). The layer holds OpenCode 1.18.25 from the pre-2026-12-19 nixpkgs until then.
+- [x] Port `layers/opencode` to OpenCode 2.x: `opencode acp` on stdio, 2.x plugins and config, and `rig attach` on a fork of the conversation (2.x has no `attach`).
 
 ## Additional / alternate runtime backends (deferred, **unlocked**)
 
