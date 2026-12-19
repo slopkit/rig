@@ -65,6 +65,99 @@ pub fn select_permission_option(options: &[Value]) -> Option<Value> {
         .or_else(|| find("reject_always"))
 }
 
+/// One model a harness offers.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModel {
+    pub id: String,
+    pub name: String,
+}
+
+/// The models a harness offers for its ACP session, as it reported them.
+///
+/// A harness that answers `session/new` with a `model` select in
+/// `configOptions` switches with `session/set_config_option` on that option;
+/// one that answers with `models` (`SessionModelState`) switches with
+/// `session/set_model`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModels {
+    /// The model select's option id; `None` means `session/set_model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_id: Option<String>,
+    /// The model the harness started with, which a bare agent pick goes back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<String>,
+    pub models: Vec<HarnessModel>,
+}
+
+impl HarnessModels {
+    /// Read the models from a `session/new`, `session/load` or
+    /// `session/set_config_option` result, or a `config_option_update`.
+    ///
+    /// The `model` select wins over `SessionModelState`, which is the order
+    /// ACP clients read them in. `None` when the harness reports neither.
+    pub fn from_result(result: &Value) -> Option<Self> {
+        if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
+            let select = options.iter().find(|option| {
+                option.get("category").and_then(Value::as_str) == Some("model")
+                    && option.get("type").and_then(Value::as_str) == Some("select")
+            });
+            if let Some(select) = select {
+                let mut models = Vec::new();
+                flatten_select_options(select.get("options"), &mut models);
+                return Some(Self {
+                    config_id: select.get("id").and_then(Value::as_str).map(str::to_string),
+                    initial: select
+                        .get("currentValue")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                    models,
+                });
+            }
+        }
+        let state = result.get("models")?;
+        let models = state
+            .get("availableModels")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(|model| {
+                let id = model.get("modelId").and_then(Value::as_str)?;
+                let name = model.get("name").and_then(Value::as_str).unwrap_or(id);
+                Some(HarnessModel {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                })
+            })
+            .collect();
+        Some(Self {
+            config_id: None,
+            initial: state
+                .get("currentModelId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            models,
+        })
+    }
+}
+
+/// A select's options, flat or grouped (`{ group, name, options }`).
+fn flatten_select_options(options: Option<&Value>, out: &mut Vec<HarnessModel>) {
+    for option in options.and_then(Value::as_array).into_iter().flatten() {
+        if let Some(value) = option.get("value").and_then(Value::as_str) {
+            let name = option.get("name").and_then(Value::as_str).unwrap_or(value);
+            out.push(HarnessModel {
+                id: value.to_string(),
+                name: name.to_string(),
+            });
+        } else if option.get("options").is_some() {
+            flatten_select_options(option.get("options"), out);
+        }
+    }
+}
+
 struct UpdateSlot {
     updates: Vec<Value>,
     on_update: Option<UpdateCallback>,
@@ -76,6 +169,9 @@ struct Inner {
     updates: Mutex<Option<UpdateSlot>>,
     permission_ids: Mutex<HashSet<u64>>,
     session_id: Mutex<String>,
+    /// What the harness said it offers, refreshed by its
+    /// `config_option_update` notifications.
+    models: Mutex<Option<HarnessModels>>,
     next_id: AtomicU64,
     closed: AtomicBool,
 }
@@ -92,6 +188,52 @@ impl AcpWorkClient {
             .lock()
             .expect("acp session id")
             .clone()
+    }
+
+    /// The models the harness reported for this session, if any.
+    pub fn models(&self) -> Option<HarnessModels> {
+        self.inner.models.lock().expect("acp models").clone()
+    }
+
+    /// Switch the harness's model: `session/set_config_option` on its model
+    /// select, else `session/set_model`. An answer with an error fails, in the
+    /// harness's own words.
+    pub async fn set_model(&self, model: &str, timeout_ms: u64) -> Result<(), RigError> {
+        let Some(models) = self.models() else {
+            return Err(RigError::new(
+                "the harness reports no models to choose from",
+            ));
+        };
+        let session_id = self.session_id();
+        let (method, params) = match &models.config_id {
+            Some(config_id) => (
+                "session/set_config_option",
+                json!({"sessionId": session_id, "configId": config_id, "value": model}),
+            ),
+            None => (
+                "session/set_model",
+                json!({"sessionId": session_id, "modelId": model}),
+            ),
+        };
+        let (_id, rx) = self.request(method, params).await;
+        let answer = AcpWorkClient::await_response(rx, timeout_ms).await?;
+        if let Some(error) = answer.get("error") {
+            return Err(RigError::new(format!(
+                "the harness refused model {model}: {}",
+                error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no reason given")
+            )));
+        }
+        // A set_config_option answer carries the full option set again.
+        if let Some(fresh) = HarnessModels::from_result(&answer["result"]) {
+            let mut slot = self.inner.models.lock().expect("acp models");
+            let initial = slot.as_ref().and_then(|known| known.initial.clone());
+            *slot = Some(HarnessModels { initial, ..fresh });
+        }
+        runtime_log(format!("ACP harness model set to {model} via {method}"));
+        Ok(())
     }
 
     pub fn close(&self) {
@@ -171,7 +313,7 @@ impl AcpWorkClient {
         previous: &str,
         guest_workdir: &str,
         timeout: u64,
-    ) -> Result<Option<String>, RigError> {
+    ) -> Result<Option<(String, Value)>, RigError> {
         let (_id, rx) = self
             .request(
                 "session/load",
@@ -187,7 +329,7 @@ impl AcpWorkClient {
             .map(str::to_string)
             .unwrap_or_else(|| previous.to_string());
         runtime_log(format!("ACP session/load resumed {id}"));
-        Ok(Some(id))
+        Ok(Some((id, loaded["result"].clone())))
     }
 
     /// Send a prompt and collect updates until the agent ends the turn.
@@ -310,6 +452,7 @@ pub async fn connect_acp_work(
         updates: Mutex::new(None),
         permission_ids: Mutex::new(HashSet::new()),
         session_id: Mutex::new(String::new()),
+        models: Mutex::new(None),
         next_id: AtomicU64::new(1),
         closed: AtomicBool::new(false),
     });
@@ -365,8 +508,9 @@ pub async fn connect_acp_work(
         }
         None => None,
     };
-    if let Some(previous) = resumed {
+    if let Some((previous, result)) = resumed {
         *client.inner.session_id.lock().expect("acp session id") = previous;
+        *client.inner.models.lock().expect("acp models") = HarnessModels::from_result(&result);
         return Ok(client);
     }
 
@@ -392,6 +536,8 @@ pub async fn connect_acp_work(
         ));
     };
     *client.inner.session_id.lock().expect("acp session id") = created_session.to_string();
+    *client.inner.models.lock().expect("acp models") =
+        HarnessModels::from_result(&created["result"]);
     Ok(client)
 }
 
@@ -421,6 +567,17 @@ async fn dispatch(inner: &Arc<Inner>, message: Value) {
         if method == "session/update" {
             let update = message["params"]["update"].clone();
             if update.is_null() {
+                return;
+            }
+            // The harness's own options describe the harness, not the rig
+            // session: the client's `model` option is the runner's agents.
+            // Keep the models current and leave the update out of the turn.
+            if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
+                if let Some(fresh) = HarnessModels::from_result(&update) {
+                    let mut slot = inner.models.lock().expect("acp models");
+                    let initial = slot.as_ref().and_then(|known| known.initial.clone());
+                    *slot = Some(HarnessModels { initial, ..fresh });
+                }
                 return;
             }
             // Collect the update and clone the callback under the lock, then
@@ -611,6 +768,72 @@ done
     async fn falls_back_to_a_new_conversation_when_load_is_refused() {
         let (client, _child) = connect(AGENT_REFUSES_LOAD, Some("previous-1")).await;
         assert_eq!(client.session_id(), "fresh");
+        client.close();
+    }
+
+    /// Offers two models in a `model` select and accepts a switch to either;
+    /// anything else is refused the way an agent refuses a value.
+    const AGENT_WITH_MODEL_SELECT: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"small","options":[{"value":"small","name":"Small"},{"group":"big","name":"Big","options":[{"value":"large","name":"Large"}]}]}]}}\n' "$id" ;;
+    *'"method":"session/set_config_option"'*'"value":"large"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"large","options":[{"value":"small","name":"Small"},{"value":"large","name":"Large"}]}]}}\n' "$id" ;;
+    *'"method":"session/set_config_option"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"no such model"}}\n' "$id" ;;
+  esac
+done
+"#;
+
+    const AGENT_WITH_MODEL_STATE: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id" ;;
+    *'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fresh","models":{"currentModelId":"a","availableModels":[{"modelId":"a","name":"A"},{"modelId":"b"}]}}}\n' "$id" ;;
+    *'"method":"session/set_model"'*'"modelId":"b"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn a_model_select_is_read_and_switched_with_set_config_option() {
+        let (client, _child) = connect(AGENT_WITH_MODEL_SELECT, None).await;
+        let models = client.models().expect("models");
+        assert_eq!(models.config_id.as_deref(), Some("model"));
+        assert_eq!(models.initial.as_deref(), Some("small"));
+        let ids: Vec<&str> = models.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["small", "large"], "grouped options are flattened");
+        client.set_model("large", 5_000).await.expect("switch");
+        assert_eq!(
+            client.models().expect("models").initial.as_deref(),
+            Some("small"),
+            "the starting model is remembered for a bare agent pick"
+        );
+        let err = client.set_model("huge", 5_000).await.expect_err("refused");
+        assert!(err.message.contains("no such model"), "{}", err.message);
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn a_model_state_is_read_and_switched_with_set_model() {
+        let (client, _child) = connect(AGENT_WITH_MODEL_STATE, None).await;
+        let models = client.models().expect("models");
+        assert_eq!(models.config_id, None);
+        assert_eq!(models.initial.as_deref(), Some("a"));
+        assert_eq!(
+            models.models[1].name, "b",
+            "a nameless model is named by its id"
+        );
+        client.set_model("b", 5_000).await.expect("switch");
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn a_harness_without_models_reports_none() {
+        let (client, _child) = connect(AGENT_CANNOT_LOAD, None).await;
+        assert!(client.models().is_none());
+        assert!(client.set_model("x", 1_000).await.is_err());
         client.close();
     }
 
