@@ -101,6 +101,9 @@ async fn main() {
     registry.set_transcript_retention(std::time::Duration::from_millis(
         config.transcript_retention_ms,
     ));
+    registry.set_unbound_ttl(std::time::Duration::from_millis(
+        config.unbound_session_ttl_ms,
+    ));
     tracing::info!(
         "{} {} listening on :{} (plain={})",
         SERVICE,
@@ -163,11 +166,12 @@ async fn main() {
         loop {
             interval.tick().await;
             match reaper.run_lifecycle_pass(chrono::Utc::now()).await {
-                Ok(report) if report.archived > 0 || report.recycled > 0 => {
+                Ok(report) if report.archived > 0 || report.recycled > 0 || report.unbound > 0 => {
                     tracing::info!(
-                        "lifecycle pass: archived={} recycled={}",
+                        "lifecycle pass: archived={} recycled={} unbound={}",
                         report.archived,
-                        report.recycled
+                        report.recycled,
+                        report.unbound
                     );
                 }
                 Ok(_) => {}
@@ -454,15 +458,9 @@ fn router(state: AppState) -> Router {
         .merge(transcripts);
 
     let web = web::routes(state.clone());
-    let acp = acp_transport::acp_router(
-        state.registry.clone(),
-        state.data_dir.clone(),
-        state.tokens.clone(),
-    )
-    .layer(middleware::from_fn_with_state(
-        state.clone(),
-        acp_transport::acp_auth,
-    ));
+    let acp = acp_transport::acp_router(state.registry.clone(), state.tokens.clone()).layer(
+        middleware::from_fn_with_state(state.clone(), acp_transport::acp_auth),
+    );
     Router::new()
         .route("/healthz", get(healthz))
         .route("/.well-known/rig", get(runner::well_known))
