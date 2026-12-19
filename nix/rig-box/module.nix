@@ -1,0 +1,399 @@
+# services.rig-box: a NixOS host that runs rig-runtime and `t3 serve` side by
+# side as one user, with T3's "Rig" provider seeded.
+#
+# Design: docs/superpowers/specs/2026-12-19-rig-box-design.md
+# ADR: docs/adr/2026-12-19-t3-code-box-adr.md
+#
+# `rigPackages` is the flake's `packages`, so the defaults are the rig, runtime
+# and T3 builds of the flake that exports this module.
+{ rigPackages }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.rig-box;
+  system = pkgs.stdenv.hostPlatform.system;
+  flakePackages = rigPackages.${system} or { };
+  user = config.users.users.${cfg.user};
+  home = user.home;
+  group = user.group;
+
+  runtimeUrl = "http://127.0.0.1:${toString cfg.runtime.port}";
+  rigConfigDir = "${home}/.config/rig";
+  tokenFile = "${rigConfigDir}/box-runtime-token";
+  # The rig on the system PATH, not a store path: a rig upgrade then needs no
+  # change to T3's settings and no T3 restart.
+  rigCommand = "/run/current-system/sw/bin/rig";
+
+  python = pkgs.python3.withPackages (ps: [ ps.tomlkit ]);
+
+  # Login-like PATH for processes T3 and the runtime start (terminals, git
+  # hooks, `rig acp`): the system profile, the user's profile, setuid wrappers.
+  userPath = lib.concatStringsSep ":" [
+    "/run/wrappers/bin"
+    "${home}/.nix-profile/bin"
+    "/etc/profiles/per-user/${cfg.user}/bin"
+    "/nix/var/nix/profiles/default/bin"
+    "/run/current-system/sw/bin"
+  ];
+
+  prepareRuntime = pkgs.writeShellScript "rig-box-prepare-runtime" ''
+    set -euo pipefail
+    umask 077
+    mkdir -p ${lib.escapeShellArg rigConfigDir}
+    if [ ! -s ${lib.escapeShellArg tokenFile} ]; then
+      ${pkgs.coreutils}/bin/head -c 32 /dev/urandom | ${pkgs.coreutils}/bin/od -An -tx1 \
+        | ${pkgs.coreutils}/bin/tr -d ' \n' > ${lib.escapeShellArg tokenFile}.tmp
+      mv ${lib.escapeShellArg tokenFile}.tmp ${lib.escapeShellArg tokenFile}
+    fi
+    token="$(cat ${lib.escapeShellArg tokenFile})"
+    # The CLI's local runtime record: `rig` in a shell on the box resolves the
+    # runtime URL from RIG_RUNTIME_URL and the token from here.
+    printf '{\n  "url": "%s",\n  "token": "%s",\n  "port": %s\n}\n' \
+      ${lib.escapeShellArg runtimeUrl} "$token" ${toString cfg.runtime.port} \
+      > ${lib.escapeShellArg rigConfigDir}/runtime.json
+    ${lib.optionalString (cfg.agents != null) ''
+      ${python}/bin/python3 -I ${./acp-agents.py} ${lib.escapeShellArg "${rigConfigDir}/config.toml"} \
+        ${lib.escapeShellArgs cfg.agents}
+    ''}
+  '';
+
+  startRuntime = pkgs.writeShellScript "rig-box-runtime" ''
+    set -euo pipefail
+    RIG_RUNTIME_TOKEN="$(cat ${lib.escapeShellArg tokenFile})"
+    export RIG_RUNTIME_TOKEN
+    exec ${lib.getExe cfg.runtime.package}
+  '';
+
+  seedT3 = pkgs.writeShellScript "rig-box-seed-t3" ''
+    set -euo pipefail
+    exec ${python}/bin/python3 -I ${./seed-t3.py} \
+      --settings ${lib.escapeShellArg "${cfg.t3.baseDir}/userdata/settings.json"} \
+      --t3 ${lib.getExe cfg.t3.package} \
+      --rig ${lib.escapeShellArg rigCommand}
+  '';
+
+  startT3 = pkgs.writeShellScript "rig-box-t3" ''
+    set -euo pipefail
+    # `rig acp`, which T3 starts per thread, inherits these and uses the box
+    # runtime instead of starting a background runtime of its own.
+    RIG_RUNTIME_TOKEN="$(cat ${lib.escapeShellArg tokenFile})"
+    export RIG_RUNTIME_TOKEN
+    exec ${lib.getExe cfg.t3.package} serve \
+      --host 127.0.0.1 \
+      --port ${toString cfg.t3.port} \
+      --base-dir ${lib.escapeShellArg cfg.t3.baseDir}
+  '';
+
+  connectT3 = pkgs.writeShellScript "rig-box-t3-connect" ''
+    set -euo pipefail
+    stamp=${lib.escapeShellArg "${cfg.t3.baseDir}/.rig-box-connect-requested"}
+    [ -e "$stamp" ] && exit 0
+    ${lib.getExe cfg.t3.package} connect --for ${lib.escapeShellArg (toString cfg.t3.connectFor)} \
+      --base-dir ${lib.escapeShellArg cfg.t3.baseDir}
+    touch "$stamp"
+  '';
+
+  # What T3's headless preview browser (a downloaded Chromium) links against;
+  # the list `t3 browser setup` installs with apt on Debian and Ubuntu
+  # (apps/server/src/preview/PreviewBrowserHost.ts, DEBIAN_PACKAGES).
+  browserLibraries = with pkgs; [
+    nss
+    nspr
+    glib
+    atk
+    at-spi2-atk
+    at-spi2-core
+    dbus
+    libx11
+    libxcb
+    libxcomposite
+    libxdamage
+    libxext
+    libxfixes
+    libxrandr
+    libxkbcommon
+    libgbm
+    alsa-lib
+    expat
+    cups
+    pango
+    cairo
+  ];
+in
+{
+  options.services.rig-box = {
+    enable = lib.mkEnableOption "a rig box: rig-runtime and T3 Code's server as one user";
+
+    user = lib.mkOption {
+      type = lib.types.str;
+      example = "alice";
+      description = ''
+        The unprivileged account that runs the runtime and T3. Declare it in
+        `users.users`; its home holds T3's data, the rig config and the
+        runtime's sessions.
+      '';
+    };
+
+    agents = lib.mkOption {
+      type = lib.types.nullOr (lib.types.listOf lib.types.str);
+      default = null;
+      example = [
+        "wito-opencode"
+        "claude-code"
+      ];
+      description = ''
+        The agents T3's model picker offers, written to `[acp] agents` in the
+        user's `~/.config/rig/config.toml` before the runtime starts (the rest
+        of the file is kept). `null` leaves the file alone, so the picker
+        offers every agent built or pulled on the box.
+      '';
+    };
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = flakePackages.rig;
+      defaultText = lib.literalExpression "rig.packages.\${system}.rig";
+      description = "The `rig` CLI. T3 starts `rig acp` for every thread.";
+    };
+
+    runtime = {
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = flakePackages.rig-runtime;
+        defaultText = lib.literalExpression "rig.packages.\${system}.rig-runtime";
+        description = "The rig runtime. Keep it on the same commit as `package`.";
+      };
+
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 7443;
+        description = ''
+          The runtime's plain HTTP port. It listens on every interface; keep
+          the port closed in the firewall (the default) and use SSH or the
+          runtime's own TLS setup to reach it from elsewhere.
+        '';
+      };
+
+      workspace = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/home/alice/agents";
+        description = ''
+          A git checkout of an agent workspace (a flake built on
+          `rig.lib.workspace`). When set, the runtime runs there and builds the
+          agents it names from it; otherwise it starts in the user's home and
+          runs published agents (`name:latest`, `rig pull`).
+        '';
+      };
+
+      environment = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        example = {
+          RIG_SESSION_IDLE_TIMEOUT_MS = "1800000";
+        };
+        description = "Extra environment for the runtime (`RIG_*` settings, harness credentials).";
+      };
+    };
+
+    t3 = {
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = flakePackages.t3code;
+        defaultText = lib.literalExpression "rig.packages.\${system}.t3code";
+        description = ''
+          T3 Code's `t3`. The provider is seeded only for T3 versions the
+          seeding script was tested with; other versions get the wizard rows
+          in the journal instead.
+        '';
+      };
+
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = 3773;
+        description = "Loopback port of `t3 serve`.";
+      };
+
+      baseDir = lib.mkOption {
+        type = lib.types.str;
+        default = "${home}/.t3";
+        defaultText = lib.literalExpression ''"''${home}/.t3"'';
+        description = ''
+          T3's data directory. Keep the default: the desktop SSH launcher and
+          the `t3` CLI find the running server through
+          `~/.t3/userdata/server-runtime.json`.
+        '';
+      };
+
+      seedProvider = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Upsert the "Rig" provider (`providerInstances.rig`, Local ACP command
+          `rig acp`) into T3's settings.json before T3 starts.
+        '';
+      };
+
+      hostname = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "t3.box.example.com";
+        description = ''
+          Serve T3 at this name through Caddy, with a certificate from ACME
+          (opens ports 80 and 443). Point the name's DNS at the box first, then
+          pair a client with `t3 pair`.
+        '';
+      };
+
+      connectFor = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "me@example.com";
+        description = ''
+          Ask the T3 Connect account of this address to add the box
+          (`t3 connect --for`), once. Approve the printed code (in the
+          journal of `rig-box-t3-connect`) from a signed-in device.
+        '';
+      };
+
+      browser = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Make the libraries and fonts of T3's headless preview browser
+          available through nix-ld, which `t3 browser setup` installs with apt
+          elsewhere.
+        '';
+      };
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = config.users.users ? ${cfg.user} && cfg.user != "root";
+        message = "services.rig-box.user must name a non-root account declared in users.users.";
+      }
+    ];
+
+    # Sessions run in bubblewrap, which needs unprivileged user namespaces.
+    # Hardened kernels also need security.unprivilegedUsernsClone.
+    security.allowUserNamespaces = true;
+
+    # The runtime builds and copies agents with flakes.
+    nix.settings.experimental-features = [
+      "nix-command"
+      "flakes"
+    ];
+
+    # The desktop SSH launcher downloads T3's generic Linux build into
+    # ~/.t3/runtime when the box's T3 is another version, and T3's preview
+    # browser is a downloaded Chromium: both need a dynamic loader at the FHS
+    # path.
+    programs.nix-ld.enable = true;
+    programs.nix-ld.libraries = lib.optionals cfg.t3.browser browserLibraries;
+    fonts.packages = lib.optionals cfg.t3.browser [ pkgs.dejavu_fonts ];
+
+    environment.systemPackages = [
+      cfg.package
+      cfg.t3.package
+      pkgs.bubblewrap
+      pkgs.git
+    ];
+    # `rig` in a shell on the box talks to the box runtime; the token comes
+    # from ~/.config/rig/runtime.json.
+    environment.variables.RIG_RUNTIME_URL = runtimeUrl;
+
+    systemd.services.rig-box-runtime = {
+      description = "rig runtime (rig box)";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+        "nix-daemon.socket"
+      ];
+      environment = {
+        HOME = home;
+        PATH = lib.mkForce "${lib.makeBinPath [
+          pkgs.bubblewrap
+          pkgs.git
+          config.nix.package
+          pkgs.coreutils
+        ]}:${userPath}";
+        RIG_RUNTIME_PLAIN = "1";
+        RIG_RUNTIME_PORT = toString cfg.runtime.port;
+      } // cfg.runtime.environment;
+      serviceConfig = {
+        User = cfg.user;
+        Group = group;
+        WorkingDirectory = if cfg.runtime.workspace != null then cfg.runtime.workspace else home;
+        ExecStartPre = prepareRuntime;
+        ExecStart = startRuntime;
+        Restart = "on-failure";
+        RestartSec = 5;
+        # SIGTERM drains sessions: up to RIG_SHUTDOWN_TURN_GRACE_MS plus
+        # RIG_SHUTDOWN_GRACE_MS (85 s by default).
+        TimeoutStopSec = 120;
+      };
+    };
+
+    systemd.services.rig-box-t3 = {
+      description = "T3 Code server (rig box)";
+      wantedBy = [ "multi-user.target" ];
+      requires = [ "rig-box-runtime.service" ];
+      after = [ "rig-box-runtime.service" ];
+      environment = {
+        HOME = home;
+        PATH = lib.mkForce userPath;
+        T3CODE_NO_BROWSER = "1";
+        RIG_RUNTIME_URL = runtimeUrl;
+      };
+      serviceConfig = {
+        User = cfg.user;
+        Group = group;
+        WorkingDirectory = home;
+        ExecStartPre = lib.optional cfg.t3.seedProvider seedT3;
+        ExecStart = startT3;
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
+
+    systemd.services.rig-box-t3-connect = lib.mkIf (cfg.t3.connectFor != null) {
+      description = "Ask T3 Connect to add this rig box";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "network-online.target" ];
+      after = [
+        "network-online.target"
+        "rig-box-t3.service"
+      ];
+      requires = [ "rig-box-t3.service" ];
+      environment = {
+        HOME = home;
+        PATH = lib.mkForce userPath;
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        User = cfg.user;
+        Group = group;
+        ExecStart = connectT3;
+      };
+    };
+
+    services.caddy = lib.mkIf (cfg.t3.hostname != null) {
+      enable = true;
+      virtualHosts.${cfg.t3.hostname}.extraConfig = ''
+        reverse_proxy 127.0.0.1:${toString cfg.t3.port}
+      '';
+    };
+    networking.firewall.allowedTCPPorts = lib.mkIf (cfg.t3.hostname != null) [
+      80
+      443
+    ];
+  };
+}
