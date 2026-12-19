@@ -4,8 +4,8 @@
 # `jetlag` CLIs are separate layers.
 { lib, layers, pkgs, ... }:
 let
-  huntRev = "9328ae5787654247fd7e9310dfa71916d4ae7953"; # hunt 0.1.0
-  skillsRev = "a1e74ccd2c4469b7ff588e17aecd4db328d5e2d7";
+  huntRev = "ce5d25ceff4a04cd066dda8622b8ff79a512b51b"; # hunt 0.2.0
+  skillsRev = "0e34c53e4b3f36bb3dd0184f72ab4cb5f11baeea";
 
   huntSrc = builtins.fetchGit {
     url = "https://gitlab.techtailors.net/slopkit/hunt.git";
