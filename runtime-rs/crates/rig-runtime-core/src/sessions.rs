@@ -1330,10 +1330,21 @@ impl SessionRegistry {
         Ok(())
     }
 
+    /// Remove what recycle trims: home, clone workdir, root-path, meta and
+    /// socket, plus the default persistent workdir this session owns.
+    ///
+    /// A `host` workdir is never touched. On the host it is not under the
+    /// session dir at all (bwrap binds it inside the sandbox's own mount
+    /// namespace), and `home/workdir` is at most a symlink to the guest path,
+    /// which on a box is the same host directory. The removal still refuses,
+    /// by construction, to follow a symlink, to cross onto another filesystem,
+    /// or to enter the bound directory, so a future layout that does put a
+    /// link or a mount there cannot turn recycle into deleting the project.
     fn remove_session_dirs(&self, record: &SessionRecord) {
         let Some(fs) = &record.fs else {
             return;
         };
+        let protected = protected_workdir(record);
         let home = Path::new(&fs.home_dir);
         if let Some(session_dir) = home.parent() {
             for name in [
@@ -1343,17 +1354,15 @@ impl SessionRegistry {
                 "meta.json",
                 "secretGuard.sock",
             ] {
-                let path = session_dir.join(name);
-                if path.is_dir() {
-                    let _ = std::fs::remove_dir_all(&path);
-                } else {
-                    let _ = std::fs::remove_file(&path);
-                }
+                remove_contained(&session_dir.join(name), protected.as_deref());
             }
         }
         if let Some(crate::schemas::WorkdirSpec::Persistent { name }) = &record.workdir {
             if name == &record.id {
-                let _ = std::fs::remove_dir_all(self.data_dir.join("workdirs").join(name));
+                remove_contained(
+                    &self.data_dir.join("workdirs").join(name),
+                    protected.as_deref(),
+                );
             }
         }
     }
@@ -1727,6 +1736,84 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         pull: Default::default(),
         home_seed: None,
     })
+}
+
+/// The workdir recycle must leave alone: every workdir the session does not
+/// own. A `clone` workdir and the default `persistent` one named after the
+/// session are the session's; a `host` bind and a shared persistent name are
+/// not. With no spec on the record, the host path is protected.
+fn protected_workdir(record: &SessionRecord) -> Option<PathBuf> {
+    let fs = record.fs.as_ref()?;
+    let owned = match &record.workdir {
+        Some(crate::schemas::WorkdirSpec::Clone { .. }) => true,
+        Some(crate::schemas::WorkdirSpec::Persistent { name }) => name == &record.id,
+        Some(crate::schemas::WorkdirSpec::Host { .. }) | None => false,
+    };
+    if owned || fs.workdir_host_path.is_empty() {
+        return None;
+    }
+    let path = Path::new(&fs.workdir_host_path);
+    Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Remove `path` and what is under it, but never through a symlink (the link
+/// itself goes), never across a mount point onto another filesystem, and never
+/// into `protected`. What it skips stays, and so do its parents.
+fn remove_contained(path: &Path, protected: Option<&Path>) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let parent_dev = path
+        .parent()
+        .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+        .map(|parent| parent.dev());
+    if parent_dev.is_some_and(|dev| dev != meta.dev()) {
+        runtime_log(format!(
+            "recycle: kept {}: it is a mount point",
+            path.display()
+        ));
+        return;
+    }
+    remove_dir_on_device(path, meta.dev(), protected);
+}
+
+fn remove_dir_on_device(dir: &Path, dev: u64, protected: Option<&Path>) {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(protected) = protected {
+        let here = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if here == protected {
+            runtime_log(format!(
+                "recycle: kept {}: it is a workdir the session does not own",
+                dir.display()
+            ));
+            return;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                let _ = std::fs::remove_file(&path);
+            } else if meta.dev() != dev {
+                runtime_log(format!(
+                    "recycle: kept {}: it is a mount point",
+                    path.display()
+                ));
+            } else {
+                remove_dir_on_device(&path, dev, protected);
+            }
+        }
+    }
+    // Fails, and keeps the directory, when something under it was kept.
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Resolve a session's lifecycle policy from the materialized agent manifest,
@@ -2958,6 +3045,71 @@ mod tests {
         fake.start.release.notify_one();
         let resumed = registry.resume(&record.id).await.unwrap();
         assert!(resumed.stopped_at.is_none());
+    }
+
+    /// Recycling a `host` session must leave the bound directory and every
+    /// file in it alone, even where the session dir links to it.
+    #[tokio::test]
+    async fn recycling_a_host_session_leaves_the_host_directory_intact() {
+        let (dir, store) = store();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/main.rs"), "fn main() {}").unwrap();
+        let session_dir = dir.path().join("sessions/s1");
+        let home = session_dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("context.json"), "{}").unwrap();
+        // The client-path layout: `$HOME/workdir` links to the guest path,
+        // which on a box is the host project itself.
+        std::os::unix::fs::symlink(project.path(), home.join("workdir")).unwrap();
+        // A layout that put a link where a clone workdir would live.
+        std::os::unix::fs::symlink(project.path(), session_dir.join("workdir")).unwrap();
+        archived_record(&store, home.to_str().unwrap(), vec![]);
+        {
+            let mut record = store.get("s1").unwrap().unwrap();
+            let host = project.path().to_string_lossy().into_owned();
+            record.workdir = Some(crate::schemas::WorkdirSpec::Host { path: host.clone() });
+            record.fs.as_mut().unwrap().workdir_host_path = host;
+            store.upsert(&record).unwrap();
+        }
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 1,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        assert!(registry
+            .recycle_session("s1", "2026-10-05T00:00:00.000Z")
+            .await
+            .unwrap());
+        assert_eq!(status(&store), SessionStatus::Recycled);
+        assert!(!home.exists(), "the home is trimmed");
+        assert!(
+            std::fs::symlink_metadata(session_dir.join("workdir")).is_err(),
+            "the link is removed, not followed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("src/main.rs")).unwrap(),
+            "fn main() {}"
+        );
+    }
+
+    /// Should a `host` bind ever sit inside the session dir, recycle keeps it.
+    #[test]
+    fn removal_never_enters_a_protected_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("workdir");
+        let project = tree.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/lib.rs"), "").unwrap();
+        std::fs::write(tree.join("scratch.txt"), "").unwrap();
+        let protected = std::fs::canonicalize(&project).unwrap();
+        remove_contained(&tree, Some(&protected));
+        assert!(project.join("src/lib.rs").exists());
+        assert!(!tree.join("scratch.txt").exists());
     }
 
     #[test]
