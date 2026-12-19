@@ -16,8 +16,8 @@
       default = null;
       description = ''
         A session service this terminal talks to. The client gets that
-        service's env as the runtime rebound it (its listen address), so
-        `opencode attach` reaches the server the session started.
+        service's env as the runtime rebound it (for example its listen
+        address or working directory).
       '';
     };
     env = lib.mkOption {
