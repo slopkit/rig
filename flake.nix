@@ -72,7 +72,50 @@
               jq -e '.lifecycle.keepPaths | index("~/.local/share/opencode")' "$deepwriter/runtime.json" >/dev/null
               touch "$out"
             '';
-          bundled-worktrunk-layer = pkgs.runCommand "rig-bundled-worktrunk-layer" { } ''
+          # The claude-code layer as the runtime starts it: the materialized
+          # agent's `harness/claude/acp.sh` on the agent's package PATH, then the
+          # ACP `initialize` the runtime sends first. A fake token and no
+          # network: `initialize` must not need either. `session/new` is left
+          # to a real runner; offline it waits about 20 s on network timeouts.
+          bundled-claude-code-layer = pkgs.runCommand "rig-bundled-claude-code-layer"
+            {
+              agent = workspace.packages.${system}.agents-claude-code;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.claude-code.compose}" = "base,secret-guard,shell,git,claude-code,node,python,rust,go,forge,unix-tools,build-tools"
+              jq -e '.services.claude == { command: ["bash", "./harness/claude/acp.sh"], env: {}, privileged: true, work: { kind: "acp" } }' "$agent/services.json" >/dev/null
+              jq -e '.tty == { command: ["bash", "./harness/claude/tty.sh"], env: {}, service: "claude" }' "$agent/runtime.json" >/dev/null
+              grep -q '^CLAUDE_CODE_OAUTH_TOKEN = .*required = false' "$agent/secrets/claude-code.secretspec.toml"
+              grep -q '^ANTHROPIC_API_KEY = .*required = false' "$agent/secrets/claude-code.secretspec.toml"
+              test -x "$agent/packages/bin/claude"
+              test -x "$agent/packages/bin/claude-agent-acp"
+
+              export HOME="$TMPDIR/home" PATH="$agent/packages/bin:$PATH"
+              mkdir -p "$HOME"
+              cd "$HOME"
+
+              # Neither credential: the service refuses to start and says why.
+              if env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY \
+                bash "$agent/harness/claude/acp.sh" </dev/null 2>err; then
+                echo "acp.sh started without credentials" >&2; exit 1
+              fi
+              grep -q CLAUDE_CODE_OAUTH_TOKEN err
+
+              init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"rig-runtime","version":"0"}}}'
+              {
+                printf '%s\n' "$init"
+                for _ in $(seq 120); do
+                  grep -q '"id":1' out 2>/dev/null && break
+                  sleep 0.5
+                done
+              } | CLAUDE_CODE_OAUTH_TOKEN=fake-token timeout 90 bash "$agent/harness/claude/acp.sh" >out 2>err || true
+              if ! grep '"id":1' out | jq -e '.result.protocolVersion == 1 and .result.agentCapabilities.loadSession == true' >/dev/null; then
+                cat out err >&2; exit 1
+              fi
+              touch "$out"
+            '';
+          bundled-worktrunk-layer =pkgs.runCommand "rig-bundled-worktrunk-layer" { } ''
             test "${workspace.rig.layers.worktrunk.name}" = worktrunk
             test "${builtins.concatStringsSep "," workspace.rig.layers.worktrunk.compose}" = git
             test "${toString (builtins.length workspace.rig.layers.worktrunk.packages)}" -gt 0

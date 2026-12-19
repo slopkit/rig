@@ -8,12 +8,15 @@ in
     # OpenCode and Claude Code ship as Bun `--compile` binaries linked against a
     # static BoringSSL, so the LD_PRELOAD wrap cannot rewrite their own TLS.
     # Their tools and stdout still go through the exec/stdio wrap. Flue runs on
-    # a dynamic libssl and stays off this list.
+    # a dynamic libssl and stays off this list. `service:claude` is the
+    # claude-code layer's ACP adapter: Node itself, but it spawns the Bun
+    # `claude` binary, which inherits the adapter's env.
     # See docs/superpowers/research/2026-09-12-secret-guard-harness-stacks.md
     privileged = [
       "harness:opencode"
       "service:opencode"
       "harness:claude"
+      "service:claude"
     ];
     packages = [ preload ];
     files."AGENTS.md" = {
