@@ -13,6 +13,10 @@ use crate::session_fs::SessionFs;
 pub enum SessionStatus {
     #[default]
     Creating,
+    /// An ACP session that has no agent yet: no files, no processes. Picking
+    /// a model binds it, and the reaper deletes it after
+    /// `RIG_UNBOUND_SESSION_TTL_MS` otherwise.
+    Unbound,
     Running,
     Idle,
     Suspended,
@@ -26,6 +30,7 @@ impl SessionStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Creating => "creating",
+            Self::Unbound => "unbound",
             Self::Running => "running",
             Self::Idle => "idle",
             Self::Suspended => "suspended",
@@ -39,6 +44,7 @@ impl SessionStatus {
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "creating" => Self::Creating,
+            "unbound" => Self::Unbound,
             "running" => Self::Running,
             "idle" => Self::Idle,
             "suspended" => Self::Suspended,
@@ -118,6 +124,26 @@ pub struct SessionLifecycle {
     pub keep_paths: Vec<String>,
 }
 
+/// How an ACP client picks a session's agent: the `model` config option.
+///
+/// A session created over ACP without an agent offers the runner's agents as
+/// models, and each harness model as `<agent> · <model>`. The bound agent is
+/// [`SessionRecord::agent`]; this keeps what ACP needs besides it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AcpBinding {
+    /// Created without an agent, so the `model` option offers the whole
+    /// catalog. A session created with an agent offers only that agent.
+    pub selectable: bool,
+    /// The harness model picked with `<agent> · <model>`, forwarded to the
+    /// harness whenever its ACP service (re)starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inner_model: Option<String>,
+    /// The client's `cwd`. An unbound session has no filesystem to keep it in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_workdir: Option<String>,
+}
+
 /// A session as returned by the API and persisted. Unknown fields round-trip
 /// through `extra`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -179,6 +205,9 @@ pub struct SessionRecord {
     /// export or a resume names exactly that image after its tag moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_digest: Option<String>,
+    /// The ACP model selection (see [`AcpBinding`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<AcpBinding>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -220,8 +249,8 @@ impl SessionRecord {
     }
 }
 
-/// Apply the `GET /v1/sessions?include=` filter. `archived`/`recycled` are
-/// hidden by default; `all` returns everything; `archived` returns everything
+/// Apply the `GET /v1/sessions?include=` filter. `archived`/`recycled` (and
+/// `unbound`, an ACP session nobody picked an agent for) are hidden by default; `all` returns everything; `archived` returns everything
 /// but recycled; `recycled` returns only recycled. Unknown values behave like
 /// the default.
 pub fn filter_sessions_for_include(
@@ -234,7 +263,10 @@ pub fn filter_sessions_for_include(
             "all" => true,
             "archived" => s.status != SessionStatus::Recycled,
             "recycled" => s.status == SessionStatus::Recycled,
-            _ => !matches!(s.status, SessionStatus::Archived | SessionStatus::Recycled),
+            _ => !matches!(
+                s.status,
+                SessionStatus::Archived | SessionStatus::Recycled | SessionStatus::Unbound
+            ),
         })
         .collect()
 }
@@ -356,6 +388,33 @@ mod tests {
             vec![SessionStatus::Recycled]
         );
         assert_eq!(filter_sessions_for_include(all, "all").len(), 3);
+    }
+
+    #[test]
+    fn an_unbound_session_is_hidden_and_its_acp_state_round_trips() {
+        let record = SessionRecord {
+            id: "s1".into(),
+            status: SessionStatus::Unbound,
+            acp: Some(AcpBinding {
+                selectable: true,
+                inner_model: Some("deepseek-v4".into()),
+                guest_workdir: Some("/home/dev/project".into()),
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["status"], "unbound");
+        assert_eq!(json["acp"]["innerModel"], "deepseek-v4");
+        assert_eq!(json["acp"]["guestWorkdir"], "/home/dev/project");
+        let back: SessionRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back.acp, record.acp);
+        assert_eq!(
+            SessionStatus::parse("unbound"),
+            Some(SessionStatus::Unbound)
+        );
+        assert!(!SessionStatus::Unbound.is_live() && !SessionStatus::Unbound.is_resumable());
+        assert!(filter_sessions_for_include(vec![record.clone()], "").is_empty());
+        assert_eq!(filter_sessions_for_include(vec![record], "all").len(), 1);
     }
 
     #[test]

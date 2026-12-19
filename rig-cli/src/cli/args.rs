@@ -137,8 +137,9 @@ pub enum Command {
     },
     /// Serve an ACP agent over stdio for an editor (T3 Code, Zed, ...).
     Acp {
-        /// Agent image the session runs. Required unless the editor supplies
-        /// `_meta.rig.agent` itself.
+        /// Agent image every session runs. Without it, the editor's model
+        /// picker offers the runner's agents (`[acp] agents` in the runner's
+        /// config, else every agent built or pulled there).
         #[arg(long)]
         agent: Option<String>,
         /// Serve one existing session instead of creating them.

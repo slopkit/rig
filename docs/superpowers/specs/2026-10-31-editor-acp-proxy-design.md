@@ -58,7 +58,8 @@ session, and the returned id is the rig session id, which is what makes
 
 ## The proxy
 
-`rig acp` lives in `rig-cli/src/acp/`. Flags: `--agent <name>`, `--runtime
+`rig acp` lives in `rig-cli/src/acp/`. Flags: `--agent <name>` (optional since
+[agents as ACP models](./2026-12-19-acp-agents-as-models-design.md)), `--runtime
 <url|book-name>`, `--session <name>` (pinned mode), `--editor <zed|t3|none>`.
 
 ### Relay rules
@@ -93,7 +94,9 @@ with `cwd` intact. The runtime honors both:
   unique per absolute path.
 - `_meta.rig.agent` is required. The current `deepwriter` fallback
   (`acp_transport.rs:341-343`) is removed, and a missing agent returns an error
-  listing the catalog.
+  listing the catalog. *Superseded by [agents as ACP models](./2026-12-19-acp-agents-as-models-design.md):
+  without an agent, `session/new` creates an unbound session whose `model`
+  option offers the runner's agents; the first prompt still needs one.*
 - `_meta.rig.backend` defaults to the runtime's configured default backend.
 
 `session/new` answers as soon as the `creating` record exists, so an image pull or

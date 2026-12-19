@@ -64,7 +64,18 @@ pub struct SessionRegistry {
     /// `RIG_TRANSCRIPT_RETENTION_MS`: how long a deleted session's transcript
     /// stays readable. Zero, the default, deletes it with the session.
     transcript_retention_ms: AtomicU64,
+    /// `RIG_UNBOUND_SESSION_TTL_MS`: how long an ACP session may stay without
+    /// an agent before the reaper deletes it.
+    unbound_ttl_ms: AtomicU64,
+    /// Harness models per agent, for the ACP `model` option.
+    models: crate::acp_catalog::ModelCache,
 }
+
+/// Default for `RIG_UNBOUND_SESSION_TTL_MS`: ten minutes.
+pub const DEFAULT_UNBOUND_TTL_MS: u64 = 600_000;
+
+/// How long the runtime waits for a harness to switch its model.
+const HARNESS_MODEL_TIMEOUT_MS: u64 = 30_000;
 
 impl SessionRegistry {
     pub fn new(
@@ -104,6 +115,8 @@ impl SessionRegistry {
             runtime_locks: std::sync::Mutex::new(HashMap::new()),
             draining: AtomicBool::new(false),
             transcript_retention_ms: AtomicU64::new(0),
+            unbound_ttl_ms: AtomicU64::new(DEFAULT_UNBOUND_TTL_MS),
+            models: crate::acp_catalog::ModelCache::new(data_dir),
         }))
     }
 
@@ -137,6 +150,28 @@ impl SessionRegistry {
 
     pub fn transcript_retention(&self) -> Duration {
         Duration::from_millis(self.transcript_retention_ms.load(Ordering::Relaxed))
+    }
+
+    /// Delete an unbound ACP session `ttl` after it was created
+    /// (`RIG_UNBOUND_SESSION_TTL_MS`).
+    pub fn set_unbound_ttl(&self, ttl: Duration) {
+        let ms = u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX);
+        self.unbound_ttl_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn unbound_ttl(&self) -> Duration {
+        Duration::from_millis(self.unbound_ttl_ms.load(Ordering::Relaxed))
+    }
+
+    /// The models `agent`'s harness offers, as the last session of it
+    /// reported them. Empty until one has run.
+    pub fn agent_models(&self, agent: &str) -> Vec<crate::acp_work::HarnessModel> {
+        self.models.get(agent)
+    }
+
+    /// The runner's ACP catalog: `[acp] agents`, else the local agents.
+    pub fn acp_catalog(&self) -> Vec<crate::acp_catalog::CatalogAgent> {
+        crate::acp_catalog::catalog(&self.data_dir)
     }
 
     /// Remove a session's row: outright when no transcript is kept, else as a
@@ -245,6 +280,210 @@ impl SessionRegistry {
         Ok(record)
     }
 
+    /// Persist an ACP session that has no agent yet: a row and nothing else.
+    ///
+    /// It keeps what the eventual create needs (backend, workdir, the client's
+    /// path) and starts nothing, so an editor probe costs one row until the
+    /// reaper takes it.
+    pub fn begin_unbound(
+        &self,
+        id: &str,
+        backend: &str,
+        workdir: Option<crate::schemas::WorkdirSpec>,
+        guest_workdir: Option<String>,
+    ) -> Result<SessionRecord, RigError> {
+        if !self.backends.contains_key(backend) {
+            return Err(RigError::new(format!("unknown backend '{backend}'")));
+        }
+        let mut record = SessionRecord::new(
+            id.to_string(),
+            None,
+            String::new(),
+            backend.to_string(),
+            now_rfc3339_millis(),
+        );
+        record.status = SessionStatus::Unbound;
+        record.workdir = workdir;
+        record.acp = Some(crate::session::AcpBinding {
+            selectable: true,
+            inner_model: None,
+            guest_workdir,
+        });
+        self.db.upsert(&record)?;
+        Ok(record)
+    }
+
+    /// Whether a session has run (or is running) a turn: the point after
+    /// which its agent is fixed.
+    ///
+    /// The first update of a turn is the user's prompt, written to the
+    /// transcript as the turn starts, so a stored update is the mark.
+    pub fn has_run_a_turn(&self, id: &str) -> bool {
+        self.bridge.active_turn(id).is_some() || self.db.has_session_updates(id).unwrap_or(true)
+    }
+
+    /// Give an ACP session its agent, and start it.
+    ///
+    /// An unbound session is created from what [`Self::begin_unbound`] kept. A
+    /// bound one that has not run a turn is rebound: its processes stop, the
+    /// home the old agent materialized goes, and the same session id is
+    /// created again with the new agent. Callers check the lock
+    /// ([`Self::has_run_a_turn`]); this does not refuse.
+    ///
+    /// Returns the `creating` record at once; the create runs in the
+    /// background, holding the session's create lock, so a second bind waits
+    /// for this one to settle instead of racing it.
+    pub async fn bind_agent(
+        self: &Arc<Self>,
+        id: &str,
+        agent: &str,
+        inner_model: Option<String>,
+    ) -> Result<SessionRecord, RigError> {
+        let guard = self.lock_for(id).lock_owned().await;
+        let mut record = self
+            .db
+            .get(id)?
+            .ok_or_else(|| RigError::new(format!("session '{id}' not found")))?;
+        let mut acp = record.acp.clone().unwrap_or_default();
+        let guest_workdir = record
+            .fs
+            .as_ref()
+            .map(|fs| fs.guest_workdir().to_string())
+            .or_else(|| acp.guest_workdir.clone());
+        if record.status != SessionStatus::Unbound {
+            if let Some(backend) = self.backends.get(record.backend.as_str()) {
+                let runtime = self.runtime_lock(id);
+                let _runtime = runtime.lock().await;
+                if let Err(err) = backend.stop(&mut record).await {
+                    runtime_log(format!(
+                        "session {id} stop before rebinding failed: {}",
+                        err.message
+                    ));
+                }
+            }
+            crate::analytics::complete_session(&record);
+            // The home, the per-session store and a cloned workdir belong to
+            // the old agent. A host or persistent workdir lives elsewhere and
+            // is kept.
+            rig_core::registry::local_images::remove_store_path(
+                &self.data_dir.join("sessions").join(id),
+            );
+            crate::session_logs::session_log_store().clear(id);
+            self.bridge.clear(id);
+        }
+        let mut taken = self.take_names()?;
+        if let Some(own) = &record.name {
+            taken.remove(own);
+        }
+        let name = allocate_session_name(agent, &taken).map_err(RigError::new)?;
+        acp.inner_model = inner_model;
+        acp.guest_workdir = guest_workdir.clone();
+        record.agent = agent.to_string();
+        record.name = Some(name.clone());
+        record.status = SessionStatus::Creating;
+        record.error = None;
+        record.fs = None;
+        record.sandbox = None;
+        record.lifecycle = None;
+        record.image_digest = None;
+        record.pending_turn = None;
+        record.acp = Some(acp);
+        if !self.db.upsert(&record)? {
+            return Err(RigError::new(format!("session '{id}' not found")));
+        }
+        crate::analytics::begin_session(&record);
+        let spec = SessionSpec {
+            id: id.to_string(),
+            name: Some(name),
+            agent: agent.to_string(),
+            backend: record.backend.clone(),
+            work: None,
+            workdir: record.workdir.clone(),
+            guest_workdir,
+            env: record.env.clone(),
+            workspace: record.workspace.clone(),
+            pull: None,
+            home_seed: None,
+        };
+        let this = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            this.run_create_locked(spec).await;
+        });
+        Ok(record)
+    }
+
+    /// Record the harness model picked for a bound session, and tell its
+    /// harness when one is connected. A session still being created gets it
+    /// when its harness starts ([`Self::after_start`]).
+    ///
+    /// `None` (the bare agent) puts the harness back on the model it started
+    /// with.
+    pub async fn set_inner_model(
+        &self,
+        id: &str,
+        model: Option<String>,
+    ) -> Result<SessionRecord, RigError> {
+        let record = self
+            .db
+            .get(id)?
+            .ok_or_else(|| RigError::new(format!("session '{id}' not found")))?;
+        let previous = record.acp.as_ref().and_then(|acp| acp.inner_model.clone());
+        if previous == model {
+            return Ok(record);
+        }
+        // Ask the harness first: a model it refuses is not recorded.
+        if let Some(client) = crate::session_services::get_acp_work(id) {
+            let target = model
+                .clone()
+                .or_else(|| client.models().and_then(|models| models.initial));
+            if let Some(target) = target {
+                client.set_model(&target, HARNESS_MODEL_TIMEOUT_MS).await?;
+            }
+        }
+        // Re-read: a turn may have written the record while the harness
+        // answered.
+        let mut record = self
+            .db
+            .get(id)?
+            .ok_or_else(|| RigError::new(format!("session '{id}' not found")))?;
+        record.acp.get_or_insert_with(Default::default).inner_model = model;
+        self.db.upsert(&record)?;
+        Ok(record)
+    }
+
+    /// What follows a harness (re)start: remember the models it offers for the
+    /// catalog, and put it on the session's picked model.
+    async fn after_start(&self, record: &SessionRecord) {
+        let Some(client) = crate::session_services::get_acp_work(&record.id) else {
+            return;
+        };
+        if let Some(models) = client.models() {
+            if !record.agent.is_empty() {
+                self.models.record(
+                    &record.agent,
+                    record.image_digest.as_deref(),
+                    &models.models,
+                );
+            }
+        }
+        let inner = self
+            .db
+            .get(&record.id)
+            .ok()
+            .flatten()
+            .and_then(|fresh| fresh.acp)
+            .and_then(|acp| acp.inner_model);
+        if let Some(model) = inner {
+            if let Err(err) = client.set_model(&model, HARNESS_MODEL_TIMEOUT_MS).await {
+                runtime_log(format!(
+                    "session {} cannot switch its harness to {model}: {}",
+                    record.id, err.message
+                ));
+            }
+        }
+    }
+
     fn lock_for(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
         self.create_locks
             .lock()
@@ -325,9 +564,14 @@ impl SessionRegistry {
     /// Create and start the session, then persist and enqueue initial work.
     /// Returns the settled (or failed) record.
     pub async fn run_create(&self, spec: SessionSpec) -> SessionRecord {
-        let label = spec.name.clone().unwrap_or_else(|| spec.id.clone());
         let lock = self.lock_for(&spec.id);
         let _guard = lock.lock().await;
+        self.run_create_locked(spec).await
+    }
+
+    /// [`Self::run_create`] for a caller that holds the session's create lock.
+    async fn run_create_locked(&self, spec: SessionSpec) -> SessionRecord {
+        let label = spec.name.clone().unwrap_or_else(|| spec.id.clone());
         let Some(backend) = self.backends.get(spec.backend.as_str()) else {
             return self.fail_create(&spec.id, format!("unknown backend '{}'", spec.backend));
         };
@@ -338,6 +582,12 @@ impl SessionRegistry {
                     record.lifecycle = Some(lc);
                 }
                 record.last_active_at = Some(now_rfc3339_millis());
+                // The backend builds the record from the spec; the ACP model
+                // selection lives only on the stored row, and may have changed
+                // while the create ran.
+                if let Ok(Some(stored)) = self.db.get(&record.id) {
+                    record.acp = stored.acp;
+                }
                 // Write under the runtime lock, which a tombstoning DELETE
                 // holds from its stop to its tombstone: the write lands either
                 // before (and that stop sees what the create started) or
@@ -366,6 +616,7 @@ impl SessionRegistry {
                     record.status.as_str()
                 ));
                 crate::analytics::settle_session(&record);
+                self.after_start(&record).await;
                 if let Some(work) = record.work.clone().filter(|w| w.prompt.is_some()) {
                     if let Err(err) = self.enqueue_turn(record.clone(), work).await {
                         runtime_log(format!(
@@ -615,6 +866,11 @@ impl SessionRegistry {
         if self.db.is_tombstone(&record.id)? {
             return Err(RigError::new(format!("session '{id_or_name}' not found")));
         }
+        if record.status == SessionStatus::Unbound {
+            return Err(RigError::new(format!(
+                "session '{id_or_name}' has no agent yet; pick one first"
+            )));
+        }
         let backend = self.backends.get(record.backend.as_str());
         if let Some(backend) = backend {
             if let Err(err) = backend.resume(&mut record).await {
@@ -642,6 +898,7 @@ impl SessionRegistry {
             return Err(RigError::new(format!("session '{id_or_name}' not found")));
         }
         crate::analytics::resume_session(&record);
+        self.after_start(&record).await;
         Ok(record)
     }
 
@@ -649,6 +906,10 @@ impl SessionRegistry {
         let mut record = self
             .resolve(id_or_name)?
             .ok_or_else(|| RigError::new(format!("session '{id_or_name}' not found")))?;
+        // Nothing runs in an unbound session; the reaper deletes it.
+        if record.status == SessionStatus::Unbound {
+            return Ok(record);
+        }
         if let Some(backend) = self.backends.get(record.backend.as_str()) {
             backend.stop(&mut record).await?;
         } else {
@@ -675,6 +936,9 @@ impl SessionRegistry {
         } else {
             Some(runtime.lock().await)
         };
+        if record.status == SessionStatus::Unbound {
+            return self.forget(&record.id);
+        }
         if let Some(backend) = self.backends.get(record.backend.as_str()) {
             let _ = backend.stop(&mut record).await;
         }
@@ -682,6 +946,17 @@ impl SessionRegistry {
         crate::session_logs::session_log_store().clear(&record.id);
         crate::acp::acp_bridge().clear(&record.id);
         self.forget(&record.id)
+    }
+
+    /// Delete a session that is still unbound. Under its create lock, so a
+    /// bind that is running wins and the session stays.
+    async fn delete_unbound(&self, id: &str) -> Result<bool, RigError> {
+        let lock = self.lock_for(id);
+        let _guard = lock.lock().await;
+        match self.db.get(id)? {
+            Some(record) if record.status == SessionStatus::Unbound => self.db.delete(id),
+            _ => Ok(false),
+        }
     }
 
     /// Stop a due idle session's processes and park it as `archived`.
@@ -741,8 +1016,18 @@ impl SessionRegistry {
             self.lifecycle_defaults.idle_timeout_ms,
             self.lifecycle_defaults.recycle_after_ms,
         );
+        let unbound = crate::lifecycle::due_unbound(
+            &records,
+            now,
+            u64::try_from(self.unbound_ttl().as_millis()).unwrap_or(u64::MAX),
+        );
         let now = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let mut report = crate::lifecycle::LifecycleReport::default();
+        for id in unbound {
+            if self.delete_unbound(&id).await? {
+                report.unbound += 1;
+            }
+        }
         for action in actions {
             // A single session that cannot transition (e.g. a backend with no
             // `park`) must not abort the whole pass; log it and keep aging the
@@ -1069,6 +1354,14 @@ impl SessionRegistry {
             return;
         }
         let Some(fs) = record.fs.clone() else {
+            // A create the restart cut short before it had files (an ACP
+            // session answers `session/new` and binds before its create
+            // runs): run it again rather than leave it `creating` forever.
+            if record.status == SessionStatus::Creating && !record.agent.is_empty() {
+                if let Some(spec) = spec_from_record(&record) {
+                    self.run_create(spec).await;
+                }
+            }
             return;
         };
         if !Path::new(&fs.home_dir).exists() {
@@ -1120,6 +1413,7 @@ impl SessionRegistry {
                 self.stop_deleted(backend.as_ref(), &mut running, "its recovery")
                     .await;
             } else {
+                self.after_start(&running).await;
                 // A redeploy that killed the runtime mid-turn left the turn
                 // pending. Replay it idempotently once the service is back so
                 // the work service attaches instead of losing the turn.
@@ -1391,7 +1685,16 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         backend: record.backend.clone(),
         work: record.work.clone(),
         workdir: record.workdir.clone(),
-        guest_workdir: record.fs.as_ref().map(|fs| fs.guest_workdir().to_string()),
+        guest_workdir: record
+            .fs
+            .as_ref()
+            .map(|fs| fs.guest_workdir().to_string())
+            .or_else(|| {
+                record
+                    .acp
+                    .as_ref()
+                    .and_then(|acp| acp.guest_workdir.clone())
+            }),
         env: record.env.clone(),
         workspace: record.workspace.clone(),
         pull: Default::default(),
@@ -1879,6 +2182,129 @@ mod tests {
         fake.start.release.notify_one();
         create.await.unwrap();
         (dir, registry, fake, spec)
+    }
+
+    /// An unbound ACP session on the fake backend.
+    fn unbound(registry: &SessionRegistry) -> SessionRecord {
+        registry
+            .begin_unbound(
+                &uuid::Uuid::new_v4().to_string(),
+                "fake",
+                None,
+                Some("/home/dev/project".into()),
+            )
+            .expect("unbound")
+    }
+
+    #[tokio::test]
+    async fn an_unbound_session_owns_nothing_until_an_agent_is_picked() {
+        let (_dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let record = unbound(&registry);
+        assert_eq!(record.status, SessionStatus::Unbound);
+        assert!(record.agent.is_empty() && record.fs.is_none() && record.name.is_none());
+        assert!(!fake.started.load(Ordering::SeqCst), "nothing started");
+        assert!(
+            registry.resume(&record.id).await.is_err(),
+            "an unbound session has nothing to resume"
+        );
+        assert_eq!(
+            registry.stop(&record.id).await.unwrap().status,
+            SessionStatus::Unbound,
+            "closing it stops nothing"
+        );
+
+        fake.start.release.notify_one();
+        let bound = registry
+            .bind_agent(&record.id, "echo", Some("small".into()))
+            .await
+            .expect("bind");
+        assert_eq!(bound.status, SessionStatus::Creating);
+        assert_eq!(bound.agent, "echo");
+        assert_eq!(bound.name.as_deref(), Some("echo"));
+        let settled = registry.when_settled(&record.id, 5_000).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+        assert_eq!(settled.agent, "echo");
+        let acp = settled.acp.expect("acp state survives the create");
+        assert!(acp.selectable);
+        assert_eq!(acp.inner_model.as_deref(), Some("small"));
+        assert_eq!(acp.guest_workdir.as_deref(), Some("/home/dev/project"));
+    }
+
+    #[tokio::test]
+    async fn a_rebind_before_the_first_turn_replaces_the_agent() {
+        let (_dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let record = unbound(&registry);
+        fake.start.release.notify_one();
+        registry
+            .bind_agent(&record.id, "echo", None)
+            .await
+            .expect("bind");
+        assert_eq!(
+            registry.when_settled(&record.id, 5_000).await.status,
+            SessionStatus::Idle
+        );
+        assert!(!registry.has_run_a_turn(&record.id));
+
+        fake.start.release.notify_one();
+        registry
+            .bind_agent(&record.id, "deepwriter", Some("large".into()))
+            .await
+            .expect("rebind");
+        let settled = registry.when_settled(&record.id, 5_000).await;
+        assert_eq!(settled.agent, "deepwriter");
+        assert_eq!(settled.name.as_deref(), Some("deepwriter"));
+        assert_eq!(
+            settled.acp.and_then(|acp| acp.inner_model).as_deref(),
+            Some("large")
+        );
+        assert_eq!(fake.stops_after_start(), 1, "the old agent was stopped");
+
+        registry
+            .db
+            .append_session_update(&record.id, &now_rfc3339_millis(), &message())
+            .unwrap();
+        assert!(
+            registry.has_run_a_turn(&record.id),
+            "a turn fixes the agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_reaper_deletes_unbound_sessions_after_their_ttl() {
+        let (_dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        registry.set_unbound_ttl(Duration::from_secs(600));
+        let probe = unbound(&registry);
+        let picked = unbound(&registry);
+        fake.start.release.notify_one();
+        registry
+            .bind_agent(&picked.id, "echo", None)
+            .await
+            .expect("bind");
+        registry.when_settled(&picked.id, 5_000).await;
+
+        let soon = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let report = registry.run_lifecycle_pass(soon).await.unwrap();
+        assert_eq!(report.unbound, 0, "not yet");
+        let later = chrono::Utc::now() + chrono::Duration::minutes(11);
+        let report = registry.run_lifecycle_pass(later).await.unwrap();
+        assert_eq!(report.unbound, 1);
+        assert!(registry.get(&probe.id).unwrap().is_none());
+        assert!(
+            registry.get(&picked.id).unwrap().is_some(),
+            "a session that picked an agent stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unbound_session_is_deleted_without_its_backend() {
+        let (_dir, registry, fake) =
+            fake_registry(Duration::from_secs(3600), "fake", Fake::default());
+        let record = unbound(&registry);
+        // Count any stop from here on.
+        fake.started.store(true, Ordering::SeqCst);
+        assert!(registry.delete(&record.id).await.unwrap());
+        assert!(registry.get(&record.id).unwrap().is_none());
+        assert_eq!(fake.stops_after_start(), 0, "nothing ran, nothing stops");
     }
 
     #[tokio::test]

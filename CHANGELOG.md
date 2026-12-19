@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Added the runner's agents as ACP models: `rig acp` without `--agent` lets an editor pick the agent in its model picker. The list is `[acp] agents` in the runner's config, else every agent built or pulled there, plus `<agent> · <model>` for each model an agent's harness reports once a session of it has run. `session/new` without an agent creates an unbound session that owns nothing until a model is picked (`session/set_config_option` or `session/set_model`), and the reaper deletes it after `RIG_UNBOUND_SESSION_TTL_MS` (default 10 minutes). The agent can change until the thread's first turn; after that only its harness model can. `_rig/agents` lists the catalog. T3 Code's wizard rows from `rig acp --link` no longer carry `--agent`.
 - Session services get `RIG_SESSION_ID`, `RIG_SESSION_NAME` and `RIG_SESSION_AGENT`, as terminals do.
 - Added `rig run <agent> [prompt…]`: one command that reuses the session named after the agent, resumes it when it is stopped, or creates it with the current directory bound at the same path, then streams one turn (reply on stdout, tool calls and progress on stderr) or opens a chat in a terminal. `-d` starts it without a turn, `--new` starts another, `--json` prints NDJSON, and the exit code is `0`, `1`, `2` or `130` (cancelled).
 - Added `rig logs <session> [-f] [--process]` and `rig session prompt <session> <text>`, rendered the same way as `rig run`.

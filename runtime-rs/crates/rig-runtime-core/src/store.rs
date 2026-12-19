@@ -440,6 +440,17 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Whether a session's transcript has anything in it, without reading it.
+    pub fn has_session_updates(&self, session_id: &str) -> Result<bool, RigError> {
+        self.lock()
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM session_updates WHERE session_id = ?1)",
+                params![session_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|e| RigError::new(format!("cannot read session updates: {e}")))
+    }
+
     /// One session's stored transcript: `(at, update)` in append order.
     ///
     /// Read on demand — a session's transcript is only worth holding when
