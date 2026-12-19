@@ -2,17 +2,17 @@
 # Codex ACP service. Materialized at harness/codex/acp.sh. codex-acp speaks ACP
 # on stdio; the runtime keeps stdin open for the session's lifetime.
 #
-# codex-acp reads credentials only from $CODEX_HOME/auth.json (it does not
-# read OPENAI_API_KEY from env unless an ACP client calls `authenticate`, and
-# the runtime does not). So before exec this writes the file from the
-# environment: CODEX_AUTH verbatim (a ChatGPT login), else an API-key file
-# from OPENAI_API_KEY.
+# codex-acp runs `codex app-server`, which reads credentials only from
+# $CODEX_HOME/auth.json. OPENAI_API_KEY in env is used only when an ACP client
+# calls `authenticate`, and the runtime does not. So before exec this writes
+# the file from the environment: CODEX_AUTH verbatim (a ChatGPT login), else
+# an API-key file from OPENAI_API_KEY.
 #
-# Codex refreshes ChatGPT tokens by rewriting auth.json in place, and the old
-# refresh token stops working. The file therefore stays a plain writable 0600
-# file, and it is rewritten only when it is missing or when the env value is
-# not the one last written (recorded as a hash next to it). A restart with the
-# same CODEX_AUTH keeps the refreshed tokens.
+# Codex replaces auth.json when it refreshes ChatGPT tokens, and the old
+# refresh token stops working. The file therefore stays a plain 0600 file in
+# a writable ~/.codex, and it is rewritten only when it is missing or when the
+# env value is not the one last written (recorded as a hash next to it). A
+# restart with the same CODEX_AUTH keeps the refreshed tokens.
 set -euo pipefail
 umask 077
 codex_home="${CODEX_HOME:-$HOME/.codex}"
