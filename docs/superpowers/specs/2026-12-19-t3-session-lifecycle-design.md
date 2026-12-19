@@ -50,6 +50,15 @@ session and asserts the bound directory is intact.
 The transcript of the old session stays readable through
 `/v1/transcripts/{id}`.
 
+Implemented by reusing the id: `SessionRegistry::renew_recycled` writes a
+fresh `creating` record under the old id (same agent, backend, workdir, guest
+workdir, name, create-time env; no initial work) and the load starts the
+create in the background. No alias table is needed, a session-scoped token for
+the id keeps working, and the transcript stays one log under that id. Only
+`sessions/<id>/state/` survives from the old start; nothing is restored from
+it. The inner model is not carried over yet: no record field holds it before
+M1.
+
 ### `rig shell .`
 
 `rig shell .` (or `rig shell <path>`) finds the live or resumable session whose
