@@ -9,7 +9,7 @@
 | Hunt configuration | `e2e/hunt.toml` |
 | Local run: start a runtime, run, stop it | `scripts/test-e2e.sh` |
 
-Screens the Scenario reaches: `sessions` (states `token needed`, `signed in`), `settings`, and `session` (states `ready`, `replied`). Each is a screenshot Snapshot.
+Screens the Scenarios reach: `sessions` (states `token needed`, `signed in`), `settings` (state `token invalid`), and `session` (states `ready`, `replied`). Each is a screenshot Snapshot.
 
 ## Run it
 
