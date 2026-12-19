@@ -129,6 +129,30 @@ impl crate::sessions::SessionRegistry {
         Ok(true)
     }
 
+    /// Give a session that no token owns yet the bag of the token that just
+    /// created it (an ACP `session/new` without an agent: the row exists before
+    /// the create does). A session another token owns is left alone. Returns
+    /// the updated record.
+    pub fn adopt_bag(
+        &self,
+        id: &str,
+        bag: &crate::session::SessionBag,
+    ) -> Result<Option<SessionRecord>, RigError> {
+        let Some(mut record) = self.store().get(id)? else {
+            return Ok(None);
+        };
+        if record
+            .token_jti
+            .as_deref()
+            .is_some_and(|jti| jti != bag.jti)
+        {
+            return Ok(Some(record));
+        }
+        record.set_bag(Some(bag));
+        self.store().upsert(&record)?;
+        Ok(Some(record))
+    }
+
     /// Ids of the sessions token `jti` created.
     pub fn sessions_of_token(&self, jti: &str) -> Result<Vec<String>, RigError> {
         Ok(self

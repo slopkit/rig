@@ -17,6 +17,14 @@
 //! but it may not create a session or reach another one. The token travels in
 //! the `Sec-WebSocket-Protocol` handshake (preferred), the URL query (fallback),
 //! or the first ACP message (`initialize._meta.sessionToken`).
+//!
+//! A token that is not bound to a session (a JWT from `rig runner add` or
+//! `rig token mint`, or an editor connect token) and holds `acp` may also
+//! arrive as the `Authorization` header. It reaches the sessions it may (a JWT:
+//! the ones it created), creates sessions when it holds `session:create`, and
+//! offers and binds only the agents its `agents` claim admits. A JWT's secret
+//! bag goes into every session it creates, and is resealed whenever the token
+//! loads, prompts or binds one of them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -52,7 +60,7 @@ use rig_runtime_core::session::{SessionRecord, SessionSpec, SessionStatus};
 use rig_runtime_core::session_context::{read_session_context, redact_secrets};
 use rig_runtime_core::session_git;
 use rig_runtime_core::sessions::SessionRegistry;
-use rig_runtime_core::tokens::{scope, TokenStore};
+use rig_runtime_core::tokens::{scope, Token, TokenStore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch};
@@ -120,6 +128,9 @@ pub enum AcpScope {
     FirstMessage,
     /// Session token auth: exactly this session.
     Session(String),
+    /// A token bound to no session that is not the administrative one: the
+    /// sessions it may reach, the agents it admits, and its bag.
+    Caller(Box<Token>),
 }
 
 impl AcpScope {
@@ -244,18 +255,36 @@ fn ws_scope(tokens: &TokenStore, headers: &HeaderMap, query: &str) -> Option<Acp
             }
         }
     }
+    // A non-administrative bearer (`rig acp` sends the runner's token as the
+    // header) or cookie. One that cannot reach ACP leaves the query to decide.
+    if let Some(scope) = crate::presented_credential(headers)
+        .as_deref()
+        .and_then(|token| session_scope(tokens, token))
+    {
+        return Some(scope);
+    }
     // The `?access_token=`/`?token=` scan is `query_credential`'s job; this
     // surface only decides what an offered token has to carry.
     crate::query_credential(query).and_then(|token| session_scope(tokens, token))
 }
 
 fn session_scope(tokens: &TokenStore, token: &str) -> Option<AcpScope> {
-    let token = tokens.validate(token)?;
-    if token.allows(scope::ACP) {
-        Some(AcpScope::Session(token.session_id?))
-    } else {
-        None
+    token_scope(tokens.validate(token)?)
+}
+
+/// What a valid token reaches over ACP: nothing without `acp`, its one session
+/// when it is bound to one, and otherwise what [`AcpScope::Caller`] allows.
+fn token_scope(token: Token) -> Option<AcpScope> {
+    if !token.allows(scope::ACP) {
+        return None;
     }
+    if token.is_administrative() {
+        return Some(AcpScope::Global);
+    }
+    Some(match token.session_id.clone() {
+        Some(session) => AcpScope::Session(session),
+        None => AcpScope::Caller(Box::new(token)),
+    })
 }
 
 fn wants_upgrade(headers: &HeaderMap) -> bool {
@@ -274,7 +303,7 @@ fn wants_upgrade(headers: &HeaderMap) -> bool {
 /// scope has not been authorized yet.
 fn allowed_session(shared: &SharedScope) -> Result<Option<String>, agent_client_protocol::Error> {
     match &*shared.lock().expect("acp scope") {
-        AcpScope::Global => Ok(None),
+        AcpScope::Global | AcpScope::Caller(_) => Ok(None),
         AcpScope::Session(session) => Ok(Some(session.clone())),
         AcpScope::FirstMessage => Err(invalid_params(
             "authorize with a session token in initialize._meta before any session call",
@@ -366,7 +395,92 @@ fn authorized_session(
     let allowed = allowed_session(shared)?;
     let resolved = resolve_session(registry, requested)?;
     check_scope(allowed.as_deref(), requested, resolved.as_ref())?;
-    resolved.ok_or_else(|| invalid_params(format!("unknown session {requested}")))
+    let unknown = || invalid_params(format!("unknown session {requested}"));
+    let record = resolved.ok_or_else(unknown)?;
+    // A JWT reaches the sessions it created, and another one answers exactly
+    // like a session that does not exist, so a token cannot probe names.
+    if !caller_of(shared).is_none_or(|token| reaches(&token, &record)) {
+        return Err(unknown());
+    }
+    Ok(record)
+}
+
+/// The caller's token on a [`AcpScope::Caller`] connection.
+fn caller_of(shared: &SharedScope) -> Option<Token> {
+    match &*shared.lock().expect("acp scope") {
+        AcpScope::Caller(token) => Some((**token).clone()),
+        _ => None,
+    }
+}
+
+/// Whether a caller may reach `record`: a JWT the sessions it created, any
+/// other unbound token every session (as it does over HTTP).
+fn reaches(token: &Token, record: &SessionRecord) -> bool {
+    match &token.jti {
+        Some(jti) => record.token_jti.as_deref() == Some(jti.as_str()),
+        None => true,
+    }
+}
+
+/// The runner's agent catalog as `caller` may see it.
+fn catalog_for(registry: &SessionRegistry, caller: Option<&Token>) -> Vec<CatalogAgent> {
+    registry
+        .acp_catalog()
+        .into_iter()
+        .filter(|agent| caller.is_none_or(|token| token.admits_agent(&agent.value)))
+        .collect()
+}
+
+/// The bag a session `caller` creates receives.
+fn caller_bag(
+    tokens: &TokenStore,
+    caller: Option<&Token>,
+) -> Result<Option<rig_runtime_core::session::SessionBag>, agent_client_protocol::Error> {
+    match caller {
+        Some(token) => tokens
+            .session_bag(token)
+            .map_err(|err| internal_error(err.message)),
+        None => Ok(None),
+    }
+}
+
+/// Reseal the bag a session holds from the token that created it, when that
+/// token is the caller: a rotated or removed value reaches the session at its
+/// next start. Failures are logged by session, never with values.
+fn reseal(
+    registry: &SessionRegistry,
+    tokens: &TokenStore,
+    caller: Option<&Token>,
+    record: &SessionRecord,
+) {
+    let Some(token) = caller else {
+        return;
+    };
+    let Some(jti) = token.jti.as_deref() else {
+        return;
+    };
+    if record.token_jti.as_deref() != Some(jti) {
+        return;
+    }
+    let values = match tokens.session_bag(token) {
+        Ok(Some(bag)) => bag.values,
+        Ok(None) => return,
+        Err(err) => {
+            tracing::warn!(
+                "session {}: cannot open its token bag: {}",
+                record.id,
+                err.message
+            );
+            return;
+        }
+    };
+    if let Err(err) = registry.refresh_bag(&record.id, jti, &values) {
+        tracing::warn!(
+            "session {}: cannot reseal its token bag: {}",
+            record.id,
+            err.message
+        );
+    }
 }
 
 fn build_agent(
@@ -389,6 +503,12 @@ fn build_agent(
     let model_scope = scope.clone();
     let agents_registry = registry.clone();
     let agents_scope = scope.clone();
+    let new_tokens = tokens.clone();
+    let load_tokens = tokens.clone();
+    let prompt_tokens = tokens.clone();
+    let config_tokens = tokens.clone();
+    let model_tokens = tokens.clone();
+    let list_scope = scope.clone();
     // Sessions this connection follows live after `session/load`. The relay is
     // the only sender for those sessions on this connection, so a prompt the
     // same client sends does not duplicate every update.
@@ -422,25 +542,13 @@ fn build_agent(
                     let Some(token) = token else {
                         return Err(invalid_params("initialize must carry _meta.sessionToken"));
                     };
-                    match initialize_tokens.validate(token) {
-                        Some(session) if session.allows(scope::ACP) => match session.session_id {
-                            Some(session_id) => {
-                                *initialize_scope.lock().expect("acp scope") =
-                                    AcpScope::Session(session_id);
-                            }
-                            None => {
-                                return Err(invalid_params(
-                                    "ticket must be redeeming into a session token",
-                                ));
-                            }
-                        },
-                        Some(_) => {
-                            return Err(invalid_params("session token is missing the acp scope"));
-                        }
-                        None => {
-                            return Err(invalid_params("invalid or expired session token"));
-                        }
-                    }
+                    let Some(token) = initialize_tokens.validate(token) else {
+                        return Err(invalid_params("invalid or expired session token"));
+                    };
+                    let Some(scope) = token_scope(token) else {
+                        return Err(invalid_params("session token is missing the acp scope"));
+                    };
+                    *initialize_scope.lock().expect("acp scope") = scope;
                 }
                 let mut capabilities = AgentCapabilities::new().load_session(true);
                 capabilities.session_capabilities = SessionCapabilities::new()
@@ -465,24 +573,52 @@ fn build_agent(
                     }
                     Err(err) => return Err(err),
                 }
+                let caller = caller_of(&new_scope);
+                if caller
+                    .as_ref()
+                    .is_some_and(|token| !token.allows(scope::SESSION_CREATE))
+                {
+                    return Err(invalid_params(
+                        "this token cannot create sessions (it lacks session:create)",
+                    ));
+                }
                 let registry = new_registry.clone();
                 let rig = rig_meta(&req.meta)?;
                 let (workdir, cwd) = session_target(&req, &rig)?;
                 let backend = rig.backend.clone().unwrap_or_else(|| "nix".to_string());
                 let id = uuid::Uuid::new_v4().to_string();
+                if let (Some(token), Some(agent)) = (caller.as_ref(), rig.agent.as_deref()) {
+                    if !token.admits_agent(agent) {
+                        return Err(invalid_params(format!(
+                            "this token cannot create {agent} sessions"
+                        )));
+                    }
+                }
+                let bag = caller_bag(&new_tokens, caller.as_ref())?;
                 let Some(agent) = rig.agent.clone() else {
                     // No agent: the client picks one from the `model` option.
-                    // Nothing starts until it does.
-                    let record = registry
+                    // Nothing starts until it does. The caller's bag waits on
+                    // the row for the bind.
+                    let mut record = registry
                         .begin_unbound(&id, &backend, workdir, Some(cwd))
                         .map_err(|err| internal_error(err.message))?;
+                    if let Some(bag) = &bag {
+                        if let Some(adopted) = registry
+                            .adopt_bag(&id, bag)
+                            .map_err(|err| internal_error(err.message))?
+                        {
+                            record = adopted;
+                        }
+                    }
                     return responder.respond(session_answer(
                         json!({"sessionId": id}),
                         &registry,
                         &record,
+                        caller.as_ref(),
                     ));
                 };
                 let mut spec = new_session_spec(agent, backend, workdir, cwd, id);
+                spec.bag = bag;
                 // An editor's `session/new` must not wait for an image pull or
                 // a build. The record exists as `creating` right away; the first
                 // prompt waits for it to settle, and the paths arrive as a
@@ -495,10 +631,15 @@ fn build_agent(
                 tokio::spawn(async move {
                     registry_for_create.run_create(spec).await;
                 });
-                responder.respond(session_answer(json!({"sessionId": id}), &registry, &record))?;
+                responder.respond(session_answer(
+                    json!({"sessionId": id}),
+                    &registry,
+                    &record,
+                    caller.as_ref(),
+                ))?;
                 let watcher = cx.clone();
                 cx.spawn(async move {
-                    watch_session_fs(registry, watcher, id).await;
+                    watch_session_fs(registry, watcher, id, caller).await;
                     Ok::<(), agent_client_protocol::Error>(())
                 })?;
                 Ok(())
@@ -521,9 +662,22 @@ fn build_agent(
                 };
                 let registry = config_registry.clone();
                 let session = authorized_session(&config_scope, &registry, &req.session_id)?;
-                let record = apply_model(&registry, &cx, session, value).await?;
+                let caller = caller_of(&config_scope);
+                let record = apply_model(
+                    &registry,
+                    &config_tokens,
+                    &cx,
+                    session,
+                    value,
+                    caller.clone(),
+                )
+                .await?;
                 responder.respond(json!({
-                    "configOptions": config_options_json(&session_choices(&registry, &record)),
+                    "configOptions": config_options_json(&session_choices(
+                        &registry,
+                        &record,
+                        caller.as_ref(),
+                    )),
                 }))
             },
             on_receive_request!(),
@@ -532,7 +686,16 @@ fn build_agent(
             async move |req: SetModel, responder, cx| {
                 let registry = model_registry.clone();
                 let session = authorized_session(&model_scope, &registry, &req.session_id)?;
-                apply_model(&registry, &cx, session, &req.model_id).await?;
+                let caller = caller_of(&model_scope);
+                apply_model(
+                    &registry,
+                    &model_tokens,
+                    &cx,
+                    session,
+                    &req.model_id,
+                    caller,
+                )
+                .await?;
                 responder.respond(json!({}))
             },
             on_receive_request!(),
@@ -541,8 +704,8 @@ fn build_agent(
             async move |_req: ListAgents, responder, _cx| {
                 allowed_session(&agents_scope)?;
                 let registry = agents_registry.clone();
-                let agents: Vec<Value> = registry
-                    .acp_catalog()
+                let caller = caller_of(&agents_scope);
+                let agents: Vec<Value> = catalog_for(&registry, caller.as_ref())
                     .into_iter()
                     .map(|agent| {
                         let models = registry.agent_models(&agent.value);
@@ -578,6 +741,8 @@ fn build_agent(
                 let registry = load_registry.clone();
                 let requested = req.session_id.clone();
                 let mut session = authorized_session(&load_scope, &registry, &requested)?;
+                let caller = caller_of(&load_scope);
+                reseal(&registry, &load_tokens, caller.as_ref(), &session);
                 let id = session.id.clone();
                 // A recycled session lost its home, not its thread: start it
                 // over under the same id and say so once.
@@ -619,15 +784,16 @@ fn build_agent(
                 let answer =
                     serde_json::to_value(LoadSessionResponse::new().meta(rig_fs_meta(&session)))
                         .unwrap_or_else(|_| json!({}));
-                responder.respond(session_answer(answer, &registry, &session))?;
+                responder.respond(session_answer(answer, &registry, &session, caller.as_ref()))?;
                 if renewed {
                     // Like `session/new`: the fresh home's paths arrive once
                     // the create settles.
                     let watcher = cx.clone();
                     let watch_registry = registry.clone();
                     let watch_id = id.clone();
+                    let watch_caller = caller.clone();
                     cx.spawn(async move {
-                        watch_session_fs(watch_registry, watcher, watch_id).await;
+                        watch_session_fs(watch_registry, watcher, watch_id, watch_caller).await;
                         Ok::<(), agent_client_protocol::Error>(())
                     })?;
                 }
@@ -662,9 +828,13 @@ fn build_agent(
                     .cwd
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned());
-                let sessions = list_registry
+                let caller = caller_of(&list_scope);
+                let sessions: Vec<SessionRecord> = list_registry
                     .list()
-                    .map_err(|err| internal_error(err.message))?;
+                    .map_err(|err| internal_error(err.message))?
+                    .into_iter()
+                    .filter(|record| caller.as_ref().is_none_or(|token| reaches(token, record)))
+                    .collect();
                 responder.respond(ListSessionsResponse::new(list_infos(
                     sessions,
                     cwd.as_deref(),
@@ -678,13 +848,18 @@ fn build_agent(
                 let registry = prompt_registry.clone();
                 let requested = req.session_id.clone();
                 let session = authorized_session(&prompt_scope, &registry, &requested)?;
+                let caller = caller_of(&prompt_scope);
+                reseal(&registry, &prompt_tokens, caller.as_ref(), &session);
                 // ADR rule: a session never falls back to a default agent. The
                 // first prompt needs the one the client picked.
                 if session.status == SessionStatus::Unbound {
                     return Err(invalid_params(format!(
                         "session {} has no agent yet; pick one in the model picker ({})",
                         session.id,
-                        rig_runtime_core::acp_catalog::describe(&registry.acp_catalog())
+                        rig_runtime_core::acp_catalog::describe(&catalog_for(
+                            &registry,
+                            caller.as_ref()
+                        ))
                     )));
                 }
                 let prompt = prompt_text(&req);
@@ -810,7 +985,14 @@ fn model_choices(
 /// [`model_choices`] with the runner's catalog and what harnesses reported. The
 /// session's own harness, when it is connected, is the freshest source for its
 /// agent.
-fn session_choices(registry: &SessionRegistry, record: &SessionRecord) -> ModelChoices {
+///
+/// A caller limited to some agents is offered only those (the session's own
+/// agent is always shown, as the current value).
+fn session_choices(
+    registry: &SessionRegistry,
+    record: &SessionRecord,
+    caller: Option<&Token>,
+) -> ModelChoices {
     let live = rig_runtime_core::session_services::get_acp_work(&record.id)
         .and_then(|client| client.models());
     let models_of = |agent: &str| -> Vec<HarnessModel> {
@@ -821,7 +1003,7 @@ fn session_choices(registry: &SessionRegistry, record: &SessionRecord) -> ModelC
         }
         registry.agent_models(agent)
     };
-    model_choices(record, &registry.acp_catalog(), &models_of)
+    model_choices(record, &catalog_for(registry, caller), &models_of)
 }
 
 /// The ACP `configOptions` for a session: one `model` select.
@@ -854,8 +1036,13 @@ fn model_state_json(choices: &ModelChoices) -> Value {
 }
 
 /// A `session/new` or `session/load` answer with the session's model choices.
-fn session_answer(mut answer: Value, registry: &SessionRegistry, record: &SessionRecord) -> Value {
-    let choices = session_choices(registry, record);
+fn session_answer(
+    mut answer: Value,
+    registry: &SessionRegistry,
+    record: &SessionRecord,
+    caller: Option<&Token>,
+) -> Value {
+    let choices = session_choices(registry, record, caller);
     if let Some(object) = answer.as_object_mut() {
         object.insert("configOptions".to_string(), config_options_json(&choices));
         object.insert("models".to_string(), model_state_json(&choices));
@@ -932,16 +1119,29 @@ fn plan_model_change(
 ///
 /// A bind answers before the create runs, like `session/new` with an agent:
 /// the first prompt waits for it, and the paths follow as `_rig/session_fs`.
+///
+/// A caller's `agents` claim holds here as it does at `POST /v1/sessions`, and
+/// its bag is resealed onto the session before the create reads it.
 async fn apply_model(
     registry: &Arc<SessionRegistry>,
+    tokens: &TokenStore,
     cx: &ConnectionTo<Client>,
     session: SessionRecord,
     value: &str,
+    caller: Option<Token>,
 ) -> Result<SessionRecord, agent_client_protocol::Error> {
-    let choices = session_choices(registry, &session);
+    let choices = session_choices(registry, &session, caller.as_ref());
     let locked = session.status != SessionStatus::Unbound && registry.has_run_a_turn(&session.id);
     match plan_model_change(&session, locked, value, &choices)? {
         ModelChange::Bind { agent, inner } => {
+            if let Some(token) = &caller {
+                if !token.admits_agent(&agent) {
+                    return Err(invalid_params(format!(
+                        "this token cannot create {agent} sessions"
+                    )));
+                }
+            }
+            reseal(registry, tokens, caller.as_ref(), &session);
             let record = registry
                 .bind_agent(&session.id, &agent, inner)
                 .await
@@ -950,7 +1150,7 @@ async fn apply_model(
             let watch_registry = registry.clone();
             let id = record.id.clone();
             cx.spawn(async move {
-                watch_session_fs(watch_registry, watcher, id).await;
+                watch_session_fs(watch_registry, watcher, id, caller).await;
                 Ok::<(), agent_client_protocol::Error>(())
             })?;
             Ok(record)
@@ -1005,7 +1205,12 @@ const FS_WATCH_TICKS: u32 = 720;
 /// `session/new` answers before the create runs, so the paths cannot ride the
 /// answer. An editor proxy needs them for file sync; a create that failed has
 /// none, and its first prompt reports the reason.
-async fn watch_session_fs(registry: Arc<SessionRegistry>, cx: ConnectionTo<Client>, id: String) {
+async fn watch_session_fs(
+    registry: Arc<SessionRegistry>,
+    cx: ConnectionTo<Client>,
+    id: String,
+    caller: Option<Token>,
+) {
     for _ in 0..FS_WATCH_TICKS {
         let record = registry.when_settled(&id, FS_WATCH_INTERVAL_MS).await;
         if record.status == SessionStatus::Creating {
@@ -1020,7 +1225,7 @@ async fn watch_session_fs(registry: Arc<SessionRegistry>, cx: ConnectionTo<Clien
         }
         // The harness reported its models while the session started; offer
         // them as `<agent> · <model>` without waiting for another request.
-        let choices = session_choices(&registry, &record);
+        let choices = session_choices(&registry, &record, caller.as_ref());
         let update = json!({
             "sessionUpdate": "config_option_update",
             "configOptions": config_options_json(&choices),
@@ -2236,12 +2441,20 @@ mod tests {
 
     impl Wire {
         fn connect(registry: Arc<SessionRegistry>) -> Self {
-            let (transport, peer) = Channel::duplex();
             let tokens = Arc::new(TokenStore::new(
                 "global",
                 TokenStore::DEFAULT_SESSION_TTL_MS,
             ));
-            let agent = build_agent(registry, tokens, Arc::new(Mutex::new(AcpScope::Global)));
+            Self::connect_as(registry, tokens, AcpScope::Global)
+        }
+
+        fn connect_as(
+            registry: Arc<SessionRegistry>,
+            tokens: Arc<TokenStore>,
+            scope: AcpScope,
+        ) -> Self {
+            let (transport, peer) = Channel::duplex();
+            let agent = build_agent(registry, tokens, Arc::new(Mutex::new(scope)));
             tokio::spawn(async move {
                 let _ = agent.connect_to(transport).await;
             });
@@ -2404,7 +2617,185 @@ mod tests {
             refused["error"]["message"],
             json!("This thread runs echo. Start a new thread to use deepwriter.")
         );
+
+        // Same catalog, seen through a JWT limited to one agent.
+        a_jwt_editor_sees_and_binds_only_its_agents(dir.path(), registry.clone(), &bound.id).await;
         std::env::remove_var("RIG_USER_CONFIG");
+    }
+
+    /// A JWT from `rig token mint` (here limited to `echo`, with a bag)
+    /// arrives as the bearer on the WebSocket upgrade. It may create sessions,
+    /// sees only `echo` in the catalog and the `model` option, cannot bind
+    /// `deepwriter`, cannot reach a session it did not create, and the session
+    /// it creates carries its bag.
+    async fn a_jwt_editor_sees_and_binds_only_its_agents(
+        dir: &std::path::Path,
+        registry: Arc<SessionRegistry>,
+        someone_elses: &str,
+    ) {
+        let bags = rig_runtime_core::token_bags::TokenBags::load(
+            registry.identity().clone(),
+            &dir.join("runner"),
+        )
+        .expect("bags");
+        let tokens =
+            Arc::new(TokenStore::new("global", TokenStore::DEFAULT_SESSION_TTL_MS).with_jwt(bags));
+        let request: rig_runtime_core::token_bags::MintRequest = serde_json::from_value(json!({
+            "label": "editor",
+            "scopes": ["acp", "session:create"],
+            "agents": ["echo"],
+        }))
+        .unwrap();
+        let minted = tokens
+            .jwt()
+            .unwrap()
+            .mint(&Token::administrative(), request)
+            .expect("mint");
+        tokens
+            .jwt()
+            .unwrap()
+            .set_secret(
+                &Token::administrative(),
+                &minted.jti,
+                "GITLAB_TOKEN",
+                "glpat-bag",
+            )
+            .expect("secret");
+
+        // `rig acp` sends the token as the bearer on the upgrade.
+        let mut headers = upgrade_headers();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", minted.token)).unwrap(),
+        );
+        let scope = ws_scope(&tokens, &headers, "").expect("a JWT with acp reaches /v1/acp");
+        assert!(matches!(scope, AcpScope::Caller(_)), "{scope:?}");
+        let mut wire = Wire::connect_as(registry.clone(), tokens.clone(), scope);
+        wire.call("initialize", json!({"protocolVersion": 1})).await;
+
+        let agents = wire.call("_rig/agents", json!({})).await;
+        assert_eq!(agents["result"]["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(agents["result"]["agents"][0]["value"], json!("echo"));
+
+        let refused = wire
+            .call(
+                "session/new",
+                json!({
+                    "cwd": "/home/dev/project",
+                    "mcpServers": [],
+                    "_meta": {"rig": {
+                        "agent": "deepwriter",
+                        "workdir": {"kind": "persistent", "name": "project"},
+                    }},
+                }),
+            )
+            .await;
+        assert_eq!(
+            refused["error"]["message"],
+            json!("this token cannot create deepwriter sessions")
+        );
+
+        let created = wire
+            .call(
+                "session/new",
+                json!({
+                    "cwd": "/home/dev/project",
+                    "mcpServers": [],
+                    "_meta": {"rig": {"workdir": {"kind": "persistent", "name": "project"}}},
+                }),
+            )
+            .await;
+        let result = &created["result"];
+        assert!(
+            !created.to_string().contains("glpat-bag"),
+            "values never travel"
+        );
+        assert_eq!(
+            result["configOptions"][0]["options"],
+            json!([{"value": "echo", "name": "echo"}])
+        );
+        let id = result["sessionId"].as_str().expect("an id").to_string();
+        let record = registry.get(&id).unwrap().expect("a record");
+        assert_eq!(record.token_jti.as_deref(), Some(minted.jti.as_str()));
+        assert_eq!(record.secret_env()["GITLAB_TOKEN"], "glpat-bag");
+
+        let wrong = wire
+            .call(
+                "session/set_config_option",
+                json!({"sessionId": id, "configId": "model", "value": "deepwriter"}),
+            )
+            .await;
+        assert_eq!(wrong["error"]["code"], json!(-32602));
+        let model = wire
+            .call(
+                "session/set_model",
+                json!({"sessionId": id, "modelId": "deepwriter"}),
+            )
+            .await;
+        assert_eq!(model["error"]["code"], json!(-32602));
+        assert_eq!(
+            registry.get(&id).unwrap().unwrap().status,
+            SessionStatus::Unbound,
+            "nothing was bound"
+        );
+
+        // A rotated value is resealed when the token comes back for the session.
+        tokens
+            .jwt()
+            .unwrap()
+            .set_secret(
+                &Token::administrative(),
+                &minted.jti,
+                "GITLAB_TOKEN",
+                "glpat-rotated",
+            )
+            .expect("rotate");
+        wire.call(
+            "session/load",
+            json!({"sessionId": id, "cwd": "/home/dev/project", "mcpServers": []}),
+        )
+        .await;
+        assert_eq!(
+            registry.get(&id).unwrap().unwrap().secret_env()["GITLAB_TOKEN"],
+            "glpat-rotated"
+        );
+
+        // Another token's session is as unknown as one that does not exist.
+        let foreign = wire
+            .call(
+                "session/load",
+                json!({"sessionId": someone_elses, "cwd": "/home/dev/project", "mcpServers": []}),
+            )
+            .await;
+        assert_eq!(
+            foreign["error"]["message"],
+            json!(format!("unknown session {someone_elses}"))
+        );
+    }
+
+    #[test]
+    fn a_session_bound_bearer_reaches_its_session_on_an_upgrade_only() {
+        let store = TokenStore::new("global", TokenStore::DEFAULT_SESSION_TTL_MS);
+        let bound = store.mint(rig_runtime_core::tokens::TokenSpec::session(
+            "s9",
+            &[scope::ACP],
+            60_000,
+        ));
+        let mut headers = upgrade_headers();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", bound.token)).unwrap(),
+        );
+        assert!(matches!(
+            ws_scope(&store, &headers, ""),
+            Some(AcpScope::Session(id)) if id == "s9"
+        ));
+        let mut plain = HeaderMap::new();
+        plain.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", bound.token)).unwrap(),
+        );
+        assert!(ws_scope(&store, &plain, "").is_none(), "only an upgrade");
     }
 
     /// Loading a recycled session tells the client once, as an agent message

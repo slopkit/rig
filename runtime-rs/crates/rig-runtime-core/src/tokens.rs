@@ -235,6 +235,21 @@ impl TokenStore {
         self.jwt.as_ref()
     }
 
+    /// A JWT's bag as a session receives it: `None` for any other credential,
+    /// or when this store issues no JWTs.
+    pub fn session_bag(
+        &self,
+        token: &Token,
+    ) -> Result<Option<crate::session::SessionBag>, RigError> {
+        let (Some(jti), Some(_), Some(bags)) = (&token.jti, &token.bag, self.jwt()) else {
+            return Ok(None);
+        };
+        Ok(Some(crate::session::SessionBag {
+            jti: jti.clone(),
+            values: bags.bag_values(token)?,
+        }))
+    }
+
     /// A store whose durable tokens live in `path` (mode 0600). A missing file
     /// is an empty store; an unreadable one is an error, because starting
     /// without it would silently log every runner out.

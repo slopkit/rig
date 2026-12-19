@@ -247,13 +247,7 @@ pub(crate) fn session_bag(
     state: &AppState,
     token: &Token,
 ) -> Result<Option<rig_runtime_core::session::SessionBag>, rig_core::core::error::RigError> {
-    let (Some(jti), Some(_), Some(bags)) = (&token.jti, &token.bag, state.tokens.jwt()) else {
-        return Ok(None);
-    };
-    Ok(Some(rig_runtime_core::session::SessionBag {
-        jti: jti.clone(),
-        values: bags.bag_values(token)?,
-    }))
+    state.tokens.session_bag(token)
 }
 
 /// How often one token's request re-resolves every session it created, on a

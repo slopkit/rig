@@ -166,9 +166,25 @@ Rules the spec left open, as built:
   refused (Nix fails the build for the first two; the runtime refuses all
   three). The write goes through a temp file and a rename.
 
+- ACP (`/v1/acp`, the M1 transport) takes a non-administrative token as the
+  WebSocket upgrade's bearer, cookie, subprotocol, query or
+  `initialize._meta.sessionToken`. One bound to a session reaches that
+  session; one bound to none, holding `acp`, reaches the sessions it may (a
+  JWT: those it created; another session is answered as unknown) and creates
+  sessions when it holds `session:create`. Its `agents` claim filters
+  `_rig/agents` and the `model` option and is enforced at `session/new` with
+  `_meta.rig.agent` and at the bind (`set_config_option`, `set_model`). Its bag
+  goes into the session at `session/new`; an unbound session keeps it on the
+  row until the bind. `session/load`, `session/prompt` and a bind reseal the
+  bag from the caller. A recycled session restarts with its sealed bag and
+  stays the token's. The HTTP (POST) transport of `/v1/acp` stays
+  administrative.
+
 Left:
 
-- ACP `session/new` (the M1 transport) and the web UI's create form do not
-  apply `agents` or bags yet; both are administrative-only paths today.
+- The web UI's create form is administrative-only (cookie must be the admin
+  token), so there is no caller bag or `agents` list to apply; accepting a JWT
+  cookie there is a separate change.
+- A JWT does not reach sessions its descendants created over ACP.
 - The Firecracker backend passes no env, so neither bags nor file secrets.
 - Agency moving to child tokens (its own repository).
