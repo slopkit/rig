@@ -94,6 +94,7 @@ pub fn run() -> i32 {
         },
         Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
         Some(Command::Runner { cmd }) => crate::cli::commands::runner::dispatch(&cmd, &out),
+        Some(Command::Token { cmd }) => crate::cli::commands::token::dispatch(&cmd, &out),
         Some(Command::Session { cmd }) => crate::cli::commands::session::dispatch(&cmd, &out),
         Some(Command::Acp {
             agent,
