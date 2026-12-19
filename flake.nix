@@ -217,12 +217,62 @@
             touch "$out"
           '';
         };
+      lib = nixpkgs.lib;
+      linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
+      # rig, rig-runtime and T3 Code for a box (nix/rig-box). Only the Rust
+      # trees and VERSION go into the rig build, so a docs or layer edit does
+      # not rebuild it.
+      boxPackages = system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          rigPackages = pkgs.callPackage ./nix/rig.nix {
+            version = lib.trim (builtins.readFile ./VERSION);
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [ ./VERSION ./rig-cli ./runtime-rs ];
+            };
+          };
+        in {
+          rig = rigPackages.rig;
+          rig-runtime = rigPackages.runtime;
+          t3code = pkgs.callPackage ./nix/t3code.nix { };
+        };
+      packages = builtins.mapAttrs
+        (system: packages: packages // lib.optionalAttrs (builtins.elem system linuxSystems) (boxPackages system))
+        workspace.packages;
+      rigBoxModule = import ./nix/rig-box/module.nix { rigPackages = packages; };
+      # The VM test's agent workspace: this repo cut down to the echo agent.
+      # Its echo outputs are the same store paths as this flake's.
+      boxTestWorkspace = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./flake.nix
+          ./flake.lock
+          ./VERSION
+          ./modules
+          ./nix
+          ./layers/base
+          ./layers/echo
+          ./agents/echo
+        ];
+      };
+      boxChecks = {
+        x86_64-linux.rig-box = import ./nix/rig-box/test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          rigModule = rigBoxModule;
+          nixpkgsSrc = nixpkgs.outPath;
+          workspaceSrc = boxTestWorkspace;
+          echoAgent = packages.x86_64-linux.agents-echo;
+          echoRoot = packages.x86_64-linux.agents-echo-root;
+        };
+      };
     in {
       lib = engine.lib;
       modules = engine.modules;
       layers = workspace.layers;
       rig = workspace.rig;
-      packages = workspace.packages;
+      inherit packages;
+      nixosModules.rig-box = rigBoxModule;
       cross = builtins.listToAttrs (map
         (target: {
           name = target;
@@ -230,7 +280,7 @@
         })
         (builtins.filter (target: target != "x86_64-linux") (builtins.attrNames crossTargets)));
       checks = builtins.mapAttrs
-        (system: checks: checks // bundledChecks system)
+        (system: checks: checks // bundledChecks system // (boxChecks.${system} or { }))
         engine.checks;
     };
 }

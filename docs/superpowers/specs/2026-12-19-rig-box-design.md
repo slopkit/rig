@@ -15,7 +15,7 @@ the box's agents, and the user can reach it from T3 desktop, web or mobile.
 
 | Component | How it runs | Notes |
 |---|---|---|
-| `rig-runtime` | user service | admin Unix socket; `RIG_RUNTIME_PLAIN=1` on loopback |
+| `rig-runtime` | user service | plain HTTP on loopback `127.0.0.1:7443` (`RIG_RUNTIME_PLAIN=1`), token in `~/.config/rig/box-runtime-token` (ADR rule 1 as amended) |
 | `t3` | user service (`t3 serve`, or `t3 up` on non-NixOS) | pinned version |
 | T3 browser | `t3 browser setup` once | headless Chromium for previews |
 | Caddy (optional) | system service | one hostname, ACME HTTP-01, proxies to T3 |
@@ -247,24 +247,46 @@ Does not work, or unverified:
 
 ## Tests
 
-- NixOS VM test (`nix flake check`): boots the module with the `echo` agent,
-  waits for T3, checks the seeded provider, runs the ACP probe through T3's
-  settings, starts a thread turn, asserts a rig session bound to the worktree.
+- NixOS VM test (`checks.x86_64-linux.rig-box`): the end-to-end check of the
+  whole box, see "NixOS module as built (M4a)" below.
 - Debian container smoke test of `rig box setup --yes` in CI.
 - Manual: desktop SSH launcher, Caddy URL from `app.t3.codes`, mobile via
   Connect, a preview of a dev server started by an agent.
 
 ## To verify
 
-- The desktop SSH launcher requires `t3 --version` to equal the desktop's. With
-  the box's pinned T3 it may download its own version into `~/.t3/runtime`
-  (nix-ld) and start a second server, or adopt the running one through
-  `~/.t3/userdata/server-runtime.json`. Decide whether the box should then
-  follow desktop versions or document "use Connect or the URL route".
-- `t3 browser setup` on NixOS (AppArmor is not used there).
-- ~~Whether a T3 Nix package exists upstream~~ Resolved: nixpkgs (unstable)
-  ships `pkgs.t3code`, which includes the `t3` command (T3's
-  `docs/user/install.md`, "NixOS / Home Manager").
+Answered while implementing M4a (T3 Code 0.1.17, `packages/ssh/src/tunnel.ts`
+and `apps/server/src/cli/browser.ts` in `t3code` at `dfc0f8eb06`).
+
+- **SSH launcher and version matching.** The launcher's runner script uses the
+  host's `t3` only when `t3 --version` equals the desktop's version; otherwise
+  it downloads that version's archive into `~/.t3/runtime/versions/<v>`, which
+  on NixOS starts through nix-ld (the module enables it). It runs that copy
+  only for its helper commands. Before starting a server it reads
+  `~/.t3/userdata/server-runtime.json`, and when the server named there is
+  alive, owned by the same uid and answers, it **adopts** it as an external
+  server, whatever its version (`adopt_default_server`). So a desktop of
+  another version connects to the box's pinned server instead of starting a
+  second one, as long as T3's base directory is the default `~/.t3`. Whether a
+  desktop and a server of different versions talk without trouble is T3's
+  compatibility promise, not checked here. Decision: the box keeps its pinned
+  T3 and does not follow desktop versions; bumping the pin is a module change
+  (`nix/t3code.nix`, plus the seeding script's tested versions). Connect and
+  the Caddy URL have no version coupling at all.
+- **`t3 browser setup` on NixOS.** Nothing to set up as root: NixOS restricts
+  no unprivileged user namespaces through AppArmor (the setup's main job), and
+  there is no apt. The downloaded headless Chromium needs its libraries at the
+  FHS loader path, so the module adds the setup's Debian library list (nss,
+  glib, atk, at-spi, dbus, X11/xcb, xkbcommon, gbm, alsa, expat, plus cups,
+  pango, cairo) to `programs.nix-ld.libraries` and installs a font. Not run in
+  the VM test (the browser download needs network).
+- **T3 Nix package.** nixpkgs ships `pkgs.t3code` with the `t3` command, but
+  at 0.1.8 in the pinned nixpkgs (23bf3288), below the seeding guard's 0.1.10
+  floor and far from the pinned nightly. Rig packages the upstream release
+  archive instead (`nix/t3code.nix`: `t3-<v>-linux-{x64,arm64}.tar.gz`, hashes
+  from the release's `SHA256SUMS`, autoPatchelf, musl addons dropped, not
+  stripped because the Node SEA blob lives in the executable). A box can still
+  set `t3.package = pkgs.t3code` once nixpkgs catches up.
 - ~~How `t3 up` runs without questions or a browser~~ Resolved:
   `t3 up --yes --no-connect --no-lan`. `--yes` alone turns T3 Connect on for a
   new machine, which signs in through a browser.
@@ -273,3 +295,59 @@ Does not work, or unverified:
   path; under sudo T3 resolves the invoking user's `~/.t3` from `SUDO_USER`,
   and a moved home needs `--base-dir`, which setup adds when `T3CODE_HOME`
   is set.
+
+## NixOS module as built (M4a)
+
+`nixosModules.rig-box` in rig's flake (`nix/rig-box/module.nix`), with
+`packages.<linux>.{rig,rig-runtime,t3code}`. Decisions the sections above did
+not settle:
+
+- **System units running as the user**, not user units: `rig-box-runtime` and
+  `rig-box-t3` start at boot without lingering and order against each other.
+  The T3 unit `Requires` the runtime.
+- **Runtime access, the same as `rig box setup`.** Plain HTTP on
+  `127.0.0.1` on `runtime.port` (7443). The unit generates the token once into
+  `~/.config/rig/box-runtime-token` (32 random bytes as 64 hex characters, no
+  newline, mode 0600), exports it as `RIG_RUNTIME_TOKEN` and runs
+  `rig runtime start --foreground`, so `runtime.json` is written by the same
+  code as on other Linux and `supervisor::background`'s plain-loopback
+  fallback finds it. `RIG_RUNTIME_BIN` names the packaged runtime. T3's unit
+  carries `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN`; the system also sets
+  `RIG_RUNTIME_URL` for shells.
+- **`runtime.ssh.listen`** (default off) sets `RIG_SSH_LISTEN` for the
+  runtime's built-in SSH server. Not exercised by the VM test.
+- **Provider command.** `commandPath` is `/run/current-system/sw/bin/rig`, so
+  a rig upgrade changes neither T3's settings nor T3's unit.
+- **Seeding** (`nix/rig-box/seed-t3.py`) runs as `ExecStartPre` of T3's unit,
+  before T3 can write the file. A refused guard prints the wizard rows to the
+  journal and T3 starts anyway. Its guard is `rigbox::t3_settings`'s:
+  0.1.10 ≤ version < 0.2.0, a `-(nightly|preview).<8 digits>.<n>` suffix
+  counts as its release line, any other suffix is refused. `t3.package`
+  defaults to the archive of `T3_PINNED_VERSION`, the nightly
+  `0.1.17-nightly.20261219.6451`, whose settings schema has the acpRegistry
+  fields (`source`, `commandPath`, `commandArgs`) the seed writes.
+- **`[acp] agents`** (`nix/rig-box/acp-agents.py`, tomlkit) is upserted before
+  the runtime starts; `agents = null` leaves the config alone.
+- **`runtime.workspace`**: the runtime's working directory. A git checkout of
+  an agent workspace there makes the runtime build named agents from it; the
+  VM test uses this to run offline.
+- **`t3.connectFor`** runs `t3 connect --for` once (stamp file in `~/.t3`).
+  The command also tries to install T3's own background service; under a
+  system unit there is no user bus, so that step reports itself unavailable.
+- **VM test** (`checks.x86_64-linux.rig-box`, `nix/rig-box/test.nix`), the
+  end-to-end check of the stack, offline: services up as the user, seeded
+  provider next to a user's own instance, idempotent seeding, `[acp] agents`,
+  the token file and `runtime.json`, `rig` in a shell with and without
+  `RIG_RUNTIME_URL` (one runtime process), the `model` option of `rig acp`
+  listing echo, claude-code and codex, a T3 thread turn (`t3 thread start …
+  --provider rig --model echo --worktree main --wait`) with exactly one
+  `echo` session whose host workdir is the thread's worktree at the same
+  guest path, `rig shell .` in that worktree reaching that session, and a JWT
+  minted on the box (`acp`, `session:create`, `--agent echo`, a bag secret)
+  used by a second `rig acp --runtime http://127.0.0.1:7443` client: codex is
+  refused, echo binds, and during a held prompt the bag value is in the
+  environment of that session's harness and of no process of the thread's
+  session. A shell entry (`rig shell`) never carries the bag by design, so
+  the test reads `/proc/<pid>/environ`. claude-code and codex are listed
+  only: no credentials, no turn. Not covered: Caddy, Connect, the browser,
+  the desktop SSH launcher, the SSH server.
