@@ -170,8 +170,17 @@ Everything below exists on the runtime today; the change is Agency's alone.
    lists them as `sessions`.
 
 Webhook-triggered sessions (`/v1/agents/{agent}/…`) are created by the
-runtime, not a token, and get no bag; per-role secrets there still come from
-the runner or the trigger's `env`.
+runtime, not a token; the provider secret admits the request. ~~They get no
+bag.~~ As built since: a trigger request may also carry a token as
+`Authorization: Bearer`. It must be valid, bound to no session, hold
+`session:create` and admit the agent (403 otherwise, 401 for an invalid one);
+a session the trigger creates then belongs to it and gets its bag, like one
+from `POST /v1/sessions`, and a pinned session (`?session=`) that token
+created is resealed before the prompt is delivered. The token admits nothing
+the provider secret does not: an existing session is still prompted whoever
+created it. Without a token, per-role secrets come from the runner or the
+trigger's `env` as before. This is how Agency's MR roles, which are triggered,
+get their PATs from their child tokens' bags.
 
 ## Tests
 
