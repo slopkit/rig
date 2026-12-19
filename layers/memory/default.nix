@@ -26,7 +26,7 @@
 let
   # slopkit/mem with `mem dump` and flat-wiki's `grep`.
   memFlake = builtins.getFlake
-    "git+https://gitlab.techtailors.net/slopkit/mem?ref=refs/heads/stack/memory-grep-ask&rev=26f3059305a5a7240b068333f965e20339bf829b";
+    "git+https://gitlab.techtailors.net/slopkit/mem?ref=main&rev=26f3059305a5a7240b068333f965e20339bf829b";
   mem = memFlake.packages.${pkgs.stdenv.hostPlatform.system}.mem;
   memEnv = builtins.readFile ./mem-env.sh;
 
