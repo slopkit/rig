@@ -210,9 +210,11 @@ fn configure_editor(
             out.human(
                 "T3 Code: Settings → Providers → Add provider → Show more → Local ACP command",
             );
+            let args = crate::acp::editor::t3_args(runtime);
             for (label, value) in crate::acp::editor::t3_fields("rig", &args) {
                 out.human(&format!("  {label}: {value}"));
             }
+            out.human("then pick the agent in a thread's model picker");
         }
         Editor::None => {
             out.human(&format!("editor command: {command}"));
