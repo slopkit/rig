@@ -193,6 +193,23 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          # The memory layer's scripts (the service env and the ask service)
+          # and the memory-ask agent: no tool may be allowed, since the agent
+          # only answers from the memory dump in its prompt.
+          bundled-memory-layer = pkgs.runCommand "rig-bundled-memory-layer"
+            {
+              src = ./layers/memory;
+              agent = workspace.packages.${system}.agents-memory-ask;
+              nativeBuildInputs = [ pkgs.nodejs pkgs.bash pkgs.jq ];
+            }
+            ''
+              export HOME="$TMPDIR"
+              node --test "$src/ask.test.mjs" "$src/service.test.mjs"
+              jq -e '.permission["*"] == "deny"' "$agent/opencode.json" >/dev/null
+              jq -e '[.permission[] | select(. != "deny")] | length == 0' "$agent/opencode.json" >/dev/null
+              test "${builtins.concatStringsSep "," catalog.agents.memory-ask.compose}" = "base,opencode,deepseek"
+              touch "$out"
+            '';
           # Evaluation only: building the layer's browser takes about an hour.
           bundled-hunt-layer = pkgs.runCommand "rig-bundled-hunt-layer" { } ''
             test "${workspace.rig.layers.hunt.name}" = hunt
