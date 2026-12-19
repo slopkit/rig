@@ -65,6 +65,8 @@ pub struct RuntimeSession {
     pub workdir: Option<WorkdirSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs: Option<SessionFs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }
 
 impl RuntimeSession {

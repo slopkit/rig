@@ -33,6 +33,9 @@ use crate::store::SessionStore;
 /// settle before giving up. Kept below the agent chat's readiness timeout.
 const CREATE_SETTLE_TIMEOUT_MS: u64 = 120_000;
 
+/// `RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS` default: one hour.
+pub const DEFAULT_STOPPED_ARCHIVE_AFTER_MS: u64 = 3_600_000;
+
 /// Fallback lifecycle policy when the agent `runtime.json` declares none.
 #[derive(Debug, Clone, Copy)]
 pub struct LifecycleDefaults {
@@ -69,6 +72,9 @@ pub struct SessionRegistry {
     unbound_ttl_ms: AtomicU64,
     /// Harness models per agent, for the ACP `model` option.
     models: crate::acp_catalog::ModelCache,
+    /// `RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`: how long a stopped session waits
+    /// before the reaper archives it.
+    stopped_archive_after_ms: AtomicU64,
 }
 
 /// Default for `RIG_UNBOUND_SESSION_TTL_MS`: ten minutes.
@@ -117,6 +123,7 @@ impl SessionRegistry {
             transcript_retention_ms: AtomicU64::new(0),
             unbound_ttl_ms: AtomicU64::new(DEFAULT_UNBOUND_TTL_MS),
             models: crate::acp_catalog::ModelCache::new(data_dir),
+            stopped_archive_after_ms: AtomicU64::new(DEFAULT_STOPPED_ARCHIVE_AFTER_MS),
         }))
     }
 
@@ -172,6 +179,13 @@ impl SessionRegistry {
     /// The runner's ACP catalog: `[acp] agents`, else the local agents.
     pub fn acp_catalog(&self) -> Vec<crate::acp_catalog::CatalogAgent> {
         crate::acp_catalog::catalog(&self.data_dir)
+    }
+
+    /// Archive a stopped session `after` it stopped
+    /// (`RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`, default one hour).
+    pub fn set_stopped_archive_after(&self, after: Duration) {
+        let ms = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+        self.stopped_archive_after_ms.store(ms, Ordering::Relaxed);
     }
 
     /// Remove a session's row: outright when no transcript is kept, else as a
@@ -889,6 +903,7 @@ impl SessionRegistry {
         // share this method.
         record.last_active_at = Some(now_rfc3339_millis());
         record.archived_at = None;
+        record.stopped_at = None;
         if !self.db.upsert(&record)? {
             // Deleted (kept as a tombstone) before this resume took the lock.
             if let Some(backend) = backend {
@@ -914,6 +929,9 @@ impl SessionRegistry {
             backend.stop(&mut record).await?;
         } else {
             record.status = SessionStatus::Stopped;
+        }
+        if record.status == SessionStatus::Stopped {
+            record.stopped_at = Some(now_rfc3339_millis());
         }
         self.db.upsert(&record)?;
         crate::analytics::complete_session(&record);
@@ -959,15 +977,23 @@ impl SessionRegistry {
         }
     }
 
-    /// Stop a due idle session's processes and park it as `archived`.
+    /// Park a due session as `archived`: an idle one has its processes
+    /// stopped first, a stopped one has none left to stop.
     pub async fn archive_session(&self, id: &str, now: &str) -> Result<bool, RigError> {
         let lock = self.runtime_lock(id);
         let _guard = lock.lock().await;
         let Some(mut fresh) = self.db.get(id)? else {
             return Ok(false);
         };
-        if fresh.status != SessionStatus::Idle {
-            return Ok(false);
+        match fresh.status {
+            SessionStatus::Idle => {}
+            SessionStatus::Stopped => {
+                fresh.status = SessionStatus::Archived;
+                fresh.archived_at = Some(now.to_string());
+                self.db.upsert(&fresh)?;
+                return Ok(true);
+            }
+            _ => return Ok(false),
         }
         // Fail closed: a backend that cannot park (the trait default errors)
         // must not let the record flip to `archived` while processes keep
@@ -1004,6 +1030,80 @@ impl SessionRegistry {
         Ok(true)
     }
 
+    /// Start a recycled session over under the same id: same agent, inner
+    /// model, backend, workdir, guest workdir, name and create-time env, a
+    /// fresh home. The ACP binding (`acp`) is carried over, so the create's
+    /// harness start puts the harness back on the picked model.
+    ///
+    /// Reusing the id (rather than creating a new session and aliasing the old
+    /// id to it) keeps every address the client holds working: an editor
+    /// thread, a session-scoped token, and the name all still resolve, and the
+    /// transcript stays one log under one id. What recycle kept in `state/`
+    /// stays where it is; nothing is restored from it. Initial `work` is not
+    /// replayed. Returns the `creating` record and the spec to hand to
+    /// [`Self::run_create`].
+    pub async fn renew_recycled(&self, id: &str) -> Result<(SessionRecord, SessionSpec), RigError> {
+        let lock = self.runtime_lock(id);
+        let _guard = lock.lock().await;
+        let old = self
+            .db
+            .get(id)?
+            .ok_or_else(|| RigError::new(format!("session '{id}' not found")))?;
+        if old.status != SessionStatus::Recycled {
+            return Err(RigError::new(format!(
+                "session '{id}' is {}, not recycled",
+                old.status.as_str()
+            )));
+        }
+        if !self.backends.contains_key(old.backend.as_str()) {
+            return Err(RigError::new(format!("unknown backend '{}'", old.backend)));
+        }
+        // Only a bound session ever ran, so only a bound one can have been
+        // recycled; one without an agent has nothing to start over with.
+        if old.agent.is_empty() {
+            return Err(RigError::new(format!(
+                "session '{id}' has no agent to start over with"
+            )));
+        }
+        let mut spec = spec_from_record(&old)
+            .ok_or_else(|| RigError::new(format!("session '{id}' cannot be recreated")))?;
+        spec.work = None;
+        // Leftovers recycle does not trim (the per-session Nix overlay, the
+        // dev env record) belong to the old start; only `state/` survives.
+        let session_dir = crate::session_fs::SessionFsLayout::new(&self.data_dir, id).session_dir;
+        let protected = protected_workdir(&old);
+        for (name, path) in crate::gc::list_dir(&session_dir) {
+            if name != "state" {
+                remove_contained(&path, protected.as_deref());
+            }
+        }
+        let mut record = SessionRecord::new(
+            old.id.clone(),
+            old.name.clone(),
+            old.agent.clone(),
+            old.backend.clone(),
+            now_rfc3339_millis(),
+        );
+        record.workdir = old.workdir.clone();
+        record.env = old.env.clone();
+        record.workspace = old.workspace.clone();
+        record.avatar_url = old.avatar_url.clone();
+        record.extra = old.extra.clone();
+        record.acp = old.acp.clone().map(|mut acp| {
+            if acp.guest_workdir.is_none() {
+                acp.guest_workdir = spec.guest_workdir.clone();
+            }
+            acp
+        });
+        self.db.upsert(&record)?;
+        runtime_log(format!(
+            "session {} was recycled; starting it over in a fresh home",
+            record.address()
+        ));
+        crate::analytics::begin_session(&record);
+        Ok((record, spec))
+    }
+
     /// One reaper pass: archive then recycle everything due at `now`.
     pub async fn run_lifecycle_pass(
         &self,
@@ -1015,6 +1115,7 @@ impl SessionRegistry {
             now,
             self.lifecycle_defaults.idle_timeout_ms,
             self.lifecycle_defaults.recycle_after_ms,
+            self.stopped_archive_after_ms.load(Ordering::Relaxed),
         );
         let unbound = crate::lifecycle::due_unbound(
             &records,
@@ -1303,10 +1404,21 @@ impl SessionRegistry {
         Ok(())
     }
 
+    /// Remove what recycle trims: home, clone workdir, root-path, meta and
+    /// socket, plus the default persistent workdir this session owns.
+    ///
+    /// A `host` workdir is never touched. On the host it is not under the
+    /// session dir at all (bwrap binds it inside the sandbox's own mount
+    /// namespace), and `home/workdir` is at most a symlink to the guest path,
+    /// which on a box is the same host directory. The removal still refuses,
+    /// by construction, to follow a symlink, to cross onto another filesystem,
+    /// or to enter the bound directory, so a future layout that does put a
+    /// link or a mount there cannot turn recycle into deleting the project.
     fn remove_session_dirs(&self, record: &SessionRecord) {
         let Some(fs) = &record.fs else {
             return;
         };
+        let protected = protected_workdir(record);
         let home = Path::new(&fs.home_dir);
         if let Some(session_dir) = home.parent() {
             for name in [
@@ -1316,17 +1428,15 @@ impl SessionRegistry {
                 "meta.json",
                 "secretGuard.sock",
             ] {
-                let path = session_dir.join(name);
-                if path.is_dir() {
-                    let _ = std::fs::remove_dir_all(&path);
-                } else {
-                    let _ = std::fs::remove_file(&path);
-                }
+                remove_contained(&session_dir.join(name), protected.as_deref());
             }
         }
         if let Some(crate::schemas::WorkdirSpec::Persistent { name }) = &record.workdir {
             if name == &record.id {
-                let _ = std::fs::remove_dir_all(self.data_dir.join("workdirs").join(name));
+                remove_contained(
+                    &self.data_dir.join("workdirs").join(name),
+                    protected.as_deref(),
+                );
             }
         }
     }
@@ -1700,6 +1810,84 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         pull: Default::default(),
         home_seed: None,
     })
+}
+
+/// The workdir recycle must leave alone: every workdir the session does not
+/// own. A `clone` workdir and the default `persistent` one named after the
+/// session are the session's; a `host` bind and a shared persistent name are
+/// not. With no spec on the record, the host path is protected.
+fn protected_workdir(record: &SessionRecord) -> Option<PathBuf> {
+    let fs = record.fs.as_ref()?;
+    let owned = match &record.workdir {
+        Some(crate::schemas::WorkdirSpec::Clone { .. }) => true,
+        Some(crate::schemas::WorkdirSpec::Persistent { name }) => name == &record.id,
+        Some(crate::schemas::WorkdirSpec::Host { .. }) | None => false,
+    };
+    if owned || fs.workdir_host_path.is_empty() {
+        return None;
+    }
+    let path = Path::new(&fs.workdir_host_path);
+    Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// Remove `path` and what is under it, but never through a symlink (the link
+/// itself goes), never across a mount point onto another filesystem, and never
+/// into `protected`. What it skips stays, and so do its parents.
+fn remove_contained(path: &Path, protected: Option<&Path>) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let parent_dev = path
+        .parent()
+        .and_then(|parent| std::fs::symlink_metadata(parent).ok())
+        .map(|parent| parent.dev());
+    if parent_dev.is_some_and(|dev| dev != meta.dev()) {
+        runtime_log(format!(
+            "recycle: kept {}: it is a mount point",
+            path.display()
+        ));
+        return;
+    }
+    remove_dir_on_device(path, meta.dev(), protected);
+}
+
+fn remove_dir_on_device(dir: &Path, dev: u64, protected: Option<&Path>) {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(protected) = protected {
+        let here = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if here == protected {
+            runtime_log(format!(
+                "recycle: kept {}: it is a workdir the session does not own",
+                dir.display()
+            ));
+            return;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                let _ = std::fs::remove_file(&path);
+            } else if meta.dev() != dev {
+                runtime_log(format!(
+                    "recycle: kept {}: it is a mount point",
+                    path.display()
+                ));
+            } else {
+                remove_dir_on_device(&path, dev, protected);
+            }
+        }
+    }
+    // Fails, and keeps the directory, when something under it was kept.
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Resolve a session's lifecycle policy from the materialized agent manifest,
@@ -2861,6 +3049,240 @@ mod tests {
         assert_eq!(report.archived, 0);
         assert_eq!(report.recycled, 0);
         assert_eq!(status(&store), SessionStatus::Idle);
+    }
+
+    /// A session an editor closed is `stopped`; the reaper archives it after
+    /// the stopped window and then recycles it on the agent's own timer.
+    #[tokio::test]
+    async fn a_stopped_session_is_archived_then_recycled() {
+        let (dir, store) = store();
+        let home = dir.path().join("sessions/s1/home");
+        std::fs::create_dir_all(&home).unwrap();
+        archived_record(&store, home.to_str().unwrap(), vec![]);
+        {
+            let mut record = store.get("s1").unwrap().unwrap();
+            record.status = SessionStatus::Stopped;
+            record.stopped_at = Some("2026-10-05T00:00:00.000Z".into());
+            record.lifecycle.as_mut().unwrap().recycle_after_ms = 7 * 86_400_000;
+            store.upsert(&record).unwrap();
+        }
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 1,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        registry.set_stopped_archive_after(Duration::from_millis(3_600_000));
+        let at = |t: &str| crate::lifecycle::parse_time(t).unwrap();
+
+        let report = registry
+            .run_lifecycle_pass(at("2026-10-05T00:30:00.000Z"))
+            .await
+            .unwrap();
+        assert_eq!(report.archived, 0, "still inside the stopped window");
+        assert_eq!(status(&store), SessionStatus::Stopped);
+
+        let report = registry
+            .run_lifecycle_pass(at("2026-10-05T01:00:00.000Z"))
+            .await
+            .unwrap();
+        assert_eq!(report.archived, 1);
+        assert_eq!(status(&store), SessionStatus::Archived);
+
+        let report = registry
+            .run_lifecycle_pass(at("2026-10-07T01:00:00.000Z"))
+            .await
+            .unwrap();
+        assert_eq!(report.recycled, 0, "the agent keeps it for 7 days");
+
+        let report = registry
+            .run_lifecycle_pass(at("2026-10-12T01:00:00.000Z"))
+            .await
+            .unwrap();
+        assert_eq!(report.recycled, 1);
+        assert_eq!(status(&store), SessionStatus::Recycled);
+        assert!(!home.exists());
+    }
+
+    #[tokio::test]
+    async fn stop_anchors_the_stopped_clock_and_resume_clears_it() {
+        let (_dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let record = live_session(&registry, "fake", SessionStatus::Idle);
+        let stopped = registry.stop(&record.id).await.unwrap();
+        assert_eq!(stopped.status, SessionStatus::Stopped);
+        assert!(stopped.stopped_at.is_some());
+        let persisted = registry.get(&record.id).unwrap().unwrap();
+        assert_eq!(persisted.stopped_at, stopped.stopped_at);
+        fake.start.release.notify_one();
+        let resumed = registry.resume(&record.id).await.unwrap();
+        assert!(resumed.stopped_at.is_none());
+    }
+
+    /// Recycling a `host` session must leave the bound directory and every
+    /// file in it alone, even where the session dir links to it.
+    #[tokio::test]
+    async fn recycling_a_host_session_leaves_the_host_directory_intact() {
+        let (dir, store) = store();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/main.rs"), "fn main() {}").unwrap();
+        let session_dir = dir.path().join("sessions/s1");
+        let home = session_dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("context.json"), "{}").unwrap();
+        // The client-path layout: `$HOME/workdir` links to the guest path,
+        // which on a box is the host project itself.
+        std::os::unix::fs::symlink(project.path(), home.join("workdir")).unwrap();
+        // A layout that put a link where a clone workdir would live.
+        std::os::unix::fs::symlink(project.path(), session_dir.join("workdir")).unwrap();
+        archived_record(&store, home.to_str().unwrap(), vec![]);
+        {
+            let mut record = store.get("s1").unwrap().unwrap();
+            let host = project.path().to_string_lossy().into_owned();
+            record.workdir = Some(crate::schemas::WorkdirSpec::Host { path: host.clone() });
+            record.fs.as_mut().unwrap().workdir_host_path = host;
+            store.upsert(&record).unwrap();
+        }
+        let registry = SessionRegistry::new(
+            dir.path(),
+            dir.path(),
+            LifecycleDefaults {
+                idle_timeout_ms: 1,
+                recycle_after_ms: 1,
+            },
+        )
+        .unwrap();
+        assert!(registry
+            .recycle_session("s1", "2026-10-05T00:00:00.000Z")
+            .await
+            .unwrap());
+        assert_eq!(status(&store), SessionStatus::Recycled);
+        assert!(!home.exists(), "the home is trimmed");
+        assert!(
+            std::fs::symlink_metadata(session_dir.join("workdir")).is_err(),
+            "the link is removed, not followed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("src/main.rs")).unwrap(),
+            "fn main() {}"
+        );
+    }
+
+    /// Should a `host` bind ever sit inside the session dir, recycle keeps it.
+    #[test]
+    fn removal_never_enters_a_protected_workdir() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("workdir");
+        let project = tree.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(project.join("src/lib.rs"), "").unwrap();
+        std::fs::write(tree.join("scratch.txt"), "").unwrap();
+        let protected = std::fs::canonicalize(&project).unwrap();
+        remove_contained(&tree, Some(&protected));
+        assert!(project.join("src/lib.rs").exists());
+        assert!(!tree.join("scratch.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn renewing_a_recycled_session_keeps_its_id_name_and_workdir() {
+        let (dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let mut old = live_session(&registry, "fake", SessionStatus::Recycled);
+        old.workdir = Some(crate::schemas::WorkdirSpec::Persistent {
+            name: "t3-project".into(),
+        });
+        old.work = Some(SessionWork {
+            prompt: Some("first prompt".into()),
+            context: None,
+        });
+        old.recycled_at = Some("2026-10-05T00:00:00.000Z".into());
+        registry.db.upsert(&old).unwrap();
+        let session_dir = dir.path().join("sessions").join(&old.id);
+        std::fs::create_dir_all(session_dir.join("state")).unwrap();
+        std::fs::write(session_dir.join("state/context.json"), "{}").unwrap();
+        std::fs::create_dir_all(session_dir.join("nix/upper")).unwrap();
+
+        let (record, spec) = registry.renew_recycled(&old.id).await.unwrap();
+        assert_eq!(record.id, old.id);
+        assert_eq!(record.status, SessionStatus::Creating);
+        assert_eq!(record.name.as_deref(), Some("review-mr-42"));
+        assert!(record.recycled_at.is_none());
+        assert_eq!(spec.agent, old.agent);
+        assert_eq!(spec.workdir, old.workdir);
+        assert!(spec.work.is_none(), "initial work is not replayed");
+        assert!(session_dir.join("state/context.json").exists());
+        assert!(!session_dir.join("nix").exists());
+
+        fake.start.release.notify_one();
+        let settled = registry.run_create(spec).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+        assert_eq!(
+            registry.resolve("review-mr-42").unwrap().unwrap().id,
+            old.id
+        );
+
+        assert!(
+            registry.renew_recycled(&old.id).await.is_err(),
+            "only a recycled session starts over"
+        );
+    }
+
+    /// A thread whose agent and harness model were picked with
+    /// `session/set_config_option` comes back from recycle on both.
+    #[tokio::test]
+    async fn a_model_picked_session_restarts_after_recycle_on_its_agent_and_inner_model() {
+        let (_dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let record = unbound(&registry);
+        fake.start.release.notify_one();
+        registry
+            .bind_agent(&record.id, "echo", Some("small".into()))
+            .await
+            .expect("bind");
+        let settled = registry.when_settled(&record.id, 10_000).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+
+        registry.stop(&record.id).await.unwrap();
+        assert!(registry
+            .archive_session(&record.id, "2026-12-19T01:00:00.000Z")
+            .await
+            .unwrap());
+        assert!(registry
+            .recycle_session(&record.id, "2026-12-20T01:00:00.000Z")
+            .await
+            .unwrap());
+
+        let (renewed, spec) = registry.renew_recycled(&record.id).await.unwrap();
+        assert_eq!(renewed.agent, "echo");
+        assert_eq!(spec.agent, "echo");
+        assert_eq!(spec.guest_workdir.as_deref(), Some("/home/dev/project"));
+        let inner =
+            |record: &SessionRecord| record.acp.as_ref().and_then(|acp| acp.inner_model.clone());
+        assert_eq!(inner(&renewed).as_deref(), Some("small"));
+        assert!(renewed.acp.as_ref().is_some_and(|acp| acp.selectable));
+
+        fake.start.release.notify_one();
+        let settled = registry.run_create(spec).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+        assert_eq!(settled.agent, "echo");
+        assert_eq!(
+            inner(&registry.get(&record.id).unwrap().unwrap()).as_deref(),
+            Some("small"),
+            "the harness start re-applies the stored model"
+        );
+    }
+
+    /// A session without an agent never reaches recycle; if a row says
+    /// otherwise, it is not started over with no agent.
+    #[tokio::test]
+    async fn a_recycled_row_without_an_agent_does_not_start_over() {
+        let (_dir, registry, _fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        let mut record = unbound(&registry);
+        record.status = SessionStatus::Recycled;
+        registry.db.upsert(&record).unwrap();
+        let err = registry.renew_recycled(&record.id).await.unwrap_err();
+        assert!(err.message.contains("no agent"), "{}", err.message);
     }
 
     #[test]

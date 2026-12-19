@@ -50,6 +50,20 @@ session and asserts the bound directory is intact.
 The transcript of the old session stays readable through
 `/v1/transcripts/{id}`.
 
+Implemented by reusing the id: `SessionRegistry::renew_recycled` writes a
+fresh `creating` record under the old id (same agent, backend, workdir, guest
+workdir, name, create-time env; no initial work) and the load starts the
+create in the background. No alias table is needed, a session-scoped token for
+the id keeps working, and the transcript stays one log under that id. Only
+`sessions/<id>/state/` survives from the old start; nothing is restored from
+it. The ACP binding (`acp`: the selectable flag, the inner model, the
+client's `cwd`) is carried over, so a thread whose agent and harness model
+were picked with `session/set_config_option` comes back on both: the create's
+harness start re-applies `acp.innerModel`. Unbound sessions never age into
+`archived` (`stop` leaves them unbound and the reaper deletes them after
+`RIG_UNBOUND_SESSION_TTL_MS`), a row without an agent is never started over,
+and `rig shell .` skips them.
+
 ### `rig shell .`
 
 `rig shell .` (or `rig shell <path>`) finds the live or resumable session whose

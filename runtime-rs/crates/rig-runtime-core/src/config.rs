@@ -14,6 +14,9 @@ pub struct RuntimeConfig {
     pub data_dir: PathBuf,
     pub session_idle_timeout_ms: u64,
     pub session_recycle_after_ms: u64,
+    /// `RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`: how long a stopped session
+    /// stays stopped before the reaper archives it.
+    pub session_stopped_archive_after_ms: u64,
     pub lifecycle_tick_ms: u64,
     pub gc_max_concurrency: usize,
     pub gc_grace_ms: u64,
@@ -89,6 +92,10 @@ impl RuntimeConfig {
                 ],
                 82800000,
             )?,
+            session_stopped_archive_after_ms: env_u64(
+                &["RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS"],
+                crate::sessions::DEFAULT_STOPPED_ARCHIVE_AFTER_MS,
+            )?,
             lifecycle_tick_ms: env_u64(&["RIG_LIFECYCLE_TICK_MS", "KIT_LIFECYCLE_TICK_MS"], 60000)?,
             gc_max_concurrency: usize::try_from(env_u64(
                 &["RIG_GC_MAX_CONCURRENCY", "KIT_GC_MAX_CONCURRENCY"],
@@ -122,6 +129,7 @@ impl RuntimeConfig {
             data_dir: PathBuf::from("/tmp"),
             session_idle_timeout_ms: 900000,
             session_recycle_after_ms: 82800000,
+            session_stopped_archive_after_ms: 3600000,
             lifecycle_tick_ms: 60000,
             gc_max_concurrency: 1,
             gc_grace_ms: 3600000,
@@ -187,6 +195,7 @@ mod tests {
         let cfg = RuntimeConfig::defaults_for_test();
         assert_eq!(cfg.session_idle_timeout_ms, 900000);
         assert_eq!(cfg.session_recycle_after_ms, 82800000);
+        assert_eq!(cfg.session_stopped_archive_after_ms, 3600000);
         assert_eq!(cfg.lifecycle_tick_ms, 60000);
         assert_eq!(cfg.gc_max_concurrency, 1);
         assert_eq!(cfg.gc_grace_ms, 3600000);

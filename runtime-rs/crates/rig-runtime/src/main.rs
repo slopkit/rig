@@ -104,6 +104,9 @@ async fn main() {
     registry.set_unbound_ttl(std::time::Duration::from_millis(
         config.unbound_session_ttl_ms,
     ));
+    registry.set_stopped_archive_after(std::time::Duration::from_millis(
+        config.session_stopped_archive_after_ms,
+    ));
     tracing::info!(
         "{} {} listening on :{} (plain={})",
         SERVICE,
