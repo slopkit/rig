@@ -235,6 +235,26 @@ Updates come in the order the runtime stored them. A deleted session's `status` 
 
 A runtime older than this ignores the `deleted_at` column. If you roll back to one, sessions deleted under retention reappear as `stopped` and unnamed until they are deleted again.
 
+## Rig box (T3 Code)
+
+A NixOS host becomes a box that T3 Code desktop, web and mobile drive, with
+rig agents as the models of one "Rig" provider:
+
+```nix
+# flake inputs: rig.url = "git+https://gitlab.techtailors.net/slopkit/rig";
+imports = [ rig.nixosModules.rig-box ];
+services.rig-box = {
+  enable = true;
+  user = "alice";
+  agents = [ "wito-opencode" "deepwriter" ];
+  t3.hostname = "t3.box.example.com";   # optional: Caddy + ACME
+  t3.connectFor = "me@example.com";     # optional: T3 Connect
+};
+```
+
+Details: [`AGENTS.md`](./AGENTS.md#rig-box-a-runner-that-is-also-a-t3-code-environment),
+[design](./docs/superpowers/specs/2026-12-19-rig-box-design.md).
+
 ## Direnv
 
 [`.envrc`](./.envrc) loads the **project** devenv when you `cd` into the repo

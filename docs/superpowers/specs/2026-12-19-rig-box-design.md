@@ -256,15 +256,38 @@ Does not work, or unverified:
 
 ## To verify
 
-- The desktop SSH launcher requires `t3 --version` to equal the desktop's. With
-  the box's pinned T3 it may download its own version into `~/.t3/runtime`
-  (nix-ld) and start a second server, or adopt the running one through
-  `~/.t3/userdata/server-runtime.json`. Decide whether the box should then
-  follow desktop versions or document "use Connect or the URL route".
-- `t3 browser setup` on NixOS (AppArmor is not used there).
-- ~~Whether a T3 Nix package exists upstream~~ Resolved: nixpkgs (unstable)
-  ships `pkgs.t3code`, which includes the `t3` command (T3's
-  `docs/user/install.md`, "NixOS / Home Manager").
+Answered while implementing M4a (T3 Code 0.1.17, `packages/ssh/src/tunnel.ts`
+and `apps/server/src/cli/browser.ts` in `t3code` at `dfc0f8eb06`).
+
+- **SSH launcher and version matching.** The launcher's runner script uses the
+  host's `t3` only when `t3 --version` equals the desktop's version; otherwise
+  it downloads that version's archive into `~/.t3/runtime/versions/<v>`, which
+  on NixOS starts through nix-ld (the module enables it). It runs that copy
+  only for its helper commands. Before starting a server it reads
+  `~/.t3/userdata/server-runtime.json`, and when the server named there is
+  alive, owned by the same uid and answers, it **adopts** it as an external
+  server, whatever its version (`adopt_default_server`). So a desktop of
+  another version connects to the box's pinned server instead of starting a
+  second one, as long as T3's base directory is the default `~/.t3`. Whether a
+  desktop and a server of different versions talk without trouble is T3's
+  compatibility promise, not checked here. Decision: the box keeps its pinned
+  T3 and does not follow desktop versions; bumping the pin is a module change
+  (`nix/t3code.nix`, plus the seeding script's tested versions). Connect and
+  the Caddy URL have no version coupling at all.
+- **`t3 browser setup` on NixOS.** Nothing to set up as root: NixOS restricts
+  no unprivileged user namespaces through AppArmor (the setup's main job), and
+  there is no apt. The downloaded headless Chromium needs its libraries at the
+  FHS loader path, so the module adds the setup's Debian library list (nss,
+  glib, atk, at-spi, dbus, X11/xcb, xkbcommon, gbm, alsa, expat, plus cups,
+  pango, cairo) to `programs.nix-ld.libraries` and installs a font. Not run in
+  the VM test (the browser download needs network).
+- **T3 Nix package.** nixpkgs ships `pkgs.t3code` with the `t3` command, but
+  at 0.1.8 in the pinned nixpkgs (23bf3288), below the seeding guard's 0.1.10
+  floor and far from the pinned nightly. Rig packages the upstream release
+  archive instead (`nix/t3code.nix`: `t3-<v>-linux-{x64,arm64}.tar.gz`, hashes
+  from the release's `SHA256SUMS`, autoPatchelf, musl addons dropped, not
+  stripped because the Node SEA blob lives in the executable). A box can still
+  set `t3.package = pkgs.t3code` once nixpkgs catches up.
 - ~~How `t3 up` runs without questions or a browser~~ Resolved:
   `t3 up --yes --no-connect --no-lan`. `--yes` alone turns T3 Connect on for a
   new machine, which signs in through a browser.
@@ -273,3 +296,43 @@ Does not work, or unverified:
   path; under sudo T3 resolves the invoking user's `~/.t3` from `SUDO_USER`,
   and a moved home needs `--base-dir`, which setup adds when `T3CODE_HOME`
   is set.
+
+## NixOS module as built (M4a)
+
+`nixosModules.rig-box` in rig's flake (`nix/rig-box/module.nix`), with
+`packages.<linux>.{rig,rig-runtime,t3code}`. Decisions the sections above did
+not settle:
+
+- **System units running as the user**, not user units: `rig-box-runtime` and
+  `rig-box-t3` start at boot without lingering and order against each other.
+  The T3 unit `Requires` the runtime.
+- **Runtime token.** The runtime listens in plain HTTP on `runtime.port`
+  (7443, all interfaces; the firewall stays closed). Its token is generated
+  once into `~/.config/rig/box-runtime-token`; the runtime unit and T3's
+  unit read it, T3 passes `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN` to the
+  `rig acp` it starts, so `rig acp` uses the box runtime instead of starting a
+  background runtime. `~/.config/rig/runtime.json` gets the same URL and token
+  and the system sets `RIG_RUNTIME_URL`, so `rig` in a shell on the box
+  reaches it too. `rig acp` still talks HTTP over loopback, not the Unix
+  socket the ADR names.
+- **Provider command.** `commandPath` is `/run/current-system/sw/bin/rig`, so
+  a rig upgrade changes neither T3's settings nor T3's unit.
+- **Seeding** (`nix/rig-box/seed-t3.py`) runs as `ExecStartPre` of T3's unit,
+  before T3 can write the file. A refused guard prints the wizard rows to the
+  journal and T3 starts anyway. The tested T3 versions live in the script.
+- **`[acp] agents`** (`nix/rig-box/acp-agents.py`, tomlkit) is upserted before
+  the runtime starts; `agents = null` leaves the config alone.
+- **`runtime.workspace`**: the runtime's working directory. A git checkout of
+  an agent workspace there makes the runtime build named agents from it; the
+  VM test uses this to run offline.
+- **`t3.connectFor`** runs `t3 connect --for` once (stamp file in `~/.t3`).
+  The command also tries to install T3's own background service; under a
+  system unit there is no user bus, so that step reports itself unavailable.
+- **VM test** (`checks.x86_64-linux.rig-box`, `nix/rig-box/test.nix`):
+  services up as the user, environment endpoint, seeded provider next to a
+  user's own instance, idempotent seeding, `[acp] agents`, `rig` in a shell.
+  With agents as models in the tree (M1, detected by its source file), it also
+  runs `t3 thread start … --provider rig --model echo --worktree main --wait`
+  and asserts one `echo` session whose workdir is the thread's worktree,
+  `host` kind, same path in the sandbox. Without M1 it asserts that T3's probe
+  reached the box runtime through `rig acp`.
