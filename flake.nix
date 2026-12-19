@@ -38,9 +38,9 @@
           # that compose it. The flag has to survive the catalog export, hence
           # this check.
           bundled-layer-publish-opt-out = pkgs.runCommand "rig-bundled-layer-publish-opt-out" { } ''
-            test "${toString catalog.layers.chromium.publish}" = 0
-            test "${toString catalog.layers.base.publish}" = 1
-            test "${toString catalog.agents.deepwriter.publish}" = 1
+            test "${builtins.toJSON catalog.layers.chromium.publish}" = false
+            test "${builtins.toJSON catalog.layers.base.publish}" = true
+            test "${builtins.toJSON catalog.agents.deepwriter.publish}" = true
             touch "$out"
           '';
           bundled-layer-root = pkgs.runCommand "rig-bundled-layer-root" {
@@ -53,7 +53,74 @@
             test "${builtins.concatStringsSep "," catalog.agents.devops.compose}" = "base,secret-guard,git,gitlab,github"
             test "${builtins.concatStringsSep "," catalog.agents.deepwriter.compose}" = "base,secret-guard,shell,git,git-ssh,unslop,opencode,deepseek"
             test "${catalog.agents.deepwriter.services.opencode.work.kind}" = acp
+            test "${builtins.concatStringsSep "," catalog.agents.codex.compose}" = "base,secret-guard,shell,git,codex,node,python,rust,go,forge,unix-tools,build-tools"
+            test "${catalog.agents.codex.services.codex.work.kind}" = acp
             touch "$out"
+          '';
+          # The codex service: credentials written from env, kept when codex
+          # refreshed them, and an ACP handshake plus `session/new` against
+          # the agent's codex-acp with a fake API key. No network in the
+          # sandbox; neither call needs it (`session/new` waits out network
+          # timeouts, about 10 s, and lists the models built into codex).
+          bundled-codex-layer = pkgs.runCommand "rig-bundled-codex-layer"
+            {
+              agent = workspace.packages.${system}.agents-codex;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              acp="$agent/harness/codex/acp.sh"
+              jq -e '.services.codex.work.kind == "acp" and .services.codex.privileged' "$agent/services.json" >/dev/null
+              jq -e '.lifecycle.keepPaths | index("~/.codex")' "$agent/runtime.json" >/dev/null
+              jq -e '.tty.command == ["bash", "./harness/codex/tty.sh"]' "$agent/runtime.json" >/dev/null
+              test -x "$agent/packages/bin/codex"
+              test -x "$agent/packages/bin/codex-acp"
+
+              # Seeding, with a stub in place of codex-acp.
+              mkdir stub
+              printf '#!%s\nexit 0\n' "$(command -v bash)" > stub/codex-acp
+              chmod +x stub/codex-acp
+              seed() { PATH="$PWD/stub:$PATH" bash "$acp" </dev/null; }
+              export HOME="$PWD/seed"
+              auth="$HOME/.codex/auth.json"
+              CODEX_AUTH='{"tokens":{"refresh_token":"a"}}' OPENAI_API_KEY=sk-ignored seed
+              test "$(cat "$auth")" = '{"tokens":{"refresh_token":"a"}}'
+              test "$(stat -c %a "$auth")" = 600
+              # codex refreshed the tokens in place: the same env keeps them.
+              printf '{"tokens":{"refresh_token":"b"}}' > "$auth"
+              CODEX_AUTH='{"tokens":{"refresh_token":"a"}}' seed
+              test "$(cat "$auth")" = '{"tokens":{"refresh_token":"b"}}'
+              # A new secret replaces them.
+              CODEX_AUTH='{"tokens":{"refresh_token":"c"}}' seed
+              test "$(cat "$auth")" = '{"tokens":{"refresh_token":"c"}}'
+              test -w "$auth"
+
+              # Handshake against the agent's adapter and the codex it runs.
+              export HOME="$PWD/home"
+              mkdir -p "$HOME/workdir"
+              err="$PWD/acp.err"
+              coproc ACP { cd "$HOME/workdir" && PATH="$agent/packages/bin:$PATH" OPENAI_API_KEY=sk-fake NO_BROWSER=1 exec bash "$acp" 2>"$err"; }
+              # Send a request and print its response, skipping notifications.
+              call() {
+                printf '%s\n' "$2" >&"''${ACP[1]}"
+                while IFS= read -r -t 90 line <&"''${ACP[0]}"; do
+                  if jq -e --argjson id "$1" '.id == $id' <<<"$line" >/dev/null 2>&1; then
+                    printf '%s\n' "$line"
+                    return 0
+                  fi
+                done
+                cat "$err" >&2
+                exit 1
+              }
+              call 1 '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"check","version":"0"}}}' > init.json
+              call 2 '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"'"$HOME/workdir"'","mcpServers":[]}}' > new.json
+              kill "$ACP_PID" || true
+              jq -e '.result.protocolVersion == 1' init.json >/dev/null
+              jq -e '.result.agentCapabilities.loadSession == true' init.json >/dev/null
+              jq -e '.result.agentInfo.name == "@agentclientprotocol/codex-acp"' init.json >/dev/null
+              jq -e '.result.sessionId | length > 0' new.json >/dev/null || { cat new.json "$err" >&2; exit 1; }
+              jq -e '.result.models.availableModels | length > 0' new.json >/dev/null
+              test "$(cat "$HOME/.codex/auth.json")" = '{"OPENAI_API_KEY":"sk-fake"}'
+              touch "$out"
           '';
           bundled-agent-lifecycle = pkgs.runCommand "rig-bundled-agent-lifecycle"
             {
