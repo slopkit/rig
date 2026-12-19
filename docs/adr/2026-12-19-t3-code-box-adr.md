@@ -1,6 +1,6 @@
 # ADR: A rig runner doubles as a T3 Code remote environment
 
-**Status:** Accepted; amended 2026-12-19 (rule 1: loopback HTTP and a token file instead of the admin Unix socket)
+**Status:** Accepted; amended 2026-12-19 (rule 1: loopback HTTP and a token file instead of the admin Unix socket; then T3's scoped token)
 **Date:** 2026-12-19
 **Deciders:** SlopKit maintainers
 **Related:** [Agents as ACP models ADR](./2026-12-19-agents-as-acp-models-adr.md), [JWT tokens and secret bags ADR](./2026-12-19-jwt-tokens-secret-bags-adr.md), [Editor ACP proxy ADR](./2026-10-31-editor-acp-proxy-adr.md), specs: [rig box](../superpowers/specs/2026-12-19-rig-box-design.md), [agents as models](../superpowers/specs/2026-12-19-acp-agents-as-models-design.md), [T3 session lifecycle](../superpowers/specs/2026-12-19-t3-session-lifecycle-design.md), [Claude Code and Codex layers](../superpowers/specs/2026-12-19-claude-code-codex-layers-design.md), [token secret bags](../superpowers/specs/2026-12-19-token-secret-bags-design.md)
@@ -76,6 +76,15 @@ Supporting decisions:
    HTTP/WebSocket to a URL, the socket is only bridged by `rig runner
    dial-stdio`, and the token file keeps the same trust boundary (owning the
    account is the credential) without a new transport.
+   *Amended again (T3's scoped token):* the administrative token moved to
+   `~/.config/rig/box-admin-token` and stays with the runtime unit and
+   `runtime.json` (the box owner's shell). `~/.config/rig/box-runtime-token`
+   holds a JWT the installer mints after the runtime starts (`acp`,
+   `session:create`, `upload`, no agent list, label `t3 on <host>`), and
+   that JWT is what T3's server carries as `RIG_RUNTIME_TOKEN`. The
+   installer keeps it while the runtime accepts it and otherwise mints a
+   replacement that takes over the old token's sessions, so T3's threads
+   keep loading. Details: [rig box spec, T3's scoped token](../superpowers/specs/2026-12-19-rig-box-design.md#t3s-scoped-token).
 2. A session's workdir on a box is the T3 worktree, `host` kind, at the same
    path. Rig never syncs, copies or deletes a T3 worktree.
 3. Any future network isolation of sessions must keep session loopback ports

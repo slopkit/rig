@@ -79,6 +79,13 @@ record for JWT tokens.
 - Minting a child with `copyBag` decrypts the caller's bag with the caller's
   `bagIdentity` and re-encrypts each value to the child's new recipient.
 - `DELETE /v1/tokens/{jti}` — revoke with descendants.
+- (As built, for rig boxes) `POST /v1/tokens` with `replaces: <old token>`,
+  administrator only: the runtime opens the old token (signature and record,
+  ignoring expiry and revocation), copies its bag into the new one, revokes
+  it, and moves every session whose `token_jti` is the old `jti` to the new
+  one, answering `replaced: { id, sessions }`. A token it cannot open
+  replaces nothing. This is how a box re-mints T3's token without stranding
+  T3's threads (rig box spec, "T3's scoped token").
 
 CLI: `rig token mint|list|show|revoke`, `rig token secrets set|unset`.
 
