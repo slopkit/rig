@@ -53,8 +53,64 @@
             test "${builtins.concatStringsSep "," catalog.agents.devops.compose}" = "base,secret-guard,git,gitlab,github"
             test "${builtins.concatStringsSep "," catalog.agents.deepwriter.compose}" = "base,secret-guard,shell,git,git-ssh,unslop,opencode,deepseek"
             test "${catalog.agents.deepwriter.services.opencode.work.kind}" = acp
+            test "${builtins.concatStringsSep "," catalog.agents.codex.compose}" = "base,secret-guard,shell,git,git-ssh,codex,node,python,unix-tools,build-tools"
+            test "${catalog.agents.codex.services.codex.work.kind}" = acp
             touch "$out"
           '';
+          # The codex service: credentials written from env, kept when codex
+          # refreshed them, and an ACP handshake plus `session/new` against
+          # the pinned codex-acp with a fake API key. No network in the
+          # sandbox; neither call needs it.
+          bundled-codex-layer = pkgs.runCommand "rig-bundled-codex-layer"
+            {
+              agent = workspace.packages.${system}.agents-codex;
+              nativeBuildInputs = [ pkgs.codex-acp pkgs.jq ];
+            }
+            ''
+              acp="$agent/harness/codex/acp.sh"
+              jq -e '.services.codex.work.kind == "acp" and .services.codex.privileged' "$agent/services.json" >/dev/null
+              jq -e '.lifecycle.keepPaths | index("~/.codex")' "$agent/runtime.json" >/dev/null
+              jq -e '.tty.command == ["bash", "./harness/codex/tty.sh"]' "$agent/runtime.json" >/dev/null
+              test -x "$agent/packages/bin/codex"
+              test -x "$agent/packages/bin/codex-acp"
+
+              # Seeding, with a stub in place of codex-acp.
+              mkdir stub
+              printf '#!%s
+exit 0
+' "$(command -v bash)" > stub/codex-acp
+              chmod +x stub/codex-acp
+              seed() { PATH="$PWD/stub:$PATH" bash "$acp" </dev/null; }
+              export HOME="$PWD/seed"
+              auth="$HOME/.codex/auth.json"
+              CODEX_AUTH='{"tokens":{"refresh_token":"a"}}' OPENAI_API_KEY=sk-ignored seed
+              test "$(cat "$auth")" = '{"tokens":{"refresh_token":"a"}}'
+              test "$(stat -c %a "$auth")" = 600
+              # codex refreshed the tokens in place: the same env keeps them.
+              printf '{"tokens":{"refresh_token":"b"}}' > "$auth"
+              CODEX_AUTH='{"tokens":{"refresh_token":"a"}}' seed
+              test "$(cat "$auth")" = '{"tokens":{"refresh_token":"b"}}'
+              # A new secret replaces them.
+              CODEX_AUTH='{"tokens":{"refresh_token":"c"}}' seed
+              test "$(cat "$auth")" = '{"tokens":{"refresh_token":"c"}}'
+              test -w "$auth"
+
+              # Handshake against the real adapter.
+              export HOME="$PWD/home"
+              mkdir -p "$HOME/workdir"
+              err="$PWD/acp.err"
+              coproc ACP { cd "$HOME/workdir" && OPENAI_API_KEY=sk-fake NO_BROWSER=1 exec bash "$acp" 2>"$err"; }
+              send() { printf '%s\n' "$1" >&"''${ACP[1]}"; IFS= read -r -t 60 line <&"''${ACP[0]}" || { cat "$err" >&2; exit 1; }; printf '%s\n' "$line"; }
+              send '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"check","version":"0"}}}' > init.json
+              send '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"'"$HOME/workdir"'","mcpServers":[]}}' > new.json
+              kill "$ACP_PID" || true
+              jq -e '.result.protocolVersion == 1' init.json >/dev/null
+              jq -e '.result.agentCapabilities.loadSession == true' init.json >/dev/null
+              jq -e '.result.agentInfo.name == "codex-acp"' init.json >/dev/null
+              jq -e '.result.sessionId | length > 0' new.json >/dev/null
+              test "$(cat "$HOME/.codex/auth.json")" = '{"OPENAI_API_KEY":"sk-fake"}'
+              touch "$out"
+            '';
           bundled-agent-lifecycle = pkgs.runCommand "rig-bundled-agent-lifecycle"
             {
               agent = workspace.packages.${system}.agents-devops;
