@@ -38,9 +38,9 @@
           # that compose it. The flag has to survive the catalog export, hence
           # this check.
           bundled-layer-publish-opt-out = pkgs.runCommand "rig-bundled-layer-publish-opt-out" { } ''
-            test "${toString catalog.layers.chromium.publish}" = 0
-            test "${toString catalog.layers.base.publish}" = 1
-            test "${toString catalog.agents.deepwriter.publish}" = 1
+            test "${builtins.toJSON catalog.layers.chromium.publish}" = false
+            test "${builtins.toJSON catalog.layers.base.publish}" = true
+            test "${builtins.toJSON catalog.agents.deepwriter.publish}" = true
             touch "$out"
           '';
           bundled-layer-root = pkgs.runCommand "rig-bundled-layer-root" {
