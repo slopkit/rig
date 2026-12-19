@@ -97,6 +97,20 @@ There is **no** stock kubelet “Firecracker module.” Integration options (pic
 - [ ] **TTY ↔ web harness fallback** — if only web is up, TTY attach shows URL; if only TTY is up, web UI shows web shell.
 - [ ] **Writable session store follow-ups** — bwrap ≥ 0.11 capability check, overlay upper quota/GC, Attic promotion of upstream-signed paths, overlay for the `rig shell` PTY and trigger-handler probe. See [`specs/2026-10-08-writable-session-nix-store-design.md`](./specs/2026-10-08-writable-session-nix-store-design.md).
 
+## T3 Code box (parallel tracks)
+
+Promoted 2026-12-19. ADRs: [T3 Code box](../adr/2026-12-19-t3-code-box-adr.md), [agents as ACP models](../adr/2026-12-19-agents-as-acp-models-adr.md), [JWT tokens and secret bags](../adr/2026-12-19-jwt-tokens-secret-bags-adr.md). Tracks are independent; work them concurrently.
+
+- [ ] **M1** agents as ACP models — [spec](./specs/2026-12-19-acp-agents-as-models-design.md)
+- [ ] **M2a** `claude-code` layer — [spec](./specs/2026-12-19-claude-code-codex-layers-design.md)
+- [ ] **M2b** `codex` layer — same spec
+- [ ] **M3** stopped-session aging, soft fallback on load, `rig shell .` — [spec](./specs/2026-12-19-t3-session-lifecycle-design.md)
+- [ ] **M4a** NixOS module `services.rig-box` — [spec](./specs/2026-12-19-rig-box-design.md)
+- [ ] **M4b** `rig box setup` for other Linux — same spec
+- [ ] **M4c** built-in SSH server: session-addressed `exec`, `shell`, `direct-tcpip` — same spec
+- [ ] **M6** JWT tokens, secret bags, file secrets, child tokens — [spec](./specs/2026-12-19-token-secret-bags-design.md)
+- [ ] Later: session isolation (network namespaces with loopback forwarding for previews, Landlock), T3 inside a rig session, confidential VMs with attestation, T3 upstream wishes (per-provider terminal command, "Add environment → Rig")
+
 ## Protocols & clients
 
 - [ ] Native ACP remote transport once the Streamable HTTP/WebSocket RFD stabilizes (drop custom bridge if possible).
