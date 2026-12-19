@@ -407,8 +407,21 @@ in all of them.
   token (signature and record, ignoring expiry and revocation), copies its
   bag into the new one, revokes it, and moves every session whose
   `token_jti` is the old `jti` to the new one
-  (`SessionRegistry::transfer_token_sessions`); the answer reports
-  `replaced: { id, sessions }`. Alternatives: a stable parent minting
+  (`SessionRegistry::transfer_token_sessions`), so `Token::reaches_session`
+  (the one ownership rule, which matches a JWT by `token_jti`) gives them to
+  the new token on every surface. SSH keys bound to a live old token move to
+  the new one, with its bag key sealed as a binding seals it. A replacement
+  is not a revocation of the old token's work: its sessions are not retired
+  (stopped and archived) as `DELETE /v1/tokens/{id}` retires them. Tokens the
+  old one minted are revoked with it and their sessions retired. The answer
+  reports `replaced: { id, sessions, retired }`.
+- **Revoking T3's token by hand retires its threads, and re-minting gives
+  them back.** `rig token revoke` on T3's token is a revocation: its sessions
+  stop and are archived, with their files. The next `rig box token` (setup,
+  or the oneshot) replaces the revoked token, the archived sessions move to
+  the new one as they are, and each thread's next turn resumes its session
+  through `session/load`, as for any archived session. Nothing is woken
+  eagerly; a thread nobody opens stays archived and ages out as usual. Alternatives: a stable parent minting
   children does not help, because a JWT does not reach sessions its
   descendants or siblings created; matching ownership by `sub` would make
   every token with the same label share sessions. A token the runner cannot
