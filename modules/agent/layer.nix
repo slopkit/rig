@@ -139,6 +139,17 @@
             default = false;
             description = "When the secret-guard layer is composed, fake this value in unprivileged processes. Layers should only set true when secret-guard is in layerModules.";
           };
+          file = lib.mkOption {
+            type = lib.types.nullOr (lib.types.strMatching "[^/].*");
+            default = null;
+            example = ".codex/auth.json";
+            description = "Deliver this secret as a file at this path under the session home instead of an env var. The runtime writes the winning value (runner secrets < token bag < create-time env) at every start and resume; a tool may refresh the file, and a refreshed file is not written back.";
+          };
+          mode = lib.mkOption {
+            type = lib.types.strMatching "0?[0-7]{3}";
+            default = "0600";
+            description = "Permission bits of a file secret.";
+          };
         };
       });
       default = { };
