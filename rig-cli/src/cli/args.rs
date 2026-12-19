@@ -242,9 +242,10 @@ pub enum Command {
         #[arg(long)]
         runtime: Option<String>,
     },
-    /// Attach to a session shell.
+    /// Attach to a session shell. `.` or a path (`/…`, `./…`, `../…`) opens
+    /// the session working in that directory, resuming it when needed.
     Shell {
-        #[arg(value_name = "SESSION")]
+        #[arg(value_name = "SESSION|PATH")]
         target: String,
         #[arg(long)]
         script: Option<String>,
