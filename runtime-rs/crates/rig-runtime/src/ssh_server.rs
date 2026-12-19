@@ -1285,6 +1285,19 @@ mod tests {
         assert_eq!(outcome.code, Some(0), "{:?}", outcome.stderr);
         assert_eq!(outcome.stdout.len(), 300000);
 
+        // A background process outlives its exec, as T3's `nohup … serve`
+        // must, and does not hold the channel open.
+        let outcome = exec(
+            &handle,
+            "nohup sleep 30 >/dev/null 2>&1 </dev/null & echo $!",
+            b"",
+        )
+        .await;
+        assert_eq!(outcome.code, Some(0), "{:?}", outcome.stderr);
+        let pid = outcome.stdout.trim().to_string();
+        let outcome = exec(&handle, &format!("kill -0 {pid} && kill {pid}"), b"").await;
+        assert_eq!(outcome.code, Some(0), "{outcome:?}");
+
         // T3's launcher: a login shell reading its script from stdin.
         let wrapper = r#"sh -c 'case "${SHELL##*/}" in bash|zsh|ksh|fish|nu) exec "$SHELL" -l -c "exec sh -s -- key" ;; *) exec sh -l -s -- key ;; esac'"#;
         let outcome = exec(
