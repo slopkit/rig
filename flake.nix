@@ -53,7 +53,7 @@
             test "${builtins.concatStringsSep "," catalog.agents.devops.compose}" = "base,secret-guard,git,gitlab,github"
             test "${builtins.concatStringsSep "," catalog.agents.deepwriter.compose}" = "base,secret-guard,shell,git,git-ssh,unslop,opencode,deepseek"
             test "${catalog.agents.deepwriter.services.opencode.work.kind}" = acp
-            test "${builtins.concatStringsSep "," catalog.agents.codex.compose}" = "base,secret-guard,shell,git,git-ssh,codex,node,python,unix-tools,build-tools"
+            test "${builtins.concatStringsSep "," catalog.agents.codex.compose}" = "base,secret-guard,shell,git,codex,node,python,rust,go,forge,unix-tools,build-tools"
             test "${catalog.agents.codex.services.codex.work.kind}" = acp
             touch "$out"
           '';

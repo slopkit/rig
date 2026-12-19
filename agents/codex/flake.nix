@@ -1,5 +1,5 @@
 {
-  description = "rig agent: codex — OpenAI Codex over ACP with a dev toolchain";
+  description = "rig agent: codex — OpenAI Codex over ACP on the common development toolchain";
 
   # Monorepo agents import engine + layers (no path: flake inputs — those become
   # mutable locks under git+file://). Published remotes should use github:/git inputs.
@@ -17,10 +17,12 @@
         "secret-guard" = import ../../layers/secret-guard/default.nix;
         shell = import ../../layers/shell/default.nix;
         git = import ../../layers/git/default.nix;
-        "git-ssh" = import ../../layers/git-ssh/default.nix;
         codex = import ../../layers/codex/default.nix;
         node = import ../../layers/node/default.nix;
         python = import ../../layers/python/default.nix;
+        rust = import ../../layers/rust/default.nix;
+        go = import ../../layers/go/default.nix;
+        forge = import ../../layers/forge/default.nix;
         "unix-tools" = import ../../layers/unix-tools/default.nix;
         "build-tools" = import ../../layers/build-tools/default.nix;
       };
