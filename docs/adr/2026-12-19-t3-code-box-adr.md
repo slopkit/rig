@@ -1,6 +1,6 @@
 # ADR: A rig runner doubles as a T3 Code remote environment
 
-**Status:** Accepted
+**Status:** Accepted; amended 2026-12-19 (rule 1: loopback HTTP and a token file instead of the admin Unix socket)
 **Date:** 2026-12-19
 **Deciders:** SlopKit maintainers
 **Related:** [Agents as ACP models ADR](./2026-12-19-agents-as-acp-models-adr.md), [JWT tokens and secret bags ADR](./2026-12-19-jwt-tokens-secret-bags-adr.md), [Editor ACP proxy ADR](./2026-10-31-editor-acp-proxy-adr.md), specs: [rig box](../superpowers/specs/2026-12-19-rig-box-design.md), [agents as models](../superpowers/specs/2026-12-19-acp-agents-as-models-design.md), [T3 session lifecycle](../superpowers/specs/2026-12-19-t3-session-lifecycle-design.md), [Claude Code and Codex layers](../superpowers/specs/2026-12-19-claude-code-codex-layers-design.md), [token secret bags](../superpowers/specs/2026-12-19-token-secret-bags-design.md)
@@ -62,9 +62,20 @@ Supporting decisions:
 
 ## Normative rules
 
-1. A box's T3 server and runtime run as the same unprivileged user. `rig acp`
-   reaches the runtime through the admin Unix socket; no token is configured on
-   the box for its own threads.
+1. A box's T3 server and runtime run as the same unprivileged user. The
+   runtime listens in plain HTTP on loopback port 7443 (`RIG_RUNTIME_PLAIN=1`),
+   with its administrative token generated once into
+   `~/.config/rig/box-runtime-token` (64 hex characters, mode 0600) and read
+   at start, never written into a unit. T3's server carries `RIG_RUNTIME_URL`
+   and `RIG_RUNTIME_TOKEN` in its environment, so every `rig acp` it starts
+   for a thread uses the box runtime and never starts one of its own;
+   `~/.config/rig/runtime.json` names the same URL and token for `rig` in a
+   shell. Both installers (`services.rig-box`, `rig box setup`) follow this
+   convention. *Amended:* the first version said `rig acp` reaches the runtime
+   through the admin Unix socket with no token configured; `rig acp` speaks
+   HTTP/WebSocket to a URL, the socket is only bridged by `rig runner
+   dial-stdio`, and the token file keeps the same trust boundary (owning the
+   account is the credential) without a new transport.
 2. A session's workdir on a box is the T3 worktree, `host` kind, at the same
    path. Rig never syncs, copies or deletes a T3 worktree.
 3. Any future network isolation of sessions must keep session loopback ports

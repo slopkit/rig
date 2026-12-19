@@ -15,7 +15,7 @@ the box's agents, and the user can reach it from T3 desktop, web or mobile.
 
 | Component | How it runs | Notes |
 |---|---|---|
-| `rig-runtime` | user service | admin Unix socket; `RIG_RUNTIME_PLAIN=1` on loopback |
+| `rig-runtime` | user service | plain HTTP on loopback `127.0.0.1:7443` (`RIG_RUNTIME_PLAIN=1`), token in `~/.config/rig/box-runtime-token` (ADR rule 1 as amended) |
 | `t3` | user service (`t3 serve`, or `t3 up` on non-NixOS) | pinned version |
 | T3 browser | `t3 browser setup` once | headless Chromium for previews |
 | Caddy (optional) | system service | one hostname, ACME HTTP-01, proxies to T3 |
@@ -247,9 +247,8 @@ Does not work, or unverified:
 
 ## Tests
 
-- NixOS VM test (`nix flake check`): boots the module with the `echo` agent,
-  waits for T3, checks the seeded provider, runs the ACP probe through T3's
-  settings, starts a thread turn, asserts a rig session bound to the worktree.
+- NixOS VM test (`checks.x86_64-linux.rig-box`): the end-to-end check of the
+  whole box, see "NixOS module as built (M4a)" below.
 - Debian container smoke test of `rig box setup --yes` in CI.
 - Manual: desktop SSH launcher, Caddy URL from `app.t3.codes`, mobile via
   Connect, a preview of a dev server started by an agent.
@@ -306,20 +305,27 @@ not settle:
 - **System units running as the user**, not user units: `rig-box-runtime` and
   `rig-box-t3` start at boot without lingering and order against each other.
   The T3 unit `Requires` the runtime.
-- **Runtime token.** The runtime listens in plain HTTP on `runtime.port`
-  (7443, all interfaces; the firewall stays closed). Its token is generated
-  once into `~/.config/rig/box-runtime-token`; the runtime unit and T3's
-  unit read it, T3 passes `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN` to the
-  `rig acp` it starts, so `rig acp` uses the box runtime instead of starting a
-  background runtime. `~/.config/rig/runtime.json` gets the same URL and token
-  and the system sets `RIG_RUNTIME_URL`, so `rig` in a shell on the box
-  reaches it too. `rig acp` still talks HTTP over loopback, not the Unix
-  socket the ADR names.
+- **Runtime access, the same as `rig box setup`.** Plain HTTP on
+  `127.0.0.1` on `runtime.port` (7443). The unit generates the token once into
+  `~/.config/rig/box-runtime-token` (32 random bytes as 64 hex characters, no
+  newline, mode 0600), exports it as `RIG_RUNTIME_TOKEN` and runs
+  `rig runtime start --foreground`, so `runtime.json` is written by the same
+  code as on other Linux and `supervisor::background`'s plain-loopback
+  fallback finds it. `RIG_RUNTIME_BIN` names the packaged runtime. T3's unit
+  carries `RIG_RUNTIME_URL` and `RIG_RUNTIME_TOKEN`; the system also sets
+  `RIG_RUNTIME_URL` for shells.
+- **`runtime.ssh.listen`** (default off) sets `RIG_SSH_LISTEN` for the
+  runtime's built-in SSH server. Not exercised by the VM test.
 - **Provider command.** `commandPath` is `/run/current-system/sw/bin/rig`, so
   a rig upgrade changes neither T3's settings nor T3's unit.
 - **Seeding** (`nix/rig-box/seed-t3.py`) runs as `ExecStartPre` of T3's unit,
   before T3 can write the file. A refused guard prints the wizard rows to the
-  journal and T3 starts anyway. The tested T3 versions live in the script.
+  journal and T3 starts anyway. Its guard is `rigbox::t3_settings`'s:
+  0.1.10 ≤ version < 0.2.0, a `-(nightly|preview).<8 digits>.<n>` suffix
+  counts as its release line, any other suffix is refused. `t3.package`
+  defaults to the archive of `T3_PINNED_VERSION`, the nightly
+  `0.1.17-nightly.20261219.6451`, whose settings schema has the acpRegistry
+  fields (`source`, `commandPath`, `commandArgs`) the seed writes.
 - **`[acp] agents`** (`nix/rig-box/acp-agents.py`, tomlkit) is upserted before
   the runtime starts; `agents = null` leaves the config alone.
 - **`runtime.workspace`**: the runtime's working directory. A git checkout of
@@ -328,11 +334,20 @@ not settle:
 - **`t3.connectFor`** runs `t3 connect --for` once (stamp file in `~/.t3`).
   The command also tries to install T3's own background service; under a
   system unit there is no user bus, so that step reports itself unavailable.
-- **VM test** (`checks.x86_64-linux.rig-box`, `nix/rig-box/test.nix`):
-  services up as the user, environment endpoint, seeded provider next to a
-  user's own instance, idempotent seeding, `[acp] agents`, `rig` in a shell.
-  With agents as models in the tree (M1, detected by its source file), it also
-  runs `t3 thread start … --provider rig --model echo --worktree main --wait`
-  and asserts one `echo` session whose workdir is the thread's worktree,
-  `host` kind, same path in the sandbox. Without M1 it asserts that T3's probe
-  reached the box runtime through `rig acp`.
+- **VM test** (`checks.x86_64-linux.rig-box`, `nix/rig-box/test.nix`), the
+  end-to-end check of the stack, offline: services up as the user, seeded
+  provider next to a user's own instance, idempotent seeding, `[acp] agents`,
+  the token file and `runtime.json`, `rig` in a shell with and without
+  `RIG_RUNTIME_URL` (one runtime process), the `model` option of `rig acp`
+  listing echo, claude-code and codex, a T3 thread turn (`t3 thread start …
+  --provider rig --model echo --worktree main --wait`) with exactly one
+  `echo` session whose host workdir is the thread's worktree at the same
+  guest path, `rig shell .` in that worktree reaching that session, and a JWT
+  minted on the box (`acp`, `session:create`, `--agent echo`, a bag secret)
+  used by a second `rig acp --runtime http://127.0.0.1:7443` client: codex is
+  refused, echo binds, and during a held prompt the bag value is in the
+  environment of that session's harness and of no process of the thread's
+  session. A shell entry (`rig shell`) never carries the bag by design, so
+  the test reads `/proc/<pid>/environ`. claude-code and codex are listed
+  only: no credentials, no turn. Not covered: Caddy, Connect, the browser,
+  the desktop SSH launcher, the SSH server.
