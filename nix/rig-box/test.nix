@@ -1,19 +1,28 @@
-# NixOS VM test of services.rig-box: the runtime and `t3 serve` come up as
-# one user, T3's settings get the Rig provider (and keep the user's other
-# instances), `[acp] agents` lands in the rig config, and a T3 thread turn
-# runs the `echo` agent in a rig session whose workdir is the thread's
-# worktree.
+# End-to-end NixOS VM test of services.rig-box, and with it of the T3 box
+# design's tracks (agents as models, session lifecycle, tokens and bags):
+#
+# - the runtime and `t3 serve` run as one user; the box token and runtime.json
+#   follow the convention `rig box setup` shares; `rig` in a shell reaches the
+#   box runtime with or without RIG_RUNTIME_URL;
+# - T3's settings get the Rig provider (the user's other instances kept,
+#   idempotent), and `[acp] agents` lands in the rig config;
+# - `rig acp` offers those agents (echo, claude-code, codex) as the `model`
+#   option;
+# - a T3 thread turn (`t3 thread start --provider rig --model echo
+#   --worktree main --wait`) runs echo in exactly one rig session bound to the
+#   thread's worktree, and `rig shell .` in that worktree enters it;
+# - a JWT minted on the box (acp, session:create, agents = [echo], a bag
+#   secret) drives a second `rig acp --runtime http://127.0.0.1:7443` client:
+#   codex is refused, echo binds, and the session has the bag value in its
+#   environment.
 #
 # The VM has no network. The runtime builds agents from a workspace checkout
 # (services.rig-box.runtime.workspace): a copy of this repo cut down to the
 # echo agent, whose flake.lock pins the same nixpkgs as this flake. Its
 # nixpkgs source and the echo agent's outputs are in the VM's store, so the
-# runtime's `nix build` finds them valid and builds nothing.
-#
-# `agentModels` is whether this checkout's runtime offers agents as ACP
-# models (`rig acp` without `--agent`, track M1). Without it T3's Rig
-# provider has no models, and the test stops after checking that T3 sees the
-# provider.
+# runtime's `nix build` finds them valid and builds nothing. claude-code and
+# codex are only listed: they would need their harness credentials and a
+# network to run a turn.
 {
   pkgs,
   rigModule,
@@ -21,9 +30,11 @@
   workspaceSrc,
   echoAgent,
   echoRoot,
-  agentModels,
 }:
 let
+  python = pkgs.python3;
+  acpClient = "${python}/bin/python3 -I ${./acp-client.py}";
+  procEnv = "${python}/bin/python3 -I ${./proc-env.py}";
   fixtures = pkgs.writeShellScript "rig-box-test-fixtures" ''
     set -euo pipefail
     export PATH=${pkgs.lib.makeBinPath [ pkgs.git pkgs.coreutils ]}
@@ -47,6 +58,15 @@ let
       git -C ~/demo init -q
       git -C ~/demo add -A
       git -C ~/demo commit -qm demo
+    fi
+
+    # The second client's project.
+    if [ ! -d ~/client/.git ]; then
+      mkdir -p ~/client
+      echo client > ~/client/README.md
+      git -C ~/client init -q
+      git -C ~/client add -A
+      git -C ~/client commit -qm client
     fi
 
     # A settings file the user already had: seeding must keep it.
@@ -81,7 +101,11 @@ pkgs.testers.runNixOSTest {
       services.rig-box = {
         enable = true;
         user = "alice";
-        agents = [ "echo" ];
+        agents = [
+          "echo"
+          "claude-code"
+          "codex"
+        ];
         runtime.workspace = "/home/alice/agents";
         # Fast unbound-session reaping is not under test; keep logs readable.
         runtime.environment.RUST_LOG = "info";
@@ -132,6 +156,14 @@ pkgs.testers.runNixOSTest {
     def as_alice(command):
         return box.succeed(f"su - alice -c {shlex.quote(command)}")
 
+    def sessions():
+        return json.loads(
+            box.succeed(
+                "curl -sf -H \"Authorization: Bearer $(cat /home/alice/.config/rig/box-runtime-token)\""
+                " http://127.0.0.1:7443/v1/sessions"
+            )
+        )["sessions"]
+
     box.wait_for_unit("rig-box-runtime.service")
     box.wait_for_unit("rig-box-t3.service")
     box.wait_until_succeeds("curl -sf http://127.0.0.1:7443/healthz", timeout=60)
@@ -175,60 +207,116 @@ pkgs.testers.runNixOSTest {
                 "import tomllib; print(tomllib.load(open('/home/alice/.config/rig/config.toml', 'rb'))['acp']['agents'])"
             )
         ).strip()
-        assert agents == "['echo']", agents
+        assert agents == "['echo', 'claude-code', 'codex']", agents
+
+    with subtest("the runtime token and record follow the box convention"):
+        token = box.succeed("cat /home/alice/.config/rig/box-runtime-token")
+        assert len(token) == 64 and all(c in "0123456789abcdef" for c in token), repr(token)
+        mode = box.succeed("stat -c %a /home/alice/.config/rig/box-runtime-token").strip()
+        assert mode == "600", mode
+        record = json.loads(box.succeed("cat /home/alice/.config/rig/runtime.json"))
+        assert record["url"] == "http://127.0.0.1:7443" and record["token"] == token, record
 
     with subtest("rig in the user's shell reaches the box runtime"):
         as_alice("rig session list --json")
-        # It must not have started a background runtime of its own.
-        runtimes = box.succeed("pgrep -u alice -x rig-runtime || pgrep -u alice -f bin/rig-runtime").split()
+        # Without RIG_RUNTIME_URL too: runtime.json names the box runtime.
+        as_alice("env -u RIG_RUNTIME_URL rig session list --json")
+        # Neither started a background runtime of its own.
+        runtimes = box.succeed("pgrep -u alice -f 'bin/rig-runtime$'").split()
         assert len(runtimes) == 1, runtimes
+
+    with subtest("rig acp offers the configured agents as the model option"):
+        # (a) and (d): the box's [acp] agents, claude-code and codex included
+        # (listed, not built: no credentials, no turn).
+        report = json.loads(as_alice(
+            "${acpClient} /home/alice/client -- rig acp"
+        ))
+        assert report["models"][:3] == ["echo", "claude-code", "codex"], report
 
     as_alice("t3 project add /home/alice/demo")
 
-    ${
-      if agentModels then
-        ''
-          with subtest("a T3 thread turn runs the echo agent in a rig session on its worktree"):
-              # T3 probes the provider at startup; the picker lists the box's
-              # agents once the probe finished.
-              out = box.wait_until_succeeds(
-                  "su - alice -c 't3 thread start /home/alice/demo hello"
-                  " --provider rig --model echo --worktree main --wait --json'",
-                  timeout=300,
-              )
-              print(out)
-              turn = json.loads(out)
-              assert turn["status"] == "completed" and turn["reply"], turn
-              sessions = json.loads(
-                  box.succeed(
-                      "curl -sf -H \"Authorization: Bearer $(cat /home/alice/.config/rig/box-runtime-token)\""
-                      " http://127.0.0.1:7443/v1/sessions"
-                  )
-              )["sessions"]
-              print(json.dumps(sessions, indent=2))
-              bound = [s for s in sessions if s.get("agent") == "echo"]
-              assert len(bound) == 1, sessions
-              workdir = bound[0]["workdir"]
-              path = workdir["path"]
-              # The thread's worktree, bound in place: same path on the host
-              # and in the sandbox, no copy.
-              assert workdir["kind"] == "host", workdir
-              assert path.startswith("/home/alice/.t3/worktrees/demo/"), path
-              assert bound[0]["fs"]["guestWorkdir"] == path, bound[0]["fs"]
-              as_alice(f"git -C {shlex.quote(path)} rev-parse --is-inside-work-tree")
-        ''
-      else
-        ''
-          with subtest("T3 probes the Rig provider through the box runtime"):
-              # T3 starts `rig acp` and its probe's session/new reaches the
-              # box runtime. Without agents as models (track M1) that
-              # session/new is refused for want of an agent, the provider
-              # offers no model, and a thread cannot pick the echo agent.
-              box.wait_until_succeeds(
-                  "journalctl -u rig-box-runtime --no-pager | grep -q 'method=\"session/new\"'",
-                  timeout=120,
-              )
-        ''
-    }
+    with subtest("a T3 thread turn runs the echo agent in a rig session on its worktree"):
+        # T3 probes the provider at startup; the picker lists the box's
+        # agents once the probe finished.
+        out = box.wait_until_succeeds(
+            "su - alice -c 't3 thread start /home/alice/demo hello"
+            " --provider rig --model echo --worktree main --wait --json'",
+            timeout=300,
+        )
+        print(out)
+        turn = json.loads(out)
+        assert turn["status"] == "completed" and turn["reply"], turn
+        bound = [s for s in sessions() if s.get("agent") == "echo"]
+        print(json.dumps(bound, indent=2))
+        assert len(bound) == 1, bound
+        thread_session = bound[0]
+        workdir = thread_session["workdir"]
+        worktree = workdir["path"]
+        # The thread's worktree, bound in place: same path on the host and
+        # in the sandbox, no copy.
+        assert workdir["kind"] == "host", workdir
+        assert worktree.startswith("/home/alice/.t3/worktrees/demo/"), worktree
+        assert thread_session["fs"]["guestWorkdir"] == worktree, thread_session["fs"]
+        as_alice(f"git -C {shlex.quote(worktree)} rev-parse --is-inside-work-tree")
+
+    with subtest("rig shell . in the thread's worktree enters that thread's session"):
+        # (c)
+        out = as_alice(
+            f"cd {shlex.quote(worktree)} && rig shell . --script 'echo id=$RIG_SESSION_ID; pwd'"
+        )
+        print(out)
+        assert f"id={thread_session['id']}" in out, out
+        assert worktree in out, out
+
+    with subtest("a JWT client gets its bag and only its agents"):
+        # (b) A token minted on the box for a second client: acp and
+        # session:create, the echo agent only, a secret in its bag.
+        minted = json.loads(as_alice(
+            "rig token mint --json --label client --scope acp --scope session:create --agent echo"
+        ))
+        print(json.dumps({k: v for k, v in minted.items() if k != "token"}))
+        jwt = minted["token"]
+        token_id = minted["id"]
+        as_alice(f"printf box-bag-value | rig token secrets set {token_id} BOX_BAG_SECRET")
+        # The client binds echo and prompts it with a script that holds the
+        # turn open, so its harness is alive while the test reads its env.
+        # A shell does not carry the bag (only the harness and the session's
+        # processes do), so the check reads the harness's /proc environ.
+        hold = json.dumps({"chunks": [{"message": "bag check"}, {"delay": 45000}]})
+        box.succeed(
+            "su - alice -c " + shlex.quote(
+                f"RIG_RUNTIME_TOKEN={jwt} setsid ${acpClient} /home/alice/client"
+                f" --refuse codex --bind echo --prompt {shlex.quote(hold)}"
+                " -- rig acp --runtime http://127.0.0.1:7443"
+                " >/tmp/client.json 2>/tmp/client.err </dev/null &"
+            )
+        )
+        box.wait_until_succeeds(
+            "${procEnv} BOX_BAG_SECRET=box-bag-value | jq -e 'length > 0'",
+            timeout=180,
+        )
+        holders = json.loads(box.succeed("${procEnv} BOX_BAG_SECRET=box-bag-value"))
+        print(json.dumps(holders))
+        box.wait_until_succeeds("jq -e .stopReason /tmp/client.json", timeout=180)
+        report = json.loads(box.succeed("cat /tmp/client.json"))
+        print(json.dumps(report))
+        # The agents claim filters the picker and the bind.
+        assert report["models"][:1] == ["echo"], report
+        assert not any(m.startswith(("codex", "claude-code")) for m in report["models"]), report
+        assert report["refused"]["codex"], report
+        assert report["bound"]["echo"] is True, report
+        assert report["stopReason"] == "end_turn", report
+        client_id = report["sessionId"]
+        # Every process holding the bag runs in the client's session, none in
+        # the thread's.
+        for holder in holders:
+            chain = " ".join(holder["chain"])
+            assert client_id in chain, holder
+            assert thread_session["id"] not in chain, holder
+        record = json.loads(box.succeed(
+            "curl -sf -H \"Authorization: Bearer $(cat /home/alice/.config/rig/box-runtime-token)\""
+            f" http://127.0.0.1:7443/v1/sessions/{client_id}"
+        ))
+        assert record["agent"] == "echo", record
   '';
 }

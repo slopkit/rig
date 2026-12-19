@@ -264,7 +264,6 @@
           workspaceSrc = boxTestWorkspace;
           echoAgent = packages.x86_64-linux.agents-echo;
           echoRoot = packages.x86_64-linux.agents-echo-root;
-          agentModels = builtins.pathExists ./runtime-rs/crates/rig-runtime-core/src/acp_catalog.rs;
         };
       };
     in {
