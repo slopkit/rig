@@ -721,6 +721,12 @@ fn build_agent(
                 let mut spec = new_session_spec(agent, backend, workdir, cwd, id);
                 spec.bag = bag;
                 spec.creator_token = caller.as_ref().and_then(Token::creator_token);
+                if let Some(name) = rig.name.as_deref() {
+                    if name.trim().is_empty() {
+                        return Err(invalid_params("_meta.rig.name is empty"));
+                    }
+                    spec.name = Some(name.to_string());
+                }
                 // An editor's `session/new` must not wait for an image pull or
                 // a build. The record exists as `creating` right away; the first
                 // prompt waits for it to settle, and the paths arrive as a
@@ -1446,6 +1452,12 @@ struct RigMeta {
     agent: Option<String>,
     backend: Option<String>,
     workdir: Option<WorkdirSpec>,
+    /// The session's name, as `POST /v1/sessions` takes it. Names are unique
+    /// on the runner, so a taken one fails `session/new`; a client that
+    /// shares one session between processes (the memory layer's `ask`)
+    /// creates by name and looks the session up with `session/list`, whose
+    /// `title` is the name. Without it the runner allocates one.
+    name: Option<String>,
 }
 
 fn rig_meta(meta: &Option<Meta>) -> Result<RigMeta, agent_client_protocol::Error> {
@@ -1918,6 +1930,7 @@ mod tests {
             workdir: Some(WorkdirSpec::Persistent {
                 name: "editor".to_string(),
             }),
+            name: None,
         };
         let (workdir, guest) =
             session_target(&new_request("/home/dev/project"), &rig).expect("target");
@@ -2873,6 +2886,46 @@ mod tests {
         assert_eq!(
             foreign["error"]["message"],
             json!(format!("unknown session {someone_elses}"))
+        );
+
+        // `_meta.rig.name` names the session: `session/list` shows it as the
+        // title, and a second create under the same name fails.
+        let named_new = json!({
+            "cwd": "/home/dev/project",
+            "mcpServers": [],
+            "_meta": {"rig": {
+                "agent": "echo",
+                "name": "memory-ask-shared",
+                "workdir": {"kind": "persistent", "name": "project"},
+            }},
+        });
+        let named = wire.call("session/new", named_new.clone()).await;
+        let named_id = named["result"]["sessionId"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        assert_eq!(
+            registry.get(&named_id).unwrap().unwrap().name.as_deref(),
+            Some("memory-ask-shared")
+        );
+        let listed = wire
+            .call("session/list", json!({"_meta": {"rig": {"agent": "echo"}}}))
+            .await;
+        assert!(
+            listed["result"]["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["sessionId"] == json!(named_id)
+                    && s["title"] == json!("memory-ask-shared")),
+            "{listed}"
+        );
+        let taken = wire.call("session/new", named_new).await;
+        assert!(
+            taken["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("already exists")),
+            "{taken}"
         );
     }
 
