@@ -63,6 +63,9 @@ only the token carries.
 1. The runner is the only issuer. No offline minting, no client-held signing
    keys.
 2. A copy of the runner's data directory alone must not reveal any bag value.
+   (Amended below: two copies need only the runner key, which lives in the
+   data directory: live sessions' sealed bags, and the bag key of a JWT that
+   has an SSH key bound.)
 3. Bag values never appear in logs, API responses, transcripts or overlays.
 4. A child never exceeds its parent: scopes, agents, expiry.
 5. Revocation is a `jti` denylist checked on every request and cascades to
@@ -71,7 +74,7 @@ only the token carries.
 ## Threat model
 
 Protected: theft of the data directory, backups or `tokens.json` (bags need the
-token). Limited: a leaked token can create sessions that receive the bag, but
+token; see the 2026-12-19 amendment for JWTs with a bound SSH key). Limited: a leaked token can create sessions that receive the bag, but
 cannot read values through the API. Accepted: the runner operator or root at
 runtime sees plaintext, because the runtime injects it. Live sessions' sealed
 copies need only the runner key; that is the price of unattended resume.
@@ -104,6 +107,43 @@ RSA and the NIST curves among them); the runtime links ring and no C crypto
 library. The seal gives the same property (only the runner opens the claims)
 and the JWS inside is standard (`jwt::compact_jws` rebuilds it). Tokens start
 `rigjwt1.` and stay under a kilobyte. Details in the spec.
+
+## Amendment (2026-12-19, finishing M6)
+
+**SSH keys carry their JWT's bag.** An SSH key logs in as the token it is
+bound to, but a login carries no token, so a session a JWT's key started got
+an empty bag until the JWT itself came by. Binding a key to a JWT (`POST
+/v1/ssh-keys` with that JWT) now also stores the JWT's `bagIdentity` sealed
+to the runner key in the token's record (`sshBagKey`); a login with the key
+opens it, and sessions the key starts get the bag at once. The holder asks for
+this by binding the key: the runner holding the bag key on the key's behalf is
+what a login without the token needs. The sealed key goes with the last bound
+key and on revocation. Alternatives rejected: sealing to the user's SSH key
+(the runner never holds its private half), keeping the key in memory only
+(lost on every restart, which is when sessions resume).
+
+Threat model, changed: a copy of the data directory *with* `runner/identity`
+opens the bag of every JWT that has an SSH key bound, as it already opens the
+sealed bag copies of live sessions. A copy without `runner/identity`, or the
+bags of JWTs without bound keys, still reveal nothing. Operators who back up
+the data directory should keep `runner/identity` out of that backup, or not
+bind SSH keys to JWTs whose bags matter.
+
+**Revocation retires sessions.** Revoking a token stops and archives every
+session it or a descendant created, after dropping the session's sealed copy
+of the bag; unbound sessions are deleted. Files and transcript stay for the
+administrator. Keeping them running (the first implementation) let a revoked
+token's secrets keep working in sessions nobody but the administrator could
+reach any more.
+
+**Who reaches a session.** One rule (`Token::reaches_session`) for every
+surface: the administrator every session, a session-bound token its session,
+any other token the sessions it created. Opaque tokens bound to no session (a
+connect link's, since M4c able to list and resume every session through the
+routes `rig shell` uses) now record themselves as a session's `creatorToken`
+and reach only those, plus a session an administrator hands them (a connect
+ticket minted on that session's page). Sessions created before this have no creator and only
+the administrator reaches them.
 
 ## Consequences
 

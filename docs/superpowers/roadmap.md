@@ -109,7 +109,7 @@ Promoted 2026-12-19. ADRs: [T3 Code box](../adr/2026-12-19-t3-code-box-adr.md), 
 - [x] **M4a** NixOS module `services.rig-box` — [spec](./specs/2026-12-19-rig-box-design.md); `nixosModules.rig-box`, end-to-end VM test `checks.x86_64-linux.rig-box`
 - [x] **M4b** `rig box setup` for other Linux — same spec (`rig box setup`, `rig box status`)
 - [x] **M4c** built-in SSH server: session-addressed `exec`, `shell`, `direct-tcpip` — same spec
-- [ ] **M6** JWT tokens, secret bags, file secrets, child tokens — [spec](./specs/2026-12-19-token-secret-bags-design.md). Partial: format, bags, children, session injection and reseal, file secrets and the CLI landed; ACP `session/new` and the bind apply `agents` and bags; left: the web create form (admin-only today), Agency moving to child tokens.
+- [x] **M6** JWT tokens, secret bags, file secrets, child tokens — [spec](./specs/2026-12-19-token-secret-bags-design.md). Done: format, bags, children, injection and reseal, file secrets, CLI, ACP over WebSocket and HTTP, the web start form, SSH keys carrying their JWT's bag, revocation retiring sessions, one ownership rule (connect-link tokens reach only their own sessions). Not done, by design: the Firecracker backend's env (stub), Agency moving to child tokens (its own repository; the calls are in the spec's "What Agency calls").
 - [ ] Later: session isolation (network namespaces with loopback forwarding for previews, Landlock), T3 inside a rig session, confidential VMs with attestation, T3 upstream wishes (per-provider terminal command, "Add environment → Rig")
 
 ## Protocols & clients
