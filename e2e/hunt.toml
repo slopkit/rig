@@ -22,3 +22,9 @@ command = ["agent-browser"]
 # does not open. Drop the flag once the kit host allows those two headers or
 # Hunt scopes its headers per origin (hunt docs/browser.md, "Known limit").
 args = ["--args", "--disable-web-security"]
+
+[server]
+# The hosted Hunt service: Baseline images, runs and the Experience Map
+# (slopkit/hunt docs/hosted.md). The token is read from HUNT_TOKEN.
+url = "https://hunt-server.slopkit.dev"
+project = "rig"

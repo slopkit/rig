@@ -49,7 +49,7 @@ The runtime needs the `echo` agent, started by name: pulled (`rig agent import`)
 
 ## Baseline
 
-A Screen's screenshot is compared with the Baseline in `e2e/features/__snapshots__/`. None is committed: the first run writes it (`hunt run`, or `-u` to replace it), and the Baseline belongs to the Reference Environment, so it is committed after a run there. On any other machine without the Baseline's images a differing screenshot is "unverified", not a failure. The Sessions list, its counters, the version and the Session's name and status are masked, and `tolerance_percent = 1.0` in `e2e/hunt.toml` covers the uptimes inside the chat's shadow DOM.
+A Screen's screenshot is compared with the Baseline in `e2e/features/__snapshots__/`. None is committed: the first run writes it (`hunt run`, or `-u` to replace it), and the Baseline belongs to the Reference Environment, so it is committed after a run there. On any other machine without the Baseline's images a differing screenshot is "unverified", not a failure. `[server]` in `e2e/hunt.toml` points at the hosted Hunt service (`https://hunt-server.slopkit.dev`, project `rig`): with `HUNT_TOKEN` set, `hunt run` fetches the Baseline images it lacks and `hunt upload` publishes the run there. The agency tester gets that token from the runtime (`deploy.nix`). The Sessions list, its counters, the version and the Session's name and status are masked, and `tolerance_percent = 1.0` in `e2e/hunt.toml` covers the uptimes inside the chat's shadow DOM.
 
 ## Things to know
 
