@@ -4111,6 +4111,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "url",
  "uuid",
  "webpki-roots",
@@ -4163,9 +4164,12 @@ dependencies = [
 name = "rig-runtime-core"
 version = "0.0.0"
 dependencies = [
+ "age",
  "async-trait",
  "base64 0.22.1",
+ "bech32",
  "chrono",
+ "ed25519-dalek",
  "futures-util",
  "hex",
  "libc",
@@ -4180,6 +4184,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
  "url",
  "uuid",
  "zstd",

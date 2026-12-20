@@ -1,6 +1,7 @@
 # Hunt end-to-end tests for the Rig runtime's web UI. The Environment under
 # test is a running runtime, named by RIG_RUNTIME_URL and RIG_RUNTIME_TOKEN
-# (see README.md). `scripts/test-e2e.sh` starts a local one.
+# (see docs/e2e.md). `scripts/test-e2e.sh` starts a local one; on a merge
+# request preview the token is in the `deploy_review` job's artifacts.
 features = "features"
 steps = ["steps/**/*.ts"]
 runtime = ["node"]
@@ -21,3 +22,9 @@ command = ["agent-browser"]
 # does not open. Drop the flag once the kit host allows those two headers or
 # Hunt scopes its headers per origin (hunt docs/browser.md, "Known limit").
 args = ["--args", "--disable-web-security"]
+
+[server]
+# The hosted Hunt service: Baseline images, runs and the Experience Map
+# (slopkit/hunt docs/hosted.md). The token is read from HUNT_TOKEN.
+url = "https://hunt-server.slopkit.dev"
+project = "rig"

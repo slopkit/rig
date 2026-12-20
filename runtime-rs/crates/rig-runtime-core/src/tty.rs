@@ -15,8 +15,7 @@ use serde::Deserialize;
 
 use crate::bwrap::{bwrap_enter_args, BwrapOpts, GUEST_HOME};
 use crate::harness_runner::{
-    context_env_from_context, harness_process_id, resolve_harness_run, session_secrets_for_root,
-    HarnessJson,
+    context_env_from_context, harness_process_id, resolve_harness_run, HarnessJson,
 };
 use crate::secret_guard::{apply_secret_guard, ApplySecretGuardOpts};
 use crate::session::SessionRecord;
@@ -53,10 +52,7 @@ pub fn tty_env(
     surface: &TtySurface,
     home_dir: &Path,
 ) -> Vec<(String, String)> {
-    let mut env = session_secrets_for_root(home_dir);
-    for (key, value) in &session.env {
-        set(&mut env, key, value);
-    }
+    let mut env = crate::session_secrets::session_secret_env(session, home_dir);
     let context = read_session_context(home_dir);
     for (key, value) in context_env_from_context(home_dir, &context) {
         set(&mut env, &key, &value);

@@ -58,6 +58,13 @@ pub struct PromptSessionTarget {
     /// Per-session env supplied by the trigger request (e.g. the role PAT).
     /// Applied only at create; the persisted record carries it afterwards.
     pub env: std::collections::BTreeMap<String, String>,
+    /// The secret bag of the token the trigger request carried
+    /// (`Authorization: Bearer`), if any. Applied only at create: the session
+    /// then belongs to that token, as one created by `POST /v1/sessions` does.
+    pub bag: Option<crate::session::SessionBag>,
+    /// The non-JWT, non-administrative token the request carried, recorded as
+    /// the session's creator (`Token::creator_token`).
+    pub creator_token: Option<String>,
 }
 
 pub fn default_session_name(agent: &str) -> String {
@@ -104,6 +111,8 @@ pub fn prompt_session_target(
         workdir: workdir_from_query(&ctx.query),
         pinned: requested.is_some(),
         env: std::collections::BTreeMap::new(),
+        bag: None,
+        creator_token: None,
     }
 }
 
@@ -282,6 +291,8 @@ async fn create_trigger_session(
         workspace: None,
         pull: Default::default(),
         home_seed: None,
+        bag: target.bag.clone(),
+        creator_token: target.creator_token.clone(),
     };
     match registry.create(&mut spec).await {
         Ok(session) if session.status == SessionStatus::Failed => {

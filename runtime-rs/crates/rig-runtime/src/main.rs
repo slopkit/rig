@@ -31,6 +31,7 @@ mod reject;
 mod runner;
 mod ssh_server;
 mod store_push;
+mod token_routes;
 mod web;
 mod webhooks;
 mod ws;
@@ -64,6 +65,8 @@ pub(crate) struct AppState {
     pub(crate) device: Arc<rig_runtime_core::tokens::DeviceFlow>,
     /// The listener speaks plain HTTP (behind a proxy, or a test).
     pub(crate) plain: bool,
+    /// `/v1/acp` over HTTP for non-administrative tokens: one router each.
+    pub(crate) acp_http: Arc<acp_transport::HttpRouters>,
 }
 
 #[tokio::main]
@@ -101,6 +104,12 @@ async fn main() {
     registry.set_transcript_retention(std::time::Duration::from_millis(
         config.transcript_retention_ms,
     ));
+    registry.set_unbound_ttl(std::time::Duration::from_millis(
+        config.unbound_session_ttl_ms,
+    ));
+    registry.set_stopped_archive_after(std::time::Duration::from_millis(
+        config.session_stopped_archive_after_ms,
+    ));
     tracing::info!(
         "{} {} listening on :{} (plain={})",
         SERVICE,
@@ -128,19 +137,14 @@ async fn main() {
     let gc_permits = Arc::new(tokio::sync::Semaphore::new(
         config.gc_max_concurrency.max(1),
     ));
+    let tokens = match open_tokens(&config.token, &config.data_dir, &registry) {
+        Ok(tokens) => tokens,
+        Err(err) => exit_with(format!("{SERVICE}: {err}")),
+    };
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
-        tokens: Arc::new(
-            match TokenStore::with_durable_file(
-                config.token.clone(),
-                TokenStore::DEFAULT_SESSION_TTL_MS,
-                &config.data_dir.join("runner").join("tokens.json"),
-            ) {
-                Ok(tokens) => tokens,
-                Err(err) => exit_with(format!("{SERVICE}: {err}")),
-            },
-        ),
+        tokens: Arc::new(tokens),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         repositories: Arc::new(load_user_repositories()),
         data_dir: config.data_dir.clone(),
@@ -151,6 +155,7 @@ async fn main() {
         gc_permits: gc_permits.clone(),
         device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
         plain: config.plain,
+        acp_http: Default::default(),
     };
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
@@ -163,11 +168,12 @@ async fn main() {
         loop {
             interval.tick().await;
             match reaper.run_lifecycle_pass(chrono::Utc::now()).await {
-                Ok(report) if report.archived > 0 || report.recycled > 0 => {
+                Ok(report) if report.archived > 0 || report.recycled > 0 || report.unbound > 0 => {
                     tracing::info!(
-                        "lifecycle pass: archived={} recycled={}",
+                        "lifecycle pass: archived={} recycled={} unbound={}",
                         report.archived,
-                        report.recycled
+                        report.recycled,
+                        report.unbound
                     );
                 }
                 Ok(_) => {}
@@ -214,10 +220,9 @@ async fn main() {
         .filter(|v| !v.is_empty())
     {
         let app = router(state.clone());
-        let tokens = state.tokens.clone();
-        let registry = state.registry.clone();
+        let ssh_state = state.clone();
         tokio::spawn(async move {
-            if let Err(err) = ssh_server::serve(addr, registry.identity(), tokens, app).await {
+            if let Err(err) = ssh_server::serve(addr, ssh_state, app).await {
                 tracing::warn!("no SSH server: {err}");
             }
         });
@@ -372,6 +377,24 @@ async fn serve_unix(path: &std::path::Path, app: Router, token: String) -> Resul
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }
 
+/// Every credential store: opaque durable tokens in `runner/tokens.json`, JWT
+/// tokens and their bags in `runner/tokens/` and `runner/revoked.json`.
+fn open_tokens(
+    global: &str,
+    data_dir: &std::path::Path,
+    registry: &SessionRegistry,
+) -> Result<TokenStore, RigError> {
+    let runner_dir = data_dir.join("runner");
+    let bags =
+        rig_runtime_core::token_bags::TokenBags::load(registry.identity().clone(), &runner_dir)?;
+    Ok(TokenStore::with_durable_file(
+        global.to_string(),
+        TokenStore::DEFAULT_SESSION_TTL_MS,
+        &runner_dir.join("tokens.json"),
+    )?
+    .with_jwt(bags))
+}
+
 fn exit_with(message: String) -> ! {
     eprintln!("{message}");
     std::process::exit(1)
@@ -416,8 +439,6 @@ fn router(state: AppState) -> Router {
         .route("/login-tickets", post(mint_login_ticket))
         .route("/connect-tickets", post(mint_connect_ticket))
         .route("/gc", post(run_gc))
-        .route("/tokens", get(runner::list_tokens))
-        .route("/tokens/{id}", axum::routing::delete(runner::revoke_token))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer,
@@ -430,6 +451,9 @@ fn router(state: AppState) -> Router {
                 .route("/sessions/{id}/tty/ws", get(ws::tty_ws))
                 .route("/sessions/{id}/exec/ws", get(ws::exec_ws)),
         )
+        // `/v1/tokens`: administrative, or a JWT acting on itself and its
+        // descendants; checked in the handlers.
+        .merge(token_routes::routes())
         // The ticket is the credential here, so this route sits outside the
         // bearer layer on purpose.
         .merge(
@@ -454,15 +478,9 @@ fn router(state: AppState) -> Router {
         .merge(transcripts);
 
     let web = web::routes(state.clone());
-    let acp = acp_transport::acp_router(
-        state.registry.clone(),
-        state.data_dir.clone(),
-        state.tokens.clone(),
-    )
-    .layer(middleware::from_fn_with_state(
-        state.clone(),
-        acp_transport::acp_auth,
-    ));
+    let acp = acp_transport::acp_router(state.registry.clone(), state.tokens.clone()).layer(
+        middleware::from_fn_with_state(state.clone(), acp_transport::acp_auth),
+    );
     Router::new()
         .route("/healthz", get(healthz))
         .route("/.well-known/rig", get(runner::well_known))
@@ -470,8 +488,14 @@ fn router(state: AppState) -> Router {
         .nest("/v1", api)
         .merge(session_data_routes(state.clone()))
         .merge(web)
-        .with_state(state)
+        .with_state(state.clone())
         .merge(acp)
+        // A request carrying the JWT a session was created with reseals that
+        // session's copy of the token's bag.
+        .layer(middleware::from_fn_with_state(
+            state,
+            token_routes::refresh_bags,
+        ))
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -506,10 +530,60 @@ async fn require_bearer(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if authorized_admin(&state, request.headers()) {
-        next.run(request).await
-    } else {
-        reject::unauthorized()
+    let Some(token) = authenticate(&state, request.headers()) else {
+        return reject::unauthorized();
+    };
+    if token.is_administrative() {
+        return next.run(request).await;
+    }
+    // What `rig shell <session>` and `rig shell .` call, for a token that may
+    // enter the session (`ws::may_enter`). One it may not enter reads as
+    // missing, as on the ACP transport.
+    match enter_route(request.method(), request.uri().path()) {
+        Some(EnterRoute::List) if token.allows(scope::ACP) => next.run(request).await,
+        Some(EnterRoute::Session(target)) if token.allows(scope::ACP) => {
+            match state.registry.resolve(&target) {
+                Ok(Some(session)) if ws::may_enter(&token, &session) => next.run(request).await,
+                _ => not_found("session", &target),
+            }
+        }
+        _ => reject::unauthorized(),
+    }
+}
+
+/// An administrative route a token that may enter a session also reaches.
+#[derive(Debug, PartialEq)]
+enum EnterRoute {
+    /// `GET /v1/sessions`, answered with the sessions the token may enter.
+    List,
+    /// A read, the shell info or a resume of one session (id or name).
+    Session(String),
+}
+
+fn enter_route(method: &axum::http::Method, path: &str) -> Option<EnterRoute> {
+    use axum::http::Method;
+    let path = path.strip_prefix("/v1").unwrap_or(path);
+    let rest = path.strip_prefix("/sessions")?;
+    let segments: Vec<String> = rest
+        .split('/')
+        .skip(1)
+        .map(|segment| {
+            url::form_urlencoded::parse(format!("v={segment}").as_bytes())
+                .next()
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match (method, segments.as_slice()) {
+        (&Method::GET, []) | (&Method::GET, [""]) => Some(EnterRoute::List),
+        (&Method::GET, ["by-name", name]) => Some(EnterRoute::Session(name.to_string())),
+        (&Method::GET, [id]) | (&Method::GET, [id, "shell"]) | (&Method::POST, [id, "resume"])
+            if !id.is_empty() && *id != "by-name" && *id != "import" =>
+        {
+            Some(EnterRoute::Session(id.to_string()))
+        }
+        _ => None,
     }
 }
 
@@ -548,7 +622,7 @@ pub(crate) fn presented_credential(headers: &HeaderMap) -> Option<String> {
 }
 
 /// The `Authorization: Bearer` secret alone, without the cookie fallback.
-fn bearer_credential(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer_credential(headers: &HeaderMap) -> Option<String> {
     let value = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())?;
@@ -615,16 +689,45 @@ async fn require_session_create(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct ConnectTicketBody {
+    /// A session (id or name) to hand to the token the ticket redeems into:
+    /// the session page's "Connect an editor" sends it, so the pinned
+    /// `rig acp --session` reaches a session that token did not create.
+    #[serde(default)]
+    session: Option<String>,
+}
+
 /// `POST /v1/connect-tickets` — mint a one-time ticket an editor link carries.
 ///
 /// A URL ends up in history and logs, so a ticket is the only credential that may
 /// travel in one. Redeeming it yields a scoped token, never the administrative
-/// secret.
-async fn mint_connect_ticket(State(state): State<AppState>) -> Response {
-    let minted = state.tokens.mint(TokenSpec::ticket(
-        &CONNECT_SCOPES,
-        TokenStore::DEFAULT_TICKET_TTL_MS,
-    ));
+/// secret. With `{ "session": … }` the token also reaches that session.
+async fn mint_connect_ticket(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+    // No body (what older pages and the CLI send) mints a plain ticket.
+    let body: ConnectTicketBody = if body.iter().all(u8::is_ascii_whitespace) {
+        ConnectTicketBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, format!("invalid body: {err}\n")).into_response()
+            }
+        }
+    };
+    let handed = match body.session.as_deref().filter(|s| !s.is_empty()) {
+        Some(session) => match state.registry.resolve(session) {
+            Ok(Some(record)) => Some(record.id),
+            Ok(None) => return not_found("session", session),
+            Err(err) => return internal(err),
+        },
+        None => None,
+    };
+    let mut spec = TokenSpec::ticket(&CONNECT_SCOPES, TokenStore::DEFAULT_TICKET_TTL_MS);
+    // A ticket is never validated as a reusable token, so the session it
+    // names is a note for the redeem, not a binding.
+    spec.session_id = handed;
+    let minted = state.tokens.mint(spec);
     (
         StatusCode::CREATED,
         Json(json!({
@@ -676,6 +779,12 @@ async fn redeem_connect_ticket(
         Ok(minted) => minted,
         Err(err) => return internal(err),
     };
+    // A ticket from a session's page hands that session to the new token.
+    if let (Some(session), Some(id)) = (&ticket.session_id, &minted.record.opaque_id) {
+        if let Err(err) = state.registry.hand_to(session, id) {
+            return internal(err);
+        }
+    }
     (
         StatusCode::CREATED,
         Json(json!({
@@ -715,8 +824,31 @@ struct CreateSessionBody {
 
 async fn create_session(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<CreateSessionBody>,
 ) -> Response {
+    // The layer already admitted the caller; a JWT also limits the agents and
+    // brings its bag, and any non-administrative caller is recorded as the
+    // session's creator (`Token::reaches_session`).
+    let caller = authenticate(&state, &headers);
+    if let Some(caller) = &caller {
+        if !caller.admits_agent(&body.agent) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(
+                    json!({ "error": format!("this token cannot create {} sessions", body.agent) }),
+                ),
+            )
+                .into_response();
+        }
+    }
+    let bag = match caller.as_ref() {
+        Some(caller) => match state.tokens.creation_bag(caller) {
+            Ok(bag) => bag,
+            Err(err) => return internal(err),
+        },
+        None => None,
+    };
     let backend = body.backend.unwrap_or_else(|| "nix".to_string());
     let mut spec = SessionSpec {
         id: uuid::Uuid::new_v4().to_string(),
@@ -730,6 +862,8 @@ async fn create_session(
         workspace: body.workspace,
         pull: body.pull,
         home_seed: None,
+        bag,
+        creator_token: caller.as_ref().and_then(Token::creator_token),
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
@@ -743,11 +877,23 @@ async fn create_session(
 
 async fn list_sessions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
     let include = params.get("include").map(String::as_str).unwrap_or("");
+    // `require_bearer` let a non-administrative token through only to list
+    // the sessions it may enter.
+    let caller = authenticate(&state, &headers).filter(|token| !token.is_administrative());
     match state.registry.list() {
         Ok(sessions) => {
+            let sessions: Vec<SessionRecord> = sessions
+                .into_iter()
+                .filter(|session| {
+                    caller
+                        .as_ref()
+                        .is_none_or(|token| ws::may_enter(token, session))
+                })
+                .collect();
             let sessions =
                 rig_runtime_core::session::filter_sessions_for_include(sessions, include);
             Json(json!({ "sessions": sessions })).into_response()
@@ -1056,8 +1202,21 @@ async fn session_data_auth(
     } else {
         &[scope::CONTEXT, scope::GIT, scope::ACP]
     };
-    if !token.admits(&id) || !token.allows_any(required) {
+    if !token.allows_any(required) {
         return reject::unauthorized();
+    }
+    // The path names a session by id or name; a token reaches the session it
+    // is bound to or the ones it created (`Token::reaches_session`).
+    if !token.is_administrative() {
+        let reached = state
+            .registry
+            .resolve(&id)
+            .ok()
+            .flatten()
+            .is_some_and(|session| token.reaches_session(&session));
+        if !reached {
+            return reject::unauthorized();
+        }
     }
     next.run(request).await
 }
@@ -1594,14 +1753,14 @@ pub(crate) fn internal(err: rig_core::core::error::RigError) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
     use rig_runtime_core::sessions::LifecycleDefaults;
     use tower::ServiceExt;
 
-    fn test_state(dir: &std::path::Path) -> AppState {
+    pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         let registry = SessionRegistry::new(
             dir,
             dir,
@@ -1611,17 +1770,11 @@ mod tests {
             },
         )
         .expect("registry");
+        let tokens = open_tokens("global-token", dir, &registry).expect("tokens");
         AppState {
             token: Arc::new("global-token".to_string()),
             registry,
-            tokens: Arc::new(
-                TokenStore::with_durable_file(
-                    "global-token",
-                    TokenStore::DEFAULT_SESSION_TTL_MS,
-                    &dir.join("runner").join("tokens.json"),
-                )
-                .expect("tokens"),
-            ),
+            tokens: Arc::new(tokens),
             catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
             repositories: Arc::new(Vec::new()),
             data_dir: dir.to_path_buf(),
@@ -1632,6 +1785,7 @@ mod tests {
             gc_permits: Arc::new(tokio::sync::Semaphore::new(1)),
             device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
             plain: true,
+            acp_http: Default::default(),
         }
     }
 
@@ -1652,6 +1806,8 @@ mod tests {
             workspace: None,
             pull: Default::default(),
             home_seed: None,
+            bag: None,
+            creator_token: None,
         };
         state.registry.begin_create(&mut spec).expect("create").id
     }
@@ -2198,6 +2354,8 @@ mod tests {
             workspace: None,
             pull: Default::default(),
             home_seed: None,
+            bag: None,
+            creator_token: None,
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
@@ -2416,7 +2574,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(response.status(), StatusCode::OK);
         let (status, _) = call(restarted, get("/v1/sessions", Some(&token))).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
@@ -2483,6 +2641,8 @@ mod tests {
             workspace: Some("/home/dev/project".to_string()),
             pull: Default::default(),
             home_seed: None,
+            bag: None,
+            creator_token: None,
         };
         let record = state.registry.begin_create(&mut spec).expect("create");
         let stored = state.registry.get(&record.id).unwrap().unwrap();
@@ -2610,6 +2770,94 @@ mod tests {
     /// Every scope against the routes that exist today. The matrix is the guard
     /// for the one-token-model refactor: a route that stops checking a scope, or
     /// a token that starts satisfying one it was not minted with, fails here.
+    #[test]
+    fn enter_routes_are_the_ones_rig_shell_calls() {
+        use axum::http::Method;
+        assert_eq!(
+            enter_route(&Method::GET, "/sessions"),
+            Some(EnterRoute::List)
+        );
+        assert_eq!(
+            enter_route(&Method::GET, "/v1/sessions"),
+            Some(EnterRoute::List)
+        );
+        for (method, path) in [
+            (Method::GET, "/sessions/s1"),
+            (Method::GET, "/sessions/by-name/s1"),
+            (Method::GET, "/sessions/s1/shell"),
+            (Method::POST, "/sessions/s1/resume"),
+        ] {
+            assert_eq!(
+                enter_route(&method, path),
+                Some(EnterRoute::Session("s1".to_string())),
+                "{method} {path}"
+            );
+        }
+        assert_eq!(
+            enter_route(&Method::GET, "/sessions/by-name/a%20b"),
+            Some(EnterRoute::Session("a b".to_string()))
+        );
+        for (method, path) in [
+            (Method::DELETE, "/sessions/s1"),
+            (Method::POST, "/sessions/s1/stop"),
+            (Method::POST, "/sessions/s1/export"),
+            (Method::GET, "/sessions/s1/attach"),
+            (Method::POST, "/sessions/s1/token"),
+            (Method::POST, "/sessions/import"),
+            (Method::POST, "/gc"),
+            (Method::GET, "/tokens"),
+        ] {
+            assert_eq!(enter_route(&method, path), None, "{method} {path}");
+        }
+    }
+
+    /// `rig shell <session>` and `rig shell .` with a token that may enter
+    /// the session: its info, the session, the listing, the WebSocket.
+    #[tokio::test]
+    async fn a_token_that_may_enter_a_session_opens_its_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let id = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+        let other = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+        let acp = state
+            .tokens
+            .mint(TokenSpec::session(&id, &[scope::ACP], 60_000))
+            .token;
+        let context = state
+            .tokens
+            .mint(TokenSpec::session(&id, &[scope::CONTEXT], 60_000))
+            .token;
+
+        for uri in [
+            format!("/v1/sessions/{id}"),
+            format!("/v1/sessions/{id}/shell"),
+        ] {
+            let (status, _) = call(state.clone(), get(&uri, Some(&acp))).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let (status, _) = call(state.clone(), get(&uri, Some(&context))).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
+        }
+        // Another session reads as missing.
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{other}/shell"), Some(&acp)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let query: std::collections::HashMap<String, String> =
+            [("access_token".to_string(), acp.clone())].into();
+        assert!(ws::enterable_for_test(&state, &id, &query).is_ok());
+        assert!(ws::enterable_for_test(&state, &other, &query).is_err());
+        let query: std::collections::HashMap<String, String> =
+            [("access_token".to_string(), context)].into();
+        assert!(ws::enterable_for_test(&state, &id, &query).is_err());
+    }
+
     #[tokio::test]
     async fn scope_matrix_against_routes() {
         let dir = tempfile::tempdir().unwrap();
@@ -2650,12 +2898,27 @@ mod tests {
 
             // The administrative API is never reachable with a session token,
             // whatever it was minted with.
-            let (status, _) = call(state.clone(), get("/v1/sessions", Some(&minted.token))).await;
+            let (status, _) = call(state.clone(), post("/v1/gc", Some(&minted.token), "")).await;
             assert_eq!(
                 status,
                 StatusCode::UNAUTHORIZED,
                 "admin route with scope {granted}"
             );
+            // The listing `rig shell .` reads answers to `acp` alone, with the
+            // one session the token is bound to.
+            let (status, body) =
+                call(state.clone(), get("/v1/sessions", Some(&minted.token))).await;
+            if granted == scope::ACP {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(body["sessions"][0]["id"], id.as_str());
+                assert_eq!(body["sessions"].as_array().map(Vec::len), Some(1));
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "list with scope {granted}"
+                );
+            }
         }
 
         // The administrative token still reaches both.
@@ -3083,9 +3346,12 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
 
+        // ...lists the sessions it may enter (with `acp`, the ones it
+        // created)...
+        let (status, body) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["sessions"].as_array().map(Vec::len), Some(1));
         // ...and nothing administrative.
-        let (status, _) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
         let (status, _) = call(state.clone(), post("/v1/gc", Some(&token), "")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
@@ -3418,5 +3684,831 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert!(body.contains("Login link expired"), "{body}");
         assert!(body.contains("Back to sessions"), "{body}");
+    }
+
+    fn put(uri: &str, bearer: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(Body::from(body.to_string()))
+            .expect("request")
+    }
+
+    #[tokio::test]
+    async fn a_jwt_token_carries_its_bag_into_the_sessions_it_creates() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, minted) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some("global-token"),
+                &json!({
+                    "label": "agency acme",
+                    "scopes": ["session:create", "tokens:mint", "secrets:write"],
+                    "agents": ["deepwriter"],
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{minted}");
+        let token = minted["token"].as_str().unwrap().to_string();
+        let jti = minted["id"].as_str().unwrap().to_string();
+        assert!(token.starts_with("rigjwt1."));
+
+        // The token writes its own bag; names are visible, values never.
+        let (status, _) = call(
+            state.clone(),
+            put(
+                &format!("/v1/tokens/{jti}/secrets/GITLAB_TOKEN"),
+                &token,
+                r#"{"value":"glpat-from-bag"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, shown) = call(
+            state.clone(),
+            get(&format!("/v1/tokens/{jti}"), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(shown["secrets"], json!(["GITLAB_TOKEN"]));
+        let (_, listed) = call(state.clone(), get("/v1/tokens", Some("global-token"))).await;
+        assert!(!listed.to_string().contains("glpat-from-bag"));
+        assert!(listed.to_string().contains("GITLAB_TOKEN"));
+
+        // The agents list holds at create.
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/sessions", Some(&token), r#"{"agent":"coder"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, created) = call(
+            state.clone(),
+            post(
+                "/v1/sessions",
+                Some(&token),
+                r#"{"agent":"deepwriter","env":{"OTHER":"from-create"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(!created.to_string().contains("glpat-from-bag"));
+        let id = created["id"].as_str().unwrap().to_string();
+        let record = state.registry.get(&id).unwrap().unwrap();
+        assert_eq!(record.token_jti.as_deref(), Some(jti.as_str()));
+        assert_eq!(record.secret_env()["GITLAB_TOKEN"], "glpat-from-bag");
+        assert_eq!(record.secret_env()["OTHER"], "from-create");
+
+        // A rotated value reaches the session on the next request that carries
+        // the token for it.
+        let (status, _) = call(
+            state.clone(),
+            put(
+                &format!("/v1/tokens/{jti}/secrets/GITLAB_TOKEN"),
+                &token,
+                r#"{"value":"glpat-rotated"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            state.registry.get(&id).unwrap().unwrap().bag["GITLAB_TOKEN"],
+            "glpat-from-bag"
+        );
+        let _ = call(
+            state.clone(),
+            post(&format!("/v1/sessions/{id}/resume"), Some(&token), ""),
+        )
+        .await;
+        assert_eq!(
+            state.registry.get(&id).unwrap().unwrap().bag["GITLAB_TOKEN"],
+            "glpat-rotated"
+        );
+
+        // A child starts with a copy and dies with its parent.
+        let (status, child) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some(&token),
+                r#"{"label":"reviewer","scopes":["session:create"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{child}");
+        assert_eq!(child["secrets"], json!(["GITLAB_TOKEN"]));
+        assert_eq!(child["agents"], json!(["deepwriter"]));
+        let child_token = child["token"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some(&child_token),
+                r#"{"scopes":["session:create"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "no tokens:mint");
+        let (status, _) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{jti}"), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for revoked in [&token, &child_token] {
+            let (status, _) = call(
+                state.clone(),
+                post("/v1/sessions", Some(revoked), r#"{"agent":"deepwriter"}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    /// Mint a JWT as the administrator; returns `(token, jti)`.
+    async fn mint_jwt(state: &AppState, body: serde_json::Value) -> (String, String) {
+        let (status, minted) = call(
+            state.clone(),
+            post("/v1/tokens", Some("global-token"), &body.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{minted}");
+        (
+            minted["token"].as_str().unwrap().to_string(),
+            minted["id"].as_str().unwrap().to_string(),
+        )
+    }
+
+    /// A connect link's token: redeem a fresh ticket.
+    async fn connect_token(state: &AppState) -> String {
+        let (_, ticket) = call(
+            state.clone(),
+            post("/v1/connect-tickets", Some("global-token"), ""),
+        )
+        .await;
+        let (status, body) = call(
+            state.clone(),
+            post(
+                "/v1/connect-tickets/redeem",
+                None,
+                &json!({ "ticket": ticket["ticket"] }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        body["token"].as_str().unwrap().to_string()
+    }
+
+    /// A `creating` session as the spec's creator would leave it, set to
+    /// `status` without running the create.
+    fn seed_owned(
+        state: &AppState,
+        dir: &std::path::Path,
+        bag: Option<rig_runtime_core::session::SessionBag>,
+        creator_token: Option<String>,
+        status: SessionStatus,
+    ) -> String {
+        let mut spec = SessionSpec {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: None,
+            agent: "echo".to_string(),
+            backend: "nix".to_string(),
+            work: None,
+            workdir: None,
+            guest_workdir: None,
+            env: Default::default(),
+            workspace: None,
+            pull: Default::default(),
+            home_seed: None,
+            bag,
+            creator_token,
+        };
+        let id = state.registry.begin_create(&mut spec).expect("create").id;
+        let store = rig_runtime_core::store::SessionStore::open(dir).expect("store");
+        let mut record = store.get(&id).unwrap().unwrap();
+        record.status = status;
+        store.upsert(&record).unwrap();
+        id
+    }
+
+    /// A connect link's token (opaque, `acp`, bound to no session) lists,
+    /// reads, resumes and enters only the sessions it created, on every
+    /// surface; the administrator keeps reaching all of them.
+    #[tokio::test]
+    async fn a_connect_token_reaches_only_the_sessions_it_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let home = dir.path().join("home");
+        let workdir = dir.path().join("workdir");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&workdir).unwrap();
+        let theirs = seed_session_with_fs(&state, dir.path(), &home, &workdir);
+        let token = connect_token(&state).await;
+
+        let (status, created) = call(
+            state.clone(),
+            post("/v1/sessions", Some(&token), r#"{"agent":"deepwriter"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let mine = created["id"].as_str().unwrap().to_string();
+        let record = state.registry.get(&mine).unwrap().unwrap();
+        assert_eq!(
+            record.creator_token.as_deref(),
+            Some(rig_runtime_core::tokens::token_id(&token).as_str())
+        );
+
+        let (_, listed) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
+        let ids: Vec<&str> = listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        assert!(ids.contains(&mine.as_str()), "{listed}");
+        assert!(!ids.contains(&theirs.as_str()), "{listed}");
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{mine}"), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for request in [
+            get(&format!("/v1/sessions/{theirs}"), Some(&token)),
+            get(&format!("/v1/sessions/{theirs}/shell"), Some(&token)),
+            post(&format!("/v1/sessions/{theirs}/resume"), Some(&token), ""),
+        ] {
+            let uri = request.uri().to_string();
+            let (status, _) = call(state.clone(), request).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{theirs}/context"), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let query: std::collections::HashMap<String, String> =
+            [("access_token".to_string(), token.clone())].into();
+        assert!(ws::enterable_for_test(&state, &theirs, &query).is_err());
+
+        let (_, all) = call(state.clone(), get("/v1/sessions", Some("global-token"))).await;
+        assert_eq!(all["sessions"].as_array().unwrap().len(), 2);
+
+        // A ticket minted on a session's page hands that session over, so
+        // `rig acp --session` from that page reaches it.
+        let (status, ticket) = call(
+            state.clone(),
+            post(
+                "/v1/connect-tickets",
+                Some("global-token"),
+                &json!({ "session": theirs }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (_, redeemed) = call(
+            state.clone(),
+            post(
+                "/v1/connect-tickets/redeem",
+                None,
+                &json!({ "ticket": ticket["ticket"] }).to_string(),
+            ),
+        )
+        .await;
+        let handed = redeemed["token"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{theirs}"), Some(&handed)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{theirs}"), Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "only the handed token");
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/connect-tickets",
+                Some("global-token"),
+                r#"{"session":"no-such-session"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// Send one JSON-RPC message to `/v1/acp` over HTTP.
+    fn acp_post(token: &str, connection: Option<&str>, body: serde_json::Value) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/v1/acp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(connection) = connection {
+            builder = builder.header("acp-connection-id", connection);
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    }
+
+    /// Read the connection's SSE stream until the answer to request `id`.
+    async fn acp_answer(
+        state: &AppState,
+        token: &str,
+        connection: &str,
+        id: u64,
+    ) -> serde_json::Value {
+        use futures_util::StreamExt as _;
+        let request = Request::builder()
+            .method("GET")
+            .uri("/v1/acp")
+            .header(header::ACCEPT, "text/event-stream")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("acp-connection-id", connection)
+            .body(Body::empty())
+            .unwrap();
+        let response = router(state.clone()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut buffer = String::new();
+        loop {
+            let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                .await
+                .expect("an answer in time")
+                .expect("a chunk")
+                .expect("a body");
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            for line in buffer.lines() {
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                    if value["id"] == json!(id) && value.get("method").is_none() {
+                        return value;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The HTTP transport of `/v1/acp` takes the tokens the WebSocket takes,
+    /// under the same rules, and keeps a token's connections to that token.
+    #[tokio::test]
+    async fn a_jwt_drives_acp_over_http_under_the_websocket_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (token, jti) = mint_jwt(
+            &state,
+            json!({"label": "editor", "scopes": ["acp", "session:create"], "agents": ["echo"]}),
+        )
+        .await;
+        let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1}});
+
+        // No credential, or one without `acp`: refused.
+        let anonymous = Request::builder()
+            .method("POST")
+            .uri("/v1/acp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(initialize.to_string()))
+            .unwrap();
+        let (status, _) = call(state.clone(), anonymous).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (no_acp, _) = mint_jwt(&state, json!({"scopes": ["session:create"]})).await;
+        let (status, _) = call(state.clone(), acp_post(&no_acp, None, initialize.clone())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let response = router(state.clone())
+            .oneshot(acp_post(&token, None, initialize.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let connection = response.headers()["acp-connection-id"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(state.acp_http.len(), 1, "one router for the token");
+
+        // The token's `agents` claim holds at `session/new`, as on a WebSocket.
+        let new = |id: u64, agent: &str| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/new", "params": {
+                "cwd": "/home/dev/project", "mcpServers": [],
+                "_meta": {"rig": {"agent": agent,
+                    "workdir": {"kind": "persistent", "name": "project"}}}}})
+        };
+        let (status, _) = call(
+            state.clone(),
+            acp_post(&token, Some(&connection), new(2, "deepwriter")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let refused = acp_answer(&state, &token, &connection, 2).await;
+        assert_eq!(
+            refused["error"]["message"],
+            json!("this token cannot create deepwriter sessions"),
+            "{refused}"
+        );
+
+        // A session it creates is its own and carries its bag; one created
+        // without an agent waits unbound with the bag on the row.
+        let (status, _) = call(
+            state.clone(),
+            put(
+                &format!("/v1/tokens/{jti}/secrets/GITLAB_TOKEN"),
+                "global-token",
+                r#"{"value":"glpat-http"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let unbound = json!({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {
+            "cwd": "/home/dev/project", "mcpServers": [],
+            "_meta": {"rig": {"workdir": {"kind": "persistent", "name": "project"}}}}});
+        call(state.clone(), acp_post(&token, Some(&connection), unbound)).await;
+        let created = acp_answer(&state, &token, &connection, 3).await;
+        let id = created["result"]["sessionId"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let record = state.registry.get(&id).unwrap().unwrap();
+        assert_eq!(record.token_jti.as_deref(), Some(jti.as_str()));
+        assert_eq!(record.secret_env()["GITLAB_TOKEN"], "glpat-http");
+
+        // Another token cannot use this token's connection.
+        let (other, _) = mint_jwt(&state, json!({"scopes": ["acp"]})).await;
+        let (status, _) = call(
+            state.clone(),
+            acp_post(&other, Some(&connection), new(4, "echo")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Revoked, it reaches nothing, and its sessions are retired.
+        let (status, _) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{jti}"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            state.clone(),
+            acp_post(&token, Some(&connection), new(5, "echo")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            state.registry.get(&id).unwrap().is_none(),
+            "unbound: deleted"
+        );
+    }
+
+    /// The web UI's start form takes a JWT cookie with `web` and
+    /// `session:create`: its `agents` list holds and its bag goes in.
+    #[tokio::test]
+    async fn a_jwt_cookie_starts_sessions_from_the_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (token, jti) = mint_jwt(
+            &state,
+            json!({"scopes": ["web", "session:create"], "agents": ["deepwriter"]}),
+        )
+        .await;
+        let (status, _) = call(
+            state.clone(),
+            put(
+                &format!("/v1/tokens/{jti}/secrets/GITLAB_TOKEN"),
+                "global-token",
+                r#"{"value":"glpat-form"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, page) = call_raw(
+            state.clone(),
+            form_request("/sessions", "agent=coder&prompt=", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(page.contains("cannot create coder sessions"), "{page}");
+
+        let (status, _) = call_raw(
+            state.clone(),
+            form_request("/sessions", "agent=deepwriter&prompt=", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        let record = state
+            .registry
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|record| record.agent == "deepwriter")
+            .expect("created");
+        assert_eq!(record.token_jti.as_deref(), Some(jti.as_str()));
+        assert_eq!(record.secret_env()["GITLAB_TOKEN"], "glpat-form");
+
+        // The page offers the form to it; stopping stays administrative.
+        let (_, html) = call_raw(state.clone(), get_with_cookie("/", &token)).await;
+        assert!(html.contains("It starts sessions"), "settings panel");
+        assert!(!html.contains("Set an API token in"), "the form is enabled");
+        let (status, _) = call_raw(
+            state.clone(),
+            form_request(&format!("/sessions/{}/stop", record.id), "", Some(&token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Without `web` the cookie starts nothing.
+        let (no_web, _) = mint_jwt(&state, json!({"scopes": ["session:create"]})).await;
+        let (status, _) = call_raw(
+            state.clone(),
+            form_request("/sessions", "agent=deepwriter&prompt=", Some(&no_web)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Revoking a token stops and archives the sessions it and its
+    /// descendants created, and drops their copy of the bag; other sessions
+    /// keep running. The same holds for an opaque token.
+    #[tokio::test]
+    async fn revoking_a_token_retires_the_sessions_it_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (token, jti) =
+            mint_jwt(&state, json!({"scopes": ["session:create", "tokens:mint"]})).await;
+        let (status, child) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some(&token),
+                r#"{"scopes":["session:create"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{child}");
+        let child_jti = child["id"].as_str().unwrap().to_string();
+        let bag = |jti: &str| {
+            Some(rig_runtime_core::session::SessionBag {
+                jti: jti.to_string(),
+                values: [("GITLAB_TOKEN".to_string(), "glpat-x".to_string())].into(),
+            })
+        };
+        let parents = seed_owned(&state, dir.path(), bag(&jti), None, SessionStatus::Stopped);
+        let childs = seed_owned(
+            &state,
+            dir.path(),
+            bag(&child_jti),
+            None,
+            SessionStatus::Stopped,
+        );
+        let admins = seed_owned(&state, dir.path(), None, None, SessionStatus::Stopped);
+
+        let (status, answer) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{jti}"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let mut retired: Vec<&str> = answer["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        retired.sort();
+        let mut expected = vec![parents.as_str(), childs.as_str()];
+        expected.sort();
+        assert_eq!(retired, expected);
+        for id in [&parents, &childs] {
+            let record = state.registry.get(id).unwrap().unwrap();
+            assert_eq!(record.status, SessionStatus::Archived, "{id}");
+            assert!(record.bag.is_empty(), "the bag copy goes");
+            assert!(record.token_jti.is_some(), "who created it stays");
+        }
+        assert_eq!(
+            state.registry.get(&admins).unwrap().unwrap().status,
+            SessionStatus::Stopped
+        );
+
+        // An opaque token: the administrator revokes it by id.
+        let connect = connect_token(&state).await;
+        let id = rig_runtime_core::tokens::token_id(&connect);
+        let its = seed_owned(
+            &state,
+            dir.path(),
+            None,
+            Some(id.clone()),
+            SessionStatus::Stopped,
+        );
+        let (status, answer) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{id}"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["sessions"], json!([its]));
+        assert_eq!(
+            state.registry.get(&its).unwrap().unwrap().status,
+            SessionStatus::Archived
+        );
+    }
+
+    /// `rig runner rm` names its login by the hash prefix of the secret: a
+    /// JWT or an opaque token revokes itself that way, and no other token.
+    #[tokio::test]
+    async fn a_token_revokes_itself_by_its_own_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (jwt, jti) = mint_jwt(&state, json!({"scopes": ["acp"]})).await;
+        let own = rig_runtime_core::tokens::token_id(&jwt);
+        let (status, answer) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{own}"), Some(&jwt)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["revoked"], json!([jti]));
+        assert!(state.tokens.validate(&jwt).is_none());
+
+        let first = connect_token(&state).await;
+        let second = connect_token(&state).await;
+        let (status, _) = call(
+            state.clone(),
+            delete(
+                &format!("/v1/tokens/{}", rig_runtime_core::tokens::token_id(&second)),
+                Some(&first),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "not its own");
+        assert!(state.tokens.validate(&second).is_some());
+        let (status, _) = call(
+            state.clone(),
+            delete(
+                &format!("/v1/tokens/{}", rig_runtime_core::tokens::token_id(&first)),
+                Some(&first),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(state.tokens.validate(&first).is_none());
+    }
+
+    /// Replacing a live token is not a revocation of its work: its sessions
+    /// move to the new token and keep their status. Tokens it minted are
+    /// revoked with it, and their sessions retired as on any revocation.
+    #[tokio::test]
+    async fn a_replacement_keeps_the_old_tokens_sessions_and_retires_its_childrens() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (old, jti) = mint_jwt(
+            &state,
+            json!({"scopes": ["acp", "session:create", "tokens:mint"]}),
+        )
+        .await;
+        let (status, child) = call(
+            state.clone(),
+            post("/v1/tokens", Some(&old), r#"{"scopes":["session:create"]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{child}");
+        let child_jti = child["id"].as_str().unwrap().to_string();
+        let bag = |jti: &str| {
+            Some(rig_runtime_core::session::SessionBag {
+                jti: jti.to_string(),
+                values: Default::default(),
+            })
+        };
+        let olds = seed_owned(&state, dir.path(), bag(&jti), None, SessionStatus::Stopped);
+        let childs = seed_owned(
+            &state,
+            dir.path(),
+            bag(&child_jti),
+            None,
+            SessionStatus::Stopped,
+        );
+
+        let (status, answer) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some("global-token"),
+                &json!({ "scopes": ["acp", "session:create"], "replaces": old }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(
+            answer["replaced"],
+            json!({ "id": jti, "sessions": 1, "retired": [childs] })
+        );
+        let kept = state.registry.get(&olds).unwrap().unwrap();
+        assert_eq!(kept.status, SessionStatus::Stopped, "not retired");
+        assert_eq!(kept.token_jti.as_deref(), answer["id"].as_str());
+        let retired = state.registry.get(&childs).unwrap().unwrap();
+        assert_eq!(retired.status, SessionStatus::Archived);
+        assert!(state.tokens.validate(&old).is_none());
+    }
+
+    /// A box re-mints T3's token when it stops validating: the replacement
+    /// owns the sessions the old one created, so the editor's threads load.
+    #[tokio::test]
+    async fn a_replacement_token_owns_the_sessions_of_the_one_it_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let mint = |body: serde_json::Value, bearer: &'static str| {
+            post("/v1/tokens", Some(bearer), &body.to_string())
+        };
+        let scopes = json!(["acp", "session:create", "upload"]);
+        let (status, first) = call(
+            state.clone(),
+            mint(
+                json!({ "label": "t3 on box", "scopes": scopes }),
+                "global-token",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let old = first["token"].as_str().unwrap().to_string();
+        let old_id = first["id"].as_str().unwrap().to_string();
+        let (status, created) = call(
+            state.clone(),
+            post("/v1/sessions", Some(&old), r#"{"agent":"deepwriter"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let session = created["id"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{old_id}"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Only the administrator replaces a token.
+        let (status, child) = call(
+            state.clone(),
+            mint(
+                json!({ "scopes": ["tokens:mint", "acp", "session:create"] }),
+                "global-token",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let minter = child["token"].as_str().unwrap().to_string();
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/tokens",
+                Some(&minter),
+                &json!({ "scopes": ["acp"], "replaces": old }).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, second) = call(
+            state.clone(),
+            mint(
+                json!({ "label": "t3 on box", "scopes": scopes, "replaces": old }),
+                "global-token",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{second}");
+        assert_eq!(
+            second["replaced"],
+            json!({ "id": old_id, "sessions": 1, "retired": [] })
+        );
+        let new = second["token"].as_str().unwrap().to_string();
+        let new_id = second["id"].as_str().unwrap().to_string();
+        // Revoking retired the session; the replacement owns it as it is,
+        // archived, and a resume or `session/load` brings it back.
+        let record = state.registry.get(&session).unwrap().unwrap();
+        assert_eq!(record.token_jti.as_deref(), Some(new_id.as_str()));
+        assert_eq!(record.status, SessionStatus::Archived);
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{session}"), Some(&new)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            state.clone(),
+            get(&format!("/v1/sessions/{session}"), Some(&old)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

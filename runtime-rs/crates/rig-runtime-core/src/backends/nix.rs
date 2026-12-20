@@ -270,16 +270,21 @@ impl NixBackend {
             Some(fs) => session_secrets_for_root(Path::new(&fs.home_dir)),
             None => Vec::new(),
         };
-        let mut process_env: BTreeMap<String, String> = secrets.iter().cloned().collect();
-        for (key, value) in &session.env {
-            process_env.insert(key.clone(), value.clone());
-        }
-        let mut service_env: BTreeMap<String, String> = secrets.iter().cloned().collect();
-        // Create-time env the caller supplied (e.g. per-session secrets the
-        // shared runtime env does not carry). Mirrors `process_env`.
-        for (key, value) in &session.env {
-            service_env.insert(key.clone(), value.clone());
-        }
+        // Layer secrets < token bag < create-time env (per-session secrets the
+        // shared runtime env does not carry). File secrets are written into
+        // the home here, at every start and resume, and are not env.
+        let layered: BTreeMap<String, String> = match session.fs.as_ref() {
+            Some(fs) => {
+                let home = Path::new(&fs.home_dir);
+                crate::session_secrets::write_secret_files(session, home);
+                crate::session_secrets::session_secret_env(session, home)
+                    .into_iter()
+                    .collect()
+            }
+            None => session.secret_env(),
+        };
+        let process_env = layered.clone();
+        let mut service_env = layered;
         if let Some(fs) = session.fs.as_ref() {
             let home = Path::new(&fs.home_dir);
             let context = crate::session_context::read_session_context(home);
@@ -460,6 +465,7 @@ impl Backend for NixBackend {
         record.status = SessionStatus::Idle;
         record.work = spec.work.clone();
         record.env = spec.env.clone();
+        record.set_bag(spec.bag.as_ref());
         record.workdir = Some(workdir);
         record.fs = Some(fs);
         record.attach_url = Some(record.attach_url());

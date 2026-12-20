@@ -9,6 +9,15 @@ let
   );
   allowedDomains = [ "slopkit.dev" "*.slopkit.dev" ];
 
+  # libfontconfig reads /etc/fonts/fonts.conf, and a session root has none
+  # unless a layer ships it: Chromium then starts with no fonts and hung
+  # rendering pages that load web fonts (the agency tester on rig!151). The
+  # session root links every package's /etc, so this file lands there.
+  fontsConf = pkgs.runCommand "agent-browser-fonts-conf" { } ''
+    mkdir -p "$out/etc/fonts"
+    cp ${pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; }} "$out/etc/fonts/fonts.conf"
+  '';
+
   extractedSkills = pkgs.runCommand "agent-browser-layer-skills"
     {
       nativeBuildInputs = [ pkgs.agent-browser pkgs.jq ];
@@ -48,6 +57,7 @@ in
 
     packages = [
       pkgs.agent-browser
+      fontsConf
     ];
 
     skills = map

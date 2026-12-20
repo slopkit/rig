@@ -60,6 +60,11 @@ in
       # Readers of that route and of nothing else: the group CI variable
       # (masked, protected), comma-separated. Empty: the runtime token only.
       RIG_TRANSCRIPT_TOKENS = variables.RIG_TRANSCRIPT_TOKENS or "";
+      # The `hunt` layer's HUNT_TOKEN: the write token of the hosted Hunt
+      # service (hunt-server.slopkit.dev, slopkit/hunt deploy/hunt-server), so
+      # the agency tester's `hunt run` fetches Baselines and `hunt upload`
+      # publishes the run. Group CI variable, masked and protected.
+      HUNT_TOKEN = variables.HUNT_SERVER_TOKEN or "";
       # In-cluster Postgres (db-operator → postgresql.postgresql.svc).
       # Group FLUE_DATABASE_URL stays @127.0.0.1 for discworld kubectl-postgres-tunnel.
       FLUE_DATABASE_URL =

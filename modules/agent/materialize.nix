@@ -335,6 +335,26 @@ let
       + "extends = [${lib.concatStringsSep ", " (map (e: ''"./secrets/${e.layer}.secretspec.toml"'') secretspecExtends)}]\n"
       + "\n[profiles.default]\n\n[profiles.development]\n";
 
+  # File secrets (`secrets.X = { file = …; mode = …; }`): name → { file, mode }
+  # for the runtime, which writes the value into the session home instead of
+  # exporting it. The first layer in compose order that declares a name wins,
+  # as for the secretspec manifest.
+  secretFiles = lib.foldl'
+    (acc: layer:
+      let
+        files = lib.mapAttrs (_: s: { inherit (s) file mode; })
+          (lib.filterAttrs (_: s: (s.file or null) != null) layer.secrets);
+        checked = lib.mapAttrs
+          (n: f:
+            if lib.hasPrefix "/" f.file || lib.elem ".." (lib.splitString "/" f.file)
+            then throw "secret ${n}: file must be a relative path inside the home, got ${f.file}"
+            else f)
+          files;
+      in
+      checked // acc)
+    { }
+    composeLayers;
+
   secretGuardJson = builtins.toJSON {
     enabled = agent.secretGuard.enabled or false;
     protect = agent.secretGuard.protect or [ ];
@@ -503,6 +523,9 @@ let
     ''}
     ${lib.optionalString (agent.secretGuard.enabled or false) ''
       printf '%s\n' ${lib.escapeShellArg secretGuardJson} > "$out/secretGuard.json"
+    ''}
+    ${lib.optionalString (secretFiles != { }) ''
+      printf '%s\n' ${lib.escapeShellArg (builtins.toJSON secretFiles)} > "$out/secretFiles.json"
     ''}
 
     printf '%s\n' ${lib.escapeShellArg (builtins.toJSON {

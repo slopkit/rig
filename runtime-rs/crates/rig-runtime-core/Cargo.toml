@@ -24,6 +24,16 @@ zstd = "0.13"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"
+toml = "0.8"
+# Runtime tokens: an EdDSA JWS (the runner's ed25519 key) sealed with age to the
+# runner. josekit was evaluated for JWE ECDH-ES on X25519; without OpenSSL it
+# needs every RustCrypto backend (RSA, NIST curves, Ed448: ~47 crates), so the
+# spec's fallback (age around a JWS) is used instead. See the token bags ADR.
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+# Token secret bags: per-token X25519 identities, values sealed with age.
+age = { version = "0.12", default-features = false }
+# A bag key travels in the token as 32 raw bytes, not as age's bech32 text.
+bech32 = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

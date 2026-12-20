@@ -9,6 +9,7 @@ const NOUNS: &[&str] = &[
     "repo",
     "card",
     "secrets",
+    "token",
     "config",
 ];
 

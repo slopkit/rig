@@ -38,31 +38,81 @@ pub mod scope {
     pub const WEB: &str = "web";
     /// Pushing store paths and registering images (closure push).
     pub const STORE_WRITE: &str = "store:write";
+    /// Writing secrets into the bag of this JWT token or a descendant's.
+    pub const SECRETS_WRITE: &str = "secrets:write";
+    /// Minting child JWT tokens (`POST /v1/tokens`).
+    pub const TOKENS_MINT: &str = "tokens:mint";
 
     /// Every scope a grant may name. `*` is not one: only configuration and an
     /// administrator's device approval carry it.
-    pub const KNOWN: [&str; 7] = [ACP, CONTEXT, GIT, UPLOAD, SESSION_CREATE, WEB, STORE_WRITE];
+    pub const KNOWN: [&str; 9] = [
+        ACP,
+        CONTEXT,
+        GIT,
+        UPLOAD,
+        SESSION_CREATE,
+        WEB,
+        STORE_WRITE,
+        SECRETS_WRITE,
+        TOKENS_MINT,
+    ];
 }
 
 /// A credential the runtime has issued, or the administrative token from
 /// configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Token {
     /// Session this token is bound to. `None` reaches every session.
     pub session_id: Option<String>,
     pub scopes: Vec<String>,
     /// Expiry in Unix milliseconds. `0` never expires.
     pub expires_at: i64,
+    /// A JWT token's id (`jti`). Opaque tokens have none.
+    pub jti: Option<String>,
+    /// Agents a JWT token may create sessions of. `None` allows every agent.
+    pub agents: Option<Vec<String>>,
+    /// The key that opens a JWT token's secret bag.
+    pub bag: Option<BagKey>,
+    /// An opaque token's id: the first 16 hex characters of the SHA-256 of
+    /// its secret, as `GET /v1/tokens` lists it. Sessions the token creates
+    /// record it ([`SessionRecord::creator_token`]). JWTs and the
+    /// administrative token have none.
+    ///
+    /// [`SessionRecord::creator_token`]: crate::session::SessionRecord::creator_token
+    pub opaque_id: Option<String>,
+}
+
+/// The private half of a token's bag key (an age X25519 identity). It comes
+/// from the token's claims and lives only as long as the request does.
+#[derive(Clone, PartialEq, Eq)]
+pub struct BagKey(pub(crate) String);
+
+impl std::fmt::Debug for BagKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BagKey(<redacted>)")
+    }
 }
 
 impl Token {
     /// The administrative token: every scope, no session binding, no expiry.
     pub fn administrative() -> Self {
         Self {
-            session_id: None,
             scopes: vec![scope::ALL.to_string()],
-            expires_at: 0,
+            ..Self::default()
         }
+    }
+
+    /// Whether this token may create a session of `agent`. A token without an
+    /// `agents` list may create any. A listed name matches the requested agent
+    /// exactly, or its last path segment without a tag or digest
+    /// (`reviewer` admits `ghcr.io/acme/reviewer:1`).
+    pub fn admits_agent(&self, agent: &str) -> bool {
+        let Some(allowed) = &self.agents else {
+            return true;
+        };
+        let base = agent.rsplit('/').next().unwrap_or(agent);
+        let base = base.split(['@', ':']).next().unwrap_or(base);
+        allowed.iter().any(|name| name == agent || name == base)
     }
 
     pub fn allows(&self, wanted: &str) -> bool {
@@ -92,6 +142,49 @@ impl Token {
     /// never administrative, even if someone mints one with the wildcard.
     pub fn is_administrative(&self) -> bool {
         self.session_id.is_none() && self.allows(scope::ALL)
+    }
+
+    /// Whether this token reaches `session` at all: lists it, reads it,
+    /// resumes or loads it, enters it. Scopes then decide what it may do
+    /// there. The one ownership rule behind the HTTP routes, the WebSockets,
+    /// the SSH server and ACP:
+    ///
+    /// - the administrative token reaches every session;
+    /// - a token bound to a session reaches that session;
+    /// - a JWT bound to none reaches the sessions it created
+    ///   ([`SessionRecord::token_jti`]);
+    /// - any other token bound to none (a connect link, a runner login)
+    ///   reaches the sessions it created ([`SessionRecord::creator_token`])
+    ///   and the ones handed to it ([`SessionRecord::handed_to`]).
+    ///
+    /// [`SessionRecord::token_jti`]: crate::session::SessionRecord::token_jti
+    /// [`SessionRecord::creator_token`]: crate::session::SessionRecord::creator_token
+    /// [`SessionRecord::handed_to`]: crate::session::SessionRecord::handed_to
+    pub fn reaches_session(&self, session: &crate::session::SessionRecord) -> bool {
+        if self.is_administrative() {
+            return true;
+        }
+        if let Some(bound) = &self.session_id {
+            return *bound == session.id;
+        }
+        match (&self.jti, &self.opaque_id) {
+            (Some(jti), _) => session.token_jti.as_deref() == Some(jti.as_str()),
+            (None, Some(id)) => {
+                session.creator_token.as_deref() == Some(id.as_str())
+                    || session.handed_to.contains(id)
+            }
+            (None, None) => false,
+        }
+    }
+
+    /// What a session this token creates records as its creator: the id of
+    /// an opaque, non-administrative token bound to no session. A JWT owns
+    /// what it creates through its bag ([`TokenStore::creation_bag`]).
+    pub fn creator_token(&self) -> Option<String> {
+        if self.is_administrative() || self.session_id.is_some() || self.jti.is_some() {
+            return None;
+        }
+        self.opaque_id.clone()
     }
 }
 
@@ -157,6 +250,8 @@ pub struct TokenStore {
     /// caller.
     global: String,
     default_ttl_ms: i64,
+    /// JWT tokens and their bags, once the runner identity is known.
+    jwt: Option<crate::token_bags::TokenBags>,
 }
 
 impl TokenStore {
@@ -175,7 +270,53 @@ impl TokenStore {
             durable_path: None,
             global: global.into(),
             default_ttl_ms,
+            jwt: None,
         }
+    }
+
+    /// Accept and mint JWT tokens (see [`crate::token_bags`]).
+    pub fn with_jwt(mut self, bags: crate::token_bags::TokenBags) -> Self {
+        self.jwt = Some(bags);
+        self
+    }
+
+    /// The JWT side of the store, when enabled.
+    pub fn jwt(&self) -> Option<&crate::token_bags::TokenBags> {
+        self.jwt.as_ref()
+    }
+
+    /// A JWT's bag as a session receives it: `None` for any other credential,
+    /// or when this store issues no JWTs.
+    pub fn session_bag(
+        &self,
+        token: &Token,
+    ) -> Result<Option<crate::session::SessionBag>, RigError> {
+        let (Some(jti), Some(_), Some(bags)) = (&token.jti, &token.bag, self.jwt()) else {
+            return Ok(None);
+        };
+        Ok(Some(crate::session::SessionBag {
+            jti: jti.clone(),
+            values: bags.bag_values(token)?,
+        }))
+    }
+
+    /// The bag a session `token` creates starts with: its [`Self::session_bag`],
+    /// or an empty one under its `jti` when the token's bag key is not at hand
+    /// (an SSH key bound before the runner kept the key for it; see
+    /// [`crate::token_bags::TokenBags::bind_ssh_key`]). Either way a JWT owns
+    /// what it creates; missing values arrive when the JWT itself next reaches
+    /// the session and reseals it.
+    pub fn creation_bag(
+        &self,
+        token: &Token,
+    ) -> Result<Option<crate::session::SessionBag>, RigError> {
+        if let Some(bag) = self.session_bag(token)? {
+            return Ok(Some(bag));
+        }
+        Ok(token.jti.as_ref().map(|jti| crate::session::SessionBag {
+            jti: jti.clone(),
+            values: Default::default(),
+        }))
     }
 
     /// A store whose durable tokens live in `path` (mode 0600). A missing file
@@ -202,7 +343,7 @@ impl TokenStore {
         store.durable = std::sync::Mutex::new(
             loaded
                 .into_iter()
-                .filter(|(_, entry)| !entry.token().is_expired(now))
+                .filter(|(id, entry)| !entry.token(id).is_expired(now))
                 .collect(),
         );
         store.durable_path = Some(path.to_path_buf());
@@ -221,6 +362,8 @@ impl TokenStore {
             } else {
                 now_millis() + spec.ttl_ms
             },
+            opaque_id: Some(token_id(&token)),
+            ..Token::default()
         };
         let id = durable_id(&token);
         let mut durable = self.durable.lock().expect("token store");
@@ -253,10 +396,10 @@ impl TokenStore {
     }
 
     /// Revoke the durable token whose id starts with `id` (at least 8 hex
-    /// characters). Returns whether one was removed.
-    pub fn revoke_durable(&self, id: &str) -> Result<bool, RigError> {
+    /// characters). Returns the removed token's id ([`Token::opaque_id`]).
+    pub fn revoke_durable(&self, id: &str) -> Result<Option<String>, RigError> {
         if id.len() < 8 {
-            return Ok(false);
+            return Ok(None);
         }
         let mut durable = self.durable.lock().expect("token store");
         let matches: Vec<String> = durable
@@ -265,11 +408,11 @@ impl TokenStore {
             .cloned()
             .collect();
         if matches.len() != 1 {
-            return Ok(false);
+            return Ok(None);
         }
         durable.remove(&matches[0]);
         self.persist(&durable)?;
-        Ok(true)
+        Ok(Some(matches[0][..16].to_string()))
     }
 
     /// Bind an SSH public key to the durable token `presented`, so the key logs
@@ -279,6 +422,20 @@ impl TokenStore {
     pub fn bind_ssh_key(&self, presented: &str, key: &str, label: &str) -> Result<bool, RigError> {
         let key = normalize_ssh_key(key)
             .ok_or_else(|| RigError::new("not an SSH public key line (`ssh-ed25519 AAAA…`)"))?;
+        if crate::jwt::looks_like_jwt(presented) {
+            let Some(jwt) = &self.jwt else {
+                return Ok(false);
+            };
+            if !jwt.bind_ssh_key(presented, &key)? {
+                return Ok(false);
+            }
+            let mut durable = self.durable.lock().expect("token store");
+            for entry in durable.values_mut() {
+                entry.ssh_keys.retain(|bound| bound != &key);
+            }
+            self.persist(&durable)?;
+            return Ok(true);
+        }
         let id = if constant_time::eq(&self.global, presented) {
             let minted = self.mint_durable(
                 TokenSpec {
@@ -300,6 +457,9 @@ impl TokenStore {
         for entry in durable.values_mut() {
             entry.ssh_keys.retain(|bound| bound != &key);
         }
+        if let Some(jwt) = &self.jwt {
+            jwt.unbind_ssh_key(&key)?;
+        }
         durable
             .get_mut(&id)
             .expect("checked above")
@@ -313,13 +473,17 @@ impl TokenStore {
     pub fn ssh_key_token(&self, key: &str) -> Option<Token> {
         let key = normalize_ssh_key(key)?;
         let now = now_millis();
-        self.durable
+        let durable = self
+            .durable
             .lock()
             .expect("token store")
-            .values()
-            .find(|entry| entry.ssh_keys.contains(&key))
-            .map(DurableEntry::token)
-            .filter(|token| !token.is_expired(now))
+            .iter()
+            .find(|(_, entry)| entry.ssh_keys.contains(&key))
+            .map(|(id, entry)| entry.token(id));
+        match durable {
+            Some(token) => (!token.is_expired(now)).then_some(token),
+            None => self.jwt.as_ref()?.ssh_key_token(&key),
+        }
     }
 
     /// Forget one reusable in-memory token (an SSH connection's, when it ends).
@@ -340,6 +504,24 @@ impl TokenStore {
         self.default_ttl_ms
     }
 
+    /// An in-memory secret that carries `grant` as it is (session, scopes,
+    /// expiry, `jti`, `agents`, the opaque id and, when the grant has one,
+    /// the bag key), for a channel that speaks for the grant's holder: the SSH
+    /// server's `rig-api` subsystem. It lives in this process only. Revoke it
+    /// with [`Self::revoke`] when the channel ends.
+    pub fn mint_grant(&self, grant: &Token) -> MintedToken {
+        let token = random_token();
+        let record = grant.clone();
+        self.entries.lock().expect("token store").insert(
+            token.clone(),
+            Entry {
+                record: record.clone(),
+                one_time: false,
+            },
+        );
+        MintedToken { token, record }
+    }
+
     /// Mint a token from `spec`. A `ttl_ms` of `0` never expires; everything else
     /// is measured from now.
     pub fn mint(&self, spec: TokenSpec) -> MintedToken {
@@ -352,6 +534,8 @@ impl TokenStore {
             } else {
                 now_millis() + spec.ttl_ms
             },
+            opaque_id: Some(token_id(&token)),
+            ..Token::default()
         };
         self.entries.lock().expect("token store").insert(
             token.clone(),
@@ -372,6 +556,9 @@ impl TokenStore {
         if constant_time::eq(&self.global, presented) {
             return Some(Token::administrative());
         }
+        if crate::jwt::looks_like_jwt(presented) {
+            return self.jwt.as_ref()?.validate(presented);
+        }
         let mut entries = self.entries.lock().expect("token store");
         let Some(entry) = entries.get(presented) else {
             drop(entries);
@@ -390,7 +577,7 @@ impl TokenStore {
     fn validate_durable(&self, presented: &str) -> Option<Token> {
         let id = durable_id(presented);
         let durable = self.durable.lock().expect("token store");
-        let token = durable.get(&id)?.token();
+        let token = durable.get(&id)?.token(&id);
         // An expired one stays on disk until it is revoked or the runtime
         // restarts; it never validates.
         (!token.is_expired(now_millis())).then_some(token)
@@ -470,20 +657,32 @@ pub struct DurableEntry {
 }
 
 impl DurableEntry {
-    fn token(&self) -> Token {
+    /// The grant this entry holds; `id` is its key in the store.
+    fn token(&self, id: &str) -> Token {
         Token {
             session_id: self.session_id.clone(),
             scopes: self.scopes.clone(),
             expires_at: self.expires_at,
+            opaque_id: Some(id.chars().take(16).collect()),
+            ..Token::default()
         }
     }
 }
 
-fn durable_id(secret: &str) -> String {
+/// SHA-256 of a token secret, hex: the key durable tokens and JWT records are
+/// stored under.
+pub fn durable_id(secret: &str) -> String {
     hex::encode(Sha256::digest(secret.as_bytes()))
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// A token's id as listings show it and `DELETE /v1/tokens/{id}` takes it:
+/// the first 16 hex characters of the SHA-256 of the secret. A holder computes
+/// it without asking the runner (`rig runner rm`).
+pub fn token_id(secret: &str) -> String {
+    durable_id(secret)[..16].to_string()
+}
+
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -856,7 +1055,7 @@ mod tests {
             .unwrap()
             .is_administrative());
         let (id, _) = restarted.durable_tokens().remove(0);
-        assert!(restarted.revoke_durable(&id).unwrap());
+        assert!(restarted.revoke_durable(&id).unwrap().is_some());
         assert!(restarted.validate(&minted.token).is_none());
         let again = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
         assert!(again.validate(&minted.token).is_none());
@@ -896,8 +1095,112 @@ mod tests {
             .into_iter()
             .find(|(_, entry)| entry.label == "admin key")
             .unwrap();
-        assert!(restarted.revoke_durable(&id).unwrap());
+        assert!(restarted.revoke_durable(&id).unwrap().is_some());
         assert!(restarted.ssh_key_token(key).is_none());
+    }
+
+    /// The one ownership rule: the administrator reaches every session, a
+    /// session-bound token its session, any other token the sessions it
+    /// created (a JWT by `jti`, an opaque token by its id).
+    #[test]
+    fn a_token_reaches_the_sessions_it_created() {
+        use crate::session::SessionRecord;
+        let session =
+            |id: &str| SessionRecord::new(id.into(), None, "echo".into(), "nix".into(), "t".into());
+        let store = store();
+        let connect = store.mint(TokenSpec {
+            session_id: None,
+            scopes: vec![scope::ACP.into(), scope::SESSION_CREATE.into()],
+            ttl_ms: 0,
+            one_time: false,
+        });
+        let token = store.validate(&connect.token).unwrap();
+        let creator = token
+            .creator_token()
+            .expect("an opaque token records itself");
+        assert_eq!(creator, token_id(&connect.token));
+
+        let mut mine = session("mine");
+        mine.creator_token = Some(creator.clone());
+        let theirs = session("theirs");
+        let mut a_jwts = session("jwt");
+        a_jwts.token_jti = Some("j1".into());
+        assert!(token.reaches_session(&mine));
+        assert!(!token.reaches_session(&theirs));
+        assert!(!token.reaches_session(&a_jwts));
+
+        let jwt = Token {
+            scopes: vec![scope::ACP.into()],
+            jti: Some("j1".into()),
+            ..Token::default()
+        };
+        assert!(jwt.reaches_session(&a_jwts));
+        assert!(!jwt.reaches_session(&mine));
+        assert_eq!(jwt.creator_token(), None, "a JWT owns through its bag");
+
+        let admin = store.validate("global-secret").unwrap();
+        assert!(admin.reaches_session(&theirs) && admin.reaches_session(&mine));
+        assert_eq!(admin.creator_token(), None);
+
+        let bound = store
+            .validate(
+                &store
+                    .mint(TokenSpec::session("theirs", &[scope::ACP], 60_000))
+                    .token,
+            )
+            .unwrap();
+        assert!(bound.reaches_session(&theirs));
+        assert!(!bound.reaches_session(&mine));
+        assert_eq!(
+            bound.creator_token(),
+            None,
+            "a session token creates nothing"
+        );
+
+        // A session handed to it (a connect ticket from the session's page).
+        let mut handed = session("handed");
+        handed.handed_to = vec![creator.clone()];
+        assert!(token.reaches_session(&handed));
+        assert!(!jwt.reaches_session(&handed));
+
+        // A token without an id (none is minted so) reaches nothing.
+        let anonymous = Token {
+            scopes: vec![scope::ACP.into()],
+            ..Token::default()
+        };
+        assert!(!anonymous.reaches_session(&theirs));
+    }
+
+    #[test]
+    fn a_durable_token_keeps_its_id_across_a_restart_and_an_ssh_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.json");
+        let store = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
+        let minted = store
+            .mint_durable(
+                TokenSpec {
+                    session_id: None,
+                    scopes: vec![scope::ACP.into()],
+                    ttl_ms: 0,
+                    one_time: false,
+                },
+                "editor connect link",
+            )
+            .unwrap();
+        let id = token_id(&minted.token);
+        assert_eq!(minted.record.opaque_id.as_deref(), Some(id.as_str()));
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample me@laptop";
+        assert!(store.bind_ssh_key(&minted.token, key, "laptop").unwrap());
+        let restarted = TokenStore::with_durable_file("g", 60_000, &path).unwrap();
+        let validated = restarted.validate(&minted.token).unwrap();
+        assert_eq!(validated.opaque_id.as_deref(), Some(id.as_str()));
+        let over_ssh = restarted.ssh_key_token(key).unwrap();
+        assert_eq!(over_ssh.creator_token().as_deref(), Some(id.as_str()));
+        // The `rig-api` channel speaks for the same token.
+        let grant = restarted.mint_grant(&over_ssh);
+        assert_eq!(grant.record.opaque_id.as_deref(), Some(id.as_str()));
+        assert_eq!(restarted.durable_tokens()[0].0, id);
+        assert_eq!(restarted.revoke_durable(&id).unwrap(), Some(id));
     }
 
     #[test]

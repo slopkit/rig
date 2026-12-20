@@ -1,7 +1,7 @@
 use clap::Parser;
 
 use crate::cli::args::{
-    AgentCmd, CardCmd, Cli, Command, LayerCmd, RepoCmd, SecretsCmd, WorkspaceCmd,
+    AgentCmd, BoxCmd, CardCmd, Cli, Command, LayerCmd, RepoCmd, SecretsCmd, WorkspaceCmd,
 };
 use crate::cli::commands::catalog::{self, ArtifactKind};
 use crate::cli::commands::inspect;
@@ -86,6 +86,41 @@ pub fn run() -> i32 {
             }
         },
         Some(Command::Config { cmd }) => crate::cli::commands::config::dispatch(&cmd, &out),
+        Some(Command::RigBox { cmd }) => match cmd {
+            BoxCmd::Setup {
+                yes,
+                agents,
+                hostname,
+                connect_for,
+                t3_version,
+            } => crate::cli::commands::rigbox::setup(
+                &out,
+                &crate::cli::commands::rigbox::SetupOpts {
+                    yes,
+                    agents: rig_core::acp_config::normalize_agents(&agents),
+                    hostname,
+                    connect_for,
+                    t3_version,
+                },
+            ),
+            BoxCmd::Status => crate::cli::commands::rigbox::status(&out),
+            BoxCmd::Token {
+                url,
+                admin_token_file,
+                token_file,
+                label,
+                wait,
+            } => crate::cli::commands::rigbox::token(
+                &out,
+                &crate::cli::commands::rigbox::TokenOpts {
+                    url,
+                    admin_token_file,
+                    token_file,
+                    label,
+                    wait_secs: wait,
+                },
+            ),
+        },
         Some(Command::Secrets { cmd }) => match cmd {
             SecretsCmd::Check { agent } => {
                 let root = workspace_root();
@@ -94,6 +129,7 @@ pub fn run() -> i32 {
         },
         Some(Command::Runtime { cmd }) => crate::cli::commands::runtime::dispatch(&cmd, &out),
         Some(Command::Runner { cmd }) => crate::cli::commands::runner::dispatch(&cmd, &out),
+        Some(Command::Token { cmd }) => crate::cli::commands::token::dispatch(&cmd, &out),
         Some(Command::Session { cmd }) => crate::cli::commands::session::dispatch(&cmd, &out),
         Some(Command::Acp {
             agent,

@@ -136,6 +136,8 @@ let
       (_: s: {
         inherit (s) description required secret;
         default = s.default;
+      } // lib.optionalAttrs (s.file != null) {
+        inherit (s) file mode;
       })
       l.secrets;
     privileged = l.privileged;

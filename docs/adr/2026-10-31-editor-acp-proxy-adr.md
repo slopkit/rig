@@ -1,6 +1,6 @@
 # ADR: Editors drive rig agents over ACP through a stdio proxy
 
-**Status:** Accepted
+**Status:** Accepted; alternative 5 superseded and rule 7 amended by [agents as ACP models](./2026-12-19-agents-as-acp-models-adr.md)
 **Date:** 2026-10-31
 **Deciders:** SlopKit maintainers
 **Related:** [Editor ACP proxy design](../superpowers/specs/2026-10-31-editor-acp-proxy-design.md), [ACP WebSocket transport](../superpowers/specs/2026-10-02-acp-websocket-transport-design.md), [`AGENTS.md`](../../AGENTS.md)

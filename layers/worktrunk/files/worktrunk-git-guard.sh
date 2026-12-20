@@ -4,8 +4,8 @@
 # Reads the pending Bash command from either harness surface:
 #   Claude Code — stdin JSON: `.tool_name == "Bash"`, `.tool_input.command`
 #   OpenCode    — $KIT_HOOK_META JSON: `.output.args.command`
-# stdin is read only when KIT_HOOK_META is unset, so an OpenCode hook (which
-# inherits the server's stdin) never blocks. OpenCode omits `output` when the
+# stdin is read only when KIT_HOOK_META is unset, so an OpenCode hook never
+# waits on stdin. OpenCode omits `output` when the
 # payload would overflow one env string (layers/opencode/files.nix), so a
 # missing command fails open.
 #

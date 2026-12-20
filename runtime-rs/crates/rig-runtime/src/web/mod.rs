@@ -38,6 +38,7 @@ use rig_core::core::image_ref::{is_session_image_ref, parse_image_ref, ImageKind
 use rig_core::core::url::form_component;
 use rig_runtime_core::log::runtime_log;
 use rig_runtime_core::session::{SessionRecord, SessionStatus};
+use rig_runtime_core::tokens::{scope, Token};
 use rig_runtime_core::web::{
     directory_size_bytes, format_size, format_uptime_now, list_start_agent_options, read_cookie,
     session_rss_bytes, token_cookie_header, TOKEN_COOKIE,
@@ -165,15 +166,34 @@ async fn redeem_login_ticket(
     redirect_with_token_cookie(&location, &state.token, is_secure(request.headers()))
 }
 
+/// What the token cookie allows on these pages: `valid` (the administrative
+/// token: everything), `creator` (a token that only starts sessions, see
+/// [`form_creator`]), `invalid`, or `missing`.
 fn token_state(state: &AppState, headers: &HeaderMap) -> &'static str {
     let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
     match read_cookie(cookie, TOKEN_COOKIE) {
         None => "missing",
         Some(token) => match state.tokens.validate(&token) {
             Some(valid) if valid.is_administrative() => "valid",
+            Some(valid) if may_create_from_form(&valid) => "creator",
             _ => "invalid",
         },
     }
+}
+
+/// A non-administrative token starts sessions from the form when it is bound
+/// to no session and holds `web` (the hosted UI) and `session:create`.
+fn may_create_from_form(token: &Token) -> bool {
+    token.session_id.is_none() && token.allows(scope::WEB) && token.allows(scope::SESSION_CREATE)
+}
+
+/// The token in the cookie when it may use the start form: the administrative
+/// token, or one [`may_create_from_form`] admits. A JWT brings its `agents`
+/// list and its bag, as on `POST /v1/sessions`.
+fn form_creator(state: &AppState, headers: &HeaderMap) -> Option<Token> {
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    let token = state.tokens.validate(&read_cookie(cookie, TOKEN_COOKIE)?)?;
+    (token.is_administrative() || may_create_from_form(&token)).then_some(token)
 }
 
 fn token_ok(state: &AppState, headers: &HeaderMap) -> bool {
@@ -255,7 +275,13 @@ async fn summary(
             runtime_log(format!("catalog fetch failed for {repo}: {}", err.message));
         })
         .await;
-    let agents = list_start_agent_options(&state.data_dir, &catalog_agents);
+    let mut agents = list_start_agent_options(&state.data_dir, &catalog_agents);
+    // A token limited to some agents is offered those only.
+    if let Some(creator) = form_creator(&state, &headers) {
+        agents.retain(|agent| {
+            creator.admits_agent(&agent.image) || creator.admits_agent(&agent.name)
+        });
+    }
     Html(render_summary_page(
         &views,
         token_state(&state, &headers),
@@ -377,11 +403,32 @@ async fn create_from_form(
     headers: HeaderMap,
     body: String,
 ) -> Response {
-    if !token_ok(&state, &headers) {
+    let Some(creator) = form_creator(&state, &headers) else {
         return unauthorized();
-    }
+    };
     let form = form_params(&body);
     let agent = form_value(&form, "agent");
+    if !creator.admits_agent(&agent) {
+        return error_page(
+            &state,
+            &headers,
+            StatusCode::FORBIDDEN,
+            "Cannot start the session",
+            &format!("This token cannot create {agent} sessions."),
+        );
+    }
+    let bag = match state.tokens.creation_bag(&creator) {
+        Ok(bag) => bag,
+        Err(err) => {
+            return error_page(
+                &state,
+                &headers,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Cannot start the session",
+                &err.message,
+            );
+        }
+    };
     let prompt = form_value(&form, "prompt");
     let name = form_value(&form, "name");
     let name = (!name.is_empty()).then_some(name);
@@ -412,6 +459,8 @@ async fn create_from_form(
         workspace: None,
         pull: Default::default(),
         home_seed: None,
+        bag,
+        creator_token: creator.creator_token(),
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,

@@ -14,6 +14,9 @@ pub struct RuntimeConfig {
     pub data_dir: PathBuf,
     pub session_idle_timeout_ms: u64,
     pub session_recycle_after_ms: u64,
+    /// `RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`: how long a stopped session
+    /// stays stopped before the reaper archives it.
+    pub session_stopped_archive_after_ms: u64,
     pub lifecycle_tick_ms: u64,
     pub gc_max_concurrency: usize,
     pub gc_grace_ms: u64,
@@ -23,6 +26,9 @@ pub struct RuntimeConfig {
     pub transcript_retention_ms: u64,
     /// Secrets that may read `GET /v1/transcripts/{id}` and nothing else.
     pub transcript_tokens: Vec<String>,
+    /// How long an ACP session created without an agent may stay unbound
+    /// before the reaper deletes it (`RIG_UNBOUND_SESSION_TTL_MS`).
+    pub unbound_session_ttl_ms: u64,
 }
 
 fn env_u64(names: &[&str], default: u64) -> Result<u64, String> {
@@ -86,6 +92,10 @@ impl RuntimeConfig {
                 ],
                 82800000,
             )?,
+            session_stopped_archive_after_ms: env_u64(
+                &["RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS"],
+                crate::sessions::DEFAULT_STOPPED_ARCHIVE_AFTER_MS,
+            )?,
             lifecycle_tick_ms: env_u64(&["RIG_LIFECYCLE_TICK_MS", "KIT_LIFECYCLE_TICK_MS"], 60000)?,
             gc_max_concurrency: usize::try_from(env_u64(
                 &["RIG_GC_MAX_CONCURRENCY", "KIT_GC_MAX_CONCURRENCY"],
@@ -101,6 +111,10 @@ impl RuntimeConfig {
             transcript_tokens: parse_transcript_tokens(
                 env_first(&["RIG_TRANSCRIPT_TOKENS"]).as_deref(),
             ),
+            unbound_session_ttl_ms: env_u64(
+                &["RIG_UNBOUND_SESSION_TTL_MS"],
+                crate::sessions::DEFAULT_UNBOUND_TTL_MS,
+            )?,
         })
     }
 
@@ -115,12 +129,14 @@ impl RuntimeConfig {
             data_dir: PathBuf::from("/tmp"),
             session_idle_timeout_ms: 900000,
             session_recycle_after_ms: 82800000,
+            session_stopped_archive_after_ms: 3600000,
             lifecycle_tick_ms: 60000,
             gc_max_concurrency: 1,
             gc_grace_ms: 3600000,
             recycle_retention_ms: 0,
             transcript_retention_ms: 0,
             transcript_tokens: Vec::new(),
+            unbound_session_ttl_ms: crate::sessions::DEFAULT_UNBOUND_TTL_MS,
         }
     }
 
@@ -179,6 +195,7 @@ mod tests {
         let cfg = RuntimeConfig::defaults_for_test();
         assert_eq!(cfg.session_idle_timeout_ms, 900000);
         assert_eq!(cfg.session_recycle_after_ms, 82800000);
+        assert_eq!(cfg.session_stopped_archive_after_ms, 3600000);
         assert_eq!(cfg.lifecycle_tick_ms, 60000);
         assert_eq!(cfg.gc_max_concurrency, 1);
         assert_eq!(cfg.gc_grace_ms, 3600000);
