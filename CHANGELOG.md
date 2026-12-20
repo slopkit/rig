@@ -81,6 +81,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- The GC pass removes the per-session Nix overlay (`sessions/<id>/nix`) of recycled sessions. It held everything the agent built or fetched, 5–15 GiB for a session that ran devenv, and nothing reads it after recycle: a renew starts it over empty. Recycle itself leaves it, because it runs on an async worker and deleting that many files there would stall the runtime; the GC pass runs on a blocking thread. On the agency relay 113 recycled sessions held one, the largest sampled at 6–13 GiB.
 - Fixed the `agent-browser` layer starting Chromium with no fonts, which hung pages that load web fonts: the layer now ships an `/etc/fonts/fonts.conf` that points at DejaVu.
 - Fixed `rig runner rm` leaving a runner login that is a JWT (or a non-administrative token) unrevoked: a token now revokes itself by the hash prefix rig computes.
 
