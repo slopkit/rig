@@ -454,6 +454,37 @@ publish-images:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE != "schedule"
       changes: *rig_code_changes
 
+# The public image repository, https://repo.slopkit.dev (deploy/repo/deploy.nix):
+# a Push static app that owns the bucket, its ingress and CORS headers and
+# uploads nothing. Runs on the default branch when its deploy.nix changes, and
+# on a manual pipeline.
+.repo-deploy:
+  variables:
+    DEPLOY_NIX: deploy/repo/deploy.nix
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - deploy/repo/**/*
+
+deploy:repo:
+  extends:
+    - .push:deploy
+    - .repo-deploy
+  needs: []
+  environment:
+    name: repo
+    url: https://repo.slopkit.dev
+
+wait:repo:
+  extends:
+    - .push:wait
+    - .repo-deploy
+  needs:
+    - deploy:repo
+
 deploy:
   # The Push component's `deploy` supplies the script, tags, variables, stage,
   # rules and environment. This job adds the gate and what it must wait for.
