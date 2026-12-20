@@ -46,6 +46,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Changed
 
+- The memory layer's two services moved to a new layer, `memory-services`, which needs no harness: it runs `mem` and `mem-ask`, at template addresses the runtime rebinds per session, and leaves pointing a work service at them to the agent. `memory` is now `memory-services` wired into Flue, with the same services and the same `MEM_MCP_URL` and `MEM_ASK_MCP_URL` in Flue's env, so agents that compose it see no change. An OpenCode agent composes `memory-services` and sets the two URLs on `services.opencode.env`. The `mem` service no longer passes `--harness flue`: the harness wiring sets `MEM_HARNESS`, which `memory` sets to `flue`.
 - Changed a token bound to no session that is not the administrator's (an editor connect link's, a non-administrative runner login) to list, read, resume and enter only the sessions it created, on HTTP, WebSockets, SSH and ACP alike. A session page's "Connect an editor" hands that session to the token its link redeems into, so the pinned `rig acp --session` it shows still works. Sessions created before this change are reached by the administrative token only.
 - Changed revoking a token to stop and archive the sessions it and the tokens it minted created, dropping their copy of the token's secrets; unbound ACP sessions it opened are deleted.
 - Changed `DELETE /v1/tokens/{id}` for an opaque token to answer `200` with `{ "revoked", "sessions" }` instead of `204`.

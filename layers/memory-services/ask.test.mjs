@@ -1,4 +1,4 @@
-// node --test layers/memory
+// node --test layers/memory-services
 import assert from "node:assert/strict";
 import { test } from "node:test";
 

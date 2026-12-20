@@ -1,4 +1,4 @@
-// node --test layers/memory
+// node --test layers/memory-services
 // mem-env.sh + service.sh, joined and run as writeShellApplication does
 // (errexit, nounset, pipefail), with a fake `mem` that prints its argv and env.
 import assert from "node:assert/strict";
@@ -38,7 +38,7 @@ const run = (env) => runRaw(env).stdout.trim().split("\n");
 
 test("serves no memory and clones nothing without the layer backend", () => {
   assert.deepEqual(run({ MEM_LISTEN: "127.0.0.1:41234" }), [
-    "argv: mcp --system none --http 127.0.0.1:41234 --harness flue",
+    "argv: mcp --system none --http 127.0.0.1:41234",
     "MEM_ROOT=",
     "MEM_REMOTE=",
     "MEM_GIT_TOKEN=",
@@ -55,7 +55,7 @@ test("serves the group's flat-wiki repo with the session's token on the layer ba
       GITLAB_TOKEN: "role-pat",
     }),
     [
-      "argv: mcp --system flat-wiki --http 127.0.0.1:41234 --harness flue",
+      "argv: mcp --system flat-wiki --http 127.0.0.1:41234",
       "MEM_ROOT=/home/agent/.mem/flat-wiki",
       "MEM_REMOTE=https://gitlab.example/team/kit-memory-flat-wiki.git",
       "MEM_GIT_TOKEN=role-pat",
@@ -65,7 +65,7 @@ test("serves the group's flat-wiki repo with the session's token on the layer ba
 
 test("defaults to slopkit and the declared port", () => {
   assert.deepEqual(run({ KIT_MEMORY_BACKEND: "layer" }), [
-    "argv: mcp --system flat-wiki --http 127.0.0.1:7341 --harness flue",
+    "argv: mcp --system flat-wiki --http 127.0.0.1:7341",
     "MEM_ROOT=/home/agent/.mem/flat-wiki",
     "MEM_REMOTE=https://gitlab.techtailors.net/slopkit/kit-memory-flat-wiki.git",
     "MEM_GIT_TOKEN=",
@@ -103,7 +103,7 @@ test("drops a preset remote and token without the layer backend", () => {
       MEM_BRANCH: "dev",
       MEM_GIT_TOKEN: "preset-token",
     }),
-    ["argv: mcp --system none --http 127.0.0.1:41234 --harness flue", "MEM_ROOT=", "MEM_REMOTE=", "MEM_GIT_TOKEN="],
+    ["argv: mcp --system none --http 127.0.0.1:41234", "MEM_ROOT=", "MEM_REMOTE=", "MEM_GIT_TOKEN="],
   );
 });
 
@@ -118,7 +118,7 @@ test("keeps a preset remote and token over the GitLab-derived ones", () => {
       MEM_GIT_TOKEN: "preset-token",
     }),
     [
-      "argv: mcp --system flat-wiki --http 127.0.0.1:41234 --harness flue",
+      "argv: mcp --system flat-wiki --http 127.0.0.1:41234",
       "MEM_ROOT=/home/agent/.mem/flat-wiki",
       "MEM_REMOTE=https://other.example/g/wiki.git",
       "MEM_GIT_TOKEN=preset-token",
@@ -137,7 +137,7 @@ test("serves the group's tiered repo when the session was created tiered", () =>
       GITLAB_TOKEN: "role-pat",
     }),
     [
-      "argv: mcp --system tiered --http 127.0.0.1:41234 --harness flue",
+      "argv: mcp --system tiered --http 127.0.0.1:41234",
       "MEM_ROOT=/home/agent/.mem/tiered",
       "MEM_REMOTE=https://gitlab.example/team/kit-memory-tiered.git",
       "MEM_GIT_TOKEN=role-pat",
@@ -161,7 +161,7 @@ test("serves the flat wiki for any other KIT_MEMORY_SYSTEM", () => {
   for (const system of ["flat-wiki", "Tiered", ""]) {
     assert.equal(
       run({ KIT_MEMORY_BACKEND: "layer", KIT_MEMORY_SYSTEM: system })[0],
-      "argv: mcp --system flat-wiki --http 127.0.0.1:7341 --harness flue",
+      "argv: mcp --system flat-wiki --http 127.0.0.1:7341",
     );
   }
 });
@@ -169,7 +169,7 @@ test("serves the flat wiki for any other KIT_MEMORY_SYSTEM", () => {
 test("serves no memory when tiered rides without the layer", () => {
   assert.equal(
     run({ KIT_MEMORY_SYSTEM: "tiered" })[0],
-    "argv: mcp --system none --http 127.0.0.1:7341 --harness flue",
+    "argv: mcp --system none --http 127.0.0.1:7341",
   );
 });
 
