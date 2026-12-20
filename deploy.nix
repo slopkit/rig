@@ -38,6 +38,9 @@ in
       RIG_SHUTDOWN_GRACE_MS = "25000";
       GITLAB_HOST = "gitlab.techtailors.net";
       DEEPSEEK_API_KEY = variables.DEEPSEEK_API_KEY or "";
+      # Sessions whose agent composes the `openrouter` layer (agency's developer
+      # and tester, for free-model demo runs) resolve it from here.
+      OPENROUTER_API_KEY = variables.OPENROUTER_API_KEY or "";
       SLACK_SIGNING_SECRET = variables.SLACK_SIGNING_SECRET;
       SLACK_BOT_TOKEN = variables.SLACK_BOT_TOKEN;
       # Trigger provider auth: kit-relay POSTs webhooks with x-gitlab-token.
