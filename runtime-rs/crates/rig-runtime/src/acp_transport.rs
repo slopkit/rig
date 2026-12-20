@@ -127,7 +127,7 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
     // the offered one and set it on the `101` response (see
     // `select_subprotocol`).
     let protocol = negotiated_subprotocol(request.headers());
-    if crate::authorized_admin(&state, request.headers()) {
+    if crate::auth::authorized_admin(&state, request.headers()) {
         return select_subprotocol(next.run(request).await, protocol.as_deref());
     }
     let Some(scope) = ws_scope(
@@ -208,7 +208,7 @@ fn ws_scope(tokens: &TokenStore, headers: &HeaderMap, query: &str) -> Option<Acp
     }
     // The `?access_token=`/`?token=` scan is `query_credential`'s job; this
     // surface only decides what an offered token has to carry.
-    crate::query_credential(query).and_then(|token| session_scope(tokens, token))
+    crate::auth::query_credential(query).and_then(|token| session_scope(tokens, token))
 }
 
 fn session_scope(tokens: &TokenStore, token: &str) -> Option<AcpScope> {

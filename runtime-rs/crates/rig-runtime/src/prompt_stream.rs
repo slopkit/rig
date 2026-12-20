@@ -157,6 +157,10 @@ async fn run_turn(
 mod tests {
     use super::*;
 
+    use crate::router;
+    use crate::test_support::{call, post, seed_session, test_state};
+    use tower::ServiceExt;
+
     #[test]
     fn only_live_sessions_take_a_prompt() {
         assert!(accepts_prompt(SessionStatus::Idle));
@@ -171,5 +175,51 @@ mod tests {
     fn each_line_is_one_json_object() {
         let bytes = line(json!({"result": {"stopReason": "end_turn"}}));
         assert_eq!(&bytes[..], b"{\"result\":{\"stopReason\":\"end_turn\"}}\n");
+    }
+
+    #[tokio::test]
+    async fn the_prompt_stream_refuses_unknown_and_stopped_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/sessions/nope/prompt",
+                Some("global-token"),
+                r#"{"prompt":"hi"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let id = seed_session(&state);
+        let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
+        let mut record = store.get(&id).expect("get").expect("record");
+        record.status = SessionStatus::Stopped;
+        store.upsert(&record).expect("upsert");
+        let response = router(state.clone())
+            .oneshot(post(
+                &format!("/v1/sessions/{id}/prompt"),
+                Some("global-token"),
+                r#"{"prompt":"hi"}"#,
+            ))
+            .await
+            .expect("router");
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("resume it first"));
+
+        let (status, _) = call(
+            state,
+            post(
+                &format!("/v1/sessions/{id}/prompt"),
+                None,
+                r#"{"prompt":"hi"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

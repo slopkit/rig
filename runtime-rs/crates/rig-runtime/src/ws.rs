@@ -39,7 +39,7 @@ const SHELL_EXITED: &str = "[rig-runtime] shell exited\n";
 const ATTACH_READY: &str = "[rig-runtime] attach ready\n";
 
 fn query_token(query: &HashMap<String, String>) -> Option<&str> {
-    crate::CREDENTIAL_QUERY_KEYS
+    crate::auth::CREDENTIAL_QUERY_KEYS
         .iter()
         .find_map(|key| query.get(*key).map(String::as_str))
 }
@@ -54,7 +54,7 @@ pub(crate) fn ws_authorized(
             return token.is_administrative();
         }
     }
-    crate::authorized_admin(state, headers)
+    crate::auth::authorized_admin(state, headers)
 }
 
 fn resize_frame(bytes: &[u8]) -> Option<(u16, u16)> {
@@ -256,7 +256,7 @@ pub async fn exec_ws(
     use rig_runtime_core::tokens::scope;
     let Some(token) = query_token(&query)
         .and_then(|presented| state.tokens.validate(presented))
-        .or_else(|| crate::authenticate(&state, &headers))
+        .or_else(|| crate::auth::authenticate(&state, &headers))
     else {
         return crate::reject::unauthorized();
     };
@@ -542,7 +542,7 @@ pub async fn tty_ws(
     };
     let argv = match rig_runtime_core::tty::tty_argv(&session, &surface) {
         Ok(argv) => argv,
-        Err(err) => return crate::internal(err),
+        Err(err) => return crate::reject::internal(err),
     };
     let guest_workdir = session
         .fs
