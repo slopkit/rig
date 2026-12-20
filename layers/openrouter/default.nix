@@ -24,9 +24,7 @@
         apiKeyEnv = "OPENROUTER_API_KEY";
         models = {
           "deepseek/deepseek-chat" = { name = "DeepSeek Chat (OpenRouter)"; };
-          "deepseek/deepseek-reasoner" = { name = "DeepSeek Reasoner (OpenRouter)"; };
-          "deepseek/deepseek-v4-flash-latest" = { name = "DeepSeek V4 Flash (OpenRouter)"; };
-          "stealth/ox-alpha" = { name = "Ox Alpha (OpenRouter)"; };
+          "~deepseek/deepseek-v4-flash-latest" = { name = "DeepSeek V4 Flash (OpenRouter)"; };
           "openai/gpt-6-astra" = { name = "GPT-6 Astra (OpenRouter)"; };
         };
       };

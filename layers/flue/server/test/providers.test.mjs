@@ -86,3 +86,14 @@ test("registerProviders skips other kinds and empty model lists", () => {
   assert.equal(registered.length, 1);
   assert.equal(registered[0].id, "deepseek");
 });
+
+test("a declared context window reaches the Pi model; anything else is unknown", () => {
+  const model = (window) =>
+    modelFromConfig("p", "m", "M", "https://x.test/v1", window).contextWindow;
+  assert.equal(model(128000), 128000);
+  assert.equal(model(undefined), 0);
+  assert.equal(model(null), 0);
+  assert.equal(model(0), 0);
+  assert.equal(model(-5), 0);
+  assert.equal(model("128000"), 0);
+});
