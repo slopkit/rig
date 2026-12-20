@@ -9,6 +9,10 @@ pub struct GcReport {
     pub workdirs: usize,
     pub store_paths: usize,
     pub recycled: usize,
+    /// Per-session Nix overlays dropped from sessions recycled before recycle
+    /// removed them. Left out of the JSON when zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub recycled_nix: usize,
     /// Deleted sessions whose kept transcript outlived
     /// `RIG_TRANSCRIPT_RETENTION_MS`. Left out of the JSON when zero, so
     /// `POST /v1/gc` answers as before on a runtime that keeps none.
@@ -299,6 +303,37 @@ mod tests {
             "retention 0 must keep the recycled DB row"
         );
         assert_eq!(report.recycled, 0);
+    }
+
+    #[test]
+    fn gc_pass_drops_the_nix_overlay_of_a_recycled_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let session = dir.path().join("sessions/s1");
+        std::fs::create_dir_all(session.join("state")).unwrap();
+        std::fs::create_dir_all(session.join("nix/upper/abc-source")).unwrap();
+        std::fs::write(session.join("nix/upper/abc-source/f"), "x").unwrap();
+        let live = dir.path().join("sessions/s2");
+        std::fs::create_dir_all(live.join("nix/upper")).unwrap();
+        store
+            .upsert(&record(
+                "s1",
+                SessionStatus::Recycled,
+                Some("2020-01-01T00:00:00.000Z"),
+                None,
+            ))
+            .unwrap();
+        store
+            .upsert(&record("s2", SessionStatus::Running, None, None))
+            .unwrap();
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        assert!(!session.join("nix").exists(), "recycled overlay must go");
+        assert!(session.join("state").exists(), "recycled state stays");
+        assert!(live.join("nix/upper").exists(), "a live overlay stays");
+        assert_eq!(report.recycled_nix, 1);
     }
 
     #[test]
