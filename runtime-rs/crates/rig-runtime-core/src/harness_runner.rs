@@ -423,6 +423,7 @@ pub async fn deliver_http_work(
     timeouts: Option<WorkTimeouts>,
 ) -> HarnessRunResult {
     let timeouts = timeouts.unwrap_or_else(WorkTimeouts::from_env);
+    rig_core::core::tls::ensure_crypto_provider();
     let client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(timeouts.start_ms))
         .build()

@@ -93,6 +93,8 @@ pub fn record_and_dispatch(event: &AnalyticsEvent) {
         host: options.host,
         write_key: Some(options.write_key),
         flush_interval_ms: None,
+        // TELEMETRY_TIMEOUT below bounds the whole flush.
+        timeout_ms: None,
     });
     analytics.events_track(event_call(event));
     let points = metric_points(event);

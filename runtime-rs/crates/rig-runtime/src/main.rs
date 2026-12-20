@@ -78,9 +78,9 @@ async fn main() {
         )
         .init();
 
-    // rustls 0.23 cannot pick a process CryptoProvider when more than one
-    // provider crate is linked; select ring explicitly before any TLS setup.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // reqwest (`rustls-no-provider`) and axum-server (`tls-rustls-no-provider`)
+    // link no crypto provider; install ring before any TLS setup.
+    rig_core::core::tls::ensure_crypto_provider();
 
     let config = match RuntimeConfig::from_env() {
         Ok(config) => config,

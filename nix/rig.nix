@@ -14,7 +14,6 @@
   makeWrapper,
   pkg-config,
   dbus,
-  aws-lc,
   zstd,
   sqlite,
   bubblewrap,
@@ -24,7 +23,7 @@
   version,
 }:
 let
-  analyticsHash = "sha256-zB6yn2T023ZC0AQNuQONtDbNGYZpwuEPfB9fjmFefZY=";
+  analyticsHash = "sha256-VAQjdcwUf68yPNUncWU/3v6Pv26u7EBR/np78qaatFk=";
   common = {
     inherit version src;
     nativeBuildInputs = [
@@ -32,10 +31,9 @@ let
       makeWrapper
     ];
     # nixpkgs' rustPlatform makes -sys crates link system libraries
-    # (aws-lc, zstd, sqlite) instead of building their vendored copies.
+    # (zstd, sqlite) instead of building their vendored copies.
     buildInputs = [
       dbus
-      aws-lc
       zstd
       sqlite
     ];
@@ -65,7 +63,7 @@ in
       buildAndTestSubdir = "rig-cli";
       cargoLock = {
         lockFile = ../rig-cli/Cargo.lock;
-        outputHashes."slopkit-analytics-0.1.0" = analyticsHash;
+        outputHashes."slopkit-analytics-0.3.0" = analyticsHash;
       };
       postInstall = ''
         wrapProgram $out/bin/rig --suffix PATH : ${runtimePath}
@@ -89,7 +87,7 @@ in
       ];
       cargoLock = {
         lockFile = ../runtime-rs/Cargo.lock;
-        outputHashes."slopkit-analytics-0.1.0" = analyticsHash;
+        outputHashes."slopkit-analytics-0.3.0" = analyticsHash;
       };
       postInstall = ''
         wrapProgram $out/bin/rig-runtime --suffix PATH : ${runtimePath}

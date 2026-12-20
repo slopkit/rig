@@ -22,6 +22,7 @@ Planned UX (one-command `rig run`, OCI export, session overlays, remote runners)
 - Optional: [devenv](https://devenv.sh) for monorepo DX (`devenv shell` / direnv)
 - Optional: [secretspec](https://secretspec.dev) for agent secret manifests (`rig secrets check`) and S3 publish credentials (`scopes.s3`)
 - Optional: [direnv](https://direnv.net) for automatic project-shell activation (see below)
+- A system CA bundle for HTTPS: rig and rig-runtime trust the OS certificate store (the macOS keychain, or `ca-certificates` / `SSL_CERT_FILE` on Linux) and bundle no roots of their own
 
 ## Quick start
 
