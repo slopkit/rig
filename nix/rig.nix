@@ -23,7 +23,7 @@
   version,
 }:
 let
-  analyticsHash = "sha256-VAQjdcwUf68yPNUncWU/3v6Pv26u7EBR/np78qaatFk=";
+  analyticsHash = "sha256-77sCr3NR+OmorebRAmqw7CURmoGWhohATam8jEdLOjM=";
   common = {
     inherit version src;
     nativeBuildInputs = [

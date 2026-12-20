@@ -66,6 +66,8 @@ pub fn with_extra_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuild
 
 /// A rustls client config: ring, the platform verifier, and the extra anchors.
 pub fn client_config() -> Result<rustls::ClientConfig, RigError> {
+    // rustls 0.23.48 deprecates ring's provider (no post-quantum key exchange); SlopKit stays on ring by choice.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
         extra_root_certs().iter().cloned(),

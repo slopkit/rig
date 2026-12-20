@@ -118,6 +118,8 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 }
 
 fn insecure_connector() -> tokio_tungstenite::Connector {
+    // rustls 0.23.48 deprecates ring's provider (no post-quantum key exchange); SlopKit stays on ring by choice.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
