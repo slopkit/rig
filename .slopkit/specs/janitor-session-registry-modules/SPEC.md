@@ -7,7 +7,7 @@ mr_iid: 158
 
 [`sessions.rs`](../../../runtime-rs/crates/rig-runtime-core/src/sessions.rs) is
 3,520 lines: 2,134 of code and 1,386 lines of 40 tests. One `impl
-SessionRegistry` block holds 61 methods (46 public), with 18 free helpers
+SessionRegistry` block holds 64 methods (49 public), with 18 free helpers
 below it. They cover lookup and name resolution, session creation, agent
 binding and rebinding, turn delivery, suspend/resume, stop/delete/archive/
 recycle, the reaper, recovery on listen, drain and shutdown, and GC of orphaned
@@ -34,7 +34,7 @@ own turn enqueueing and service startup. The remaining capabilities have no
 such boundary.
 
 Tests and code have also drifted apart. [`gc.rs`](../../../runtime-rs/crates/rig-runtime-core/src/gc.rs)
-holds 10 tests that call the GC pass, while the pass and its disk helpers
+holds 12 tests that call the GC pass, while the pass and its disk helpers
 (state preservation, contained removal, keep-path normalization, tree copy,
 store closure resolution) sit in `sessions.rs`. Reading a GC test does not show
 the code it exercises, and changing a disk helper edits a file whose subject is
@@ -45,20 +45,21 @@ the registry.
 The registry's capabilities sit in peer modules inside `rig-runtime-core`, one
 per reason to change, in the shape the overlay and secret-bag blocks already
 use. The registry keeps the struct, construction, configuration accessors,
-lookup and the per-session locks. GC and disk hygiene, create and binding,
-turn delivery, and lifecycle and recovery each own their methods and the tests
-that exercise them. A reviewer changing the reaper or the GC pass opens one
-module with its tests beside it. Every public method keeps its name, signature
+lookup and the per-session locks. GC and disk hygiene move into `gc.rs` beside
+the 12 tests already there; turn delivery moves into the existing
+`session_turn.rs`; create and binding, and lifecycle and recovery, each get a
+peer module that owns its methods and the tests that exercise them. A reviewer
+changing the reaper or the GC pass opens one module with its tests beside it. Every public method keeps its name, signature
 and module path, and callers still reach the same type.
 
 ## Delivery shape
 
-- Size: medium
-- Shape: one `kit::task` per capability group (GC and disk hygiene; create and
-  agent binding; lifecycle, recovery and turns)
-- Rationale: each group moves with its own tests behind an unchanged public
-  surface, so each is a reviewable mechanical diff. The planner may collapse
-  the groups into one task if one review is preferred.
+- Size: tiny
+- Shape: single-task
+- Rationale: one mechanical split of one module with no behavior change, one
+  crate and one reviewable diff; splitting by capability group would put
+  several tasks on the same file and shared test fixtures for no independent
+  behavior to ship.
 
 ## User Stories
 
@@ -98,8 +99,11 @@ and module path, and callers still reach the same type.
     reading, transcript retention cutoff, drain refusal and wait, shutdown, and
     recovery on listen.
 - Each module uses the inherent-impl pattern `session_overlay.rs` and
-  `session_secrets.rs` already use on the registry type. No new type, trait or
-  wrapper appears; no method is renamed or changes signature.
+  `session_secrets.rs` already use on the registry type. GC and disk hygiene
+  join `gc.rs`; turn delivery joins `session_turn.rs`; create and binding get
+  `session_create.rs`, and lifecycle and recovery get `session_lifecycle.rs`.
+  No new type, trait or wrapper appears; no method is renamed or changes
+  signature.
 - Visibility is widened only as far as a move needs (a method another module
   now calls becomes `pub(crate)`). A move never changes a public module path:
   anything a caller outside the crate reaches through the registry module is
@@ -109,8 +113,8 @@ and module path, and callers still reach the same type.
   `running_session`, `session_spec`, `fake_registry`, `unbound`, `store`,
   `status`, `archived_record`) become one test-support module in the same
   crate, so each group's tests still build the same fixtures.
-- The GC tests currently in `gc.rs` move to sit with the GC pass, so a GC test
-  and the pass share a module.
+- The GC pass and its disk helpers move into `gc.rs`, so the 12 GC tests stay
+  beside the pass they exercise.
 - No behavior changes: no status transition, retention rule, lock order, log
   line, error text, HTTP status or persisted field changes.
 
@@ -118,6 +122,8 @@ and module path, and callers still reach the same type.
 
 - The 40 tests in the registry module keep their names and assertions and move
   beside the code they cover; no test is rewritten to fit a module.
+- The 12 tests in `gc.rs` keep their names, bodies and assertions where they
+  are.
 - The GC tests keep their injected closure seam so store closure resolution
   stays stubbed; nothing gains a real nix dependency.
 - The shared fixture module is the one new seam. Tests still observe the
