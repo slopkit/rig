@@ -5,8 +5,11 @@
 # touches published images. The bucket is named after the domain, so Push
 # adopts the existing bucket with its objects.
 #
-# `rig publish` keeps its own key (the AWS_* CI variables, against
-# https://s3.slopkit.dev); the key Push creates for the bucket is unused.
+# `rig publish` uses the key Push creates for the bucket: the agentix Secret
+# slopkit-rig-repo/slopkit-rig-repo-s3, copied into this project's masked
+# AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY CI variables and used against the
+# public S3 API https://s3.slopkit.dev (the Secret's endpoint is in-cluster).
+# If that key is ever rotated, update the CI variables too.
 {
   app = {
     name = "slopkit-rig-repo";
