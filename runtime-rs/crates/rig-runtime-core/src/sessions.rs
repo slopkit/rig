@@ -1122,9 +1122,9 @@ impl SessionRegistry {
         let mut spec = spec_from_record(&old)
             .ok_or_else(|| RigError::new(format!("session '{id}' cannot be recreated")))?;
         spec.work = None;
-        // Leftovers recycle does not trim (the dev env record, an overlay from
-        // before recycle dropped it) belong to the old start; only `state/`
-        // survives.
+        // Leftovers recycle does not trim (the per-session Nix overlay if GC
+        // has not dropped it yet, the dev env record) belong to the old
+        // start; only `state/` survives.
         let session_dir = crate::session_fs::SessionFsLayout::new(&self.data_dir, id).session_dir;
         let protected = protected_workdir(&old);
         for (name, path) in crate::gc::list_dir(&session_dir) {
@@ -1326,9 +1326,12 @@ impl SessionRegistry {
             ),
         }
 
-        // Sessions recycled before recycle dropped the Nix overlay still hold
-        // it. The runtime lock keeps this off a session a renew is restarting;
-        // a busy lock means one is, and the next pass tries again.
+        // A recycled session's Nix overlay (`nix/upper`: nixpkgs sources,
+        // bootstrap toolchains, devenv shells, often 5-15 GiB) is never read
+        // again: a renew starts it over empty. Recycle leaves it here because
+        // this pass runs on a blocking thread. The runtime lock keeps this off
+        // a session a renew is restarting; a busy lock means one is, and the
+        // next pass tries again.
         for record in records
             .iter()
             .filter(|r| r.status == SessionStatus::Recycled)
@@ -1514,11 +1517,10 @@ impl SessionRegistry {
             ] {
                 remove_contained(&session_dir.join(name), protected.as_deref());
             }
-            // The per-session Nix overlay (`nix/upper`) holds everything the
-            // agent built or fetched: nixpkgs sources, bootstrap toolchains,
-            // devenv shells, often 5-15 GiB. A renew starts it over empty, so
-            // a recycled session never reads it again.
-            remove_contained(&session_dir.join("nix"), protected.as_deref());
+            // The per-session Nix overlay (`nix/`) is left to the GC pass: it
+            // is often 5-15 GiB of small files, and this runs on an async
+            // worker that would stall /healthz for minutes. GC removes it
+            // from a blocking thread.
         }
         if let Some(crate::schemas::WorkdirSpec::Persistent { name }) = &record.workdir {
             if name == &record.id {
@@ -3114,7 +3116,10 @@ mod tests {
             .unwrap());
         assert_eq!(status(&store), SessionStatus::Recycled);
         assert!(!home.exists());
-        assert!(!dir.path().join("sessions/s1/nix").exists());
+        assert!(
+            dir.path().join("sessions/s1/nix").exists(),
+            "recycle leaves the overlay to the GC pass"
+        );
         assert!(dir.path().join("sessions/s1/state/context.json").exists());
         assert!(dir
             .path()
