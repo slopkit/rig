@@ -1,0 +1,378 @@
+{
+  "_about": "Context windows (and max output, null when the provider states none) of popular models, keyed <provider id>/<model id> as rig layers declare them (models.providers.<provider id>.models.<model id>). Verified on primary sources on 2026-12-20; see docs/research/llm-context-windows.md. Unverified rows and meta/llama-4-scout (10M is a training maximum, not what hosts serve) are left out on purpose: a window that is too large keeps Flue from compacting before the model overflows. modules/agent/lib.nix reads this file; a model's own contextWindow wins.",
+  "anthropic/claude-fable-5-2": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/about-claude/models/overview"
+  },
+  "anthropic/claude-opus-5-5": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/about-claude/models/overview"
+  },
+  "anthropic/claude-sonnet-5-5": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/about-claude/models/overview"
+  },
+  "anthropic/claude-haiku-5-5": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/about-claude/models/overview"
+  },
+  "anthropic/claude-opus-5": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/models/opus-5/overview"
+  },
+  "anthropic/claude-sonnet-5": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/models/sonnet-5/overview"
+  },
+  "anthropic/claude-fable-5-1": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/models/fable-5-1/overview"
+  },
+  "anthropic/claude-opus-4-8": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/models/opus-4-8/overview"
+  },
+  "anthropic/claude-opus-4-7": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/models/opus-4-7/overview"
+  },
+  "anthropic/claude-opus-4-6": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/models/opus-4-6/overview"
+  },
+  "anthropic/claude-sonnet-4-6": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://platform.claude.com/docs/en/models/sonnet-4-6/overview"
+  },
+  "anthropic/claude-opus-4-5": {
+    "contextWindow": 200000,
+    "maxOutput": 64000,
+    "source": "https://platform.claude.com/docs/en/models/opus-4-5/overview"
+  },
+  "anthropic/claude-haiku-4-5": {
+    "contextWindow": 200000,
+    "maxOutput": 64000,
+    "source": "https://platform.claude.com/docs/en/models/haiku-4-5/overview"
+  },
+  "openai/gpt-6.3-astra": {
+    "contextWindow": 1050000,
+    "maxOutput": 128000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
+  },
+  "openai/gpt-6.2-astra": {
+    "contextWindow": 1050000,
+    "maxOutput": 128000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+  },
+  "openai/gpt-6-astra": {
+    "contextWindow": 1050000,
+    "maxOutput": 128000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6-astra"
+  },
+  "openai/gpt-6.2-sol": {
+    "contextWindow": 1050000,
+    "maxOutput": 128000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+  },
+  "openai/gpt-6-sol": {
+    "contextWindow": 1050000,
+    "maxOutput": 128000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6-sol"
+  },
+  "openai/gpt-6.1-terra": {
+    "contextWindow": 1050000,
+    "maxOutput": 128000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+  },
+  "openai/gpt-6-luna": {
+    "contextWindow": 1050000,
+    "maxOutput": 128000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-6-luna"
+  },
+  "openai/gpt-5.5": {
+    "contextWindow": 1050000,
+    "maxOutput": 128000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-5.5"
+  },
+  "openai/gpt-5.4-mini": {
+    "contextWindow": 400000,
+    "maxOutput": 128000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-5.4-mini"
+  },
+  "openai/gpt-5.4-nano": {
+    "contextWindow": 400000,
+    "maxOutput": 128000,
+    "source": "https://developers.openai.com/api/docs/models/gpt-5.4-nano"
+  },
+  "openai/gpt-oss-120b": {
+    "contextWindow": 131072,
+    "maxOutput": 131072,
+    "source": "https://developers.openai.com/api/docs/models/gpt-oss-120b"
+  },
+  "openai/gpt-oss-20b": {
+    "contextWindow": 131072,
+    "maxOutput": 131072,
+    "source": "https://developers.openai.com/api/docs/models/gpt-oss-20b"
+  },
+  "google/gemini-4-carbon": {
+    "contextWindow": 1048576,
+    "maxOutput": 65536,
+    "source": "https://aistudio.google.com/docs/models/gemini-4-carbon"
+  },
+  "google/gemini-4-neon": {
+    "contextWindow": 1048576,
+    "maxOutput": 65536,
+    "source": "https://aistudio.google.com/docs/models/gemini-4-neon"
+  },
+  "google/gemini-4-hydrogen": {
+    "contextWindow": 1048576,
+    "maxOutput": 65536,
+    "source": "https://aistudio.google.com/docs/models/gemini-4-hydrogen"
+  },
+  "google/gemini-helium": {
+    "contextWindow": 1048576,
+    "maxOutput": 65536,
+    "source": "https://aistudio.google.com/docs/models/gemini-helium"
+  },
+  "google/gemini-3.8-flash": {
+    "contextWindow": 1048576,
+    "maxOutput": 65536,
+    "source": "https://aistudio.google.com/docs/models/gemini-3.8-flash"
+  },
+  "google/gemini-3.6-flash": {
+    "contextWindow": 1048576,
+    "maxOutput": 65536,
+    "source": "https://aistudio.google.com/docs/models/gemini-3.6-flash"
+  },
+  "google/gemini-3.5-flash-lite": {
+    "contextWindow": 1048576,
+    "maxOutput": 65536,
+    "source": "https://aistudio.google.com/docs/models/gemini-3.5-flash-lite"
+  },
+  "google/gemini-3.1-flash-lite": {
+    "contextWindow": 1048576,
+    "maxOutput": 65536,
+    "source": "https://aistudio.google.com/docs/models/gemini-3.1-flash-lite"
+  },
+  "google/gemini-3.1-pro-preview": {
+    "contextWindow": 1048576,
+    "maxOutput": 65536,
+    "source": "https://aistudio.google.com/docs/models/gemini-3.1-pro-preview"
+  },
+  "google/gemini-3-flash-preview": {
+    "contextWindow": 1048576,
+    "maxOutput": 65536,
+    "source": "https://aistudio.google.com/docs/models/gemini-3-flash-preview"
+  },
+  "deepseek/deepseek-flash": {
+    "contextWindow": 1000000,
+    "maxOutput": 384000,
+    "source": "https://api-docs.deepseek.com/quick_start/pricing"
+  },
+  "deepseek/deepseek-v4-pro": {
+    "contextWindow": 1000000,
+    "maxOutput": 384000,
+    "source": "https://api-docs.deepseek.com/quick_start/pricing"
+  },
+  "deepseek/deepseek-v4-flash": {
+    "contextWindow": 1000000,
+    "maxOutput": 384000,
+    "source": "https://api-docs.deepseek.com/quick_start/pricing"
+  },
+  "mistral/mistral-large-4-0": {
+    "contextWindow": 1000000,
+    "maxOutput": null,
+    "source": "https://docs.mistral.ai/models/mistral-large-4-0"
+  },
+  "mistral/mistral-small-2603": {
+    "contextWindow": 256000,
+    "maxOutput": null,
+    "source": "https://docs.mistral.ai/models/mistral-small-4-0-26-03"
+  },
+  "mistral/mistral-5-flash": {
+    "contextWindow": 1000000,
+    "maxOutput": 256000,
+    "source": "https://docs.mistral.ai/models/mistral-5-flash"
+  },
+  "mistral/mistral-5-nano": {
+    "contextWindow": 1000000,
+    "maxOutput": 256000,
+    "source": "https://docs.mistral.ai/models/mistral-5-nano"
+  },
+  "mistral/mistral-medium-3-5-26-04": {
+    "contextWindow": 256000,
+    "maxOutput": null,
+    "source": "https://docs.mistral.ai/models/mistral-medium-3-5-26-04"
+  },
+  "mistral/codestral-2508": {
+    "contextWindow": 128000,
+    "maxOutput": null,
+    "source": "https://docs.mistral.ai/models/codestral-25-08"
+  },
+  "mistral/devstral-2512": {
+    "contextWindow": 256000,
+    "maxOutput": null,
+    "source": "https://docs.mistral.ai/models/devstral-2-25-12"
+  },
+  "alibaba/qwen4-max": {
+    "contextWindow": 1000000,
+    "maxOutput": 131072,
+    "source": "https://www.alibabacloud.com/help/en/model-studio/qwen4-max"
+  },
+  "alibaba/qwen3.7-plus": {
+    "contextWindow": 1000000,
+    "maxOutput": 131072,
+    "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-7-plus"
+  },
+  "alibaba/qwen3.8-flash": {
+    "contextWindow": 1000000,
+    "maxOutput": 131072,
+    "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-8-flash"
+  },
+  "alibaba/qwen-plus": {
+    "contextWindow": 1000000,
+    "maxOutput": 32768,
+    "source": "https://www.alibabacloud.com/help/en/model-studio/qwen-plus"
+  },
+  "alibaba/qwen-flash": {
+    "contextWindow": 1000000,
+    "maxOutput": 32768,
+    "source": "https://www.alibabacloud.com/help/en/model-studio/qwen-flash"
+  },
+  "alibaba/qwen3-coder-flash": {
+    "contextWindow": 1000000,
+    "maxOutput": 65536,
+    "source": "https://www.alibabacloud.com/help/en/model-studio/qwen3-coder-flash"
+  },
+  "alibaba/qwen-max": {
+    "contextWindow": 32768,
+    "maxOutput": 8192,
+    "source": "https://www.alibabacloud.com/help/en/model-studio/qwen-max"
+  },
+  "moonshot/kimi-k3.1-pro": {
+    "contextWindow": 1048576,
+    "maxOutput": null,
+    "source": "https://platform.kimi.ai/docs/pricing/chat"
+  },
+  "moonshot/kimi-k3": {
+    "contextWindow": 1048576,
+    "maxOutput": null,
+    "source": "https://platform.kimi.ai/docs/pricing/chat"
+  },
+  "moonshot/kimi-k3.1-pro-highspeed": {
+    "contextWindow": 1048576,
+    "maxOutput": null,
+    "source": "https://platform.kimi.ai/docs/pricing/chat"
+  },
+  "moonshot/kimi-k2.6": {
+    "contextWindow": 262144,
+    "maxOutput": null,
+    "source": "https://platform.kimi.ai/docs/pricing/chat"
+  },
+  "moonshot/kimi-k2.7-code": {
+    "contextWindow": 262144,
+    "maxOutput": null,
+    "source": "https://platform.kimi.ai/docs/pricing/chat"
+  },
+  "zai/glm-5.4": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://docs.z.ai/guides/llm/glm-5.4.md"
+  },
+  "zai/glm-5.3": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://docs.z.ai/guides/llm/glm-5.3.md"
+  },
+  "zai/glm-5.3-flash": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://docs.z.ai/guides/vlm/glm-5.3-flash.md"
+  },
+  "zai/glm-5.3-flashx": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://docs.z.ai/guides/vlm/glm-5.3-flash.md"
+  },
+  "zai/glm-5.2": {
+    "contextWindow": 1000000,
+    "maxOutput": 128000,
+    "source": "https://docs.z.ai/guides/llm/glm-5.2.md"
+  },
+  "zai/glm-5": {
+    "contextWindow": 200000,
+    "maxOutput": 128000,
+    "source": "https://docs.z.ai/guides/llm/glm-5"
+  },
+  "xai/grok-4.7": {
+    "contextWindow": 500000,
+    "maxOutput": null,
+    "source": "https://docs.grok.com/developers/models/grok-4.7"
+  },
+  "xai/grok-4.6": {
+    "contextWindow": 500000,
+    "maxOutput": null,
+    "source": "https://docs.grok.com/developers/models/grok-4.6"
+  },
+  "xai/grok-4.5": {
+    "contextWindow": 500000,
+    "maxOutput": null,
+    "source": "https://docs.grok.com/developers/models/grok-4.5"
+  },
+  "xai/grok-4.3": {
+    "contextWindow": 1000000,
+    "maxOutput": null,
+    "source": "https://docs.grok.com/developers/models/grok-4.3"
+  },
+  "xai/grok-4.20-0309-reasoning": {
+    "contextWindow": 1000000,
+    "maxOutput": null,
+    "source": "https://docs.grok.com/developers/models/grok-4.20-0309-reasoning"
+  },
+  "meta/muse-wonder-1.0": {
+    "contextWindow": 1048576,
+    "maxOutput": null,
+    "source": "https://dev.meta.ai/docs/models.md"
+  },
+  "meta/muse-spark-1.3": {
+    "contextWindow": 1048576,
+    "maxOutput": null,
+    "source": "https://dev.meta.ai/docs/models.md"
+  },
+  "meta/muse-glimmer-1.5": {
+    "contextWindow": 1048576,
+    "maxOutput": null,
+    "source": "https://dev.meta.ai/docs/models.md"
+  },
+  "meta/llama-4-maverick": {
+    "contextWindow": 1000000,
+    "maxOutput": null,
+    "source": "https://huggingface.co/meta-llama/Llama-4-Maverick-17B-128E-Instruct"
+  },
+  "openrouter/deepseek/deepseek-chat": {
+    "contextWindow": 128000,
+    "maxOutput": 16000,
+    "source": "https://openrouter.ai/api/v1/models"
+  },
+  "openrouter/~deepseek/deepseek-v4-flash-latest": {
+    "contextWindow": 1048576,
+    "maxOutput": 384000,
+    "source": "https://openrouter.ai/api/v1/models"
+  },
+  "openrouter/openai/gpt-6-astra": {
+    "contextWindow": 1050000,
+    "maxOutput": 128000,
+    "source": "https://openrouter.ai/api/v1/models"
+  }
+}

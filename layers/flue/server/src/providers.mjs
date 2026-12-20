@@ -27,10 +27,12 @@ export function loadProviderConfigs(home = process.env.HOME || "/home/agent") {
 }
 
 /**
- * A Pi model for an `openai-compatible` provider. The layer names only ids and
- * display names, so metadata Pi would otherwise read from a catalog is unknown.
+ * A Pi model for an `openai-compatible` provider. The layer names ids, display
+ * names and optionally the context window; other metadata Pi would read from a
+ * catalog is unknown. A window of 0 means unknown: Flue cannot compact on a
+ * threshold, and the chat's Context pane reports no usage for the model.
  */
-export function modelFromConfig(providerId, id, displayName, baseUrl) {
+export function modelFromConfig(providerId, id, displayName, baseUrl, contextWindow) {
   return {
     id,
     name: displayName || id,
@@ -40,7 +42,8 @@ export function modelFromConfig(providerId, id, displayName, baseUrl) {
     reasoning: false,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 0,
+    contextWindow:
+      Number.isInteger(contextWindow) && contextWindow > 0 ? contextWindow : 0,
     maxTokens: 0,
   };
 }
@@ -50,7 +53,7 @@ export function providerFromConfig(providerId, config, deps) {
   if (!config || config.kind !== "openai-compatible") return undefined;
   const baseUrl = typeof config.baseURL === "string" ? config.baseURL : "";
   const models = Object.entries(config.models ?? {}).map(([id, model]) =>
-    modelFromConfig(providerId, id, model?.name, baseUrl),
+    modelFromConfig(providerId, id, model?.name, baseUrl, model?.contextWindow),
   );
   if (models.length === 0) return undefined;
   const envName = typeof config.apiKeyEnv === "string" ? config.apiKeyEnv : undefined;

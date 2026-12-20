@@ -37,6 +37,16 @@
                 type = lib.types.str;
                 description = "Display name for this model id.";
               };
+              options.contextWindow = lib.mkOption {
+                type = lib.types.nullOr lib.types.ints.positive;
+                default = null;
+                description = ''
+                  Context window in tokens. Unset takes the entry for
+                  `<provider id>/<model id>` in model-windows.json; with no entry
+                  the window is unknown: Flue cannot compact on a threshold and
+                  the chat's Context pane shows no usage for this model.
+                '';
+              };
             });
             default = { };
           };

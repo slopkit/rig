@@ -7,7 +7,27 @@ stack this layer ship their role modules only; they must not vendor `@flue`.
 
 `POST /v1/prompt` returns `{ ok, stopReason, output, code, updates }`.
 `updates` are ACP session chunks mapped from Flue conversation-stream events
-(`message-delta`, `tool-input`, `tool-output`, `tool-output-error`).
+(`message-delta`, `tool-input`, `tool-output`, `tool-output-error`), plus an
+ACP `usage_update` (`{ used, size }`) for the chat's context window meter.
+
+## Context-window usage
+
+Flue's `dispatch()`/`read()` return no token counts, so `src/usage.mjs` reads
+them off the observation stream: each `turn` event of the prompt's submission
+carries the provider-reported `response.usage`. `used` is
+`input + cacheRead + cacheWrite + output` of the newest agent turn (the tokens
+the conversation occupies after that call); `size` is the model's
+`contextWindow` from `resolveModel` (`@flue/runtime/internal`). A streamed
+prompt gets one `update` frame per model call; a JSON prompt gets the newest
+one in `updates`. Compaction calls and delegated task sessions are skipped.
+
+A model with an unknown window sends nothing, and the chat says "not
+reported". Pi's catalog knows the window for built-in providers. A layer
+provider's model (`models.providers.<id>.models.<model>`) gets its window from,
+in order: its own `contextWindow`, then the global table
+`modules/agent/model-windows.json` (key `<provider id>/<model id>`, sourced in
+`docs/research/llm-context-windows.md`), else `0`, unknown. A known window also
+lets Flue compact that model's conversations on its threshold.
 
 `FLUE_AGENT_MODULE` names the agent module to serve, `FLUE_DB_MODULE` an
 optional persistence adapter module. Tool cwd stays `CI_PROJECT_DIR`

@@ -165,6 +165,19 @@ pub fn session_part_from_acp(update: &Value) -> SessionPart {
                 tool: Some(tool),
             }
         }
+        // Context-window usage, one per model call: a short line instead of the
+        // raw update JSON.
+        "usage_update" => SessionPart {
+            kind: SessionPartKind::Other,
+            text: match (
+                rec.get("used").and_then(Value::as_u64),
+                rec.get("size").and_then(Value::as_u64),
+            ) {
+                (Some(used), Some(size)) => format!("[usage] {used} / {size} tokens"),
+                _ => "[usage]".to_string(),
+            },
+            tool: None,
+        },
         other => SessionPart {
             kind: SessionPartKind::Other,
             text: format!("[{other}] {}", text.unwrap_or_else(|| update.to_string())),
@@ -218,5 +231,17 @@ mod tests {
         assert_eq!(tool.name, "read_file");
         assert_eq!(tool.state, ToolState::InputAvailable);
         assert_eq!(part.text, "[read_file] input-available");
+    }
+
+    #[test]
+    fn maps_usage_updates_to_a_short_line() {
+        let part = session_part_from_acp(
+            &json!({"sessionUpdate": "usage_update", "used": 41700, "size": 200000}),
+        );
+        assert_eq!(part.kind, SessionPartKind::Other);
+        assert_eq!(part.text, "[usage] 41700 / 200000 tokens");
+
+        let part = session_part_from_acp(&json!({"sessionUpdate": "usage_update"}));
+        assert_eq!(part.text, "[usage]");
     }
 }

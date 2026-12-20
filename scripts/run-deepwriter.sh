@@ -88,4 +88,4 @@ echo "==> opencode: $OPENCODE_BIN ($("$OPENCODE_BIN" --version 2>/dev/null || ec
 PROMPT="${*:-Unslop this sentence in one short rewrite: Utilizing cutting-edge synergies, we endeavor to leverage holistic paradigms going forward.}"
 cd "$AGENT_OUT"
 echo "==> OpenCode run (DeepSeek)"
-exec "$OPENCODE_BIN" run --model deepseek/deepseek-chat "$PROMPT"
+exec "$OPENCODE_BIN" run --model deepseek/deepseek-v4-flash "$PROMPT"

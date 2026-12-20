@@ -229,7 +229,11 @@
                 kind = "openai-compatible";
                 baseURL = "https://api.deepseek.com/v1";
                 apiKeyEnv = "DEEPSEEK_API_KEY";
-                models.deepseek-chat = { name = "DeepSeek Chat"; };
+                models.deepseek-chat = { name = "DeepSeek Chat"; contextWindow = 128000; };
+                # No window of its own: model-windows.json supplies it.
+                models.deepseek-v4-flash = { name = "DeepSeek V4 Flash"; };
+                # Neither declared nor in the table: stays unknown.
+                models.deepseek-unlisted = { name = "Unlisted"; };
               };
               flue.services.flue = {
                 command = [ "flue-agent-server" ];
@@ -640,6 +644,10 @@
               jq -e '.providers.deepseek.kind == "openai-compatible"' "$mat/harness.json" >/dev/null
               jq -e '.providers.deepseek.apiKeyEnv == "DEEPSEEK_API_KEY"' "$mat/harness.json" >/dev/null
               jq -e '.providers.deepseek.models["deepseek-chat"].name == "DeepSeek Chat"' "$mat/harness.json" >/dev/null
+              # A declared context window reaches the service (Context pane meter).
+              jq -e '.providers.deepseek.models["deepseek-chat"].contextWindow == 128000' "$mat/harness.json" >/dev/null
+              jq -e '.providers.deepseek.models["deepseek-v4-flash"].contextWindow == 1000000' "$mat/harness.json" >/dev/null
+              jq -e '.providers.deepseek.models["deepseek-unlisted"] | has("contextWindow") | not' "$mat/harness.json" >/dev/null
               touch "$out"
             '';
           flue-hooks = pkgs.runCommand "rig-flue-hooks"
@@ -669,6 +677,9 @@
               # Recovery is scoped to this session's own instances.
               grep -q 'scopeAdapter' "$flueServer/lib/layers/flue/server/src/server.mjs"
               test -f "$flueServer/lib/layers/flue/server/src/submission-scope.mjs"
+              # Context-window usage reaches the chat as ACP `usage_update`.
+              grep -q 'createUsageRouter' "$flueServer/lib/layers/flue/server/src/server.mjs"
+              test -f "$flueServer/lib/layers/flue/server/src/usage.mjs"
               touch "$out"
             '';
           flue-hooks-unit = pkgs.runCommand "rig-flue-hooks-unit"
@@ -697,6 +708,15 @@
               cp ${../../layers/flue/server/src/submission-scope.mjs} layers/flue/server/src/submission-scope.mjs
               cp ${../../layers/flue/server/test/submission-scope.test.mjs} layers/flue/server/test/submission-scope.test.mjs
               node --test layers/flue/server/test/submission-scope.test.mjs
+              touch "$out"
+            '';
+          flue-usage-unit = pkgs.runCommand "rig-flue-usage-unit"
+            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+            ''
+              mkdir -p layers/flue/server/src layers/flue/server/test
+              cp ${../../layers/flue/server/src/usage.mjs} layers/flue/server/src/usage.mjs
+              cp ${../../layers/flue/server/test/usage.test.mjs} layers/flue/server/test/usage.test.mjs
+              node --test layers/flue/server/test/usage.test.mjs
               touch "$out"
             '';
           triggers-behavior = pkgs.runCommand "rig-triggers-behavior"
