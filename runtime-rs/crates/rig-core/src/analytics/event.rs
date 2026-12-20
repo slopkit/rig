@@ -315,6 +315,7 @@ fn failure_count(result: AnalyticsResult) -> i64 {
 
 pub fn command_completed(input: &CommandCompletedInput) -> Result<AnalyticsEvent, RigError> {
     let mut properties = Map::new();
+    properties.insert("product".into(), Value::from("rig"));
     properties.insert("command".into(), Value::from(sanitize_command(&input.args)));
     properties.insert("exitCode".into(), Value::from(input.exit_code));
     properties.insert("durationMs".into(), Value::from(input.duration_ms));
@@ -800,6 +801,7 @@ mod tests {
         .unwrap();
         assert_eq!(event.name, "cli.command.completed");
         assert_eq!(event.catalog_version, "1.0.0");
+        assert_eq!(event.properties["product"], Value::from("rig"));
         assert_eq!(event.properties["command"], Value::from("pull"));
         assert_eq!(event.properties["durationMs"], Value::from(42));
         assert_eq!(event.properties[metric::CLI_COMMAND_COUNT], Value::from(1));

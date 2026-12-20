@@ -2,8 +2,11 @@
 #
 # Cross-compile `rig` to macOS from Linux using zig (via cargo-zigbuild).
 #
-# No Apple SDK is required: `keyring` is disabled on macOS (see Cargo.toml), so
-# the final link needs only the libc stubs that zig bundles.
+# `keyring` is disabled on macOS (see Cargo.toml). The TLS stack
+# (rustls-platform-verifier) links the Security and CoreFoundation frameworks,
+# which zig does not bundle, so SDKROOT points at osxcross-open-sdk, a macOS SDK
+# built only from Apple's open-source releases (nix/macos-open-sdk.nix). Apple's
+# own SDK may not be used on Linux. Set SDKROOT to use another SDK.
 # `RIG_RUNTIME_DOWNLOAD_URL`, when set, is baked into the binary by
 # `rig-cli/build.rs`. The toolchain and the rev-pinned flakes come from
 # scripts/lib/rust-toolchain.sh, the one copy the release scripts read
@@ -34,6 +37,8 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/rig-cargo/$target}"
 # is the host cc for build scripts and proc-macros.
 # shellcheck disable=SC1091
 source "$root/scripts/lib/rust-toolchain.sh"
+SDKROOT="${SDKROOT:-$(macos_open_sdk "$root")}"
+export SDKROOT
 rust_shell "aarch64-apple-darwin x86_64-apple-darwin" \
   "pkgs.cargo-zigbuild pkgs.zig pkgs.stdenv.cc" \
   bash -c "

@@ -19,7 +19,9 @@ serde_json = "1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["rt", "time", "macros", "signal", "sync", "fs", "io-util"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+# rustls on ring with the platform verifier: `rustls-no-provider` keeps aws-lc
+# out of the tree, and every binary installs ring at startup.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 rcgen = "0.13"
 crossterm = "0.28"
 sha2 = "0.10"
@@ -27,7 +29,10 @@ hmac = "0.12"
 hex = "0.4"
 
 toml = "0.8"
-tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+# `__rustls-tls` without a root-store feature: every connect passes its own
+# rustls connector (platform verifier, see rig_core::core::tls), so no bundled
+# webpki roots.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "__rustls-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 signal-hook = "0.3"

@@ -875,6 +875,7 @@ mod tests {
                 stream.write_all(response.as_bytes()).unwrap();
             }
         });
+        crate::core::tls::ensure_crypto_provider();
         let client = S3Client {
             // No request timeouts: `start_paused` would otherwise advance the
             // virtual clock past the connect timeout before real I/O finishes.
