@@ -1,3 +1,6 @@
+---
+mr_iid: 158
+---
 # Session registry capabilities live in peer modules
 
 ## Problem Statement
