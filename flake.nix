@@ -246,12 +246,13 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
-          # The memory layer's scripts (the service env and the ask service)
-          # and the memory-ask agent: no tool may be allowed, since the agent
-          # only answers from the memory dump in its prompt.
+          # The memory-services layer's scripts (the service env and the ask
+          # service), the memory layer's composition, and the memory-ask
+          # agent: no tool may be allowed, since the agent only answers from
+          # the memory dump in its prompt.
           bundled-memory-layer = pkgs.runCommand "rig-bundled-memory-layer"
             {
-              src = ./layers/memory;
+              src = ./layers/memory-services;
               agent = workspace.packages.${system}.agents-memory-ask;
               nativeBuildInputs = [ pkgs.nodejs pkgs.bash pkgs.jq ];
             }
@@ -263,6 +264,9 @@
               jq -e '.permissions[0] == {"action":"*","resource":"*","effect":"deny"}' "$agent/opencode.json" >/dev/null
               jq -e '[.permissions[] | select(.effect != "deny")] | length == 0' "$agent/opencode.json" >/dev/null
               test "${builtins.concatStringsSep "," catalog.agents.memory-ask.compose}" = "base,opencode,deepseek"
+              # The services need no harness; `memory` wires them into Flue.
+              test "${builtins.concatStringsSep "," workspace.rig.layers.memory-services.compose}" = git
+              test "${builtins.concatStringsSep "," workspace.rig.layers.memory.compose}" = "memory-services,flue"
               touch "$out"
             '';
           # Evaluation only: building the layer's browser takes about an hour.

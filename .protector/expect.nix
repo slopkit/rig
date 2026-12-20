@@ -70,8 +70,6 @@
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/jetlag/flake.nix"; digest = "d28c899066e52d7bec9c905e9f4e22c0945985a87dcd30ccfd79f63353697fce"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/kubernetes/default.nix"; digest = "9239ad7106af8b96c73c7067ca8c229942ff7291c8942651e0ed62433dc265cc"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/kubernetes/flake.nix"; digest = "e17aea2e041df348c456cb667b8919266021a224e6594257921e43dba1734d91"; }
-    { policy = "deadnix/unused-lambda-pattern"; subject = "layers/memory/default.nix"; digest = "394287a975e75f257d153a24ca5351b2d67d3efb663cd0217b3fc67cba705148"; }
-    { policy = "deadnix/unused-lambda-pattern"; subject = "layers/memory/flake.nix"; digest = "50f0540fe00d0ef22caa1833fe03c2c10a7267fbf1d703f858e657bbc7a4b024"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/node/default.nix"; digest = "db453ba5fa828a954d31b16f75294d16d1ebfd7f04d94e1e95b25b17c89f1c4e"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/node/flake.nix"; digest = "5d49ce4dc494a0f32e08c537650030be22edb450880f8af54cf3da38a8f937cd"; }
     { policy = "deadnix/unused-lambda-pattern"; subject = "layers/opencode/default.nix"; digest = "951341f0347487c3e42cd348bd7034bfdf655ffce49c96963314bfc079fb5a5e"; }
@@ -160,7 +158,6 @@
     { policy = "nixfmt/nixfmt"; subject = "layers/hunt/default.nix"; digest = "28403c67ef197fd746ba98af9ce57fb6062fe94f20013c311b9f4715d2e3b29a"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/jetlag/default.nix"; digest = "8a2c042edf32e8fe5a2558e62394706377ab7ee6f81ff99885076f1b82ada9c5"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/kubernetes/default.nix"; digest = "db6d539c6e69f079ceec8ba5cbec7a5dcb415e2a72692ae60b8512faaf4bbd2e"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/memory/default.nix"; digest = "5e126c67820e8925630678a7066665bf002403cc62a6409846a30d5fc2dc3239"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/node/default.nix"; digest = "871e71ab1de9a2fbea1578698a3effe0d47ee051df5973d2e4b17050e6623722"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/opencode/default.nix"; digest = "eafec699763ac1a8bb5326c8bb66d741bdb51c36c6226de4997a2acd8b57f916"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/opencode/files.nix"; digest = "cac8b5e6a86ac2d87bf01ec2d7facb6c62c6258a9417ff1dd5f4215391d9087c"; }
