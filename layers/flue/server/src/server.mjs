@@ -9,6 +9,7 @@ import http from "node:http";
 import { register } from "node:module";
 import { pathToFileURL } from "node:url";
 import { init, observe, setProvider } from "@flue/runtime";
+import { resolveModel } from "@flue/runtime/internal";
 import { start } from "@flue/runtime/node";
 import { createProvider, envApiKeyAuth } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
@@ -17,6 +18,7 @@ import { describeError } from "./describe-error.mjs";
 import { installPortableHooks, loadModel } from "./portable-hooks.mjs";
 import { loadProviderConfigs, registerProviders } from "./providers.mjs";
 import { createSubmissionScope, scopeAdapter } from "./submission-scope.mjs";
+import { contextWindowResolver, createUsageRouter } from "./usage.mjs";
 
 const DEFAULT_LISTEN = "127.0.0.1:3583";
 const DEFAULT_AGENT_MODULE_ROOTS = "/lib/node_modules";
@@ -80,6 +82,14 @@ registerProviders(loadProviderConfigs(), {
 // before start() so no early event is missed.
 installPortableHooks(observe);
 
+// Context-window usage: `turn` events carry the provider-reported tokens, which
+// the dispatch/read API does not. Each prompt request listens for its own
+// submission's updates (see usage.mjs). `resolveModel` comes from Flue's
+// `internal` entry point: the public API has no way to read a model's context
+// window from the runtime's provider registry.
+const usage = createUsageRouter(contextWindowResolver(resolveModel));
+observe(usage.handler);
+
 const flue = await start({ agents, ...(db ? { db } : {}) });
 
 const server = http.createServer((request, response) => {
@@ -122,8 +132,10 @@ async function handle(request, response) {
   });
   submissionScope.claim(agent.id);
   const chunks = [];
+  const usageUpdates = [];
   const stream = requestAcceptsNdjson(request);
   let receipt;
+  let stopUsage = () => {};
   try {
     if (stream) {
       startNdjson(response, 200);
@@ -147,6 +159,10 @@ async function handle(request, response) {
     if (stream) {
       writeNdjson(response, { receipt });
     }
+    stopUsage = usage.listen(receipt.submissionId, (update) => {
+      if (!stream) usageUpdates.push(update);
+      else if (!response.writableEnded) writeNdjson(response, { update });
+    });
     const reply = await agent.read(receipt, {
       onEvent(chunk) {
         chunks.push(chunk);
@@ -169,7 +185,7 @@ async function handle(request, response) {
     }
     respondJson(response, 200, {
       ...result,
-      updates: acpUpdatesFromChunks(chunks),
+      updates: [...acpUpdatesFromChunks(chunks), ...usageUpdates.slice(-1)],
     });
   } catch (error) {
     const output = describeError(error);
@@ -188,8 +204,10 @@ async function handle(request, response) {
     }
     respondJson(response, 500, {
       ...result,
-      updates: acpUpdatesFromChunks(chunks),
+      updates: [...acpUpdatesFromChunks(chunks), ...usageUpdates.slice(-1)],
     });
+  } finally {
+    stopUsage();
   }
 }
 
