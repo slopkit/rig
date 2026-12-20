@@ -41,3 +41,16 @@ let
 in [ rust '"$extra"' ]
 ' -c "$@"
 }
+
+# macos_open_sdk <repo-root>
+#
+# Builds nix/macos-open-sdk.nix (a licence-clean macOS SDK) against the pinned
+# nixpkgs and prints its store path, for SDKROOT in the macOS cross-build.
+macos_open_sdk() {
+  local root="$1"
+  nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths --impure --expr '
+let
+  pkgs = import (builtins.getFlake "github:NixOS/nixpkgs/d2f67949798825fe853f7c5d0492b8bf016d3f88") { };
+in import (/. + "'"$root"'/nix/macos-open-sdk.nix") { inherit pkgs; }
+'
+}

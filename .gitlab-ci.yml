@@ -352,8 +352,9 @@ rig-cli-mr-artifact:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
 
-# macOS CLI, cross-compiled from Linux with zig (no Apple SDK needed; keyring
-# is disabled on macOS). Same runtime URL baking as the Linux job.
+# macOS CLI, cross-compiled from Linux with zig against osxcross-open-sdk
+# (nix/macos-open-sdk.nix; keyring is disabled on macOS). Same runtime URL
+# baking as the Linux job.
 rig-cli-mr-artifact-darwin:
   stage: package
   tags:
