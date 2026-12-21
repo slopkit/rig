@@ -22,6 +22,7 @@ Planned UX (one-command `rig run`, OCI export, session overlays, remote runners)
 - Optional: [devenv](https://devenv.sh) for monorepo DX (`devenv shell` / direnv)
 - Optional: [secretspec](https://secretspec.dev) for agent secret manifests (`rig secrets check`) and S3 publish credentials (`scopes.s3`)
 - Optional: [direnv](https://direnv.net) for automatic project-shell activation (see below)
+- A system CA bundle for HTTPS: rig and rig-runtime trust the OS certificate store (the macOS keychain, or `ca-certificates` / `SSL_CERT_FILE` on Linux) and bundle no roots of their own
 
 ## Quick start
 
@@ -198,6 +199,17 @@ compiled from `mbx-cache.techtailors.net`; without it the store stays local unde
 `~/.cache/mbx`. Outside devenv, `bash scripts/install-mbx.sh` installs the same
 release into `~/.local/bin`.
 
+### Rig box (T3 Code environment)
+
+On a Linux host you reach from T3 Code (desktop, web, mobile), `rig box setup` runs the runtime as a systemd user service, installs T3 and its background service, adds a "Rig" provider whose models are the host's agents, and prints the SSH, Caddy and T3 Connect routes. It asks before each change and prints anything that needs root.
+
+```bash
+rig box setup --agents wito-opencode,claude-code --hostname t3.box.example.com
+rig box status
+```
+
+NixOS hosts use the `services.rig-box` module instead. Details: [`AGENTS.md`](./AGENTS.md#rig-boxes-rig-box-setup).
+
 ### Transcript retention
 
 `DELETE /v1/sessions/{id}` stops a session and removes it, and by default its transcript goes with it. When `RIG_TRANSCRIPT_RETENTION_MS` is above `0`, the runtime keeps the session's ACP updates for that long after the delete. The session disappears from every listing and lookup, and its name is free for a new session. `GET /v1/transcripts/{id}` still serves its transcript until the first GC pass after the window purges the session with its updates. Process logs, the sealed environment and the work spec are removed at the delete either way. Expiry of a recycled session (`RIG_RECYCLE_RETENTION_MS`) keeps its transcript the same way. With the default `0`, a GC pass also purges any tombstone left from an earlier retention setting.
@@ -223,6 +235,26 @@ Updates come in the order the runtime stored them. A deleted session's `status` 
 **Privacy.** A kept transcript holds everything the session saw and said: prompts, code, tool output, review discussion, and any secret a tool printed. With retention on, all of that stays on the runtime's disk for the whole window after the session is deleted. A transcript token reads every session's transcript, live or deleted, for every agent on the runtime. Keep the window as short as the reader needs. Give each reader its own token, so that one can be revoked by removing it from `RIG_TRANSCRIPT_TOKENS` and restarting the runtime. Guard a transcript token the way you guard the runtime token.
 
 A runtime older than this ignores the `deleted_at` column. If you roll back to one, sessions deleted under retention reappear as `stopped` and unnamed until they are deleted again.
+
+## Rig box (T3 Code)
+
+A NixOS host becomes a box that T3 Code desktop, web and mobile drive, with
+rig agents as the models of one "Rig" provider:
+
+```nix
+# flake inputs: rig.url = "git+https://gitlab.techtailors.net/slopkit/rig";
+imports = [ rig.nixosModules.rig-box ];
+services.rig-box = {
+  enable = true;
+  user = "alice";
+  agents = [ "wito-opencode" "deepwriter" ];
+  t3.hostname = "t3.box.example.com";   # optional: Caddy + ACME
+  t3.connectFor = "me@example.com";     # optional: T3 Connect
+};
+```
+
+Details: [`AGENTS.md`](./AGENTS.md#rig-box-a-runner-that-is-also-a-t3-code-environment),
+[design](./docs/superpowers/specs/2026-12-19-rig-box-design.md).
 
 ## Direnv
 

@@ -18,6 +18,13 @@ repositories = [
   "s3://my-rig-cache",
 ]
 
+# On a runner: the agents `rig acp` offers in an editor's model picker, in this
+# order. Unset, the picker offers every agent built or pulled on the runner.
+# Read on every new editor thread, so an edit needs no restart.
+#
+# [acp]
+# agents = ["wito-opencode", "deepwriter", "claude-code"]
+
 # Anonymous product telemetry is enabled by default. Use
 # `rig config analytics off` to disable it, or `rig config analytics on` to
 # enable it again.

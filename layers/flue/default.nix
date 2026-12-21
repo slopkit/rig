@@ -57,47 +57,56 @@ let
   };
 in
 {
-    description = "Node 26 + Flue runtime and the warm `flue-agent-server` session service.";
+  description = "Node 26 + Flue runtime and the warm `flue-agent-server` session service.";
 
-    # Flue keeps no state under `$HOME`: the submission store lives in the
-    # external `FLUE_DB_MODULE` adapter (or none), and the service root is under
-    # `/lib`. No `lifecycle.keepPaths` entry.
+  # Flue keeps no state under `$HOME`: the submission store lives in the
+  # external `FLUE_DB_MODULE` adapter (or none), and the service root is under
+  # `/lib`. No `lifecycle.keepPaths` entry.
 
-    skills = [
-      {
-        name = "flue";
-        path = ./SKILL.md;
-      }
+  skills = [
+    {
+      name = "flue";
+      path = ./SKILL.md;
+    }
+  ];
+
+  packages = [
+    nodejs
+    flueNpm
+  ];
+
+  # Template listen address. The runtime allocates a free loopback port per
+  # session and rewrites services.json before it starts the service.
+  # Composing layers/agents overlay FLUE_AGENT_MODULE and optional
+  # FLUE_DB_MODULE onto env.
+  services.flue = {
+    command = [ "flue-agent-server" ];
+    env = {
+      FLUE_LISTEN = "127.0.0.1:3583";
+      CI_PROJECT_DIR = "/home/agent/workdir";
+    };
+    ready = {
+      tcp = "127.0.0.1:3583";
+      timeoutMs = 60000;
+    };
+    work = {
+      kind = "http";
+      url = "http://127.0.0.1:3583/v1/prompt";
+      # New flue-agent-server accepts `idempotencyKey` and re-attaches to an
+      # admitted submission, so the runtime can replay an interrupted turn.
+      replay = true;
+    };
+  };
+
+  sandbox = {
+    fs.writeAllow = [
+      "/workspace"
+      "/home/agent"
     ];
+  };
 
-    packages = [ nodejs flueNpm ];
-
-    # Template listen address. The runtime allocates a free loopback port per
-    # session and rewrites services.json before it starts the service.
-    # Composing layers/agents overlay FLUE_AGENT_MODULE and optional
-    # FLUE_DB_MODULE onto env.
-    services.flue = {
-      command = [ "flue-agent-server" ];
-      env = {
-        FLUE_LISTEN = "127.0.0.1:3583";
-        CI_PROJECT_DIR = "/home/agent/workdir";
-      };
-      ready = { tcp = "127.0.0.1:3583"; timeoutMs = 60000; };
-      work = {
-        kind = "http";
-        url = "http://127.0.0.1:3583/v1/prompt";
-        # New flue-agent-server accepts `idempotencyKey` and re-attaches to an
-        # admitted submission, so the runtime can replay an interrupted turn.
-        replay = true;
-      };
-    };
-
-    sandbox = {
-      fs.writeAllow = [ "/workspace" "/home/agent" ];
-    };
-
-    files."AGENTS.md" = {
-      source = ./AGENTS.md;
-      mergeable = true;
-    };
+  files."AGENTS.md" = {
+    source = ./AGENTS.md;
+    mergeable = true;
+  };
 }

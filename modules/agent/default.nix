@@ -6,50 +6,57 @@
 # Layer `packages` / `scripts` are unioned here from the ordered composition.
 # Other devenv options (languages.*, env, processes, …) come from each layer
 # file's top-level config.
-{ lib, config, pkgs, ... }:
+{
+  lib,
+  config,
+  pkgs,
+  ...
+}:
 let
   cfg = config.agent;
 
-  orderedComposeNames =
-    map (layer: layer.name) cfg.compose;
+  orderedComposeNames = map (layer: layer.name) cfg.compose;
 
   orderedLayers = cfg.compose;
 
   allSkills = lib.concatMap (layer: map (s: s // { layer = layer.name; }) layer.skills) orderedLayers;
 
-  allMcp =
-    lib.foldl'
-      (acc: layer:
-        acc // lib.mapAttrs
-          (_: mcp: mcp // { layer = layer.name; })
-          layer.mcp
-      )
-      { }
-      orderedLayers;
+  allMcp = lib.foldl' (
+    acc: layer: acc // lib.mapAttrs (_: mcp: mcp // { layer = layer.name; }) layer.mcp
+  ) { } orderedLayers;
 
-  secretspecExtends =
-    lib.concatMap (l: if l.secrets == { } then [ ] else [ l.name ]) orderedLayers;
+  secretspecExtends = lib.concatMap (l: if l.secrets == { } then [ ] else [ l.name ]) orderedLayers;
 
-  mcpProcesses = lib.mapAttrs'
-    (server: mcp:
-      let
-        procName = "mcp-${server}";
-        scopeArgs =
-          if mcp.secretsScope != null
-          then [ "run" "--scope" mcp.secretsScope "--reason" "agentfile MCP ${server}" "--" ]
-          else [ "run" "--reason" "agentfile MCP ${server}" "--" ];
-        envExports = lib.concatStringsSep " " (
-          lib.mapAttrsToList (k: v: "${k}=${lib.escapeShellArg v}") mcp.env
-        );
-        cmd = lib.concatStringsSep " " (
-          [ "secretspec" ] ++ scopeArgs ++ [ mcp.command ] ++ mcp.args
-        );
-      in
-      lib.nameValuePair procName {
-        exec = if envExports == "" then cmd else "env ${envExports} ${cmd}";
-      }
-    )
-    allMcp;
+  mcpProcesses = lib.mapAttrs' (
+    server: mcp:
+    let
+      procName = "mcp-${server}";
+      scopeArgs =
+        if mcp.secretsScope != null then
+          [
+            "run"
+            "--scope"
+            mcp.secretsScope
+            "--reason"
+            "agentfile MCP ${server}"
+            "--"
+          ]
+        else
+          [
+            "run"
+            "--reason"
+            "agentfile MCP ${server}"
+            "--"
+          ];
+      envExports = lib.concatStringsSep " " (
+        lib.mapAttrsToList (k: v: "${k}=${lib.escapeShellArg v}") mcp.env
+      );
+      cmd = lib.concatStringsSep " " ([ "secretspec" ] ++ scopeArgs ++ [ mcp.command ] ++ mcp.args);
+    in
+    lib.nameValuePair procName {
+      exec = if envExports == "" then cmd else "env ${envExports} ${cmd}";
+    }
+  ) allMcp;
 
   skillsManifest = map (s: {
     inherit (s) name layer;
@@ -58,13 +65,16 @@ let
     skill = s.skill;
   }) allSkills;
 
-  mcpManifest = lib.mapAttrs
-    (_: mcp: {
-      inherit (mcp) command args description layer;
-      secretsScope = mcp.secretsScope;
-      env = mcp.env;
-    })
-    allMcp;
+  mcpManifest = lib.mapAttrs (_: mcp: {
+    inherit (mcp)
+      command
+      args
+      description
+      layer
+      ;
+    secretsScope = mcp.secretsScope;
+    env = mcp.env;
+  }) allMcp;
 
   agentMeta = {
     name = cfg.name;
@@ -80,7 +90,10 @@ let
 
   buildScript = pkgs.writeShellApplication {
     name = "agentfile-build";
-    runtimeInputs = [ pkgs.jq pkgs.coreutils ];
+    runtimeInputs = [
+      pkgs.jq
+      pkgs.coreutils
+    ];
     text = ''
       set -euo pipefail
       # Prefer the Nix materialize derivation (canonical). Fallback keeps devenv UX.
@@ -177,9 +190,7 @@ in
           agentfile-inspect.exec = "agentfile-inspect";
         }
       ]
-      ++ map
-        (layer: lib.mapAttrs (_: s: { inherit (s) exec; }) layer.scripts)
-        orderedLayers
+      ++ map (layer: lib.mapAttrs (_: s: { inherit (s) exec; }) layer.scripts) orderedLayers
     );
 
     processes = mcpProcesses;

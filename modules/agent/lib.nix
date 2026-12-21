@@ -50,12 +50,27 @@ let
     env = m.env;
   };
 
+  # Known context windows, keyed `<provider id>/<model id>` (see the file's
+  # `_about`). A layer model without its own `contextWindow` takes the entry for
+  # its key, so the Flue service can size the chat's meter and compact on time.
+  modelWindows = builtins.removeAttrs
+    (builtins.fromJSON (builtins.readFile ./model-windows.json))
+    [ "_about" ];
+
   exportModels = m: {
     default = m.default;
     providers = lib.mapAttrs
-      (_: p: {
+      (providerId: p: {
         inherit (p) name kind baseURL apiKeyEnv;
-        models = lib.mapAttrs (_: md: { inherit (md) name; }) p.models;
+        models = lib.mapAttrs
+          (modelId: md:
+            let
+              known = modelWindows."${providerId}/${modelId}".contextWindow or null;
+              window = if md.contextWindow != null then md.contextWindow else known;
+            in
+            { inherit (md) name; }
+            // lib.optionalAttrs (window != null) { contextWindow = window; })
+          p.models;
       })
       m.providers;
   };
@@ -136,6 +151,8 @@ let
       (_: s: {
         inherit (s) description required secret;
         default = s.default;
+      } // lib.optionalAttrs (s.file != null) {
+        inherit (s) file mode;
       })
       l.secrets;
     privileged = l.privileged;

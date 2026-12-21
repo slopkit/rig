@@ -1,4 +1,10 @@
-{ lib, hooks, models, tools, disableNativeTools }:
+{
+  lib,
+  hooks,
+  models,
+  tools,
+  disableNativeTools,
+}:
 let
   toolNames = lib.attrNames tools;
   toolIdent = name: lib.replaceStrings [ "." "-" ] [ "_" "_" ] name;
@@ -7,20 +13,30 @@ let
   toolAfter = lib.filter (h: h.id == "tool.after") hooks;
   prompt = lib.filter (h: h.id == "prompt.submit") hooks;
   permission = lib.filter (h: h.id == "permission.ask") hooks;
-  eventHooks = lib.filter
-    (h: builtins.elem h.id [ "session.start" "session.idle" "session.end" ])
-    hooks;
-  eventTypes = {
-    "session.start" = [ "session.created" "session.updated" ];
-    "session.idle" = [ "session.idle" ];
-    "session.end" = [ "session.deleted" ];
+  eventHooks = lib.filter (
+    h:
+    builtins.elem h.id [
+      "session.start"
+      "session.idle"
+      "session.end"
+    ]
+  ) hooks;
+  # OpenCode 2.x event types. A turn that ends (succeeded, failed or
+  # interrupted) leaves the session idle; 2.x no longer emits `session.idle`.
+  eventMatch = {
+    "session.start" = "event.type === 'session.created'";
+    "session.idle" =
+      "['session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'].includes(event.type)";
+    "session.end" = "event.type === 'session.deleted'";
   };
 
+  # Hooks get stdin from /dev/null: the server's stdin is its ownership lease
+  # (`opencode acp` runs it as `serve --stdio`), never a hook payload.
   runHookFn = ''
     async function runHook(command, meta) {
       const { spawn } = await import('node:child_process');
       return new Promise((resolve, reject) => {
-        const child = spawn(command, { shell: true, stdio: ['inherit', 'inherit', 'pipe'], env: { ...process.env, KIT_HOOK_META: encodeMeta(meta) } });
+        const child = spawn(command, { shell: true, stdio: ['ignore', 'inherit', 'pipe'], env: { ...process.env, KIT_HOOK_META: encodeMeta(meta) } });
         let stderr = "";
         child.on('error', reject);
         child.stderr.on('data', (chunk) => {
@@ -32,156 +48,196 @@ let
     }
   '';
 
-  toolBeforeBlock =
-    if toolBefore == [ ] then "" else
-    "  'tool.execute.before': async (input, output) => {\n"
-    + lib.concatMapStrings
-      (h: "    await runHook(${builtins.toJSON h.command}, { hook: 'tool.before', layer: ${builtins.toJSON h.layer}, input, output });\n")
-      toolBefore
-    + "  },\n";
-  toolAfterBlock =
-    if toolAfter == [ ] then "" else
-    "  'tool.execute.after': async (input, output) => {\n"
-    + lib.concatMapStrings
-      (h: "    await runHook(${builtins.toJSON h.command}, { hook: 'tool.after', layer: ${builtins.toJSON h.layer}, input, output });\n")
-      toolAfter
-    + "  },\n";
-  promptBlock =
-    if prompt == [ ] then "" else
-    "  'chat.message': async (input, output) => {\n"
-    + lib.concatMapStrings
-      (h: "    await runHook(${builtins.toJSON h.command}, { hook: 'prompt.submit', layer: ${builtins.toJSON h.layer}, input });\n")
-      prompt
-    + "  },\n";
-  permissionBlock =
-    if permission == [ ] then "" else
-    "  'permission.ask': async (input, output) => {\n"
-    + lib.concatMapStrings
-      (h: "    await runHook(${builtins.toJSON h.command}, { hook: 'permission.ask', layer: ${builtins.toJSON h.layer}, input });\n")
-      permission
-    + "  },\n";
-  eventBlock =
-    if eventHooks == [ ] then "" else
-    "  event: async ({ event }) => {\n"
-    + lib.concatMapStrings
-      (h:
-        let types = eventTypes.${h.id} or [ ];
-        in
-        "    if (${builtins.toJSON types}.includes(event?.type)) {\n"
-        + "      await runHook(${builtins.toJSON h.command}, { hook: ${builtins.toJSON h.id}, layer: ${builtins.toJSON h.layer}, event });\n"
-        + "    }\n"
-      )
-      eventHooks
-    + "  },\n";
+  runAll =
+    hookId: payload: hs:
+    lib.concatMapStrings (
+      h:
+      "      await runHook(${builtins.toJSON h.command}, { hook: '${hookId}', layer: ${builtins.toJSON h.layer}, ${payload} });\n"
+    ) hs;
 
+  # The V1 payload shape hooks already parse: `input` names the call,
+  # `output.args` holds the tool input (the shell command at
+  # `.output.args.command`).
+  toolBeforeBlock =
+    if toolBefore == [ ] then
+      ""
+    else
+      "    await ctx.tool.hook('execute.before', async (event) => {\n"
+      + "      const input = { tool: event.tool, sessionID: event.sessionID, callID: event.id };\n"
+      + "      const output = { args: event.input };\n"
+      + runAll "tool.before" "input, output" toolBefore
+      + "    });\n";
+  toolAfterBlock =
+    if toolAfter == [ ] then
+      ""
+    else
+      "    await ctx.tool.hook('execute.after', async (event) => {\n"
+      + "      const input = { tool: event.tool, sessionID: event.sessionID, callID: event.id };\n"
+      + "      const output = event.status === 'completed'\n"
+      + "        ? { args: event.input, status: event.status, result: event.result }\n"
+      + "        : { args: event.input, status: event.status, error: event.error };\n"
+      + runAll "tool.after" "input, output" toolAfter
+      + "    });\n";
+  promptBlock =
+    if prompt == [ ] then
+      ""
+    else
+      "    await ctx.session.hook('prompt', async (event) => {\n"
+      + "      const input = { sessionID: event.sessionID, messageID: event.messageID, prompt: event.prompt };\n"
+      + runAll "prompt.submit" "input" prompt
+      + "    });\n";
+  # Runs only when a rule asks; a failing hook turns the ask into a deny.
+  permissionBlock =
+    if permission == [ ] then
+      ""
+    else
+      "    await ctx.permission.hook('evaluate', async (event) => {\n"
+      + "      if (event.effect !== 'ask') return;\n"
+      + "      const input = { sessionID: event.sessionID, action: event.action, resources: event.resources, metadata: event.metadata };\n"
+      + "      try {\n"
+      + runAll "permission.ask" "input" permission
+      + "      } catch (error) {\n"
+      + "        event.effect = 'deny';\n"
+      + "        event.message = String(error?.message ?? error);\n"
+      + "      }\n"
+      + "    });\n";
+  eventBlock =
+    if eventHooks == [ ] then
+      ""
+    else
+      "    const controller = new AbortController();\n"
+      + "    void (async () => {\n"
+      + "      for await (const event of ctx.event.subscribe({ signal: controller.signal })) {\n"
+      + lib.concatMapStrings (
+        h:
+        "        if (${eventMatch.${h.id}}) {\n"
+        + "          await runHook(${builtins.toJSON h.command}, { hook: ${builtins.toJSON h.id}, layer: ${builtins.toJSON h.layer}, event }).catch(() => {});\n"
+        + "        }\n"
+      ) eventHooks
+      + "      }\n"
+      + "    })().catch(() => {});\n"
+      + "    return () => controller.abort();\n";
+
+  # An OpenCode 2.x plugin (`{ id, setup(ctx) }`), found by OpenCode in
+  # `.opencode/plugins/`. It imports nothing from npm.
   plugin = ''
     // Generated by rig OpenCode layer — portable layer hooks.
-    import { encodeMeta } from "./hook-meta.mjs";
+    import { encodeMeta } from "../../harness/opencode/hook-meta.mjs";
 
     ${runHookFn}
 
-    export const hooks = {
-    ${toolBeforeBlock}${toolAfterBlock}${promptBlock}${permissionBlock}${eventBlock}};
-
-    export default { hooks };
+    export default {
+      id: "rig.kit-hooks",
+      async setup(ctx) {
+    ${toolBeforeBlock}${toolAfterBlock}${promptBlock}${permissionBlock}${eventBlock}  },
+    };
   '';
 
   kitToolsPlugin =
-    if tools == { } then null else
-    let
-      imports = lib.concatMapStrings
-        (name: "import ${toolIdent name} from ${builtins.toJSON "../tools/${name}.ts"};\n")
-        toolNames;
-      regs = lib.concatMapStrings
-        (name: "    ${builtins.toJSON name}: ${toolIdent name},\n")
-        toolNames;
-    in
-    ''
-      // Generated by rig OpenCode layer — native layer tools.
-      import { type Plugin } from "@opencode-ai/plugin";
-      ${imports}
-      export const kitTools: Plugin = async () => ({
-        tool: {
-      ${regs}  },
-      });
-    '';
+    if tools == { } then
+      null
+    else
+      let
+        imports = lib.concatMapStrings (
+          name: "import ${toolIdent name} from ${builtins.toJSON "../tools/${name}.ts"};\n"
+        ) toolNames;
+        regs = lib.concatMapStrings (name: "  ${builtins.toJSON name}: ${toolIdent name},\n") toolNames;
+      in
+      ''
+        // Generated by rig OpenCode layer — native layer tools.
+        ${imports}
+        const tools = {
+        ${regs}};
 
-  mapProvider = _: p:
+        export default {
+          id: "rig.kit-tools",
+          async setup(ctx) {
+            await ctx.tool.transform((editor) => {
+              for (const [name, tool] of Object.entries(tools)) {
+                editor.add({
+                  ...tool,
+                  name,
+                  async execute(input, context) {
+                    const result = await tool.execute(input, context);
+                    return typeof result === "string" ? { content: result } : result;
+                  },
+                });
+              }
+            });
+          },
+        };
+      '';
+
+  # Native OpenCode 2.x provider config. The openai-compatible package is
+  # built into OpenCode, so nothing is installed from npm at startup.
+  mapProvider =
+    _: p:
     let
-      kind =
-        if p.kind == "openai-compatible" then {
-          npm = "@ai-sdk/openai-compatible";
-          apiType = "chat-completions";
-        } else
+      package =
+        if p.kind == "openai-compatible" then
+          "@opencode/ai/providers/openai-compatible"
+        else
           throw "opencode layer: unsupported model kind '${p.kind}'";
     in
     {
-      inherit (kind) npm apiType;
+      inherit package;
       inherit (p) name;
-      options =
-        { }
-        // lib.optionalAttrs (p.baseURL != null) { baseURL = p.baseURL; }
-        // lib.optionalAttrs (p.apiKeyEnv != null) {
-          apiKey = "{env:${p.apiKeyEnv}}";
-        };
       models = lib.mapAttrs (_: m: { inherit (m) name; }) p.models;
-    };
+    }
+    // lib.optionalAttrs (p.apiKeyEnv != null) { env = [ p.apiKeyEnv ]; }
+    // lib.optionalAttrs (p.baseURL != null) { settings.baseURL = p.baseURL; };
 
-  exclusiveDeny = {
-    "*" = "deny";
-    bash = "deny";
-    edit = "deny";
-    write = "deny";
-    read = "deny";
-    grep = "deny";
-    glob = "deny";
-    list = "deny";
-    apply_patch = "deny";
-    skill = "deny";
-    todowrite = "deny";
-    webfetch = "deny";
-    websearch = "deny";
-    question = "deny";
-    lsp = "deny";
-    task = "deny";
-  };
-
-  permissionCfg =
-    if !disableNativeTools then { }
-    else exclusiveDeny // lib.genAttrs toolNames (_: "allow");
+  # Ordered rules, last match wins: deny every action (built-in tools, MCP
+  # tools, Code Mode), then allow each collected layer tool by name.
+  permissions =
+    if !disableNativeTools then
+      [ ]
+    else
+      [
+        {
+          action = "*";
+          resource = "*";
+          effect = "deny";
+        }
+      ]
+      ++ map (name: {
+        action = name;
+        resource = "*";
+        effect = "allow";
+      }) toolNames;
 
   opencodeJson = builtins.toJSON (
     {
       "$schema" = "https://opencode.ai/config.json";
-      plugin =
-        [ "./harness/opencode/opencode-kit-hooks.js" ]
-        ++ lib.optional (kitToolsPlugin != null) "./.opencode/plugins/kit-tools.ts";
       skills = [ "~/skills" ];
     }
     // lib.optionalAttrs (models.default != null) { model = models.default; }
     // lib.optionalAttrs (models.providers != { }) {
-      provider = lib.mapAttrs mapProvider models.providers;
+      providers = lib.mapAttrs mapProvider models.providers;
     }
-    // lib.optionalAttrs (permissionCfg != { }) { permission = permissionCfg; }
+    // lib.optionalAttrs (permissions != [ ]) { inherit permissions; }
   );
 in
 {
   files = {
     "opencode.json" = opencodeJson + "\n";
-    "harness/opencode/opencode-kit-hooks.js" = plugin;
+    # OpenCode's background service stays off: every `opencode` command in the
+    # session runs a private server instead. A background service sweeps the
+    # session store at startup and resumes every turn whose claim is still
+    # held, which includes the turns the ACP service is running.
+    ".config/opencode/service.json" = builtins.toJSON { disabled = true; } + "\n";
+    ".opencode/plugins/kit-hooks.js" = plugin;
     # Shared KIT_HOOK_META encoding from the harness package, imported by the
     # generated plugin. The Flue service installs the same file alongside it.
-    "harness/opencode/hook-meta.mjs" =
-      builtins.readFile ../../modules/harness/hook-meta.mjs;
-  } // lib.optionalAttrs (kitToolsPlugin != null) {
+    "harness/opencode/hook-meta.mjs" = builtins.readFile ../../modules/harness/hook-meta.mjs;
+  }
+  // lib.optionalAttrs (kitToolsPlugin != null) {
     ".opencode/plugins/kit-tools.ts" = kitToolsPlugin;
   };
-  sourceFiles = lib.mapAttrs'
-    (name: tool: {
-      name = ".opencode/tools/${name}.ts";
-      value = tool.source;
-    })
-    tools;
+  sourceFiles = lib.mapAttrs' (name: tool: {
+    name = ".opencode/tools/${name}.ts";
+    value = tool.source;
+  }) tools;
   skillLinks = [
     ".config/opencode/skills"
     ".agents/skills"

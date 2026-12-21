@@ -49,6 +49,7 @@ Still deferred (add a harness module; do not special-case in `materialize.nix`):
 - [ ] Windsurf Cascade
 - [ ] Pi extensions
 - [ ] Codex hooks.json / adapters
+- [x] Port `layers/opencode` to OpenCode 2.x: `opencode acp` on stdio, 2.x plugins and config, and `rig attach` on a fork of the conversation (2.x has no `attach`).
 
 ## Additional / alternate runtime backends (deferred, **unlocked**)
 
@@ -96,6 +97,20 @@ There is **no** stock kubelet “Firecracker module.” Integration options (pic
 - [x] Webhook ingress as installable layers — see [`specs/2026-09-12-layer-triggers-design.md`](./specs/2026-09-12-layer-triggers-design.md).
 - [ ] **TTY ↔ web harness fallback** — if only web is up, TTY attach shows URL; if only TTY is up, web UI shows web shell.
 - [ ] **Writable session store follow-ups** — bwrap ≥ 0.11 capability check, overlay upper quota/GC, Attic promotion of upstream-signed paths, overlay for the `rig shell` PTY and trigger-handler probe. See [`specs/2026-10-08-writable-session-nix-store-design.md`](./specs/2026-10-08-writable-session-nix-store-design.md).
+
+## T3 Code box (parallel tracks)
+
+Promoted 2026-12-19. ADRs: [T3 Code box](../adr/2026-12-19-t3-code-box-adr.md), [agents as ACP models](../adr/2026-12-19-agents-as-acp-models-adr.md), [JWT tokens and secret bags](../adr/2026-12-19-jwt-tokens-secret-bags-adr.md). Tracks are independent; work them concurrently.
+
+- [x] **M1** agents as ACP models — [spec](./specs/2026-12-19-acp-agents-as-models-design.md)
+- [x] **M2a** `claude-code` layer — [spec](./specs/2026-12-19-claude-code-codex-layers-design.md)
+- [x] **M2b** `codex` layer — same spec (`layers/codex`, `agents/codex`)
+- [x] **M3** stopped-session aging, soft fallback on load, `rig shell .` — [spec](./specs/2026-12-19-t3-session-lifecycle-design.md)
+- [x] **M4a** NixOS module `services.rig-box` — [spec](./specs/2026-12-19-rig-box-design.md); `nixosModules.rig-box`, end-to-end VM test `checks.x86_64-linux.rig-box`
+- [x] **M4b** `rig box setup` for other Linux — same spec (`rig box setup`, `rig box status`)
+- [x] **M4c** built-in SSH server: session-addressed `exec`, `shell`, `direct-tcpip` — same spec
+- [x] **M6** JWT tokens, secret bags, file secrets, child tokens — [spec](./specs/2026-12-19-token-secret-bags-design.md). Done: format, bags, children, injection and reseal, file secrets, CLI, ACP over WebSocket and HTTP, the web start form, SSH keys carrying their JWT's bag, revocation retiring sessions, one ownership rule (connect-link tokens reach only their own sessions). Not done, by design: the Firecracker backend's env (stub), Agency moving to child tokens (its own repository; the calls are in the spec's "What Agency calls").
+- [ ] Later: session isolation (network namespaces with loopback forwarding for previews, Landlock), T3 inside a rig session, confidential VMs with attestation, T3 upstream wishes (per-provider terminal command, "Add environment → Rig")
 
 ## Protocols & clients
 

@@ -11,22 +11,33 @@
 # compose packages plus session plumbing (bash, coreutils, bwrap, util-linux).
 # A package-less layer is not a bwrap root.
 #
-{ pkgs
-, name
-, packages
+{
+  pkgs,
+  name,
+  packages,
 }:
 let
   rootEnv = pkgs.buildEnv {
     name = "${name}-env";
     paths = packages;
-    pathsToLink = [ "/bin" "/usr" "/lib" "/etc" ];
+    pathsToLink = [
+      "/bin"
+      "/usr"
+      "/lib"
+      "/etc"
+    ];
   };
 in
 pkgs.runCommand name { } ''
-  ${if packages == [] then "" else ''
-    cp -a ${rootEnv}/. "$out/"
-    chmod -R u+w "$out"
-  ''}
+  ${
+    if packages == [ ] then
+      ""
+    else
+      ''
+        cp -a ${rootEnv}/. "$out/"
+        chmod -R u+w "$out"
+      ''
+  }
   # Scripts outside nixpkgs hardcode the FHS interpreter paths:
   # `#!/usr/bin/env bash`, `#!/usr/bin/python3`. NixOS has /usr/bin, but a
   # buildEnv root only links /bin, so those scripts failed inside a session

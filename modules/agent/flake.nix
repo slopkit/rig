@@ -73,7 +73,15 @@
             (p: (p.pname or "") == "flue-agent-server")
             flueLayerPkgs);
           behaviorLayer = {
-            hooks = [{ id = "tool.before"; command = "echo before"; }];
+            hooks = [
+              { id = "tool.before"; command = "echo before"; }
+              { id = "tool.after"; command = "printf '%s' \"$KIT_HOOK_META\" | jq -r '\"after \" + .output.status' >> \"$HOOK_LOG\""; }
+              { id = "prompt.submit"; command = "echo prompt >> \"$HOOK_LOG\""; }
+              { id = "permission.ask"; command = "echo no >&2; exit 1"; }
+              { id = "session.start"; command = "echo start >> \"$HOOK_LOG\""; }
+              { id = "session.idle"; command = "echo idle >> \"$HOOK_LOG\""; }
+              { id = "session.end"; command = "echo end >> \"$HOOK_LOG\""; }
+            ];
             tools.echo = {
               description = "Echo input";
               source = builtins.toFile "echo.ts" "export default {};\n";
@@ -124,7 +132,6 @@
             };
           };
           opencodeMat = engine.materializeAgent {
-            skipInit = true;
             layerModules = {
               base = fixture.base;
               behavior = behaviorLayer;
@@ -137,8 +144,6 @@
             };
           };
           worktrunkMat = engine.materializeAgent {
-            # The opencode layer's ACP service has a ready.tcp probe; skip init.
-            skipInit = true;
             layerModules = {
               base = fixture.base;
               git = fixture.git;
@@ -224,7 +229,11 @@
                 kind = "openai-compatible";
                 baseURL = "https://api.deepseek.com/v1";
                 apiKeyEnv = "DEEPSEEK_API_KEY";
-                models.deepseek-chat = { name = "DeepSeek Chat"; };
+                models.deepseek-chat = { name = "DeepSeek Chat"; contextWindow = 128000; };
+                # No window of its own: model-windows.json supplies it.
+                models.deepseek-v4-flash = { name = "DeepSeek V4 Flash"; };
+                # Neither declared nor in the table: stays unknown.
+                models.deepseek-unlisted = { name = "Unlisted"; };
               };
               flue.services.flue = {
                 command = [ "flue-agent-server" ];
@@ -333,6 +342,11 @@
                   description = "API token";
                   required = true;
                   secret = true;
+                };
+                secrets.CODEX_AUTH = {
+                  description = "Codex auth.json";
+                  file = ".codex/auth.json";
+                  mode = "0640";
                 };
                 services.opencode.command = [ "opencode" ];
               };
@@ -470,30 +484,65 @@
               touch "$out"
             '';
           opencode-generation = pkgs.runCommand "rig-opencode-generation"
-            { mat = opencodeMat; nativeBuildInputs = [ pkgs.jq ]; }
+            { mat = opencodeMat; nativeBuildInputs = [ pkgs.jq pkgs.nodejs ]; }
             ''
               test -f "$mat/opencode.json"
-              test -f "$mat/harness/opencode/opencode-kit-hooks.js"
+              test -f "$mat/.opencode/plugins/kit-hooks.js"
               test -f "$mat/harness/opencode/hook-meta.mjs"
               test -f "$mat/.opencode/tools/echo.ts"
               test -f "$mat/.opencode/plugins/kit-tools.ts"
-              jq -e '.provider.deepseek' "$mat/opencode.json" >/dev/null
-              jq -e '.permission["*"] == "deny" and .permission.echo == "allow"' "$mat/opencode.json" >/dev/null
-              grep -q 'tool.execute.before' "$mat/harness/opencode/opencode-kit-hooks.js"
-              grep -q 'layer: "behavior", input, output' "$mat/harness/opencode/opencode-kit-hooks.js"
+              jq -e '.providers.deepseek.package == "@opencode/ai/providers/openai-compatible"' "$mat/opencode.json" >/dev/null
+              jq -e '.providers.deepseek.env == ["DEEPSEEK_API_KEY"]' "$mat/opencode.json" >/dev/null
+              jq -e '.permissions == [{"action":"*","resource":"*","effect":"deny"},{"action":"echo","resource":"*","effect":"allow"}]' "$mat/opencode.json" >/dev/null
+              jq -e 'has("plugin") or has("provider") or has("permission") | not' "$mat/opencode.json" >/dev/null
+              jq -e '.disabled == true' "$mat/.config/opencode/service.json" >/dev/null
+              grep -q "execute.before" "$mat/.opencode/plugins/kit-hooks.js"
+              grep -q 'layer: "behavior", input, output' "$mat/.opencode/plugins/kit-hooks.js"
+              grep -q 'import echo from "../tools/echo.ts"' "$mat/.opencode/plugins/kit-tools.ts"
+              if grep -rq "@opencode-ai/plugin" "$mat/.opencode"; then exit 1; fi
               test -e "$mat/.config/opencode/skills"
               test -e "$mat/.agents/skills"
-              test -f "$mat/.config/opencode/package.json"
-              test -f "$mat/.config/opencode/package-lock.json"
-              test -f "$mat/.opencode/package.json"
-              test -f "$mat/.opencode/package-lock.json"
-              jq -e '.dependencies["@opencode-ai/plugin"]' "$mat/.config/opencode/package.json" >/dev/null
-              jq -e '.[".config/opencode/node_modules"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
-              jq -e '.[".opencode/node_modules"] | startswith("/nix/store/")' "$mat/copies.json" >/dev/null
-              test -L "$mat/.config/opencode/node_modules"
-              test -L "$mat/.opencode/node_modules"
-              test -f "$mat/.config/opencode/node_modules/@opencode-ai/plugin/package.json"
-              test -f "$mat/.opencode/node_modules/@opencode-ai/plugin/package.json"
+              # 2.x plugins import nothing from npm: no node_modules to install.
+              test ! -e "$mat/.config/opencode/node_modules"
+              test ! -e "$mat/.opencode/node_modules"
+              jq -e '.services.opencode == {"command":["bash","./harness/opencode/acp.sh"],"env":{},"privileged":false,"work":{"kind":"acp"}}' "$mat/services.json" >/dev/null
+
+              # Every portable hook through the generated plugin, called the
+              # way OpenCode 2.x calls `setup` and its hooks.
+              mkdir -p .opencode/plugins harness/opencode
+              cp "$mat/.opencode/plugins/kit-hooks.js" .opencode/plugins/kit-hooks.mjs
+              cp "$mat/harness/opencode/hook-meta.mjs" harness/opencode/hook-meta.mjs
+              cat > hooks-check.mjs <<'MJS'
+              const plugin = (await import("./.opencode/plugins/kit-hooks.mjs")).default;
+              const hooks = {};
+              const domain = (name) => ({ hook: async (id, fn) => { hooks[name + ":" + id] = fn; } });
+              const events = [
+                { type: "session.created", data: {} },
+                { type: "session.text.delta", data: {} },
+                { type: "session.execution.succeeded", data: {} },
+                { type: "session.deleted", data: {} },
+              ];
+              const cleanup = await plugin.setup({
+                tool: domain("tool"),
+                session: domain("session"),
+                permission: domain("permission"),
+                event: { subscribe: async function* () { yield* events; } },
+              });
+              if (plugin.id !== "rig.kit-hooks" || typeof cleanup !== "function") throw new Error("bad plugin shape");
+              await hooks["tool:execute.before"]({ tool: "shell", sessionID: "s", id: "c", input: { command: "ls" } });
+              await hooks["tool:execute.after"]({ tool: "shell", sessionID: "s", id: "c", input: {}, status: "completed", result: {} });
+              await hooks["session:prompt"]({ sessionID: "s", messageID: "m", prompt: {} });
+              const allowed = { effect: "allow", action: "shell", resources: [] };
+              await hooks["permission:evaluate"](allowed);
+              const asked = { effect: "ask", action: "shell", resources: [] };
+              await hooks["permission:evaluate"](asked);
+              if (allowed.effect !== "allow") throw new Error("permission.ask ran on an allow");
+              if (asked.effect !== "deny" || asked.message !== "no") throw new Error("permission.ask did not deny: " + JSON.stringify(asked));
+              await new Promise((resolve) => setTimeout(resolve, 500));
+              cleanup();
+              MJS
+              HOOK_LOG="$PWD/hooks.log" node hooks-check.mjs
+              test "$(sort hooks.log)" = "$(printf 'after completed\nend\nidle\nprompt\nstart\n')"
               touch "$out"
             '';
           worktrunk-layer = pkgs.runCommand "rig-worktrunk-layer"
@@ -506,8 +555,8 @@
               test -f "$mat/.rig/worktrunk-git-guard.sh"
               test -x "$mat/packages/bin/wt"
               jq -e '.hooks.PreToolUse[0].hooks[0].command | contains("worktrunk-git-guard.sh")' "$mat/.claude/settings.json" >/dev/null
-              grep -q 'tool.execute.before' "$mat/harness/opencode/opencode-kit-hooks.js"
-              grep -q 'layer: "worktrunk", input, output' "$mat/harness/opencode/opencode-kit-hooks.js"
+              grep -q "execute.before" "$mat/.opencode/plugins/kit-hooks.js"
+              grep -q 'layer: "worktrunk", input, output' "$mat/.opencode/plugins/kit-hooks.js"
               grep -q 'Manage worktrees with `wt`' "$mat/AGENTS.md"
 
               guard="$mat/.rig/worktrunk-git-guard.sh"
@@ -530,12 +579,17 @@
               test "$(run_guard meta '{"output":{"args":{}}}')" = 0
 
               cat > plugin-hook-check.mjs <<'MJS'
-              const mod = await import("./plugin-hooks.mjs");
-              const before = mod.default.hooks["tool.execute.before"];
+              // Load the generated OpenCode 2.x plugin as OpenCode does and
+              // collect the hooks its setup registers.
+              const plugin = (await import("./.opencode/plugins/kit-hooks.js")).default;
+              const hooks = {};
+              const domain = (name) => ({ hook: async (id, fn) => { hooks[name + ":" + id] = fn; } });
+              await plugin.setup({ tool: domain("tool"), session: domain("session"), permission: domain("permission") });
+              const before = hooks["tool:execute.before"];
 
               let blocked = "";
               try {
-                await before({ tool: "bash" }, { args: { command: "git worktree add -b x ../r.x" } });
+                await before({ tool: "shell", sessionID: "ses_1", id: "call_1", input: { command: "git worktree add -b x ../r.x" } });
               } catch (error) {
                 blocked = String(error.message);
               }
@@ -546,12 +600,13 @@
 
               // An oversized arg must still run the hook: the payload is bounded
               // instead of failing the spawn with E2BIG.
-              await before({ tool: "bash" }, { args: { command: "git status " + "x".repeat(200000) } });
+              await before({ tool: "shell", sessionID: "ses_1", id: "call_2", input: { command: "git status " + "x".repeat(200000) } });
               console.log("plugin tool.before ok");
               MJS
 
-              cp "$mat/harness/opencode/opencode-kit-hooks.js" plugin-hooks.mjs
-              cp "$mat/harness/opencode/hook-meta.mjs" hook-meta.mjs
+              mkdir -p .opencode/plugins harness/opencode
+              cp "$mat/.opencode/plugins/kit-hooks.js" .opencode/plugins/kit-hooks.js
+              cp "$mat/harness/opencode/hook-meta.mjs" harness/opencode/hook-meta.mjs
               HOME="$mat" node plugin-hook-check.mjs
 
               touch "$out"
@@ -589,6 +644,10 @@
               jq -e '.providers.deepseek.kind == "openai-compatible"' "$mat/harness.json" >/dev/null
               jq -e '.providers.deepseek.apiKeyEnv == "DEEPSEEK_API_KEY"' "$mat/harness.json" >/dev/null
               jq -e '.providers.deepseek.models["deepseek-chat"].name == "DeepSeek Chat"' "$mat/harness.json" >/dev/null
+              # A declared context window reaches the service (Context pane meter).
+              jq -e '.providers.deepseek.models["deepseek-chat"].contextWindow == 128000' "$mat/harness.json" >/dev/null
+              jq -e '.providers.deepseek.models["deepseek-v4-flash"].contextWindow == 1000000' "$mat/harness.json" >/dev/null
+              jq -e '.providers.deepseek.models["deepseek-unlisted"] | has("contextWindow") | not' "$mat/harness.json" >/dev/null
               touch "$out"
             '';
           flue-hooks = pkgs.runCommand "rig-flue-hooks"
@@ -618,6 +677,9 @@
               # Recovery is scoped to this session's own instances.
               grep -q 'scopeAdapter' "$flueServer/lib/layers/flue/server/src/server.mjs"
               test -f "$flueServer/lib/layers/flue/server/src/submission-scope.mjs"
+              # Context-window usage reaches the chat as ACP `usage_update`.
+              grep -q 'createUsageRouter' "$flueServer/lib/layers/flue/server/src/server.mjs"
+              test -f "$flueServer/lib/layers/flue/server/src/usage.mjs"
               touch "$out"
             '';
           flue-hooks-unit = pkgs.runCommand "rig-flue-hooks-unit"
@@ -646,6 +708,15 @@
               cp ${../../layers/flue/server/src/submission-scope.mjs} layers/flue/server/src/submission-scope.mjs
               cp ${../../layers/flue/server/test/submission-scope.test.mjs} layers/flue/server/test/submission-scope.test.mjs
               node --test layers/flue/server/test/submission-scope.test.mjs
+              touch "$out"
+            '';
+          flue-usage-unit = pkgs.runCommand "rig-flue-usage-unit"
+            { nativeBuildInputs = [ pkgs.nodejs_26 ]; }
+            ''
+              mkdir -p layers/flue/server/src layers/flue/server/test
+              cp ${../../layers/flue/server/src/usage.mjs} layers/flue/server/src/usage.mjs
+              cp ${../../layers/flue/server/test/usage.test.mjs} layers/flue/server/test/usage.test.mjs
+              node --test layers/flue/server/test/usage.test.mjs
               touch "$out"
             '';
           triggers-behavior = pkgs.runCommand "rig-triggers-behavior"
@@ -679,6 +750,10 @@
               jq -e '.protect | index("API_TOKEN")' "$mat/secretGuard.json" >/dev/null
               jq -e '.privileged | index("service:opencode")' "$mat/secretGuard.json" >/dev/null
               jq -e '.services.opencode.privileged == true' "$mat/services.json" >/dev/null
+              # File secrets: declared for the runtime, still in the manifest.
+              jq -e '.CODEX_AUTH == { file: ".codex/auth.json", mode: "0640" }' "$mat/secretFiles.json" >/dev/null
+              jq -e 'has("API_TOKEN") | not' "$mat/secretFiles.json" >/dev/null
+              grep -q CODEX_AUTH "$mat/secrets/protected.secretspec.toml"
               touch "$out"
             '';
           roots-behavior = pkgs.runCommand "rig-roots-behavior" { root = rootAgent; } ''
