@@ -2,6 +2,14 @@
 //!
 //! Not bearer-guarded — the provider secret is the credential. Ported from
 //! `runtime/src/routes/webhooks.ts`.
+//!
+//! A request may also carry a runtime token as `Authorization: Bearer`. It
+//! admits nothing (the provider secret still does), but a session the trigger
+//! creates then belongs to that token and gets its secret bag, as one created by
+//! `POST /v1/sessions` would; a session the token created is resealed with its
+//! bag before the prompt is delivered. A presented token must be valid, bound
+//! to no session, hold `session:create` and admit the agent: anything else is
+//! refused rather than silently creating a session without the caller's bag.
 
 use std::collections::BTreeMap;
 use std::path::Path as StdPath;
@@ -13,6 +21,7 @@ use axum::{
 };
 use rig_core::core::url::percent_decode;
 use rig_core::registry::local_images::{find_agent_materialize_path, open_rig_db};
+use rig_runtime_core::tokens::{scope, Token};
 use rig_runtime_core::triggers::{
     auth::{verify_provider_auth, AuthContext},
     catalog::{match_route, read_trigger_providers, read_triggers},
@@ -78,6 +87,16 @@ pub async fn webhook(
     if !verify_provider_auth(provider, secret, &auth_ctx) {
         return crate::reject::unauthorized();
     }
+    let caller = match crate::auth::bearer_credential(&headers) {
+        None => None,
+        Some(raw) => match state.tokens.validate(&raw) {
+            Some(token) => match admit_trigger_caller(&token, &agent) {
+                Ok(()) => Some((raw, token)),
+                Err(refusal) => return refusal.into_response(),
+            },
+            None => return crate::reject::unauthorized(),
+        },
+    };
 
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -153,6 +172,31 @@ pub async fn webhook(
         let template = session_template_of(&triggers);
         let mut target = prompt_session_target(&agent, &render_ctx, template.as_deref());
         target.env = session_env_from_headers(&headers);
+        if let Some((raw, token)) = &caller {
+            target.bag = match state.tokens.creation_bag(token) {
+                Ok(bag) => bag,
+                Err(err) => {
+                    tracing::warn!(
+                        "trigger for {agent}: cannot open the caller's bag: {}",
+                        err.message
+                    );
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "cannot open token bag\n")
+                        .into_response();
+                }
+            };
+            target.creator_token = token.creator_token();
+            // A session this token created takes the bag's current values
+            // before the prompt reaches it (a rotated PAT, for one).
+            if target.pinned && token.jti.is_some() {
+                let state = state.clone();
+                let raw = raw.clone();
+                let name = target.session_name.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::token_routes::refresh_session_bag(&state, &raw, &name)
+                })
+                .await;
+            }
+        }
         Some(
             rig_runtime_core::triggers::prompt::resolve_trigger_session(
                 &state.registry,
@@ -245,6 +289,23 @@ pub async fn webhook(
     );
     axum::Json(json!({"ok": true, "session": delivery.session.and_then(|s| s.name)}))
         .into_response()
+}
+
+/// Whether a token a trigger request carries may own the session it creates:
+/// bound to no session, allowed to create sessions, and admitting `agent`.
+fn admit_trigger_caller(token: &Token, agent: &str) -> Result<(), (StatusCode, &'static str)> {
+    if token.session_id.is_some()
+        || !(token.is_administrative() || token.allows(scope::SESSION_CREATE))
+    {
+        return Err((StatusCode::FORBIDDEN, "token cannot create sessions\n"));
+    }
+    if !token.admits_agent(agent) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "token cannot create sessions of this agent\n",
+        ));
+    }
+    Ok(())
 }
 
 async fn resolve_agent_home(state: &AppState, agent: &str) -> Result<String, ()> {
@@ -343,6 +404,36 @@ mod tests {
                 ("flag".to_string(), String::new()),
             ]
         );
+    }
+
+    fn child(agents: &[&str], scopes: &[&str]) -> Token {
+        Token {
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            jti: Some("j1".into()),
+            agents: Some(agents.iter().map(|s| s.to_string()).collect()),
+            ..Token::default()
+        }
+    }
+
+    #[test]
+    fn a_trigger_caller_must_create_sessions_of_the_agent() {
+        let developer = child(&["agency-developer"], &[scope::SESSION_CREATE, scope::ACP]);
+        assert!(admit_trigger_caller(&developer, "agency-developer").is_ok());
+        assert_eq!(
+            admit_trigger_caller(&developer, "agency-reviewer").map_err(|e| e.0),
+            Err(StatusCode::FORBIDDEN)
+        );
+        let reader = child(&["agency-developer"], &[scope::ACP]);
+        assert_eq!(
+            admit_trigger_caller(&reader, "agency-developer").map_err(|e| e.0),
+            Err(StatusCode::FORBIDDEN)
+        );
+        let bound = Token {
+            session_id: Some("s1".into()),
+            ..child(&["agency-developer"], &[scope::SESSION_CREATE])
+        };
+        assert!(admit_trigger_caller(&bound, "agency-developer").is_err());
+        assert!(admit_trigger_caller(&Token::administrative(), "agency-reviewer").is_ok());
     }
 
     #[test]

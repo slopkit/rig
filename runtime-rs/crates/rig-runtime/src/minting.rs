@@ -33,16 +33,45 @@ const CONNECT_SCOPES: [&str; 5] = [
 /// Lifetime of a redeemed connect token (30 days).
 const CONNECT_TOKEN_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
+#[derive(Deserialize, Default)]
+struct ConnectTicketBody {
+    /// A session (id or name) to hand to the token the ticket redeems into:
+    /// the session page's "Connect an editor" sends it, so the pinned
+    /// `rig acp --session` reaches a session that token did not create.
+    #[serde(default)]
+    session: Option<String>,
+}
+
 /// `POST /v1/connect-tickets` — mint a one-time ticket an editor link carries.
 ///
 /// A URL ends up in history and logs, so a ticket is the only credential that may
 /// travel in one. Redeeming it yields a scoped token, never the administrative
-/// secret.
-async fn mint_connect_ticket(State(state): State<AppState>) -> Response {
-    let minted = state.tokens.mint(TokenSpec::ticket(
-        &CONNECT_SCOPES,
-        TokenStore::DEFAULT_TICKET_TTL_MS,
-    ));
+/// secret. With `{ "session": … }` the token also reaches that session.
+async fn mint_connect_ticket(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
+    // No body (what older pages and the CLI send) mints a plain ticket.
+    let body: ConnectTicketBody = if body.iter().all(u8::is_ascii_whitespace) {
+        ConnectTicketBody::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(body) => body,
+            Err(err) => {
+                return (StatusCode::BAD_REQUEST, format!("invalid body: {err}\n")).into_response()
+            }
+        }
+    };
+    let handed = match body.session.as_deref().filter(|s| !s.is_empty()) {
+        Some(session) => match state.registry.resolve(session) {
+            Ok(Some(record)) => Some(record.id),
+            Ok(None) => return not_found("session", session),
+            Err(err) => return internal(err),
+        },
+        None => None,
+    };
+    let mut spec = TokenSpec::ticket(&CONNECT_SCOPES, TokenStore::DEFAULT_TICKET_TTL_MS);
+    // A ticket is never validated as a reusable token, so the session it
+    // names is a note for the redeem, not a binding.
+    spec.session_id = handed;
+    let minted = state.tokens.mint(spec);
     (
         StatusCode::CREATED,
         Json(json!({
@@ -94,6 +123,12 @@ async fn redeem_connect_ticket(
         Ok(minted) => minted,
         Err(err) => return internal(err),
     };
+    // A ticket from a session's page hands that session to the new token.
+    if let (Some(session), Some(id)) = (&ticket.session_id, &minted.record.opaque_id) {
+        if let Err(err) = state.registry.hand_to(session, id) {
+            return internal(err);
+        }
+    }
     (
         StatusCode::CREATED,
         Json(json!({
@@ -223,6 +258,8 @@ pub(crate) fn routes(state: AppState) -> Router<AppState> {
 mod tests {
     use super::*;
     use crate::test_support::{call, get, post, seed_session, test_state};
+    use axum::http::StatusCode;
+    use serde_json::json;
 
     #[tokio::test]
     async fn the_wildcard_scope_cannot_be_minted() {
@@ -282,9 +319,12 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CREATED);
 
+        // ...lists the sessions it may enter (with `acp`, the ones it
+        // created)...
+        let (status, body) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["sessions"].as_array().map(Vec::len), Some(1));
         // ...and nothing administrative.
-        let (status, _) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
         let (status, _) = call(state.clone(), post("/v1/gc", Some(&token), "")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 

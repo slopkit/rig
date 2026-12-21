@@ -423,6 +423,7 @@ pub async fn deliver_http_work(
     timeouts: Option<WorkTimeouts>,
 ) -> HarnessRunResult {
     let timeouts = timeouts.unwrap_or_else(WorkTimeouts::from_env);
+    rig_core::core::tls::ensure_crypto_provider();
     let client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(timeouts.start_ms))
         .build()
@@ -837,12 +838,9 @@ pub async fn run_session_harness(
         fs.workdir_host_path,
         fs.root_store_path
     ));
-    let secrets = session_secrets_for_root(Path::new(&fs.home_dir));
     let context_env = context_env_from_context(Path::new(&fs.home_dir), &context);
-    let mut env: Vec<(String, String)> = secrets.clone();
-    for (key, value) in &session.env {
-        set_pair(&mut env, key, value);
-    }
+    // Layer secrets < token bag < create-time env; file secrets stay files.
+    let mut env = crate::session_secrets::session_secret_env(session, Path::new(&fs.home_dir));
     for (key, value) in context_env {
         set_pair(&mut env, &key, &value);
     }

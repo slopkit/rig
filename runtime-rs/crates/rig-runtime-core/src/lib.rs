@@ -3,6 +3,7 @@
 //! `rig-runtime`.
 
 pub mod acp;
+pub mod acp_catalog;
 pub mod acp_work;
 pub mod analytics;
 pub mod backends;
@@ -12,6 +13,7 @@ pub(crate) mod constant_time;
 pub mod dev_env;
 pub mod gc;
 pub mod harness_runner;
+pub mod jwt;
 pub mod lifecycle;
 pub mod log;
 pub mod sandbox;
@@ -27,10 +29,12 @@ pub mod session_names;
 pub mod session_overlay;
 pub mod session_part;
 pub mod session_processes;
+pub mod session_secrets;
 pub mod session_services;
 pub mod session_turn;
 pub mod sessions;
 pub mod store;
+pub mod token_bags;
 pub mod tokens;
 pub mod transcripts;
 pub mod triggers;

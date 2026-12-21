@@ -77,11 +77,33 @@ pub fn should_skip(args: &[String]) -> bool {
 }
 
 /// `[analytics] enabled`, defaulting to `true` when the config is unreadable.
+/// `DO_NOT_TRACK` and `SLOPKIT_ANALYTICS=off` turn it off, as they do for
+/// every SlopKit CLI.
 pub fn config_enabled() -> bool {
+    if env_opts_out(
+        std::env::var("DO_NOT_TRACK").ok().as_deref(),
+        std::env::var("SLOPKIT_ANALYTICS").ok().as_deref(),
+    ) {
+        return false;
+    }
     match config::load() {
         Ok(config) => config.enabled,
         Err(_) => true,
     }
+}
+
+/// `DO_NOT_TRACK` set to anything but `0`/`false`, or `SLOPKIT_ANALYTICS`
+/// set to `0`/`off`/`false`/`no`. Matches `slopkit_analytics::cli`.
+pub fn env_opts_out(do_not_track: Option<&str>, slopkit_analytics: Option<&str>) -> bool {
+    let falsy = |value: &str| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    };
+    let dnt = do_not_track.filter(|value| !value.trim().is_empty());
+    let flag = slopkit_analytics.filter(|value| !value.trim().is_empty());
+    dnt.is_some_and(|value| !falsy(value)) || flag.is_some_and(falsy)
 }
 
 /// `Math.max(1, Date.now() - startedAt)` in milliseconds.
@@ -399,6 +421,17 @@ pub fn record_runtime(input: RuntimeConnected) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn do_not_track_and_slopkit_analytics_opt_out() {
+        use super::env_opts_out;
+        assert!(!env_opts_out(None, None));
+        assert!(env_opts_out(Some("1"), None));
+        assert!(!env_opts_out(Some("0"), None));
+        assert!(!env_opts_out(Some(""), None));
+        assert!(env_opts_out(None, Some("off")));
+        assert!(!env_opts_out(None, Some("on")));
+    }
+
     use std::cell::RefCell;
 
     use serde_json::Value;

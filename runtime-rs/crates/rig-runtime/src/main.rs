@@ -9,6 +9,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use rig_core::core::error::RigError;
 use rig_core::registry::pull::load_user_repositories;
 use rig_runtime_core::session::SessionStatus;
 use rig_runtime_core::sessions::ShutdownBudget;
@@ -34,6 +35,7 @@ mod ssh_server;
 mod store_push;
 #[cfg(test)]
 mod test_support;
+mod token_routes;
 mod web;
 mod webhooks;
 mod ws;
@@ -67,6 +69,8 @@ pub(crate) struct AppState {
     pub(crate) device: Arc<rig_runtime_core::tokens::DeviceFlow>,
     /// The listener speaks plain HTTP (behind a proxy, or a test).
     pub(crate) plain: bool,
+    /// `/v1/acp` over HTTP for non-administrative tokens: one router each.
+    pub(crate) acp_http: Arc<acp_transport::HttpRouters>,
 }
 
 #[tokio::main]
@@ -78,9 +82,9 @@ async fn main() {
         )
         .init();
 
-    // rustls 0.23 cannot pick a process CryptoProvider when more than one
-    // provider crate is linked; select ring explicitly before any TLS setup.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // reqwest (`rustls-no-provider`) and axum-server (`tls-rustls-no-provider`)
+    // link no crypto provider; install ring before any TLS setup.
+    rig_core::core::tls::ensure_crypto_provider();
 
     let config = match RuntimeConfig::from_env() {
         Ok(config) => config,
@@ -103,6 +107,12 @@ async fn main() {
     };
     registry.set_transcript_retention(std::time::Duration::from_millis(
         config.transcript_retention_ms,
+    ));
+    registry.set_unbound_ttl(std::time::Duration::from_millis(
+        config.unbound_session_ttl_ms,
+    ));
+    registry.set_stopped_archive_after(std::time::Duration::from_millis(
+        config.session_stopped_archive_after_ms,
     ));
     tracing::info!(
         "{} {} listening on :{} (plain={})",
@@ -131,19 +141,14 @@ async fn main() {
     let gc_permits = Arc::new(tokio::sync::Semaphore::new(
         config.gc_max_concurrency.max(1),
     ));
+    let tokens = match open_tokens(&config.token, &config.data_dir, &registry) {
+        Ok(tokens) => tokens,
+        Err(err) => exit_with(format!("{SERVICE}: {err}")),
+    };
     let state = AppState {
         token: Arc::new(config.token.clone()),
         registry,
-        tokens: Arc::new(
-            match TokenStore::with_durable_file(
-                config.token.clone(),
-                TokenStore::DEFAULT_SESSION_TTL_MS,
-                &config.data_dir.join("runner").join("tokens.json"),
-            ) {
-                Ok(tokens) => tokens,
-                Err(err) => exit_with(format!("{SERVICE}: {err}")),
-            },
-        ),
+        tokens: Arc::new(tokens),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         repositories: Arc::new(load_user_repositories()),
         data_dir: config.data_dir.clone(),
@@ -154,6 +159,7 @@ async fn main() {
         gc_permits: gc_permits.clone(),
         device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
         plain: config.plain,
+        acp_http: Default::default(),
     };
     let reaper = state.registry.clone();
     let reaper_tokens = state.tokens.clone();
@@ -166,11 +172,12 @@ async fn main() {
         loop {
             interval.tick().await;
             match reaper.run_lifecycle_pass(chrono::Utc::now()).await {
-                Ok(report) if report.archived > 0 || report.recycled > 0 => {
+                Ok(report) if report.archived > 0 || report.recycled > 0 || report.unbound > 0 => {
                     tracing::info!(
-                        "lifecycle pass: archived={} recycled={}",
+                        "lifecycle pass: archived={} recycled={} unbound={}",
                         report.archived,
-                        report.recycled
+                        report.recycled,
+                        report.unbound
                     );
                 }
                 Ok(_) => {}
@@ -217,10 +224,9 @@ async fn main() {
         .filter(|v| !v.is_empty())
     {
         let app = router(state.clone());
-        let tokens = state.tokens.clone();
-        let registry = state.registry.clone();
+        let ssh_state = state.clone();
         tokio::spawn(async move {
-            if let Err(err) = ssh_server::serve(addr, registry.identity(), tokens, app).await {
+            if let Err(err) = ssh_server::serve(addr, ssh_state, app).await {
                 tracing::warn!("no SSH server: {err}");
             }
         });
@@ -375,6 +381,24 @@ async fn serve_unix(path: &std::path::Path, app: Router, token: String) -> Resul
     axum::serve(listener, app).await.map_err(|e| e.to_string())
 }
 
+/// Every credential store: opaque durable tokens in `runner/tokens.json`, JWT
+/// tokens and their bags in `runner/tokens/` and `runner/revoked.json`.
+fn open_tokens(
+    global: &str,
+    data_dir: &std::path::Path,
+    registry: &SessionRegistry,
+) -> Result<TokenStore, RigError> {
+    let runner_dir = data_dir.join("runner");
+    let bags =
+        rig_runtime_core::token_bags::TokenBags::load(registry.identity().clone(), &runner_dir)?;
+    Ok(TokenStore::with_durable_file(
+        global.to_string(),
+        TokenStore::DEFAULT_SESSION_TTL_MS,
+        &runner_dir.join("tokens.json"),
+    )?
+    .with_jwt(bags))
+}
+
 fn exit_with(message: String) -> ! {
     eprintln!("{message}");
     std::process::exit(1)
@@ -382,21 +406,14 @@ fn exit_with(message: String) -> ! {
 
 fn router(state: AppState) -> Router {
     // The versioned API: administrative session lifecycle routes, overlay
-    // export/import, token and ticket minting, durable-token administration,
-    // the WebSocket routes and the peer modules' public routes, all nested
-    // under `/v1`.
+    // export/import, token and ticket minting, the token API, the WebSocket
+    // routes and the peer modules' public routes, all nested under `/v1`.
     let api = sessions::routes(state.clone())
         .merge(overlay::routes(state.clone()))
         .merge(minting::routes(state.clone()))
-        .merge(
-            Router::new()
-                .route("/tokens", get(runner::list_tokens))
-                .route("/tokens/{id}", axum::routing::delete(runner::revoke_token))
-                .route_layer(middleware::from_fn_with_state(
-                    state.clone(),
-                    auth::require_bearer,
-                )),
-        )
+        // `/v1/tokens`: administrative, or a JWT acting on itself and its
+        // descendants; checked in the handlers.
+        .merge(token_routes::routes())
         .merge(
             Router::new()
                 .route("/sessions/{id}/logs/ws", get(ws::logs_ws))
@@ -426,15 +443,9 @@ fn router(state: AppState) -> Router {
         );
 
     let web = web::routes(state.clone());
-    let acp = acp_transport::acp_router(
-        state.registry.clone(),
-        state.data_dir.clone(),
-        state.tokens.clone(),
-    )
-    .layer(middleware::from_fn_with_state(
-        state.clone(),
-        acp_transport::acp_auth,
-    ));
+    let acp = acp_transport::acp_router(state.registry.clone(), state.tokens.clone()).layer(
+        middleware::from_fn_with_state(state.clone(), acp_transport::acp_auth),
+    );
     Router::new()
         .route("/healthz", get(healthz))
         .route("/.well-known/rig", get(runner::well_known))
@@ -442,8 +453,14 @@ fn router(state: AppState) -> Router {
         .nest("/v1", api)
         .merge(session_data::routes(state.clone()))
         .merge(web)
-        .with_state(state)
+        .with_state(state.clone())
         .merge(acp)
+        // A request carrying the JWT a session was created with reseals that
+        // session's copy of the token's bag.
+        .layer(middleware::from_fn_with_state(
+            state,
+            token_routes::refresh_bags,
+        ))
 }
 
 async fn healthz() -> impl IntoResponse {

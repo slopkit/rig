@@ -197,6 +197,8 @@ impl SessionRegistry {
                 dir: staging.join("home").to_string_lossy().into_owned(),
                 deleted: record.deleted.clone(),
             }),
+            bag: None,
+            creator_token: None,
         };
         let created = match self.begin_create(&mut spec) {
             Ok(created) => created,

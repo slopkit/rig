@@ -47,4 +47,37 @@ mod tests {
         assert!(redirecting_client(Duration::from_secs(30)).is_ok());
         assert!(streaming_client(Duration::from_secs(10), Duration::from_secs(60)).is_ok());
     }
+
+    /// Real HTTPS through ring and the platform verifier, for both the reqwest
+    /// clients and the rustls config `rig attach` hands tokio-tungstenite.
+    /// Needs the network and a system CA bundle:
+    /// `cargo test -p rig-core -- --ignored real_https`.
+    #[test]
+    #[ignore = "needs network"]
+    fn real_https_uses_the_platform_verifier() {
+        use crate::core::async_rt::block_on;
+        let url = "https://gitlab.techtailors.net/users/sign_in";
+        let get = |client: reqwest::Client| block_on(async move { client.get(url).send().await });
+
+        let status = get(client(Duration::from_secs(30)).unwrap())
+            .unwrap()
+            .status();
+        assert!(status.is_success(), "{status}");
+
+        let attach = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls::client_config().unwrap())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        assert!(get(attach).unwrap().status().is_success());
+
+        let untrusted = block_on(async {
+            client(Duration::from_secs(30))
+                .unwrap()
+                .get("https://untrusted-root.badssl.com/")
+                .send()
+                .await
+        });
+        assert!(untrusted.is_err(), "an untrusted root must be refused");
+    }
 }

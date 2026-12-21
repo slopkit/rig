@@ -296,8 +296,21 @@ async fn session_data_auth(
     } else {
         &[scope::CONTEXT, scope::GIT, scope::ACP]
     };
-    if !token.admits(&id) || !token.allows_any(required) {
+    if !token.allows_any(required) {
         return reject::unauthorized();
+    }
+    // The path names a session by id or name; a token reaches the session it
+    // is bound to or the ones it created (`Token::reaches_session`).
+    if !token.is_administrative() {
+        let reached = state
+            .registry
+            .resolve(&id)
+            .ok()
+            .flatten()
+            .is_some_and(|session| token.reaches_session(&session));
+        if !reached {
+            return reject::unauthorized();
+        }
     }
     next.run(request).await
 }
@@ -368,9 +381,11 @@ pub(crate) fn routes(state: AppState) -> Router<AppState> {
 mod tests {
     use super::*;
     use crate::test_support::{
-        call, get, git_available, init_repo, seed_session_with_fs, test_state, upload_request,
+        call, get, git_available, init_repo, post, seed_session_with_fs, test_state, upload_request,
     };
+    use axum::http::StatusCode;
     use rig_runtime_core::tokens::TokenSpec;
+    use serde_json::json;
 
     #[tokio::test]
     async fn context_route_is_token_scoped_and_redacts_secrets() {
@@ -460,9 +475,6 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
-    /// Every scope against the routes that exist today. The matrix is the guard
-    /// for the one-token-model refactor: a route that stops checking a scope, or
-    /// a token that starts satisfying one it was not minted with, fails here.
     #[tokio::test]
     async fn scope_matrix_against_routes() {
         let dir = tempfile::tempdir().unwrap();
@@ -503,12 +515,27 @@ mod tests {
 
             // The administrative API is never reachable with a session token,
             // whatever it was minted with.
-            let (status, _) = call(state.clone(), get("/v1/sessions", Some(&minted.token))).await;
+            let (status, _) = call(state.clone(), post("/v1/gc", Some(&minted.token), "")).await;
             assert_eq!(
                 status,
                 StatusCode::UNAUTHORIZED,
                 "admin route with scope {granted}"
             );
+            // The listing `rig shell .` reads answers to `acp` alone, with the
+            // one session the token is bound to.
+            let (status, body) =
+                call(state.clone(), get("/v1/sessions", Some(&minted.token))).await;
+            if granted == scope::ACP {
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(body["sessions"][0]["id"], id.as_str());
+                assert_eq!(body["sessions"].as_array().map(Vec::len), Some(1));
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::UNAUTHORIZED,
+                    "list with scope {granted}"
+                );
+            }
         }
 
         // The administrative token still reaches both.

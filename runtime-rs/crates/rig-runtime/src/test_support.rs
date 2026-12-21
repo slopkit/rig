@@ -11,10 +11,10 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use rig_runtime_core::session::{SessionSpec, SessionStatus};
 use rig_runtime_core::sessions::{LifecycleDefaults, SessionRegistry};
-use rig_runtime_core::tokens::TokenStore;
 use serde_json::json;
 use tower::ServiceExt;
 
+use crate::open_tokens;
 use crate::router;
 use crate::AppState;
 
@@ -34,17 +34,11 @@ pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         },
     )
     .expect("registry");
+    let tokens = open_tokens("global-token", dir, &registry).expect("tokens");
     AppState {
         token: Arc::new("global-token".to_string()),
         registry,
-        tokens: Arc::new(
-            TokenStore::with_durable_file(
-                "global-token",
-                TokenStore::DEFAULT_SESSION_TTL_MS,
-                &dir.join("runner").join("tokens.json"),
-            )
-            .expect("tokens"),
-        ),
+        tokens: Arc::new(tokens),
         catalog: Arc::new(rig_core::registry::catalog::CatalogCache::default()),
         repositories: Arc::new(Vec::new()),
         data_dir: dir.to_path_buf(),
@@ -55,6 +49,7 @@ pub(crate) fn test_state(dir: &std::path::Path) -> AppState {
         gc_permits: Arc::new(tokio::sync::Semaphore::new(1)),
         device: Arc::new(rig_runtime_core::tokens::DeviceFlow::new()),
         plain: true,
+        acp_http: Default::default(),
     }
 }
 
@@ -75,6 +70,8 @@ pub(crate) fn seed_session_as(state: &AppState, agent: &str, name: Option<&str>)
         workspace: None,
         pull: Default::default(),
         home_seed: None,
+        bag: None,
+        creator_token: None,
     };
     state.registry.begin_create(&mut spec).expect("create").id
 }
@@ -99,6 +96,8 @@ pub(crate) fn seed_session_with_fs(
         workspace: None,
         pull: Default::default(),
         home_seed: None,
+        bag: None,
+        creator_token: None,
     };
     let id = state.registry.begin_create(&mut spec).expect("create").id;
     let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
@@ -319,4 +318,137 @@ pub(crate) fn init_repo(dir: &std::path::Path) {
     std::fs::write(dir.join("tracked.txt"), "one\n").unwrap();
     git(&["add", "tracked.txt"]);
     git(&["commit", "-qm", "init"]);
+}
+
+pub(crate) fn put(uri: &str, bearer: &str, body: &str) -> Request<Body> {
+    Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .body(Body::from(body.to_string()))
+        .expect("request")
+}
+
+/// Mint a JWT as the administrator; returns `(token, jti)`.
+pub(crate) async fn mint_jwt(state: &AppState, body: serde_json::Value) -> (String, String) {
+    let (status, minted) = call(
+        state.clone(),
+        post("/v1/tokens", Some("global-token"), &body.to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{minted}");
+    (
+        minted["token"].as_str().unwrap().to_string(),
+        minted["id"].as_str().unwrap().to_string(),
+    )
+}
+
+/// A connect link's token: redeem a fresh ticket.
+pub(crate) async fn connect_token(state: &AppState) -> String {
+    let (_, ticket) = call(
+        state.clone(),
+        post("/v1/connect-tickets", Some("global-token"), ""),
+    )
+    .await;
+    let (status, body) = call(
+        state.clone(),
+        post(
+            "/v1/connect-tickets/redeem",
+            None,
+            &json!({ "ticket": ticket["ticket"] }).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    body["token"].as_str().unwrap().to_string()
+}
+
+/// A `creating` session as the spec's creator would leave it, set to
+/// `status` without running the create.
+pub(crate) fn seed_owned(
+    state: &AppState,
+    dir: &std::path::Path,
+    bag: Option<rig_runtime_core::session::SessionBag>,
+    creator_token: Option<String>,
+    status: SessionStatus,
+) -> String {
+    let mut spec = SessionSpec {
+        id: uuid::Uuid::new_v4().to_string(),
+        name: None,
+        agent: "echo".to_string(),
+        backend: "nix".to_string(),
+        work: None,
+        workdir: None,
+        guest_workdir: None,
+        env: Default::default(),
+        workspace: None,
+        pull: Default::default(),
+        home_seed: None,
+        bag,
+        creator_token,
+    };
+    let id = state.registry.begin_create(&mut spec).expect("create").id;
+    let store = rig_runtime_core::store::SessionStore::open(dir).expect("store");
+    let mut record = store.get(&id).unwrap().unwrap();
+    record.status = status;
+    store.upsert(&record).unwrap();
+    id
+}
+
+/// Send one JSON-RPC message to `/v1/acp` over HTTP.
+pub(crate) fn acp_post(
+    token: &str,
+    connection: Option<&str>,
+    body: serde_json::Value,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/v1/acp")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(connection) = connection {
+        builder = builder.header("acp-connection-id", connection);
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+/// Read the connection's SSE stream until the answer to request `id`.
+pub(crate) async fn acp_answer(
+    state: &AppState,
+    token: &str,
+    connection: &str,
+    id: u64,
+) -> serde_json::Value {
+    use futures_util::StreamExt as _;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/acp")
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("acp-connection-id", connection)
+        .body(Body::empty())
+        .unwrap();
+    let response = router(state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    let mut buffer = String::new();
+    loop {
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("an answer in time")
+            .expect("a chunk")
+            .expect("a body");
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        for line in buffer.lines() {
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                if value["id"] == json!(id) && value.get("method").is_none() {
+                    return value;
+                }
+            }
+        }
+    }
 }

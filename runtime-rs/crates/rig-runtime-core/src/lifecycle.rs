@@ -1,4 +1,4 @@
-//! Idle → archived → recycled aging.
+//! Idle → archived → recycled aging, and stopped → archived.
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -14,14 +14,37 @@ pub enum LifecycleAction {
 pub struct LifecycleReport {
     pub archived: usize,
     pub recycled: usize,
+    /// Unbound ACP sessions deleted because nobody picked an agent in time.
+    pub unbound: usize,
+}
+
+/// Unbound sessions older than `ttl_ms` at `now`, aged from `created_at`.
+///
+/// An editor probe (T3 Code opens a session to read its model list) leaves one
+/// behind every time, and it owns nothing but its row, so it simply goes.
+pub fn due_unbound(records: &[SessionRecord], now: DateTime<Utc>, ttl_ms: u64) -> Vec<String> {
+    records
+        .iter()
+        .filter(|record| record.status == SessionStatus::Unbound)
+        .filter(|record| {
+            let created = parse_time(&record.created_at).unwrap_or(now);
+            now - created >= Duration::milliseconds(saturating_millis(ttl_ms))
+        })
+        .map(|record| record.id.clone())
+        .collect()
 }
 
 /// Pure selection of sessions due for a lifecycle transition at `now`.
+///
+/// `stopped_archive_after_ms` is runtime-wide (`RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`):
+/// an editor's `session/close` stops a session, and nothing else would ever
+/// move it on. Once archived it takes the session's own recycle timer.
 pub fn due_actions(
     records: &[SessionRecord],
     now: DateTime<Utc>,
     idle_default_ms: u64,
     recycle_default_ms: u64,
+    stopped_archive_after_ms: u64,
 ) -> Vec<LifecycleAction> {
     let mut actions = Vec::new();
     for record in records {
@@ -34,6 +57,19 @@ pub fn due_actions(
                     .map(|l| l.idle_timeout_ms)
                     .unwrap_or(idle_default_ms);
                 if now - anchor >= Duration::milliseconds(saturating_millis(timeout)) {
+                    actions.push(LifecycleAction::Archive(record.id.clone()));
+                }
+            }
+            SessionStatus::Stopped => {
+                // Legacy stopped records carry no `stoppedAt`; their last turn
+                // is the closest earlier anchor.
+                let explicit = record
+                    .stopped_at
+                    .as_deref()
+                    .or(record.last_active_at.as_deref());
+                let anchor = anchor_at(explicit, record, now);
+                let after = Duration::milliseconds(saturating_millis(stopped_archive_after_ms));
+                if now - anchor >= after {
                     actions.push(LifecycleAction::Archive(record.id.clone()));
                 }
             }
@@ -81,6 +117,8 @@ mod tests {
     use super::*;
     use crate::session::SessionLifecycle;
 
+    const HOUR: u64 = 3_600_000;
+
     fn record(status: SessionStatus, last: Option<&str>, archived: Option<&str>) -> SessionRecord {
         SessionRecord {
             id: "s1".into(),
@@ -104,7 +142,7 @@ mod tests {
             Some("2026-10-05T00:00:00.000Z"),
             None,
         )];
-        assert!(due_actions(&records, now, 900000, 82800000).is_empty());
+        assert!(due_actions(&records, now, 900000, 82800000, HOUR).is_empty());
     }
 
     #[test]
@@ -116,7 +154,7 @@ mod tests {
             None,
         )];
         assert_eq!(
-            due_actions(&records, now, 900000, 82800000),
+            due_actions(&records, now, 900000, 82800000, HOUR),
             vec![LifecycleAction::Archive("s1".into())]
         );
     }
@@ -130,7 +168,7 @@ mod tests {
             Some("2026-10-05T00:00:00.000Z"),
         )];
         assert_eq!(
-            due_actions(&records, now, 900000, 82800000),
+            due_actions(&records, now, 900000, 82800000, HOUR),
             vec![LifecycleAction::Recycle("s1".into())]
         );
     }
@@ -141,7 +179,7 @@ mod tests {
         let mut record = record(SessionStatus::Idle, None, None);
         record.created_at = "2026-10-05T00:00:00.000Z".into();
         assert_eq!(
-            due_actions(&[record], now, 900000, 82800000),
+            due_actions(&[record], now, 900000, 82800000, HOUR),
             vec![LifecycleAction::Archive("s1".into())]
         );
     }
@@ -152,8 +190,27 @@ mod tests {
         let mut record = record(SessionStatus::Idle, Some("not-a-time"), None);
         record.created_at = "2026-10-05T00:00:00.000Z".into();
         assert_eq!(
-            due_actions(&[record], now, 900000, 82800000),
+            due_actions(&[record], now, 900000, 82800000, HOUR),
             vec![LifecycleAction::Archive("s1".into())]
+        );
+    }
+
+    #[test]
+    fn unbound_sessions_go_after_their_ttl() {
+        let now = parse_time("2026-12-19T00:10:00.000Z").unwrap();
+        let mut young = record(SessionStatus::Unbound, None, None);
+        young.id = "young".into();
+        young.created_at = "2026-12-19T00:05:00.000Z".into();
+        let mut old = record(SessionStatus::Unbound, None, None);
+        old.id = "old".into();
+        old.created_at = "2026-12-19T00:00:00.000Z".into();
+        let mut bound = record(SessionStatus::Idle, Some("2026-12-19T00:09:00.000Z"), None);
+        bound.created_at = "2026-12-19T00:00:00.000Z".into();
+        let records = vec![young, old, bound];
+        assert_eq!(due_unbound(&records, now, 600_000), vec!["old".to_string()]);
+        assert!(
+            due_actions(&records, now, 900000, 82800000, HOUR).is_empty(),
+            "archive and recycle never touch an unbound session"
         );
     }
 
@@ -172,6 +229,74 @@ mod tests {
                 Some("2020-01-01T00:00:00.000Z"),
             ),
         ];
-        assert!(due_actions(&records, now, 900000, 82800000).is_empty());
+        assert!(due_actions(&records, now, 900000, 82800000, HOUR).is_empty());
+    }
+
+    fn stopped(stopped_at: Option<&str>, recycle_after_ms: u64) -> SessionRecord {
+        let mut record = record(
+            SessionStatus::Stopped,
+            Some("2026-10-05T00:00:00.000Z"),
+            None,
+        );
+        record.stopped_at = stopped_at.map(str::to_string);
+        record.lifecycle.as_mut().unwrap().recycle_after_ms = recycle_after_ms;
+        record
+    }
+
+    #[test]
+    fn stopped_within_the_window_is_not_due() {
+        let now = parse_time("2026-10-05T01:30:00.000Z").unwrap();
+        let records = vec![stopped(Some("2026-10-05T01:00:00.000Z"), 1)];
+        assert!(due_actions(&records, now, 900000, 82800000, HOUR).is_empty());
+    }
+
+    #[test]
+    fn stopped_past_the_window_archives() {
+        let now = parse_time("2026-10-05T02:00:00.000Z").unwrap();
+        let records = vec![stopped(Some("2026-10-05T01:00:00.000Z"), 1)];
+        assert_eq!(
+            due_actions(&records, now, 900000, 82800000, HOUR),
+            vec![LifecycleAction::Archive("s1".into())]
+        );
+    }
+
+    #[test]
+    fn stopped_without_stopped_at_ages_from_the_last_turn() {
+        let now = parse_time("2026-10-05T01:00:00.000Z").unwrap();
+        let records = vec![stopped(None, 1)];
+        assert_eq!(
+            due_actions(&records, now, 900000, 82800000, HOUR),
+            vec![LifecycleAction::Archive("s1".into())]
+        );
+    }
+
+    /// The idle timeout does not apply to a stopped session, only the stopped
+    /// window does.
+    #[test]
+    fn the_idle_timeout_does_not_age_a_stopped_session() {
+        let now = parse_time("2026-10-05T01:20:00.000Z").unwrap();
+        let records = vec![stopped(Some("2026-10-05T01:00:00.000Z"), 1)];
+        assert!(due_actions(&records, now, 1, 82800000, HOUR).is_empty());
+    }
+
+    /// Once a stopped session is archived, the agent's own `recycleAfterMs`
+    /// decides when it is recycled, not the runtime default.
+    #[test]
+    fn a_stopped_then_archived_session_recycles_on_the_agent_timer() {
+        let week = 7 * 24 * HOUR;
+        let mut record = stopped(Some("2026-10-05T00:00:00.000Z"), week);
+        record.status = SessionStatus::Archived;
+        record.archived_at = Some("2026-10-05T01:00:00.000Z".into());
+        let records = vec![record];
+        let a_day_later = parse_time("2026-10-06T01:00:00.000Z").unwrap();
+        assert!(
+            due_actions(&records, a_day_later, 900000, 82800000, HOUR).is_empty(),
+            "the 23 h runtime default does not override the agent's 7 days"
+        );
+        let a_week_later = parse_time("2026-10-12T01:00:00.000Z").unwrap();
+        assert_eq!(
+            due_actions(&records, a_week_later, 900000, 82800000, HOUR),
+            vec![LifecycleAction::Recycle("s1".into())]
+        );
     }
 }

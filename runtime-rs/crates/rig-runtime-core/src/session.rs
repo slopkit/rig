@@ -13,6 +13,10 @@ use crate::session_fs::SessionFs;
 pub enum SessionStatus {
     #[default]
     Creating,
+    /// An ACP session that has no agent yet: no files, no processes. Picking
+    /// a model binds it, and the reaper deletes it after
+    /// `RIG_UNBOUND_SESSION_TTL_MS` otherwise.
+    Unbound,
     Running,
     Idle,
     Suspended,
@@ -26,6 +30,7 @@ impl SessionStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Creating => "creating",
+            Self::Unbound => "unbound",
             Self::Running => "running",
             Self::Idle => "idle",
             Self::Suspended => "suspended",
@@ -39,6 +44,7 @@ impl SessionStatus {
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "creating" => Self::Creating,
+            "unbound" => Self::Unbound,
             "running" => Self::Running,
             "idle" => Self::Idle,
             "suspended" => Self::Suspended,
@@ -118,6 +124,26 @@ pub struct SessionLifecycle {
     pub keep_paths: Vec<String>,
 }
 
+/// How an ACP client picks a session's agent: the `model` config option.
+///
+/// A session created over ACP without an agent offers the runner's agents as
+/// models, and each harness model as `<agent> · <model>`. The bound agent is
+/// [`SessionRecord::agent`]; this keeps what ACP needs besides it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AcpBinding {
+    /// Created without an agent, so the `model` option offers the whole
+    /// catalog. A session created with an agent offers only that agent.
+    pub selectable: bool,
+    /// The harness model picked with `<agent> · <model>`, forwarded to the
+    /// harness whenever its ACP service (re)starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inner_model: Option<String>,
+    /// The client's `cwd`. An unbound session has no filesystem to keep it in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guest_workdir: Option<String>,
+}
+
 /// A session as returned by the API and persisted. Unknown fields round-trip
 /// through `extra`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -143,6 +169,29 @@ pub struct SessionRecord {
     /// The store opens it into `env` on read; it is never serialized.
     #[serde(default, skip_serializing)]
     pub env_sealed: Option<String>,
+    /// The JWT token whose secret bag this session holds (see
+    /// [`crate::token_bags`]). Not a secret: the id names the token, it does
+    /// not open anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_jti: Option<String>,
+    /// That token's bag as last resolved. Like `env`, never serialized; the
+    /// store keeps it sealed to the runner key (`bagSealed`) so the session
+    /// resumes without its caller.
+    #[serde(skip_serializing)]
+    pub bag: BTreeMap<String, String>,
+    #[serde(default, skip_serializing)]
+    pub bag_sealed: Option<String>,
+    /// The opaque token that created this session (its id, as `GET
+    /// /v1/tokens` lists it): a connect link or a runner login. Such a token
+    /// reaches only the sessions it created ([`crate::tokens::Token::reaches_session`]).
+    /// Not a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_token: Option<String>,
+    /// Opaque tokens (their ids) this session was handed to: a connect
+    /// ticket minted on the session's page redeems into a token that reaches
+    /// this session as well as the ones it creates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed_to: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,6 +215,9 @@ pub struct SessionRecord {
     /// Last turn completion (or create) — the idle clock anchor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_active_at: Option<String>,
+    /// When a client stopped the session: the stopped → archived anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +231,9 @@ pub struct SessionRecord {
     /// export or a resume names exactly that image after its tag moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_digest: Option<String>,
+    /// The ACP model selection (see [`AcpBinding`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<AcpBinding>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -202,6 +257,35 @@ impl SessionRecord {
         }
     }
 
+    /// Caller-supplied secrets in precedence order: the token bag, then the
+    /// create-time `env` on top. Runner-level (layer) secrets sit below both;
+    /// context env and fixed values above, where each surface builds its env.
+    pub fn secret_env(&self) -> BTreeMap<String, String> {
+        let mut env = self.bag.clone();
+        env.extend(self.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        env
+    }
+
+    pub fn set_bag(&mut self, bag: Option<&SessionBag>) {
+        self.token_jti = bag.map(|bag| bag.jti.clone());
+        self.bag = bag.map(|bag| bag.values.clone()).unwrap_or_default();
+    }
+
+    /// Take the creator a spec names: the creating JWT's bag and the
+    /// creating opaque token's id.
+    pub fn own_as(&mut self, spec: &SessionSpec) {
+        self.set_bag(spec.bag.as_ref());
+        self.creator_token = spec.creator_token.clone();
+    }
+
+    /// The bag a re-created session (resume, replay) carries.
+    pub fn session_bag(&self) -> Option<SessionBag> {
+        self.token_jti.as_ref().map(|jti| SessionBag {
+            jti: jti.clone(),
+            values: self.bag.clone(),
+        })
+    }
+
     /// `name` if set, else the id — the CLI/UI address for this session.
     pub fn address(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.id)
@@ -220,8 +304,8 @@ impl SessionRecord {
     }
 }
 
-/// Apply the `GET /v1/sessions?include=` filter. `archived`/`recycled` are
-/// hidden by default; `all` returns everything; `archived` returns everything
+/// Apply the `GET /v1/sessions?include=` filter. `archived`/`recycled` (and
+/// `unbound`, an ACP session nobody picked an agent for) are hidden by default; `all` returns everything; `archived` returns everything
 /// but recycled; `recycled` returns only recycled. Unknown values behave like
 /// the default.
 pub fn filter_sessions_for_include(
@@ -234,7 +318,10 @@ pub fn filter_sessions_for_include(
             "all" => true,
             "archived" => s.status != SessionStatus::Recycled,
             "recycled" => s.status == SessionStatus::Recycled,
-            _ => !matches!(s.status, SessionStatus::Archived | SessionStatus::Recycled),
+            _ => !matches!(
+                s.status,
+                SessionStatus::Archived | SessionStatus::Recycled | SessionStatus::Unbound
+            ),
         })
         .collect()
 }
@@ -263,6 +350,26 @@ pub struct SessionSpec {
     /// Files laid over the materialized home before anything starts: how a
     /// session forked from an overlay gets its conversation back.
     pub home_seed: Option<HomeSeed>,
+    /// The creating JWT token's secret bag, resolved at create.
+    pub bag: Option<SessionBag>,
+    /// The creating opaque token's id ([`crate::tokens::Token::creator_token`]).
+    pub creator_token: Option<String>,
+}
+
+/// A JWT token's secret bag as a session holds it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SessionBag {
+    pub jti: String,
+    pub values: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for SessionBag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionBag")
+            .field("jti", &self.jti)
+            .field("names", &self.values.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 /// A home overlay to apply at create.
@@ -356,6 +463,33 @@ mod tests {
             vec![SessionStatus::Recycled]
         );
         assert_eq!(filter_sessions_for_include(all, "all").len(), 3);
+    }
+
+    #[test]
+    fn an_unbound_session_is_hidden_and_its_acp_state_round_trips() {
+        let record = SessionRecord {
+            id: "s1".into(),
+            status: SessionStatus::Unbound,
+            acp: Some(AcpBinding {
+                selectable: true,
+                inner_model: Some("deepseek-v4".into()),
+                guest_workdir: Some("/home/dev/project".into()),
+            }),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["status"], "unbound");
+        assert_eq!(json["acp"]["innerModel"], "deepseek-v4");
+        assert_eq!(json["acp"]["guestWorkdir"], "/home/dev/project");
+        let back: SessionRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(back.acp, record.acp);
+        assert_eq!(
+            SessionStatus::parse("unbound"),
+            Some(SessionStatus::Unbound)
+        );
+        assert!(!SessionStatus::Unbound.is_live() && !SessionStatus::Unbound.is_resumable());
+        assert!(filter_sessions_for_include(vec![record.clone()], "").is_empty());
+        assert_eq!(filter_sessions_for_include(vec![record], "all").len(), 1);
     }
 
     #[test]

@@ -98,15 +98,24 @@ fn tool_state(status: Option<&str>) -> ToolState {
     }
 }
 
+/// The tool's real name, then its title. ACP's `tool_call` has no name
+/// field: Flue and OpenCode send `name`, Claude Code's adapter sends
+/// `_meta.claudeCode.toolName`. The title is only a label (a file path for
+/// a read, the command for a shell call), so it comes last.
 fn tool_name(rec: &Value) -> String {
-    for key in ["title", "name", "toolName", "kind"] {
-        if let Some(value) = rec.get(key).and_then(Value::as_str) {
-            if !value.trim().is_empty() {
-                return value.to_string();
-            }
-        }
-    }
-    "tool".to_string()
+    let claude = rec.pointer("/_meta/claudeCode/toolName");
+    [
+        rec.get("name"),
+        rec.get("toolName"),
+        claude,
+        rec.get("title"),
+        rec.get("kind"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .find(|value| !value.trim().is_empty())
+    .map_or_else(|| "tool".to_string(), str::to_string)
 }
 
 pub fn session_part_from_acp(update: &Value) -> SessionPart {
@@ -165,6 +174,19 @@ pub fn session_part_from_acp(update: &Value) -> SessionPart {
                 tool: Some(tool),
             }
         }
+        // Context-window usage, one per model call: a short line instead of the
+        // raw update JSON.
+        "usage_update" => SessionPart {
+            kind: SessionPartKind::Other,
+            text: match (
+                rec.get("used").and_then(Value::as_u64),
+                rec.get("size").and_then(Value::as_u64),
+            ) {
+                (Some(used), Some(size)) => format!("[usage] {used} / {size} tokens"),
+                _ => "[usage]".to_string(),
+            },
+            tool: None,
+        },
         other => SessionPart {
             kind: SessionPartKind::Other,
             text: format!("[{other}] {}", text.unwrap_or_else(|| update.to_string())),
@@ -218,5 +240,44 @@ mod tests {
         assert_eq!(tool.name, "read_file");
         assert_eq!(tool.state, ToolState::InputAvailable);
         assert_eq!(part.text, "[read_file] input-available");
+    }
+
+    #[test]
+    fn prefers_the_tool_name_over_its_title() {
+        let name = |update: Value| session_part_from_acp(&update).tool.unwrap().name;
+        assert_eq!(
+            name(json!({"sessionUpdate": "tool_call", "title": "src/app.ts", "name": "read"})),
+            "read"
+        );
+        assert_eq!(
+            name(json!({"sessionUpdate": "tool_call", "title": "ls -la", "toolName": "bash"})),
+            "bash"
+        );
+        assert_eq!(
+            name(json!({
+                "sessionUpdate": "tool_call_update",
+                "title": "Read memory index",
+                "kind": "read",
+                "_meta": {"claudeCode": {"toolName": "mcp__memory__read"}}
+            })),
+            "mcp__memory__read"
+        );
+        assert_eq!(
+            name(json!({"sessionUpdate": "tool_call", "title": "", "name": " ", "kind": "edit"})),
+            "edit"
+        );
+        assert_eq!(name(json!({"sessionUpdate": "tool_call"})), "tool");
+    }
+
+    #[test]
+    fn maps_usage_updates_to_a_short_line() {
+        let part = session_part_from_acp(
+            &json!({"sessionUpdate": "usage_update", "used": 41700, "size": 200000}),
+        );
+        assert_eq!(part.kind, SessionPartKind::Other);
+        assert_eq!(part.text, "[usage] 41700 / 200000 tokens");
+
+        let part = session_part_from_acp(&json!({"sessionUpdate": "usage_update"}));
+        assert_eq!(part.text, "[usage]");
     }
 }
