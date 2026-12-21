@@ -5,6 +5,7 @@ kind: task
 spec: guardian-nixfmt-only-files
 source_mr_iid: 168
 split_from_mr_iid: 168
+mr_iid: 169
 ---
 # The 20 nixfmt-only Nix files are formatted and their protector waivers are gone
 
