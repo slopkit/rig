@@ -118,6 +118,32 @@ Then("the agent replies {string}", async (ctx, reply: string) => {
   await until(`the agent to reply "${reply}"`, 60_000, async () => (await pageText(ctx)).includes(reply));
 });
 
+When("they enter a wrong runtime token", async (ctx) => {
+  await ctx.browser.fill({ label: "API token" }, "wrong-runtime-token");
+  await ctx.browser.click({ role: "button", name: "Save" });
+  // The runtime saves the offered token and reloads with Settings open saying
+  // it is refused; wait for that page to replace the first one.
+  await until("the runtime to refuse the token", 10_000, async () => {
+    if ((await ctx.browser.eval<string>("document.readyState")) !== "complete") return false;
+    return (await ctx.browser.text(".token-status")).trim() === "Token is invalid.";
+  });
+});
+
+Then("the start form stays disabled", async (ctx) => {
+  const disabled = await ctx.browser.eval<{
+    agent: boolean;
+    prompt: boolean;
+    env: boolean;
+    start: boolean;
+  }>(`(() => ({
+    agent: !!document.querySelector("#start-agent-combo")?.hasAttribute("disabled"),
+    prompt: !!document.querySelector("#start-prompt")?.disabled,
+    env: !!document.querySelector("#start-env")?.disabled,
+    start: !!document.querySelector(".start-btn")?.disabled,
+  }))()`);
+  assert.deepEqual(disabled, { agent: true, prompt: true, env: true, start: true });
+});
+
 // Leave nothing running on the runtime: stop the Session the way the Stop
 // button does, minus its confirm dialog.
 After(async (ctx) => {

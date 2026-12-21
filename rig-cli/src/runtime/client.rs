@@ -622,6 +622,54 @@ impl RuntimeClient {
         }
     }
 
+    /// One `/v1/tokens…` call: the JSON it answered (`None` for a 204), or the
+    /// runtime's `error` text.
+    pub async fn tokens_call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>, RigError> {
+        let mut request = self.authed(method, path);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(connect_error)?;
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let message = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_string))
+                .unwrap_or_else(|| text.trim().to_string());
+            return Err(RigError::new(format!("{status}: {message}")));
+        }
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| RigError::new(format!("invalid token response: {e}")))
+    }
+
+    /// `GET /v1/tokens` with this client's token: the listing when the runtime
+    /// accepts the token (a JWT sees itself first, then what it minted),
+    /// `None` when it answers 401 (revoked, expired, another runner's, or
+    /// not a token at all).
+    pub async fn own_tokens(&self) -> Result<Option<Vec<serde_json::Value>>, RigError> {
+        let response = self
+            .authed(reqwest::Method::GET, "/v1/tokens")
+            .send()
+            .await
+            .map_err(connect_error)?;
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(None);
+        }
+        let body: serde_json::Value =
+            Self::decoded(response, "token listing failed", "invalid token listing").await?;
+        Ok(Some(body["tokens"].as_array().cloned().unwrap_or_default()))
+    }
+
     /// `DELETE /v1/tokens/{id}`.
     pub async fn revoke_token(&self, id: &str) -> Result<bool, RigError> {
         let response = self

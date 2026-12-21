@@ -6,7 +6,7 @@ cd "$ROOT"
 
 ENV_FILE="${KIT_SAMPLE_ENV:-$ROOT/.env.deepwriter}"
 AGENT_OUT="${AGENT_DIR:-$ROOT/.agent}"
-OPENCODE_BIN="${OPENCODE_BIN:-$ROOT/.kit/tools/node_modules/.bin/opencode}"
+OPENCODE_BIN="${OPENCODE_BIN:-$AGENT_OUT/packages/bin/opencode}"
 
 echo "==> build deepwriter (OpenCode harness)"
 "${RIG_BIN:-rig}" build deepwriter --harness opencode
@@ -77,9 +77,8 @@ echo "==> SSH setup from secret"
 eval "$(bash "$AGENT_OUT/bin/kit-ssh-setup" | tail -n 2)"
 
 if [[ ! -x "$OPENCODE_BIN" ]]; then
-  echo "==> installing opencode-ai into .kit/tools"
-  mkdir -p "$ROOT/.kit/tools"
-  (cd "$ROOT/.kit/tools" && npm init -y >/dev/null 2>&1 && npm install opencode-ai@1.18.25)
+  echo "error: no opencode at $OPENCODE_BIN (the deepwriter build ships it under packages/bin)." >&2
+  exit 1
 fi
 
 echo "==> git: $(command -v git) ($(git --version))"
@@ -89,4 +88,4 @@ echo "==> opencode: $OPENCODE_BIN ($("$OPENCODE_BIN" --version 2>/dev/null || ec
 PROMPT="${*:-Unslop this sentence in one short rewrite: Utilizing cutting-edge synergies, we endeavor to leverage holistic paradigms going forward.}"
 cd "$AGENT_OUT"
 echo "==> OpenCode run (DeepSeek)"
-exec "$OPENCODE_BIN" run --model deepseek/deepseek-chat "$PROMPT"
+exec "$OPENCODE_BIN" run --model deepseek/deepseek-v4-flash "$PROMPT"

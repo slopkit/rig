@@ -96,9 +96,10 @@ fn prepare(paths: &Paths, port: Option<u16>, token: Option<String>) -> Result<Pr
                 .and_then(|p| p.parse().ok())
         })
         .unwrap_or(7443);
-    let token = token
-        .or_else(|| crate::core::env::env_first(&["RIG_RUNTIME_TOKEN", "KIT_RUNTIME_TOKEN"]))
-        .unwrap_or_else(|| "dev".to_string());
+    let token = admin_secret(
+        token,
+        crate::core::env::env_first(&["RIG_RUNTIME_TOKEN", "KIT_RUNTIME_TOKEN"]),
+    )?;
     // A composed dev stack (pot, devenv) may run the runtime in plain HTTP and
     // point the CLI at it with RIG_RUNTIME_URL. Keep the auto-start path
     // consistent with that: plain means no certs and an http URL.
@@ -158,6 +159,24 @@ fn prepare(paths: &Paths, port: Option<u16>, token: Option<String>) -> Result<Pr
         connect_path,
         env,
     })
+}
+
+/// The administrative secret a runtime this CLI starts runs with: the
+/// caller's, else `RIG_RUNTIME_TOKEN`, else `dev`. A JWT there is a client's
+/// scoped token (T3's on a rig box), never a runtime's secret: starting a
+/// runtime with it would hand it administrative rights and overwrite
+/// `runtime.json`. That happens only when the runtime it belongs to is down.
+fn admin_secret(given: Option<String>, env: Option<String>) -> Result<String, RigError> {
+    match given.or(env) {
+        Some(token) if token.starts_with("rigjwt1.") => Err(RigError::with_hint(
+            "the runtime is not answering, and RIG_RUNTIME_TOKEN holds a scoped token \
+             (rigjwt1.…), which cannot start one",
+            "start the runtime it belongs to (on a rig box: `systemctl status rig-box-runtime` \
+             or `systemctl --user status rig-runtime`)",
+        )),
+        Some(token) => Ok(token),
+        None => Ok("dev".to_string()),
+    }
 }
 
 fn probe(endpoint: &RuntimeEndpoint) -> Option<Health> {
@@ -285,6 +304,16 @@ pub fn background_with(
         });
     }
 
+    // A rig box (`rig box setup`, the NixOS module) runs the runtime as a
+    // service on plain loopback HTTP and records it in the connect file. A
+    // shell there may not export RIG_RUNTIME_URL; that runtime is still the
+    // one to use, and preparing a TLS one would overwrite its record.
+    if !overridden && port.is_none() && token.is_none() {
+        if let Some(found) = recorded_plain_runtime(paths) {
+            return Ok(found);
+        }
+    }
+
     let prepared = prepare(paths, port, token)?;
     let first = probe(&prepared.endpoint);
     if runtime_version_matches(&first, RUNTIME_VERSION) {
@@ -352,6 +381,25 @@ pub fn background_with(
         started: true,
         url: prepared.connect.url,
         connect_path: prepared.connect_path,
+    })
+}
+
+/// The runtime the connect file names, when it is a plain `http://` loopback
+/// URL answering with this CLI's runtime version.
+fn recorded_plain_runtime(paths: &Paths) -> Option<EnsureResult> {
+    let recorded = connect::read(paths)?;
+    if !recorded.url.starts_with("http://") || !endpoint::is_local_url(&recorded.url) {
+        return None;
+    }
+    let endpoint = RuntimeEndpoint {
+        base_url: recorded.url.clone(),
+        token: recorded.token.clone(),
+        insecure_tls: false,
+    };
+    runtime_version_matches(&probe(&endpoint), RUNTIME_VERSION).then(|| EnsureResult {
+        started: false,
+        url: recorded.url,
+        connect_path: paths.runtime_connect_path(),
     })
 }
 
@@ -517,6 +565,18 @@ mod tests {
             }),
             want
         ));
+    }
+
+    #[test]
+    fn a_scoped_token_never_starts_a_runtime() {
+        assert_eq!(admin_secret(None, None).unwrap(), "dev");
+        assert_eq!(admin_secret(None, Some("hex".into())).unwrap(), "hex");
+        assert_eq!(
+            admin_secret(Some("given".into()), Some("env".into())).unwrap(),
+            "given"
+        );
+        let err = admin_secret(None, Some("rigjwt1.abcd.sealed".into())).unwrap_err();
+        assert!(err.message.contains("scoped token"), "{}", err.message);
     }
 
     #[test]

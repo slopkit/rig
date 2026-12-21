@@ -114,10 +114,21 @@ pub enum Command {
         #[command(subcommand)]
         cmd: SecretsCmd,
     },
+    /// Runtime tokens (JWT): mint, list, show, revoke, and their secret bags.
+    Token {
+        #[command(subcommand)]
+        cmd: TokenCmd,
+    },
     /// Show or change configuration.
     Config {
         #[command(subcommand)]
         cmd: ConfigCmd,
+    },
+    /// Make this Linux host a rig box: runtime and T3 Code side by side.
+    #[command(name = "box")]
+    RigBox {
+        #[command(subcommand)]
+        cmd: BoxCmd,
     },
 
     /// Show metadata for a layer or agent ref/path.
@@ -137,8 +148,9 @@ pub enum Command {
     },
     /// Serve an ACP agent over stdio for an editor (T3 Code, Zed, ...).
     Acp {
-        /// Agent image the session runs. Required unless the editor supplies
-        /// `_meta.rig.agent` itself.
+        /// Agent image every session runs. Without it, the editor's model
+        /// picker offers the runner's agents (`[acp] agents` in the runner's
+        /// config, else every agent built or pulled there).
         #[arg(long)]
         agent: Option<String>,
         /// Serve one existing session instead of creating them.
@@ -241,9 +253,10 @@ pub enum Command {
         #[arg(long)]
         runtime: Option<String>,
     },
-    /// Attach to a session shell.
+    /// Attach to a session shell. `.` or a path (`/…`, `./…`, `../…`) opens
+    /// the session working in that directory, resuming it when needed.
     Shell {
-        #[arg(value_name = "SESSION")]
+        #[arg(value_name = "SESSION|PATH")]
         target: String,
         #[arg(long)]
         script: Option<String>,
@@ -563,6 +576,55 @@ pub enum RuntimeCmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum BoxCmd {
+    /// Set up this host (not NixOS: use `services.rig-box` there). Each step
+    /// is checked first, skipped when done, and asked for before it changes
+    /// anything.
+    Setup {
+        /// Answer yes to every question (scripts, CI). Root-only steps are
+        /// still printed, never run.
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Agents T3's model picker offers, written to `[acp] agents` in the
+        /// rig config. Comma-separated or repeated.
+        #[arg(long, value_name = "AGENT,...")]
+        agents: Vec<String>,
+        /// Hostname for the direct URL route: prints a Caddy site for it.
+        #[arg(long, value_name = "HOST")]
+        hostname: Option<String>,
+        /// Ask this T3 account to add the host through T3 Connect
+        /// (`t3 connect --for`).
+        #[arg(long = "connect-for", value_name = "EMAIL")]
+        connect_for: Option<String>,
+        /// T3 Code version to install when `t3` is missing, or `latest`.
+        #[arg(long = "t3-version", value_name = "VERSION", default_value = crate::cli::commands::rigbox::T3_PINNED_VERSION)]
+        t3_version: String,
+    },
+    /// Show each setup step's state.
+    Status,
+    /// Make sure T3's runtime token (`~/.config/rig/box-runtime-token`) is a
+    /// scoped JWT the runtime accepts; mint one with the administrative token
+    /// when it is not. The new token takes over the old one's sessions.
+    Token {
+        /// The box runtime (default `http://127.0.0.1:$RIG_RUNTIME_PORT`, 7443).
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// The administrative token's file (default `~/.config/rig/box-admin-token`).
+        #[arg(long = "admin-token-file", value_name = "PATH")]
+        admin_token_file: Option<std::path::PathBuf>,
+        /// T3's token file (default `~/.config/rig/box-runtime-token`).
+        #[arg(long = "token-file", value_name = "PATH")]
+        token_file: Option<std::path::PathBuf>,
+        /// The token's label (default `t3 on <hostname>`).
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
+        /// Seconds to wait for the runtime to answer.
+        #[arg(long, value_name = "SECS", default_value_t = 60)]
+        wait: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum RepoCmd {
     /// Delete a published artifact from a registry.
     Remove {
@@ -587,6 +649,106 @@ pub enum CardCmd {
 pub enum SecretsCmd {
     /// Run the secretspec check for an agent.
     Check { agent: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokenCmd {
+    /// Mint a token. With the runner's administrative token it is a root;
+    /// with a token holding tokens:mint it is a child no wider than that one,
+    /// starting with a copy of its secret bag.
+    Mint {
+        /// Who or what holds it (`agency acme reviewer`).
+        #[arg(long)]
+        label: Option<String>,
+        /// A scope to grant (repeat). Default: the minter's, less
+        /// tokens:mint and secrets:write.
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// An agent the token may create sessions of (repeat). Default: the
+        /// minter's list, or every agent.
+        #[arg(long = "agent", value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Lifetime: `90s`, `15m`, `12h`, `30d`. Default: the minter's expiry,
+        /// or none.
+        #[arg(long, value_name = "DURATION", value_parser = parse_ttl)]
+        ttl: Option<i64>,
+        /// Bind the token to one session.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Start with an empty bag instead of a copy of the minter's.
+        #[arg(long)]
+        empty_bag: bool,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// List the tokens you can see, with secret names (never values).
+    List {
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Show one token: scopes, agents, expiry, parent, secret names.
+    Show {
+        id: String,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Revoke a token and every token it minted. The sessions they created
+    /// are stopped and archived.
+    Revoke {
+        id: String,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Write or remove values in a token's secret bag.
+    Secrets {
+        #[command(subcommand)]
+        cmd: TokenSecretsCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokenSecretsCmd {
+    /// Set NAME in token ID's bag. The value comes from stdin, or from
+    /// --from-file, never from the command line.
+    Set {
+        id: String,
+        name: String,
+        /// Read the value from this file (a Codex auth.json, say).
+        #[arg(long, value_name = "PATH")]
+        from_file: Option<PathBuf>,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Remove NAME from token ID's bag.
+    Unset {
+        id: String,
+        name: String,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+}
+
+/// `90s`, `15m`, `12h`, `30d` (or bare seconds) in milliseconds.
+pub fn parse_ttl(text: &str) -> Result<i64, String> {
+    let text = text.trim();
+    let (number, unit) = match text.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((at, _)) => text.split_at(at),
+        None => (text, "s"),
+    };
+    let number: i64 = number
+        .parse()
+        .map_err(|_| format!("{text:?} is not a duration like 30d, 12h, 15m or 90s"))?;
+    let unit_ms = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return Err(format!("{text:?}: the unit is one of s, m, h, d")),
+    };
+    match number.checked_mul(unit_ms) {
+        Some(ms) if ms > 0 => Ok(ms),
+        _ => Err(format!("{text:?} is not a positive duration")),
+    }
 }
 
 #[derive(Debug, Subcommand)]

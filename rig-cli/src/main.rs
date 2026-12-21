@@ -3,10 +3,13 @@ mod cli;
 mod core;
 mod registry;
 mod render;
+mod rigbox;
 mod runtime;
 mod sync;
 
 fn main() {
+    // reqwest is built with `rustls-no-provider`: install ring before any client.
+    rig_core::core::tls::ensure_crypto_provider();
     // `args[0]` is the binary path; the analytics command path starts at `args[1]`.
     let args: Vec<String> = std::env::args().skip(1).collect();
     // TS `process.env.RIG_VERSION ?? "dev"`: unset reports `dev`, while a set but

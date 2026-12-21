@@ -21,6 +21,11 @@ RUN mkdir -p /usr/local/bin \
  && chmod 0755 /tmp/rig-runtime \
  && mv /tmp/rig-runtime /usr/local/bin/rig-runtime
 
+# rig-runtime verifies TLS against the system CA bundle (rustls-platform-verifier)
+# and cannot build its HTTP clients without one. Name the cacert installed above
+# instead of relying on the base image's SSL_CERT_FILE.
+ENV SSL_CERT_FILE=/root/.nix-profile/etc/ssl/certs/ca-bundle.crt
+
 ENV RIG_RUNTIME_PLAIN=1 \
     RIG_RUNTIME_PORT=80 \
     RIG_DATA_DIR=/data \

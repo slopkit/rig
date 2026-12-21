@@ -9,6 +9,7 @@ fn shell_scripts_are_syntactically_valid() {
         "../scripts/build-rig-darwin.sh",
         "../scripts/lib/rust-toolchain.sh",
         "../scripts/rig-cli-metrics.sh",
+        "../scripts/test-box-setup.sh",
     ] {
         let status = Command::new("bash")
             .args(["-n", script])

@@ -27,15 +27,16 @@ use crate::runtime::client::RuntimeClient;
 use crate::runtime::endpoint::RuntimeEndpoint;
 use crate::runtime::session::SessionFs;
 
-/// The proxy runs one agent, so it names itself in `agentInfo`.
+/// The proxy names itself in `agentInfo`, with the agent when `--agent` pins one.
 const AGENT_NAME: &str = "rig";
 
 /// Prefix for request ids this proxy invents for runtime-to-client requests.
 const RELAY_ID_PREFIX: &str = "rig-relay-";
 
 pub struct RelayOptions<'a> {
-    /// Agent image the runtime session runs. `None` lets the runtime answer from
-    /// `_meta.rig` supplied by the editor.
+    /// Agent image the runtime session runs. `None` leaves it to the editor: the
+    /// runtime offers its agents as the session's `model` option, or reads
+    /// `_meta.rig.agent` when the editor sends one.
     pub agent: Option<&'a str>,
     /// Pin the proxy to one existing session (`--session`).
     pub session: Option<&'a str>,
@@ -131,7 +132,12 @@ impl Relay {
                 "agentCapabilities": capabilities,
                 "agentInfo": {
                     "name": agent_name,
-                    "title": format!("rig ({})", self.options.agent.clone().unwrap_or_else(|| "agent".into())),
+                    // Without `--agent` the session's `model` option names the
+                    // agent, so the provider is just rig.
+                    "title": match &self.options.agent {
+                        Some(agent) => format!("rig ({agent})"),
+                        None => AGENT_NAME.to_string(),
+                    },
                     "version": self.options.version,
                 },
             },
@@ -634,14 +640,10 @@ async fn pinned_session(
     pinned: &str,
 ) -> Result<(String, Option<SessionFs>), RigError> {
     match client.find(pinned).await {
-        Ok(Some(record)) => {
-            if record.status == "recycled" {
-                return Err(RigError::new(format!(
-                    "session {pinned} was recycled and cannot be resumed"
-                )));
-            }
-            Ok((record.id, record.fs))
-        }
+        // A recycled session starts over on the runtime's `session/load`, in a
+        // fresh home whose paths arrive as `_rig/session_fs`.
+        Ok(Some(record)) if record.status == "recycled" => Ok((record.id, None)),
+        Ok(Some(record)) => Ok((record.id, record.fs)),
         Ok(None) => Err(RigError::new(format!(
             "no session named '{pinned}' on the runtime; \
              check the name with `rig session list`"
@@ -879,6 +881,39 @@ mod tests {
             json!("deepwriter")
         );
         assert_eq!(outbound["params"]["cwd"], json!("/home/dev/project"));
+    }
+
+    #[test]
+    fn without_an_agent_the_runtime_offers_the_catalog() {
+        // `rig acp` with no `--agent`: the runtime answers `session/new` with
+        // its agents as the `model` option, and the editor's pick reaches it
+        // untouched.
+        let mut relay = Relay::new(RelayOptions {
+            agent: None,
+            session: None,
+            workdir: None,
+            sync: None,
+            version: "1.2.3",
+        });
+        let new = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/new",
+            "params": { "cwd": "/home/dev/project", "mcpServers": [] },
+        });
+        let outbound = relay.outbound(&new).expect("forwarded");
+        assert_eq!(outbound, new, "no agent is invented");
+        let pick = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/set_config_option",
+            "params": { "sessionId": "s1", "configId": "model", "value": "echo · small" },
+        });
+        assert_eq!(relay.outbound(&pick).expect("forwarded"), pick);
+        let initialize =
+            relay.initialize_response(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize"}));
+        assert_eq!(initialize["result"]["agentInfo"]["name"], json!("rig"));
+        assert_eq!(initialize["result"]["agentInfo"]["title"], json!("rig"));
     }
 
     #[test]
@@ -1197,10 +1232,11 @@ mod tests {
                 .expect_err("an unknown name is an error");
             assert!(err.message.contains("missing"), "{}", err.message);
 
-            let err = pinned_session(&client, "recycled")
+            let (id, fs) = pinned_session(&client, "recycled")
                 .await
-                .expect_err("a recycled session cannot be reopened");
-            assert!(err.message.contains("recycled"), "{}", err.message);
+                .expect("a recycled session starts over on load");
+            assert_eq!(id, "s2");
+            assert!(fs.is_none(), "the old paths are gone");
 
             server.abort();
         });

@@ -38,9 +38,9 @@
           # that compose it. The flag has to survive the catalog export, hence
           # this check.
           bundled-layer-publish-opt-out = pkgs.runCommand "rig-bundled-layer-publish-opt-out" { } ''
-            test "${toString catalog.layers.chromium.publish}" = 0
-            test "${toString catalog.layers.base.publish}" = 1
-            test "${toString catalog.agents.deepwriter.publish}" = 1
+            test "${builtins.toJSON catalog.layers.chromium.publish}" = false
+            test "${builtins.toJSON catalog.layers.base.publish}" = true
+            test "${builtins.toJSON catalog.agents.deepwriter.publish}" = true
             touch "$out"
           '';
           bundled-layer-root = pkgs.runCommand "rig-bundled-layer-root" {
@@ -53,7 +53,74 @@
             test "${builtins.concatStringsSep "," catalog.agents.devops.compose}" = "base,secret-guard,git,gitlab,github"
             test "${builtins.concatStringsSep "," catalog.agents.deepwriter.compose}" = "base,secret-guard,shell,git,git-ssh,unslop,opencode,deepseek"
             test "${catalog.agents.deepwriter.services.opencode.work.kind}" = acp
+            test "${builtins.concatStringsSep "," catalog.agents.codex.compose}" = "base,secret-guard,shell,git,codex,node,python,rust,go,forge,unix-tools,build-tools"
+            test "${catalog.agents.codex.services.codex.work.kind}" = acp
             touch "$out"
+          '';
+          # The codex service: credentials written from env, kept when codex
+          # refreshed them, and an ACP handshake plus `session/new` against
+          # the agent's codex-acp with a fake API key. No network in the
+          # sandbox; neither call needs it (`session/new` waits out network
+          # timeouts, about 10 s, and lists the models built into codex).
+          bundled-codex-layer = pkgs.runCommand "rig-bundled-codex-layer"
+            {
+              agent = workspace.packages.${system}.agents-codex;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              acp="$agent/harness/codex/acp.sh"
+              jq -e '.services.codex.work.kind == "acp" and .services.codex.privileged' "$agent/services.json" >/dev/null
+              jq -e '.lifecycle.keepPaths | index("~/.codex")' "$agent/runtime.json" >/dev/null
+              jq -e '.tty.command == ["bash", "./harness/codex/tty.sh"]' "$agent/runtime.json" >/dev/null
+              test -x "$agent/packages/bin/codex"
+              test -x "$agent/packages/bin/codex-acp"
+
+              # Seeding, with a stub in place of codex-acp.
+              mkdir stub
+              printf '#!%s\nexit 0\n' "$(command -v bash)" > stub/codex-acp
+              chmod +x stub/codex-acp
+              seed() { PATH="$PWD/stub:$PATH" bash "$acp" </dev/null; }
+              export HOME="$PWD/seed"
+              auth="$HOME/.codex/auth.json"
+              CODEX_AUTH='{"tokens":{"refresh_token":"a"}}' OPENAI_API_KEY=sk-ignored seed
+              test "$(cat "$auth")" = '{"tokens":{"refresh_token":"a"}}'
+              test "$(stat -c %a "$auth")" = 600
+              # codex refreshed the tokens in place: the same env keeps them.
+              printf '{"tokens":{"refresh_token":"b"}}' > "$auth"
+              CODEX_AUTH='{"tokens":{"refresh_token":"a"}}' seed
+              test "$(cat "$auth")" = '{"tokens":{"refresh_token":"b"}}'
+              # A new secret replaces them.
+              CODEX_AUTH='{"tokens":{"refresh_token":"c"}}' seed
+              test "$(cat "$auth")" = '{"tokens":{"refresh_token":"c"}}'
+              test -w "$auth"
+
+              # Handshake against the agent's adapter and the codex it runs.
+              export HOME="$PWD/home"
+              mkdir -p "$HOME/workdir"
+              err="$PWD/acp.err"
+              coproc ACP { cd "$HOME/workdir" && PATH="$agent/packages/bin:$PATH" OPENAI_API_KEY=sk-fake NO_BROWSER=1 exec bash "$acp" 2>"$err"; }
+              # Send a request and print its response, skipping notifications.
+              call() {
+                printf '%s\n' "$2" >&"''${ACP[1]}"
+                while IFS= read -r -t 90 line <&"''${ACP[0]}"; do
+                  if jq -e --argjson id "$1" '.id == $id' <<<"$line" >/dev/null 2>&1; then
+                    printf '%s\n' "$line"
+                    return 0
+                  fi
+                done
+                cat "$err" >&2
+                exit 1
+              }
+              call 1 '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"check","version":"0"}}}' > init.json
+              call 2 '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"'"$HOME/workdir"'","mcpServers":[]}}' > new.json
+              kill "$ACP_PID" || true
+              jq -e '.result.protocolVersion == 1' init.json >/dev/null
+              jq -e '.result.agentCapabilities.loadSession == true' init.json >/dev/null
+              jq -e '.result.agentInfo.name == "@agentclientprotocol/codex-acp"' init.json >/dev/null
+              jq -e '.result.sessionId | length > 0' new.json >/dev/null || { cat new.json "$err" >&2; exit 1; }
+              jq -e '.result.models.availableModels | length > 0' new.json >/dev/null
+              test "$(cat "$HOME/.codex/auth.json")" = '{"OPENAI_API_KEY":"sk-fake"}'
+              touch "$out"
           '';
           bundled-agent-lifecycle = pkgs.runCommand "rig-bundled-agent-lifecycle"
             {
@@ -72,7 +139,103 @@
               jq -e '.lifecycle.keepPaths | index("~/.local/share/opencode")' "$deepwriter/runtime.json" >/dev/null
               touch "$out"
             '';
-          bundled-worktrunk-layer = pkgs.runCommand "rig-bundled-worktrunk-layer" { } ''
+          # The opencode layer as the runtime starts it, offline: slack-agent's
+          # `harness/opencode/acp.sh` on the agent's package PATH, ACP
+          # `initialize`, `session/new` and one `session/prompt` against a fake
+          # OpenAI-compatible model on loopback. The model calls the layer
+          # tool, so the turn also proves OpenCode loads the generated 2.x
+          # plugins. Then the terminal surface forks that conversation.
+          bundled-opencode-layer = pkgs.runCommand "rig-bundled-opencode-layer"
+            {
+              agent = workspace.packages.${system}.agents-slack-agent;
+              nativeBuildInputs = [ pkgs.jq pkgs.python3 ];
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.slack-agent.compose}" = "base,secret-guard,opencode,deepseek,slack-triggers,slack-mention-reactions,slack-chat"
+              jq -e '.services.opencode == { command: ["bash", "./harness/opencode/acp.sh"], env: {}, privileged: true, work: { kind: "acp" } }' "$agent/services.json" >/dev/null
+              jq -e '.tty == { command: ["bash", "./harness/opencode/tty.sh"], env: {}, service: "opencode" }' "$agent/runtime.json" >/dev/null
+              jq -e '.lifecycle.keepPaths | index("~/.local/share/opencode")' "$agent/runtime.json" >/dev/null
+              test -x "$agent/packages/bin/opencode"
+
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME"
+              cp -a "$agent/." "$HOME/"
+              chmod -R u+w "$HOME"
+              export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" \
+                XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+              export PATH="$agent/packages/bin:$PATH" DEEPSEEK_API_KEY=sk-fake
+              port=18555
+              jq --arg url "http://127.0.0.1:$port/v1" '.providers.deepseek.settings.baseURL = $url' \
+                "$HOME/opencode.json" > opencode.json
+              cp opencode.json "$HOME/opencode.json"
+              cd "$HOME"
+              test "$(opencode --version)" = 'opencode v${pkgs.opencode.version}'
+
+              python3 ${./tests/opencode/acp-turn.py} "$port" slack-send-message "$TMPDIR"
+              grep -q 'SLACK_BOT_TOKEN is not set' "$TMPDIR/tool-result.txt"
+
+              # `rig attach`: the TUI opens a fork of the recorded conversation
+              # on its own private server. A stub stands in for the TUI.
+              mkdir "$TMPDIR/stub"
+              printf '#!%s\nif [ "$1" = api ]; then exec %s "$@"; fi\nprintf "%%s\\n" "$@" > %s\n' \
+                "$(command -v bash)" "$agent/packages/bin/opencode" "$TMPDIR/tty.args" > "$TMPDIR/stub/opencode"
+              chmod +x "$TMPDIR/stub/opencode"
+              PATH="$TMPDIR/stub:$PATH" bash "$HOME/harness/opencode/tty.sh"
+              original="$(jq -r .sessionId "$HOME/acp-session.json")"
+              test "$(sed -n 1p "$TMPDIR/tty.args")" = --standalone
+              test "$(sed -n 2p "$TMPDIR/tty.args")" = --session
+              fork="$(sed -n 3p "$TMPDIR/tty.args")"
+              case "$fork" in ses_*) ;; *) cat "$TMPDIR/tty.args" >&2; exit 1 ;; esac
+              test "$fork" != "$original"
+
+              # Nothing started OpenCode's background service.
+              test ! -e "$HOME/.local/state/opencode/service.json"
+              touch "$out"
+            '';
+          # The claude-code layer as the runtime starts it: the materialized
+          # agent's `harness/claude/acp.sh` on the agent's package PATH, then the
+          # ACP `initialize` the runtime sends first. A fake token and no
+          # network: `initialize` must not need either. `session/new` is left
+          # to a real runner; offline it waits about 20 s on network timeouts.
+          bundled-claude-code-layer = pkgs.runCommand "rig-bundled-claude-code-layer"
+            {
+              agent = workspace.packages.${system}.agents-claude-code;
+              nativeBuildInputs = [ pkgs.jq ];
+            }
+            ''
+              test "${builtins.concatStringsSep "," catalog.agents.claude-code.compose}" = "base,secret-guard,shell,git,claude-code,node,python,rust,go,forge,unix-tools,build-tools"
+              jq -e '.services.claude == { command: ["bash", "./harness/claude/acp.sh"], env: {}, privileged: true, work: { kind: "acp" } }' "$agent/services.json" >/dev/null
+              jq -e '.tty == { command: ["bash", "./harness/claude/tty.sh"], env: {}, service: "claude" }' "$agent/runtime.json" >/dev/null
+              grep -q '^CLAUDE_CODE_OAUTH_TOKEN = .*required = false' "$agent/secrets/claude-code.secretspec.toml"
+              grep -q '^ANTHROPIC_API_KEY = .*required = false' "$agent/secrets/claude-code.secretspec.toml"
+              test -x "$agent/packages/bin/claude"
+              test -x "$agent/packages/bin/claude-agent-acp"
+
+              export HOME="$TMPDIR/home" PATH="$agent/packages/bin:$PATH"
+              mkdir -p "$HOME"
+              cd "$HOME"
+
+              # Neither credential: the service refuses to start and says why.
+              if env -u CLAUDE_CODE_OAUTH_TOKEN -u ANTHROPIC_API_KEY \
+                bash "$agent/harness/claude/acp.sh" </dev/null 2>err; then
+                echo "acp.sh started without credentials" >&2; exit 1
+              fi
+              grep -q CLAUDE_CODE_OAUTH_TOKEN err
+
+              init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"rig-runtime","version":"0"}}}'
+              {
+                printf '%s\n' "$init"
+                for _ in $(seq 120); do
+                  grep -q '"id":1' out 2>/dev/null && break
+                  sleep 0.5
+                done
+              } | CLAUDE_CODE_OAUTH_TOKEN=fake-token timeout 90 bash "$agent/harness/claude/acp.sh" >out 2>err || true
+              if ! grep '"id":1' out | jq -e '.result.protocolVersion == 1 and .result.agentCapabilities.loadSession == true' >/dev/null; then
+                cat out err >&2; exit 1
+              fi
+              touch "$out"
+            '';
+          bundled-worktrunk-layer =pkgs.runCommand "rig-bundled-worktrunk-layer" { } ''
             test "${workspace.rig.layers.worktrunk.name}" = worktrunk
             test "${builtins.concatStringsSep "," workspace.rig.layers.worktrunk.compose}" = git
             test "${toString (builtins.length workspace.rig.layers.worktrunk.packages)}" -gt 0
@@ -83,6 +246,29 @@
             test "${(builtins.head workspace.rig.layers.worktrunk.skills).skill}" = worktrunk
             touch "$out"
           '';
+          # The memory-services layer's scripts (the service env and the ask
+          # service), the memory layer's composition, and the memory-ask
+          # agent: no tool may be allowed, since the agent only answers from
+          # the memory dump in its prompt.
+          bundled-memory-layer = pkgs.runCommand "rig-bundled-memory-layer"
+            {
+              src = ./layers/memory-services;
+              agent = workspace.packages.${system}.agents-memory-ask;
+              nativeBuildInputs = [ pkgs.nodejs pkgs.bash pkgs.jq ];
+            }
+            ''
+              export HOME="$TMPDIR"
+              node --test "$src/ask.test.mjs" "$src/service.test.mjs"
+              # OpenCode 2.x: ordered rules, last match wins. Deny everything,
+              # and allow nothing back.
+              jq -e '.permissions[0] == {"action":"*","resource":"*","effect":"deny"}' "$agent/opencode.json" >/dev/null
+              jq -e '[.permissions[] | select(.effect != "deny")] | length == 0' "$agent/opencode.json" >/dev/null
+              test "${builtins.concatStringsSep "," catalog.agents.memory-ask.compose}" = "base,opencode,deepseek"
+              # The services need no harness; `memory` wires them into Flue.
+              test "${builtins.concatStringsSep "," workspace.rig.layers.memory-services.compose}" = git
+              test "${builtins.concatStringsSep "," workspace.rig.layers.memory.compose}" = "memory-services,flue"
+              touch "$out"
+            '';
           # Evaluation only: building the layer's browser takes about an hour.
           bundled-hunt-layer = pkgs.runCommand "rig-bundled-hunt-layer" { } ''
             test "${workspace.rig.layers.hunt.name}" = hunt
@@ -107,12 +293,62 @@
             touch "$out"
           '';
         };
+      lib = nixpkgs.lib;
+      linuxSystems = [ "x86_64-linux" "aarch64-linux" ];
+      # rig, rig-runtime and T3 Code for a box (nix/rig-box). Only the Rust
+      # trees and VERSION go into the rig build, so a docs or layer edit does
+      # not rebuild it.
+      boxPackages = system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          rigPackages = pkgs.callPackage ./nix/rig.nix {
+            version = lib.trim (builtins.readFile ./VERSION);
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [ ./VERSION ./rig-cli ./runtime-rs ];
+            };
+          };
+        in {
+          rig = rigPackages.rig;
+          rig-runtime = rigPackages.runtime;
+          t3code = pkgs.callPackage ./nix/t3code.nix { };
+        };
+      packages = builtins.mapAttrs
+        (system: packages: packages // lib.optionalAttrs (builtins.elem system linuxSystems) (boxPackages system))
+        workspace.packages;
+      rigBoxModule = import ./nix/rig-box/module.nix { rigPackages = packages; };
+      # The VM test's agent workspace: this repo cut down to the echo agent.
+      # Its echo outputs are the same store paths as this flake's.
+      boxTestWorkspace = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./flake.nix
+          ./flake.lock
+          ./VERSION
+          ./modules
+          ./nix
+          ./layers/base
+          ./layers/echo
+          ./agents/echo
+        ];
+      };
+      boxChecks = {
+        x86_64-linux.rig-box = import ./nix/rig-box/test.nix {
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          rigModule = rigBoxModule;
+          nixpkgsSrc = nixpkgs.outPath;
+          workspaceSrc = boxTestWorkspace;
+          echoAgent = packages.x86_64-linux.agents-echo;
+          echoRoot = packages.x86_64-linux.agents-echo-root;
+        };
+      };
     in {
       lib = engine.lib;
       modules = engine.modules;
       layers = workspace.layers;
       rig = workspace.rig;
-      packages = workspace.packages;
+      inherit packages;
+      nixosModules.rig-box = rigBoxModule;
       cross = builtins.listToAttrs (map
         (target: {
           name = target;
@@ -120,7 +356,7 @@
         })
         (builtins.filter (target: target != "x86_64-linux") (builtins.attrNames crossTargets)));
       checks = builtins.mapAttrs
-        (system: checks: checks // bundledChecks system)
+        (system: checks: checks // bundledChecks system // (boxChecks.${system} or { }))
         engine.checks;
     };
 }

@@ -4,6 +4,8 @@
 //! reloads the file when it changes, so rig writes the entry. T3 Code keeps its
 //! provider instances in server settings behind a secret store, so rig prints the
 //! values its "Local ACP command" wizard asks for instead of editing anything.
+//! T3's rows carry no `--agent`: one provider lists the runner's agents in its
+//! model picker.
 
 use rig_core::core::error::RigError;
 use rig_nix::bin::which_on_path;
@@ -57,6 +59,12 @@ pub fn acp_args(agent: Option<&str>, runtime: &str) -> Vec<String> {
         args.push(agent.to_string());
     }
     args
+}
+
+/// The command line T3 Code runs: one provider for the whole runner, whose
+/// model picker lists the runner's agents, so no `--agent`.
+pub fn t3_args(runtime: &str) -> Vec<String> {
+    acp_args(None, runtime)
 }
 
 /// A human command line, quoted for a shell.
@@ -210,6 +218,20 @@ mod tests {
         let merged = merge_zed_settings("", "rig", "rig", &["acp".to_string()]).expect("merge");
         let value: Value = serde_json::from_str(&merged).expect("json");
         assert_eq!(value["agent_servers"]["rig"]["command"], json!("rig"));
+    }
+
+    #[test]
+    fn t3_rows_leave_the_agent_to_the_model_picker() {
+        let fields = t3_fields("rig", &t3_args("https://r.example"));
+        assert_eq!(
+            fields,
+            vec![
+                ("Executable".to_string(), "rig".to_string()),
+                ("Argument 1".to_string(), "acp".to_string()),
+                ("Argument 2".to_string(), "--runtime".to_string()),
+                ("Argument 3".to_string(), "https://r.example".to_string()),
+            ]
+        );
     }
 
     #[test]
