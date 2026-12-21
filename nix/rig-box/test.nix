@@ -43,7 +43,12 @@ let
   procEnv = "${python}/bin/python3 -I ${./proc-env.py}";
   fixtures = pkgs.writeShellScript "rig-box-test-fixtures" ''
     set -euo pipefail
-    export PATH=${pkgs.lib.makeBinPath [ pkgs.git pkgs.coreutils ]}
+    export PATH=${
+      pkgs.lib.makeBinPath [
+        pkgs.git
+        pkgs.coreutils
+      ]
+    }
     git config --global user.email box@example.com
     git config --global user.name box
     git config --global init.defaultBranch main

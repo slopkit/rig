@@ -45,7 +45,8 @@
       internal = true;
       visible = false;
       default = true;
-      apply = v:
+      apply =
+        v:
         if (config.prompt != null) != ((config.handler != null) || (config.command != null)) then
           v
         else

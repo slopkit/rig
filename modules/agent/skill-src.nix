@@ -3,23 +3,29 @@
 # with required `rev` + SRI `hash` (content-addressed — wrong/changed tree fails the build).
 { pkgs, lib }:
 rec {
-  parseGithubRepo = input:
+  parseGithubRepo =
+    input:
     let
       trimmed = lib.removeSuffix ".git" (lib.trim input);
       https = builtins.match "https?://github.com/([^/]+)/([^/]+)/?" trimmed;
       short = builtins.match "([^/]+)/([^/]+)" trimmed;
     in
-    if https != null then {
-      owner = builtins.elemAt https 0;
-      repo = builtins.elemAt https 1;
-    } else if short != null then {
-      owner = builtins.elemAt short 0;
-      repo = builtins.elemAt short 1;
-    } else
+    if https != null then
+      {
+        owner = builtins.elemAt https 0;
+        repo = builtins.elemAt https 1;
+      }
+    else if short != null then
+      {
+        owner = builtins.elemAt short 0;
+        repo = builtins.elemAt short 1;
+      }
+    else
       throw "invalid GitHub skill repo '${input}' (want owner/repo or https://github.com/owner/repo)";
 
   # Copy the skill subdirectory out of a fetched repo (skills.sh layout first).
-  selectSkillDir = fetched: skillName: name:
+  selectSkillDir =
+    fetched: skillName: name:
     if skillName == null || skillName == "" then
       fetched
     else
@@ -42,7 +48,8 @@ rec {
           fi
         '';
 
-  resolveSkillSrc = s:
+  resolveSkillSrc =
+    s:
     if s.path != null then
       s.path
     else if s.repo != null then
@@ -56,13 +63,10 @@ rec {
       else if hash == null || hash == "" then
         throw "skill '${s.name}': GitHub repo requires hash (SRI sha256-… via fetchFromGitHub)"
       else
-        selectSkillDir
-          (pkgs.fetchFromGitHub {
-            inherit (gh) owner repo;
-            inherit rev hash;
-          })
-          (s.skill or null)
-          s.name
+        selectSkillDir (pkgs.fetchFromGitHub {
+          inherit (gh) owner repo;
+          inherit rev hash;
+        }) (s.skill or null) s.name
     else
       throw "skill '${s.name}': need path or repo (+ rev + hash)";
 }

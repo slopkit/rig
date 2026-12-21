@@ -10,7 +10,9 @@ let
   # repeated here — the same ones .gitlab-ci.yml and
   # scripts/lib/rust-toolchain.sh use. The release scripts read that file, not a
   # copy of their own. scripts/check-rust-toolchain.sh fails when they drift.
-  rustOverlay = import (builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56");
+  rustOverlay = import (
+    builtins.getFlake "github:oxalica/rust-overlay/67f1944c7c99d8dbb57fa3d83043bc0a92cbcc56"
+  );
   rust = (pkgs.extend rustOverlay).rust-bin.stable."1.99.1".default;
 
   # Pin to the Bun this repo is developed against (Cloud Agent / local: 1.4.0).
@@ -47,7 +49,8 @@ in
     pkgs.nodejs_22
     bun
     pkgs.direnv
-  ] ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+  ]
+  ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
     pkgs.bubblewrap
     pkgs.qemu
     pkgs.xorriso
@@ -58,14 +61,17 @@ in
     # Host C toolchain for build scripts and proc-macros: without it a local
     # `cargo check` fails at the link step with `linker 'cc' not found`.
     pkgs.stdenv.cc
-  ] ++ lib.optional (mbx != null) mbx;
+  ]
+  ++ lib.optional (mbx != null) mbx;
 
   languages.javascript.bun.enable = true;
   languages.javascript.bun.package = bun;
 
   # Run the Rust CLI from source.
   scripts.rig.exec = ''
-    exec ${if mbx != null then "mbx" else "cargo"} run --quiet --manifest-path ${toString ./rig-cli/Cargo.toml} -- "$@"
+    exec ${
+      if mbx != null then "mbx" else "cargo"
+    } run --quiet --manifest-path ${toString ./rig-cli/Cargo.toml} -- "$@"
   '';
   scripts.test-rig-vms.exec = ''
     exec bash ${toString ./scripts/test-rig-vms.sh} "$@"
