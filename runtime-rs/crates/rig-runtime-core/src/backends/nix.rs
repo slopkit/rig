@@ -428,19 +428,25 @@ impl Backend for NixBackend {
 
         // A clone workdir keeps cloning while the home is copied and the agent
         // server boots; it is joined below, before the session is returned.
-        let (fs, clone): (SessionFs, _) = prepare_session_fs_deferred(
-            &self.data_dir,
-            &PrepareInput {
-                session_id: spec.id.clone(),
-                workdir: workdir.clone(),
-                guest_workdir: spec.guest_workdir.clone(),
-                root_store_path: outputs.root.clone(),
-                materialize_store_path: outputs.materialize.clone(),
-                clone_token,
-                gitlab_host,
-                home_seed: spec.home_seed.clone(),
-            },
-        )?;
+        // The home copy, store database copy and `nix copy` are blocking disk
+        // and subprocess work: on the async workers a burst of creates (or the
+        // recovery pass after a restart) parks every worker, `/healthz` stops
+        // answering and the liveness probe kills the pod mid-recovery.
+        let data_dir = self.data_dir.clone();
+        let input = PrepareInput {
+            session_id: spec.id.clone(),
+            workdir: workdir.clone(),
+            guest_workdir: spec.guest_workdir.clone(),
+            root_store_path: outputs.root.clone(),
+            materialize_store_path: outputs.materialize.clone(),
+            clone_token,
+            gitlab_host,
+            home_seed: spec.home_seed.clone(),
+        };
+        let (fs, clone): (SessionFs, _) =
+            tokio::task::spawn_blocking(move || prepare_session_fs_deferred(&data_dir, &input))
+                .await
+                .map_err(|e| RigError::new(format!("session fs task failed: {e}")))??;
         runtime_log(format!(
             "session {label} fs ready home={} workdir={}",
             fs.home_dir, fs.workdir_host_path
