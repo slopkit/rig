@@ -358,12 +358,14 @@ in
       ];
       environment = {
         HOME = home;
-        PATH = lib.mkForce "${lib.makeBinPath [
-          pkgs.bubblewrap
-          pkgs.git
-          config.nix.package
-          pkgs.coreutils
-        ]}:${userPath}";
+        PATH = lib.mkForce "${
+          lib.makeBinPath [
+            pkgs.bubblewrap
+            pkgs.git
+            config.nix.package
+            pkgs.coreutils
+          ]
+        }:${userPath}";
         RIG_RUNTIME_PLAIN = "1";
         RIG_RUNTIME_PORT = toString cfg.runtime.port;
         RIG_RUNTIME_BIN = lib.getExe cfg.runtime.package;

@@ -24,7 +24,10 @@ let
 in
 {
   description = "Claude Code harness: claude CLI, claude-agent-acp session service, and a claude terminal. CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY from secretspec.";
-  packages = [ claude adapter ];
+  packages = [
+    claude
+    adapter
+  ];
 
   # SecretSpec has no "one of" constraint, so both are optional and
   # `harness/claude/acp.sh` refuses to start without either (or a login the
@@ -47,7 +50,10 @@ in
       { domain = "claude.ai"; }
       { domain = "*.claude.ai"; }
     ];
-    fs.writeAllow = [ "/workspace" "/home/agent" ];
+    fs.writeAllow = [
+      "/workspace"
+      "/home/agent"
+    ];
   };
 
   # Warm ACP service: JSON-RPC on stdio, so no `ready` probe. The runtime sends
@@ -55,11 +61,19 @@ in
   # `session/load` with the id from acp-session.json after a restart
   # (claude-agent-acp advertises `loadSession`).
   services.claude = {
-    command = [ "bash" "./harness/claude/acp.sh" ];
-    work = { kind = "acp"; };
+    command = [
+      "bash"
+      "./harness/claude/acp.sh"
+    ];
+    work = {
+      kind = "acp";
+    };
   };
   tty = {
-    command = [ "bash" "./harness/claude/tty.sh" ];
+    command = [
+      "bash"
+      "./harness/claude/tty.sh"
+    ];
     service = "claude";
   };
   files."harness/claude/acp.sh".source = ./acp.sh;

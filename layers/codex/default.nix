@@ -4,7 +4,10 @@
   # Both pinned by the flake's nixpkgs. codex-acp is the ACP project's
   # TypeScript adapter; it runs `codex app-server` from this same `codex`
   # (nixpkgs sets CODEX_PATH), which is also the tty.
-  packages = [ pkgs.codex pkgs.codex-acp ];
+  packages = [
+    pkgs.codex
+    pkgs.codex-acp
+  ];
   # auth.json (refreshed in place), conversations (`session/load` reads
   # ~/.codex/sessions), config and history.
   lifecycle.keepPaths = [ "~/.codex" ];
@@ -29,15 +32,23 @@
     { domain = "*.chatgpt.com"; }
   ];
   services.codex = {
-    command = [ "bash" "./harness/codex/acp.sh" ];
+    command = [
+      "bash"
+      "./harness/codex/acp.sh"
+    ];
     # A box has no browser: hide the ChatGPT browser login from authMethods.
     env.NO_BROWSER = "1";
     # stdio only, no port to probe.
-    work = { kind = "acp"; };
+    work = {
+      kind = "acp";
+    };
   };
   # The native TUI. It shares ~/.codex with the service but not its live
   # conversation: codex has no attach to a running ACP session.
-  tty.command = [ "bash" "./harness/codex/tty.sh" ];
+  tty.command = [
+    "bash"
+    "./harness/codex/tty.sh"
+  ];
   files."harness/codex/acp.sh".source = ./acp.sh;
   files."harness/codex/tty.sh".source = ./tty.sh;
 }

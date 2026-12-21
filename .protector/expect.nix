@@ -117,7 +117,6 @@
     { policy = "nixfmt/nixfmt"; subject = "agents/devops/flake.nix"; digest = "0bebfec0240b9432ffd842731a51e5513aa303fed73a3a51e3519acf5bae7753"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/echo/default.nix"; digest = "fc3d72d819dbf7828a942d671a7cf142c9401b8a8075a89a95c3104a8e3a65b1"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/echo/flake.nix"; digest = "57f633ec3d2f33f836cd8fa1f83a6667d8968fedcefcfb687c7370abbdc57e71"; }
-    { policy = "nixfmt/nixfmt"; subject = "agents/github-skill-demo/default.nix"; digest = "9906977094233fbcba4ee0b0a10eb5883c9d8f6e6cddfd7d2b825d7d67538f15"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/github-skill-demo/flake.nix"; digest = "ad794e8eabc0585d418a8d9db00f2b4a583b92eb4bea7e7db858d263bd78fa88"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/gitlab-only/default.nix"; digest = "7ee0454a6a03b1d2cd750d06732eac1231a247d1526acc1fd25c67ecb77e5209"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/gitlab-only/flake.nix"; digest = "40d0806cb0f32b50275c00bfe51828074bd8b823604372df2afa2ac346d5d0a3"; }
@@ -130,22 +129,16 @@
     { policy = "nixfmt/nixfmt"; subject = "agents/support/default.nix"; digest = "71cac4102e6146d35a6bfb1692d653278b613b5a0b7e828c0cba7343cd794cb7"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/support/flake.nix"; digest = "6c79b835d069d83a0f5c3dd355a66198868dd73a5d5139b4fd5ccb135a5e95b1"; }
     { policy = "nixfmt/nixfmt"; subject = "agents/wito-opencode/flake.nix"; digest = "141d6759e44e6c9c4e55011c240f66b352cc6a3a3cadfee2cccadd9715353942"; }
-    { policy = "nixfmt/nixfmt"; subject = "deploy.nix"; digest = "6302983b7fd070329b4be8f6f638fda04dc13389a3a01b68b2a8d1c0184ab49f"; }
-    { policy = "nixfmt/nixfmt"; subject = "devenv.nix"; digest = "847af81eb502dbeac504b80a46462bf5409c2cd3a77b2e0ae3b716d920b64a94"; }
     { policy = "nixfmt/nixfmt"; subject = "flake.nix"; digest = "60c80c6b780d60b4ffd6036c70567a51d73fdff6ce7c17e2d0fc19db07ba2cd0"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/agent-browser/default.nix"; digest = "088e49e924bef9c483abd4723d7a4c876b6bca391f0077c08661ddab1e851d92"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/android/default.nix"; digest = "62027a74b682c2c8063c1ae609ab42cfdfcfb7a5cb82013742663db8435fea8d"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/base/default.nix"; digest = "c552eef06aa001b9fa1508d2eed4c9edb2b4fe43896831b018c08ecd05f5eb50"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/build-tools/default.nix"; digest = "cbc70f9aa6aed748ba02c15dbf783d3c2f3782c0e08e1dfec0d1216a334e2ba1"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/chromium/default.nix"; digest = "729b89f31f393dd5a0c56c812ee189915e6ff6fff0a16307c204dba939ca3046"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/chromium/slim-gst-overlay.nix"; digest = "df37deee4abf80cd334388beb36a01123f088a2e7473de32c1562909a8cf15d1"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/claude-code/default.nix"; digest = "35f6dea2d2ad78df7c7d6f7133eba6ffebccbdd5ad922b01d1478f69d3a2a0a7"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/codex/default.nix"; digest = "446c12e5133f183242ce133acf2a120c0a013924a70029a9c63253a0d1007ab0"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/containers/default.nix"; digest = "732577e2df0208c55bf327df3a40be5061d8ada531c79e7758a7ce32a231bf84"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/decoy/default.nix"; digest = "74af572d4899ce3cc69dd21036db2b16e21384461eda2a3a4e4e94e884eff1d9"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/deepseek/default.nix"; digest = "1198aa46308fbf67bb5d19d133c72d2f487826ee2b67b6b9922df355a9361bf4"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/echo/default.nix"; digest = "378d3f2fa5707c1bcbba4460174d2e57a25abc6814a36d41af3c884245eb668a"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/flue/default.nix"; digest = "bc81e17a65879eca78e67bf4665791177d9a2d7508491d4a4e801474799b0973"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/forge/default.nix"; digest = "edae3dab6c2159dba5d944960c46913b156e10458844f01d039ee3e1e2ee10ac"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/git-ssh/default.nix"; digest = "6250339c74f3e45495d83dccb66fc689ea9b88a2abe2eccfc1d4f7e9c7e82261"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/git/default.nix"; digest = "654d59b8caad16ecc6fdc0b608c8509c7ca8f1c2e1ff1a68a732cada693c8df8"; }
@@ -160,7 +153,6 @@
     { policy = "nixfmt/nixfmt"; subject = "layers/kubernetes/default.nix"; digest = "db6d539c6e69f079ceec8ba5cbec7a5dcb415e2a72692ae60b8512faaf4bbd2e"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/node/default.nix"; digest = "871e71ab1de9a2fbea1578698a3effe0d47ee051df5973d2e4b17050e6623722"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/opencode/default.nix"; digest = "eafec699763ac1a8bb5326c8bb66d741bdb51c36c6226de4997a2acd8b57f916"; }
-    { policy = "nixfmt/nixfmt"; subject = "layers/opencode/files.nix"; digest = "cac8b5e6a86ac2d87bf01ec2d7facb6c62c6258a9417ff1dd5f4215391d9087c"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/openrouter/default.nix"; digest = "f5f14ef911bcbcf9b267d50cbef2ae50b3b27b2bc69a216f7da0aeee72ea475b"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/python/default.nix"; digest = "cbf4891f1ccaf3916545fa1c2812a37fb9e70a64dfbc2094e9d2fce842702df7"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/rust/default.nix"; digest = "262b68860454132390452e1ee0854d394e9be088c0f95233a7edb32d13bb7405"; }
@@ -173,24 +165,12 @@
     { policy = "nixfmt/nixfmt"; subject = "layers/unix-tools/default.nix"; digest = "3e8f793d32d91f25df36a7b6d56da9ecb849d6dc596b7fbb141c8973fe488798"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/unslop/default.nix"; digest = "3f70876424b0aeccc9433d940cf0be2f84d957e4b3545bdafe3f5745cc79baae"; }
     { policy = "nixfmt/nixfmt"; subject = "layers/worktrunk/default.nix"; digest = "654466284ab06808f2cda2a41ba36a8f0f750414a7cb356aef68695e3c70ef14"; }
-    { policy = "nixfmt/nixfmt"; subject = "modules/agent/collect.nix"; digest = "828e0f0501c97c97dbc6322aa3864863c9e5169ad335b982f655ea4eade907d2"; }
-    { policy = "nixfmt/nixfmt"; subject = "modules/agent/default.nix"; digest = "071811d0045744d318b37ea423d1d8c23c374905ccc4e240f1a405d512145ada"; }
     { policy = "nixfmt/nixfmt"; subject = "modules/agent/flake.nix"; digest = "2a6dc7a85e3fba7f2ee113e4740d45d9031a1cb82e4a385c4f1f2e72e23243c6"; }
     { policy = "nixfmt/nixfmt"; subject = "modules/agent/layer.nix"; digest = "62e1f1b54bb86d698b37941156ea9a69d45d0742db2fcead5e5a08c83f0bbdaf"; }
     { policy = "nixfmt/nixfmt"; subject = "modules/agent/lib.nix"; digest = "1a0974678ed08a94b854742080043bee3cb55f04554ae722a1b743341bd58304"; }
-    { policy = "nixfmt/nixfmt"; subject = "modules/agent/materialize.nix"; digest = "b5b3c9e80b4bbfa54da5881a0e359f6694a535bc05c85983d26fe779420b8519"; }
-    { policy = "nixfmt/nixfmt"; subject = "modules/agent/model.nix"; digest = "e75a8c0f55734dc964ce89fd480e6680212e7cef39d6d382c585f9810ed1822e"; }
-    { policy = "nixfmt/nixfmt"; subject = "modules/agent/service.nix"; digest = "2dbaa310f78fa8d97b82acafbd921b59b6767c12fee165aa48989a2ffc35cf28"; }
-    { policy = "nixfmt/nixfmt"; subject = "modules/agent/session-root.nix"; digest = "d4176e897d0c20236208949bf4ea12f77282a73842542b2c37bed704f4b653f8"; }
-    { policy = "nixfmt/nixfmt"; subject = "modules/agent/skill-src.nix"; digest = "b172f90e8b7a6d3d75c0c6d451be8f667988d93b005a1a6201decf707e97bb38"; }
     { policy = "nixfmt/nixfmt"; subject = "modules/agent/tests/workspace/default.nix"; digest = "e54ba45ccbba090d4d640f5855a835bf5209757597e17636704354bbda220d19"; }
-    { policy = "nixfmt/nixfmt"; subject = "modules/agent/trigger-provider.nix"; digest = "e249ad193c5184111ad9da08b90e985bf1a020c0c7586c7df5e3c19b9d02774d"; }
-    { policy = "nixfmt/nixfmt"; subject = "modules/agent/trigger.nix"; digest = "f1aa192577ad04a961687e24addce864f84f11f99046b703b68026f4c47da036"; }
     { policy = "nixfmt/nixfmt"; subject = "modules/agent/workspace.nix"; digest = "1c7805cb67fa601eca04185d46151791e396f1e36931346502f6b1f028d58ce7"; }
     { policy = "nixfmt/nixfmt"; subject = "modules/harness/claude.nix"; digest = "02e88c16e6cf197b483b169b2c8475da3a3a1650a297a86f8d76025d08a212c1"; }
-    { policy = "nixfmt/nixfmt"; subject = "modules/harness/default.nix"; digest = "6a6d6a66d882d1b1bb7066c1f5282d21c133748d7d38fa4bd62a48ffc9cc6e60"; }
     { policy = "nixfmt/nixfmt"; subject = "modules/harness/flue.nix"; digest = "8514676df126c124298f87448351d2ef11a519c6bb613b6e931919c131a0c0f3"; }
-    { policy = "nixfmt/nixfmt"; subject = "nix/rig-box/module.nix"; digest = "9cf7dfe1954f72b228910c8f0c95e36047f3c4f8e34f4ef7fae137ce50309fba"; }
-    { policy = "nixfmt/nixfmt"; subject = "nix/rig-box/test.nix"; digest = "295036ec6a62591ce3e88ef609ab729db38e7206276c632e6af415d5bfd860f0"; }
   ];
 }

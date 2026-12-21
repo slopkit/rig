@@ -4,7 +4,10 @@
 let
   # Write order is load-bearing: materialize applies these in order. Keep
   # `flue` last so a flue composition overwrites harness.json to service mode.
-  names = [ "claude" "flue" ];
+  names = [
+    "claude"
+    "flue"
+  ];
 
   impl = {
     claude = import ./claude.nix { inherit lib; };
@@ -12,7 +15,8 @@ let
   };
 
   # Relative symlink from $out/<dest> to $out/skills.
-  skillLinkTarget = dest:
+  skillLinkTarget =
+    dest:
     let
       parts = lib.splitString "/" dest;
       dirParts = lib.init parts;
@@ -24,12 +28,21 @@ in
   inherit names skillLinkTarget;
 
   apply =
-    { agent
-    , skills
-    , hooks
-    , models
+    {
+      agent,
+      skills,
+      hooks,
+      models,
     }:
-    map
-      (n: impl.${n} { inherit agent skills hooks models; })
-      names;
+    map (
+      n:
+      impl.${n} {
+        inherit
+          agent
+          skills
+          hooks
+          models
+          ;
+      }
+    ) names;
 }
