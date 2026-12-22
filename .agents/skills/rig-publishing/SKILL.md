@@ -1,6 +1,6 @@
 ---
 name: rig-publishing
-description: Use when publishing rig layers or agents (`rig publish`, `publish-images`, `rig agent push`), changing publish, pull, card or OCI image code, moving a tag, opting an image out of publishing, or fixing `repo.slopkit.dev` (catalog, CORS, credentials).
+description: "Use when publishing or unpublishing rig images (`rig publish`, `publish-images`, `rig agent push`, `publish = false`, moving a tag), changing publish, pull, card or OCI code, or when repo.slopkit.dev or its catalog page fails (CORS, credentials)."
 ---
 
 # Publishing rig images

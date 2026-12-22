@@ -1,6 +1,6 @@
 ---
 name: rig-layer-authoring
-description: Use when adding or changing a layer under `layers/`, an agent under `agents/`, a harness (`modules/harness/`, `layers/opencode`, `layers/claude-code`, `layers/codex`, `layers/flue`), a layer capability or option in `modules/agent/`, portable hooks, skills, models, tools, triggers, or secrets a layer declares.
+description: "Use when adding or changing a rig layer (`layers/`) or agent (`agents/`) and the skills, models, tools, hooks, triggers, secrets or env it declares; a harness (`modules/harness/`, `layers/{opencode,claude-code,codex,flue}`); or a capability or option in `modules/agent/`."
 ---
 
 # Authoring layers, agents and harnesses
