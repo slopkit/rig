@@ -247,7 +247,9 @@ Does not work, or unverified:
 
 - NixOS VM test (`checks.x86_64-linux.rig-box`): the end-to-end check of the
   whole box, see "NixOS module as built (M4a)" below.
-- Debian container smoke test of `rig box setup --yes` in CI.
+- Debian container smoke test of `rig box setup --yes`
+  (`scripts/test-box-setup.sh`), run by hand: no CI job runs it (CI only
+  checks the script's syntax, `rig-cli/tests/scripts_syntax.rs`).
 - Manual: desktop SSH launcher, Caddy URL from `app.t3.codes`, mobile via
   Connect, a preview of a dev server started by an agent.
 

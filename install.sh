@@ -123,7 +123,9 @@ rig_warn_apparmor_bwrap() {
   echo "     Sessions need: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
 }
 
-# Portable Bun builds use the FHS glibc loader. NixOS has no /lib64/ld-linux.
+# The released Linux CLI is a static musl binary and runs on NixOS as is, so
+# rig_wrap_fhs_if_needed returns before calling this. It is a fallback for a
+# dynamically linked glibc binary (FHS loader path; NixOS has no /lib64/ld-linux).
 rig_glibc_ldso() {
   local so f
   case "$(uname -m)" in

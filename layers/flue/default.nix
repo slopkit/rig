@@ -4,6 +4,8 @@
 # under `/lib` (this layer's `@flue/*`, the agency layer's `@slopkit/agency`)
 # resolves them through the normal Node walk. Workspace dependencies stay in
 # `workdir/node_modules` — the two trees never merge.
+# Layers and agents that stack this one ship their agent modules only: they
+# never vendor `@flue/*`, which this layer owns.
 { lib, pkgs, ... }:
 let
   nodejs = pkgs.nodejs_26;

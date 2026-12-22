@@ -1,7 +1,6 @@
 # SlopKit Rig
 
-Rig composes agent images from layers; its runtime runs sessions of those images. How each
-subsystem works today: [`docs/architecture/`](./docs/architecture/README.md). Accepted
+How each subsystem works: [`docs/architecture/`](./docs/architecture/README.md). Accepted
 decisions: [`docs/adr/README.md`](./docs/adr/README.md). Design drafts, plans, research and the
 roadmap: `docs/superpowers/`. Domain terms: [`CONTEXT.md`](./CONTEXT.md).
 
@@ -16,20 +15,13 @@ The runtime contract is versioned by the root `VERSION` (mirrored in `package.js
 restarts a background runtime whose `/healthz` version differs from its own. That is the only
 negotiation: `/healthz` reports `{ ok, service, version }`, never a capability list.
 
-## Three products
+## Product boundaries
 
-- **`rig` CLI** (`rig-cli/`): authors, builds, pulls and publishes layers and agents; talks to
-  registries and to a runtime.
-- **Runtime** (`runtime-rs/`, binary `rig-runtime`): sessions and their backends, the TLS API,
-  ACP, attach, the sandbox, suspend and resume.
-- **Hub** (`hub/`): the registry website. Postponed; build nothing there now.
-
-Keep them apart. The CLI calls a runtime over its API (TLS plus token) and never embeds one;
-the hub browses and publishes registry entries and never runs agents. The shared crates
-(`runtime-rs/crates/rig-core`, `rig-nix`) and Nix definitions (`modules/`, `layers/`,
-`agents/`) are inputs to both, not a fourth product. Fetching layers from a named registry is
-a CLI feature that needs no hub. The product website and user docs live in
-`slopkit/rig-website`, not here.
+- The CLI (`rig-cli/`) calls a runtime (`runtime-rs/`) over its API (TLS plus token) and never
+  embeds one. A runtime feature goes in `runtime-rs/`, never in the CLI.
+- The hub (`hub/`) is postponed: build nothing there. When built, it browses and publishes
+  registry entries and never runs agents; fetching layers from a registry needs no hub.
+- The product website and user docs live in `slopkit/rig-website`, not here.
 
 ## Nix is the only eval and build path
 

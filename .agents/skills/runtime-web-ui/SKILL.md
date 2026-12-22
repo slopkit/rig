@@ -1,6 +1,6 @@
 ---
 name: runtime-web-ui
-description: Use when changing the runtime's built-in web pages (`runtime-rs/crates/rig-runtime/src/web/`): the session list and start form, the session detail page and its tabs, the agent card, device approval, login links, avatars, or the session files endpoints a viewer calls.
+description: "Use when changing the runtime's built-in web pages (`runtime-rs/crates/rig-runtime/src/web/`): the session list and start form, the session detail page and its tabs, the agent card, device approval, login links, avatars, or the session files endpoints a viewer calls."
 ---
 
 # Runtime web UI conventions
