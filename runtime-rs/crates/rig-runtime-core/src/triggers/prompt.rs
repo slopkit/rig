@@ -56,7 +56,8 @@ pub struct PromptSessionTarget {
     pub workdir: Option<WorkdirSpec>,
     pub pinned: bool,
     /// Per-session env supplied by the trigger request (e.g. the role PAT).
-    /// Applied only at create; the persisted record carries it afterwards.
+    /// Applied at create, and to an existing session whose env it changes
+    /// (`SessionRegistry::refresh_env`).
     pub env: std::collections::BTreeMap<String, String>,
     /// The secret bag of the token the trigger request carried
     /// (`Authorization: Bearer`), if any. Applied only at create: the session
@@ -208,18 +209,18 @@ pub async fn resolve_trigger_session(
 
     if target.pinned {
         if let Ok(Some(existing)) = registry.get_by_name(canonical) {
-            return settle_trigger_session(registry, existing).await;
+            return settle_trigger_session(registry, existing, &target.env).await;
         }
         return create_trigger_session(registry, agent, target, Some(canonical.clone())).await;
     }
 
     if let Ok(Some(exact)) = registry.get_by_name(canonical) {
         if !is_terminal(&exact) {
-            return settle_trigger_session(registry, exact).await;
+            return settle_trigger_session(registry, exact, &target.env).await;
         }
     }
     if let Some(sibling) = pick_nato_live(registry, canonical) {
-        return settle_trigger_session(registry, sibling).await;
+        return settle_trigger_session(registry, sibling, &target.env).await;
     }
     let taken: std::collections::HashSet<String> = registry
         .list()
@@ -246,6 +247,7 @@ fn pick_nato_live(registry: &SessionRegistry, canonical: &str) -> Option<Session
 async fn settle_trigger_session(
     registry: &SessionRegistry,
     existing: SessionRecord,
+    env: &std::collections::BTreeMap<String, String>,
 ) -> ResolvedTriggerSession {
     let mut session = registry
         .get(&existing.id)
@@ -266,6 +268,18 @@ async fn settle_trigger_session(
     if is_terminal(&session) {
         let why = format!("settled to {}", session.status.as_str());
         return reject(registry, &session, why);
+    }
+    // The trigger's env can carry a fresher credential than the one the
+    // session was created with. A failed restart leaves the services stopped;
+    // the turn starts them again before it runs.
+    if !env.is_empty() {
+        match registry.refresh_env(&session.id, env).await {
+            Ok(refreshed) => session = refreshed,
+            Err(err) => runtime_log(format!(
+                "session {}: cannot apply the trigger's env: {}",
+                session.id, err.message
+            )),
+        }
     }
     ResolvedTriggerSession {
         status: 202,

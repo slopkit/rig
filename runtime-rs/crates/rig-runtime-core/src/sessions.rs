@@ -4,7 +4,7 @@
 //! here with a synchronous record plus a background create task; concurrency is
 //! serialized through the SQLite store and the backend trait.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -929,6 +929,59 @@ impl SessionRegistry {
         }
         crate::analytics::resume_session(&record);
         self.after_start(&record).await;
+        Ok(record)
+    }
+
+    /// Give session `id` the env a trigger brought, when it changes the env the
+    /// session holds. Keys the trigger does not send are kept.
+    ///
+    /// The create-time env can carry a credential that expires (a GitHub App
+    /// installation token lives an hour); without this a reused session keeps
+    /// the first one for good. Services read env when they start, so an idle
+    /// session's services are restarted with the new env. A session in a turn
+    /// is left running and gets the new env at its next start.
+    pub async fn refresh_env(
+        &self,
+        id: &str,
+        env: &BTreeMap<String, String>,
+    ) -> Result<SessionRecord, RigError> {
+        let lock = self.runtime_lock(id);
+        let _guard = lock.lock().await;
+        let mut record = self
+            .db
+            .get(id)?
+            .ok_or_else(|| RigError::new(format!("session '{id}' not found")))?;
+        let mut merged = record.env.clone();
+        merged.extend(env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        if merged == record.env {
+            return Ok(record);
+        }
+        let changed: Vec<&str> = merged
+            .iter()
+            .filter(|(k, v)| record.env.get(*k) != Some(*v))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let label = record.name.clone().unwrap_or_else(|| record.id.clone());
+        runtime_log(format!(
+            "session {label}: trigger changed {} (names only)",
+            changed.join(", ")
+        ));
+        record.env = merged;
+        if !self.db.upsert(&record)? {
+            return Err(RigError::new(format!("session '{id}' not found")));
+        }
+        if record.status != SessionStatus::Idle {
+            return Ok(record);
+        }
+        let Some(backend) = self.backends.get(record.backend.as_str()) else {
+            return Ok(record);
+        };
+        backend.park(&mut record).await?;
+        backend.resume(&mut record).await?;
+        runtime_log(format!(
+            "session {label}: services restarted with the new env"
+        ));
+        self.db.upsert(&record)?;
         Ok(record)
     }
 
@@ -2416,6 +2469,110 @@ mod tests {
             .insert(key, Box::new(FakeBackend(fake.clone())));
         registry.set_transcript_retention(retention);
         (dir, registry, fake)
+    }
+
+    /// Records each park and resume, and the env the session holds at resume:
+    /// what a service restart would start with.
+    #[derive(Default)]
+    struct EnvRestarts {
+        parks: std::sync::atomic::AtomicUsize,
+        resumed_with: std::sync::Mutex<Vec<BTreeMap<String, String>>>,
+    }
+
+    struct EnvBackend(Arc<EnvRestarts>);
+
+    #[async_trait::async_trait]
+    impl Backend for EnvBackend {
+        fn id(&self) -> &'static str {
+            "envtest"
+        }
+
+        fn capabilities(&self) -> crate::backends::Capabilities {
+            crate::backends::Capabilities::nix()
+        }
+
+        async fn create(&self, _spec: &SessionSpec) -> Result<SessionRecord, RigError> {
+            unreachable!("the tests seed their sessions")
+        }
+
+        async fn park(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
+            self.0.parks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn resume(&self, record: &mut SessionRecord) -> Result<(), RigError> {
+            self.0.resumed_with.lock().unwrap().push(record.env.clone());
+            record.status = SessionStatus::Idle;
+            Ok(())
+        }
+    }
+
+    fn env_registry(
+        status: SessionStatus,
+    ) -> (tempfile::TempDir, Arc<SessionRegistry>, Arc<EnvRestarts>) {
+        let (dir, mut registry) = registry();
+        let restarts = Arc::new(EnvRestarts::default());
+        Arc::get_mut(&mut registry)
+            .expect("sole owner")
+            .backends
+            .insert("envtest", Box::new(EnvBackend(restarts.clone())));
+        let mut record = SessionRecord::new(
+            "s1".into(),
+            Some("agency-1-4-scaffolder".into()),
+            "a".into(),
+            "envtest".into(),
+            "t".into(),
+        );
+        record.status = status;
+        record.env = env(&[("GITHUB_TOKEN", "ghs_old"), ("KIT_FORGE", "github")]);
+        registry.db.upsert(&record).unwrap();
+        (dir, registry, restarts)
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_trigger_env_that_changes_restarts_an_idle_session_with_it() {
+        let (_dir, registry, restarts) = env_registry(SessionStatus::Idle);
+        let record = registry
+            .refresh_env("s1", &env(&[("GITHUB_TOKEN", "ghs_new")]))
+            .await
+            .unwrap();
+        let want = env(&[("GITHUB_TOKEN", "ghs_new"), ("KIT_FORGE", "github")]);
+        assert_eq!(record.env, want);
+        assert_eq!(registry.get("s1").unwrap().unwrap().env, want);
+        assert_eq!(restarts.parks.load(Ordering::SeqCst), 1);
+        assert_eq!(*restarts.resumed_with.lock().unwrap(), vec![want]);
+    }
+
+    #[tokio::test]
+    async fn the_same_trigger_env_restarts_nothing() {
+        let (_dir, registry, restarts) = env_registry(SessionStatus::Idle);
+        registry
+            .refresh_env("s1", &env(&[("GITHUB_TOKEN", "ghs_old")]))
+            .await
+            .unwrap();
+        assert_eq!(restarts.parks.load(Ordering::SeqCst), 0);
+        assert!(restarts.resumed_with.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_in_a_turn_keeps_running_and_stores_the_new_env() {
+        let (_dir, registry, restarts) = env_registry(SessionStatus::Running);
+        registry
+            .refresh_env("s1", &env(&[("GITHUB_TOKEN", "ghs_new")]))
+            .await
+            .unwrap();
+        assert_eq!(restarts.parks.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            registry.get("s1").unwrap().unwrap().env.get("GITHUB_TOKEN"),
+            Some(&"ghs_new".to_string())
+        );
     }
 
     /// A settled session on backend `backend`, named `review-mr-42`.
