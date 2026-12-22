@@ -685,10 +685,20 @@ fn spawn_pump<R>(
                     if let Some(tee) = &tee {
                         tee.lock().expect("stderr tee").push_str(&text);
                     }
-                    logs.append(
-                        &session_id,
-                        LogAppend::process(channel, text).category(LogCategory::Service),
-                    );
+                    // `append` persists the frame through the store's one
+                    // SQLite connection mutex. Every service of every session
+                    // pumps here, so run it on the blocking pool: a slow
+                    // commit must not park the async workers (and /healthz).
+                    // Awaiting it keeps this pump's frames in order.
+                    let logs = logs.clone();
+                    let id = session_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        logs.append(
+                            &id,
+                            LogAppend::process(channel, text).category(LogCategory::Service),
+                        );
+                    })
+                    .await;
                 }
             }
         }
