@@ -152,7 +152,8 @@ impl SessionLogStore {
     /// the whole `session_logs` table into memory (and into one intermediate
     /// `Vec`) before the per-session budget trimmed it. Frames are streamed in
     /// when a client attaches instead, through the `idx_session_logs_session`
-    /// index, so the read costs the ring rather than the session's history.
+    /// index. Only the newest frames that fit the ring are read, so the read
+    /// costs the ring rather than the session's history.
     fn ensure_loaded(inner: &mut Inner, session_id: &str) {
         if inner.loaded.contains(session_id) {
             return;
@@ -163,10 +164,15 @@ impl SessionLogStore {
         };
         let max_bytes = inner.max_bytes;
         let mut bucket = inner.buckets.remove(session_id).unwrap_or_default();
-        let read = store.each_session_log_frame(session_id, |frame| {
-            Self::push_trimmed(&mut bucket, max_bytes, frame);
-        });
-        let read = read.is_ok();
+        let read = match store.tail_session_log_frames(session_id, max_bytes) {
+            Ok(frames) => {
+                for frame in frames {
+                    Self::push_trimmed(&mut bucket, max_bytes, frame);
+                }
+                true
+            }
+            Err(_) => false,
+        };
         inner.buckets.insert(session_id.to_string(), bucket);
         // A failed read leaves the session unloaded (and drops whatever it
         // managed to stream) so the next attach retries instead of serving a
@@ -307,6 +313,36 @@ mod tests {
             .map(|frame| frame.text)
             .collect();
         assert_eq!(texts, ["one\n", "two\n", "three\n"]);
+    }
+
+    #[test]
+    fn a_restarted_store_reads_only_the_tail_that_fits_the_ring() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::SessionStore::open(dir.path()).unwrap();
+        let before = SessionLogStore::new(1_000_000);
+        before.set_store(db.clone());
+        for i in 0..100 {
+            before.append(
+                "s1",
+                LogAppend::process(ProcessChannel::Stdout, format!("{i:04}\n")),
+            );
+        }
+
+        // Each frame is 5 bytes; a 12-byte ring keeps the newest two, exactly
+        // what replaying the whole history through the ring would keep.
+        let after = SessionLogStore::new(12);
+        after.set_store(db.clone());
+        let texts: Vec<String> = after
+            .backlog("s1", None)
+            .into_iter()
+            .map(|frame| frame.text)
+            .collect();
+        assert_eq!(texts, ["0098\n", "0099\n"]);
+
+        // The store read stops just past the budget instead of at the start.
+        let tail = db.tail_session_log_frames("s1", 12).unwrap();
+        let tail: Vec<&str> = tail.iter().map(|frame| frame.text.as_str()).collect();
+        assert_eq!(tail, ["0097\n", "0098\n", "0099\n"]);
     }
 
     #[test]

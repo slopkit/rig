@@ -113,8 +113,15 @@ impl SessionStore {
         let path = data_dir.join("rigdb.sqlite");
         let conn = Connection::open(&path)
             .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;")
-            .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
+        // `synchronous = NORMAL` is the documented pairing for WAL: a commit
+        // no longer waits for an fsync of the WAL, and the database stays
+        // consistent (a power loss can only drop the last commits). Under the
+        // default FULL every log-frame INSERT fsynced while holding the one
+        // connection mutex, so a busy disk parked every caller behind it.
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 10000;",
+        )
+        .map_err(|e| RigError::new(format!("cannot configure {}: {e}", path.display())))?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| RigError::new(format!("cannot migrate {}: {e}", path.display())))?;
         add_missing_columns(&conn)
@@ -588,30 +595,40 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Stream one session's stored log frames in append order.
+    /// One session's newest stored log frames, in append order, stopping once
+    /// their text passes `max_bytes`.
     ///
-    /// The caller trims them to its ring as they arrive, so attaching to a
-    /// session with a large history costs the ring, not the whole table row set.
-    pub fn each_session_log_frame(
+    /// Rows are read newest first, so the cost is the ring the caller keeps,
+    /// not the session's whole history: a long-lived session's log grows
+    /// without bound, and reading all of it under the connection mutex stalled
+    /// every other store caller when a restart recovered many sessions at once.
+    pub fn tail_session_log_frames(
         &self,
         session_id: &str,
-        mut visit: impl FnMut(crate::session_logs::LogFrame),
-    ) -> Result<(), RigError> {
+        max_bytes: usize,
+    ) -> Result<Vec<crate::session_logs::LogFrame>, RigError> {
         let conn = self.lock();
         let mut stmt = conn
-            .prepare("SELECT frame_json FROM session_logs WHERE session_id = ?1 ORDER BY rowid")
+            .prepare(
+                "SELECT frame_json FROM session_logs WHERE session_id = ?1 ORDER BY rowid DESC",
+            )
             .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
         let mut rows = stmt
             .query(params![session_id])
             .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
-        while let Some(row) = rows
-            .next()
-            .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?
-        {
+        let mut frames = Vec::new();
+        let mut bytes = 0usize;
+        while bytes <= max_bytes {
+            let Some(row) = rows
+                .next()
+                .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?
+            else {
+                break;
+            };
             let json: String = row
                 .get(0)
                 .map_err(|e| RigError::new(format!("cannot read log frames: {e}")))?;
-            visit(
+            let frame =
                 serde_json::from_str(&json).unwrap_or_else(|_| crate::session_logs::LogFrame {
                     stream: crate::session_logs::LogStream::Process,
                     channel: None,
@@ -620,10 +637,12 @@ impl SessionStore {
                     at: String::new(),
                     kind: None,
                     tool: None,
-                }),
-            );
+                });
+            bytes += frame.text.len();
+            frames.push(frame);
         }
-        Ok(())
+        frames.reverse();
+        Ok(frames)
     }
 
     fn query_one(
