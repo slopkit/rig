@@ -389,7 +389,35 @@ pub struct StartServicesOpts {
     pub logs: Option<SessionLogStore>,
 }
 
+/// Start the session's services, rebind them to free ports and record the
+/// ports in `services.json`.
+///
+/// The start runs to the end even when the caller goes away. A caller is often
+/// a request: an editor's ACP `session/load` resumes the session and may hang
+/// up halfway. Cancelled there, the services already spawned keep running on
+/// ports `services.json` never learns, and every later turn posts its prompt to
+/// the old port and fails.
 pub async fn start_session_services(
+    session: &SessionRecord,
+    opts: StartServicesOpts,
+) -> Result<(), RigError> {
+    let session = session.clone();
+    run_to_completion(async move { start_services_now(&session, opts).await }).await
+}
+
+/// Run `work` in its own task and wait for it. Dropping the returned future
+/// does not cancel `work`.
+async fn run_to_completion<T, F>(work: F) -> Result<T, RigError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, RigError>> + Send + 'static,
+{
+    tokio::spawn(work)
+        .await
+        .map_err(|e| RigError::new(format!("service start task failed: {e}")))?
+}
+
+async fn start_services_now(
     session: &SessionRecord,
     opts: StartServicesOpts,
 ) -> Result<(), RigError> {
@@ -726,6 +754,30 @@ fn stop_pids(pids: &[u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn run_to_completion_finishes_after_the_caller_drops_it() {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let started = run_to_completion(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        // The caller gives up long before the work is done.
+        let gave_up = tokio::time::timeout(std::time::Duration::from_millis(5), started).await;
+        assert!(gave_up.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn run_to_completion_returns_the_work_error() {
+        let err = run_to_completion::<(), _>(async { Err(RigError::new("boom")) })
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "boom");
+    }
 
     #[test]
     fn acp_session_file_round_trips_in_the_home() {
