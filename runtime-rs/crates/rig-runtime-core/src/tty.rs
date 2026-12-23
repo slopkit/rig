@@ -115,6 +115,8 @@ pub fn tty_argv(session: &SessionRecord, surface: &TtySurface) -> Result<Vec<Str
         env: guard.env,
         extra_args: guard.extra_args,
         nix_store: fs.nix_store_mount(),
+        // Under a PTY: the terminal stays the process's controlling one.
+        session_id: Some(session.id.clone()),
         ..BwrapOpts::for_session(fs, command)
     })
 }

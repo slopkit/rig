@@ -73,8 +73,32 @@ pub(crate) struct AppState {
     pub(crate) acp_http: Arc<acp_transport::HttpRouters>,
 }
 
+/// Tests run in the test harness, which is not the helper: point the sandbox
+/// at the `rig-runtime` binary cargo built beside it. Returns whether it
+/// exists (cargo builds it for `cargo test -p rig-runtime`).
+#[cfg(test)]
+pub(crate) fn use_built_sandbox_helper() -> bool {
+    let Some(bin) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("rig-runtime")))
+        .filter(|bin| bin.is_file())
+    else {
+        return false;
+    };
+    rig_runtime_core::session_ns::enable_helper_at(bin.to_string_lossy().into_owned());
+    true
+}
+
+fn main() {
+    // `__rig-sandbox …`: this binary as the session sandbox helper. It must run
+    // before any thread exists, so before the tokio runtime.
+    rig_runtime_core::session_ns::helper_main();
+    rig_runtime_core::session_ns::enable_helper();
+    serve();
+}
+
 #[tokio::main]
-async fn main() {
+async fn serve() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

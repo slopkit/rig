@@ -522,7 +522,9 @@ async fn start_each(
         let argv = bwrap_enter_args(&BwrapOpts {
             clear_env: Some(true),
             env: guard.env,
+            session_id: Some(session.id.clone()),
             unshare_pid: true,
+            new_session: true,
             die_with_parent: true,
             extra_args: guard.extra_args,
             nix_store: fs.nix_store_mount(),

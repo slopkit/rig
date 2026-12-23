@@ -304,6 +304,13 @@ impl NixBackend {
             }
             None => session.secret_env(),
         };
+        // Hand the session its files (secret files were just written as the
+        // runtime) before any of its processes starts as the session user.
+        if let Some(fs) = session.fs.clone() {
+            tokio::task::spawn_blocking(move || crate::session_ns::own_session_files(&fs))
+                .await
+                .map_err(|e| RigError::new(format!("cannot hand the session its files: {e}")))??;
+        }
         let process_env = layered.clone();
         let mut service_env = layered;
         if let Some(fs) = session.fs.as_ref() {
@@ -518,6 +525,7 @@ impl Backend for NixBackend {
                 stop_session_processes(&record);
                 stop_session_services(&record).await;
                 stop_secret_guard_socket(&record.id);
+                crate::session_ns::stop_session_namespace(&record.id);
                 return Err(err);
             }
         }
@@ -569,6 +577,7 @@ impl Backend for NixBackend {
         stop_session_processes(record);
         stop_session_services(record).await;
         stop_secret_guard_socket(&record.id);
+        crate::session_ns::stop_session_namespace(&record.id);
         record.status = SessionStatus::Stopped;
         Ok(())
     }
@@ -577,6 +586,7 @@ impl Backend for NixBackend {
         stop_session_processes(record);
         stop_session_services(record).await;
         stop_secret_guard_socket(&record.id);
+        crate::session_ns::stop_session_namespace(&record.id);
         Ok(())
     }
 }

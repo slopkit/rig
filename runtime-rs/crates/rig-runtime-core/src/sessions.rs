@@ -1594,6 +1594,22 @@ impl SessionRegistry {
             Ok(records) => records,
             Err(_) => return,
         };
+        // A root runtime runs session processes as the session user: hand
+        // every session's files to it once (sessions an older runtime created
+        // are root's), so a stopped one resumes, and a live one restarts,
+        // with a home it can write.
+        let owned: Vec<_> = records.iter().filter_map(|r| r.fs.clone()).collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            for fs in owned {
+                if !Path::new(&fs.home_dir).exists() {
+                    continue;
+                }
+                if let Err(err) = crate::session_ns::own_session_files(&fs) {
+                    runtime_log(err.message);
+                }
+            }
+        })
+        .await;
         for record in records {
             if !matches!(
                 record.status,

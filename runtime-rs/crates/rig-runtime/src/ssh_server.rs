@@ -778,14 +778,15 @@ impl Job {
                 vec![shell, "--noprofile".into(), "--norc".into(), "-s".into()]
             }
         };
-        let (argv, guest_workdir) = match ws::enter_session(session, command, env) {
-            Ok(entered) => entered,
-            Err(err) => {
-                self.stderr(write, &Refusal::failed(err.message).message)
-                    .await;
-                return 1;
-            }
-        };
+        let (argv, guest_workdir) =
+            match ws::enter_session(session, command, env, self.terminal.is_some()) {
+                Ok(entered) => entered,
+                Err(err) => {
+                    self.stderr(write, &Refusal::failed(err.message).message)
+                        .await;
+                    return 1;
+                }
+            };
         let ran = match &self.terminal {
             Some(terminal) => run_pty(&argv, &guest_workdir, terminal, write, input).await,
             None => run_piped(&argv, write, input).await,
@@ -1328,6 +1329,10 @@ mod tests {
     #[tokio::test]
     async fn exec_runs_in_the_session_with_stdin_and_its_exit_status() {
         let Some(tools) = tools() else { return };
+        assert!(
+            crate::use_built_sandbox_helper(),
+            "no rig-runtime binary beside the tests: run `cargo test -p rig-runtime`"
+        );
         let runner = runner().await;
         let root = fake_root(runner.dir.path(), &tools);
         let id = seed(
@@ -1366,6 +1371,37 @@ mod tests {
         .await;
         assert_eq!(outcome.code, Some(0), "{:?}", outcome.stderr);
         let pid = outcome.stdout.trim().to_string();
+        // Every exec of the session shares one PID namespace, which holds
+        // nothing but the session: no runtime, no other session.
+        let outcome = exec(
+            &handle,
+            "n=0; for p in /proc/[0-9]*; do n=$((n+1)); done; echo $n; tr '\\0' ' ' < /proc/1/cmdline",
+            b"",
+        )
+        .await;
+        assert_eq!(outcome.code, Some(0), "{outcome:?}");
+        let mut lines = outcome.stdout.lines();
+        let count: usize = lines.next().unwrap_or("0").parse().unwrap_or(0);
+        assert!(count <= 8, "{}", outcome.stdout);
+        assert!(
+            lines.next().unwrap_or("").contains("bwrap"),
+            "{}",
+            outcome.stdout
+        );
+        let other = seed(
+            &runner.state,
+            runner.dir.path(),
+            "other",
+            &root,
+            SessionStatus::Idle,
+        );
+        let elsewhere = runner.connect(&other, &key).await;
+        let outcome = exec(&elsewhere, &format!("kill -0 {pid}"), b"").await;
+        assert_ne!(
+            outcome.code,
+            Some(0),
+            "another session sees {pid}: {outcome:?}"
+        );
         let outcome = exec(&handle, &format!("kill -0 {pid} && kill {pid}"), b"").await;
         assert_eq!(outcome.code, Some(0), "{outcome:?}");
 

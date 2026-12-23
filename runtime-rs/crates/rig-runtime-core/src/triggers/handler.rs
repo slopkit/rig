@@ -61,6 +61,8 @@ pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
             let ok = bwrap_enter_args(&BwrapOpts {
                 clear_env: Some(true),
                 env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                session_id: opts.session_id.clone(),
+                new_session: true,
                 ..BwrapOpts::for_session(fs, opts.argv.clone())
             });
             match ok {

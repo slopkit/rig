@@ -214,6 +214,18 @@ pub fn ensure_secret_guard_socket(
             sock_path.display()
         ))
     })?;
+    // The guarded process runs as the session user, which owns the home
+    // (`session_ns::own_session_files`); connecting needs write on the socket.
+    if crate::session_ns::runtime_is_root() {
+        if let Some(home) = sock_path.parent().map(|dir| dir.join("home")) {
+            if let Ok(meta) = std::fs::metadata(&home) {
+                use std::os::unix::fs::MetadataExt as _;
+                std::os::unix::fs::lchown(sock_path, Some(meta.uid()), Some(meta.gid())).map_err(
+                    |e| RigError::new(format!("secretGuard: cannot hand the socket over: {e}")),
+                )?;
+            }
+        }
+    }
     listener
         .set_nonblocking(true)
         .map_err(|e| RigError::new(format!("secretGuard: {e}")))?;

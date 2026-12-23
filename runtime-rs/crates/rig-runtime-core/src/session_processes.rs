@@ -94,6 +94,8 @@ pub fn start_session_processes(
             env: guard.env,
             extra_args: guard.extra_args,
             nix_store: fs.nix_store_mount(),
+            session_id: Some(session.id.clone()),
+            new_session: true,
             ..BwrapOpts::for_session(fs, command)
         })?;
         let mut child = Command::new(&argv[0])

@@ -265,7 +265,16 @@ pub struct BwrapOpts {
     pub clear_env: Option<bool>,
     /// Extra variables to set inside the sandbox (values are literal), in order.
     pub env: Vec<(String, String)>,
+    /// The session this process belongs to. Set, it joins the session's user
+    /// and PID namespaces ([`crate::session_ns`]), so it sees the session's
+    /// other processes and nothing else.
+    pub session_id: Option<String>,
+    /// A PID namespace of its own: a child of the session's when it joins one
+    /// (services, so stopping one kills its whole tree).
     pub unshare_pid: bool,
+    /// `--new-session`: no controlling terminal to inject keystrokes into.
+    /// Every process with pipes; a PTY needs its terminal for job control.
+    pub new_session: bool,
     pub die_with_parent: bool,
     /// Extra bwrap args inserted before the command (secretGuard socket bind).
     pub extra_args: Vec<String>,
@@ -306,7 +315,28 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
         }
     }
     let bwrap = resolve_bwrap()?;
-    Ok(build_argv(&bwrap, bwrap_keep_host_env(), opts))
+    // A root runtime never runs a session process as root: the helper drops
+    // to the session's identity, and bwrap then runs unprivileged.
+    let identity = crate::session_ns::identity_at(&opts.home_dir, &opts.workdir_host_path);
+    let ns = opts
+        .session_id
+        .as_deref()
+        .and_then(|id| crate::session_ns::session_namespace(id, &bwrap, identity));
+    let argv = if ns.is_some() {
+        build_argv(&bwrap, bwrap_keep_host_env(), opts)
+    } else {
+        // No session namespace to join: a namespace of its own, so it still
+        // sees neither the runtime nor other sessions.
+        build_argv(
+            &bwrap,
+            bwrap_keep_host_env(),
+            &BwrapOpts {
+                unshare_pid: true,
+                ..opts.clone()
+            },
+        )
+    };
+    Ok(crate::session_ns::wrap(argv, identity, ns))
 }
 
 /// Point `$HOME/workdir` at the guest path for a session whose workdir is bound
@@ -412,9 +442,15 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
     if opts.unshare_pid {
         argv.push("--unshare-pid".to_string());
     }
+    if opts.new_session {
+        argv.push("--new-session".to_string());
+    }
     if opts.die_with_parent {
         argv.push("--die-with-parent".to_string());
     }
+    // No capability, not even in the sandbox's own user namespace.
+    argv.push("--cap-drop".to_string());
+    argv.push("ALL".to_string());
     argv.push("--ro-bind".to_string());
     argv.push(opts.root_store_path.clone());
     argv.push("/".to_string());
@@ -679,6 +715,8 @@ mod tests {
     /// Mirrors the TS `BINDS` fixture (without the leading binary/clearenv).
     fn binds() -> Vec<String> {
         let mut expected = vec![
+            "--cap-drop".to_string(),
+            "ALL".to_string(),
             "--ro-bind".to_string(),
             "/nix/store/abc-root".to_string(),
             "/".to_string(),
