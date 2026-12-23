@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
-use crate::core::card::{fake_pulls, CardVersion, RepoCatalog};
+use crate::core::card::{CardVersion, RepoCatalog};
 use crate::core::error::RigError;
 use crate::core::output::Output;
 use crate::core::root::require_kit_root;
@@ -99,7 +99,6 @@ pub fn generate_cards_from_catalog(
                 tag: tag.to_string(),
                 published_at,
                 size_bytes: LAYER_PREVIEW_SIZE,
-                pulls: fake_pulls(name, tag),
             }],
             flake: None,
         });
@@ -150,7 +149,6 @@ pub fn generate_cards_from_catalog(
                 tag: tag.to_string(),
                 published_at,
                 size_bytes: AGENT_PREVIEW_SIZE,
-                pulls: fake_pulls(name, tag),
             }],
         });
         let avatar = avatar_file(root, name);

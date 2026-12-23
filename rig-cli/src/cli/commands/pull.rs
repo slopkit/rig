@@ -15,9 +15,9 @@ use crate::registry::pull::{
     find_kit_config, is_image_pull_ref, layer_cache_dir, load_kit_config, pull_image, pull_layer,
     realize_pulled_image, KitConfig,
 };
-use rig_core::analytics::event::{AgentKind, AnalyticsErrorCategory, AnalyticsResult};
+use rig_core::analytics::event::{AgentKind, AnalyticsErrorCategory, AnalyticsResult, PullTrigger};
 use rig_core::analytics::lifecycle::{self, PullCompleted};
-use rig_core::analytics::sanitize::sanitize_agent_ref;
+use rig_core::analytics::sanitize::{sanitize_agent_ref, sanitize_repository};
 use rig_nix::system::host_nix_system;
 
 pub fn run(root: &Path, reference: &str, out: &Output) -> i32 {
@@ -172,6 +172,8 @@ fn emit_success(reference: &str, kind: AgentKind, bytes: Option<u64>, started: I
         name,
         kind,
         tag,
+        repository: sanitize_repository(reference),
+        trigger: PullTrigger::Pull,
         result: AnalyticsResult::Success,
         bytes,
         error_category: AnalyticsErrorCategory::None,
@@ -187,6 +189,8 @@ fn emit_failure(reference: &str, kind: AgentKind, err: &RigError, started: Insta
         name,
         kind,
         tag,
+        repository: sanitize_repository(reference),
+        trigger: PullTrigger::Pull,
         result: AnalyticsResult::Failure,
         bytes: None,
         error_category: lifecycle::error_category_for(err),

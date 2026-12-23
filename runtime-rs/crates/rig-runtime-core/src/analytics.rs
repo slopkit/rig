@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use rig_core::analytics::event::{
+    agent_pull_completed, AgentKind, AgentPullCompletedInput, PullTrigger,
+};
+use rig_core::analytics::event::{
     session_completed, session_created, session_resumed, session_started, session_suspended,
     session_turn_completed, trigger_handled, SessionCompletedInput, SessionCreatedInput,
     SessionStartedInput, SessionSuspendedInput, SessionTurnCompletedInput, TriggerHandledInput,
@@ -12,7 +15,10 @@ use rig_core::analytics::event::{
 use rig_core::analytics::event::{AnalyticsErrorCategory, AnalyticsEvent, AnalyticsResult};
 use rig_core::analytics::install_id::load_silent as load_install_id;
 use rig_core::analytics::lifecycle::record_operation;
-use rig_core::analytics::sanitize::{sanitize_agent_ref, sanitize_runtime_url};
+use rig_core::analytics::sanitize::{
+    sanitize_agent_ref, sanitize_repository, sanitize_runtime_url,
+};
+use rig_core::core::image_ref::ImageKind;
 use rig_core::core::time::now_millis;
 
 use crate::session::SessionRecord;
@@ -39,8 +45,44 @@ fn sessions() -> &'static Mutex<HashMap<String, SessionStats>> {
 /// `block_on`, which panics if called from inside the runtime's tokio workers.
 fn record(event: &AnalyticsEvent) {
     let event = event.clone();
+    // Outside a tokio runtime (a blocking caller, a plain test) there is no
+    // worker to block, so send in place.
+    if tokio::runtime::Handle::try_current().is_err() {
+        record_operation(&event);
+        return;
+    }
     // Detached: the JoinHandle is intentionally dropped.
     let _handle = tokio::task::spawn_blocking(move || record_operation(&event));
+}
+
+/// An `agent.pull.completed` (trigger `run`) for an image a session start had
+/// to download because its closure was missing from the runtime's store. A
+/// start that only re-reads the card is not a pull and records nothing.
+pub fn record_run_pull(image: &str, kind: ImageKind, bytes: Option<u64>, duration_ms: u64) {
+    if skip_analytics() {
+        return;
+    }
+    let Some((name, tag)) = ref_of(image) else {
+        return;
+    };
+    let built = agent_pull_completed(&AgentPullCompletedInput {
+        anonymous_id: anonymous_id(),
+        name,
+        kind: match kind {
+            ImageKind::Agent => AgentKind::Agent,
+            ImageKind::Layer => AgentKind::Layer,
+        },
+        tag,
+        repository: sanitize_repository(image),
+        trigger: PullTrigger::Run,
+        result: AnalyticsResult::Success,
+        bytes,
+        error_category: AnalyticsErrorCategory::None,
+        duration_ms,
+    });
+    if let Ok(event) = built {
+        record(&event);
+    }
 }
 
 fn skip_analytics() -> bool {

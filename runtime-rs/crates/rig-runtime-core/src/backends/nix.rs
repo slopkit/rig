@@ -187,12 +187,21 @@ impl NixBackend {
         reference: &str,
         system: rig_nix::system::NixSystem,
     ) -> Result<(PullResult, RealizedImage), RigError> {
+        let started = std::time::Instant::now();
         if rig_core::oci::registry::is_oci_ref(reference) {
-            let (pulled, realized, _) = rig_core::oci::registry::pull_oci_and_record(
+            let (pulled, realized, oci) = rig_core::oci::registry::pull_oci_and_record(
                 reference,
                 system.as_str(),
                 &self.data_dir,
             )?;
+            if !oci.copied.is_empty() {
+                crate::analytics::record_run_pull(
+                    &pulled.image,
+                    pulled.card.kind,
+                    None,
+                    elapsed_ms(started),
+                );
+            }
             return Ok((pulled, realized));
         }
         let cfg = KitConfig {
@@ -206,7 +215,19 @@ impl NixBackend {
                 pulled.image
             )));
         }
-        let realized = realize_pulled_image(&pulled, &self.data_dir.join("store"))?;
+        let dest_store = self.data_dir.join("store");
+        // Only a closure that is not in the store yet is a download; a start
+        // that finds it present just refreshed the card.
+        let fresh = realized_if_present(&pulled, &dest_store).is_none();
+        let realized = realize_pulled_image(&pulled, &dest_store)?;
+        if fresh {
+            crate::analytics::record_run_pull(
+                &pulled.image,
+                pulled.card.kind,
+                Some(pulled.card.size_bytes),
+                elapsed_ms(started),
+            );
+        }
         let mut db = open_rig_db(&self.data_dir)?;
         record_pulled_image(
             &mut db,
@@ -576,6 +597,10 @@ fn workdir_kind(workdir: &WorkdirSpec) -> &'static str {
         WorkdirSpec::Clone { .. } => "clone",
         WorkdirSpec::Persistent { .. } => "persistent",
     }
+}
+
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
