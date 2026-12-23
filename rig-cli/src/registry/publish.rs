@@ -339,6 +339,30 @@ fn write_card_objects(
     Ok(())
 }
 
+/// Rewrite `card.json` and the HTML page of an unchanged image from its
+/// stored card, so a page follows the current renderer (the live pull counts
+/// on repo.slopkit.dev, for one) without a rebuild or a new tag. The avatar
+/// and the cache are left alone.
+fn refresh_card_page(
+    client: &S3Client,
+    image_ref: &ImageRef,
+    card: &ArtifactCard,
+) -> Result<(), RigError> {
+    let html = render_artifact_card(card);
+    let json = serde_json::to_string_pretty(card)
+        .map_err(|e| RigError::new(format!("cannot encode card.json: {e}")))?;
+    for prefix in card_prefixes(image_ref, card) {
+        put_text(
+            client,
+            &format!("{prefix}/card.json"),
+            &json,
+            "application/json",
+        )?;
+        put_text(client, &prefix, &html, "text/html; charset=utf-8")?;
+    }
+    Ok(())
+}
+
 /// The tag's object prefix, then one per distinct digest in the card.
 fn card_prefixes(image_ref: &ImageRef, card: &ArtifactCard) -> Vec<String> {
     let mut prefixes = vec![object_prefix(image_ref)];
@@ -623,11 +647,13 @@ fn publish_layer_image(
                 store_path.as_str()
             }
         ));
+        let card = remote_prev.expect("checked is_some");
+        refresh_card_page(client, &reference, &card)?;
         return Ok(PublishedLayer {
             reference: reference.clone(),
             store_path,
             uploaded: 0,
-            card: remote_prev.expect("checked is_some"),
+            card,
             unchanged: true,
         });
     }
@@ -794,11 +820,13 @@ fn publish_image_with_client(
             system,
             synced,
         )?;
+        // An unchanged image still rewrites the home page, so it follows the
+        // current renderer.
         if !published.unchanged {
             upsert_catalog_entry(&mut catalog, catalog_entry_from_card(&published.card));
-            log("writing catalog");
-            write_repo_home(client, root, &catalog)?;
         }
+        log("writing catalog");
+        write_repo_home(client, root, &catalog)?;
         return Ok(PublishResult {
             image: format_image_ref(&published.reference),
             website: website_url(&published.reference),
@@ -899,11 +927,12 @@ fn publish_image_with_client(
             "agent {}: unchanged ({store_path})",
             reference.name
         ));
-        let totals = publish_totals(&layer_results);
-        if layer_results.iter().any(|published| !published.unchanged) {
-            log("writing catalog");
-            write_repo_home(client, root, &catalog)?;
+        if let Some(card) = remote_prev.as_ref() {
+            refresh_card_page(client, reference, card)?;
         }
+        let totals = publish_totals(&layer_results);
+        log("writing catalog");
+        write_repo_home(client, root, &catalog)?;
         return Ok(PublishResult {
             image: format_image_ref(reference),
             website: website_url(reference),
