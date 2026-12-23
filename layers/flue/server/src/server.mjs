@@ -15,6 +15,7 @@ import { createProvider, envApiKeyAuth } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { acpUpdateFromChunk, acpUpdatesFromChunks } from "./acp-updates.mjs";
 import { describeError } from "./describe-error.mjs";
+import { createSubmissionChunkFilter } from "./submission-chunks.mjs";
 import { installPortableHooks, loadModel } from "./portable-hooks.mjs";
 import { loadProviderConfigs, registerProviders } from "./providers.mjs";
 import { createSubmissionScope, scopeAdapter } from "./submission-scope.mjs";
@@ -163,12 +164,26 @@ async function handle(request, response) {
       if (!stream) usageUpdates.push(update);
       else if (!response.writableEnded) writeNdjson(response, { update });
     });
+    // `read()` replays the conversation from its origin: keep this
+    // submission's chunks, each once, and on a re-delivery only those after
+    // the runtime's `after` (see submission-chunks.mjs).
+    const ownChunk = createSubmissionChunkFilter(receipt.submissionId, {
+      after: body.after,
+    });
     const reply = await agent.read(receipt, {
       onEvent(chunk) {
+        if (!ownChunk(chunk)) return;
         chunks.push(chunk);
         if (!stream) return;
         const update = acpUpdateFromChunk(chunk);
-        if (update) writeNdjson(response, { update });
+        // `cursor` is what the runtime sends back as `after` if this
+        // connection breaks before the submission settles.
+        if (update) {
+          writeNdjson(response, {
+            update,
+            ...(chunk.position ? { cursor: chunk.position } : {}),
+          });
+        }
       },
     });
     const result = {

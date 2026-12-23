@@ -56,6 +56,24 @@ where
     F: FnOnce(UpdateCallback) -> Fut,
     Fut: std::future::Future<Output = HarnessRunResult>,
 {
+    enqueue_session_turn_recording(session, work, bridge, turn_id, true, run).await
+}
+
+/// [`enqueue_session_turn`], recording the prompt only when `record_prompt`:
+/// a re-delivered turn whose first run already recorded it passes `false`, so
+/// the transcript holds the prompt once.
+pub async fn enqueue_session_turn_recording<F, Fut>(
+    session: &SessionRecord,
+    work: Option<&SessionWork>,
+    bridge: &AcpBridge,
+    turn_id: Option<&str>,
+    record_prompt: bool,
+    run: F,
+) -> HarnessRunResult
+where
+    F: FnOnce(UpdateCallback) -> Fut,
+    Fut: std::future::Future<Output = HarnessRunResult>,
+{
     let session_id = session.id.clone();
     let prompt = work.and_then(|w| w.prompt.clone()).unwrap_or_default();
     let bridge = bridge.clone();
@@ -66,7 +84,9 @@ where
         let turn_id = turn_id.clone();
         async move {
             bridge.set_active_turn(&session_id, turn_id.as_deref());
-            begin_session_turn(&bridge, &session_id, &prompt);
+            if record_prompt {
+                begin_session_turn(&bridge, &session_id, &prompt);
+            }
             let on_update = bridge_update_callback(&bridge, &session_id);
             let result = fill_empty_error_output(run(on_update).await);
             complete_session_turn(
@@ -192,6 +212,7 @@ mod tests {
                                 &url,
                                 json!({"prompt": "hi"}),
                                 Some(on_update),
+                                None,
                                 Some(WorkTimeouts {
                                     start_ms: 5_000,
                                     idle_ms: 5_000,

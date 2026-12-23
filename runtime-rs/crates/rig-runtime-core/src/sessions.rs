@@ -20,13 +20,13 @@ use crate::acp::AcpBridge;
 use crate::backends::firecracker::FirecrackerBackend;
 use crate::backends::nix::NixBackend;
 use crate::backends::Backend;
-use crate::harness_runner::run_session_harness;
+use crate::harness_runner::{run_session_harness, CursorCallback, TurnDelivery};
 use crate::log::runtime_log;
 use crate::session::{
     PendingTurn, SessionLifecycle, SessionRecord, SessionSpec, SessionStatus, SessionWork,
 };
 use crate::session_names::allocate_session_name;
-use crate::session_turn::enqueue_session_turn;
+use crate::session_turn::enqueue_session_turn_recording;
 use crate::store::SessionStore;
 
 /// How long an inline turn waits for a session that is still `creating` to
@@ -806,6 +806,8 @@ impl SessionRegistry {
                 key: key.clone(),
                 work: work.clone(),
                 receipt: None,
+                started: false,
+                cursor: None,
             });
             let _ = self.db.upsert(&session);
         }
@@ -1811,6 +1813,8 @@ async fn enqueue_with_drain(
             key: key.clone(),
             work: work.clone(),
             receipt: None,
+            started: false,
+            cursor: None,
         });
         let _ = db.upsert(&fresh);
     }
@@ -1830,15 +1834,24 @@ async fn run_and_settle(
     turn_id: Option<String>,
 ) -> crate::harness_runner::HarnessRunResult {
     let started = std::time::Instant::now();
+    // A re-delivery of an interrupted turn: its prompt is already in the
+    // transcript when it started, and `cursor` is how far its updates got.
+    let resumed = session
+        .pending_turn
+        .as_ref()
+        .filter(|pending| !key.is_empty() && pending.key == key);
+    let record_prompt = !resumed.is_some_and(|pending| pending.started);
+    let after = resumed.and_then(|pending| pending.cursor.clone());
     let session_for_run = session.clone();
     let work_for_run = work.clone();
     let key_for_run = key.clone();
     let status_db = db.clone();
-    let result = enqueue_session_turn(
+    let result = enqueue_session_turn_recording(
         &session,
         Some(&work),
         &bridge,
         turn_id.as_deref(),
+        record_prompt,
         |on_update| async move {
             // Flip to `running` only once the FIFO admits this turn, and back to
             // `idle` when it finishes, so the web/API status reflects whether
@@ -1846,25 +1859,30 @@ async fn run_and_settle(
             // avoids a queued turn marking an idle session running while an
             // earlier turn is the one still executing.
             set_live_status(&status_db, &session_for_run.id, SessionStatus::Running);
-            let turn_key = if key_for_run.is_empty() {
-                None
-            } else {
-                Some(key_for_run.as_str())
-            };
-            let result = run_session_harness(
-                &session_for_run,
-                Some(&work_for_run),
-                Some(on_update),
-                turn_key,
-            )
-            .await
-            .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
-                code: 1,
-                stop_reason: "error".into(),
-                output: err.message,
-                transient: true,
-                ..Default::default()
+            let turn = (!key_for_run.is_empty()).then(|| {
+                update_pending_turn(&status_db, &session_for_run.id, &key_for_run, |pending| {
+                    pending.started = true;
+                });
+                TurnDelivery {
+                    on_cursor: Some(pending_cursor_saver(
+                        status_db.clone(),
+                        session_for_run.id.clone(),
+                        key_for_run.clone(),
+                    )),
+                    key: key_for_run.clone(),
+                    after,
+                }
             });
+            let result =
+                run_session_harness(&session_for_run, Some(&work_for_run), Some(on_update), turn)
+                    .await
+                    .unwrap_or_else(|err| crate::harness_runner::HarnessRunResult {
+                        code: 1,
+                        stop_reason: "error".into(),
+                        output: err.message,
+                        transient: true,
+                        ..Default::default()
+                    });
             set_live_status(&status_db, &session_for_run.id, SessionStatus::Idle);
             touch_last_active(&status_db, &session_for_run.id);
             result
@@ -1873,6 +1891,12 @@ async fn run_and_settle(
     .await;
     if let Some(receipt) = result.receipt.clone() {
         update_pending_receipt(&db, &session.id, receipt);
+    }
+    // The throttled saves may lag; the turn's last cursor is exact.
+    if let Some(cursor) = result.cursor.clone().filter(|_| !key.is_empty()) {
+        update_pending_turn(&db, &session.id, &key, |pending| {
+            pending.cursor = Some(cursor);
+        });
     }
     if !key.is_empty() && !result.transient {
         clear_pending_turn(&db, &session.id);
@@ -1920,6 +1944,48 @@ fn clear_pending_turn(db: &SessionStore, id: &str) {
         record.pending_turn = None;
         let _ = db.upsert(&record);
     }
+}
+
+/// Change the pending turn `key` of session `id`, if it is still the pending one.
+fn update_pending_turn(
+    db: &SessionStore,
+    id: &str,
+    key: &str,
+    change: impl FnOnce(&mut PendingTurn),
+) {
+    if let Ok(Some(mut record)) = db.get(id) {
+        if let Some(pending) = record
+            .pending_turn
+            .as_mut()
+            .filter(|pending| pending.key == key)
+        {
+            change(pending);
+            let _ = db.upsert(&record);
+        }
+    }
+}
+
+/// How often a streaming turn saves its cursor. Each update already costs a
+/// transcript row; saving the session record for every token would double the
+/// writes, so a crash may repeat at most this much of the turn.
+const PENDING_CURSOR_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Save the cursors a work service streams onto the pending turn, at most once
+/// per [`PENDING_CURSOR_SAVE_INTERVAL`].
+fn pending_cursor_saver(db: SessionStore, id: String, key: String) -> CursorCallback {
+    let last_saved = std::sync::Mutex::new(None::<Instant>);
+    Arc::new(move |cursor: &Value| {
+        {
+            let mut last = last_saved.lock().expect("cursor save time");
+            if last.is_some_and(|at| at.elapsed() < PENDING_CURSOR_SAVE_INTERVAL) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        update_pending_turn(&db, &id, &key, |pending| {
+            pending.cursor = Some(cursor.clone());
+        });
+    })
 }
 
 fn update_pending_receipt(db: &SessionStore, id: &str, receipt: Value) {
@@ -2242,6 +2308,185 @@ mod tests {
                 );
                 expected
             }
+        );
+    }
+
+    /// A work service on a std thread that answers one POST per script, in
+    /// order, with a chunked NDJSON body, and hands back each request body.
+    fn scripted_work_service(
+        scripts: Vec<Vec<serde_json::Value>>,
+    ) -> (u16, std::sync::mpsc::Receiver<serde_json::Value>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind work service");
+        let port = listener.local_addr().expect("work service address").port();
+        let (bodies, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for frames in scripts {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let body = loop {
+                    let Ok(read) = socket.read(&mut buffer) else {
+                        return;
+                    };
+                    request.extend_from_slice(&buffer[..read]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= length {
+                            break body.to_string();
+                        }
+                    }
+                    if read == 0 {
+                        return;
+                    }
+                };
+                let _ = bodies.send(serde_json::from_str(&body).unwrap_or_default());
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ntransfer-encoding: chunked\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes());
+                let settles = frames.last().is_some_and(|frame| frame.get("ok").is_some());
+                for frame in frames {
+                    let line = format!("{frame}\n");
+                    let _ = socket.write_all(format!("{:x}\r\n", line.len()).as_bytes());
+                    let _ = socket.write_all(line.as_bytes());
+                    let _ = socket.write_all(b"\r\n");
+                }
+                // Without a settlement, no terminating chunk: the connection
+                // reads as one that broke mid-turn.
+                if settles {
+                    let _ = socket.write_all(b"0\r\n\r\n");
+                }
+                let _ = socket.flush();
+            }
+        });
+        (port, received)
+    }
+
+    #[tokio::test]
+    async fn a_redelivered_turn_resumes_after_what_the_transcript_already_holds() {
+        let chunk = |n: u64| {
+            serde_json::json!({
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("part {n}")}},
+                "cursor": {"batch": n, "index": 0}
+            })
+        };
+        let receipt = serde_json::json!({"receipt": {"submissionId": "sub_ik_1"}});
+        let (port, bodies) = scripted_work_service(vec![
+            // The first delivery breaks after two updates.
+            vec![receipt.clone(), chunk(1), chunk(2)],
+            // The re-delivery streams only what came after them, then settles.
+            vec![
+                receipt,
+                chunk(3),
+                serde_json::json!({"ok": true, "stopReason": "end_turn", "output": "done", "code": 0}),
+            ],
+        ]);
+
+        let (dir, registry) = registry();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("harness.json"), r#"{"mode": "service"}"#).unwrap();
+        std::fs::write(
+            home.join("services.json"),
+            serde_json::json!({"services": {"flue": {
+                "command": ["flue-agent-server"],
+                "work": {"kind": "http", "url": format!("http://127.0.0.1:{port}/v1/prompt")}
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        // The bridge is one per process and other tests swap its store, so
+        // the session id is unique and its transcript is held in memory from
+        // the start (`transcript` marks it loaded).
+        let id = format!("s-resume-{}", uuid::Uuid::new_v4());
+        assert!(registry.bridge().transcript(&id).is_empty());
+        let mut session = running_session(&registry, &id);
+        session.fs = Some(
+            serde_json::from_value(serde_json::json!({
+                "homeDir": home.to_string_lossy(),
+                "workdirHostPath": dir.path().to_string_lossy(),
+                "rootStorePath": "/nix/store/none",
+            }))
+            .unwrap(),
+        );
+        let work = SessionWork {
+            prompt: Some("do the thing".into()),
+            context: None,
+        };
+        session.pending_turn = Some(PendingTurn {
+            key: "turn-1".into(),
+            work: work.clone(),
+            receipt: None,
+            started: false,
+            cursor: None,
+        });
+        registry.db.upsert(&session).unwrap();
+
+        let first = run_and_settle(
+            registry.db.clone(),
+            registry.bridge().clone(),
+            session,
+            work,
+            "turn-1".into(),
+            None,
+        )
+        .await;
+        assert!(first.transient, "{}", first.output);
+        let first_body = bodies.recv().unwrap();
+        assert_eq!(first_body["idempotencyKey"], "turn-1");
+        assert!(first_body.get("after").is_none(), "{first_body}");
+        let pending = registry.db.get(&id).unwrap().unwrap().pending_turn.unwrap();
+        assert!(pending.started);
+        assert_eq!(
+            pending.cursor,
+            Some(serde_json::json!({"batch": 2, "index": 0}))
+        );
+
+        let fresh = registry.db.get(&id).unwrap().unwrap();
+        let second = registry.resume_pending_turn(&fresh).await.unwrap();
+        assert_eq!(second.stop_reason, "end_turn", "{}", second.output);
+        let second_body = bodies.recv().unwrap();
+        assert_eq!(second_body["idempotencyKey"], "turn-1");
+        assert_eq!(
+            second_body["after"],
+            serde_json::json!({"batch": 2, "index": 0})
+        );
+        assert!(registry
+            .db
+            .get(&id)
+            .unwrap()
+            .unwrap()
+            .pending_turn
+            .is_none());
+
+        // The break itself stays in the transcript as an error chunk.
+        let (errors, texts): (Vec<_>, Vec<_>) = registry
+            .bridge()
+            .transcript(&id)
+            .into_iter()
+            .partition(|update| update.update["_meta"][crate::acp::ERROR_META_KEY] == true);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let texts: Vec<String> = texts
+            .into_iter()
+            .filter_map(|update| {
+                update.update["content"]["text"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            ["do the thing", "part 1", "part 2", "part 3"],
+            "the prompt and every update are recorded once"
         );
     }
 

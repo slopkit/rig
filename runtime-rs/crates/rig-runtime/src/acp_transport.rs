@@ -1700,12 +1700,12 @@ async fn run_prompt_turn(
     let mut cancelled = Box::pin(cancellation.cancelled());
 
     enum Outcome {
-        Done(HarnessRunResult),
+        Done(Box<HarnessRunResult>),
         Cancelled,
     }
     let outcome = loop {
         tokio::select! {
-            result = &mut turn => break Outcome::Done(result),
+            result = &mut turn => break Outcome::Done(Box::new(result)),
             res = cancel_rx.changed(), if cancel_open => {
                 match res {
                     Ok(()) => {
