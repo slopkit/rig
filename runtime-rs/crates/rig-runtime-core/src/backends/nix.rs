@@ -417,6 +417,10 @@ impl Backend for NixBackend {
         Ok(self.resolve_outputs(agent, None, None).await?.materialize)
     }
 
+    async fn resolve_root(&self, agent: &str) -> Result<String, RigError> {
+        Ok(self.resolve_outputs(agent, None, None).await?.root)
+    }
+
     async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError> {
         let label = spec.name.clone().unwrap_or_else(|| spec.id.clone());
         let workdir = spec.workdir.clone().unwrap_or(WorkdirSpec::Persistent {

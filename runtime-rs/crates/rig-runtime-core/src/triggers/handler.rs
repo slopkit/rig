@@ -1,6 +1,7 @@
-//! Trigger handler spawn. Handlers are argv commands executed inside the
-//! session sandbox (Q28(2)); stdin is the JSON envelope, env is a minimal
-//! host allowlist plus the agent's secretspec values.
+//! Trigger handler spawn. Handlers are argv commands executed inside a
+//! sandbox, never on the host (Q28(2)): the session's when the trigger has
+//! one, else a throwaway one on the agent's session root. stdin is the JSON
+//! envelope, env is the agent's secretspec values and nothing of the host.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +13,8 @@ use crate::session_fs::SessionFs;
 use crate::session_logs::{LogAppend, LogCategory, ProcessChannel, SessionLogStore};
 
 pub const DEFAULT_HANDLER_TIMEOUT_MS: u64 = 10_000;
-const ENV_ALLOWLIST: [&str; 3] = ["PATH", "HOME", "TERM"];
+/// Where throwaway handler sandboxes keep their home, under the data dir.
+pub const TRIGGER_HOMES_DIR: &str = "trigger-homes";
 
 #[derive(Clone, Default)]
 pub struct HandlerSpawnOptions {
@@ -25,6 +27,10 @@ pub struct HandlerSpawnOptions {
     pub timeout_ms: u64,
     pub logs: Option<SessionLogStore>,
     pub session_id: Option<String>,
+    /// The agent's session root, for a handler without a session (`fs`).
+    pub agent_root: Option<String>,
+    /// The runtime's data dir: a throwaway sandbox's home lives under it.
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -33,17 +39,87 @@ pub struct HandlerSpawnResult {
     pub timed_out: bool,
 }
 
+/// The handler's variables: its secrets. The sandbox sets `HOME`, `PATH` and
+/// `TERM` itself; nothing of the runtime's environment crosses.
 fn handler_env(secrets: &[(String, String)]) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    for name in ENV_ALLOWLIST {
-        if let Ok(value) = std::env::var(name) {
-            env.insert(name.to_string(), value);
-        }
+    secrets.iter().cloned().collect()
+}
+
+/// A throwaway home and empty workdir for a handler that has no session,
+/// owned by the session user. Removed on drop.
+struct TempHome {
+    dir: std::path::PathBuf,
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
-    for (key, value) in secrets {
-        env.insert(key.clone(), value.clone());
+}
+
+fn throwaway_sandbox(
+    opts: &HandlerSpawnOptions,
+    env: &BTreeMap<String, String>,
+) -> Result<(Vec<String>, TempHome), RigError> {
+    let root = opts
+        .agent_root
+        .as_deref()
+        .filter(|root| !root.is_empty())
+        .ok_or_else(|| RigError::new("no session and no session root for the agent"))?;
+    let data_dir = opts
+        .data_dir
+        .as_deref()
+        .ok_or_else(|| RigError::new("no data dir for a throwaway home"))?;
+    // `<data>/trigger-homes/<uuid>/home`: the session layout's depth, so the
+    // session user is the configured one and traversal is granted the same way.
+    let dir = data_dir
+        .join(TRIGGER_HOMES_DIR)
+        .join(uuid::Uuid::new_v4().to_string());
+    let temp = TempHome { dir: dir.clone() };
+    let home = dir.join("home");
+    let workdir = dir.join("workdir");
+    for path in [&home, &workdir] {
+        std::fs::create_dir_all(path)
+            .map_err(|e| RigError::new(format!("cannot create {}: {e}", path.display())))?;
     }
-    env
+    let fs = SessionFs {
+        home_dir: home.to_string_lossy().into_owned(),
+        workdir_host_path: workdir.to_string_lossy().into_owned(),
+        guest_workdir: crate::bwrap::GUEST_WORKDIR.to_string(),
+        root_store_path: root.to_string(),
+        nix_upper: None,
+        nix_work: None,
+        nix_state: None,
+        nix_bin: None,
+        materialize_path: None,
+    };
+    crate::session_ns::own_session_files(&fs)?;
+    // The handler scripts (`./triggers/handlers/…`) are in the materialized
+    // home, read-only.
+    let mut extra_args = Vec::new();
+    let triggers = std::path::Path::new(&opts.home).join("triggers");
+    if triggers.is_dir() {
+        extra_args.extend([
+            "--ro-bind".to_string(),
+            triggers.to_string_lossy().into_owned(),
+            format!("{}/triggers", crate::bwrap::GUEST_HOME),
+        ]);
+    }
+    // No session id: no holder to join, so a PID namespace of its own.
+    let argv = bwrap_enter_args(&BwrapOpts {
+        root_store_path: fs.root_store_path.clone(),
+        home_dir: fs.home_dir.clone(),
+        workdir_host_path: fs.workdir_host_path.clone(),
+        guest_workdir: Some(fs.guest_workdir.clone()),
+        command: opts.argv.clone(),
+        clear_env: Some(true),
+        env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        unshare_pid: true,
+        new_session: true,
+        extra_args,
+        ..Default::default()
+    })?;
+    Ok((argv, temp))
 }
 
 pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
@@ -56,26 +132,40 @@ pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
         opts.timeout_ms
     };
     let env = handler_env(&opts.secrets);
-    let (program, args) = match &opts.fs {
-        Some(fs) => {
-            let ok = bwrap_enter_args(&BwrapOpts {
-                clear_env: Some(true),
-                env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                session_id: opts.session_id.clone(),
-                new_session: true,
-                ..BwrapOpts::for_session(fs, opts.argv.clone())
-            });
-            match ok {
-                Ok(argv) => (argv[0].clone(), argv[1..].to_vec()),
-                Err(_) => (opts.argv[0].clone(), opts.argv[1..].to_vec()),
-            }
-        }
-        None => (opts.argv[0].clone(), opts.argv[1..].to_vec()),
+    let sandbox = match &opts.fs {
+        Some(fs) => bwrap_enter_args(&BwrapOpts {
+            clear_env: Some(true),
+            env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            session_id: opts.session_id.clone(),
+            new_session: true,
+            ..BwrapOpts::for_session(fs, opts.argv.clone())
+        })
+        .map(|argv| (argv, None)),
+        None => throwaway_sandbox(&opts, &env).map(|(argv, temp)| (argv, Some(temp))),
     };
+    // A handler gets the agent's secrets and a payload anyone can send: it
+    // never runs outside a sandbox.
+    let (argv, _temp_home) = match sandbox {
+        Ok(built) => built,
+        Err(err) => {
+            append_trigger(
+                &opts,
+                &format!("[rig-runtime] trigger handler skipped: {}\n", err.message),
+            );
+            return HandlerSpawnResult {
+                exit_code: None,
+                timed_out: false,
+            };
+        }
+    };
+    let (program, args) = (argv[0].clone(), argv[1..].to_vec());
+    let label = opts.argv.last().cloned().unwrap_or_default();
 
     let mut command = tokio::process::Command::new(&program);
     command.args(&args);
-    command.envs(&env);
+    // The sandbox sets its own environment (`--clearenv`); the helper and bwrap
+    // need none of the runtime's either.
+    command.env_clear();
     command.current_dir(&opts.home);
     command
         .stdin(std::process::Stdio::piped())
@@ -128,7 +218,6 @@ pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
         }
     };
     let _ = tokio::join!(pump_out, pump_err);
-    let label = args.last().cloned().unwrap_or_default();
     if timed_out {
         append_trigger(
             &opts,
@@ -198,6 +287,8 @@ pub struct RunHandlersArgs {
     pub timeout_ms: u64,
     pub logs: Option<SessionLogStore>,
     pub session_id: Option<String>,
+    pub agent_root: Option<String>,
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 /// Run every matching trigger that declares a handler, concurrently.
@@ -226,6 +317,8 @@ pub async fn run_matching_handlers(args: RunHandlersArgs) -> Result<(), RigError
             timeout_ms: args.timeout_ms,
             logs: args.logs.clone(),
             session_id: args.session_id.clone(),
+            agent_root: args.agent_root.clone(),
+            data_dir: args.data_dir.clone(),
         };
         tasks.push(tokio::spawn(spawn_handler(opts)));
     }
@@ -259,5 +352,137 @@ mod tests {
         );
         assert!(handler_argv(Some(&json!("triggers/handlers/x.ts"))).is_empty());
         assert!(handler_argv(None).is_empty());
+    }
+
+    fn marker_argv(marker: &std::path::Path) -> Vec<String> {
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("touch {}", marker.display()),
+        ]
+    }
+
+    /// A sandbox that cannot be built means no handler, not a handler on the
+    /// host with the agent's secrets.
+    #[tokio::test]
+    async fn a_handler_whose_sandbox_fails_is_skipped_not_run_on_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let fs = SessionFs {
+            home_dir: dir.path().join("home").to_string_lossy().into_owned(),
+            workdir_host_path: dir.path().to_string_lossy().into_owned(),
+            // Refused by `bwrap_enter_args` before any bwrap is looked up.
+            guest_workdir: "/etc".into(),
+            root_store_path: "/nix/store/abc-root".into(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+            materialize_path: None,
+        };
+        let result = spawn_handler(HandlerSpawnOptions {
+            home: dir.path().to_string_lossy().into_owned(),
+            fs: Some(fs),
+            argv: marker_argv(&marker),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(result.exit_code, None);
+        assert!(!marker.exists(), "the handler ran outside a sandbox");
+
+        // No session and no session root for the agent: skipped as well.
+        let result = spawn_handler(HandlerSpawnOptions {
+            home: dir.path().to_string_lossy().into_owned(),
+            argv: marker_argv(&marker),
+            data_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(result.exit_code, None);
+        assert!(!marker.exists(), "the handler ran outside a sandbox");
+    }
+
+    fn store_path(marker: &str, relative: &str) -> Option<String> {
+        for entry in std::fs::read_dir("/nix/store").ok()?.flatten() {
+            if !entry.file_name().to_string_lossy().contains(marker) {
+                continue;
+            }
+            let candidate = entry.path().join(relative);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        None
+    }
+
+    /// No session yet (Slack's eyes reaction fires first): the handler runs in
+    /// a throwaway sandbox on the agent's root, with its scripts read-only, a
+    /// home that is removed afterwards, its secrets and nothing of the host.
+    #[tokio::test]
+    async fn a_handler_without_a_session_runs_in_a_throwaway_sandbox() {
+        let Some(bash) = store_path("-bash-", "bin/bash") else {
+            return;
+        };
+        let Ok(bwrap) = crate::bwrap::resolve_bwrap() else {
+            return;
+        };
+        let works = std::process::Command::new(&bwrap)
+            .args(["--ro-bind", "/", "/", &bash, "-c", "true"])
+            .output()
+            .map(|out| out.status.success())
+            .unwrap_or(false);
+        if !works {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        for path in [
+            "home/agent",
+            "nix/store",
+            "tmp",
+            "dev",
+            "proc",
+            "etc",
+            "bin",
+        ] {
+            std::fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for path in ["etc/resolv.conf", "etc/hosts"] {
+            std::fs::write(root.join(path), "").unwrap();
+        }
+        std::os::unix::fs::symlink(&bash, root.join("bin/bash")).unwrap();
+        let materialized = dir.path().join("materialized");
+        std::fs::create_dir_all(materialized.join("triggers/handlers")).unwrap();
+        std::fs::write(
+            materialized.join("triggers/handlers/h.sh"),
+            r#"read -r -d '' init < /proc/1/cmdline
+[[ $init == *bwrap* ]] || exit 11
+[[ $HOME == /home/agent && $PATH == /bin:/usr/bin ]] || exit 12
+[[ $SLACK_BOT_TOKEN == xoxb-test ]] || exit 13
+[[ -z ${RIG_RUNTIME_TOKEN:-} && -z ${CARGO:-} ]] || exit 14
+read -r payload; [[ $payload == '{"event":1}' ]] || exit 15
+echo hi > "$HOME/scratch" || exit 16
+echo x >> ./triggers/handlers/h.sh 2>/dev/null && exit 17
+exit 7
+"#,
+        )
+        .unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let result = spawn_handler(HandlerSpawnOptions {
+            home: materialized.to_string_lossy().into_owned(),
+            argv: vec!["/bin/bash".into(), "./triggers/handlers/h.sh".into()],
+            secrets: vec![("SLACK_BOT_TOKEN".into(), "xoxb-test".into())],
+            stdin: "{\"event\":1}\n".into(),
+            agent_root: Some(root.to_string_lossy().into_owned()),
+            data_dir: Some(data.clone()),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(result.exit_code, Some(7), "{result:?}");
+        let left: Vec<_> = std::fs::read_dir(data.join(TRIGGER_HOMES_DIR))
+            .unwrap()
+            .collect();
+        assert!(left.is_empty(), "the throwaway home is removed");
     }
 }

@@ -59,6 +59,16 @@ pub trait Backend: Send + Sync {
         )))
     }
 
+    /// The session root an agent's sessions run in, resolved as session
+    /// creation resolves it. Trigger handlers that fire before a session
+    /// exists run in a throwaway sandbox on it.
+    async fn resolve_root(&self, _agent: &str) -> Result<String, RigError> {
+        Err(RigError::new(format!(
+            "backend '{}' cannot resolve agents",
+            self.id()
+        )))
+    }
+
     async fn suspend(&self, _record: &mut SessionRecord) -> Result<(), RigError> {
         Err(RigError::new(format!(
             "backend '{}' cannot suspend",

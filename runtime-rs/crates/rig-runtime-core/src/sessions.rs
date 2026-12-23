@@ -250,6 +250,15 @@ impl SessionRegistry {
         backend.resolve_materialize(agent).await
     }
 
+    /// The session root of an agent (see [`crate::backends::Backend::resolve_root`]).
+    pub async fn resolve_agent_root(&self, agent: &str) -> Result<String, RigError> {
+        let backend = self
+            .backends
+            .get("nix")
+            .ok_or_else(|| RigError::new("nix backend missing"))?;
+        backend.resolve_root(agent).await
+    }
+
     fn take_names(&self) -> Result<HashSet<String>, RigError> {
         Ok(self
             .db

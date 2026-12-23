@@ -218,6 +218,27 @@ pub async fn webhook(
         .and_then(|r| r.session.as_ref())
         .and_then(|s| s.fs.clone());
 
+    // A handler that fires before its session exists runs in a throwaway
+    // sandbox on the agent's session root, never on the host.
+    let handler_without_session = fs.is_none()
+        && triggers.iter().any(|t| {
+            t.handler.is_some() && matched_names.contains(&t.kind) && t.provider == provider.id
+        });
+    let agent_root = if handler_without_session {
+        match state.registry.resolve_agent_root(&agent).await {
+            Ok(root) => Some(root),
+            Err(err) => {
+                tracing::warn!(
+                    "trigger for {agent}: no session root for its handlers: {}",
+                    err.message
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let stdin = json!({
         "headers": lower_headers(&headers),
         "query": query_object(&query),
@@ -238,6 +259,8 @@ pub async fn webhook(
         timeout_ms: 10_000,
         logs: Some(rig_runtime_core::session_logs::session_log_store().clone()),
         session_id,
+        agent_root,
+        data_dir: Some(state.data_dir.clone()),
     })
     .await;
 
