@@ -9,6 +9,9 @@ stack this layer ship their role modules only; they must not vendor `@flue`.
 `updates` are ACP session chunks mapped from Flue conversation-stream events
 (`message-delta`, `tool-input`, `tool-output`, `tool-output-error`), plus an
 ACP `usage_update` (`{ used, size }`) for the chat's context window meter.
+Only the prompt's own submission is mapped: Flue's `read()` replays the whole
+conversation from its origin, so `src/submission-chunks.mjs` drops the earlier
+turns' chunks instead of sending them to the runtime again.
 
 ## Context-window usage
 

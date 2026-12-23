@@ -15,6 +15,7 @@ import { createProvider, envApiKeyAuth } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { acpUpdateFromChunk, acpUpdatesFromChunks } from "./acp-updates.mjs";
 import { describeError } from "./describe-error.mjs";
+import { createSubmissionChunkFilter } from "./submission-chunks.mjs";
 import { installPortableHooks, loadModel } from "./portable-hooks.mjs";
 import { loadProviderConfigs, registerProviders } from "./providers.mjs";
 import { createSubmissionScope, scopeAdapter } from "./submission-scope.mjs";
@@ -163,8 +164,12 @@ async function handle(request, response) {
       if (!stream) usageUpdates.push(update);
       else if (!response.writableEnded) writeNdjson(response, { update });
     });
+    // `read()` replays the conversation from its origin: keep this
+    // submission's chunks only (see submission-chunks.mjs).
+    const ownChunk = createSubmissionChunkFilter(receipt.submissionId);
     const reply = await agent.read(receipt, {
       onEvent(chunk) {
+        if (!ownChunk(chunk)) return;
         chunks.push(chunk);
         if (!stream) return;
         const update = acpUpdateFromChunk(chunk);
