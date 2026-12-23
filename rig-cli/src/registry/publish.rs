@@ -340,7 +340,7 @@ fn write_card_objects(
 }
 
 /// The tag's object prefix, then one per distinct digest in the card.
-fn card_prefixes(image_ref: &ImageRef, card: &ArtifactCard) -> Vec<String> {
+pub(crate) fn card_prefixes(image_ref: &ImageRef, card: &ArtifactCard) -> Vec<String> {
     let mut prefixes = vec![object_prefix(image_ref)];
     for (_, digest) in rig_core::registry::local_images::card_digests(card) {
         let pinned = ImageRef {

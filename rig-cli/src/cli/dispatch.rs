@@ -251,6 +251,10 @@ pub fn run() -> i32 {
                 let root = workspace_root();
                 crate::cli::commands::repo::run(&root, &target, repo.as_deref(), dry_run, &out)
             }
+            RepoCmd::Prune { repo, dry_run } => {
+                let root = workspace_root();
+                crate::cli::commands::repo::prune(&root, repo.as_deref(), dry_run, &out)
+            }
         },
         Some(Command::Layer { cmd }) => match cmd {
             LayerCmd::New { name } => {

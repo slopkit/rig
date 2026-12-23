@@ -6,6 +6,7 @@ pub mod card_build;
 pub mod card_html;
 pub mod catalog;
 pub mod layer_source;
+pub mod prune;
 pub mod publish;
 pub mod push_source;
 #[cfg(test)]
