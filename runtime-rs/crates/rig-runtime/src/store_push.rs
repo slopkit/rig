@@ -113,6 +113,9 @@ pub(crate) async fn import(
     };
     let data_dir = state.data_dir.clone();
     let from = spool.clone();
+    // The import installs into the shared store and records the image after:
+    // no GC pass runs in between.
+    let _store = rig_runtime_core::gc::store_lock().read().await;
     let imported = tokio::task::spawn_blocking(move || install(&data_dir, &from, &tenant))
         .await
         .map_err(|e| rig_core::core::error::RigError::new(format!("the import task failed: {e}")))

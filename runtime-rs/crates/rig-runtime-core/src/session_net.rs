@@ -117,6 +117,8 @@ pub fn enabled() -> bool {
 /// What links one session's namespace to the outside; dropping it cuts it.
 pub struct Link {
     pasta: Child,
+    /// The session's resolver, stopped with the link.
+    _dns: crate::session_dns::Stub,
 }
 
 impl Drop for Link {
@@ -131,6 +133,8 @@ impl Link {
     /// namespace has its route.
     pub fn attach(net: NetRef, session_id: &str) -> Result<Self, RigError> {
         load_firewall(net, Some(session_id))?;
+        let dns = crate::session_dns::Stub::start(net, session_id)
+            .map_err(|e| RigError::new(format!("cannot start the session's resolver: {e}")))?;
         let pasta = rig_nix::bin::which_on_path("pasta").ok_or_else(|| {
             RigError::new(
                 "pasta (passt) is not installed: a root runtime gives a session a network of its own through it and starts none without",
@@ -163,7 +167,10 @@ impl Link {
                 if matches!(child.try_wait(), Ok(None)) && has_default_route(net) {
                     // Nothing reads it from here on; pasta is quiet.
                     drop(child.stderr.take());
-                    return Ok(Self { pasta: child });
+                    return Ok(Self {
+                        pasta: child,
+                        _dns: dns,
+                    });
                 }
                 continue;
             }
@@ -341,6 +348,70 @@ pub struct Allow {
 pub struct Opened {
     pub cidr: Cidr,
     pub ports: Ports,
+    /// The operator wrote this CIDR. A host name's address is not explicit:
+    /// it goes after the fixed rejects ([`ruleset`]).
+    pub explicit: bool,
+}
+
+/// Ranges no host name rule opens, whatever it resolves to: everything
+/// blocked except the private ranges a cluster's services live in
+/// (`10.0.0.0/8`, `172.16.0.0/12`, `fc00::/7`). So the LAN (`192.168.0.0/16`,
+/// where the node's ingress is), loopback, link-local (the metadata service),
+/// CGNAT and reserved space stay shut even if a name's DNS points there.
+const HOST_NEVER_V4: [&str; 11] = [
+    "0.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+const HOST_NEVER_V6: [&str; 7] = [
+    "::1/128",
+    "::/128",
+    "::ffff:0:0/96",
+    "64:ff9b::/96",
+    "fe80::/10",
+    "ff00::/8",
+    "2001:db8::/32",
+];
+
+fn cidrs(list: &[&str]) -> Vec<Cidr> {
+    list.iter().filter_map(|c| Cidr::parse(c).ok()).collect()
+}
+
+/// Whether `addr` is in a range no session reaches unless an explicit CIDR
+/// rule opens it.
+pub fn is_blocked(addr: IpAddr) -> bool {
+    cidrs(&BLOCKED_V4)
+        .iter()
+        .chain(cidrs(&BLOCKED_V6).iter())
+        .any(|cidr| cidr.contains(addr))
+}
+
+/// A cluster-internal name (`*.cluster.local`): the cluster's DNS answers it
+/// from its own records, so it may name a private service address.
+pub fn is_cluster_name(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "cluster.local" || host.ends_with(".cluster.local")
+}
+
+/// Whether a host rule for `host` may open `addr`: never a blocked address
+/// for a public name, and only a cluster service range for a cluster name.
+fn host_may_open(host: &str, addr: IpAddr) -> bool {
+    if !is_blocked(addr) {
+        return true;
+    }
+    is_cluster_name(host)
+        && !cidrs(&HOST_NEVER_V4)
+            .iter()
+            .chain(cidrs(&HOST_NEVER_V6).iter())
+            .any(|cidr| cidr.contains(addr))
 }
 
 /// A DNS name, optionally absolute (`name.`).
@@ -364,7 +435,9 @@ fn is_host_name(raw: &str) -> bool {
 }
 
 /// Each rule's addresses: a CIDR as it is, a host name as every address it
-/// resolves to now (none when it does not resolve).
+/// resolves to now (none when it does not resolve) that it may open
+/// ([`host_may_open`]): a public name never opens a private address, so a
+/// DNS answer cannot point a rule at the LAN or the pod.
 pub fn resolve_allow(rules: &[Allow], lookup: &dyn Fn(&str) -> Vec<IpAddr>) -> Vec<Opened> {
     let mut out = Vec::new();
     for rule in rules {
@@ -372,18 +445,50 @@ pub fn resolve_allow(rules: &[Allow], lookup: &dyn Fn(&str) -> Vec<IpAddr>) -> V
             Target::Cidr(cidr) => out.push(Opened {
                 cidr: cidr.clone(),
                 ports: rule.ports.clone(),
+                explicit: true,
             }),
             Target::Host(host) => {
                 for addr in lookup(host) {
+                    if !host_may_open(host, addr) {
+                        crate::log::runtime_log(format!(
+                            "session net: {host} resolved to {addr}, which a host rule may not open"
+                        ));
+                        continue;
+                    }
                     out.push(Opened {
                         cidr: Cidr::of(addr, if addr.is_ipv4() { 32 } else { 128 }),
                         ports: rule.ports.clone(),
+                        explicit: false,
                     });
                 }
             }
         }
     }
     out
+}
+
+/// The host names the allow rules that apply to `session_id` name, lowercase
+/// without the trailing dot: the session's resolver answers these even when
+/// they are cluster names ([`crate::session_dns`]).
+pub fn allowed_host_names(session_id: &str) -> std::collections::HashSet<String> {
+    let mut rules: Vec<Allow> = parse_allow(
+        &rig_core::core::env::var(ALLOW_ENV).unwrap_or_default(),
+        true,
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|rule| rule.scope.is_none())
+    .collect();
+    if let Some(scoped) = scoped_rules().lock().expect("scoped rules").get(session_id) {
+        rules.extend(scoped.iter().cloned());
+    }
+    rules
+        .iter()
+        .filter_map(|rule| match &rule.target {
+            Target::Host(host) => Some(host.trim_end_matches('.').to_ascii_lowercase()),
+            Target::Cidr(_) => None,
+        })
+        .collect()
 }
 
 /// `host`'s addresses, looked up as an absolute name: with the pod's
@@ -601,14 +706,19 @@ fn default_gateways() -> Vec<Cidr> {
     out
 }
 
-/// The namespace's nft ruleset. `resolv` is `/etc/resolv.conf`, `allow` and
-/// `deny` the operator's (validated: [`check_config`]), `attached` the pod's
-/// own networks.
-pub fn ruleset(resolv: &str, allow: &[Opened], deny: &[Cidr], attached: &[Cidr]) -> String {
+/// The namespace's nft ruleset. `allow` and `deny` are the operator's
+/// (validated: [`check_config`]), `attached` the pod's own networks. In
+/// order: loopback (the session's resolver, [`crate::session_dns`], listens
+/// there), IPv6 neighbour discovery, the explicit CIDR allows, the deny list
+/// and the pod's networks, the ranges no host name opens
+/// ([`HOST_NEVER_V4`]), the host-name allows, and every blocked range. So a
+/// host rule can never open the LAN, the pod or the metadata service,
+/// whatever its name resolves to. No DNS leaves the namespace: the session
+/// asks its resolver, which asks the pod's.
+pub fn ruleset(allow: &[Opened], deny: &[Cidr], attached: &[Cidr]) -> String {
     let set = |items: &[String]| format!("{{ {} }}", items.join(", "));
     let fixed = |items: &[&str]| set(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     let family = |cidr: &Cidr| if cidr.addr.is_ipv4() { "ip" } else { "ip6" };
-    let (dns4, dns6) = resolvers(resolv);
     let mut rules = vec![
         "flush ruleset".to_string(),
         "table inet rig_session {".to_string(),
@@ -620,18 +730,6 @@ pub fn ruleset(resolv: &str, allow: &[Opened], deny: &[Cidr], attached: &[Cidr])
         "    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept"
             .to_string(),
     ];
-    if !dns4.is_empty() {
-        rules.push(format!(
-            "    ip daddr {} meta l4proto {{ tcp, udp }} th dport 53 accept",
-            set(&dns4)
-        ));
-    }
-    if !dns6.is_empty() {
-        rules.push(format!(
-            "    ip6 daddr {} meta l4proto {{ tcp, udp }} th dport 53 accept",
-            set(&dns6)
-        ));
-    }
     let ports = |list: &[(u16, u16)]| {
         set(&list
             .iter()
@@ -644,21 +742,65 @@ pub fn ruleset(resolv: &str, allow: &[Opened], deny: &[Cidr], attached: &[Cidr])
             })
             .collect::<Vec<_>>())
     };
-    for rule in allow {
+    let accept = |rule: &Opened| {
         let target = format!("    {} daddr {}", family(&rule.cidr), rule.cidr);
-        rules.push(match &rule.ports {
+        match &rule.ports {
             Ports::Any => format!("{target} accept"),
             Ports::Tcp(list) => format!("{target} tcp dport {} accept", ports(list)),
             Ports::Udp(list) => format!("{target} udp dport {} accept", ports(list)),
-        });
-    }
+        }
+    };
+    rules.extend(allow.iter().filter(|rule| rule.explicit).map(accept));
     for cidr in deny.iter().chain(attached) {
         rules.push(format!("    {} daddr {cidr} reject", family(cidr)));
     }
+    rules.push(format!("    ip daddr {} reject", fixed(&HOST_NEVER_V4)));
+    rules.push(format!("    ip6 daddr {} reject", fixed(&HOST_NEVER_V6)));
+    rules.extend(allow.iter().filter(|rule| !rule.explicit).map(accept));
     rules.push(format!("    ip daddr {} reject", fixed(&BLOCKED_V4)));
     rules.push(format!("    ip6 daddr {} reject", fixed(&BLOCKED_V6)));
     rules.extend(["  }".to_string(), "}".to_string(), String::new()]);
     rules.join("\n")
+}
+
+/// Where the sessions' `/etc/resolv.conf` lives: one nameserver, the
+/// session's own resolver on its loopback ([`crate::session_dns`]).
+fn session_resolv_path() -> Option<PathBuf> {
+    crate::session_ns::data_dir().map(|dir| dir.join("session-resolv.conf"))
+}
+
+/// The `/etc/resolv.conf` sessions get on a root runtime, written on first
+/// use. `None` elsewhere: a runtime that is not root shares its network and
+/// its resolver.
+pub fn session_resolv_file() -> Option<PathBuf> {
+    if !enabled() {
+        return None;
+    }
+    let path = session_resolv_path()?;
+    let text = format!(
+        "nameserver {}\noptions edns0\n",
+        crate::session_dns::STUB_ADDR
+    );
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+        if let Err(err) = write_world_readable(&path, text.as_bytes()) {
+            crate::log::runtime_log(format!(
+                "session net: cannot write {}: {err}",
+                path.display()
+            ));
+            return None;
+        }
+    }
+    Some(path)
+}
+
+/// The pod's first nameserver, which the sessions' resolvers ask.
+pub(crate) fn upstream_resolver() -> Option<SocketAddr> {
+    let text = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+    let (v4, v6) = resolvers(&text);
+    v4.into_iter()
+        .chain(v6)
+        .find_map(|addr| addr.parse::<IpAddr>().ok())
+        .map(|ip| SocketAddr::new(ip, 53))
 }
 
 /// [`PUBLIC_DNS_ENV`]'s names, checked, lowercase, without a trailing dot.
@@ -896,7 +1038,6 @@ pub(crate) fn load_firewall(net: NetRef, session_id: Option<&str>) -> Result<(),
     })?;
     let helper = crate::session_ns::helper()
         .ok_or_else(|| RigError::new("a root runtime has no sandbox helper"))?;
-    let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     let mut allow: Vec<Allow> = parse_allow(
         &rig_core::core::env::var(ALLOW_ENV).unwrap_or_default(),
         true,
@@ -913,7 +1054,7 @@ pub(crate) fn load_firewall(net: NetRef, session_id: Option<&str>) -> Result<(),
     let deny = parse_deny(&rig_core::core::env::var(DENY_ENV).unwrap_or_default())
         .map_err(|e| RigError::new(format!("{DENY_ENV}: {e}")))?;
     let allow = resolve_allow(&allow, &lookup_host);
-    let rules = ruleset(&resolv, &allow, &deny, &attached_networks());
+    let rules = ruleset(&allow, &deny, &attached_networks());
     let mut child = Command::new(&helper)
         .args([
             crate::session_ns::HELPER_ARG,
@@ -1054,37 +1195,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_firewall_blocks_the_pod_and_metadata_but_not_dns() {
+    fn the_firewall_blocks_the_pod_and_metadata_and_dns() {
         let allow = parse_allow(
-            "192.168.8.100/32:tcp:443,22 [2001:db8:1::/48]:udp:5000-5010;10.9.0.0/16:any postgresql.postgresql.svc.cluster.local:tcp:5432 nowhere.invalid:tcp:1",
+            "192.168.8.100/32:tcp:443,22 [2001:db8:1::/48]:udp:5000-5010;10.9.0.0/16:any postgresql.postgresql.svc.cluster.local:tcp:5432 nowhere.invalid:tcp:1 cache.example.net:tcp:443 sneaky.svc.cluster.local:tcp:80",
             true,
         )
         .unwrap();
         let allow = resolve_allow(&allow, &|host| match host {
             "postgresql.postgresql.svc.cluster.local" => vec!["10.43.12.7".parse().unwrap()],
+            // A public name whose DNS points at the LAN ingress, and a
+            // cluster name pointing there or at the metadata service.
+            "cache.example.net" => vec![
+                "192.168.8.100".parse().unwrap(),
+                "10.1.2.3".parse().unwrap(),
+                "51.255.95.1".parse().unwrap(),
+            ],
+            "sneaky.svc.cluster.local" => vec![
+                "192.168.8.100".parse().unwrap(),
+                "169.254.169.254".parse().unwrap(),
+            ],
             _ => vec![],
         });
         let deny = parse_deny("51.255.95.233;[2001:41d0:1004:25e9::/64]").unwrap();
         let attached = [Cidr::parse("10.42.0.0/24").unwrap()];
-        let rules = ruleset(
-            "search svc.cluster.local\nnameserver 10.43.0.10\nnameserver fd00::a\n",
-            &allow,
-            &deny,
-            &attached,
-        );
+        let rules = ruleset(&allow, &deny, &attached);
         assert!(rules.starts_with("flush ruleset\n"));
         assert!(
-            rules.contains("ip daddr { 10.43.0.10 } meta l4proto { tcp, udp } th dport 53 accept")
+            !rules.contains("dport 53"),
+            "DNS goes to the session's resolver on loopback, never out"
         );
-        assert!(rules.contains("ip6 daddr { fd00::a } meta l4proto"));
         assert!(rules.contains("ip daddr 192.168.8.100/32 tcp dport { 443, 22 } accept"));
         assert!(rules.contains("ip6 daddr 2001:db8:1::/48 udp dport { 5000-5010 } accept"));
         assert!(rules.contains("ip daddr 10.9.0.0/16 accept"));
         assert!(rules.contains("ip daddr 10.43.12.7/32 tcp dport { 5432 } accept"));
+        assert!(rules.contains("ip daddr 51.255.95.1/32 tcp dport { 443 } accept"));
         assert!(
             !rules.contains("dport { 1 }"),
             "an unresolved host opens nothing"
         );
+        for refused in [
+            "192.168.8.100/32 tcp dport { 443 }",
+            "10.1.2.3",
+            "169.254.169.254",
+            "dport { 80 }",
+        ] {
+            assert!(!rules.contains(refused), "a host rule opened {refused}");
+        }
         assert!(rules.contains("ip daddr 51.255.95.233/32 reject"));
         assert!(rules.contains("ip6 daddr 2001:41d0:1004:25e9::/64 reject"));
         assert!(rules.contains("ip daddr 10.42.0.0/24 reject"));
@@ -1100,14 +1256,18 @@ mod tests {
         ] {
             assert!(rules.contains(blocked), "{blocked}");
         }
-        // Neighbour discovery, DNS and the operator's allows come before every
-        // block, and the node's addresses before the fixed ones.
+        // Neighbour discovery and the explicit CIDRs come before every block;
+        // the deny list, the pod's networks and the LAN before any host
+        // rule; host rules before the remaining private ranges.
         let at = |needle: &str| rules.find(needle).unwrap();
         assert!(at("nd-neighbor-solicit") < at("ff00::/8"));
-        assert!(at("dport 53") < at("51.255.95.233"));
         assert!(at("192.168.8.100") < at("51.255.95.233"));
-        assert!(at("51.255.95.233") < at("10.0.0.0/8"));
-        let bare = ruleset("", &[], &[], &[]);
+        assert!(at("51.255.95.233/32 reject") < at("192.168.0.0/16"));
+        assert!(at("10.42.0.0/24") < at("10.43.12.7"));
+        assert!(at("192.168.0.0/16") < at("10.43.12.7"));
+        assert!(at("169.254.0.0/16") < at("10.43.12.7"));
+        assert!(at("10.43.12.7") < at("10.0.0.0/8"));
+        let bare = ruleset(&[], &[], &[]);
         assert!(!bare.contains("dport 53") && bare.contains("reject"));
     }
 

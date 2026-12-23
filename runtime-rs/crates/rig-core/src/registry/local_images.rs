@@ -772,6 +772,144 @@ pub fn remove_store_path(path: &Path) -> bool {
     std::fs::remove_dir_all(path).is_ok()
 }
 
+/// Delete the store paths `names` (basenames) from the dest store rooted at
+/// `dest_store` (`<dest_store>/nix/store`, database in
+/// `<dest_store>/nix/var/nix/db/db.sqlite`), unregistering each in the same
+/// step, so Nix never holds a `ValidPaths` row for a directory that is gone.
+/// A name some path outside `names` still references is kept, as is every
+/// registered name when the database cannot be updated. Returns how many were
+/// removed.
+pub fn delete_store_paths(dest_store: &Path, names: &[String]) -> usize {
+    let store_dir = dest_store.join("nix").join("store");
+    let db_path = dest_store.join("nix/var/nix/db/db.sqlite");
+    let mut doomed: Vec<String> = names
+        .iter()
+        .filter(|name| !name.is_empty() && !name.contains('/') && *name != "." && *name != "..")
+        .cloned()
+        .collect();
+    if db_path.is_file() {
+        match unregister_store_paths(&db_path, &doomed) {
+            Ok(kept) => doomed.retain(|name| !kept.contains(name)),
+            Err(err) => {
+                eprintln!(
+                    "store: cannot unregister store paths in {}: {err}; keeping registered ones",
+                    db_path.display()
+                );
+                let registered =
+                    registered_names(&db_path, &doomed).unwrap_or_else(|_| doomed.clone());
+                doomed.retain(|name| !registered.contains(name));
+            }
+        }
+    }
+    doomed
+        .iter()
+        .filter(|name| remove_store_path(&store_dir.join(name)))
+        .count()
+}
+
+fn open_nix_db(db_path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    Ok(conn)
+}
+
+fn registered_names(db_path: &Path, names: &[String]) -> rusqlite::Result<Vec<String>> {
+    let conn = open_nix_db(db_path)?;
+    let mut out = Vec::new();
+    for name in names {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM ValidPaths WHERE path = ?1",
+                [format!("/nix/store/{name}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if found.is_some() {
+            out.push(name.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Drop the `ValidPaths` rows of `names` with their references and derivation
+/// outputs, in one transaction. Answers the names kept because a path outside
+/// the set still references them.
+fn unregister_store_paths(db_path: &Path, names: &[String]) -> rusqlite::Result<Vec<String>> {
+    use std::collections::{HashMap, HashSet};
+    let mut conn = open_nix_db(db_path)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut ids: HashMap<i64, String> = HashMap::new();
+    for name in names {
+        let id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM ValidPaths WHERE path = ?1",
+                [format!("/nix/store/{name}")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            ids.insert(id, name.clone());
+        }
+    }
+    let mut kept = Vec::new();
+    loop {
+        let set: HashSet<i64> = ids.keys().copied().collect();
+        let mut held = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached("SELECT referrer FROM Refs WHERE reference = ?1")?;
+            for id in &set {
+                let referrers: Vec<i64> = stmt
+                    .query_map([id], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                if referrers.iter().any(|r| !set.contains(r)) {
+                    held.push(*id);
+                }
+            }
+        }
+        if held.is_empty() {
+            break;
+        }
+        for id in held {
+            if let Some(name) = ids.remove(&id) {
+                kept.push(name);
+            }
+        }
+    }
+    for id in ids.keys() {
+        tx.execute(
+            "DELETE FROM Refs WHERE referrer = ?1 OR reference = ?1",
+            [id],
+        )?;
+        match tx.execute("DELETE FROM DerivationOutputs WHERE drv = ?1", [id]) {
+            Ok(_) => {}
+            Err(err) if err.to_string().contains("no such table") => {}
+            Err(err) => return Err(err),
+        }
+        tx.execute("DELETE FROM ValidPaths WHERE id = ?1", [id])?;
+    }
+    tx.commit()?;
+    Ok(kept)
+}
+
+/// Remove `paths`: those in `dest_store`'s store through
+/// [`delete_store_paths`], which unregisters them too, any other directly.
+fn flush_store_removals(dest_store: &Path, paths: Vec<PathBuf>) {
+    let store_dir = dest_store.join("nix").join("store");
+    let mut names = Vec::new();
+    for path in paths {
+        match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+            (Some(parent), Some(name)) if parent == store_dir => names.push(name.to_string()),
+            _ => {
+                remove_store_path(&path);
+            }
+        }
+    }
+    delete_store_paths(dest_store, &names);
+}
+
 /// Every store path referenced by the local image index: each image row's
 /// `store_path` / `materialize_store_path` plus every component
 /// `units.store_path`. Store GC keeps a path recorded here, so a pulled image
@@ -866,9 +1004,10 @@ pub fn remove_local_agent(
 
     session_blocker(&image.name, &image.tag, &image.image, "agent", opts)?;
 
-    let default_rm = |path: &Path| {
-        remove_store_path(path);
-    };
+    // Removed together once the image row is gone, so each path leaves the
+    // Nix database in the same step as its directory.
+    let pending = std::cell::RefCell::new(Vec::<PathBuf>::new());
+    let default_rm = |path: &Path| pending.borrow_mut().push(path.to_path_buf());
     let remove_path: &dyn Fn(&Path) = opts.remove_path.unwrap_or(&default_rm);
     let mut dropped = Vec::new();
     let mut kept = Vec::new();
@@ -888,6 +1027,7 @@ pub fn remove_local_agent(
     }
 
     db.execute("DELETE FROM images WHERE id = ?", [image.id])?;
+    flush_store_removals(&opts.dest_store, pending.take());
     Ok(RemoveResult {
         image: image.image,
         dropped,
@@ -916,9 +1056,10 @@ pub fn remove_local_layer(
 
     session_blocker(&layer.name, &layer.tag, &layer.image, "layer", opts)?;
 
-    let default_rm = |path: &Path| {
-        remove_store_path(path);
-    };
+    // Removed together once the image row is gone, so each path leaves the
+    // Nix database in the same step as its directory.
+    let pending = std::cell::RefCell::new(Vec::<PathBuf>::new());
+    let default_rm = |path: &Path| pending.borrow_mut().push(path.to_path_buf());
     let remove_path: &dyn Fn(&Path) = opts.remove_path.unwrap_or(&default_rm);
     let mut dropped = Vec::new();
     let mut kept = Vec::new();
@@ -952,6 +1093,7 @@ pub fn remove_local_layer(
         }
     }
 
+    flush_store_removals(&opts.dest_store, pending.take());
     Ok(RemoveResult {
         image: layer.image,
         dropped,
@@ -1323,6 +1465,45 @@ mod tests {
         )
         .unwrap();
         image
+    }
+
+    #[test]
+    fn delete_store_paths_unregisters_and_keeps_what_is_still_referenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("nix/store");
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(store.join(name)).unwrap();
+        }
+        let db = dir.path().join("nix/var/nix/db/db.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ValidPaths (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL);
+             CREATE TABLE Refs (referrer INTEGER NOT NULL, reference INTEGER NOT NULL);
+             INSERT INTO ValidPaths VALUES (1, '/nix/store/a'), (2, '/nix/store/b');
+             INSERT INTO Refs VALUES (1, 2), (1, 1);",
+        )
+        .unwrap();
+        let rows = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT count(*) FROM ValidPaths", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        assert_eq!(
+            delete_store_paths(dir.path(), &["b".into()]),
+            0,
+            "a needs b"
+        );
+        assert!(store.join("b").exists());
+        assert_eq!(rows(&conn), 2);
+
+        assert_eq!(delete_store_paths(dir.path(), &["a".into(), "b".into()]), 2);
+        assert!(!store.join("a").exists() && !store.join("b").exists());
+        assert_eq!(rows(&conn), 0);
+        let refs: i64 = conn
+            .query_row("SELECT count(*) FROM Refs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(refs, 0);
     }
 
     #[test]

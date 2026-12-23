@@ -167,6 +167,40 @@ pub fn session_secrets_for_root(
     agent: &str,
     tenants: Vec<String>,
 ) -> Vec<(String, String)> {
+    // A trigger provider's secret authenticates webhooks to the runtime. A
+    // session holding it could forge them (and reach whatever sessions they
+    // reach), so it never becomes session env, whatever the allowlist says.
+    let provider_secrets = provider_auth_names(root);
+    layer_secrets(root, agent, tenants)
+        .into_iter()
+        .filter(|(name, _)| !provider_secrets.contains(name))
+        .collect()
+}
+
+/// The host variable a trigger provider of the layer at `root` authenticates
+/// with (`trigger-providers.json` `auth.env`), resolved for the runtime's own
+/// webhook check only, as the operator lists it for the layer.
+pub fn provider_auth_secret(root: &Path, agent: &str, name: &str) -> Option<String> {
+    if !provider_auth_names(root).iter().any(|n| n == name) {
+        return None;
+    }
+    layer_secrets(
+        root,
+        agent,
+        vec![crate::session_origin::OPERATOR_TENANT.to_string()],
+    )
+    .into_iter()
+    .find(|(n, _)| n == name)
+    .map(|(_, value)| value)
+}
+
+fn provider_auth_names(root: &Path) -> Vec<String> {
+    crate::triggers::catalog::read_trigger_providers(&root.to_string_lossy())
+        .map(|file| file.providers.into_iter().map(|p| p.auth.env).collect())
+        .unwrap_or_default()
+}
+
+fn layer_secrets(root: &Path, agent: &str, tenants: Vec<String>) -> Vec<(String, String)> {
     let origin = crate::session_secrets::LayerOrigin::of_root(root, agent, tenants);
     let allowed = crate::session_secrets::runtime_env_allowed(&origin);
     // The resolver reads by path; the layer is an image anyone may publish, so

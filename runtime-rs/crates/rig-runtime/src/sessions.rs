@@ -155,6 +155,7 @@ async fn create_session(
         home_seed: None,
         bag,
         creator_token: caller.as_ref().and_then(Token::creator_token),
+        trigger_agent: None,
     };
     // A persistent workdir is its first opener's ([`workdir_claims`]).
     let claimant = caller.as_ref().and_then(Token::tenant);
@@ -891,6 +892,7 @@ mod tests {
             home_seed: None,
             bag: None,
             creator_token: None,
+            trigger_agent: None,
         };
         let record = state.registry.begin_create(&mut spec).expect("create");
         let stored = state.registry.get(&record.id).unwrap().unwrap();

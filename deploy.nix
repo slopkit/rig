@@ -59,9 +59,12 @@ in
         # own and run as the operator (memory-ask sessions on MEM_ASK_TOKEN
         # carry their model key in that token's bag). A role's per-role PAT,
         # in its token's bag or the session env, still wins over GITLAB_TOKEN.
+        # GITLAB_WEBHOOK_TOKEN and SLACK_SIGNING_SECRET are trigger provider
+        # secrets: the runtime resolves them (as the operator) to check a
+        # webhook and never hands them to a session or a handler.
         RIG_AGENT_RUNTIME_SECRETS = builtins.concatStringsSep ";" [
           "operator|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_WEBHOOK_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
-          "label:agency|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_WEBHOOK_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
+          "label:agency|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
           "operator|repo.slopkit.dev/agency-developer=OPENROUTER_API_KEY"
           "label:agency|repo.slopkit.dev/agency-developer=OPENROUTER_API_KEY"
           "operator|repo.slopkit.dev/agency-tester=OPENROUTER_API_KEY,HUNT_TOKEN"

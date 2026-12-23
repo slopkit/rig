@@ -820,6 +820,7 @@ mod tests {
                     .collect(),
             }),
             creator_token: None,
+            trigger_agent: None,
         }
     }
 

@@ -136,13 +136,18 @@ fn refuse_kept_env_as_root() -> Result<(), RigError> {
 
 /// Overlay host resolver files onto session-root placeholders. `/etc/hosts`
 /// is the runtime's public-address one when the operator names hosts for it
-/// ([`crate::session_net::public_hosts_file`]).
+/// ([`crate::session_net::public_hosts_file`]); on a root runtime
+/// `/etc/resolv.conf` names the session's own resolver
+/// ([`crate::session_net::session_resolv_file`]).
 pub fn host_resolver_binds() -> Vec<String> {
     let mut out = Vec::new();
     let hosts = crate::session_net::public_hosts_file();
+    let resolv = crate::session_net::session_resolv_file();
     for path in ["/etc/resolv.conf", "/etc/hosts"] {
-        let source = match (&hosts, path) {
-            (Some(file), "/etc/hosts") => file.to_string_lossy().into_owned(),
+        let source = match (&hosts, &resolv, path) {
+            (Some(file), _, "/etc/hosts") | (_, Some(file), "/etc/resolv.conf") => {
+                file.to_string_lossy().into_owned()
+            }
             _ => path.to_string(),
         };
         if Path::new(&source).exists() {

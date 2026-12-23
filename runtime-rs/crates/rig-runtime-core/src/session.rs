@@ -202,6 +202,12 @@ pub struct SessionRecord {
     /// this session as well as the ones it creates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handed_to: Vec<String>,
+    /// The agent whose trigger created this session with no token (a webhook
+    /// carrying only the provider secret), by image name. Such a trigger may
+    /// later reach only sessions it created this way
+    /// ([`crate::triggers::prompt::trigger_may_reuse`]). Not a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -286,6 +292,7 @@ impl SessionRecord {
     pub fn own_as(&mut self, spec: &SessionSpec) {
         self.set_bag(spec.bag.as_ref());
         self.creator_token = spec.creator_token.clone();
+        self.trigger_agent = spec.trigger_agent.clone();
     }
 
     /// The bag a re-created session (resume, replay) carries.
@@ -364,6 +371,9 @@ pub struct SessionSpec {
     pub bag: Option<SessionBag>,
     /// The creating opaque token's id ([`crate::tokens::Token::creator_token`]).
     pub creator_token: Option<String>,
+    /// Set when a trigger with no token creates the session
+    /// ([`SessionRecord::trigger_agent`]).
+    pub trigger_agent: Option<String>,
 }
 
 /// A JWT token's secret bag as a session holds it.

@@ -22,6 +22,7 @@ pub mod schemas;
 pub mod secret_guard;
 pub mod session;
 pub mod session_context;
+pub mod session_dns;
 pub mod session_files;
 pub mod session_fs;
 pub mod session_git;

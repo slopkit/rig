@@ -40,6 +40,35 @@ impl Capabilities {
     }
 }
 
+/// Where resolving an agent may fetch its image from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetch {
+    /// Any registry: the operator's sessions, and every session on a runtime
+    /// that is not root (one user's own).
+    Any,
+    /// Only `RIG_TRUSTED_REGISTRIES` (`rig_core::registry::store_trust`): a
+    /// tenant's session on a root runtime.
+    Trusted,
+    /// Nothing: only an image already in the store, and no catalog build.
+    /// What a root runtime does for a request that has not authenticated yet
+    /// (a webhook before its provider secret is checked).
+    StoreOnly,
+}
+
+impl Fetch {
+    /// What a session created for `tenants` may fetch.
+    pub fn for_tenants(tenants: &[String]) -> Self {
+        let operator = tenants
+            .iter()
+            .any(|tenant| tenant == crate::session_origin::OPERATOR_TENANT);
+        if operator || !crate::session_ns::runtime_is_root() {
+            Fetch::Any
+        } else {
+            Fetch::Trusted
+        }
+    }
+}
+
 #[async_trait]
 pub trait Backend: Send + Sync {
     fn id(&self) -> &'static str;
@@ -52,7 +81,7 @@ pub trait Backend: Send + Sync {
     /// Resolve (pull if needed) an agent image ref, returning the materialized
     /// store path. Only the `nix` backend supports this today; other backends
     /// error. Used by webhook/trigger ingress to fetch an agent on demand.
-    async fn resolve_materialize(&self, _agent: &str) -> Result<String, RigError> {
+    async fn resolve_materialize(&self, _agent: &str, _fetch: Fetch) -> Result<String, RigError> {
         Err(RigError::new(format!(
             "backend '{}' cannot resolve agents",
             self.id()
@@ -62,7 +91,7 @@ pub trait Backend: Send + Sync {
     /// The session root an agent's sessions run in, resolved as session
     /// creation resolves it. Trigger handlers that fire before a session
     /// exists run in a throwaway sandbox on it.
-    async fn resolve_root(&self, _agent: &str) -> Result<String, RigError> {
+    async fn resolve_root(&self, _agent: &str, _fetch: Fetch) -> Result<String, RigError> {
         Err(RigError::new(format!(
             "backend '{}' cannot resolve agents",
             self.id()

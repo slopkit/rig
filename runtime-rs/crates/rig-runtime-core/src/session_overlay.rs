@@ -199,6 +199,7 @@ impl SessionRegistry {
             }),
             bag: None,
             creator_token: None,
+            trigger_agent: None,
         };
         let created = match self.begin_create(&mut spec) {
             Ok(created) => created,

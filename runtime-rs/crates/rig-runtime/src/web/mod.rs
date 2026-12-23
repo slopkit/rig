@@ -196,6 +196,16 @@ fn form_creator(state: &AppState, headers: &HeaderMap) -> Option<Token> {
     (token.is_administrative() || may_create_from_form(&token)).then_some(token)
 }
 
+/// Whether the cookie's token reaches `session`
+/// ([`Token::reaches_session`]): the pages show a visitor only those, and
+/// nothing without a token.
+fn cookie_reaches(state: &AppState, headers: &HeaderMap, session: &SessionRecord) -> bool {
+    let cookie = headers.get(header::COOKIE).and_then(|v| v.to_str().ok());
+    read_cookie(cookie, TOKEN_COOKIE)
+        .and_then(|raw| state.tokens.validate(&raw))
+        .is_some_and(|token| token.reaches_session(session))
+}
+
 fn token_ok(state: &AppState, headers: &HeaderMap) -> bool {
     token_state(state, headers) == "valid"
 }
@@ -265,6 +275,7 @@ async fn summary(
         .unwrap_or_default()
         .into_iter()
         .filter(|s| listed(s.status, true))
+        .filter(|s| cookie_reaches(&state, &headers, s))
         .collect();
     let views: Vec<SessionSummaryView> = sessions.iter().map(summary_view).collect();
     // Awaited, not `block_on`: this handler already runs on a tokio worker, and
@@ -297,10 +308,9 @@ async fn detail(
     headers: HeaderMap,
 ) -> Response {
     match state.registry.resolve(&name) {
-        Ok(Some(session)) => Html(render_detail_page(
-            &detail_view(&session),
-            token_state(&state, &headers),
-        ))
+        Ok(Some(session)) if cookie_reaches(&state, &headers, &session) => Html(
+            render_detail_page(&detail_view(&session), token_state(&state, &headers)),
+        )
         .into_response(),
         _ => error_page(
             &state,
@@ -461,6 +471,7 @@ async fn create_from_form(
         home_seed: None,
         bag,
         creator_token: creator.creator_token(),
+        trigger_agent: None,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,

@@ -24,7 +24,7 @@ use rig_nix::build::build_out_path;
 use rig_nix::eval::eval_catalog;
 use rig_nix::system::host_nix_system;
 
-use crate::backends::{Backend, Capabilities};
+use crate::backends::{Backend, Capabilities, Fetch};
 use crate::harness_runner::{context_env_from_context, session_secrets_for_root};
 use crate::log::runtime_log;
 use crate::sandbox::apply_sandbox_policy;
@@ -59,28 +59,7 @@ enum AgentSource {
     Catalog(String),
 }
 
-/// Which registries a session's image may be fetched from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Registries {
-    /// Any: the operator's sessions, and every session on a runtime that is
-    /// not root (one user's own).
-    Any,
-    /// Only [`TRUSTED_REGISTRIES_ENV`]: a tenant's session on a root runtime.
-    Trusted,
-}
-
-impl Registries {
-    fn for_tenants(tenants: &[String]) -> Self {
-        let operator = tenants
-            .iter()
-            .any(|tenant| tenant == crate::session_origin::OPERATOR_TENANT);
-        if operator || !crate::session_ns::runtime_is_root() {
-            Registries::Any
-        } else {
-            Registries::Trusted
-        }
-    }
-}
+use crate::backends::Fetch as Registries;
 
 /// A root runtime fetches an image as itself, on the pod network: a tenant's
 /// ref naming any host would reach LAN, cluster and metadata addresses and
@@ -195,9 +174,15 @@ impl NixBackend {
                 session_agent_source(&agent, &backend.workspace_root)
             };
             match source {
+                AgentSource::Image(reference) if registries == Registries::StoreOnly => {
+                    backend.resolve_image_outputs(&reference, Some(PullPolicy::Never), registries)
+                }
                 AgentSource::Image(reference) => {
                     backend.resolve_image_outputs(&reference, pull, registries)
                 }
+                AgentSource::Catalog(_) if registries == Registries::StoreOnly => Err(
+                    RigError::new("an unauthenticated request builds no catalog agent"),
+                ),
                 AgentSource::Catalog(name) => {
                     catalog_build_refusal(&backend.workspace_root, &backend.data_dir)?;
                     backend.resolve_catalog_outputs(&name)
@@ -271,8 +256,14 @@ impl NixBackend {
         system: rig_nix::system::NixSystem,
         registries: Registries,
     ) -> Result<(PullResult, RealizedImage), RigError> {
-        if registries == Registries::Trusted {
-            untrusted_pull_refusal(reference)?;
+        match registries {
+            Registries::Any => {}
+            Registries::Trusted => untrusted_pull_refusal(reference)?,
+            Registries::StoreOnly => {
+                return Err(RigError::new(format!(
+                    "{reference} is not in this runtime's store"
+                )))
+            }
         }
         let started = std::time::Instant::now();
         if rig_core::oci::registry::is_oci_ref(reference) {
@@ -534,18 +525,15 @@ impl Backend for NixBackend {
         Capabilities::nix()
     }
 
-    async fn resolve_materialize(&self, agent: &str) -> Result<String, RigError> {
+    async fn resolve_materialize(&self, agent: &str, fetch: Fetch) -> Result<String, RigError> {
         Ok(self
-            .resolve_outputs(agent, None, None, Registries::Any)
+            .resolve_outputs(agent, None, None, fetch)
             .await?
             .materialize)
     }
 
-    async fn resolve_root(&self, agent: &str) -> Result<String, RigError> {
-        Ok(self
-            .resolve_outputs(agent, None, None, Registries::Any)
-            .await?
-            .root)
+    async fn resolve_root(&self, agent: &str, fetch: Fetch) -> Result<String, RigError> {
+        Ok(self.resolve_outputs(agent, None, None, fetch).await?.root)
     }
 
     async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError> {

@@ -471,8 +471,12 @@ fn check_scope(
     let Some(allowed) = allowed else {
         return Ok(());
     };
-    let own =
-        resolved.is_some_and(|record| record.id == allowed) || requested.to_string() == allowed;
+    // The record the request resolves to decides: a session named like the
+    // bound id is still another session.
+    let own = match resolved {
+        Some(record) => record.id == allowed,
+        None => requested.to_string() == allowed,
+    };
     if own {
         Ok(())
     } else {
@@ -951,11 +955,15 @@ fn build_agent(
                     .cwd
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned());
+                // A session token lists its own session only, and a connection
+                // that has not authorized yet lists nothing.
+                let allowed = allowed_session(&list_scope)?;
                 let caller = caller_of(&list_scope);
                 let sessions: Vec<SessionRecord> = list_registry
                     .list()
                     .map_err(|err| internal_error(err.message))?
                     .into_iter()
+                    .filter(|record| allowed.as_ref().is_none_or(|id| record.id == *id))
                     .filter(|record| caller.as_ref().is_none_or(|token| reaches(token, record)))
                     .collect();
                 responder.respond(ListSessionsResponse::new(list_infos(
@@ -1418,6 +1426,7 @@ fn new_session_spec(
         home_seed: None,
         bag: None,
         creator_token: None,
+        trigger_agent: None,
     }
 }
 

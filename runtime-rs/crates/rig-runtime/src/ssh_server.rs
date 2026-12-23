@@ -683,6 +683,7 @@ impl Job {
             home_seed: None,
             bag,
             creator_token: self.token.creator_token(),
+            trigger_agent: None,
         };
         match self.state.registry.begin_create(&mut spec) {
             Ok(record) => {
@@ -1114,6 +1115,7 @@ mod tests {
             home_seed: None,
             bag: None,
             creator_token: None,
+            trigger_agent: None,
         };
         let id = state.registry.begin_create(&mut spec).expect("create").id;
         let home = dir.join(format!("{name}-home"));

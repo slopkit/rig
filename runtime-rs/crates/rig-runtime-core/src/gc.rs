@@ -41,6 +41,16 @@ pub fn stale_entries(
         .collect()
 }
 
+/// The shared store's lock. A pull, an import, a create and an agent
+/// resolve hold it for reading while they install into or root paths of
+/// `store/nix/store`; a GC pass holds it for writing while it computes what
+/// is unreferenced and deletes it, so it never deletes a path an install
+/// has written but not yet recorded.
+pub fn store_lock() -> &'static tokio::sync::RwLock<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
+}
+
 pub fn mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
@@ -284,7 +294,8 @@ mod tests {
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         let conn = rusqlite::Connection::open(db).unwrap();
         conn.execute_batch(
-            "CREATE TABLE ValidPaths (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL);
+            "CREATE TABLE ValidPaths (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL,
+                registrationTime INTEGER NOT NULL DEFAULT 1);
              CREATE TABLE Refs (referrer INTEGER NOT NULL, reference INTEGER NOT NULL);",
         )
         .unwrap();
@@ -408,6 +419,133 @@ mod tests {
             "its references are unknown, so the pass deletes nothing"
         );
         assert_eq!(report.store_paths, 0);
+    }
+
+    fn set_registered(db: &std::path::Path, path: &str, secs: i64) {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute(
+            "UPDATE ValidPaths SET registrationTime = ?1 WHERE path = ?2",
+            rusqlite::params![secs, format!("/nix/store/{path}")],
+        )
+        .unwrap();
+    }
+
+    fn registered(db: &std::path::Path, path: &str) -> bool {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM ValidPaths WHERE path = ?1",
+            [format!("/nix/store/{path}")],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+            > 0
+    }
+
+    fn now_secs() -> i64 {
+        chrono::Utc::now().timestamp()
+    }
+
+    #[test]
+    fn a_path_installed_within_grace_keeps_its_closure_and_the_rest_is_unregistered() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        let db = dir.path().join("store/nix/var/nix/db/db.sqlite");
+        for path in ["fresh", "olddep", "orphan", ".links", "orphan.lock"] {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        nix_db(
+            &db,
+            &[("fresh", &["olddep"]), ("olddep", &[]), ("orphan", &[])],
+        );
+        // Nix leaves every mtime at 1; only the registration time tells a
+        // path a pull just installed, and that pull has not recorded it yet.
+        set_registered(&db, "fresh", now_secs());
+        set_registered(&db, "olddep", now_secs() - 7200);
+        set_registered(&db, "orphan", now_secs() - 7200);
+
+        let report = reg.gc_pass(Duration::from_secs(3600), Duration::ZERO);
+
+        assert!(store_dir.join("fresh").exists());
+        assert!(store_dir.join("olddep").exists(), "the fresh path needs it");
+        assert!(!store_dir.join("orphan").exists());
+        assert!(
+            store_dir.join(".links").exists() && store_dir.join("orphan.lock").exists(),
+            "Nix's own entries are not store paths"
+        );
+        assert!(registered(&db, "fresh") && registered(&db, "olddep"));
+        assert!(
+            !registered(&db, "orphan"),
+            "a deleted path leaves the database in the same step"
+        );
+        assert_eq!(report.store_paths, 1);
+    }
+
+    /// A stopped session `id` created at `created` (seconds) whose overlay
+    /// database is whatever `plant` puts at `db`.
+    fn broken_session_gc(plant: impl Fn(&std::path::Path, &std::path::Path)) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        let db = dir.path().join("store/nix/var/nix/db/db.sqlite");
+        for path in ["early", "late"] {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        nix_db(&db, &[("early", &[]), ("late", &[])]);
+        set_registered(&db, "early", now_secs() - 3 * 3600);
+        set_registered(&db, "late", now_secs() - 2 * 3600);
+        let mut broken = record("broken", SessionStatus::Stopped, None, None);
+        broken.created_at = chrono::DateTime::from_timestamp(now_secs() - 9000, 0)
+            .unwrap()
+            .to_rfc3339();
+        store.upsert(&broken).unwrap();
+        let session_db = dir.path().join("sessions/broken/nix/state/db/db.sqlite");
+        std::fs::create_dir_all(session_db.parent().unwrap()).unwrap();
+        plant(&session_db, dir.path());
+
+        let report = reg.gc_pass(Duration::from_secs(3600), Duration::ZERO);
+
+        assert!(
+            store_dir.join("early").exists(),
+            "the session may reference what was there when it ran"
+        );
+        assert!(
+            !store_dir.join("late").exists(),
+            "one broken session database does not stop the pass"
+        );
+        assert_eq!(report.store_paths, 1);
+        assert!(!dir.path().join(".gc-scratch").exists());
+    }
+
+    #[test]
+    fn a_fifo_session_database_does_not_stall_or_stop_the_store_gc() {
+        broken_session_gc(|db, _| {
+            let path = std::ffi::CString::new(db.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        });
+    }
+
+    #[test]
+    fn a_symlinked_session_database_is_not_followed() {
+        broken_session_gc(|db, data| {
+            std::os::unix::fs::symlink(data.join("store/nix/var/nix/db/db.sqlite"), db).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_hard_linked_session_database_is_refused() {
+        broken_session_gc(|db, data| {
+            let other = data.join("sessions/broken/other.sqlite");
+            nix_db(&other, &[]);
+            std::fs::hard_link(&other, db).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_garbage_session_database_is_refused() {
+        broken_session_gc(|db, _| std::fs::write(db, b"not a database").unwrap());
     }
 
     #[test]
