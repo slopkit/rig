@@ -342,14 +342,9 @@ pub(crate) fn enter_session(
         .ok_or_else(|| rig_core::core::error::RigError::new("session has no filesystem"))?;
     let guest_workdir = fs.guest_workdir().to_string();
     let argv = bwrap_enter_args(&BwrapOpts {
-        root_store_path: fs.root_store_path.clone(),
-        home_dir: fs.home_dir.clone(),
-        workdir_host_path: fs.workdir_host_path.clone(),
-        guest_workdir: Some(guest_workdir.clone()),
-        command,
         clear_env: Some(true),
         env,
-        ..Default::default()
+        ..BwrapOpts::for_session(fs, command)
     })?;
     Ok((argv, guest_workdir))
 }

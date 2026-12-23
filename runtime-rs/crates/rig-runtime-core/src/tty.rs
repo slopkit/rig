@@ -111,16 +111,11 @@ pub fn tty_argv(session: &SessionRecord, surface: &TtySurface) -> Result<Vec<Str
         raw: false,
     })?;
     bwrap_enter_args(&BwrapOpts {
-        root_store_path: fs.root_store_path.clone(),
-        home_dir: fs.home_dir.clone(),
-        workdir_host_path: fs.workdir_host_path.clone(),
-        guest_workdir: Some(fs.guest_workdir().to_string()),
-        command,
         clear_env: Some(true),
         env: guard.env,
         extra_args: guard.extra_args,
         nix_store: fs.nix_store_mount(),
-        ..Default::default()
+        ..BwrapOpts::for_session(fs, command)
     })
 }
 

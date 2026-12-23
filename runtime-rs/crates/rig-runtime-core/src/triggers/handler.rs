@@ -59,14 +59,9 @@ pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
     let (program, args) = match &opts.fs {
         Some(fs) => {
             let ok = bwrap_enter_args(&BwrapOpts {
-                root_store_path: fs.root_store_path.clone(),
-                home_dir: fs.home_dir.clone(),
-                workdir_host_path: fs.workdir_host_path.clone(),
-                guest_workdir: Some(fs.guest_workdir().to_string()),
-                command: opts.argv.clone(),
                 clear_env: Some(true),
                 env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                ..Default::default()
+                ..BwrapOpts::for_session(fs, opts.argv.clone())
             });
             match ok {
                 Ok(argv) => (argv[0].clone(), argv[1..].to_vec()),

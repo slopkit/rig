@@ -48,6 +48,14 @@ impl Output {
         }
     }
 
+    /// A progress line on stderr, suppressed by `--quiet`. Goes to stderr so
+    /// stdout stays the answer a script reads.
+    pub fn progress(&self, line: &str) {
+        if !self.quiet {
+            eprintln!("{line}");
+        }
+    }
+
     /// A line for `-v` only: store paths, cache URLs and other internals a user
     /// does not need to run an agent. Goes to stderr so stdout stays the answer.
     pub fn detail(&self, line: &str) {
