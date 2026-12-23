@@ -118,6 +118,16 @@ async fn create_session(
         },
         None => None,
     };
+    let workdir = body.workdir.as_ref().and_then(parse_workdir_spec);
+    if matches!(
+        workdir,
+        Some(rig_runtime_core::schemas::WorkdirSpec::Host { .. })
+    ) {
+        let administrative = caller.as_ref().is_none_or(Token::is_administrative);
+        if let Some(reason) = rig_runtime_core::session_ns::host_workdir_refusal(administrative) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
+        }
+    }
     let backend = body.backend.unwrap_or_else(|| "nix".to_string());
     let mut spec = SessionSpec {
         id: uuid::Uuid::new_v4().to_string(),
@@ -125,7 +135,7 @@ async fn create_session(
         agent: body.agent,
         backend,
         work: body.work,
-        workdir: body.workdir.as_ref().and_then(parse_workdir_spec),
+        workdir,
         guest_workdir: body.guest_workdir,
         env: body.env.unwrap_or_default(),
         workspace: body.workspace,

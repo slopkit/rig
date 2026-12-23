@@ -97,6 +97,15 @@ pub async fn webhook(
             None => return crate::reject::unauthorized(),
         },
     };
+    // A host workdir from the query is the operator's to hand over.
+    if query.iter().any(|(key, _)| key == "workdirHost") {
+        let administrative = caller
+            .as_ref()
+            .is_some_and(|(_, token)| token.is_administrative());
+        if let Some(reason) = rig_runtime_core::session_ns::host_workdir_refusal(administrative) {
+            return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
+        }
+    }
 
     let content_type = headers
         .get(header::CONTENT_TYPE)

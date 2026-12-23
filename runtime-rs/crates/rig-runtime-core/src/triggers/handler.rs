@@ -54,6 +54,7 @@ struct TempHome {
 impl Drop for TempHome {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+        crate::session_ns::release_identity(&self.dir);
     }
 }
 
@@ -71,7 +72,8 @@ fn throwaway_sandbox(
         .as_deref()
         .ok_or_else(|| RigError::new("no data dir for a throwaway home"))?;
     // `<data>/trigger-homes/<uuid>/home`: the session layout's depth, so the
-    // session user is the configured one and traversal is granted the same way.
+    // handler gets a session uid of its own, handed back on drop, and
+    // traversal is granted the same way.
     let dir = data_dir
         .join(TRIGGER_HOMES_DIR)
         .join(uuid::Uuid::new_v4().to_string());

@@ -360,7 +360,11 @@ pub(crate) fn enter_session(
 pub(crate) fn spawn_piped(
     argv: &[String],
 ) -> Result<tokio::process::Child, rig_core::core::error::RigError> {
-    tokio::process::Command::new(&argv[0])
+    let mut command = tokio::process::Command::new(&argv[0]);
+    if rig_runtime_core::bwrap::spawn_clears_env() {
+        command.env_clear();
+    }
+    command
         .args(&argv[1..])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -625,6 +629,9 @@ impl PtyProcess {
             })
             .map_err(|e| e.to_string())?;
         let mut command = portable_pty::CommandBuilder::new(&argv[0]);
+        if rig_runtime_core::bwrap::spawn_clears_env() {
+            command.env_clear();
+        }
         command.args(&argv[1..]);
         command.cwd(cwd);
         let child = pty

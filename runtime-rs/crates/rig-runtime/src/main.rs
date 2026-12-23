@@ -94,11 +94,23 @@ fn main() {
     // before any thread exists, so before the tokio runtime.
     rig_runtime_core::session_ns::helper_main();
     rig_runtime_core::session_ns::enable_helper();
-    serve();
+    let config = match RuntimeConfig::from_env() {
+        Ok(config) => config,
+        Err(err) => exit_with(format!("{SERVICE}: {err}")),
+    };
+    // The secrets are in `config` now. Take them out of the process
+    // environment while it is still single-threaded, so no child inherits
+    // them and `/proc/<pid>/environ` no longer shows them.
+    rig_runtime_core::session_ns::scrub_process_env(&[
+        "RIG_RUNTIME_TOKEN",
+        "KIT_RUNTIME_TOKEN",
+        "RIG_TRANSCRIPT_TOKENS",
+    ]);
+    serve(config);
 }
 
 #[tokio::main]
-async fn serve() {
+async fn serve(config: RuntimeConfig) {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -110,10 +122,6 @@ async fn serve() {
     // link no crypto provider; install ring before any TLS setup.
     rig_core::core::tls::ensure_crypto_provider();
 
-    let config = match RuntimeConfig::from_env() {
-        Ok(config) => config,
-        Err(err) => exit_with(format!("{SERVICE}: {err}")),
-    };
     if let Err(err) = config.validate() {
         exit_with(format!("{SERVICE}: {err}"));
     }

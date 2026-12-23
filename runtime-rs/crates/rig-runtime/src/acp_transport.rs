@@ -678,6 +678,14 @@ fn build_agent(
                 let registry = new_registry.clone();
                 let rig = rig_meta(&req.meta)?;
                 let (workdir, cwd) = session_target(&req, &rig)?;
+                if matches!(workdir, Some(WorkdirSpec::Host { .. })) {
+                    let administrative = caller.as_ref().is_none_or(Token::is_administrative);
+                    if let Some(reason) =
+                        rig_runtime_core::session_ns::host_workdir_refusal(administrative)
+                    {
+                        return Err(invalid_params(reason));
+                    }
+                }
                 let backend = rig.backend.clone().unwrap_or_else(|| "nix".to_string());
                 let id = uuid::Uuid::new_v4().to_string();
                 if let (Some(token), Some(agent)) = (caller.as_ref(), rig.agent.as_deref()) {

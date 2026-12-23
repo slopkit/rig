@@ -114,6 +114,15 @@ pub fn bwrap_keep_host_env() -> bool {
     )
 }
 
+/// Whether a sandbox spawn starts from an empty environment: always, unless
+/// `RIG_BWRAP_KEEP_ENV=1` asks for the host's. `--clearenv` only cleans the
+/// command: bwrap itself keeps what it was started with, and with
+/// `--unshare-pid` it stays in the sandbox as PID 1, readable through
+/// `/proc/1/environ` by the session user.
+pub fn spawn_clears_env() -> bool {
+    !bwrap_keep_host_env()
+}
+
 /// Overlay host resolver files onto session-root placeholders.
 pub fn host_resolver_binds() -> Vec<String> {
     let mut out = Vec::new();
@@ -272,6 +281,9 @@ pub struct BwrapOpts {
     /// A PID namespace of its own: a child of the session's when it joins one
     /// (services, so stopping one kills its whole tree).
     pub unshare_pid: bool,
+    /// A SysV IPC namespace of its own. Set when the process joins no
+    /// session namespace; a session's entries otherwise share the holder's.
+    pub unshare_ipc: bool,
     /// `--new-session`: no controlling terminal to inject keystrokes into.
     /// Every process with pipes; a PTY needs its terminal for job control.
     pub new_session: bool,
@@ -317,7 +329,7 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
     let bwrap = resolve_bwrap()?;
     // A root runtime never runs a session process as root: the helper drops
     // to the session's identity, and bwrap then runs unprivileged.
-    let identity = crate::session_ns::identity_at(&opts.home_dir, &opts.workdir_host_path);
+    let identity = crate::session_ns::identity_at(&opts.home_dir, &opts.workdir_host_path)?;
     let ns = opts
         .session_id
         .as_deref()
@@ -332,6 +344,7 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
             bwrap_keep_host_env(),
             &BwrapOpts {
                 unshare_pid: true,
+                unshare_ipc: true,
                 ..opts.clone()
             },
         )
@@ -438,6 +451,9 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
     argv.push(bwrap.to_string());
     if clear_env {
         argv.push("--clearenv".to_string());
+    }
+    if opts.unshare_ipc {
+        argv.push("--unshare-ipc".to_string());
     }
     if opts.unshare_pid {
         argv.push("--unshare-pid".to_string());

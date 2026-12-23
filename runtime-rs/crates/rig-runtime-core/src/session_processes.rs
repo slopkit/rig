@@ -98,7 +98,11 @@ pub fn start_session_processes(
             new_session: true,
             ..BwrapOpts::for_session(fs, command)
         })?;
-        let mut child = Command::new(&argv[0])
+        let mut command = Command::new(&argv[0]);
+        if crate::bwrap::spawn_clears_env() {
+            command.env_clear();
+        }
+        let mut child = command
             .args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

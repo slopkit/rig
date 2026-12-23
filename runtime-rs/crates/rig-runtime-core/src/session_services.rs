@@ -524,6 +524,7 @@ async fn start_each(
             env: guard.env,
             session_id: Some(session.id.clone()),
             unshare_pid: true,
+            unshare_ipc: false,
             new_session: true,
             die_with_parent: true,
             extra_args: guard.extra_args,
@@ -547,7 +548,11 @@ async fn start_each(
             .category(LogCategory::Service),
         );
 
-        let mut child = Command::new(&argv[0])
+        let mut command = Command::new(&argv[0]);
+        if crate::bwrap::spawn_clears_env() {
+            command.env_clear();
+        }
+        let mut child = command
             .args(&argv[1..])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

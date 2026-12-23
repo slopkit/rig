@@ -386,9 +386,12 @@ fn evaluate(data_dir: &Path, workdir: &Path, kind: Kind) -> Result<Vec<u8>, RigE
     let nix = rig_nix::bin::resolve_nix().map_err(|e| RigError::new(e.message))?;
     let devenv = rig_nix::bin::which_on_path("devenv");
     let inner = eval_argv(&nix, devenv.as_deref(), workdir, kind)?;
-    let bwrap = std::env::var("RIG_BWRAP").unwrap_or_else(|_| "bwrap".into());
+    let bwrap = crate::bwrap::resolve_bwrap()?;
     let argv = sandbox_argv(&bwrap, data_dir, workdir, &inner);
+    // `--clearenv` cleans only the evaluation; bwrap, PID 1 of its namespace,
+    // would still hold the runtime's environment.
     let output = std::process::Command::new(&argv[0])
+        .env_clear()
         .args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .output()

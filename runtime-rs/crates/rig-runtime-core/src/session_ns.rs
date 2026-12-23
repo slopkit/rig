@@ -7,44 +7,57 @@
 //! session process as root: the sandbox helper drops to the session's uid and
 //! gid (and clears supplementary groups) before it executes bwrap, so bwrap runs
 //! unprivileged, puts the process in a user namespace it owns, and drops every
-//! capability. The uid is `RIG_SESSION_UID`/`RIG_SESSION_GID` (default
-//! `10000:10000`), or the owner of a `host` workdir outside the data dir when
-//! that owner is not root, so the session can write the directory it binds.
-//! A runtime that is not root (a laptop, a rig box) already runs bwrap
-//! unprivileged; nothing changes uid there.
+//! capability. Every session gets a uid of its own, gid the same, from
+//! `RIG_SESSION_UID_BASE` (default 100000) on, `RIG_SESSION_UID_COUNT` of them
+//! (default 65536). The allocation is kept in `<data>/session-uids.json`, keyed
+//! by the session dir relative to the data dir (`sessions/<id>`,
+//! `trigger-homes/<uuid>`), or by the workdir when it is a persistent one under
+//! the data dir (`workdirs/<name>`), so sessions that share a workdir share its
+//! owner. Nothing about a path's owner picks the uid. A runtime that is not
+//! root (a laptop, a rig box) already runs bwrap unprivileged; nothing changes
+//! uid there.
 //!
 //! The session's files (home, workdir under the data dir, nix overlay, the
 //! secret-guard socket) are chowned to that identity before any process of the
-//! session starts ([`own_session_files`]). The record files beside the home
-//! (`meta.json`, `dev-env.json`, …) stay the runtime's.
+//! session starts ([`own_session_files`]), walking descriptors with
+//! `O_NOFOLLOW` so a link or rename the session makes meanwhile cannot point
+//! the walk elsewhere. The record files beside the home (`meta.json`,
+//! `dev-env.json`, …) stay the runtime's.
 //!
-//! # One PID namespace per session
+//! # One PID and IPC namespace per session
 //!
 //! Each session has a holder: an unprivileged bwrap with `--unshare-user
-//! --unshare-pid` whose command is this binary blocking on a pipe the runtime
-//! keeps open (`__rig-sandbox hold`). bwrap's own init is PID 1 of the
-//! namespace and reaps orphans. Every other process of the session enters with
-//! `bwrap --userns FD --pidns FD`, so execs, shells, SSH channels, the harness,
-//! MCP servers and triggers see one another and nothing else: a `nohup … &`
-//! started by one exec is still there, and visible, in the next one. Services
-//! add `--unshare-pid` on top, a child namespace of the session's, so stopping
-//! one still kills its whole tree.
+//! --unshare-pid --unshare-ipc` whose command is this binary blocking on a pipe
+//! the runtime keeps open (`__rig-sandbox hold`). bwrap's own init is PID 1 of
+//! the namespace and reaps orphans. Every other process of the session enters
+//! with `bwrap --userns FD --pidns FD`, so execs, shells, SSH channels, the
+//! harness, MCP servers and triggers see one another and nothing else: a
+//! `nohup … &` started by one exec is still there, and visible, in the next
+//! one. A root runtime's helper also joins the holder's IPC namespace before it
+//! drops root (joining one needs `CAP_SYS_ADMIN` where the helper is), so SysV
+//! IPC is shared within the session and with no other; elsewhere each process
+//! gets `--unshare-ipc`. Services add `--unshare-pid` on top, a child namespace
+//! of the session's, so stopping one still kills its whole tree.
 //!
 //! The holder lives until the session stops, parks, or the runtime exits
-//! (the pipe closes with the process, on a crash too): closing it ends the hold, bwrap's init exits, and the kernel kills
-//! everything left in the namespace. A runtime restart therefore ends every
-//! session process, as it already did for services.
+//! (the pipe closes with the process, on a crash too): closing it ends the
+//! hold, bwrap's init exits, and the kernel kills everything left in the
+//! namespace. A runtime restart therefore ends every session process, as it
+//! already did for services.
 //!
 //! The helper is this binary (`/proc/self/exe __rig-sandbox …`), enabled by the
 //! `rig-runtime` main ([`enable_helper`]). Without it (unit tests) or with a
 //! bwrap that lacks `--userns`/`--pidns`, every process gets its own
-//! `--unshare-pid` instead: still isolated from the runtime and other sessions,
-//! but an exec's background processes end with it.
+//! `--unshare-pid --unshare-ipc` instead: still isolated from the runtime and
+//! other sessions, but an exec's background processes end with it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{CStr, CString, OsStr};
 use std::io::Read as _;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use rig_core::core::error::RigError;
@@ -54,12 +67,18 @@ use crate::session_fs::SessionFs;
 
 /// First argument that turns the runtime binary into the sandbox helper.
 pub const HELPER_ARG: &str = "__rig-sandbox";
-/// The session uid and gid when `RIG_SESSION_UID`/`RIG_SESSION_GID` are unset.
-pub const DEFAULT_SESSION_ID: u32 = 10000;
+/// First session uid when `RIG_SESSION_UID_BASE` is unset.
+pub const DEFAULT_UID_BASE: u32 = 100_000;
+/// Session uids when `RIG_SESSION_UID_COUNT` is unset.
+pub const DEFAULT_UID_COUNT: u32 = 65_536;
+/// The uid allocation, in the data dir.
+const UID_MAP: &str = "session-uids.json";
 /// What the hold writes on stderr once it runs.
 const HOLD_READY: &str = "rig-sandbox: holding";
 /// Owner marker beside the home: the identity the last full chown applied.
 const OWNER_MARKER: &str = ".rig-owner";
+/// How deep the ownership walk goes; deeper entries keep their owner.
+const MAX_WALK_DEPTH: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
@@ -74,11 +93,15 @@ pub struct NsRef {
     pub pid: u32,
     pub user_ino: u64,
     pub pid_ino: u64,
+    pub ipc_ino: u64,
 }
 
 impl NsRef {
     fn arg(&self) -> String {
-        format!("{}:{}:{}", self.pid, self.user_ino, self.pid_ino)
+        format!(
+            "{}:{}:{}:{}",
+            self.pid, self.user_ino, self.pid_ino, self.ipc_ino
+        )
     }
 
     fn parse(text: &str) -> Option<Self> {
@@ -86,13 +109,14 @@ impl NsRef {
             .split(':')
             .map(|p| p.parse::<u64>().ok())
             .collect::<Option<_>>()?;
-        let [pid, user_ino, pid_ino] = parts[..] else {
+        let [pid, user_ino, pid_ino, ipc_ino] = parts[..] else {
             return None;
         };
         Some(Self {
             pid: u32::try_from(pid).ok()?,
             user_ino,
             pid_ino,
+            ipc_ino,
         })
     }
 }
@@ -126,29 +150,40 @@ pub fn runtime_is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
-/// `RIG_SESSION_UID` / `RIG_SESSION_GID`, never root. Read once.
-pub fn configured_identity() -> Identity {
-    static CONFIGURED: OnceLock<Identity> = OnceLock::new();
-    *CONFIGURED.get_or_init(read_configured_identity)
+/// The uids sessions get: `[base, base + count)`, never 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UidRange {
+    pub base: u32,
+    pub count: u32,
 }
 
-fn read_configured_identity() -> Identity {
-    fn read(key: &str) -> u32 {
-        match std::env::var(key).ok().map(|v| v.trim().parse::<u32>()) {
-            None => DEFAULT_SESSION_ID,
-            Some(Ok(0)) | Some(Err(_)) => {
-                runtime_log(format!(
-                    "{key} must be a non-zero number; using {DEFAULT_SESSION_ID}"
-                ));
-                DEFAULT_SESSION_ID
+/// `RIG_SESSION_UID_BASE` / `RIG_SESSION_UID_COUNT`. Read once.
+pub fn uid_range() -> UidRange {
+    static RANGE: OnceLock<UidRange> = OnceLock::new();
+    *RANGE.get_or_init(|| {
+        read_uid_range(
+            std::env::var("RIG_SESSION_UID_BASE").ok().as_deref(),
+            std::env::var("RIG_SESSION_UID_COUNT").ok().as_deref(),
+        )
+    })
+}
+
+fn read_uid_range(base: Option<&str>, count: Option<&str>) -> UidRange {
+    fn read(key: &str, value: Option<&str>, default: u32) -> u32 {
+        match value.map(|v| v.trim().parse::<u32>()) {
+            None => default,
+            Some(Ok(value)) if value > 0 => value,
+            Some(_) => {
+                runtime_log(format!("{key} must be a positive number; using {default}"));
+                default
             }
-            Some(Ok(value)) => value,
         }
     }
-    Identity {
-        uid: read("RIG_SESSION_UID"),
-        gid: read("RIG_SESSION_GID"),
-    }
+    let base = read("RIG_SESSION_UID_BASE", base, DEFAULT_UID_BASE);
+    let count = read("RIG_SESSION_UID_COUNT", count, DEFAULT_UID_COUNT);
+    // Keep clear of the overflow ids (65534 and up near u32::MAX).
+    let count = count.min(u32::MAX - 1 - base);
+    UidRange { base, count }
 }
 
 /// `<data>/sessions/<id>/home` → `<data>`.
@@ -164,36 +199,151 @@ fn data_dir_of(home_dir: &str) -> Option<PathBuf> {
 
 /// The identity a session's processes run as, or `None` when the runtime is
 /// not root and they run as the runtime's own user.
-pub fn session_identity(fs: &SessionFs) -> Option<Identity> {
+pub fn session_identity(fs: &SessionFs) -> Result<Option<Identity>, RigError> {
     identity_at(&fs.home_dir, &fs.workdir_host_path)
 }
 
-/// [`session_identity`] from the home and workdir paths alone.
-pub fn identity_at(home_dir: &str, workdir_host_path: &str) -> Option<Identity> {
+/// [`session_identity`] from the home and workdir paths alone: allocates the
+/// session's uid on first use.
+pub fn identity_at(home_dir: &str, workdir_host_path: &str) -> Result<Option<Identity>, RigError> {
     if !runtime_is_root() {
-        return None;
+        return Ok(None);
     }
-    Some(identity_for(
-        home_dir,
-        workdir_host_path,
-        configured_identity(),
-    ))
+    allocate_identity(home_dir, workdir_host_path, uid_range()).map(Some)
 }
 
-fn identity_for(home_dir: &str, workdir_host_path: &str, configured: Identity) -> Identity {
-    let workdir = Path::new(workdir_host_path);
-    let inside_data = data_dir_of(home_dir).is_some_and(|data| workdir.starts_with(data));
-    if !inside_data && !workdir_host_path.is_empty() {
-        if let Ok(meta) = std::fs::metadata(workdir) {
-            if meta.uid() != 0 && meta.gid() != 0 {
-                return Identity {
-                    uid: meta.uid(),
-                    gid: meta.gid(),
-                };
-            }
+/// The key a session's uid is stored under: the persistent workdir it shares
+/// with other sessions, or its own session dir.
+fn owner_key(data: &Path, home_dir: &Path, workdir: &Path) -> Option<String> {
+    let session_dir = home_dir.parent()?;
+    let owner = if workdir.starts_with(data) && !workdir.starts_with(session_dir) {
+        workdir
+    } else {
+        session_dir
+    };
+    relative_key(data, owner)
+}
+
+fn relative_key(data: &Path, path: &Path) -> Option<String> {
+    let rest = path.strip_prefix(data).ok()?;
+    let mut parts = Vec::new();
+    for part in rest.components() {
+        match part {
+            Component::Normal(name) => parts.push(name.to_str()?.to_string()),
+            _ => return None,
         }
     }
-    configured
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn uid_map_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn read_uid_map(path: &Path) -> Result<BTreeMap<String, u32>, RigError> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| RigError::new(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(RigError::new(format!("{}: {e}", path.display()))),
+    }
+}
+
+fn write_uid_map(path: &Path, map: &BTreeMap<String, u32>) -> Result<(), RigError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let err = |e: std::io::Error| RigError::new(format!("{}: {e}", path.display()));
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(err)?;
+    let body = serde_json::to_vec_pretty(map).map_err(|e| RigError::new(e.to_string()))?;
+    file.write_all(&body).map_err(err)?;
+    file.sync_all().map_err(err)?;
+    std::fs::rename(&tmp, path).map_err(err)
+}
+
+fn allocate_identity(
+    home_dir: &str,
+    workdir_host_path: &str,
+    range: UidRange,
+) -> Result<Identity, RigError> {
+    let home = Path::new(home_dir);
+    let data = data_dir_of(home_dir)
+        .ok_or_else(|| RigError::new(format!("{home_dir} is not a session home")))?;
+    let key = owner_key(&data, home, Path::new(workdir_host_path))
+        .ok_or_else(|| RigError::new(format!("{home_dir} is not a session home")))?;
+    let _guard = uid_map_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = data.join(UID_MAP);
+    let mut map = read_uid_map(&path)?;
+    let in_range = |uid: u32| uid >= range.base && uid - range.base < range.count;
+    if let Some(&uid) = map.get(&key) {
+        if in_range(uid) {
+            return Ok(Identity { uid, gid: uid });
+        }
+        map.remove(&key);
+    }
+    let pick = |map: &BTreeMap<String, u32>| {
+        let used: std::collections::HashSet<u32> = map.values().copied().collect();
+        (0..range.count)
+            .map(|i| range.base + i)
+            .find(|uid| !used.contains(uid))
+    };
+    let uid = match pick(&map) {
+        Some(uid) => uid,
+        None => {
+            // Full: hand back the uids of sessions whose dirs are gone.
+            map.retain(|key, _| data.join(key).exists());
+            pick(&map).ok_or_else(|| {
+                RigError::new(format!(
+                    "no free session uid in {}..{} (RIG_SESSION_UID_BASE/RIG_SESSION_UID_COUNT)",
+                    range.base,
+                    u64::from(range.base) + u64::from(range.count)
+                ))
+            })?
+        }
+    };
+    map.insert(key, uid);
+    write_uid_map(&path, &map)?;
+    Ok(Identity { uid, gid: uid })
+}
+
+/// Hand back the uid of a session dir that is being removed (throwaway
+/// trigger homes). Shared workdirs keep theirs.
+pub fn release_identity(session_dir: &Path) {
+    let Some(data) = session_dir.parent().and_then(Path::parent) else {
+        return;
+    };
+    let Some(key) = relative_key(data, session_dir) else {
+        return;
+    };
+    let _guard = uid_map_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = data.join(UID_MAP);
+    let Ok(mut map) = read_uid_map(&path) else {
+        return;
+    };
+    if map.remove(&key).is_some() {
+        if let Err(err) = write_uid_map(&path, &map) {
+            runtime_log(err.message);
+        }
+    }
+}
+
+/// Why a session may not bind `workdir` from the host, or `None` when it may.
+/// On a root runtime the session user owns nothing outside the data dir, so a
+/// host directory is something the operator hands over: only the
+/// administrative caller may. Elsewhere sessions run as the runtime's user,
+/// which can bind what it can read anyway.
+pub fn host_workdir_refusal(administrative: bool) -> Option<String> {
+    (runtime_is_root() && !administrative).then(|| {
+        "a host workdir needs the administrative token on this runtime; use a clone or persistent workdir"
+            .to_string()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +358,7 @@ fn identity_for(home_dir: &str, workdir_host_path: &str, configured: Identity) -
 /// the owner marker differs, which is how sessions created by an older runtime
 /// are migrated on their first start after the upgrade.
 pub fn own_session_files(fs: &SessionFs) -> Result<(), RigError> {
-    let Some(identity) = session_identity(fs) else {
+    let Some(identity) = session_identity(fs)? else {
         return Ok(());
     };
     own_session_files_as(fs, identity)
@@ -219,10 +369,12 @@ pub fn own_session_files_as(fs: &SessionFs, identity: Identity) -> Result<(), Ri
     let Some(session_dir) = home.parent() else {
         return Ok(());
     };
+    let Some(data) = data_dir_of(&fs.home_dir) else {
+        return Ok(());
+    };
     let marker = session_dir.join(OWNER_MARKER);
     let stamp = format!("{}:{}", identity.uid, identity.gid);
     let full = std::fs::read_to_string(&marker).ok().as_deref() != Some(stamp.as_str());
-    let data_dir = data_dir_of(&fs.home_dir);
     let err = |path: &Path, e: std::io::Error| {
         RigError::new(format!(
             "cannot hand {} to uid {}: {e}",
@@ -240,38 +392,39 @@ pub fn own_session_files_as(fs: &SessionFs, identity: Identity) -> Result<(), Ri
             roots.push(PathBuf::from(dir));
         }
         let workdir = Path::new(&fs.workdir_host_path);
-        if data_dir
-            .as_deref()
-            .is_some_and(|data| workdir.starts_with(data))
-        {
+        if workdir.starts_with(&data) {
             roots.push(workdir.to_path_buf());
         }
     }
     for root in &roots {
-        if root.exists() {
-            chown_tree(root, identity).map_err(|e| err(root, e))?;
+        match chown_tree(&data, root, identity) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err(root, e)),
         }
     }
     let sock = crate::secret_guard::secret_guard_socket_path(home);
-    if std::fs::symlink_metadata(&sock).is_ok() {
-        chown_entry(&sock, identity).map_err(|e| err(&sock, e))?;
-    }
     // The nix overlay's parent holds upper and work, which must share it.
-    if let Some(nix_dir) = fs.nix_upper.as_deref().and_then(|u| Path::new(u).parent()) {
-        if nix_dir.exists() {
-            chown_entry(nix_dir, identity).map_err(|e| err(nix_dir, e))?;
+    let nix_dir = fs
+        .nix_upper
+        .as_deref()
+        .and_then(|u| Path::new(u).parent())
+        .map(Path::to_path_buf);
+    for entry in std::iter::once(sock).chain(nix_dir) {
+        match chown_entry(&data, &entry, identity) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(err(&entry, e)),
         }
     }
 
-    if let Some(data) = data_dir.as_deref() {
-        let mut targets: Vec<PathBuf> = vec![session_dir.to_path_buf()];
-        targets.push(PathBuf::from(&fs.workdir_host_path));
-        targets.push(PathBuf::from(crate::bwrap::nix_store_source(
-            &fs.root_store_path,
-        )));
-        for target in targets {
-            grant_traverse(data, &target).map_err(|e| err(&target, e))?;
-        }
+    let targets = [
+        session_dir.to_path_buf(),
+        PathBuf::from(&fs.workdir_host_path),
+        PathBuf::from(crate::bwrap::nix_store_source(&fs.root_store_path)),
+    ];
+    for target in targets {
+        grant_traverse(&data, &target).map_err(|e| err(&target, e))?;
     }
     if full {
         std::fs::write(&marker, &stamp).map_err(|e| err(&marker, e))?;
@@ -279,75 +432,217 @@ pub fn own_session_files_as(fs: &SessionFs, identity: Identity) -> Result<(), Ri
     Ok(())
 }
 
-fn chown_entry(path: &Path, identity: Identity) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.uid() == identity.uid && meta.gid() == identity.gid {
-        return Ok(());
-    }
-    std::os::unix::fs::lchown(path, Some(identity.uid), Some(identity.gid))
+fn c_name(name: &OsStr) -> std::io::Result<CString> {
+    CString::new(name.as_bytes()).map_err(|_| std::io::ErrorKind::InvalidInput.into())
 }
 
-/// `lchown` every entry under `root` that the identity does not own yet. Never
-/// follows a symlink and never leaves `root`'s filesystem, so a link the agent
-/// planted cannot point the runtime at a file of its own.
-fn chown_tree(root: &Path, identity: Identity) -> std::io::Result<()> {
-    let device = std::fs::symlink_metadata(root)?.dev();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
+/// `openat(dir, name, flags | O_CLOEXEC)`; `dir` `None` is the cwd.
+fn open_at(dir: Option<&OwnedFd>, name: &CStr, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    let dirfd = dir.map_or(libc::AT_FDCWD, |d| d.as_raw_fd());
+    // SAFETY: `name` is NUL-terminated and `dirfd` is open or AT_FDCWD.
+    let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just returned `fd` to this process.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn fstat(fd: &OwnedFd) -> std::io::Result<libc::stat> {
+    // SAFETY: fstat on an open descriptor into a zeroed struct.
+    unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd.as_raw_fd(), &mut stat) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(stat)
+    }
+}
+
+fn is_dir(stat: &libc::stat) -> bool {
+    stat.st_mode & libc::S_IFMT == libc::S_IFDIR
+}
+
+/// An `O_PATH` descriptor of `target`, resolved from `base` one component at a
+/// time with `O_NOFOLLOW`: a symlink anywhere below `base` fails the walk
+/// (`ENOTDIR`) except as the last component, which is then the link itself.
+/// `base` (the data dir) is the runtime's and resolved normally.
+fn open_beneath(base: &Path, target: &Path) -> std::io::Result<OwnedFd> {
+    let rest = target.strip_prefix(base).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "outside the data dir")
+    })?;
+    let mut fd = open_at(
+        None,
+        &c_name(base.as_os_str())?,
+        libc::O_PATH | libc::O_DIRECTORY,
+    )?;
+    for part in rest.components() {
+        let Component::Normal(name) = part else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
         };
-        if meta.dev() != device {
-            continue;
-        }
-        if meta.uid() != identity.uid || meta.gid() != identity.gid {
-            match std::os::unix::fs::lchown(&path, Some(identity.uid), Some(identity.gid)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
-            }
-        }
-        if meta.file_type().is_dir() {
-            match std::fs::read_dir(&path) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        stack.push(entry.path());
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
+        fd = open_at(Some(&fd), &c_name(name)?, libc::O_PATH | libc::O_NOFOLLOW)?;
+    }
+    Ok(fd)
+}
+
+/// Chown the file `fd` refers to (an `O_PATH` descriptor, so a link is the
+/// link) unless it is already the identity's. A non-directory with more than
+/// one name is left alone: the session could have linked a file it does not
+/// own into its tree.
+fn chown_fd(fd: &OwnedFd, stat: &libc::stat, identity: Identity) -> std::io::Result<()> {
+    if stat.st_uid == identity.uid && stat.st_gid == identity.gid {
+        return Ok(());
+    }
+    if !is_dir(stat) && stat.st_nlink > 1 {
+        return Ok(());
+    }
+    // SAFETY: an empty path with AT_EMPTY_PATH acts on `fd` itself.
+    let got = unsafe {
+        libc::fchownat(
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            identity.uid,
+            identity.gid,
+            libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if got != 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
-/// Add search (`o+x`) to every directory from `data_dir` down to `target`'s
-/// parent, and to `target` when it is a directory. Listing stays closed.
+fn chown_entry(base: &Path, path: &Path, identity: Identity) -> std::io::Result<()> {
+    let fd = open_beneath(base, path)?;
+    let stat = fstat(&fd)?;
+    chown_fd(&fd, &stat, identity)
+}
+
+/// The names in the directory `dir` (not `.` and `..`).
+fn list_dir(dir: &OwnedFd) -> std::io::Result<Vec<CString>> {
+    // SAFETY: dup of an open descriptor; fdopendir takes the copy and
+    // closedir closes it; readdir's entries are read before the next call.
+    unsafe {
+        let copy = libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0);
+        if copy < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let stream = libc::fdopendir(copy);
+        if stream.is_null() {
+            let e = std::io::Error::last_os_error();
+            libc::close(copy);
+            return Err(e);
+        }
+        let mut names = Vec::new();
+        loop {
+            let entry = libc::readdir(stream);
+            if entry.is_null() {
+                break;
+            }
+            let name = CStr::from_ptr((*entry).d_name.as_ptr());
+            if name != c"." && name != c".." {
+                names.push(name.to_owned());
+            }
+        }
+        libc::closedir(stream);
+        Ok(names)
+    }
+}
+
+/// Chown every entry under `root` that the identity does not own yet. Works on
+/// descriptors only: each entry is opened `O_PATH | O_NOFOLLOW` relative to its
+/// parent's descriptor, checked, and chowned through that descriptor, and a
+/// directory is entered through it. A symlink is chowned, never followed; a
+/// rename meanwhile moves what the walk holds, not where it acts; the walk
+/// never leaves `root`'s filesystem, nor goes deeper than [`MAX_WALK_DEPTH`].
+fn chown_tree(base: &Path, root: &Path, identity: Identity) -> std::io::Result<()> {
+    let top = open_beneath(base, root)?;
+    let stat = fstat(&top)?;
+    chown_fd(&top, &stat, identity)?;
+    if !is_dir(&stat) {
+        return Ok(());
+    }
+    let device = stat.st_dev;
+    let dir = open_at(Some(&top), c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let names = list_dir(&dir)?;
+    let mut stack: Vec<(OwnedFd, Vec<CString>)> = vec![(dir, names)];
+    let mut too_deep = false;
+    while let Some((dir, names)) = stack.last_mut() {
+        let Some(name) = names.pop() else {
+            stack.pop();
+            continue;
+        };
+        let entry = match open_at(Some(dir), &name, libc::O_PATH | libc::O_NOFOLLOW) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+            Err(e) => return Err(e),
+        };
+        let stat = fstat(&entry)?;
+        if stat.st_dev != device {
+            continue;
+        }
+        chown_fd(&entry, &stat, identity)?;
+        if !is_dir(&stat) {
+            continue;
+        }
+        if stack.len() >= MAX_WALK_DEPTH {
+            too_deep = true;
+            continue;
+        }
+        let sub = open_at(Some(&entry), c".", libc::O_RDONLY | libc::O_DIRECTORY)?;
+        let names = list_dir(&sub)?;
+        stack.push((sub, names));
+    }
+    if too_deep {
+        runtime_log(format!(
+            "{}: entries deeper than {MAX_WALK_DEPTH} keep their owner",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Add search (`o+x`) to every directory from `data_dir` down to `target`,
+/// through descriptors opened `O_NOFOLLOW` one component at a time. Stops at
+/// the first component that is missing, not a directory, or a link. Listing
+/// stays closed.
 fn grant_traverse(data_dir: &Path, target: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     let Ok(rest) = target.strip_prefix(data_dir) else {
         return Ok(());
     };
-    let mut current = data_dir.to_path_buf();
-    let mut chain = vec![current.clone()];
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+    let mut fd = open_at(None, &c_name(data_dir.as_os_str())?, flags)?;
+    add_search(&fd)?;
     for part in rest.components() {
-        current.push(part);
-        chain.push(current.clone());
-    }
-    for dir in chain {
-        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
-            continue;
+        let Component::Normal(name) = part else {
+            return Ok(());
         };
-        if !meta.is_dir() {
-            continue;
-        }
-        let mode = meta.permissions().mode();
-        if mode & 0o001 == 0 {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o001))?;
-        }
+        fd = match open_at(Some(&fd), &c_name(name)?, flags | libc::O_NOFOLLOW) {
+            Ok(fd) => fd,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        add_search(&fd)?;
+    }
+    Ok(())
+}
+
+fn add_search(fd: &OwnedFd) -> std::io::Result<()> {
+    let stat = fstat(fd)?;
+    let mode = stat.st_mode & 0o7777;
+    if mode & 0o001 != 0 {
+        return Ok(());
+    }
+    // SAFETY: fchmod on an open descriptor.
+    if unsafe { libc::fchmod(fd.as_raw_fd(), mode | 0o001) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -368,6 +663,7 @@ impl Holder {
         matches!(self.child.try_wait(), Ok(None))
             && ns_inode(self.ns.pid, "user") == Some(self.ns.user_ino)
             && ns_inode(self.ns.pid, "pid") == Some(self.ns.pid_ino)
+            && ns_inode(self.ns.pid, "ipc") == Some(self.ns.ipc_ino)
     }
 
     fn end(mut self) {
@@ -453,6 +749,7 @@ pub fn holder_argv(
     for flag in [
         "--unshare-user",
         "--unshare-pid",
+        "--unshare-ipc",
         // Not `--die-with-parent`: its PDEATHSIG fires when the spawning
         // *thread* exits, and the runtime spawns from pool threads. The
         // lifeline pipe closes when the runtime dies, which ends the hold.
@@ -584,7 +881,11 @@ fn spawn_holder(helper: &str, bwrap: &str, identity: Option<Identity>) -> Result
             stderr.trim()
         )));
     }
-    let (Some(user_ino), Some(pid_ino)) = (ns_inode(pid, "user"), ns_inode(pid, "pid")) else {
+    let (Some(user_ino), Some(pid_ino), Some(ipc_ino)) = (
+        ns_inode(pid, "user"),
+        ns_inode(pid, "pid"),
+        ns_inode(pid, "ipc"),
+    ) else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(RigError::new("the session namespace exited at once"));
@@ -597,6 +898,7 @@ fn spawn_holder(helper: &str, bwrap: &str, identity: Option<Identity>) -> Result
             pid,
             user_ino,
             pid_ino,
+            ipc_ino,
         },
         identity,
     })
@@ -698,6 +1000,43 @@ pub fn helper_main() {
     std::process::exit(code);
 }
 
+/// Take `keys` out of this process's environment and wipe their original
+/// bytes. `remove_var` alone drops them for children but leaves the strings
+/// where the kernel shows them, in `/proc/<pid>/environ`. Call while the
+/// process is single-threaded (first thing in `main`).
+pub fn scrub_process_env(keys: &[&str]) {
+    unsafe extern "C" {
+        static mut environ: *mut *mut libc::c_char;
+    }
+    let mut wipe: Vec<(*mut libc::c_char, usize)> = Vec::new();
+    // SAFETY: single-threaded (the caller's contract); `environ` is the C
+    // library's NULL-terminated array of NUL-terminated strings.
+    unsafe {
+        let mut entry = environ;
+        while !entry.is_null() && !(*entry).is_null() {
+            let bytes = CStr::from_ptr(*entry).to_bytes();
+            let named = keys.iter().any(|key| {
+                bytes.len() > key.len()
+                    && bytes.starts_with(key.as_bytes())
+                    && bytes[key.len()] == b'='
+            });
+            if named {
+                wipe.push((*entry, bytes.len()));
+            }
+            entry = entry.add(1);
+        }
+    }
+    for key in keys {
+        // SAFETY: single-threaded, per the caller's contract.
+        unsafe { std::env::remove_var(key) };
+    }
+    for (string, len) in wipe {
+        // SAFETY: `string` still points at `len` bytes of the original block:
+        // `unsetenv` drops the pointer but frees nothing it did not allocate.
+        unsafe { std::ptr::write_bytes(string, 0, len) };
+    }
+}
+
 /// Hold the namespace until the runtime closes stdin. Not dumpable, so the
 /// session cannot open its `/proc` entries.
 fn hold() -> i32 {
@@ -793,12 +1132,25 @@ fn enter(args: &[String]) -> Result<Never, String> {
             ],
         );
     }
+    if let Some(ns) = ns {
+        // The session's SysV IPC namespace. Joining needs CAP_SYS_ADMIN here
+        // and where it is owned, so only a root helper can, before it drops
+        // root. When it cannot, the process gets one of its own: never the
+        // runtime's, which every other session would share.
+        if !(runtime_is_root() && join_ipc(ns).is_ok()) {
+            command.insert(1, "--unshare-ipc".to_string());
+        }
+    }
     if let Some(id) = identity {
         drop_to(id)?;
     }
-    let err = std::process::Command::new(&command[0])
-        .args(&command[1..])
-        .exec();
+    let mut exec = std::process::Command::new(&command[0]);
+    // bwrap stays in the sandbox as a process the session can read; it gets
+    // nothing of the runtime's environment.
+    if std::env::var("RIG_BWRAP_KEEP_ENV").as_deref() != Ok("1") {
+        exec.env_clear();
+    }
+    let err = exec.args(&command[1..]).exec();
     Err(format!("cannot run {}: {err}", command[0]))
 }
 
@@ -819,6 +1171,30 @@ fn open_ns(pid: u32, kind: &str, ino: u64) -> Result<i32, String> {
         libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
     }
     Ok(fd)
+}
+
+/// Enter the holder's IPC namespace. The descriptor is closed again, so the
+/// command never holds it.
+fn join_ipc(ns: NsRef) -> Result<(), String> {
+    use std::os::fd::IntoRawFd as _;
+    let path = format!("/proc/{}/ns/ipc", ns.pid);
+    let file = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{path}: {e}"))?;
+    if meta.ino() != ns.ipc_ino {
+        return Err(format!("{path} is not the session's namespace any more"));
+    }
+    let fd = file.into_raw_fd();
+    // SAFETY: setns on a namespace descriptor this process owns, then close.
+    let joined = unsafe { libc::setns(fd, libc::CLONE_NEWIPC) };
+    let err = std::io::Error::last_os_error();
+    // SAFETY: `fd` is owned here and not used again.
+    unsafe {
+        libc::close(fd);
+    }
+    if joined != 0 {
+        return Err(format!("setns ipc: {err}"));
+    }
+    Ok(())
 }
 
 /// `NS_GET_USERNS`: the user namespace that owns a namespace.
@@ -891,73 +1267,130 @@ fn drop_to(id: Identity) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn fs_at(data: &Path, workdir: &Path) -> SessionFs {
-        SessionFs {
-            home_dir: data.join("sessions/s1/home").to_string_lossy().into_owned(),
-            workdir_host_path: workdir.to_string_lossy().into_owned(),
-            guest_workdir: crate::bwrap::GUEST_WORKDIR.to_string(),
-            root_store_path: "/nix/store/abc-root".into(),
-            nix_upper: None,
-            nix_work: None,
-            nix_state: None,
-            nix_bin: None,
-            materialize_path: None,
-        }
-    }
-
     #[test]
     fn ns_refs_round_trip_and_reject_garbage() {
         let ns = NsRef {
             pid: 42,
             user_ino: 4026531837,
             pid_ino: 4026531836,
+            ipc_ino: 4026531839,
         };
         assert_eq!(NsRef::parse(&ns.arg()), Some(ns));
-        for bad in ["", "1:2", "a:b:c", "1:2:3:4x", "99999999999:1:1"] {
+        for bad in ["", "1:2:3", "a:b:c:d", "1:2:3:4x", "99999999999:1:1:1"] {
             assert_eq!(NsRef::parse(bad), None, "{bad}");
         }
     }
 
     #[test]
-    fn a_data_dir_workdir_uses_the_configured_identity() {
-        let dir = tempfile::tempdir().unwrap();
-        let workdir = dir.path().join("sessions/s1/workdir");
-        std::fs::create_dir_all(&workdir).unwrap();
-        let configured = Identity {
-            uid: 10000,
-            gid: 10000,
+    fn the_uid_range_defaults_and_refuses_root() {
+        let default = UidRange {
+            base: DEFAULT_UID_BASE,
+            count: DEFAULT_UID_COUNT,
         };
+        assert_eq!(read_uid_range(None, None), default);
+        assert_eq!(read_uid_range(Some("0"), Some("x")), default);
         assert_eq!(
-            {
-                let fs = fs_at(dir.path(), &workdir);
-                identity_for(&fs.home_dir, &fs.workdir_host_path, configured)
-            },
-            configured
+            read_uid_range(Some("20000"), Some("10")),
+            UidRange {
+                base: 20000,
+                count: 10
+            }
         );
+        let top = read_uid_range(Some("4294967000"), None);
+        assert!(u64::from(top.base) + u64::from(top.count) < u64::from(u32::MAX));
+    }
+
+    fn session(data: &Path, id: &str) -> (String, String) {
+        let dir = data.join("sessions").join(id);
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        std::fs::create_dir_all(dir.join("workdir")).unwrap();
+        (
+            dir.join("home").to_string_lossy().into_owned(),
+            dir.join("workdir").to_string_lossy().into_owned(),
+        )
     }
 
     #[test]
-    fn a_host_workdir_runs_as_its_owner() {
-        let data = tempfile::tempdir().unwrap();
-        let host = tempfile::tempdir().unwrap();
-        let meta = std::fs::metadata(host.path()).unwrap();
-        let configured = Identity {
-            uid: 10000,
-            gid: 10000,
+    fn each_session_gets_its_own_uid_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let range = UidRange {
+            base: 20000,
+            count: 3,
         };
-        let fs = fs_at(data.path(), host.path());
-        let got = identity_for(&fs.home_dir, &fs.workdir_host_path, configured);
-        if meta.uid() == 0 {
-            assert_eq!(got, configured, "a root-owned host dir keeps the default");
-        } else {
-            assert_eq!(
-                got,
-                Identity {
-                    uid: meta.uid(),
-                    gid: meta.gid()
-                }
-            );
-        }
+        let (a_home, a_work) = session(data, "a");
+        let (b_home, b_work) = session(data, "b");
+        let a = allocate_identity(&a_home, &a_work, range).unwrap();
+        let b = allocate_identity(&b_home, &b_work, range).unwrap();
+        assert_eq!(
+            a,
+            Identity {
+                uid: 20000,
+                gid: 20000
+            }
+        );
+        assert_eq!(
+            b,
+            Identity {
+                uid: 20001,
+                gid: 20001
+            }
+        );
+        // Stable: read back from the data dir, as after a restart.
+        assert_eq!(allocate_identity(&a_home, &a_work, range).unwrap(), a);
+        let stored = read_uid_map(&data.join(UID_MAP)).unwrap();
+        assert_eq!(stored.get("sessions/a"), Some(&20000));
+
+        // Sessions on one persistent workdir share its owner.
+        let shared = data.join("workdirs/shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let shared = shared.to_string_lossy().into_owned();
+        let (c_home, _) = session(data, "c");
+        let (d_home, _) = session(data, "d");
+        let c = allocate_identity(&c_home, &shared, range).unwrap();
+        assert_eq!(allocate_identity(&d_home, &shared, range).unwrap(), c);
+        assert_eq!(c.uid, 20002);
+
+        // Full: refused, until a session dir is gone.
+        let (e_home, e_work) = session(data, "e");
+        assert!(allocate_identity(&e_home, &e_work, range).is_err());
+        std::fs::remove_dir_all(data.join("sessions/b")).unwrap();
+        assert_eq!(
+            allocate_identity(&e_home, &e_work, range).unwrap().uid,
+            20001
+        );
+
+        // A throwaway home hands its uid back.
+        release_identity(&data.join("sessions/e"));
+        assert!(!read_uid_map(&data.join(UID_MAP))
+            .unwrap()
+            .contains_key("sessions/e"));
+
+        // Out of the configured range (it changed): a new one.
+        let moved = UidRange {
+            base: 30000,
+            count: 5,
+        };
+        assert_eq!(
+            allocate_identity(&a_home, &a_work, moved).unwrap().uid,
+            30000
+        );
+        // Not a session home: refused, never a default.
+        assert!(allocate_identity("/x", "/y", range).is_err());
+    }
+
+    #[test]
+    fn a_host_workdir_owner_never_picks_the_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = tempfile::tempdir().unwrap();
+        let (home, _) = session(dir.path(), "h");
+        let range = UidRange {
+            base: 20000,
+            count: 4,
+        };
+        let got = allocate_identity(&home, &host.path().to_string_lossy(), range).unwrap();
+        assert_eq!(got.uid, 20000);
+        assert_ne!(got.uid, std::fs::metadata(host.path()).unwrap().uid());
     }
 
     #[test]
@@ -978,7 +1411,7 @@ mod tests {
         );
         let joined = argv.join(" ");
         assert!(
-            joined.starts_with("/proc/self/exe __rig-sandbox enter --uid 7 --gid 8 -- /bin/bwrap --unshare-user --unshare-pid --new-session --cap-drop ALL --info-fd 1 "),
+            joined.starts_with("/proc/self/exe __rig-sandbox enter --uid 7 --gid 8 -- /bin/bwrap --unshare-user --unshare-pid --unshare-ipc --new-session --cap-drop ALL --info-fd 1 "),
             "{joined}"
         );
         assert!(!joined.contains("/nix/store"), "{joined}");
@@ -1004,17 +1437,109 @@ mod tests {
         std::fs::create_dir_all(home.join("a/b")).unwrap();
         std::fs::write(home.join("a/b/f"), "x").unwrap();
         std::os::unix::fs::symlink(&outside, home.join("link")).unwrap();
+        std::fs::hard_link(&outside, home.join("hard")).unwrap();
         let id = Identity {
             uid: 12345,
             gid: 12345,
         };
-        chown_tree(&home, id).unwrap();
+        chown_tree(dir.path(), &home, id).unwrap();
         assert_eq!(std::fs::metadata(home.join("a/b/f")).unwrap().uid(), 12345);
         assert_eq!(
             std::fs::symlink_metadata(home.join("link")).unwrap().uid(),
             12345
         );
-        assert_eq!(std::fs::metadata(&outside).unwrap().uid(), 0);
+        assert_eq!(
+            std::fs::metadata(&outside).unwrap().uid(),
+            0,
+            "not via a link"
+        );
+    }
+
+    /// A group of the caller's other than its primary one, so the walk can
+    /// change something without root.
+    fn other_group() -> Option<u32> {
+        // SAFETY: getgroups into a buffer of the size it reports.
+        let groups = unsafe {
+            let n = libc::getgroups(0, std::ptr::null_mut());
+            let mut buf = vec![0 as libc::gid_t; n.max(0) as usize];
+            let n = libc::getgroups(n, buf.as_mut_ptr());
+            buf.truncate(n.max(0) as usize);
+            buf
+        };
+        // SAFETY: getegid has no preconditions.
+        let primary = unsafe { libc::getegid() };
+        groups.into_iter().find(|g| *g != primary && *g != 0)
+    }
+
+    #[test]
+    fn chown_tree_survives_a_concurrent_link_swap() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(gid) = other_group() else { return };
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let id = Identity { uid, gid };
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("deep/secret"), "x").unwrap();
+        let outside_gid = || {
+            [
+                std::fs::metadata(&outside).unwrap().gid(),
+                std::fs::metadata(outside.join("deep")).unwrap().gid(),
+                std::fs::metadata(outside.join("deep/secret"))
+                    .unwrap()
+                    .gid(),
+            ]
+        };
+        let before = outside_gid();
+        assert!(before.iter().all(|g| *g != gid));
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        for i in 0..20 {
+            std::fs::create_dir_all(home.join(format!("d{i}/deep"))).unwrap();
+            std::fs::write(home.join(format!("d{i}/deep/f")), "x").unwrap();
+        }
+        // The swapper keeps exchanging `home/x`, a directory, with a link to
+        // `outside` (one atomic rename), as a session process could while the
+        // walk runs: every look at `x` may find either.
+        std::fs::create_dir_all(home.join("x/deep")).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("y")).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let swapper = {
+            let stop = stop.clone();
+            let x = c_name(home.join("x").as_os_str()).unwrap();
+            let y = c_name(home.join("y").as_os_str()).unwrap();
+            std::thread::spawn(move || {
+                let mut swaps = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    // SAFETY: renameat2(RENAME_EXCHANGE) on two NUL-terminated paths.
+                    let got = unsafe {
+                        libc::syscall(
+                            libc::SYS_renameat2,
+                            libc::AT_FDCWD,
+                            x.as_ptr(),
+                            libc::AT_FDCWD,
+                            y.as_ptr(),
+                            libc::RENAME_EXCHANGE,
+                        )
+                    };
+                    assert_eq!(got, 0, "{}", std::io::Error::last_os_error());
+                    swaps += 1;
+                }
+                swaps
+            })
+        };
+        for _ in 0..2000 {
+            let _ = chown_tree(dir.path(), &home, id);
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(swapper.join().unwrap() > 1000, "the swapper ran");
+        assert_eq!(outside_gid(), before, "nothing outside the tree changed");
+        assert_eq!(
+            std::fs::metadata(home.join("d3/deep/f")).unwrap().gid(),
+            gid,
+            "the tree itself was handed over"
+        );
     }
 
     #[test]
@@ -1042,5 +1567,15 @@ mod tests {
         );
         // A path outside the data dir is ignored.
         grant_traverse(&data, Path::new("/nix/store")).unwrap();
+        // A link on the way is not followed.
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("in")).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, session.join("link")).unwrap();
+        grant_traverse(&data, &session.join("link/in")).unwrap();
+        assert_eq!(
+            std::fs::metadata(&elsewhere).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 }

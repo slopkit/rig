@@ -75,6 +75,12 @@ fn fixture() -> Option<Fixture> {
 
 impl Fixture {
     fn run(&self, session: &str, script: &str) -> (i32, String, String) {
+        self.run_as(session, script, false)
+    }
+
+    /// `service`: a PID namespace of its own under the session's, as a
+    /// service gets, so its bwrap stays in view as that namespace's PID 1.
+    fn run_as(&self, session: &str, script: &str, service: bool) -> (i32, String, String) {
         let session_dir = self.data.join("sessions").join(session);
         let home = session_dir.join("home");
         let workdir = session_dir.join("workdir");
@@ -87,12 +93,14 @@ impl Fixture {
             command: vec!["/bin/bash".into(), "-c".into(), script.into()],
             env: vec![("PATH".into(), self.path.clone())],
             session_id: Some(session.to_string()),
+            unshare_pid: service,
             new_session: true,
             ..Default::default()
         })
         .expect("argv");
         let out = Command::new(&argv[0])
             .args(&argv[1..])
+            // What a spawn site would leak if the helper did not clear it.
             .env("RIG_RUNTIME_TOKEN", "the-administrative-secret")
             .output()
             .expect("run");
@@ -161,4 +169,99 @@ fn a_session_shares_one_pid_namespace_and_sees_nothing_else() {
     );
     session_ns::stop_session_namespace("a");
     session_ns::stop_session_namespace("b");
+}
+
+/// Counts environ entries naming the runtime token across every readable
+/// `/proc/*/environ`, and prints PID 1's command.
+const TOKEN_PROBE: &str = r#"[[ $(tr '\0' ' ' < /proc/1/cmdline) == *bwrap* ]] && echo pid1-bwrap
+    t=0; for f in /proc/[0-9]*/environ; do
+      while IFS= read -r -d '' l; do [[ $l == *RIG_RUNTIME_TOKEN* ]] && t=$((t+1)); done < "$f" 2>/dev/null
+    done; echo $t"#;
+
+#[test]
+fn a_service_sees_no_runtime_secret_in_any_environ() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    for service in [false, true] {
+        let (code, out, err) = fx.run_as("svc", TOKEN_PROBE, service);
+        assert_eq!(code, 0, "{out}{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "pid1-bwrap", "PID 1 is a bwrap: {out}");
+        assert_eq!(lines[1], "0", "service={service}: {out}");
+    }
+    session_ns::stop_session_namespace("svc");
+}
+
+#[test]
+fn sessions_do_not_share_an_ipc_namespace() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let ipc = |session: &str, script: &str| {
+        let (code, out, err) = fx.run(session, script);
+        assert_eq!(code, 0, "{out}{err}");
+        out.trim().to_string()
+    };
+    let runtime = std::fs::read_link("/proc/self/ns/ipc")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    // A background process keeps session a's namespace alive, so no later
+    // namespace can reuse its inode number while b is looked at.
+    let a1 = ipc(
+        "ipc-a",
+        "nohup sleep 30 >/dev/null 2>&1 </dev/null & readlink /proc/self/ns/ipc",
+    );
+    let a2 = ipc("ipc-a", "readlink /proc/self/ns/ipc");
+    let b = ipc("ipc-b", "readlink /proc/self/ns/ipc");
+    assert!(a1.starts_with("ipc:["), "{a1}");
+    assert_ne!(a1, runtime, "not the runtime's");
+    assert_ne!(b, runtime, "not the runtime's");
+    if session_ns::runtime_is_root() {
+        // A root helper joins the holder's: one per session, none shared.
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b, "not another session's");
+    } else {
+        // Each process has its own; the background one still holds a's.
+        assert_ne!(a2, b);
+        let held = ipc("ipc-a", "for p in /proc/[0-9]*; do [[ $(tr '\\0' ' ' < $p/cmdline) == sleep* ]] && readlink $p/ns/ipc; done; true");
+        assert_ne!(held, b, "not another session's");
+        assert_eq!(held, a1);
+    }
+    session_ns::stop_session_namespace("ipc-a");
+    session_ns::stop_session_namespace("ipc-b");
+}
+
+/// bwrap does not close the namespace descriptors it was given to join. The
+/// command inherits them, but they are the session's own namespaces (and the
+/// user namespace that owns its PID namespace), which it holds no capability
+/// in, so `setns` with them fails; the IPC one is closed before bwrap runs.
+#[test]
+fn the_inherited_descriptors_are_only_the_sessions_own_namespaces() {
+    let Some(fx) = fixture() else { return };
+    session_ns::enable_helper_at(env!("CARGO_BIN_EXE_rig-runtime"));
+    let (code, out, err) = fx.run(
+        "fds",
+        r#"echo "self $(readlink /proc/self/ns/user) $(readlink /proc/self/ns/pid)"
+           for f in /proc/self/fd/*; do l=$(readlink "$f"); case $l in user:*|pid:*|ipc:*|mnt:*|net:*|uts:*|cgroup:*|time:*) echo "fd $l";; esac; done"#,
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    let mut lines = out.lines();
+    let own: Vec<&str> = lines
+        .next()
+        .and_then(|l| l.strip_prefix("self "))
+        .expect("self line")
+        .split(' ')
+        .collect();
+    let fds: Vec<&str> = lines.filter_map(|l| l.strip_prefix("fd ")).collect();
+    for fd in &fds {
+        assert!(
+            fd.starts_with("user:[") || fd.starts_with("pid:["),
+            "only user and PID namespaces: {out}"
+        );
+        if fd.starts_with("pid:[") {
+            assert_eq!(*fd, own[1], "the session's own PID namespace: {out}");
+        }
+    }
+    assert!(!fds.iter().any(|fd| fd.starts_with("ipc:[")), "{out}");
+    session_ns::stop_session_namespace("fds");
 }
