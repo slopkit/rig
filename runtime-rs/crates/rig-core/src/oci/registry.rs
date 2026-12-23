@@ -547,6 +547,12 @@ fn pull_into(
         &format!("local?root={}", dest_store.display()),
         &copied,
     )?;
+    // An OCI registry is nobody's to vouch for: its paths never evict.
+    crate::registry::store_trust::StoreTarget::chroot(dest_store).record(
+        copied.iter().map(String::as_str),
+        crate::registry::store_trust::PathSource::Untrusted,
+        "oci",
+    )?;
 
     let mut card = card.unwrap_or_else(|| ArtifactCard {
         kind: if config.kind == "layer" {

@@ -1,19 +1,37 @@
 //! A store path that is already present is reused only when it holds what the
-//! incoming image says it holds.
+//! incoming image says it holds, and a trusted registry's image is never
+//! blocked by a path someone else planted first.
 //!
 //! Most store paths are input-addressed: their name is not a hash of their
 //! content. So whoever puts a path into a shared store first decides what it
-//! contains for everyone after: an upload (`POST /v1/images`), a fork of a
-//! session's overlay, or a pull from a registry nobody vouches for could plant
-//! `/nix/store/<hash>-bash` and a trusted image that names the same path would
+//! contains for everyone after: an upload (`POST /v1/images`), an import, an
+//! OCI pull from any registry, or a fork of a session's overlay could plant
+//! `/nix/store/<hash>-bash`, and a trusted image naming the same path would
 //! run it, because every installer skipped present paths unread. Copies also
 //! run with `require-sigs false`, so no signature stood in for the check.
 //!
-//! Every install now compares a present path's NAR hash, as the store's own
-//! database registered it (nix verified the NAR against it on the way in), with
-//! the hash the incoming image names for it. The same hash is the same
-//! content; a different one fails the install closed: the image does not run
-//! over another party's content. An operator removes the conflicting path.
+//! Every install compares a present path's NAR hash, as the store's own
+//! database registered it (nix verified the NAR against it on the way in),
+//! with the hash the incoming image names for it. The same hash is the same
+//! content and the path is reused.
+//!
+//! A chroot store also records who installed each path
+//! (`nix/var/rig/path-sources.sqlite`): a pull from a registry the operator
+//! trusts ([`TRUSTED_REGISTRIES_ENV`], `repo.slopkit.dev` by default) or
+//! anything else (uploads, imports, OCI pulls, other hosts). On a conflict:
+//!
+//! | installing        | present path recorded as | outcome                         |
+//! |-------------------|--------------------------|---------------------------------|
+//! | trusted pull      | untrusted                | evict it (and its referrers), fetch |
+//! | trusted pull      | trusted, or no record    | fail closed                     |
+//! | anything else     | any                      | fail closed                     |
+//!
+//! So an upload can never replace or block a trusted image's path, and an
+//! untrusted install never evicts anything. Paths installed before the record
+//! existed have none and fail closed on a conflict; an operator removes them.
+//! A trusted pull marks every closure path it checked trusted (an untrusted
+//! record with the same content is upgraded); an untrusted install records
+//! only the paths it copied, and never downgrades a record.
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +46,62 @@ pub struct StoreTarget {
     pub db: PathBuf,
     /// Directories a path may be realized in (an overlay's lower and upper).
     pub dirs: Vec<PathBuf>,
+    /// Who installed each path ([`PathSource`]); chroot stores only.
+    pub sources: Option<PathBuf>,
+}
+
+/// `RIG_TRUSTED_REGISTRIES`: hosts whose HTTPS pulls may evict a conflicting
+/// path an untrusted install put in the store (`,` or `;` separated; default
+/// `repo.slopkit.dev`).
+pub const TRUSTED_REGISTRIES_ENV: &str = "RIG_TRUSTED_REGISTRIES";
+
+/// The default [`TRUSTED_REGISTRIES_ENV`].
+pub const DEFAULT_TRUSTED_REGISTRIES: &str = "repo.slopkit.dev";
+
+/// Whether an HTTPS pull of `image` (its card URL or ref) comes from a
+/// registry the operator trusts. Anything but `https://<trusted host>/…` is
+/// untrusted: OCI refs, other hosts, uploads, imports.
+pub fn is_trusted_pull(image: &str) -> bool {
+    let list = crate::core::env::var(TRUSTED_REGISTRIES_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_TRUSTED_REGISTRIES.to_string());
+    trusted_in(&list, image)
+}
+
+fn trusted_in(list: &str, image: &str) -> bool {
+    let Some(rest) = image
+        .get(..8)
+        .filter(|head| head.eq_ignore_ascii_case("https://"))
+        .map(|_| &image[8..])
+    else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    !host.is_empty()
+        && list
+            .split([',', ';'])
+            .map(str::trim)
+            .any(|trusted| !trusted.is_empty() && trusted.eq_ignore_ascii_case(host))
+}
+
+/// What an install does with one path of its image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Absent (or on disk but unregistered): copy it.
+    Install,
+    /// Present with the same content: keep it.
+    Reuse,
+    /// Present with other content an untrusted install put there, and this
+    /// is a trusted pull: delete it, then copy it.
+    Evict,
+}
+
+/// Who installed a path, as the store's record says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSource {
+    Trusted,
+    Untrusted,
 }
 
 impl StoreTarget {
@@ -37,6 +111,7 @@ impl StoreTarget {
         Self {
             db: root.join("nix/var/nix/db/db.sqlite"),
             dirs: vec![root.join("nix/store")],
+            sources: Some(root.join("nix/var/rig/path-sources.sqlite")),
         }
     }
 
@@ -46,6 +121,7 @@ impl StoreTarget {
         Self {
             db: state.join("db/db.sqlite"),
             dirs: vec![lower.to_path_buf(), upper.to_path_buf()],
+            sources: None,
         }
     }
 
@@ -58,13 +134,25 @@ impl StoreTarget {
     /// `Ok(true)` when `store_path` is present and registered with
     /// `nar_hash`, `Ok(false)` when it is absent (or on disk but not
     /// registered, which `nix copy` replaces), and an error when it is
-    /// registered with other content.
+    /// registered with other content. What every untrusted install asks.
     pub fn reuse(&self, store_path: &str, nar_hash: &str) -> Result<bool, RigError> {
+        Ok(self.decide(store_path, nar_hash, false)? == Decision::Reuse)
+    }
+
+    /// What to do with `store_path` for an image naming it with `nar_hash`;
+    /// `trusted` is a pull from a trusted registry ([`is_trusted_pull`]). An
+    /// error when the path holds other content that may not be evicted.
+    pub fn decide(
+        &self,
+        store_path: &str,
+        nar_hash: &str,
+        trusted: bool,
+    ) -> Result<Decision, RigError> {
         if !self.exists(store_path) {
-            return Ok(false);
+            return Ok(Decision::Install);
         }
         let Some(recorded) = self.recorded_hash(store_path)? else {
-            return Ok(false);
+            return Ok(Decision::Install);
         };
         let want = rig_nix::hash::parse_sha256(nar_hash).map_err(|e| {
             RigError::new(format!(
@@ -78,14 +166,139 @@ impl StoreTarget {
                 e.message
             ))
         })?;
-        if want != have {
-            return Err(RigError::new(format!(
-                "{store_path} is already in this store with other content ({} there, {} in this image): another upload, fork or registry put it there first. The image does not run over it; an operator can remove the path",
-                rig_nix::hash::to_sri(&have),
-                rig_nix::hash::to_sri(&want),
-            )));
+        if want == have {
+            return Ok(Decision::Reuse);
         }
-        Ok(true)
+        if trusted && self.source(store_path)? == Some(PathSource::Untrusted) {
+            return Ok(Decision::Evict);
+        }
+        Err(RigError::new(format!(
+            "{store_path} is already in this store with other content ({} there, {} in this image): another upload, import, fork or registry put it there first. The image does not run over it; an operator can remove the path",
+            rig_nix::hash::to_sri(&have),
+            rig_nix::hash::to_sri(&want),
+        )))
+    }
+
+    /// The present paths of `(path, nar_hash)` a trusted pull (`trusted`)
+    /// must evict before it copies; an error when one may not be.
+    pub fn plan<'a>(
+        &self,
+        infos: impl IntoIterator<Item = (&'a str, &'a str)>,
+        trusted: bool,
+    ) -> Result<Vec<String>, RigError> {
+        let mut evict = Vec::new();
+        for (path, hash) in infos {
+            if self.decide(path, hash, trusted)? == Decision::Evict {
+                evict.push(format!("/nix/store/{}", basename(path)));
+            }
+        }
+        Ok(evict)
+    }
+
+    /// Delete `paths` and whatever refers to them from this chroot store
+    /// (`root`), and forget their records. Returns what was deleted.
+    pub fn evict(&self, root: &Path, paths: &[String]) -> Result<Vec<String>, RigError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let deleted =
+            rig_nix::cache::delete_with_referrers(&format!("local?root={}", root.display()), paths)
+                .map_err(|e| RigError::new(e.message))?;
+        if let Some(db) = self.sources_db()? {
+            for path in &deleted {
+                db.execute("DELETE FROM path_source WHERE path = ?", [path])?;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// Record who installed `paths`. Trusted marks every path trusted
+    /// (upgrading an untrusted record); untrusted adds a record only where
+    /// there is none, never downgrading one. A store without records (an
+    /// overlay) records nothing.
+    pub fn record<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+        source: PathSource,
+        label: &str,
+    ) -> Result<(), RigError> {
+        let Some(db) = self.sources_db()? else {
+            return Ok(());
+        };
+        let sql = match source {
+            PathSource::Trusted => {
+                "INSERT INTO path_source (path, trusted, source) VALUES (?1, 1, ?2)
+                 ON CONFLICT(path) DO UPDATE SET trusted = 1, source = excluded.source"
+            }
+            PathSource::Untrusted => {
+                "INSERT OR IGNORE INTO path_source (path, trusted, source) VALUES (?1, 0, ?2)"
+            }
+        };
+        for path in paths {
+            let logical = format!("/nix/store/{}", basename(path));
+            db.execute(sql, [logical.as_str(), label])?;
+        }
+        Ok(())
+    }
+
+    /// Who installed `store_path`, when the store recorded it.
+    pub fn source(&self, store_path: &str) -> Result<Option<PathSource>, RigError> {
+        let Some(path) = &self.sources else {
+            return Ok(None);
+        };
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let Some(db) = self.sources_db()? else {
+            return Ok(None);
+        };
+        let logical = format!("/nix/store/{}", basename(store_path));
+        let trusted: Option<i64> = db
+            .query_row(
+                "SELECT trusted FROM path_source WHERE path = ?",
+                [&logical],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(trusted.map(|t| {
+            if t == 0 {
+                PathSource::Untrusted
+            } else {
+                PathSource::Trusted
+            }
+        }))
+    }
+
+    fn sources_db(&self) -> Result<Option<Connection>, RigError> {
+        let Some(path) = &self.sources else {
+            return Ok(None);
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
+        }
+        let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS path_source (path TEXT PRIMARY KEY, trusted INTEGER NOT NULL, source TEXT NOT NULL)",
+        )?;
+        Ok(Some(db))
+    }
+
+    /// Whether the store has registered any path (so a copy may reuse one).
+    pub fn holds_any(&self) -> Result<bool, RigError> {
+        if !self.db.is_file() {
+            return Ok(false);
+        }
+        let db = Connection::open_with_flags(
+            &self.db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        Ok(db
+            .query_row("SELECT 1 FROM ValidPaths LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_some())
     }
 
     /// Whether `store_path` is present and registered (what `nix copy` reuses).
@@ -187,5 +400,90 @@ pub(crate) mod tests {
         assert!(!store
             .reuse("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-stray", B)
             .unwrap());
+    }
+
+    #[test]
+    fn only_a_trusted_pull_evicts_and_only_an_untrusted_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let planted = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-bash";
+        let pulled = "/nix/store/1123456789abcdfghijklmnpqrsvwxyz-glibc";
+        let legacy = "/nix/store/2123456789abcdfghijklmnpqrsvwxyz-zlib";
+        fake_store(dir.path(), &[(planted, B), (pulled, B), (legacy, B)]);
+        let store = StoreTarget::chroot(dir.path());
+        store
+            .record([planted], PathSource::Untrusted, "upload")
+            .unwrap();
+        store
+            .record([pulled], PathSource::Trusted, "https://repo")
+            .unwrap();
+        // Same content: reused by anyone.
+        assert_eq!(store.decide(planted, B, true).unwrap(), Decision::Reuse);
+        assert_eq!(store.decide(planted, B, false).unwrap(), Decision::Reuse);
+        // Other content an upload put there: a trusted pull evicts it...
+        assert_eq!(store.decide(planted, A, true).unwrap(), Decision::Evict);
+        // ...and nothing else may, nor replace a pulled or unrecorded path.
+        assert!(store.decide(planted, A, false).is_err());
+        assert!(store.decide(pulled, A, true).is_err());
+        assert!(store.decide(pulled, A, false).is_err());
+        assert!(store.decide(legacy, A, true).is_err());
+        assert_eq!(
+            store
+                .decide("/nix/store/3123456789abcdfghijklmnpqrsvwxyz-new", A, false)
+                .unwrap(),
+            Decision::Install
+        );
+        assert_eq!(
+            store.plan([(planted, A), (pulled, B)], true).unwrap(),
+            vec![planted.to_string()]
+        );
+        assert!(store.plan([(planted, A), (legacy, A)], true).is_err());
+        // An overlay records nothing and so never evicts.
+        let overlay = StoreTarget::overlay(&dir.path().join("nix/store"), dir.path(), dir.path());
+        assert_eq!(overlay.source(planted).unwrap(), None);
+    }
+
+    #[test]
+    fn records_upgrade_to_trusted_and_never_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-bash";
+        fake_store(dir.path(), &[]);
+        let store = StoreTarget::chroot(dir.path());
+        assert_eq!(store.source(path).unwrap(), None);
+        store
+            .record([path], PathSource::Untrusted, "upload")
+            .unwrap();
+        assert_eq!(store.source(path).unwrap(), Some(PathSource::Untrusted));
+        store
+            .record([path], PathSource::Trusted, "https://repo")
+            .unwrap();
+        assert_eq!(store.source(path).unwrap(), Some(PathSource::Trusted));
+        store
+            .record([path], PathSource::Untrusted, "upload")
+            .unwrap();
+        assert_eq!(store.source(path).unwrap(), Some(PathSource::Trusted));
+    }
+
+    #[test]
+    fn only_https_pulls_from_listed_hosts_are_trusted() {
+        let list = "repo.slopkit.dev; Mirror.example";
+        assert!(trusted_in(
+            list,
+            "https://repo.slopkit.dev/agents/x/tags/latest"
+        ));
+        assert!(trusted_in(
+            list,
+            "HTTPS://mirror.example/agents/x/tags/latest"
+        ));
+        for image in [
+            "https://repo.slopkit.dev.evil.example/agents/x/tags/latest",
+            "https://evil.example/agents/x/tags/latest",
+            "http://repo.slopkit.dev/agents/x/tags/latest",
+            "oci://repo.slopkit.dev/x:latest",
+            "repo.slopkit.dev/x:latest",
+            "upload/jwt_a/x:latest",
+            "x:local",
+        ] {
+            assert!(!trusted_in(list, image), "{image}");
+        }
     }
 }

@@ -254,6 +254,51 @@ fn prune_dangling_hash(cache_dir: &Path, hash: &str, seen: &mut BTreeSet<String>
     }
 }
 
+/// Delete `store_paths` and every path that refers to them from the store at
+/// `store_url` (a chroot `local?root=…`), live or not. Returns what was
+/// deleted. The paths that refer to a path were built against its content,
+/// so they go with it.
+pub fn delete_with_referrers(
+    store_url: &str,
+    store_paths: &[String],
+) -> Result<Vec<String>, Error> {
+    if store_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nix_store = resolve_nix()?.with_file_name("nix-store");
+    let base = |args: &[&str]| {
+        let mut argv = vec![nix_store.to_string_lossy().into_owned()];
+        argv.extend(["--store", store_url].iter().map(|s| s.to_string()));
+        argv.extend(args.iter().map(|s| s.to_string()));
+        argv
+    };
+    let mut query = base(&["--query", "--referrers-closure"]);
+    query.extend(store_paths.iter().cloned());
+    let output = command::run(&query, &command::cache_dir(), None)?;
+    if !output.status.success() {
+        return Err(Error::new(format!(
+            "nix-store --query --referrers-closure failed: {}",
+            failure_detail(&output)
+        )));
+    }
+    let closure: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("/nix/store/"))
+        .map(String::from)
+        .collect();
+    let mut delete = base(&["--delete", "--ignore-liveness"]);
+    delete.extend(closure.iter().cloned());
+    let output = command::run(&delete, &command::cache_dir(), None)?;
+    if !output.status.success() {
+        return Err(Error::new(format!(
+            "nix-store --delete failed: {}",
+            failure_detail(&output)
+        )));
+    }
+    Ok(closure)
+}
+
 /// Realize `store_paths` into `<dest_store_root>/nix/store`, skipping present
 /// paths. Returns the realized path of the first store path.
 pub fn copy_from_cache(

@@ -117,6 +117,11 @@ fn import_into<R: Read>(
         &format!("local?root={}", dest_store.display()),
         &copied,
     )?;
+    target.record(
+        copied.iter().map(String::as_str),
+        crate::registry::store_trust::PathSource::Untrusted,
+        "import",
+    )?;
     Ok(Imported {
         archive,
         card,
@@ -224,7 +229,14 @@ impl StoreInstaller {
 
     /// Copy everything decoded into the store; returns (copied, skipped).
     pub fn finish(self) -> Result<(Vec<String>, usize), RigError> {
-        let result = install(&self.staging, &self.infos, &self.dest_url, &self.copied);
+        let result =
+            install(&self.staging, &self.infos, &self.dest_url, &self.copied).and_then(|()| {
+                self.target.record(
+                    self.copied.iter().map(String::as_str),
+                    crate::registry::store_trust::PathSource::Untrusted,
+                    "upload",
+                )
+            });
         let _ = fs::remove_dir_all(&self.staging);
         result.map(|_| (self.copied, self.skipped))
     }
