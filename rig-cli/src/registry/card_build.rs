@@ -13,9 +13,9 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::core::card::{
-    bytes_to_mib, fake_pulls, ArtifactCard, CardFlake, CardHook, CardLayerRef, CardMcp,
-    CardModelProvider, CardModels, CardRunCommand, CardSandboxCounts, CardSandboxRules, CardSecret,
-    CardSkill, CardVersion, RepoCatalog, RepoCatalogEntry,
+    bytes_to_mib, ArtifactCard, CardFlake, CardHook, CardLayerRef, CardMcp, CardModelProvider,
+    CardModels, CardRunCommand, CardSandboxCounts, CardSandboxRules, CardSecret, CardSkill,
+    CardVersion, RepoCatalog, RepoCatalogEntry,
 };
 use crate::core::image_ref::{format_image_ref, ImageKind, ImageRef};
 use rig_nix::system::{parse_nix_system, NixSystem};
@@ -365,7 +365,6 @@ pub fn build_layer_card(opts: LayerCardOptions<'_>) -> ArtifactCard {
         materialize_nar_hash: None,
         size_bytes: opts.size_bytes,
         size_mib: bytes_to_mib(opts.size_bytes),
-        pulls: fake_pulls(&opts.layer.name, opts.tag),
         versions: opts.versions,
         published_at: now_rfc3339_millis(),
         pull_command: format!("rig pull {image}"),
@@ -590,7 +589,6 @@ pub fn build_agent_card(opts: AgentCardOptions<'_>) -> ArtifactCard {
         materialize_nar_hash: None,
         size_bytes: opts.size_bytes,
         size_mib: bytes_to_mib(opts.size_bytes),
-        pulls: fake_pulls(&opts.agent.name, opts.tag),
         versions: opts.versions,
         published_at: now_rfc3339_millis(),
         pull_command: format!("rig pull {image}"),
@@ -668,7 +666,6 @@ pub fn catalog_entry_from_card(card: &ArtifactCard) -> RepoCatalogEntry {
         image: card.image.clone(),
         avatar_url: card.avatar_url.clone(),
         size_bytes: card.size_bytes,
-        pulls: card.pulls,
         versions: card.versions.clone(),
         compose: Some(card.compose.clone()),
         depends: Some(card.depends.clone()),
@@ -803,13 +800,6 @@ mod tests {
     }
 
     #[test]
-    fn fake_pulls_is_deterministic_and_in_range() {
-        assert_eq!(fake_pulls("a", "b"), 7770);
-        assert_eq!(fake_pulls("a", "b"), fake_pulls("a", "b"));
-        assert!((120..9920).contains(&fake_pulls("devops", "latest")));
-    }
-
-    #[test]
     fn layer_card_omits_absent_optionals() {
         let source = layer("unslop");
         let card = build_layer_card(LayerCardOptions {
@@ -829,7 +819,6 @@ mod tests {
             card.image,
             "https://repo.slopkit.dev/layers/unslop/tags/latest"
         );
-        assert_eq!(card.pulls, fake_pulls("unslop", "latest"));
 
         // Serialized card.json must omit absent optionals (not emit null).
         let value = serde_json::to_value(&card).unwrap();
@@ -1154,7 +1143,6 @@ mod tests {
             "cacheUrl": "https://repo.slopkit.dev/cache",
             "sizeBytes": 262144,
             "sizeMiB": 0.3,
-            "pulls": 8611,
             "versions": [],
             "publishedAt": "2026-10-02T00:00:00.000Z",
             "pullCommand": "rig pull https://repo.slopkit.dev/layers/base/tags/latest"

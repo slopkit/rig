@@ -17,7 +17,7 @@ use crate::analytics::client;
 use crate::analytics::config;
 use crate::analytics::event::{
     self, AgentBuildCompletedInput, AgentKind, AgentPublishCompletedInput, AgentPullCompletedInput,
-    AnalyticsErrorCategory, AnalyticsEvent, AnalyticsResult, RuntimeConnectedInput,
+    AnalyticsErrorCategory, AnalyticsEvent, AnalyticsResult, PullTrigger, RuntimeConnectedInput,
 };
 use crate::analytics::install_id;
 use crate::analytics::sanitize::{error_category, ErrorInfo};
@@ -279,6 +279,8 @@ pub struct PullCompleted {
     pub name: String,
     pub kind: AgentKind,
     pub tag: String,
+    pub repository: Option<&'static str>,
+    pub trigger: PullTrigger,
     pub result: AnalyticsResult,
     pub bytes: Option<u64>,
     pub error_category: AnalyticsErrorCategory,
@@ -325,6 +327,8 @@ fn emit_pull(sink: &dyn Sink, enabled: bool, anonymous_id: &str, input: PullComp
         name: input.name,
         kind: input.kind,
         tag: input.tag,
+        repository: input.repository,
+        trigger: input.trigger,
         result: input.result,
         bytes: input.bytes,
         error_category: input.error_category,
@@ -562,6 +566,8 @@ mod tests {
                 name: "deepwriter".to_string(),
                 kind: AgentKind::Agent,
                 tag: "latest".to_string(),
+                repository: None,
+                trigger: PullTrigger::Pull,
                 result: AnalyticsResult::Failure,
                 bytes: None,
                 error_category: AnalyticsErrorCategory::Network,
@@ -591,6 +597,8 @@ mod tests {
                 name: "deepwriter".to_string(),
                 kind: AgentKind::Agent,
                 tag: "latest".to_string(),
+                repository: None,
+                trigger: PullTrigger::Pull,
                 result: AnalyticsResult::Success,
                 bytes: Some(10),
                 error_category: AnalyticsErrorCategory::None,

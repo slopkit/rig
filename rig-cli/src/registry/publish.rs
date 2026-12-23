@@ -496,7 +496,7 @@ struct PublishedLayer {
 
 /// The `versions` list a card carries: every tag this publish writes first (in
 /// order, stamped with this run's size), then the older versions whose tag is
-/// not being rewritten. A new entry starts at zero pulls.
+/// not being rewritten.
 fn next_card_versions(
     tags: &[String],
     previous: Vec<CardVersion>,
@@ -509,7 +509,6 @@ fn next_card_versions(
             tag: tag.clone(),
             published_at: published_at.clone(),
             size_bytes,
-            pulls: 0,
         })
         .collect();
     written
@@ -1627,12 +1626,11 @@ mod tests {
         );
     }
 
-    fn card_version(tag: &str, size_bytes: u64, pulls: u64) -> CardVersion {
+    fn card_version(tag: &str, size_bytes: u64, second: u64) -> CardVersion {
         CardVersion {
             tag: tag.into(),
-            published_at: format!("2026-01-01T00:00:0{pulls}.000Z"),
+            published_at: format!("2026-01-01T00:00:0{second}.000Z"),
             size_bytes,
-            pulls,
         }
     }
 
@@ -1664,14 +1662,14 @@ mod tests {
 
         let next = next_card_versions(&["v1".to_string()], previous, 7);
 
-        // The written tag comes first with this run's size and a fresh pull
-        // count; the tag it replaced is gone rather than duplicated.
+        // The written tag comes first with this run's size and publish time;
+        // the tag it replaced is gone rather than duplicated.
         let tags: Vec<&str> = next.iter().map(|version| version.tag.as_str()).collect();
         assert_eq!(tags, vec!["v1", "v2"]);
         assert_eq!(next[0].size_bytes, 7);
-        assert_eq!(next[0].pulls, 0);
+        assert_ne!(next[0].published_at, "2026-01-01T00:00:09.000Z");
         assert_eq!(next[1].size_bytes, 2);
-        assert_eq!(next[1].pulls, 4);
+        assert_eq!(next[1].published_at, "2026-01-01T00:00:04.000Z");
     }
 
     #[test]

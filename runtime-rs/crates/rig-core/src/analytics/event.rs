@@ -191,6 +191,23 @@ impl AgentKind {
     }
 }
 
+/// What made rig fetch an image: an explicit `rig pull`, or a run that found
+/// the closure missing from its store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullTrigger {
+    Pull,
+    Run,
+}
+
+impl PullTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pull => "pull",
+            Self::Run => "run",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnalyticsEvent {
     pub event_id: String,
@@ -228,6 +245,10 @@ pub struct AgentPullCompletedInput {
     pub name: String,
     pub kind: AgentKind,
     pub tag: String,
+    /// `sanitize_repository` of the image: the public repository's host,
+    /// `oci` or `other`; `None` when the ref names no repository.
+    pub repository: Option<&'static str>,
+    pub trigger: PullTrigger,
     pub result: AnalyticsResult,
     pub bytes: Option<u64>,
     pub error_category: AnalyticsErrorCategory,
@@ -339,6 +360,10 @@ pub fn agent_pull_completed(input: &AgentPullCompletedInput) -> Result<Analytics
     properties.insert("name".into(), Value::from(name));
     properties.insert("kind".into(), Value::from(input.kind.as_str()));
     properties.insert("tag".into(), Value::from(tag));
+    if let Some(repository) = input.repository {
+        properties.insert("repository".into(), Value::from(repository));
+    }
+    properties.insert("trigger".into(), Value::from(input.trigger.as_str()));
     properties.insert("result".into(), Value::from(input.result.as_str()));
     properties.insert(
         "errorCategory".into(),
@@ -867,12 +892,52 @@ mod tests {
     }
 
     #[test]
+    fn agent_pull_records_repository_and_trigger() {
+        let event = agent_pull_completed(&AgentPullCompletedInput {
+            anonymous_id: anonymous(),
+            name: "agency-tester".into(),
+            kind: AgentKind::Agent,
+            tag: "latest".into(),
+            repository: Some("repo.slopkit.dev"),
+            trigger: PullTrigger::Run,
+            result: AnalyticsResult::Success,
+            bytes: Some(10),
+            error_category: AnalyticsErrorCategory::None,
+            duration_ms: 1,
+        })
+        .unwrap();
+        assert_eq!(
+            event.properties["repository"],
+            Value::from("repo.slopkit.dev")
+        );
+        assert_eq!(event.properties["trigger"], Value::from("run"));
+
+        let bare = agent_pull_completed(&AgentPullCompletedInput {
+            anonymous_id: anonymous(),
+            name: "agency-tester".into(),
+            kind: AgentKind::Agent,
+            tag: "latest".into(),
+            repository: None,
+            trigger: PullTrigger::Pull,
+            result: AnalyticsResult::Success,
+            bytes: None,
+            error_category: AnalyticsErrorCategory::None,
+            duration_ms: 1,
+        })
+        .unwrap();
+        assert!(!bare.properties.contains_key("repository"));
+        assert_eq!(bare.properties["trigger"], Value::from("pull"));
+    }
+
+    #[test]
     fn agent_pull_rejects_unsafe_refs() {
         let bad = agent_pull_completed(&AgentPullCompletedInput {
             anonymous_id: anonymous(),
             name: "../evil".into(),
             kind: AgentKind::Agent,
             tag: "latest".into(),
+            repository: None,
+            trigger: PullTrigger::Pull,
             result: AnalyticsResult::Success,
             bytes: None,
             error_category: AnalyticsErrorCategory::None,

@@ -86,6 +86,43 @@ pub fn sanitize_agent_ref(reference: &str) -> Option<(String, String)> {
     }
 }
 
+/// The public image repository, the only host a pull event names.
+pub const PUBLIC_REPOSITORY: &str = "repo.slopkit.dev";
+
+/// Which repository an image ref pulls from, without keeping any other host:
+/// [`PUBLIC_REPOSITORY`], `oci` for an `oci://` ref, `other` for any other
+/// host or bucket, and `None` for a bare name that names no repository.
+pub fn sanitize_repository(reference: &str) -> Option<&'static str> {
+    if crate::oci::registry::is_oci_ref(reference) {
+        return Some("oci");
+    }
+    let lower = reference.trim().to_ascii_lowercase();
+    if lower.starts_with("s3://") {
+        return Some("other");
+    }
+    let (rest, has_scheme) = match lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        Some(rest) => (rest, true),
+        None => (lower.as_str(), false),
+    };
+    let first = rest.split('/').next().unwrap_or_default();
+    // Without a scheme only a first segment that looks like a host names a
+    // repository (`repo.slopkit.dev/x:latest`); `agents/x` and `x:latest` do not.
+    let looks_like_host = has_scheme || (rest.contains('/') && first.contains('.'));
+    if !looks_like_host || first.is_empty() {
+        return None;
+    }
+    let host = first.rsplit('@').next().unwrap_or(first);
+    let host = host.split(':').next().unwrap_or(host);
+    if host == PUBLIC_REPOSITORY {
+        Some(PUBLIC_REPOSITORY)
+    } else {
+        Some("other")
+    }
+}
+
 /// Classify a runtime without retaining its host, path, query, or token.
 pub fn sanitize_runtime_url(url: Option<&str>) -> Option<&'static str> {
     let url = url?;
@@ -206,6 +243,33 @@ mod tests {
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn sanitize_repository_names_only_the_public_repository() {
+        for public in [
+            "https://repo.slopkit.dev/agents/agency-tester/tags/latest",
+            "repo.slopkit.dev/agency-tester:latest",
+            "HTTPS://Repo.Slopkit.Dev/layers/base/tags/latest",
+        ] {
+            assert_eq!(
+                sanitize_repository(public),
+                Some(PUBLIC_REPOSITORY),
+                "{public}"
+            );
+        }
+        for other in [
+            "https://repo.example.com/agents/x/tags/latest",
+            "repo.example.com/x:latest",
+            "s3://bucket/agents/x",
+            "https://user:token@private.example/agents/x/tags/latest",
+        ] {
+            assert_eq!(sanitize_repository(other), Some("other"), "{other}");
+        }
+        assert_eq!(sanitize_repository("oci://ghcr.io/x/y:latest"), Some("oci"));
+        for bare in ["agency-tester", "agency-tester:latest", "agents/x", ""] {
+            assert_eq!(sanitize_repository(bare), None, "{bare}");
+        }
     }
 
     #[test]
