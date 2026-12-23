@@ -1312,9 +1312,9 @@ impl SessionRegistry {
         grace: std::time::Duration,
         retention: std::time::Duration,
     ) -> crate::gc::GcReport {
-        let dest_store_root = self.data_dir.join("store");
+        let data_dir = self.data_dir.clone();
         self.gc_pass_with(grace, retention, move |roots| {
-            closure_basenames(&dest_store_root, roots)
+            closure_basenames(&data_dir, roots)
         })
     }
 
@@ -2204,51 +2204,143 @@ fn image_store_references(data_dir: &Path) -> Result<Vec<String>, RigError> {
     all_referenced_store_paths(&db)
 }
 
-/// Closure basenames of `roots` in the destination store rooted at
-/// `dest_store_root`. Returns `None` when the closure cannot be computed (no
-/// store Nix DB, nix unavailable, or the query fails) so the caller keeps every
-/// store path instead of deleting a live root's dependency.
-fn closure_basenames(dest_store_root: &Path, roots: &HashSet<String>) -> Option<HashSet<String>> {
+/// Closure basenames of `roots`, read from every Nix database that can
+/// register a path the shared store holds: the shared store's
+/// (`store/nix/var/nix/db`) and each session overlay's
+/// (`sessions/<id>/nix/state/db`), whose paths (a fork's, a session's own
+/// builds) may reference the shared lower store. `None` (keep everything)
+/// when the shared database is missing or a database cannot be read, or when
+/// a root sits in the shared store registered nowhere, so its references are
+/// unknown. A root no store holds at all (an index entry for a path that was
+/// never realized here, such as a card's layer root) needs nothing: it is
+/// skipped and logged instead of stopping the pass.
+fn closure_basenames(data_dir: &Path, roots: &HashSet<String>) -> Option<HashSet<String>> {
+    let mut dbs = vec![data_dir.join("store/nix/var/nix/db/db.sqlite")];
+    let mut sessions: Vec<PathBuf> = std::fs::read_dir(data_dir.join("sessions"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path().join("nix/state/db/db.sqlite"))
+                .filter(|db| db.is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    sessions.sort();
+    dbs.extend(sessions);
+    store_closure(&dbs, &data_dir.join("store/nix/store"), roots)
+}
+
+/// [`closure_basenames`] over explicit databases; `dbs[0]` is the shared
+/// store's and must exist.
+fn store_closure(
+    dbs: &[PathBuf],
+    shared_dir: &Path,
+    roots: &HashSet<String>,
+) -> Option<HashSet<String>> {
     if roots.is_empty() {
         return Some(HashSet::new());
     }
-    // `nix copy --to local?root=<dest>` creates the store's own Nix DB; without
-    // it we cannot know a root's dependencies.
-    if !dest_store_root.join("nix/var/nix/db/db.sqlite").exists() {
+    if !dbs.first().is_some_and(|db| db.is_file()) {
         return None;
     }
-    let nix = rig_nix::bin::resolve_nix().ok()?;
-    let argv = path_info_argv(&nix, dest_store_root, roots);
-    let output = rig_nix::command::run(&argv, &rig_nix::command::cache_dir(), None).ok()?;
-    if !output.status.success() {
-        return None;
+    let mut conns = Vec::with_capacity(dbs.len());
+    for db in dbs {
+        let opened = rusqlite::Connection::open_with_flags(
+            db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .and_then(|conn| {
+            conn.busy_timeout(std::time::Duration::from_secs(10))?;
+            Ok(conn)
+        });
+        match opened {
+            Ok(conn) => conns.push(conn),
+            Err(err) => {
+                runtime_log(format!("gc: cannot read {}: {err}", db.display()));
+                return None;
+            }
+        }
     }
-    let stdout = String::from_utf8(output.stdout).ok()?;
-    Some(
-        stdout
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(|line| store_basename(line).to_string())
-            .collect(),
-    )
-}
-
-/// The exact `nix path-info --store local?root=<dest> --recursive` argv.
-///
-/// A local-only query, so it asks for `nix-command` alone: it reads a store on
-/// this host and never touches a flake. `roots` is a set, so the order is the
-/// set's; the paths are a closure query, not an argument a caller depends on.
-pub fn path_info_argv(nix: &Path, dest_store_root: &Path, roots: &HashSet<String>) -> Vec<String> {
-    let mut argv = rig_nix::command::local_prefix(nix);
-    argv.push("path-info".to_string());
-    argv.push("--store".to_string());
-    argv.push(format!("local?root={}", dest_store_root.display()));
-    argv.push("--recursive".to_string());
+    let registered = |base: &str| -> Option<bool> {
+        let path = format!("/nix/store/{base}");
+        for conn in &conns {
+            let found = conn
+                .query_row("SELECT 1 FROM ValidPaths WHERE path = ?1", [&path], |_| {
+                    Ok(())
+                })
+                .map(|_| true)
+                .or_else(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                    err => Err(err),
+                });
+            match found {
+                Ok(true) => return Some(true),
+                Ok(false) => {}
+                Err(err) => {
+                    runtime_log(format!("gc: cannot query a store database: {err}"));
+                    return None;
+                }
+            }
+        }
+        Some(false)
+    };
+    let mut keep = HashSet::new();
+    let mut queue = Vec::new();
+    let mut missing = Vec::new();
     for root in roots {
-        argv.push(format!("/nix/store/{root}"));
+        if registered(root)? {
+            keep.insert(root.clone());
+            queue.push(root.clone());
+        } else if std::fs::symlink_metadata(shared_dir.join(root)).is_ok() {
+            runtime_log(format!(
+                "gc: store GC skipped: /nix/store/{root} is in the store but registered in no database"
+            ));
+            return None;
+        } else {
+            missing.push(root.clone());
+        }
     }
-    argv
+    if !missing.is_empty() {
+        missing.sort();
+        runtime_log(format!(
+            "gc: {} referenced store path(s) are in no store, skipped: {}",
+            missing.len(),
+            missing
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    const REFS: &str = "SELECT target.path FROM ValidPaths source \
+        JOIN Refs ON Refs.referrer = source.id \
+        JOIN ValidPaths target ON target.id = Refs.reference \
+        WHERE source.path = ?1";
+    while let Some(base) = queue.pop() {
+        let path = format!("/nix/store/{base}");
+        for conn in &conns {
+            let refs: Result<Vec<String>, rusqlite::Error> =
+                conn.prepare_cached(REFS).and_then(|mut stmt| {
+                    stmt.query_map([&path], |row| row.get::<_, String>(0))?
+                        .collect()
+                });
+            let refs = match refs {
+                Ok(refs) => refs,
+                Err(err) => {
+                    runtime_log(format!("gc: cannot query a store database: {err}"));
+                    return None;
+                }
+            };
+            for reference in refs {
+                let name = store_basename(&reference).to_string();
+                if !name.is_empty() && keep.insert(name.clone()) {
+                    queue.push(name);
+                }
+            }
+        }
+    }
+    Some(keep)
 }
 
 /// Home-relative path for a keep entry, or `None` if it escapes `$HOME`.
@@ -2308,29 +2400,6 @@ fn transcript_cutoff(now: std::time::SystemTime, retention: Duration) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn path_info_argv_asks_for_nix_command_only() {
-        let roots: HashSet<String> = ["aaaa".to_string()].into_iter().collect();
-        assert_eq!(
-            path_info_argv(Path::new("/nix/bin/nix"), Path::new("/data/store"), &roots),
-            {
-                let mut expected = rig_nix::command::local_prefix(Path::new("/nix/bin/nix"));
-                expected.extend(
-                    [
-                        "path-info",
-                        "--store",
-                        "local?root=/data/store",
-                        "--recursive",
-                        "/nix/store/aaaa",
-                    ]
-                    .into_iter()
-                    .map(String::from),
-                );
-                expected
-            }
-        );
-    }
 
     /// A work service on a std thread that answers one POST per script, in
     /// order, with a chunked NDJSON body, and hands back each request body.

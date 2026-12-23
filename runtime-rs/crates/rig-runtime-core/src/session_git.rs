@@ -137,7 +137,7 @@ fn git_argv(
 
 /// The host's git, resolved to its real path so the sandbox finds it in the
 /// store or the system dirs it binds.
-fn git_binary() -> Result<String, RigError> {
+pub(crate) fn git_binary() -> Result<String, RigError> {
     let path = rig_core::core::env::var("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .map(|dir| dir.join("git"))

@@ -16,9 +16,10 @@ use rig_core::registry::local_images::{
 };
 use rig_core::registry::pull::{
     load_user_repositories, local_pull_result, pull_image, realize_pulled_image,
-    realized_if_present, verify_pinned_digest, KitConfig, PullPlan, PullPolicy, PullResult,
-    RealizedImage,
+    realized_if_present, resolve_image_name, verify_pinned_digest, KitConfig, PullPlan, PullPolicy,
+    PullResult, RealizedImage,
 };
+use rig_core::registry::store_trust::{is_trusted_pull, TRUSTED_REGISTRIES_ENV};
 use rig_nix::build::build_out_path;
 use rig_nix::eval::eval_catalog;
 use rig_nix::system::host_nix_system;
@@ -56,6 +57,55 @@ pub struct ResolvedOutputs {
 enum AgentSource {
     Image(String),
     Catalog(String),
+}
+
+/// Which registries a session's image may be fetched from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Registries {
+    /// Any: the operator's sessions, and every session on a runtime that is
+    /// not root (one user's own).
+    Any,
+    /// Only [`TRUSTED_REGISTRIES_ENV`]: a tenant's session on a root runtime.
+    Trusted,
+}
+
+impl Registries {
+    fn for_tenants(tenants: &[String]) -> Self {
+        let operator = tenants
+            .iter()
+            .any(|tenant| tenant == crate::session_origin::OPERATOR_TENANT);
+        if operator || !crate::session_ns::runtime_is_root() {
+            Registries::Any
+        } else {
+            Registries::Trusted
+        }
+    }
+}
+
+/// A root runtime fetches an image as itself, on the pod network: a tenant's
+/// ref naming any host would reach LAN, cluster and metadata addresses and
+/// read the answer back in the error. So a tenant names only a registry the
+/// operator trusts ([`TRUSTED_REGISTRIES_ENV`]); every candidate a bare name
+/// expands to must be one, and an OCI ref never is. An image already in the
+/// store still runs (the pull plans fall back to it).
+fn untrusted_pull_refusal(reference: &str) -> Result<(), RigError> {
+    let refused = || {
+        RigError::new(format!(
+            "{reference}: only the administrative token pulls from a registry outside {TRUSTED_REGISTRIES_ENV}"
+        ))
+    };
+    if rig_core::oci::registry::is_oci_ref(reference) {
+        return Err(refused());
+    }
+    let cfg = KitConfig {
+        registries: BTreeMap::new(),
+        repositories: load_user_repositories(),
+    };
+    let candidates = resolve_image_name(reference, &cfg, None)?;
+    if candidates.is_empty() || candidates.iter().any(|c| !is_trusted_pull(&c.repo)) {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 fn session_agent_source(agent: &str, workspace_root: &Path) -> AgentSource {
@@ -125,6 +175,7 @@ impl NixBackend {
         agent: &str,
         workspace: Option<&str>,
         pull: Option<PullPolicy>,
+        registries: Registries,
     ) -> Result<ResolvedOutputs, RigError> {
         let backend = NixBackend {
             workspace_root: match workspace {
@@ -144,7 +195,9 @@ impl NixBackend {
                 session_agent_source(&agent, &backend.workspace_root)
             };
             match source {
-                AgentSource::Image(reference) => backend.resolve_image_outputs(&reference, pull),
+                AgentSource::Image(reference) => {
+                    backend.resolve_image_outputs(&reference, pull, registries)
+                }
                 AgentSource::Catalog(name) => {
                     catalog_build_refusal(&backend.workspace_root, &backend.data_dir)?;
                     backend.resolve_catalog_outputs(&name)
@@ -159,6 +212,7 @@ impl NixBackend {
         &self,
         reference: &str,
         pull: Option<PullPolicy>,
+        registries: Registries,
     ) -> Result<ResolvedOutputs, RigError> {
         if !is_session_image_ref(reference) {
             return Err(RigError::new(format!("not an image ref: {reference}")));
@@ -185,10 +239,10 @@ impl NixBackend {
             })?,
             PullPlan::LocalFirst => match local()? {
                 Some(hit) => hit,
-                None => self.pull_and_record(reference, system)?,
+                None => self.pull_and_record(reference, system, registries)?,
             },
-            PullPlan::RemoteOnly => self.pull_and_record(reference, system)?,
-            PullPlan::RemoteFirst => match self.pull_and_record(reference, system) {
+            PullPlan::RemoteOnly => self.pull_and_record(reference, system, registries)?,
+            PullPlan::RemoteFirst => match self.pull_and_record(reference, system, registries) {
                 Ok(hit) => hit,
                 Err(err) => match local()? {
                     Some(hit) => {
@@ -215,7 +269,11 @@ impl NixBackend {
         &self,
         reference: &str,
         system: rig_nix::system::NixSystem,
+        registries: Registries,
     ) -> Result<(PullResult, RealizedImage), RigError> {
+        if registries == Registries::Trusted {
+            untrusted_pull_refusal(reference)?;
+        }
         let started = std::time::Instant::now();
         if rig_core::oci::registry::is_oci_ref(reference) {
             let (pulled, realized, oci) = rig_core::oci::registry::pull_oci_and_record(
@@ -477,11 +535,17 @@ impl Backend for NixBackend {
     }
 
     async fn resolve_materialize(&self, agent: &str) -> Result<String, RigError> {
-        Ok(self.resolve_outputs(agent, None, None).await?.materialize)
+        Ok(self
+            .resolve_outputs(agent, None, None, Registries::Any)
+            .await?
+            .materialize)
     }
 
     async fn resolve_root(&self, agent: &str) -> Result<String, RigError> {
-        Ok(self.resolve_outputs(agent, None, None).await?.root)
+        Ok(self
+            .resolve_outputs(agent, None, None, Registries::Any)
+            .await?
+            .root)
     }
 
     async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError> {
@@ -494,8 +558,17 @@ impl Backend for NixBackend {
             spec.agent,
             workdir_kind(&workdir)
         ));
+        let tenants = crate::session_origin::session_tenants(
+            spec.bag.as_ref().map(|bag| bag.jti.as_str()),
+            spec.creator_token.as_deref(),
+        );
         let outputs = self
-            .resolve_outputs(&spec.agent, spec.workspace.as_deref(), spec.pull)
+            .resolve_outputs(
+                &spec.agent,
+                spec.workspace.as_deref(),
+                spec.pull,
+                Registries::for_tenants(&tenants),
+            )
             .await?;
         runtime_log(format!(
             "session {label} roots materialize={} root={}",
@@ -511,14 +584,8 @@ impl Backend for NixBackend {
         // The clone credential comes from the layer-declared secrets, resolved
         // from the runtime env via the materialized manifest — the runtime
         // names no agent-specific secret.
-        let secrets = session_secrets_for_root(
-            Path::new(&outputs.materialize),
-            &spec.agent,
-            crate::session_origin::session_tenants(
-                spec.bag.as_ref().map(|bag| bag.jti.as_str()),
-                spec.creator_token.as_deref(),
-            ),
-        );
+        let secrets =
+            session_secrets_for_root(Path::new(&outputs.materialize), &spec.agent, tenants);
         let clone_token = secrets
             .iter()
             .find(|(key, _)| key == "GITLAB_TOKEN")
@@ -545,10 +612,20 @@ impl Backend for NixBackend {
             gitlab_host,
             home_seed: spec.home_seed.clone(),
         };
-        let (fs, clone): (SessionFs, _) =
+        // A root runtime's clone starts the session's holder (its network
+        // namespace) early; a failed setup must not leave it running.
+        let prepared =
             tokio::task::spawn_blocking(move || prepare_session_fs_deferred(&data_dir, &input))
                 .await
-                .map_err(|e| RigError::new(format!("session fs task failed: {e}")))??;
+                .map_err(|e| RigError::new(format!("session fs task failed: {e}")))
+                .and_then(|result| result);
+        let (fs, clone): (SessionFs, _) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                crate::session_ns::stop_session_namespace(&spec.id);
+                return Err(err);
+            }
+        };
         runtime_log(format!(
             "session {label} fs ready home={} workdir={}",
             fs.home_dir, fs.workdir_host_path
@@ -587,6 +664,7 @@ impl Backend for NixBackend {
             if let Some(clone) = clone {
                 clone.abort();
             }
+            crate::session_ns::stop_session_namespace(&record.id);
             return Err(err);
         }
         if let Some(clone) = clone {
@@ -690,6 +768,24 @@ fn elapsed_ms(started: std::time::Instant) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tenant_names_only_a_trusted_registry() {
+        assert!(untrusted_pull_refusal("https://repo.slopkit.dev/agents/echo/tags/latest").is_ok());
+        for bad in [
+            "https://hister.local.wito.dev/agents/x/tags/latest",
+            "http://169.254.169.254/agents/x/tags/latest",
+            "https://kubernetes.default.svc/agents/x/tags/latest",
+            "oci://ghcr.io/acme/agent:1",
+        ] {
+            let err = untrusted_pull_refusal(bad).expect_err(bad);
+            assert!(
+                err.message.contains("administrative token"),
+                "{}",
+                err.message
+            );
+        }
+    }
 
     #[test]
     fn a_client_workspace_must_be_an_absolute_flake_directory() {
@@ -817,20 +913,21 @@ mod tests {
         let _env = EnvVarGuard::set_config(&cfg);
 
         let reference = format!("{repo}/agents/operator/tags/latest");
-        let never = backend.resolve_image_outputs(&reference, Some(PullPolicy::Never));
+        let never =
+            backend.resolve_image_outputs(&reference, Some(PullPolicy::Never), Registries::Any);
         assert!(
             never.is_err_and(|e| e.message.contains("--pull never")),
             "never refuses an image that was never pulled"
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         let outputs = backend
-            .resolve_image_outputs(&reference, None)
+            .resolve_image_outputs(&reference, None, Registries::Any)
             .expect("a reachable repo with a realized store path resolves");
         let fetched = hits.load(std::sync::atomic::Ordering::SeqCst);
         assert!(fetched > 0, "a moving tag asks the registry first");
         for policy in [PullPolicy::Missing, PullPolicy::Never] {
             let again = backend
-                .resolve_image_outputs(&reference, Some(policy))
+                .resolve_image_outputs(&reference, Some(policy), Registries::Any)
                 .expect("a pulled image resolves from the inventory");
             assert_eq!(again.root, outputs.root);
         }
@@ -840,7 +937,7 @@ mod tests {
             "missing and never resolve a pulled image offline"
         );
         backend
-            .resolve_image_outputs(&reference, Some(PullPolicy::Always))
+            .resolve_image_outputs(&reference, Some(PullPolicy::Always), Registries::Any)
             .expect("always pulls again");
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > fetched);
         assert_eq!(

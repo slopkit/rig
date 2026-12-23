@@ -279,6 +279,137 @@ mod tests {
         assert_eq!(report.store_paths, 0);
     }
 
+    /// A Nix database at `db` registering `paths`, each with its references.
+    fn nix_db(db: &std::path::Path, paths: &[(&str, &[&str])]) {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ValidPaths (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL);
+             CREATE TABLE Refs (referrer INTEGER NOT NULL, reference INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for (path, _) in paths {
+            conn.execute(
+                "INSERT INTO ValidPaths (path) VALUES (?1)",
+                [format!("/nix/store/{path}")],
+            )
+            .unwrap();
+        }
+        for (path, refs) in paths {
+            for reference in *refs {
+                conn.execute(
+                    "INSERT INTO Refs SELECT a.id, b.id FROM ValidPaths a, ValidPaths b \
+                     WHERE a.path = ?1 AND b.path = ?2",
+                    [
+                        format!("/nix/store/{path}"),
+                        format!("/nix/store/{reference}"),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn pull_image_row(data_dir: &std::path::Path, name: &str, store_path: &str) {
+        let mut db = open_rig_db(data_dir).unwrap();
+        let card = ArtifactCard {
+            kind: ImageKind::Agent,
+            name: name.into(),
+            tag: "latest".into(),
+            repo: "https://repo.slopkit.dev".into(),
+            image: format!("https://repo.slopkit.dev/agents/{name}/tags/latest"),
+            ..Default::default()
+        };
+        record_pulled_image(
+            &mut db,
+            &PulledImage {
+                image: card.image.clone(),
+                card,
+                store_path: Some(store_path.into()),
+                materialize_store_path: None,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_index_entry_no_store_holds_does_not_stop_the_store_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        for path in ["root", "dep", "forkdep", "orphan"] {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        nix_db(
+            &dir.path().join("store/nix/var/nix/db/db.sqlite"),
+            &[
+                ("root", &["dep"]),
+                ("dep", &[]),
+                ("forkdep", &[]),
+                ("orphan", &[]),
+            ],
+        );
+        // A fork's root lives in its overlay, registered in its own database,
+        // and needs a path of the shared lower store.
+        nix_db(
+            &dir.path().join("sessions/fork/nix/state/db/db.sqlite"),
+            &[("forkroot", &["forkdep"]), ("forkdep", &[])],
+        );
+        store
+            .upsert(&record(
+                "live",
+                SessionStatus::Idle,
+                None,
+                Some(fs_for("", "/nix/store/root")),
+            ))
+            .unwrap();
+        store
+            .upsert(&record(
+                "fork",
+                SessionStatus::Idle,
+                None,
+                Some(fs_for("", "/nix/store/forkroot")),
+            ))
+            .unwrap();
+        // The index names a path that was never realized here.
+        pull_image_row(dir.path(), "echo", "/nix/store/kit-layer-echo-root");
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        for kept in ["root", "dep", "forkdep"] {
+            assert!(store_dir.join(kept).exists(), "{kept} is still needed");
+        }
+        assert!(
+            !store_dir.join("orphan").exists(),
+            "nothing needs the orphan"
+        );
+        assert_eq!(report.store_paths, 1);
+    }
+
+    #[test]
+    fn a_root_in_the_store_that_no_database_registers_keeps_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        for path in ["unregistered", "orphan"] {
+            std::fs::create_dir_all(store_dir.join(path)).unwrap();
+        }
+        nix_db(
+            &dir.path().join("store/nix/var/nix/db/db.sqlite"),
+            &[("orphan", &[])],
+        );
+        pull_image_row(dir.path(), "echo", "/nix/store/unregistered");
+
+        let report = reg.gc_pass(Duration::ZERO, Duration::ZERO);
+
+        assert!(
+            store_dir.join("orphan").exists(),
+            "its references are unknown, so the pass deletes nothing"
+        );
+        assert_eq!(report.store_paths, 0);
+    }
+
     #[test]
     fn gc_pass_keeps_recycled_state_and_row_when_retention_zero() {
         let dir = tempfile::tempdir().unwrap();

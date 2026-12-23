@@ -261,6 +261,142 @@ pub fn assert_safe_clone_url(url: &str) -> Result<(), RigError> {
     Ok(())
 }
 
+/// A root runtime clones for tenants, so it fetches over `https` only: no
+/// local path (`file://` would copy runtime data into the workdir), no `ext::`
+/// or `fd::` transport, no ssh with the runtime's keys.
+pub fn assert_https_clone_url(url: &str) -> Result<(), RigError> {
+    let https = url
+        .get(..8)
+        .is_some_and(|head| head.eq_ignore_ascii_case("https://"));
+    if !https || url.contains("::") {
+        return Err(RigError::new(format!(
+            "a hosted runtime clones only https:// urls, got {url:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// The transports git may use for a clone (`GIT_ALLOW_PROTOCOL`): only
+/// `https` on a root runtime; the user's own transports on a runtime that is
+/// not root. `ext` and `fd` run a program or read a descriptor: never.
+fn clone_protocols(root: bool) -> &'static str {
+    if root {
+        "https"
+    } else {
+        "https:http:ssh:git:file"
+    }
+}
+
+/// `-c` settings that deny every transport but [`clone_protocols`].
+fn clone_protocol_args(root: bool) -> Vec<String> {
+    let mut args = vec!["-c".to_string(), "protocol.allow=never".to_string()];
+    for protocol in clone_protocols(root).split(':') {
+        args.extend([
+            "-c".to_string(),
+            format!("protocol.{protocol}.allow=always"),
+        ]);
+    }
+    if root {
+        args.extend(["-c".to_string(), "protocol.file.allow=never".to_string()]);
+    }
+    args
+}
+
+/// The bwrap argv a root runtime clones with: as the session's user, inside
+/// the session's network namespace (its firewall, and its `/etc/hosts` with
+/// the public names), with an empty environment, no system or global git
+/// config, no hooks, no LFS smudge and `https` alone. The workdir is the only
+/// writable path; the store, the system dirs and the CA bundle are read-only.
+/// The holder is started here when the session has none yet, and the session
+/// start reuses it.
+fn sandboxed_clone_argv(
+    session_id: &str,
+    workdir: &Path,
+    identity: crate::session_ns::Identity,
+    git_args: &[String],
+    auth: &[(String, String)],
+) -> Result<Vec<String>, RigError> {
+    let bwrap = crate::bwrap::resolve_bwrap()?;
+    if !crate::session_net::enabled() {
+        return Err(RigError::new(
+            "a root runtime clones only inside the session's own network",
+        ));
+    }
+    crate::session_ns::session_namespace(session_id, &bwrap, Some(identity))?;
+    let net = crate::session_ns::session_net(session_id)
+        .ok_or_else(|| RigError::new(format!("session {session_id} has no network of its own")))?;
+    let git = crate::session_git::git_binary()?;
+    let workdir = workdir.to_string_lossy().into_owned();
+    let mut argv = vec![
+        bwrap,
+        "--unshare-all".to_string(),
+        "--share-net".to_string(),
+        // No `--die-with-parent`: the clone is spawned from a blocking-pool
+        // thread, and PDEATHSIG fires when that thread exits, killing a
+        // clone that outlives it. A failed create aborts it instead.
+        "--new-session".to_string(),
+        "--cap-drop".to_string(),
+        "ALL".to_string(),
+        "--clearenv".to_string(),
+    ];
+    for dir in ["/nix/store", "/usr", "/bin", "/lib", "/lib64"] {
+        argv.extend([
+            "--ro-bind-try".to_string(),
+            dir.to_string(),
+            dir.to_string(),
+        ]);
+    }
+    argv.extend(crate::bwrap::host_resolver_binds());
+    let mut env: Vec<(String, String)> = vec![
+        ("HOME".into(), "/tmp".into()),
+        ("LC_ALL".into(), "C".into()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ("GIT_ALLOW_PROTOCOL".into(), clone_protocols(true).into()),
+        ("GIT_LFS_SKIP_SMUDGE".into(), "1".into()),
+    ];
+    if let Some(ca) = rig_core::core::env::var("SSL_CERT_FILE")
+        .ok()
+        .and_then(|path| std::fs::canonicalize(path).ok())
+    {
+        let ca = ca.to_string_lossy().into_owned();
+        if !ca.starts_with("/nix/store/") {
+            argv.extend(["--ro-bind".to_string(), ca.clone(), ca.clone()]);
+        }
+        env.push(("GIT_SSL_CAINFO".into(), ca.clone()));
+        env.push(("SSL_CERT_FILE".into(), ca));
+    }
+    env.extend(auth.iter().cloned());
+    argv.extend([
+        "--proc".to_string(),
+        "/proc".to_string(),
+        "--dev".to_string(),
+        "/dev".to_string(),
+        "--tmpfs".to_string(),
+        "/tmp".to_string(),
+        "--bind".to_string(),
+        workdir.clone(),
+        workdir.clone(),
+    ]);
+    for (key, value) in env {
+        argv.extend(["--setenv".to_string(), key, value]);
+    }
+    argv.extend(["--chdir".to_string(), workdir, git]);
+    argv.extend(clone_protocol_args(true));
+    argv.extend(
+        [
+            "core.hooksPath=/dev/null",
+            "core.fsmonitor=false",
+            "submodule.recurse=false",
+        ]
+        .into_iter()
+        .flat_map(|setting| ["-c".to_string(), setting.to_string()]),
+    );
+    argv.extend(git_args.iter().cloned());
+    crate::session_ns::wrap_net(argv, Some(identity), None, Some(net))
+}
+
 /// Refs also become argv, and `--branch` is not the only way git reads them.
 pub fn assert_safe_clone_ref(git_ref: &str) -> Result<(), RigError> {
     if git_ref.starts_with('-') {
@@ -349,6 +485,7 @@ pub fn validate_workdir_name(name: &str) -> Result<(), RigError> {
 }
 
 fn prepare_workdir(
+    session_id: &str,
     workdir: &WorkdirSpec,
     layout: &SessionFsLayout,
     data_dir: &Path,
@@ -377,6 +514,9 @@ fn prepare_workdir(
             git_ref,
             depth,
         } => {
+            if crate::session_ns::runtime_is_root() {
+                assert_https_clone_url(url)?;
+            }
             assert_safe_clone_url(url)?;
             if let Some(git_ref) = git_ref {
                 assert_safe_clone_ref(git_ref)?;
@@ -391,20 +531,44 @@ fn prepare_workdir(
                 *depth,
                 rig_core::core::env::var("RIG_CLONE_DEPTH").ok().as_deref(),
             );
-            let mut cmd = Command::new("git");
-            cmd.arg("clone");
+            let mut git_args = vec!["clone".to_string()];
             // Depth 0 is the full history, which a reviewer needs for a merge
             // base. The flag is omitted rather than passed as `--depth 0`,
             // which git rejects.
             if depth > 0 {
-                cmd.args(["--depth", &depth.to_string()]);
+                git_args.extend(["--depth".to_string(), depth.to_string()]);
             }
             if let Some(git_ref) = git_ref {
-                cmd.arg("--branch").arg(git_ref);
+                git_args.extend(["--branch".to_string(), git_ref.clone()]);
             }
-            cmd.arg("--").arg(url).arg(".");
-            cmd.current_dir(&layout.workdir_dir);
-            cmd.envs(clone_git_env(clone_token, gitlab_host));
+            git_args.extend(["--".to_string(), url.clone(), ".".to_string()]);
+            let auth = clone_git_env(clone_token, gitlab_host);
+            let mut cmd = if crate::session_ns::runtime_is_root() {
+                let identity = crate::session_ns::identity_at(
+                    &layout.home_dir.to_string_lossy(),
+                    &layout.workdir_dir.to_string_lossy(),
+                )?
+                .ok_or_else(|| RigError::new("a root runtime clones only as the session's user"))?;
+                crate::session_ns::own_new_dir(data_dir, &layout.workdir_dir, identity)?;
+                let argv = sandboxed_clone_argv(
+                    session_id,
+                    &layout.workdir_dir,
+                    identity,
+                    &git_args,
+                    &auth,
+                )?;
+                let mut cmd = Command::new(&argv[0]);
+                cmd.args(&argv[1..]).env_clear();
+                cmd
+            } else {
+                let mut cmd = Command::new("git");
+                cmd.args(clone_protocol_args(false))
+                    .args(&git_args)
+                    .current_dir(&layout.workdir_dir)
+                    .env("GIT_ALLOW_PROTOCOL", clone_protocols(false))
+                    .envs(auth);
+                cmd
+            };
             runtime_log(format!(
                 "git clone start url={url} ref={} token={} host={}",
                 git_ref.as_deref().unwrap_or("(default)"),
@@ -633,6 +797,7 @@ pub fn prepare_session_fs_deferred(
     };
 
     let (workdir_host_path, clone) = prepare_workdir(
+        &input.session_id,
         &input.workdir,
         &layout,
         data_dir,
@@ -847,6 +1012,48 @@ mod tests {
                 depth: None,
             },
             ..prepare(dir, dir)
+        }
+    }
+
+    #[test]
+    fn a_root_runtime_clones_https_only() {
+        assert!(assert_https_clone_url("https://gitlab.techtailors.net/a/b.git").is_ok());
+        for bad in [
+            "file:///data/rigdb.sqlite",
+            "/data/workdirs/other",
+            "http://169.254.169.254/latest",
+            "ssh://git@gitlab.techtailors.net/a/b.git",
+            "git@gitlab.techtailors.net:a/b.git",
+            "ext::sh -c id",
+            "fd::3",
+            "https::x",
+        ] {
+            assert!(
+                assert_https_clone_url(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clone_allows_no_transport_but_the_listed_ones() {
+        let root = clone_protocol_args(true);
+        for setting in [
+            "protocol.allow=never",
+            "protocol.https.allow=always",
+            "protocol.file.allow=never",
+        ] {
+            assert!(
+                root.iter().any(|arg| arg == setting),
+                "{setting} in {root:?}"
+            );
+        }
+        assert_eq!(clone_protocols(true), "https");
+        for protocols in [clone_protocols(true), clone_protocols(false)] {
+            assert!(
+                !protocols.split(':').any(|p| p == "ext" || p == "fd"),
+                "{protocols}"
+            );
         }
     }
 

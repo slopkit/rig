@@ -592,6 +592,18 @@ pub fn own_session_files(fs: &SessionFs) -> Result<(), RigError> {
     own_session_files_as(fs, identity)
 }
 
+/// Hand `dir`, a directory the runtime just created under `data_dir`, to
+/// `identity`, and grant search down to it: a workdir clone writes there as
+/// the session user before [`own_session_files`] hands over the rest. The
+/// walk is by descriptor, like every other ownership change.
+pub fn own_new_dir(data_dir: &Path, dir: &Path, identity: Identity) -> Result<(), RigError> {
+    let failed = |e: std::io::Error| {
+        RigError::new(format!("cannot hand {} to the session: {e}", dir.display()))
+    };
+    grant_traverse(data_dir, dir).map_err(failed)?;
+    chown_entry(data_dir, dir, identity).map_err(failed)
+}
+
 pub fn own_session_files_as(fs: &SessionFs, identity: Identity) -> Result<(), RigError> {
     let home = Path::new(&fs.home_dir);
     let Some(session_dir) = home.parent() else {
