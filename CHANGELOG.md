@@ -122,4 +122,10 @@ All notable changes to this project are documented here. The format follows [Kee
 - Fixed `rig publish` reporting a layer whose locked flake input it could not fetch as a layer with no source directory. It now names the layer, the locked input's URL, and what nix printed.
 - Fixed the nix children started by `rig add`, `rig workspace update`, and `rig publish` running without the CA bundle rig trusts, so a layer fetched over `git+https://` works on a host whose nix has no certificate file of its own.
 
+### Security
+
+- Session processes no longer run as root. A runtime that runs as root, as the hosted runtime does in its privileged pod, started every service, harness, MCP server, trigger, exec, `rig shell`, SSH channel and terminal as root with every capability, in the pod's PID namespace: a session could read the runtime's environment (its administrative token) and reach the data dir through `/proc/1/root`. Now they run as the session user (`RIG_SESSION_UID`/`RIG_SESSION_GID`, default `10000:10000`, or the owner of a `host` workdir outside the data dir), with no capability and `no_new_privs`, and every process gets `--new-session` unless it runs under a PTY. A runtime that is not root keeps running sessions as its own user.
+- Each session has one PID namespace of its own. Its processes see each other and nothing of the runtime or of other sessions. Execs, shells and SSH channels share it, so a `nohup … &` started by one exec keeps running after it and the next exec sees it. Services get a child namespace inside it, so stopping one still ends its whole tree. Stopping or parking a session, or stopping the runtime, ends every process in it.
+- At startup and before a session starts, a root runtime chowns the session's home, data-dir workdir, nix overlay and secret-guard socket to the session user, and grants search on the data-dir path down to them. Sessions created by an older runtime are migrated the first time; the record files beside the home stay root's.
+
 [Unreleased]: https://gitlab.techtailors.net/slopkit/rig/-/commits/main
