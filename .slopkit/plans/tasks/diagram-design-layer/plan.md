@@ -6,6 +6,7 @@ parent: ponytail-and-diagram-design-layers
 spec: trending-2026-12-23
 source_mr_iid: 186
 split_from_mr_iid: 186
+mr_iid: 188
 ---
 # A diagram-design layer draws, checks and exports a diagram an agent can attach to an MR
 
