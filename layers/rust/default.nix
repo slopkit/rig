@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 let
   # The engine imports a layer as a plain module with only `pkgs` and `layers` in
   # scope (modules/agent/lib.nix), so a layer has no flake input to take a

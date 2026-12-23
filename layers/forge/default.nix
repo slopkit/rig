@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 {
     description = "Forge and VCS CLIs: GitHub CLI, GitLab CLI, and Jujutsu.";
 

@@ -1,6 +1,6 @@
 {
   description = "rig layer: android — adb and fastboot";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

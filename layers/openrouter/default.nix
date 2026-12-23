@@ -1,5 +1,5 @@
 # Layer: OpenRouter model provider (OpenAI-compatible) + API key secret.
-{ lib, ... }:
+{ ... }:
 {
     description = "OpenRouter provider (OpenAI-compatible); OPENROUTER_API_KEY from secretspec.";
     secrets = {

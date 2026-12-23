@@ -1,5 +1,5 @@
 # GitLab trigger provider — webhook ingress (shared token header).
-{ lib, ... }:
+{ ... }:
 {
     description = "GitLab webhook trigger provider: x-gitlab-token auth, X-Gitlab-Event kinds, /webhooks/gitlab/:trigger route.";
 

@@ -1,6 +1,6 @@
 {
   description = "rig layer: shell — bashInteractive for shell PTY";
-  outputs = { self }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

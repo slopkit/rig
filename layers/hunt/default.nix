@@ -2,7 +2,7 @@
 # hunt skill. Hunt and the skill are fetched from their GitLab repos at pinned
 # revisions on main; bump both revs when either changes. The `decoy` and
 # `jetlag` CLIs are separate layers.
-{ lib, layers, pkgs, ... }:
+{ layers, pkgs, ... }:
 let
   huntRev = "ce5d25ceff4a04cd066dda8622b8ff79a512b51b"; # hunt 0.2.0
   skillsRev = "0e34c53e4b3f36bb3dd0184f72ab4cb5f11baeea";

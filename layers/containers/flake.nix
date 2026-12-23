@@ -1,6 +1,6 @@
 {
   description = "rig layer: containers — docker CLI and podman";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }

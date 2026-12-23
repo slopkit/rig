@@ -2,7 +2,7 @@
 # composing layers/agents set FLUE_AGENT_MODULE (and optional FLUE_DB_MODULE)
 # via services.flue.env. This module writes harness.json + skill links.
 { lib }:
-{ agent, skills, hooks, models }:
+{ agent, hooks, models, ... }:
 let
   # Materialize applies every harness module to every agent, so this one must
   # stay inert unless the agent actually composes the flue layer.

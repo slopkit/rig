@@ -1,4 +1,4 @@
-{ lib, pkgs, ... }:
+{ pkgs, ... }:
 {
     description = "Node.js, Bun, and JS/TS tooling: node, npm, npx, bun, pnpm, yarn, tsc, eslint, prettier.";
 

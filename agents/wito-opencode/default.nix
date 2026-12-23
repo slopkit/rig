@@ -1,5 +1,5 @@
 # Agent: personal OpenCode setup — DeepSeek + OpenRouter, browser, dev CLI toolchain.
-{ lib, layers, ... }:
+{ layers, ... }:
 {
   agent = {
     name = "wito-opencode";

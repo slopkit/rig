@@ -1,5 +1,5 @@
 # Slack conversation agent — eyes on mention, reply only via slack-send-message.
-{ lib, layers, ... }:
+{ layers, ... }:
 {
   agent = {
     name = "slack-agent";

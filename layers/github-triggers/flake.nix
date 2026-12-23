@@ -1,6 +1,6 @@
 {
   description = "rig layer: github-triggers — GitHub webhook trigger provider";
-  outputs = { self, ... }: {
+  outputs = { ... }: {
     layer = import ./default.nix;
   };
 }
