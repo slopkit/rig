@@ -6,6 +6,7 @@ parent: ponytail-and-diagram-design-layers
 spec: trending-2026-12-23
 source_mr_iid: 186
 split_from_mr_iid: 186
+mr_iid: 187
 ---
 # A ponytail layer makes a coding agent choose the smallest change and review a diff against a fixed checklist
 
