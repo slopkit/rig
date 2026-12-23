@@ -970,16 +970,16 @@ fn with_bearer(app: Router, secret: &str) -> Router {
 /// What `/.well-known/rig` advertises: `RIG_SSH_PUBLIC`, else the listen port
 /// on the public host (or on no host, for the client to fill in).
 pub(crate) fn advertised() -> Option<String> {
-    if let Ok(public) = std::env::var("RIG_SSH_PUBLIC") {
+    if let Ok(public) = rig_core::core::env::var("RIG_SSH_PUBLIC") {
         if !public.is_empty() {
             return Some(public);
         }
     }
-    let listen = std::env::var("RIG_SSH_LISTEN")
+    let listen = rig_core::core::env::var("RIG_SSH_LISTEN")
         .ok()
         .filter(|v| !v.is_empty())?;
     let port = listen.rsplit(':').next()?.to_string();
-    let host = std::env::var("RIG_PUBLIC_URL")
+    let host = rig_core::core::env::var("RIG_PUBLIC_URL")
         .ok()
         .and_then(|url| url::Url::parse(&url).ok())
         .and_then(|url| url.host_str().map(str::to_string))

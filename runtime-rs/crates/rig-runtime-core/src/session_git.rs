@@ -3,11 +3,22 @@
 //!
 //! The runtime only reads; it never commits. Every command runs `git -C <workdir>`
 //! with an explicit argument list (no shell) so a session path cannot inject flags.
+//!
+//! The repository is the session's, and so is its config: `core.fsmonitor`,
+//! filter drivers, `diff.external` and textconv all name programs git runs.
+//! So git never runs as the runtime ([`git_output`]): it runs in a bwrap with
+//! no network, a cleared environment, every capability dropped and only the
+//! store, the host's system dirs and the workdir (read-only) in view. A root
+//! runtime first drops to the session's user (the caller passes its
+//! [`Identity`], from [`crate::session_ns::session_identity`]), so git reads
+//! only what that session could read itself; without one it runs no git.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use rig_core::core::error::RigError;
+
+use crate::session_ns::Identity;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -25,13 +36,8 @@ pub struct GitStatus {
     pub entries: Vec<GitStatusEntry>,
 }
 
-fn run_git(workdir: &Path, args: &[&str]) -> Result<String, RigError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(workdir)
-        .args(args)
-        .output()
-        .map_err(|e| RigError::new(format!("git {args:?} failed to start: {e}")))?;
+fn run_git(workdir: &Path, user: Option<Identity>, args: &[&str]) -> Result<String, RigError> {
+    let output = git_output(workdir, user, args)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(RigError::new(format!(
@@ -40,6 +46,105 @@ fn run_git(workdir: &Path, args: &[&str]) -> Result<String, RigError> {
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Run `git -C <workdir> <args>` sandboxed (see the module docs) and collect
+/// its output. Configured programs are switched off on the command line too.
+pub fn git_output(
+    workdir: &Path,
+    user: Option<Identity>,
+    args: &[&str],
+) -> Result<Output, RigError> {
+    let argv = git_argv(workdir, user, args)?;
+    Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| RigError::new(format!("git {args:?} failed to start: {e}")))
+}
+
+fn git_argv(
+    workdir: &Path,
+    user: Option<Identity>,
+    args: &[&str],
+) -> Result<Vec<String>, RigError> {
+    let meta = std::fs::symlink_metadata(workdir)
+        .map_err(|e| RigError::new(format!("cannot read {}: {e}", workdir.display())))?;
+    if !meta.is_dir() {
+        return Err(RigError::new(format!(
+            "{} is not a directory",
+            workdir.display()
+        )));
+    }
+    if user.is_none() && crate::session_ns::runtime_is_root() {
+        return Err(RigError::new(
+            "a root runtime runs git only as the session's user",
+        ));
+    }
+    let workdir = workdir.to_string_lossy().into_owned();
+    let git = git_binary()?;
+    let mut argv = vec![
+        crate::bwrap::resolve_bwrap()?,
+        "--unshare-all".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--clearenv".into(),
+    ];
+    for dir in ["/nix/store", "/usr", "/bin", "/lib", "/lib64"] {
+        argv.extend(["--ro-bind-try".into(), dir.into(), dir.into()]);
+    }
+    argv.extend([
+        "--proc".into(),
+        "/proc".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+        "--ro-bind".into(),
+        workdir.clone(),
+        workdir.clone(),
+        "--setenv".into(),
+        "HOME".into(),
+        "/tmp".into(),
+        "--setenv".into(),
+        "LC_ALL".into(),
+        "C".into(),
+        "--setenv".into(),
+        "GIT_CONFIG_NOSYSTEM".into(),
+        "1".into(),
+        "--setenv".into(),
+        "GIT_OPTIONAL_LOCKS".into(),
+        "0".into(),
+        "--setenv".into(),
+        "GIT_TERMINAL_PROMPT".into(),
+        "0".into(),
+        "--chdir".into(),
+        workdir.clone(),
+        git,
+        "-C".into(),
+        workdir,
+        "-c".into(),
+        "core.fsmonitor=false".into(),
+        "-c".into(),
+        "core.hooksPath=/dev/null".into(),
+    ]);
+    argv.extend(args.iter().map(|arg| (*arg).to_string()));
+    crate::session_ns::wrap(argv, user, None)
+}
+
+/// The host's git, resolved to its real path so the sandbox finds it in the
+/// store or the system dirs it binds.
+fn git_binary() -> Result<String, RigError> {
+    let path = rig_core::core::env::var("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("git"))
+        .find(|candidate| candidate.is_file())
+        .and_then(|found| std::fs::canonicalize(found).ok())
+        .map(|real| real.to_string_lossy().into_owned())
+        .ok_or_else(|| RigError::new("git is not on PATH"))
 }
 
 /// Parse `git status --porcelain=v1` output (newline separated, one entry per
@@ -64,21 +169,22 @@ pub fn parse_porcelain(output: &str) -> Vec<GitStatusEntry> {
 }
 
 /// Read the branch name, or `None` for a detached/unborn HEAD.
-pub fn git_branch(workdir: &Path) -> Option<String> {
-    run_git(workdir, &["rev-parse", "--abbrev-ref", "HEAD"])
+pub fn git_branch(workdir: &Path, user: Option<Identity>) -> Option<String> {
+    run_git(workdir, user, &["rev-parse", "--abbrev-ref", "HEAD"])
         .ok()
         .map(|text| text.trim().to_string())
         .filter(|name| !name.is_empty() && name != "HEAD")
 }
 
-pub fn git_status(workdir: &Path) -> Result<GitStatus, RigError> {
+pub fn git_status(workdir: &Path, user: Option<Identity>) -> Result<GitStatus, RigError> {
     let porcelain = run_git(
         workdir,
+        user,
         &["status", "--porcelain=v1", "--untracked-files=all"],
     )?;
     let entries = parse_porcelain(&porcelain);
     Ok(GitStatus {
-        branch: git_branch(workdir),
+        branch: git_branch(workdir, user),
         clean: entries.is_empty(),
         entries,
     })
@@ -92,13 +198,12 @@ pub const MAX_SESSION_PATHS: usize = 20_000;
 /// non-ignored files, honoring `.gitignore`. Falls back to a directory walk
 /// (skipping `.git`) when the workdir is not inside a git repository. Sorted,
 /// de-duplicated, and bounded by [`MAX_SESSION_PATHS`].
-pub fn workdir_files(workdir: &Path, limit: usize) -> Vec<String> {
-    if let Ok(output) = Command::new("git")
-        .arg("-C")
-        .arg(workdir)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
-        .output()
-    {
+pub fn workdir_files(workdir: &Path, user: Option<Identity>, limit: usize) -> Vec<String> {
+    if let Ok(output) = git_output(
+        workdir,
+        user,
+        &["ls-files", "--cached", "--others", "--exclude-standard"],
+    ) {
         if output.status.success() {
             let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
                 .lines()
@@ -112,49 +217,26 @@ pub fn workdir_files(workdir: &Path, limit: usize) -> Vec<String> {
             return files;
         }
     }
-    let mut files = Vec::new();
-    walk_files(workdir, workdir, limit, &mut files);
+    let Ok(root) = crate::beneath::Root::open(workdir) else {
+        return Vec::new();
+    };
+    let mut files = root.files(limit, &|rel: &str| rel.rsplit('/').next() == Some(".git"));
     files.sort();
     files.dedup();
     files
 }
 
-fn walk_files(root: &Path, dir: &Path, limit: usize, out: &mut Vec<String>) {
-    if out.len() >= limit {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if out.len() >= limit {
-            return;
-        }
-        if entry.file_name() == ".git" {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            walk_files(root, &path, limit, out);
-        } else if meta.is_file() {
-            if let Ok(rel) = path.strip_prefix(root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-}
-
-/// Untracked, non-ignored files, optionally restricted to `path`.
-pub fn git_untracked(workdir: &Path, path: Option<&str>) -> Result<Vec<String>, RigError> {
+pub fn git_untracked(
+    workdir: &Path,
+    user: Option<Identity>,
+    path: Option<&str>,
+) -> Result<Vec<String>, RigError> {
     let mut args = vec!["ls-files", "--others", "--exclude-standard"];
     if let Some(path) = path {
         args.push("--");
         args.push(path);
     }
-    let output = run_git(workdir, &args)?;
+    let output = run_git(workdir, user, &args)?;
     Ok(output
         .lines()
         .map(str::trim)
@@ -166,22 +248,33 @@ pub fn git_untracked(workdir: &Path, path: Option<&str>) -> Result<Vec<String>, 
 /// Working tree vs `HEAD`, with untracked files listed separately. A repository
 /// with no commits yet falls back to the index diff so the endpoint still
 /// answers.
-pub fn git_diff(workdir: &Path, path: Option<&str>) -> Result<Value, RigError> {
-    let mut head_args = vec!["diff", "--no-color", "HEAD", "--"];
+pub fn git_diff(
+    workdir: &Path,
+    user: Option<Identity>,
+    path: Option<&str>,
+) -> Result<Value, RigError> {
+    let mut head_args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "HEAD",
+        "--",
+    ];
     if let Some(path) = path {
         head_args.push(path);
     }
-    let diff = match run_git(workdir, &head_args) {
+    let diff = match run_git(workdir, user, &head_args) {
         Ok(diff) => diff,
         Err(_) => {
-            let mut index_args = vec!["diff", "--no-color", "--"];
+            let mut index_args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--"];
             if let Some(path) = path {
                 index_args.push(path);
             }
-            run_git(workdir, &index_args).unwrap_or_default()
+            run_git(workdir, user, &index_args).unwrap_or_default()
         }
     };
-    let untracked = git_untracked(workdir, path)?;
+    let untracked = git_untracked(workdir, user, path)?;
     Ok(json!({
         "base": "HEAD",
         "path": path,
@@ -236,12 +329,12 @@ mod tests {
         std::fs::write(path.join("tracked.txt"), "two\n").unwrap();
         std::fs::write(path.join("untracked.txt"), "new\n").unwrap();
 
-        let status = git_status(path).unwrap();
+        let status = git_status(path, None).unwrap();
         assert!(!status.clean);
         assert!(status.entries.iter().any(|e| e.path == "tracked.txt"));
         assert!(status.entries.iter().any(|e| e.path == "untracked.txt"));
 
-        let diff = git_diff(path, None).unwrap();
+        let diff = git_diff(path, None, None).unwrap();
         let text = diff["diff"].as_str().unwrap();
         assert!(text.contains("-one") && text.contains("+two"));
         let untracked = diff["untracked"].as_array().unwrap();
@@ -272,11 +365,48 @@ mod tests {
         std::fs::write(path.join("sub/untracked.txt"), "new\n").unwrap();
         std::fs::write(path.join("ignored.txt"), "nope\n").unwrap();
 
-        let files = workdir_files(path, MAX_SESSION_PATHS);
+        let files = workdir_files(path, None, MAX_SESSION_PATHS);
         assert!(files.iter().any(|f| f == "tracked.txt"));
         assert!(files.iter().any(|f| f == "sub/untracked.txt"));
         assert!(!files.iter().any(|f| f == "ignored.txt"));
         assert!(!files.iter().any(|f| f.starts_with(".git/")));
+    }
+
+    #[test]
+    fn configured_programs_never_run_outside_the_sandbox() {
+        if !git_available() || crate::bwrap::resolve_bwrap().is_err() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("ran");
+        let path = dir.path();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .arg("-C")
+                .arg(path)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        std::fs::write(path.join("a.txt"), "one\n").unwrap();
+        std::fs::write(path.join(".gitattributes"), "*.txt filter=evil diff=evil\n").unwrap();
+        let hook = format!("touch {}", marker.display());
+        for key in [
+            "core.fsmonitor",
+            "filter.evil.clean",
+            "diff.evil.textconv",
+            "diff.external",
+        ] {
+            git(&["config", key, &hook]);
+        }
+        let _ = git_status(path, None);
+        let _ = git_diff(path, None, None);
+        let _ = workdir_files(path, None, MAX_SESSION_PATHS);
+        assert!(!marker.exists(), "a repository program ran on the host");
     }
 
     #[test]
@@ -286,7 +416,7 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("nested")).unwrap();
         std::fs::write(dir.path().join("nested/b.txt"), "b\n").unwrap();
 
-        let files = workdir_files(dir.path(), MAX_SESSION_PATHS);
+        let files = workdir_files(dir.path(), None, MAX_SESSION_PATHS);
         assert_eq!(files, vec!["a.txt".to_string(), "nested/b.txt".to_string()]);
     }
 }

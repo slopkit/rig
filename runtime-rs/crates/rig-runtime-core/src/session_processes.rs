@@ -66,8 +66,8 @@ pub fn start_session_processes(
             session.id
         )));
     };
-    let manifest = std::path::Path::new(&fs.home_dir).join("mcp.json");
-    let Ok(text) = std::fs::read_to_string(&manifest) else {
+    let Ok(text) = crate::beneath::read_home_text(std::path::Path::new(&fs.home_dir), "mcp.json")
+    else {
         return Ok(());
     };
     let file: McpFile =
@@ -87,6 +87,7 @@ pub fn start_session_processes(
             env: merged.into_iter().collect(),
             raw: false,
         })?;
+        let session_ns = guard.session_ns(&session.id);
         let mut command = vec![server.command.clone()];
         command.extend(server.args.clone().unwrap_or_default());
         let argv = bwrap_enter_args(&BwrapOpts {
@@ -94,7 +95,7 @@ pub fn start_session_processes(
             env: guard.env,
             extra_args: guard.extra_args,
             nix_store: fs.nix_store_mount(),
-            session_id: Some(session.id.clone()),
+            session_id: session_ns,
             new_session: true,
             ..BwrapOpts::for_session(fs, command)
         })?;

@@ -284,9 +284,6 @@ impl NixBackend {
     }
 
     async fn start_runtime(&self, session: &SessionRecord) -> Result<(), RigError> {
-        if let Some(fs) = session.fs.as_ref() {
-            prepare_dev_env(&self.data_dir, &session.id, fs).await;
-        }
         let secrets = match session.fs.as_ref() {
             Some(fs) => session_secrets_for_root(Path::new(&fs.home_dir)),
             None => Vec::new(),
@@ -310,6 +307,11 @@ impl NixBackend {
             tokio::task::spawn_blocking(move || crate::session_ns::own_session_files(&fs))
                 .await
                 .map_err(|e| RigError::new(format!("cannot hand the session its files: {e}")))??;
+        }
+        // The evaluation runs as the session's user on a root runtime, so it
+        // comes after the session holds its files.
+        if let Some(fs) = session.fs.as_ref() {
+            prepare_dev_env(&self.data_dir, &session.id, fs).await;
         }
         let process_env = layered.clone();
         let mut service_env = layered;

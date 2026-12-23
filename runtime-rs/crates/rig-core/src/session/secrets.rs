@@ -124,7 +124,10 @@ fn resolve_manifest(
     for name in names {
         let value = match secretspec_util::resolve_named_text(&dotenv_spec, name)? {
             Some(value) => Some(value),
-            None => secretspec_util::resolve_named_text(&env_spec, name)?,
+            None => secretspec_util::resolve_named_text(&env_spec, name)?
+                // The runtime clears secrets from its process environment at
+                // startup and keeps the startup copy: read it there.
+                .or_else(|| crate::core::env::var(name).ok()),
         };
         if let Some(value) = value.filter(|value| !value.is_empty()) {
             values.insert(name.clone(), value);

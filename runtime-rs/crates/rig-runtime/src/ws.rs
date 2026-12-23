@@ -376,7 +376,7 @@ pub(crate) fn spawn_piped(
 /// The shell `rig shell` runs in a session: `RIG_ATTACH_SHELL`, else
 /// `/bin/bash` inside the session root.
 pub(crate) fn session_shell() -> String {
-    std::env::var("RIG_ATTACH_SHELL")
+    rig_core::core::env::var("RIG_ATTACH_SHELL")
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "/bin/bash".to_string())

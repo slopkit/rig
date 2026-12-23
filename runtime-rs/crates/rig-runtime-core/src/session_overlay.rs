@@ -13,7 +13,6 @@ use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use rig_core::core::error::RigError;
@@ -367,13 +366,10 @@ impl Drop for Cleanup {
     }
 }
 
-/// Copied store paths are read-only; make them writable so they can go.
+/// Copied store paths are read-only; they are made writable on the way out,
+/// by descriptor and never through a link.
 fn remove_tree(dir: &Path) {
-    if fs::symlink_metadata(dir).is_err() {
-        return;
-    }
-    let _ = Command::new("chmod").args(["-R", "u+w"]).arg(dir).status();
-    let _ = fs::remove_dir_all(dir);
+    let _ = crate::beneath::remove_tree(dir);
 }
 
 /// Reflink copies of what a session may change, taken while turns are held.
@@ -381,28 +377,49 @@ fn snapshot(fs_info: &SessionFs, dir: &Path) -> Result<(), RigError> {
     fs::create_dir_all(dir)
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
     copy(Path::new(&fs_info.home_dir), &dir.join("home"))?;
-    snapshot_workdir(Path::new(&fs_info.workdir_host_path), &dir.join("workdir"))?;
+    // Everything below reads the session's own files while its processes may
+    // run, so every copy goes by descriptor from the session's directories.
+    let user = crate::session_ns::session_identity(fs_info)?;
+    snapshot_workdir(
+        Path::new(&fs_info.workdir_host_path),
+        user,
+        &dir.join("workdir"),
+    )?;
     if let Some(upper) = fs_info.nix_upper.as_deref().map(Path::new) {
         let into = dir.join("upper");
         fs::create_dir_all(&into)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", into.display())))?;
         // Whiteouts are character devices, and `cp -a` cannot make those
         // unprivileged: copy only the store paths the session added.
+        // `upper` sits in the session's own `nix/` dir, which the session can
+        // rearrange: open it beneath the session dir, through no link.
+        let upper_root = open_in_session(fs_info, upper)?;
+        let into_root = crate::beneath::Root::open(&into)
+            .map_err(|e| RigError::new(format!("cannot open {}: {e}", into.display())))?;
         for entry in fs::read_dir(upper).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if name.starts_with('.') || !(kind.is_dir() || kind.is_file() || kind.is_symlink()) {
+            if name.starts_with('.') {
                 continue;
             }
-            copy(&entry.path(), &into.join(name))?;
+            // Whiteouts (character devices) and other special files are
+            // skipped by the copy itself.
+            crate::beneath::copy_tree(&upper_root, Path::new(name), &into_root, Path::new(name))
+                .map_err(|e| RigError::new(format!("cannot snapshot {name}: {e}")))?;
         }
         if let Some(state) = &fs_info.nix_state {
             let db = Path::new(state).join("db");
             if db.is_dir() {
-                copy(&db, &dir.join("db"))?;
+                let state_root = open_in_session(fs_info, Path::new(state))?;
+                let into_root = crate::beneath::Root::open(dir)
+                    .map_err(|e| RigError::new(format!("cannot open {}: {e}", dir.display())))?;
+                crate::beneath::copy_tree(
+                    &state_root,
+                    Path::new("db"),
+                    &into_root,
+                    Path::new("db"),
+                )
+                .map_err(|e| RigError::new(format!("cannot snapshot {}: {e}", db.display())))?;
             }
         }
     }
@@ -413,53 +430,59 @@ fn snapshot(fs_info: &SessionFs, dir: &Path) -> Result<(), RigError> {
 /// git does not ignore (tracked, and untracked but not ignored), so build
 /// output and dependency trees stay behind: the importer rebuilds them. Any
 /// other directory travels whole.
-fn snapshot_workdir(workdir: &Path, into: &Path) -> Result<(), RigError> {
+fn snapshot_workdir(
+    workdir: &Path,
+    user: Option<crate::session_ns::Identity>,
+    into: &Path,
+) -> Result<(), RigError> {
     if !workdir.is_dir() {
         return fs::create_dir_all(into)
             .map_err(|e| RigError::new(format!("cannot create the workdir copy: {e}")));
     }
-    let Some(files) = git_visible_files(workdir) else {
+    let Some(files) = git_visible_files(workdir, user) else {
         return copy(workdir, into);
     };
     fs::create_dir_all(into)
         .map_err(|e| RigError::new(format!("cannot create the workdir copy: {e}")))?;
-    copy(&workdir.join(".git"), &into.join(".git"))?;
-    for rel in files {
-        let from = workdir.join(&rel);
-        let to = into.join(&rel);
-        let Ok(meta) = fs::symlink_metadata(&from) else {
+    let open = |path: &Path| {
+        crate::beneath::Root::open(path)
+            .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))
+    };
+    let (from_root, into_root) = (open(workdir)?, open(into)?);
+    let snap = |rel: &Path| {
+        // `copy_file_range` underneath: a reflink where the filesystem has
+        // them. Modes come along; links stay links; nothing is followed.
+        match crate::beneath::copy_tree(&from_root, rel, &into_root, rel) {
+            Ok(()) => Ok(()),
             // Listed but gone: deleted in the worktree, which git records.
-            continue;
-        };
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
+            Err(e) => Err(RigError::new(format!(
+                "cannot snapshot {}: {e}",
+                workdir.join(rel).display()
+            ))),
         }
-        let copied = if meta.file_type().is_symlink() {
-            fs::read_link(&from).and_then(|target| std::os::unix::fs::symlink(target, &to))
-        } else if meta.is_dir() {
-            // A submodule's checkout.
-            copy(&from, &to).map_err(|e| io::Error::other(e.message))
-        } else {
-            // `copy_file_range` underneath: a reflink where the filesystem
-            // has them. Permissions come along.
-            fs::copy(&from, &to).map(|_| ())
-        };
-        copied.map_err(|e| RigError::new(format!("cannot snapshot {}: {e}", from.display())))?;
+    };
+    snap(Path::new(".git"))?;
+    for rel in files {
+        snap(&rel)?;
     }
     Ok(())
 }
 
 /// The files `git ls-files --cached --others --exclude-standard` lists, or
 /// `None` when `dir` is not the top of a git checkout.
-fn git_visible_files(dir: &Path) -> Option<Vec<PathBuf>> {
+fn git_visible_files(
+    dir: &Path,
+    user: Option<crate::session_ns::Identity>,
+) -> Option<Vec<PathBuf>> {
     if !dir.join(".git").exists() {
         return None;
     }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
+    // Sandboxed as the session's user: the repository config is the session's.
+    let output = crate::session_git::git_output(
+        dir,
+        user,
+        &[
             "-c",
             "core.quotePath=false",
             "ls-files",
@@ -467,10 +490,10 @@ fn git_visible_files(dir: &Path) -> Option<Vec<PathBuf>> {
             "--cached",
             "--others",
             "--exclude-standard",
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
+        ],
+    )
+    .ok()
+    .filter(|o| o.status.success())?;
     let mut files: Vec<PathBuf> = output
         .stdout
         .split(|b| *b == 0)
@@ -487,21 +510,37 @@ fn git_visible_files(dir: &Path) -> Option<Vec<PathBuf>> {
     Some(files)
 }
 
+/// A directory of the session's, opened beneath its session dir (the home's
+/// parent, which is the runtime's) with no link on the way.
+fn open_in_session(fs_info: &SessionFs, path: &Path) -> Result<crate::beneath::Root, RigError> {
+    let fail = |e: io::Error| RigError::new(format!("cannot open {}: {e}", path.display()));
+    let session_dir = Path::new(&fs_info.home_dir)
+        .parent()
+        .ok_or_else(|| fail(io::ErrorKind::InvalidInput.into()))?;
+    let rel = path
+        .strip_prefix(session_dir)
+        .map_err(|_| fail(io::ErrorKind::InvalidInput.into()))?;
+    let session = crate::beneath::Root::open(session_dir).map_err(fail)?;
+    let fd = session
+        .open_at(rel, libc::O_PATH | libc::O_DIRECTORY, false)
+        .map_err(fail)?;
+    crate::beneath::Root::from_fd(fd).map_err(fail)
+}
+
+/// Copy the directory or file `from` to `to` (inside a directory of the
+/// runtime's) by descriptor: `from`'s parent is the session dir or the data
+/// dir, which the session cannot change, and nothing below it is followed.
 fn copy(from: &Path, to: &Path) -> Result<(), RigError> {
-    let output = Command::new("cp")
-        .args(["-a", "--reflink=auto", "--"])
-        .arg(from)
-        .arg(to)
-        .output()
-        .map_err(|e| RigError::new(format!("cannot run cp: {e}")))?;
-    if !output.status.success() {
-        return Err(RigError::new(format!(
-            "cannot snapshot {}: {}",
-            from.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(())
+    let fail = |e: io::Error| RigError::new(format!("cannot snapshot {}: {e}", from.display()));
+    let (Some(from_dir), Some(from_name), Some(to_dir), Some(to_name)) =
+        (from.parent(), from.file_name(), to.parent(), to.file_name())
+    else {
+        return Err(fail(io::ErrorKind::InvalidInput.into()));
+    };
+    fs::create_dir_all(to_dir).map_err(fail)?;
+    let src = crate::beneath::Root::open(from_dir).map_err(fail)?;
+    let dst = crate::beneath::Root::open(to_dir).map_err(fail)?;
+    crate::beneath::copy_tree(&src, Path::new(from_name), &dst, Path::new(to_name)).map_err(fail)
 }
 
 /// Build every part from the snapshot and write the parts stream.
@@ -664,7 +703,7 @@ impl BaseHome {
         if let Some(text) = materialize
             .as_ref()
             .and_then(|m| fs::read_to_string(m.join("copies.json")).ok())
-            .or_else(|| fs::read_to_string(home.join("copies.json")).ok())
+            .or_else(|| crate::beneath::read_home_text(home, "copies.json").ok())
         {
             if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&text) {
                 for (dest, src) in map {
@@ -924,6 +963,7 @@ fn upper_store_paths(upper: &Path, db: &Path) -> Result<Vec<OverlayStorePath>, R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn a_fork_continues_its_image_series() {
@@ -1005,7 +1045,7 @@ mod tests {
         std::os::unix::fs::symlink("src/main.rs", work.join("link")).unwrap();
 
         let into = dir.join("snap");
-        snapshot_workdir(&work, &into).unwrap();
+        snapshot_workdir(&work, None, &into).unwrap();
         assert!(into.join(".git/HEAD").is_file());
         assert!(into.join("src/main.rs").is_file());
         assert!(into.join("src/new.rs").is_file(), "untracked files travel");
@@ -1019,7 +1059,7 @@ mod tests {
         let plain = dir.join("plain");
         fs::create_dir_all(plain.join("target")).unwrap();
         fs::write(plain.join("target/x"), "x").unwrap();
-        snapshot_workdir(&plain, &dir.join("snap2")).unwrap();
+        snapshot_workdir(&plain, None, &dir.join("snap2")).unwrap();
         assert!(dir.join("snap2/target/x").is_file());
         remove_tree(&dir);
     }

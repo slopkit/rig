@@ -180,7 +180,7 @@ fn plain_http(registry: &str) -> bool {
     if host == "localhost" || host.starts_with("127.") || host == "[::1]" {
         return true;
     }
-    std::env::var("RIG_INSECURE_REGISTRIES")
+    crate::core::env::var("RIG_INSECURE_REGISTRIES")
         .unwrap_or_default()
         .split(',')
         .any(|entry| entry.trim() == registry)
@@ -660,8 +660,8 @@ fn parse_challenge(params: &str) -> std::collections::BTreeMap<String, String> {
 /// engine's auth file.
 fn credentials_for(registry: &str) -> Option<(String, String)> {
     if let (Ok(user), Ok(pass)) = (
-        std::env::var("RIG_REGISTRY_USERNAME"),
-        std::env::var("RIG_REGISTRY_PASSWORD"),
+        crate::core::env::var("RIG_REGISTRY_USERNAME"),
+        crate::core::env::var("RIG_REGISTRY_PASSWORD"),
     ) {
         if !user.is_empty() {
             return Some((user, pass));
@@ -674,15 +674,15 @@ fn credentials_for(registry: &str) -> Option<(String, String)> {
 
 fn auth_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
-    if let Some(dir) = std::env::var_os("DOCKER_CONFIG") {
+    if let Some(dir) = crate::core::env::var_os("DOCKER_CONFIG") {
         files.push(PathBuf::from(dir).join("config.json"));
-    } else if let Some(home) = std::env::var_os("HOME") {
+    } else if let Some(home) = crate::core::env::var_os("HOME") {
         files.push(PathBuf::from(home).join(".docker/config.json"));
     }
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+    if let Some(runtime) = crate::core::env::var_os("XDG_RUNTIME_DIR") {
         files.push(PathBuf::from(runtime).join("containers/auth.json"));
     }
-    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
+    if let Some(config) = crate::core::env::var_os("XDG_CONFIG_HOME") {
         files.push(PathBuf::from(config).join("containers/auth.json"));
     }
     files

@@ -137,8 +137,7 @@ pub async fn write_agent_stdin(session_id: &str, data: &[u8]) -> bool {
 }
 
 pub fn read_services_json(home_dir: &str) -> Result<Option<ServicesFile>, RigError> {
-    let path = Path::new(home_dir).join("services.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::beneath::read_home_text(Path::new(home_dir), "services.json") else {
         return Ok(None);
     };
     let parsed: ServicesFile =
@@ -147,11 +146,9 @@ pub fn read_services_json(home_dir: &str) -> Result<Option<ServicesFile>, RigErr
 }
 
 pub fn write_services_json(home_dir: &str, file: &ServicesFile) -> Result<(), RigError> {
-    let path = Path::new(home_dir).join("services.json");
     let json = serde_json::to_string_pretty(file)
         .map_err(|e| RigError::new(format!("services.json: {e}")))?;
-    rig_core::core::atomic::write(&path, format!("{json}\n"))
-        .map_err(|e| RigError::new(format!("services.json: {e}")))
+    write_home_file(home_dir, "services.json", format!("{json}\n").as_bytes())
 }
 
 /// File the runtime keeps in the session home with the ACP conversation its
@@ -173,16 +170,22 @@ pub struct AcpSessionFile {
 }
 
 pub fn read_acp_session(home_dir: &str) -> Option<AcpSessionFile> {
-    let text = std::fs::read_to_string(Path::new(home_dir).join(ACP_SESSION_FILE)).ok()?;
+    let text = crate::beneath::read_home_text(Path::new(home_dir), ACP_SESSION_FILE).ok()?;
     serde_json::from_str(&text).ok()
 }
 
 pub fn write_acp_session(home_dir: &str, file: &AcpSessionFile) -> Result<(), RigError> {
-    let path = Path::new(home_dir).join(ACP_SESSION_FILE);
     let json = serde_json::to_string_pretty(file)
         .map_err(|e| RigError::new(format!("{ACP_SESSION_FILE}: {e}")))?;
-    rig_core::core::atomic::write(&path, format!("{json}\n"))
-        .map_err(|e| RigError::new(format!("{ACP_SESSION_FILE}: {e}")))
+    write_home_file(home_dir, ACP_SESSION_FILE, format!("{json}\n").as_bytes())
+}
+
+/// Replace `name` in the session home by descriptor: never through a link the
+/// session planted there.
+fn write_home_file(home_dir: &str, name: &str, bytes: &[u8]) -> Result<(), RigError> {
+    crate::beneath::Root::open(Path::new(home_dir))
+        .and_then(|home| home.write_file(Path::new(name), bytes, 0o644))
+        .map_err(|e| RigError::new(format!("{name}: {e}")))
 }
 
 pub fn primary_work_service(services: &ServicesFile) -> Option<&SessionService> {
@@ -519,10 +522,11 @@ async fn start_each(
             env: env.into_iter().collect(),
             raw: false,
         })?;
+        let session_ns = guard.session_ns(&session.id);
         let argv = bwrap_enter_args(&BwrapOpts {
             clear_env: Some(true),
             env: guard.env,
-            session_id: Some(session.id.clone()),
+            session_id: session_ns,
             unshare_pid: true,
             unshare_ipc: false,
             new_session: true,

@@ -140,7 +140,7 @@ pub fn helper() -> Option<String> {
     if let Some(helper) = HELPER.get() {
         return Some(helper.clone());
     }
-    std::env::var("RIG_SANDBOX_HELPER")
+    rig_core::core::env::var("RIG_SANDBOX_HELPER")
         .ok()
         .filter(|value| !value.is_empty())
 }
@@ -157,33 +157,133 @@ pub struct UidRange {
     pub count: u32,
 }
 
-/// `RIG_SESSION_UID_BASE` / `RIG_SESSION_UID_COUNT`. Read once.
-pub fn uid_range() -> UidRange {
-    static RANGE: OnceLock<UidRange> = OnceLock::new();
-    *RANGE.get_or_init(|| {
-        read_uid_range(
-            std::env::var("RIG_SESSION_UID_BASE").ok().as_deref(),
-            std::env::var("RIG_SESSION_UID_COUNT").ok().as_deref(),
-        )
-    })
+impl UidRange {
+    pub fn contains(&self, uid: u32) -> bool {
+        uid >= self.base && uid - self.base < self.count
+    }
 }
 
-fn read_uid_range(base: Option<&str>, count: Option<&str>) -> UidRange {
-    fn read(key: &str, value: Option<&str>, default: u32) -> u32 {
+/// `RIG_SESSION_UID_BASE` / `RIG_SESSION_UID_COUNT`, checked once
+/// ([`check_uid_range`]). A root runtime refuses to start on an error.
+pub fn uid_range() -> Result<UidRange, RigError> {
+    static RANGE: OnceLock<Result<UidRange, String>> = OnceLock::new();
+    RANGE
+        .get_or_init(|| {
+            let range = read_uid_range(
+                rig_core::core::env::var("RIG_SESSION_UID_BASE")
+                    .ok()
+                    .as_deref(),
+                rig_core::core::env::var("RIG_SESSION_UID_COUNT")
+                    .ok()
+                    .as_deref(),
+            )?;
+            let taken = |path: &str| {
+                std::fs::read_to_string(path)
+                    .map(|text| id_column(&text))
+                    .unwrap_or_default()
+            };
+            check_uid_range(
+                range,
+                &id_map("/proc/self/uid_map"),
+                &id_map("/proc/self/gid_map"),
+                &taken("/etc/passwd"),
+                &taken("/etc/group"),
+            )?;
+            Ok(range)
+        })
+        .clone()
+        .map_err(RigError::new)
+}
+
+/// Lowest uid a session may get: below it are the system's users.
+pub const MIN_SESSION_UID: u32 = 1000;
+/// The kernel's overflow uid and gid (`nobody`).
+const OVERFLOW_ID: u32 = 65534;
+
+fn read_uid_range(base: Option<&str>, count: Option<&str>) -> Result<UidRange, String> {
+    fn read(key: &str, value: Option<&str>, default: u32) -> Result<u32, String> {
         match value.map(|v| v.trim().parse::<u32>()) {
-            None => default,
-            Some(Ok(value)) if value > 0 => value,
-            Some(_) => {
-                runtime_log(format!("{key} must be a positive number; using {default}"));
-                default
-            }
+            None => Ok(default),
+            Some(Ok(value)) if value > 0 => Ok(value),
+            Some(_) => Err(format!("{key} must be a positive number")),
         }
     }
-    let base = read("RIG_SESSION_UID_BASE", base, DEFAULT_UID_BASE);
-    let count = read("RIG_SESSION_UID_COUNT", count, DEFAULT_UID_COUNT);
-    // Keep clear of the overflow ids (65534 and up near u32::MAX).
-    let count = count.min(u32::MAX - 1 - base);
-    UidRange { base, count }
+    let base = read("RIG_SESSION_UID_BASE", base, DEFAULT_UID_BASE)?;
+    let count = read("RIG_SESSION_UID_COUNT", count, DEFAULT_UID_COUNT)?;
+    match base.checked_add(count) {
+        Some(end) if end < u32::MAX => Ok(UidRange { base, count }),
+        _ => Err(format!(
+            "RIG_SESSION_UID_BASE {base} + RIG_SESSION_UID_COUNT {count} passes {}",
+            u32::MAX - 1
+        )),
+    }
+}
+
+/// `inside outside count` lines of `/proc/self/{uid,gid}_map`.
+fn id_map(path: &str) -> Vec<(u32, u32)> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace().map(|p| p.parse::<u32>().ok());
+            let inside = parts.next()??;
+            let _outside = parts.next()??;
+            Some((inside, parts.next()??))
+        })
+        .collect()
+}
+
+/// The third column of `/etc/passwd` or `/etc/group`.
+fn id_column(text: &str) -> Vec<u32> {
+    text.lines()
+        .filter_map(|line| line.split(':').nth(2)?.parse().ok())
+        .collect()
+}
+
+/// A range is usable when it starts above the system users, holds neither
+/// root nor `nobody`, is mapped in the runtime's user namespace (a chown to an
+/// unmapped id fails), and names no user or group the system already has
+/// (`nixbld*`, a login user): a session must never share a uid with anything
+/// else. No fixed floor such as 65536: a Kubernetes pod with `hostUsers:
+/// false`, or a rootless container, maps exactly 65536 ids, so the range has
+/// to fit below it there.
+fn check_uid_range(
+    range: UidRange,
+    uid_map: &[(u32, u32)],
+    gid_map: &[(u32, u32)],
+    users: &[u32],
+    groups: &[u32],
+) -> Result<(), String> {
+    let (base, end) = (
+        u64::from(range.base),
+        u64::from(range.base) + u64::from(range.count),
+    );
+    let label = format!("session uids {base}..{end} (RIG_SESSION_UID_BASE/RIG_SESSION_UID_COUNT)");
+    if range.base < MIN_SESSION_UID {
+        return Err(format!("{label} start below {MIN_SESSION_UID}"));
+    }
+    if (base..end).contains(&u64::from(OVERFLOW_ID)) {
+        return Err(format!("{label} hold {OVERFLOW_ID} (nobody)"));
+    }
+    let mapped = |map: &[(u32, u32)]| {
+        map.iter().any(|(inside, count)| {
+            let start = u64::from(*inside);
+            start <= base && end <= start + u64::from(*count)
+        })
+    };
+    if !mapped(uid_map) || !mapped(gid_map) {
+        return Err(format!(
+            "{label} are not all mapped in this user namespace (/proc/self/uid_map)"
+        ));
+    }
+    let inside = |id: &u32| (base..end).contains(&u64::from(*id));
+    if let Some(id) = users.iter().find(|id| inside(id)) {
+        return Err(format!("{label} hold uid {id}, a user in /etc/passwd"));
+    }
+    if let Some(id) = groups.iter().find(|id| inside(id)) {
+        return Err(format!("{label} hold gid {id}, a group in /etc/group"));
+    }
+    Ok(())
 }
 
 /// `<data>/sessions/<id>/home` → `<data>`.
@@ -209,7 +309,7 @@ pub fn identity_at(home_dir: &str, workdir_host_path: &str) -> Result<Option<Ide
     if !runtime_is_root() {
         return Ok(None);
     }
-    allocate_identity(home_dir, workdir_host_path, uid_range()).map(Some)
+    allocate_identity(home_dir, workdir_host_path, uid_range()?).map(Some)
 }
 
 /// The key a session's uid is stored under: the persistent workdir it shares
@@ -960,16 +1060,27 @@ pub fn has_session_namespace(session_id: &str) -> bool {
 
 /// Prefix `bwrap_argv` with the helper: drop to `identity`, join `ns`.
 /// Without a helper the argv is returned unchanged.
-pub fn wrap(bwrap_argv: Vec<String>, identity: Option<Identity>, ns: Option<NsRef>) -> Vec<String> {
+/// Refused when there is an identity to drop to and no helper to drop: a root
+/// runtime never starts bwrap as root.
+pub fn wrap(
+    bwrap_argv: Vec<String>,
+    identity: Option<Identity>,
+    ns: Option<NsRef>,
+) -> Result<Vec<String>, RigError> {
     let Some(helper) = helper() else {
-        return bwrap_argv;
+        if identity.is_some() || runtime_is_root() {
+            return Err(RigError::new(
+                "a root runtime starts session processes only through its sandbox helper, and it has none",
+            ));
+        }
+        return Ok(bwrap_argv);
     };
     if identity.is_none() && ns.is_none() {
-        return bwrap_argv;
+        return Ok(bwrap_argv);
     }
     let mut argv = helper_prefix(&helper, identity, ns);
     argv.extend(bwrap_argv);
-    argv
+    Ok(argv)
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,35 +1111,37 @@ pub fn helper_main() {
     std::process::exit(code);
 }
 
-/// Take `keys` out of this process's environment and wipe their original
-/// bytes. `remove_var` alone drops them for children but leaves the strings
-/// where the kernel shows them, in `/proc/<pid>/environ`. Call while the
-/// process is single-threaded (first thing in `main`).
-pub fn scrub_process_env(keys: &[&str]) {
+/// Copy the environment into memory ([`rig_core::core::env::capture`]), then
+/// take every variable `keep` refuses out of the process environment and wipe
+/// its original bytes. `remove_var` alone drops a variable for children but
+/// leaves the string where the kernel shows it, in `/proc/<pid>/environ`.
+/// Call while the process is single-threaded (first thing in `main`).
+pub fn scrub_process_env(keep: impl Fn(&str) -> bool) {
     unsafe extern "C" {
         static mut environ: *mut *mut libc::c_char;
     }
+    rig_core::core::env::capture();
     let mut wipe: Vec<(*mut libc::c_char, usize)> = Vec::new();
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
     // SAFETY: single-threaded (the caller's contract); `environ` is the C
     // library's NULL-terminated array of NUL-terminated strings.
     unsafe {
         let mut entry = environ;
         while !entry.is_null() && !(*entry).is_null() {
             let bytes = CStr::from_ptr(*entry).to_bytes();
-            let named = keys.iter().any(|key| {
-                bytes.len() > key.len()
-                    && bytes.starts_with(key.as_bytes())
-                    && bytes[key.len()] == b'='
-            });
-            if named {
+            let name = bytes.split(|b| *b == b'=').next().unwrap_or(bytes);
+            if !keep(&String::from_utf8_lossy(name)) {
                 wipe.push((*entry, bytes.len()));
+                names.push(OsStr::from_bytes(name).to_owned());
             }
             entry = entry.add(1);
         }
     }
-    for key in keys {
-        // SAFETY: single-threaded, per the caller's contract.
-        unsafe { std::env::remove_var(key) };
+    for name in &names {
+        if !name.is_empty() {
+            // SAFETY: single-threaded, per the caller's contract.
+            unsafe { std::env::remove_var(name) };
+        }
     }
     for (string, len) in wipe {
         // SAFETY: `string` still points at `len` bytes of the original block:
@@ -1146,8 +1259,9 @@ fn enter(args: &[String]) -> Result<Never, String> {
     }
     let mut exec = std::process::Command::new(&command[0]);
     // bwrap stays in the sandbox as a process the session can read; it gets
-    // nothing of the runtime's environment.
-    if std::env::var("RIG_BWRAP_KEEP_ENV").as_deref() != Ok("1") {
+    // nothing of the runtime's environment. Keeping it is a debugging aid for
+    // a runtime that is not root, never for one that is.
+    if identity.is_some() || rig_core::core::env::var("RIG_BWRAP_KEEP_ENV").as_deref() != Ok("1") {
         exec.env_clear();
     }
     let err = exec.args(&command[1..]).exec();
@@ -1282,22 +1396,50 @@ mod tests {
     }
 
     #[test]
-    fn the_uid_range_defaults_and_refuses_root() {
+    fn the_uid_range_defaults_and_refuses_what_it_cannot_use() {
         let default = UidRange {
             base: DEFAULT_UID_BASE,
             count: DEFAULT_UID_COUNT,
         };
-        assert_eq!(read_uid_range(None, None), default);
-        assert_eq!(read_uid_range(Some("0"), Some("x")), default);
-        assert_eq!(
-            read_uid_range(Some("20000"), Some("10")),
-            UidRange {
-                base: 20000,
-                count: 10
-            }
+        assert_eq!(read_uid_range(None, None), Ok(default));
+        assert!(read_uid_range(Some("0"), None).is_err());
+        assert!(read_uid_range(None, Some("x")).is_err());
+        assert!(
+            read_uid_range(Some("4294967000"), None).is_err(),
+            "overflow"
         );
-        let top = read_uid_range(Some("4294967000"), None);
-        assert!(u64::from(top.base) + u64::from(top.count) < u64::from(u32::MAX));
+        assert!(read_uid_range(Some("4294900000"), Some("67295")).is_err());
+        assert!(read_uid_range(Some("4294900000"), Some("67294")).is_ok());
+
+        let full = [(0, u32::MAX)];
+        let range = |base, count| UidRange { base, count };
+        assert_eq!(
+            check_uid_range(default, &full, &full, &[0, 1000], &[0, 30000]),
+            Ok(())
+        );
+        assert!(check_uid_range(range(500, 10), &full, &full, &[], &[]).is_err());
+        assert!(
+            check_uid_range(range(65000, 1000), &full, &full, &[], &[]).is_err(),
+            "nobody"
+        );
+        // The nixbld users sit at 30001..30032 in the nix image.
+        let err = check_uid_range(range(30000, 100), &full, &full, &[30001], &[]).unwrap_err();
+        assert!(err.contains("30001"), "{err}");
+        assert!(check_uid_range(range(20000, 100), &full, &full, &[], &[20050]).is_err());
+        // A rootless container or a pod with its own user namespace maps 65536.
+        let small = [(0, 1), (1, 65536)];
+        assert_eq!(
+            check_uid_range(range(20000, 1000), &small, &small, &[], &[]),
+            Ok(())
+        );
+        assert!(
+            check_uid_range(default, &small, &small, &[], &[]).is_err(),
+            "unmapped"
+        );
+        assert_eq!(
+            id_column("root:x:0:0::/root:/bin/sh\nnixbld1:x:30001:30000::/:/x\n"),
+            vec![0, 30001]
+        );
     }
 
     fn session(data: &Path, id: &str) -> (String, String) {

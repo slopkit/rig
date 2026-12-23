@@ -138,25 +138,21 @@ pub fn apply_home_copies(home_dir: &Path, root_store_path: &str) -> Result<(), R
         if !Path::new(&src).exists() {
             return Err(RigError::new(format!("copies.json: missing {src}")));
         }
-        let dest_path = home_dir.join(dest);
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| RigError::new(format!("copies.json: {e}")))?;
-        }
-        let _ = std::fs::remove_dir_all(&dest_path);
-        let _ = std::fs::remove_file(&dest_path);
-        let output = Command::new("cp")
-            .args(["--reflink=auto", "-a", "--", &src])
-            .arg(&dest_path)
-            .output()
-            .map_err(|e| RigError::new(format!("cp copies {dest}: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        // By descriptor and without the store's hard links (an optimised
+        // store shares inodes), so each copy is a file the session can own.
+        let home = crate::beneath::Root::open(home_dir)
+            .map_err(|e| RigError::new(format!("copies.json: {e}")))?;
+        let _ = home.remove(Path::new(dest));
+        let src = Path::new(&src);
+        let (Some(src_dir), Some(src_name)) = (src.parent(), src.file_name()) else {
             return Err(RigError::new(format!(
-                "cp copies {dest}: {}",
-                stderr.trim()
+                "copies.json: invalid source for {dest}"
             )));
-        }
+        };
+        let src_root = crate::beneath::Root::open(src_dir)
+            .map_err(|e| RigError::new(format!("cp copies {dest}: {e}")))?;
+        crate::beneath::copy_tree(&src_root, Path::new(src_name), &home, Path::new(dest))
+            .map_err(|e| RigError::new(format!("cp copies {dest}: {e}")))?;
     }
     Ok(())
 }
@@ -166,19 +162,16 @@ pub fn apply_home_copies(home_dir: &Path, root_store_path: &str) -> Result<(), R
 /// out is refused.
 fn apply_home_seed(home: &Path, seed: &crate::session::HomeSeed) -> Result<(), RigError> {
     let seed_dir = Path::new(&seed.dir);
+    let home_root = crate::beneath::Root::open(home)
+        .map_err(|e| RigError::new(format!("cannot open the home: {e}")))?;
     if seed_dir.is_dir() {
-        let output = Command::new("cp")
-            .args(["-a", "--reflink=auto", "--"])
-            .arg(seed_dir.join("."))
-            .arg(home)
-            .output()
-            .map_err(|e| RigError::new(format!("cannot run cp: {e}")))?;
-        if !output.status.success() {
-            return Err(RigError::new(format!(
-                "cannot restore the home: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
+        // By descriptor, links copied as links, and neither the source's
+        // owner nor its hard links: every file is the new session's own once
+        // its files are handed over.
+        let seed_root = crate::beneath::Root::open(seed_dir)
+            .map_err(|e| RigError::new(format!("cannot restore the home: {e}")))?;
+        crate::beneath::copy_tree(&seed_root, Path::new(""), &home_root, Path::new(""))
+            .map_err(|e| RigError::new(format!("cannot restore the home: {e}")))?;
     }
     for rel in &seed.deleted {
         let safe = !rel.is_empty()
@@ -190,16 +183,7 @@ fn apply_home_seed(home: &Path, seed: &crate::session::HomeSeed) -> Result<(), R
                 "overlay: invalid deleted path {rel}"
             )));
         }
-        let path = home.join(rel);
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => {
-                let _ = std::fs::remove_dir_all(&path);
-            }
-            Ok(_) => {
-                let _ = std::fs::remove_file(&path);
-            }
-            Err(_) => {}
-        }
+        let _ = home_root.remove(Path::new(rel));
     }
     make_writable(home).map_err(|e| RigError::new(format!("cannot make home writable: {e}")))
 }
@@ -297,7 +281,7 @@ pub fn clone_git_env(token: Option<&str>, host: Option<&str>) -> Vec<(String, St
     };
     let gitlab_host = host
         .map(str::to_string)
-        .or_else(|| std::env::var("GITLAB_HOST").ok())
+        .or_else(|| rig_core::core::env::var("GITLAB_HOST").ok())
         .unwrap_or_else(|| "gitlab.techtailors.net".to_string());
     let basic = base64_encode(format!("oauth2:{token}").as_bytes());
     vec![
@@ -403,7 +387,10 @@ fn prepare_workdir(
                     layout.workdir_dir.display()
                 ))
             })?;
-            let depth = clone_depth(*depth, std::env::var("RIG_CLONE_DEPTH").ok().as_deref());
+            let depth = clone_depth(
+                *depth,
+                rig_core::core::env::var("RIG_CLONE_DEPTH").ok().as_deref(),
+            );
             let mut cmd = Command::new("git");
             cmd.arg("clone");
             // Depth 0 is the full history, which a reviewer needs for a merge

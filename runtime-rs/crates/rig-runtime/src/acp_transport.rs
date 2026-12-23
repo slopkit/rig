@@ -1639,14 +1639,17 @@ fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &SessionRecord) {
         }),
     );
     let workdir = std::path::Path::new(&fs.workdir_host_path);
-    if let Ok(status) = session_git::git_status(workdir) {
+    let user = rig_runtime_core::session_ns::session_identity(fs)
+        .ok()
+        .flatten();
+    if let Ok(status) = session_git::git_status(workdir, user) {
         send_ext(
             cx,
             "_rig/git_status",
             json!({"sessionId": session.id, "status": status}),
         );
     }
-    if let Ok(diff) = session_git::git_diff(workdir, None) {
+    if let Ok(diff) = session_git::git_diff(workdir, user, None) {
         send_ext(
             cx,
             "_rig/file_diff",
@@ -1912,7 +1915,7 @@ mod tests {
     fn session_new_maps_cwd_to_the_guest_workdir() {
         // Not `tempfile`: /tmp is reserved inside the sandbox (it is a tmpfs),
         // so a project there is refused by design.
-        let home = std::env::var("HOME").expect("HOME");
+        let home = rig_core::core::env::var("HOME").expect("HOME");
         let cwd =
             std::path::Path::new(&home).join(format!("rig-acp-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&cwd).expect("project dir");

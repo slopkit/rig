@@ -64,7 +64,7 @@ pub const DEFAULT_KIT_BASE: &str = "https://ui.slopkit.dev/";
 /// restricted to an absolute `http(s)` URL or a root-relative path so an
 /// operator cannot inject markup through it.
 pub fn kit_base() -> String {
-    kit_base_from(std::env::var("SLOPKIT_UI_BASE").ok().as_deref())
+    kit_base_from(rig_core::core::env::var("SLOPKIT_UI_BASE").ok().as_deref())
 }
 
 pub fn kit_base_from(raw: Option<&str>) -> String {

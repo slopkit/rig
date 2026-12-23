@@ -33,7 +33,7 @@ impl Backend for FirecrackerBackend {
     }
 
     async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError> {
-        let allow_stub = std::env::var("KIT_FIRECRACKER_STUB").as_deref() != Ok("0");
+        let allow_stub = rig_core::core::env::var("KIT_FIRECRACKER_STUB").as_deref() != Ok("0");
         let kvm = kvm_available();
         if !kvm && !allow_stub {
             return Err(RigError::new(

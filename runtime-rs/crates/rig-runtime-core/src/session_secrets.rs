@@ -13,7 +13,7 @@
 //! not exported as an env var.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use rig_core::core::error::RigError;
 use serde::Deserialize;
@@ -270,79 +270,33 @@ fn parse_mode(mode: &str) -> Result<u32, RigError> {
         .ok_or_else(|| RigError::new(format!("mode {mode:?} is not octal permission bits")))
 }
 
-/// `home/<file>`, refusing absolute paths, `..`, and symlinks on the way: the
-/// home is the agent's to change, and a planted link must not turn the
-/// runtime's write into one outside it.
-fn target(home: &Path, file: &str) -> Result<PathBuf, RigError> {
-    let relative = Path::new(file);
+/// Write `value` to `home/<file>` by descriptor: absolute paths and `..` are
+/// refused, parents are created, and no link on the way is followed, even one
+/// the session swaps in while the write runs. The home is the agent's to
+/// change; a planted link must not turn the runtime's write into one outside
+/// it. A link at the file itself is replaced.
+fn write_one(home: &Path, spec: &SecretFile, value: &str) -> Result<(), RigError> {
+    let mode = parse_mode(&spec.mode)?;
+    let relative = Path::new(&spec.file);
     let escapes = relative.as_os_str().is_empty()
         || relative
             .components()
             .any(|c| !matches!(c, Component::Normal(_)));
     if escapes {
         return Err(RigError::new(format!(
-            "{file:?} is not a relative path inside the home"
+            "{:?} is not a relative path inside the home",
+            spec.file
         )));
     }
-    let mut path = home.to_path_buf();
-    let components: Vec<_> = relative.components().collect();
-    for (index, component) in components.iter().enumerate() {
-        path.push(component);
-        let last = index + 1 == components.len();
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(RigError::new(format!("{file:?} crosses a symlink")));
+    let root = crate::beneath::Root::open(home)
+        .map_err(|e| RigError::new(format!("cannot open the home: {e}")))?;
+    root.write_file(relative, value.as_bytes(), mode)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
+                RigError::new(format!("{:?} crosses a symlink", spec.file))
             }
-            Ok(meta) if !last && !meta.is_dir() => {
-                return Err(RigError::new(format!(
-                    "{file:?}: a parent is not a directory"
-                )));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !last => {
-                std::fs::create_dir(&path)
-                    .map_err(|e| RigError::new(format!("cannot create a parent: {e}")))?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(RigError::new(format!("cannot inspect a parent: {e}"))),
-        }
-    }
-    Ok(path)
-}
-
-fn write_one(home: &Path, spec: &SecretFile, value: &str) -> Result<(), RigError> {
-    use std::io::Write as _;
-    let mode = parse_mode(&spec.mode)?;
-    let path = target(home, &spec.file)?;
-    let partial = path.with_file_name(format!(
-        ".{}.rig-partial",
-        path.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    ));
-    let _ = std::fs::remove_file(&partial);
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, mode);
-    let write = || -> std::io::Result<()> {
-        let mut file = options.open(&partial)?;
-        file.write_all(value.as_bytes())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            // `mode` on open is filtered by the umask; set it exactly.
-            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
-        }
-        file.sync_all()?;
-        // A rename replaces whatever sits at `path`, a link included, without
-        // following it.
-        std::fs::rename(&partial, &path)
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&partial);
-        RigError::new(format!("cannot write: {e}"))
-    })
+            _ => RigError::new(format!("cannot write: {e}")),
+        })
 }
 
 #[cfg(test)]

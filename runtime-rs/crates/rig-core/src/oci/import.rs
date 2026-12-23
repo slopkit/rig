@@ -482,7 +482,7 @@ mod tests {
     #[test]
     #[ignore = "needs nix and a real store path"]
     fn a_real_import_into_an_empty_store_then_again_copies_nothing() {
-        let path = std::env::var("RIG_TEST_STORE_PATH").expect("RIG_TEST_STORE_PATH");
+        let path = crate::core::env::var("RIG_TEST_STORE_PATH").expect("RIG_TEST_STORE_PATH");
         let dir = tempfile::tempdir().unwrap();
         let blobs = BlobStore::new(dir.path().join("blobs"));
         let config = ImageConfig {

@@ -33,7 +33,7 @@ pub struct TtySurface {
 
 /// The agent's terminal, when its `runtime.json` declares one.
 pub fn read_tty(home_dir: &Path) -> Option<TtySurface> {
-    let text = std::fs::read_to_string(home_dir.join("runtime.json")).ok()?;
+    let text = crate::beneath::read_home_text(home_dir, "runtime.json").ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let surface: TtySurface = serde_json::from_value(value.get("tty")?.clone()).ok()?;
     (!surface.command.is_empty()).then_some(surface)
@@ -110,13 +110,14 @@ pub fn tty_argv(session: &SessionRecord, surface: &TtySurface) -> Result<Vec<Str
         env: tty_env(session, surface, home),
         raw: false,
     })?;
+    let session_ns = guard.session_ns(&session.id);
     bwrap_enter_args(&BwrapOpts {
         clear_env: Some(true),
         env: guard.env,
         extra_args: guard.extra_args,
         nix_store: fs.nix_store_mount(),
         // Under a PTY: the terminal stays the process's controlling one.
-        session_id: Some(session.id.clone()),
+        session_id: session_ns,
         ..BwrapOpts::for_session(fs, command)
     })
 }

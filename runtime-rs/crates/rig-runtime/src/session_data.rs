@@ -89,9 +89,13 @@ async fn session_files_route(
         })
         .await
     } else {
+        let user = match rig_runtime_core::session_ns::session_identity(&fs) {
+            Ok(user) => user,
+            Err(err) => return internal(err),
+        };
         let workdir = PathBuf::from(fs.workdir_host_path);
         tokio::task::spawn_blocking(move || {
-            rig_runtime_core::session_git::workdir_files(&workdir, limit)
+            rig_runtime_core::session_git::workdir_files(&workdir, user, limit)
         })
         .await
     };
@@ -113,7 +117,7 @@ struct FileQuery {
 /// Largest upload the runtime accepts. Sized for screenshots and logs; a
 /// repository does not arrive one file at a time.
 fn max_upload_bytes() -> usize {
-    std::env::var("RIG_MAX_UPLOAD_BYTES")
+    rig_core::core::env::var("RIG_MAX_UPLOAD_BYTES")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|value| *value > 0)
@@ -149,13 +153,7 @@ async fn session_upload_route(
     let home = PathBuf::from(&fs.home_dir);
     let bytes = body.to_vec();
     let written = tokio::task::spawn_blocking(move || {
-        let (host, guest) = rig_runtime_core::session_files::upload_path(&home, &path)?;
-        if let Some(parent) = host.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| RigError::new(format!("cannot create upload dir: {e}")))?;
-        }
-        std::fs::write(&host, &bytes)
-            .map_err(|e| RigError::new(format!("cannot write upload: {e}")))?;
+        let guest = rig_runtime_core::session_files::write_upload(&home, &path, &bytes)?;
         Ok::<_, RigError>((guest, bytes.len()))
     })
     .await;
@@ -204,11 +202,15 @@ async fn session_git_status_route(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let Some(workdir) = session_workdir(&state, &id) else {
-        return not_found("session", &id);
+    let (workdir, user) = match session_git_target(&state, &id) {
+        Ok(Some(target)) => target,
+        Ok(None) => return not_found("session", &id),
+        Err(err) => return internal(err),
     };
-    match tokio::task::spawn_blocking(move || rig_runtime_core::session_git::git_status(&workdir))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        rig_runtime_core::session_git::git_status(&workdir, user)
+    })
+    .await
     {
         Ok(Ok(status)) => Json(status).into_response(),
         Ok(Err(err)) => internal(err),
@@ -228,12 +230,14 @@ async fn session_git_diff_route(
     Path(id): Path<String>,
     axum::extract::Query(query): axum::extract::Query<GitDiffQuery>,
 ) -> Response {
-    let Some(workdir) = session_workdir(&state, &id) else {
-        return not_found("session", &id);
+    let (workdir, user) = match session_git_target(&state, &id) {
+        Ok(Some(target)) => target,
+        Ok(None) => return not_found("session", &id),
+        Err(err) => return internal(err),
     };
     let path = query.path.filter(|path| !path.trim().is_empty());
     match tokio::task::spawn_blocking(move || {
-        rig_runtime_core::session_git::git_diff(&workdir, path.as_deref())
+        rig_runtime_core::session_git::git_diff(&workdir, user, path.as_deref())
     })
     .await
     {
@@ -243,14 +247,15 @@ async fn session_git_diff_route(
     }
 }
 
-fn session_workdir(state: &AppState, id: &str) -> Option<PathBuf> {
-    state
-        .registry
-        .resolve(id)
-        .ok()
-        .flatten()
-        .and_then(|session| session.fs)
-        .map(|fs| PathBuf::from(fs.workdir_host_path))
+/// The session's workdir and the user git runs as there.
+type GitTarget = (PathBuf, Option<rig_runtime_core::session_ns::Identity>);
+
+fn session_git_target(state: &AppState, id: &str) -> Result<Option<GitTarget>, RigError> {
+    let Some(fs) = session_fs(state, id) else {
+        return Ok(None);
+    };
+    let user = rig_runtime_core::session_ns::session_identity(&fs)?;
+    Ok(Some((PathBuf::from(fs.workdir_host_path), user)))
 }
 
 fn session_fs(state: &AppState, id: &str) -> Option<rig_runtime_core::session_fs::SessionFs> {

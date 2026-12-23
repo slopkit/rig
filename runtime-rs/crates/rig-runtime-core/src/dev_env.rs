@@ -12,6 +12,15 @@
 //! paths the variables name are then copied into `$RIG_DATA_DIR/store`, which
 //! every session root mounts as `/nix/store`.
 //!
+//! A root runtime evaluates differently ([`session_sandbox_argv`]): an
+//! impure expression reads what the evaluator can read, so the evaluator is
+//! the session's user, through the sandbox helper, in a user namespace with
+//! every capability dropped. It sees the store read-only, the workdir
+//! read-only, the host's TLS and resolver files, and the socket of the nix
+//! daemon ([`crate::nix_daemon`]) that does every store write, sandboxed.
+//! Nothing else of the host is there: no `/`, no `/var/run/secrets`, no
+//! `/root`. Without the daemon a root runtime evaluates nothing.
+//!
 //! The result lives beside the session, never in its home (the agent can write
 //! there): `sessions/<id>/dev-env.json` and `sessions/<id>/dev-env-hook.sh`.
 //! [`crate::bwrap::bwrap_enter_args`] reads them for every process, so the
@@ -241,7 +250,7 @@ pub fn prepare(
     {
         Some(env) => env,
         None => {
-            let json = evaluate(data_dir, workdir, kind)?;
+            let json = evaluate(data_dir, workdir, home_dir, kind)?;
             let env = from_print_dev_env(&json, kind, &fingerprint)?;
             install_closure(data_dir, &store_paths(&env))?;
             if let Some(dir) = cached.parent() {
@@ -341,7 +350,7 @@ pub fn sandbox_argv(bwrap: &str, data_dir: &Path, workdir: &Path, inner: &[Strin
         "--tmpfs".into(),
         "/root".into(),
     ];
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = rig_core::core::env::var("HOME") {
         if !home.is_empty() && home != "/" {
             argv.extend(["--tmpfs".into(), home]);
         }
@@ -359,7 +368,7 @@ pub fn sandbox_argv(bwrap: &str, data_dir: &Path, workdir: &Path, inner: &[Strin
         "--chdir".into(),
         work,
     ]);
-    let path = std::env::var("PATH").unwrap_or_default();
+    let path = rig_core::core::env::var("PATH").unwrap_or_default();
     for (key, value) in [
         ("HOME", "/tmp"),
         ("PATH", path.as_str()),
@@ -374,7 +383,7 @@ pub fn sandbox_argv(bwrap: &str, data_dir: &Path, workdir: &Path, inner: &[Strin
         "NIX_SSL_CERT_FILE",
         "SSL_CERT_FILE",
     ] {
-        if let Ok(value) = std::env::var(key) {
+        if let Ok(value) = rig_core::core::env::var(key) {
             argv.extend(["--setenv".into(), key.into(), value]);
         }
     }
@@ -382,12 +391,122 @@ pub fn sandbox_argv(bwrap: &str, data_dir: &Path, workdir: &Path, inner: &[Strin
     argv
 }
 
-fn evaluate(data_dir: &Path, workdir: &Path, kind: Kind) -> Result<Vec<u8>, RigError> {
+/// `bwrap` around a root runtime's evaluation, before the helper drops to
+/// the session's user: the store, the daemon's socket, the workdir and a few
+/// host files, all read-only. `path` is the evaluator's `PATH`.
+pub fn session_sandbox_argv(
+    bwrap: &str,
+    workdir: &Path,
+    socket: &Path,
+    path: &str,
+    inner: &[String],
+) -> Vec<String> {
+    let work = workdir.to_string_lossy().into_owned();
+    let mut argv: Vec<String> = vec![
+        bwrap.into(),
+        "--unshare-user".into(),
+        "--unshare-pid".into(),
+        "--unshare-ipc".into(),
+        "--unshare-uts".into(),
+        "--unshare-cgroup-try".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--clearenv".into(),
+        "--ro-bind".into(),
+        "/nix/store".into(),
+        "/nix/store".into(),
+        "--ro-bind".into(),
+        socket.to_string_lossy().into_owned(),
+        crate::nix_daemon::DEFAULT_SOCKET.into(),
+    ];
+    for file in [
+        "/etc/nix",
+        "/etc/ssl",
+        "/etc/static",
+        "/etc/pki",
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+        "/etc/services",
+        "/etc/protocols",
+    ] {
+        argv.extend(["--ro-bind-try".into(), file.into(), file.into()]);
+    }
+    argv.extend([
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+        "--ro-bind".into(),
+        work.clone(),
+        work.clone(),
+        "--chdir".into(),
+        work,
+    ]);
+    for (key, value) in [
+        ("HOME", "/tmp"),
+        ("PATH", path),
+        ("TMPDIR", "/tmp"),
+        ("XDG_CACHE_HOME", "/tmp/.cache"),
+        ("NIX_REMOTE", "daemon"),
+    ] {
+        argv.extend(["--setenv".into(), key.into(), value.into()]);
+    }
+    for key in ["NIX_CONFIG", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE"] {
+        if let Ok(value) = rig_core::core::env::var(key) {
+            argv.extend(["--setenv".into(), key.into(), value]);
+        }
+    }
+    argv.extend(inner.iter().cloned());
+    argv
+}
+
+/// The runtime's `PATH` as the store has it: each directory resolved, and
+/// only those in the store kept (a profile's `bin` is a store path).
+fn store_path_dirs(path: &str) -> String {
+    let mut dirs: Vec<String> = Vec::new();
+    for dir in std::env::split_paths(path) {
+        if let Ok(real) = std::fs::canonicalize(&dir) {
+            let real = real.to_string_lossy().into_owned();
+            if real.starts_with("/nix/store/") && !dirs.contains(&real) {
+                dirs.push(real);
+            }
+        }
+    }
+    dirs.join(":")
+}
+
+fn evaluate(
+    data_dir: &Path,
+    workdir: &Path,
+    home_dir: &Path,
+    kind: Kind,
+) -> Result<Vec<u8>, RigError> {
     let nix = rig_nix::bin::resolve_nix().map_err(|e| RigError::new(e.message))?;
     let devenv = rig_nix::bin::which_on_path("devenv");
-    let inner = eval_argv(&nix, devenv.as_deref(), workdir, kind)?;
     let bwrap = crate::bwrap::resolve_bwrap()?;
-    let argv = sandbox_argv(&bwrap, data_dir, workdir, &inner);
+    let argv = if crate::session_ns::runtime_is_root() {
+        let socket = crate::nix_daemon::ensure()?;
+        let identity = crate::session_ns::identity_at(
+            &home_dir.to_string_lossy(),
+            &workdir.to_string_lossy(),
+        )?
+        .ok_or_else(|| RigError::new("a root runtime has no session user to evaluate as"))?;
+        let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let nix = real(&nix);
+        let devenv = devenv.as_deref().map(real);
+        let inner = eval_argv(&nix, devenv.as_deref(), workdir, kind)?;
+        let path = store_path_dirs(&rig_core::core::env::var("PATH").unwrap_or_default());
+        let argv = session_sandbox_argv(&bwrap, workdir, &socket, &path, &inner);
+        crate::session_ns::wrap(argv, Some(identity), None)?
+    } else {
+        let inner = eval_argv(&nix, devenv.as_deref(), workdir, kind)?;
+        sandbox_argv(&bwrap, data_dir, workdir, &inner)
+    };
     // `--clearenv` cleans only the evaluation; bwrap, PID 1 of its namespace,
     // would still hold the runtime's environment.
     let output = std::process::Command::new(&argv[0])
@@ -516,6 +635,35 @@ mod tests {
         let hidden = joined.find("--tmpfs /data ").unwrap();
         let shown = joined.find("--ro-bind /data/workdirs/w1").unwrap();
         assert!(hidden < shown);
+        assert!(joined.ends_with("nix print-dev-env"));
+    }
+
+    #[test]
+    fn a_root_runtime_evaluates_without_the_host_in_view() {
+        let argv = session_sandbox_argv(
+            "bwrap",
+            Path::new("/data/workdirs/w1"),
+            Path::new("/nix/var/nix/daemon-socket/socket"),
+            "/nix/store/abc-nix/bin",
+            &["nix".into(), "print-dev-env".into()],
+        );
+        let joined = argv.join(" ");
+        for flag in [
+            "--unshare-user",
+            "--cap-drop ALL",
+            "--clearenv",
+            "--setenv NIX_REMOTE daemon",
+        ] {
+            assert!(joined.contains(flag), "{flag}: {joined}");
+        }
+        assert!(!joined.contains("--ro-bind / /"), "{joined}");
+        assert!(!joined.contains("--bind /nix ") && !joined.contains("--bind-try /nix "));
+        assert!(joined.contains("--ro-bind /nix/store /nix/store"));
+        assert!(joined.contains(
+            "--ro-bind /nix/var/nix/daemon-socket/socket /nix/var/nix/daemon-socket/socket"
+        ));
+        assert!(joined.contains("--ro-bind /data/workdirs/w1 /data/workdirs/w1"));
+        assert!(!joined.contains("/var/run") && !joined.contains("/root"));
         assert!(joined.ends_with("nix print-dev-env"));
     }
 

@@ -451,7 +451,7 @@ mod tests {
     #[test]
     #[ignore = "needs nix and a real store path"]
     fn a_real_closure_digests_the_same_twice() {
-        let path = std::env::var("RIG_TEST_STORE_PATH").expect("RIG_TEST_STORE_PATH");
+        let path = crate::core::env::var("RIG_TEST_STORE_PATH").expect("RIG_TEST_STORE_PATH");
         let closure: Vec<StorePathInfo> =
             rig_nix::path_info::closure(std::slice::from_ref(&path), None)
                 .unwrap()

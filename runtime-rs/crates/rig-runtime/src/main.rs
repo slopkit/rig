@@ -98,14 +98,11 @@ fn main() {
         Ok(config) => config,
         Err(err) => exit_with(format!("{SERVICE}: {err}")),
     };
-    // The secrets are in `config` now. Take them out of the process
-    // environment while it is still single-threaded, so no child inherits
-    // them and `/proc/<pid>/environ` no longer shows them.
-    rig_runtime_core::session_ns::scrub_process_env(&[
-        "RIG_RUNTIME_TOKEN",
-        "KIT_RUNTIME_TOKEN",
-        "RIG_TRANSCRIPT_TOKENS",
-    ]);
+    // What the runtime needs is in `config` or in the startup copy of the
+    // environment now. Clear the rest from the process environment while it
+    // is still single-threaded, so no child inherits a secret and
+    // `/proc/<pid>/environ` shows none.
+    rig_runtime_core::session_ns::scrub_process_env(rig_core::core::env::kept_in_process);
     serve(config);
 }
 
@@ -124,6 +121,11 @@ async fn serve(config: RuntimeConfig) {
 
     if let Err(err) = config.validate() {
         exit_with(format!("{SERVICE}: {err}"));
+    }
+    if rig_runtime_core::session_ns::runtime_is_root() {
+        if let Err(err) = rig_runtime_core::session_ns::uid_range() {
+            exit_with(format!("{SERVICE}: {}", err.message));
+        }
     }
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let registry = match SessionRegistry::new(
@@ -163,7 +165,7 @@ async fn serve(config: RuntimeConfig) {
     let recover = registry.clone();
     tokio::spawn(async move { recover.recover().await });
 
-    let transcript_dist = std::env::var("RIG_TRANSCRIPT_DIST")
+    let transcript_dist = rig_core::core::env::var("RIG_TRANSCRIPT_DIST")
         .ok()
         .map(PathBuf::from)
         .or_else(|| {
@@ -251,7 +253,7 @@ async fn serve(config: RuntimeConfig) {
             }
         });
     }
-    if let Some(addr) = std::env::var("RIG_SSH_LISTEN")
+    if let Some(addr) = rig_core::core::env::var("RIG_SSH_LISTEN")
         .ok()
         .filter(|v| !v.is_empty())
     {
@@ -305,7 +307,7 @@ async fn serve(config: RuntimeConfig) {
 /// services are stopped. A turn that outlives it is replayed after the restart
 /// (HTTP `pendingTurn`) or resumes its harness conversation (`session/load`).
 fn shutdown_turn_grace() -> std::time::Duration {
-    let ms = std::env::var("RIG_SHUTDOWN_TURN_GRACE_MS")
+    let ms = rig_core::core::env::var("RIG_SHUTDOWN_TURN_GRACE_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
@@ -317,7 +319,7 @@ fn shutdown_turn_grace() -> std::time::Duration {
 /// must stay below the pod's `terminationGracePeriodSeconds`, or k8s SIGKILLs
 /// the runtime before it finishes draining.
 fn shutdown_grace() -> std::time::Duration {
-    let ms = std::env::var("RIG_SHUTDOWN_GRACE_MS")
+    let ms = rig_core::core::env::var("RIG_SHUTDOWN_GRACE_MS")
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
         .filter(|value| *value > 0)

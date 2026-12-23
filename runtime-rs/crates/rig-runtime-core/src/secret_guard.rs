@@ -38,6 +38,19 @@ pub struct SecretPair {
 pub struct SecretGuardBwrap {
     pub env: Vec<(String, String)>,
     pub extra_args: Vec<String>,
+    /// The env carries real values: the process is privileged.
+    pub privileged: bool,
+}
+
+impl SecretGuardBwrap {
+    /// The session namespace the process may join: none for a privileged one.
+    /// It gets PID and IPC namespaces of its own, outside the session's, so no
+    /// other process of the session can read its `/proc` entries (environ,
+    /// cmdline, memory) or signal it. It still runs as the session's user, on
+    /// the session's files: it works on them for the agent.
+    pub fn session_ns(&self, session_id: &str) -> Option<String> {
+        (!self.privileged).then(|| session_id.to_string())
+    }
 }
 
 struct SocketHandle {
@@ -52,8 +65,7 @@ fn sockets() -> &'static Mutex<HashMap<String, SocketHandle>> {
 }
 
 pub fn read_secret_guard_config(home_dir: &Path) -> Result<Option<SecretGuardConfig>, RigError> {
-    let path = home_dir.join("secretGuard.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::beneath::read_home_text(home_dir, "secretGuard.json") else {
         return Ok(None);
     };
     let parsed: serde_json::Value =
@@ -282,6 +294,7 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
         return Ok(SecretGuardBwrap {
             env: opts.env.clone(),
             extra_args: Vec::new(),
+            privileged: false,
         });
     }
     let home_dir = Path::new(&opts.home_dir);
@@ -289,6 +302,7 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
         return Ok(SecretGuardBwrap {
             env: opts.env.clone(),
             extra_args: Vec::new(),
+            privileged: false,
         });
     };
     let so_host = Path::new(&opts.root_store_path)
@@ -298,6 +312,7 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
         return Ok(SecretGuardBwrap {
             env: opts.env.clone(),
             extra_args: Vec::new(),
+            privileged: false,
         });
     }
     let values: HashMap<String, String> = opts.env.iter().cloned().collect();
@@ -306,10 +321,12 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
         return Ok(SecretGuardBwrap {
             env: opts.env.clone(),
             extra_args: Vec::new(),
+            privileged: false,
         });
     }
     let sock_host = secret_guard_socket_path(home_dir);
     ensure_secret_guard_socket(&opts.session_id, &sock_host, &map)?;
+    let privileged = config.privileged.iter().any(|id| id == &opts.process_id);
     let mut env = guest_secret_env(&config, &opts.process_id, &opts.env, &map);
     let preload = match env.iter().find(|(key, _)| key == "LD_PRELOAD") {
         Some((_, existing)) => format!("/lib/libsecretGuard.so:{existing}"),
@@ -319,6 +336,7 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
     set_env(&mut env, "RIG_SECRET_GUARD_SOCK", "/run/secretGuard.sock");
     Ok(SecretGuardBwrap {
         env,
+        privileged,
         extra_args: vec![
             "--tmpfs".into(),
             "/run".into(),
@@ -376,5 +394,51 @@ mod tests {
             fake: "2".into(),
         }];
         assert_eq!(serialize_secret_map(&pairs), "A\t1\t2\n");
+    }
+
+    #[test]
+    fn only_a_privileged_process_leaves_the_session_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = dir.path().join("root");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(store.join("lib")).unwrap();
+        std::fs::write(store.join("lib/libsecretGuard.so"), "").unwrap();
+        std::fs::write(
+            home.join("secretGuard.json"),
+            r#"{"enabled":true,"protect":["GITHUB_TOKEN"],"privileged":["service:push"]}"#,
+        )
+        .unwrap();
+        let apply = |process_id: &str| {
+            apply_secret_guard(&ApplySecretGuardOpts {
+                session_id: "sg-privileged".into(),
+                home_dir: home.to_string_lossy().into_owned(),
+                root_store_path: store.to_string_lossy().into_owned(),
+                process_id: process_id.into(),
+                env: vec![(
+                    "GITHUB_TOKEN".into(),
+                    "ghp_realrealrealrealrealrealreal".into(),
+                )],
+                raw: false,
+            })
+            .unwrap()
+        };
+        let agent = apply("service:agent");
+        let push = apply("service:push");
+        stop_secret_guard_socket("sg-privileged");
+        let token = |guard: &SecretGuardBwrap| {
+            guard
+                .env
+                .iter()
+                .find(|(k, _)| k == "GITHUB_TOKEN")
+                .map(|(_, v)| v.clone())
+                .unwrap()
+        };
+        assert!(!agent.privileged);
+        assert_ne!(token(&agent), "ghp_realrealrealrealrealrealreal");
+        assert_eq!(agent.session_ns("s").as_deref(), Some("s"));
+        assert!(push.privileged);
+        assert_eq!(token(&push), "ghp_realrealrealrealrealrealreal");
+        assert_eq!(push.session_ns("s"), None);
     }
 }

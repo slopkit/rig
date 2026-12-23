@@ -77,8 +77,7 @@ pub struct TurnDelivery {
 }
 
 pub fn read_harness_json(home_dir: &str) -> Result<HarnessJson, RigError> {
-    let path = Path::new(home_dir).join("harness.json");
-    let text = std::fs::read_to_string(&path)
+    let text = crate::beneath::read_home_text(Path::new(home_dir), "harness.json")
         .map_err(|_| RigError::new(format!("harness.json not found in {home_dir}")))?;
     let value: Value =
         serde_json::from_str(&text).map_err(|e| RigError::new(format!("harness.json: {e}")))?;
@@ -171,7 +170,7 @@ pub fn session_secrets_for_root(root: &Path) -> Vec<(String, String)> {
 /// The agent's declared context→env map from its materialized `runtime.json`
 /// (`contextEnv`: env name → dotted `context.json` path).
 fn context_env_map(home_dir: &Path) -> std::collections::BTreeMap<String, String> {
-    let Ok(text) = std::fs::read_to_string(home_dir.join("runtime.json")) else {
+    let Ok(text) = crate::beneath::read_home_text(home_dir, "runtime.json") else {
         return std::collections::BTreeMap::new();
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -386,7 +385,7 @@ pub fn summarize_harness_command(command: &[String]) -> String {
 
 /// A positive millisecond setting from the environment, else `default`.
 fn env_ms(name: &str, default: u64) -> u64 {
-    match std::env::var(name) {
+    match rig_core::core::env::var(name) {
         Ok(raw) => match raw.parse::<u64>() {
             Ok(value) if value > 0 => value,
             _ => default,
@@ -912,12 +911,13 @@ pub async fn run_session_harness(
         env,
         raw: false,
     })?;
+    let session_ns = guard.session_ns(&session.id);
     let argv = bwrap_enter_args(&BwrapOpts {
         clear_env: Some(true),
         env: guard.env,
         extra_args: guard.extra_args,
         nix_store: fs.nix_store_mount(),
-        session_id: Some(session.id.clone()),
+        session_id: session_ns,
         new_session: true,
         ..BwrapOpts::for_session(fs, command)
     })?;

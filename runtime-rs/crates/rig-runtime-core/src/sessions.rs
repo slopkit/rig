@@ -2135,7 +2135,7 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
         recycle_after_ms: defaults.recycle_after_ms,
         keep_paths: Vec::new(),
     };
-    let Ok(text) = std::fs::read_to_string(home.join("runtime.json")) else {
+    let Ok(text) = crate::beneath::read_home_text(home, "runtime.json") else {
         return lc;
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {

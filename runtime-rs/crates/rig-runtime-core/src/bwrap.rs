@@ -123,6 +123,17 @@ pub fn spawn_clears_env() -> bool {
     !bwrap_keep_host_env()
 }
 
+/// `RIG_BWRAP_KEEP_ENV=1` on a root runtime: refused, since it would hand the
+/// runtime's environment to bwrap's PID 1, which the session can read.
+fn refuse_kept_env_as_root() -> Result<(), RigError> {
+    if bwrap_keep_host_env() && crate::session_ns::runtime_is_root() {
+        return Err(RigError::new(
+            "RIG_BWRAP_KEEP_ENV=1 is refused on a root runtime: it would give sessions the runtime's environment",
+        ));
+    }
+    Ok(())
+}
+
 /// Overlay host resolver files onto session-root placeholders.
 pub fn host_resolver_binds() -> Vec<String> {
     let mut out = Vec::new();
@@ -212,7 +223,7 @@ pub fn resolve_bwrap() -> Result<String, RigError> {
     if let Some(found) = which_on_path("bwrap") {
         return Ok(found.to_string_lossy().into_owned());
     }
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = rig_core::core::env::var("HOME").unwrap_or_default();
     let np_root = env_first(&["NP_LOCATION"])
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| home.clone());
@@ -326,6 +337,7 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
             ensure_workdir_link(home, guest)?;
         }
     }
+    refuse_kept_env_as_root()?;
     let bwrap = resolve_bwrap()?;
     // A root runtime never runs a session process as root: the helper drops
     // to the session's identity, and bwrap then runs unprivileged.
@@ -349,7 +361,7 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
             },
         )
     };
-    Ok(crate::session_ns::wrap(argv, identity, ns))
+    crate::session_ns::wrap(argv, identity, ns)
 }
 
 /// Point `$HOME/workdir` at the guest path for a session whose workdir is bound
@@ -569,7 +581,8 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
         setenv(key, value);
     }
     if clear_env {
-        let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
+        let term =
+            rig_core::core::env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
         setenv("TERM", &term);
     }
     for (key, value) in &opts.env {

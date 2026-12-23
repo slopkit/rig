@@ -7,6 +7,7 @@ pub mod acp_catalog;
 pub mod acp_work;
 pub mod analytics;
 pub mod backends;
+pub mod beneath;
 pub mod bwrap;
 pub mod config;
 pub(crate) mod constant_time;
@@ -16,6 +17,7 @@ pub mod harness_runner;
 pub mod jwt;
 pub mod lifecycle;
 pub mod log;
+pub mod nix_daemon;
 pub mod sandbox;
 pub mod schemas;
 pub mod secret_guard;
@@ -69,7 +71,7 @@ pub(crate) mod test_support {
 
     impl EnvVarGuard {
         pub(crate) fn set_config(path: &std::path::Path) -> Self {
-            let previous = std::env::var_os("RIG_USER_CONFIG");
+            let previous = rig_core::core::env::var_os("RIG_USER_CONFIG");
             std::env::set_var("RIG_USER_CONFIG", path);
             Self { previous }
         }
