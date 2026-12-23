@@ -205,8 +205,8 @@ impl AutobahnSync {
                 Ok(())
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(RigError::new(
-                "autobahn is not on PATH; the session works without file sync. Install it, \
-                 or run the group by hand: autobahn sync",
+                "autobahn is not on PATH; the session works without file sync. `rig update` \
+                 installs it, or run the group by hand: autobahn sync",
             )),
             Err(err) => Err(RigError::new(format!("cannot start autobahn: {err}"))),
         }
@@ -315,7 +315,8 @@ impl RunSync {
                 String::from_utf8_lossy(&output.stderr).trim()
             ))),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(RigError::new(
-                "autobahn is not on PATH, so the runner works on its own copy of this directory",
+                "autobahn is not on PATH, so the runner works on its own copy of this directory \
+                 (`rig update` installs it)",
             )),
             Err(err) => Err(RigError::new(format!("cannot start autobahn: {err}"))),
         }
