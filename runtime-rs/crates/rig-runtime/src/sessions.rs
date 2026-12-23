@@ -128,6 +128,18 @@ async fn create_session(
             return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
         }
     }
+    // A workspace is a flake the runtime evaluates and builds itself, as
+    // root on a root runtime: only the operator names one there.
+    if body.workspace.is_some()
+        && rig_runtime_core::session_ns::runtime_is_root()
+        && !caller.as_ref().is_none_or(Token::is_administrative)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "this runtime builds no client workspace for this token: publish the agent and run its image" })),
+        )
+            .into_response();
+    }
     let backend = body.backend.unwrap_or_else(|| "nix".to_string());
     let mut spec = SessionSpec {
         id: uuid::Uuid::new_v4().to_string(),

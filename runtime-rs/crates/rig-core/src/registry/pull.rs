@@ -515,6 +515,18 @@ pub fn realize_pulled_image(
             .collect()
     };
     if !paths.is_empty() {
+        // `nix copy` reuses every path the store has; each must be what this
+        // cache names for it, or another party chose its content.
+        let target = crate::registry::store_trust::StoreTarget::chroot(dest_store);
+        if paths.iter().any(|path| target.registered(path)) {
+            let closure = rig_nix::cache::closure_nar_hashes(&pulled.cache_url, &paths)
+                .map_err(|e| RigError::new(e.message))?;
+            target.check_all(
+                closure
+                    .iter()
+                    .map(|(path, hash)| (path.as_str(), hash.as_str())),
+            )?;
+        }
         copy_from_cache(&pulled.cache_url, dest_store, &paths)?;
     }
 

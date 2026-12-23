@@ -351,6 +351,9 @@ pub(crate) fn enter_session(
         env,
         session_id: Some(session.id.clone()),
         new_session: !tty,
+        // The session's own store, as its services see it: what it (or the
+        // fork it came from) installed lives in its overlay only.
+        nix_store: fs.nix_store_mount(),
         ..BwrapOpts::for_session(fs, command)
     })?;
     Ok((argv, guest_workdir))

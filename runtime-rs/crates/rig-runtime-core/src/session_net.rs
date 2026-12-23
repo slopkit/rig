@@ -33,7 +33,7 @@
 //! A root runtime without `pasta` or `nft` starts no session: it fails closed.
 //! A runtime that is not root (one user's machine) keeps sharing its network.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -41,8 +41,19 @@ use rig_core::core::error::RigError;
 
 use crate::session_ns::NetRef;
 
-/// Operator CIDRs a session may reach although they are private.
+/// Operator destinations a session may reach although they are blocked, by
+/// protocol and port: `CIDR:tcp:443,22;CIDR:udp:5353;CIDR:any`, entries split
+/// by `;` or whitespace, IPv6 in brackets (`[2001:db8::/48]:tcp:443`), port
+/// ranges as `8000-8099`. A host name (`postgresql.postgresql.svc.cluster.local:tcp:5432`)
+/// stands for the addresses it resolves to when a session's firewall loads;
+/// one that does not resolve opens nothing. A target alone is refused: name
+/// the ports, or `any`.
 pub const ALLOW_ENV: &str = "RIG_SESSION_NET_ALLOW";
+
+/// Operator destinations no session reaches although they are public: the
+/// node's own addresses (kubelet, API server, NodePorts), other cluster
+/// ranges. `CIDR;CIDR`, IPv6 in brackets.
+pub const DENY_ENV: &str = "RIG_SESSION_NET_DENY";
 
 /// Destinations no session reaches (IPv4).
 const BLOCKED_V4: [&str; 13] = [
@@ -203,32 +214,357 @@ fn resolvers(text: &str) -> (Vec<String>, Vec<String>) {
     (v4, v6)
 }
 
-fn split_cidrs(list: &str) -> (Vec<String>, Vec<String>) {
-    let (mut v4, mut v6) = (Vec::new(), Vec::new());
-    for cidr in list.split(',').map(str::trim).filter(|c| !c.is_empty()) {
-        let addr = cidr.split('/').next().unwrap_or(cidr);
-        match addr.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(_)) => v4.push(cidr.to_string()),
-            Ok(std::net::IpAddr::V6(_)) => v6.push(cidr.to_string()),
-            Err(_) => {}
-        }
-    }
-    (v4, v6)
+/// One validated CIDR: the network address (no host bits) and its prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cidr {
+    pub addr: IpAddr,
+    pub prefix: u8,
 }
 
-/// The namespace's nft ruleset. `resolv` is `/etc/resolv.conf`, `allow` the
-/// operator's [`ALLOW_ENV`].
-pub fn ruleset(resolv: &str, allow: &str) -> String {
+impl Cidr {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        let (addr, prefix) = match raw.split_once('/') {
+            Some((addr, prefix)) => (addr, Some(prefix)),
+            None => (raw, None),
+        };
+        let addr: IpAddr = addr
+            .parse()
+            .map_err(|_| format!("'{raw}' is not an IP address or CIDR"))?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            None => max,
+            Some(p) => p
+                .parse::<u8>()
+                .ok()
+                .filter(|p| *p <= max)
+                .ok_or_else(|| format!("'{raw}': the prefix must be 0..={max}"))?,
+        };
+        let cidr = Self { addr, prefix };
+        if cidr.network() != addr {
+            return Err(format!(
+                "'{raw}' has host bits set; the network is {}/{prefix}",
+                cidr.network()
+            ));
+        }
+        Ok(cidr)
+    }
+
+    /// `addr` masked to `prefix`.
+    pub fn of(addr: IpAddr, prefix: u8) -> Self {
+        let cidr = Self { addr, prefix };
+        Self {
+            addr: cidr.network(),
+            prefix,
+        }
+    }
+
+    fn network(&self) -> IpAddr {
+        match self.addr {
+            IpAddr::V4(a) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                IpAddr::V4((u32::from(a) & mask).into())
+            }
+            IpAddr::V6(a) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                IpAddr::V6((u128::from(a) & mask).into())
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Cidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+/// What an allow rule opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ports {
+    Any,
+    Tcp(Vec<(u16, u16)>),
+    Udp(Vec<(u16, u16)>),
+}
+
+/// Where an allow rule points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Cidr(Cidr),
+    Host(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Allow {
+    pub target: Target,
+    pub ports: Ports,
+}
+
+/// An allow rule with its host resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub cidr: Cidr,
+    pub ports: Ports,
+}
+
+fn is_host_name(raw: &str) -> bool {
+    let labels: Vec<&str> = raw.split('.').collect();
+    labels.len() >= 2
+        && raw.len() <= 253
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+        && !labels
+            .last()
+            .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Each rule's addresses: a CIDR as it is, a host name as every address it
+/// resolves to now (none when it does not resolve).
+pub fn resolve_allow(rules: &[Allow], lookup: &dyn Fn(&str) -> Vec<IpAddr>) -> Vec<Opened> {
+    let mut out = Vec::new();
+    for rule in rules {
+        match &rule.target {
+            Target::Cidr(cidr) => out.push(Opened {
+                cidr: cidr.clone(),
+                ports: rule.ports.clone(),
+            }),
+            Target::Host(host) => {
+                for addr in lookup(host) {
+                    out.push(Opened {
+                        cidr: Cidr::of(addr, if addr.is_ipv4() { 32 } else { 128 }),
+                        ports: rule.ports.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn lookup_host(host: &str) -> Vec<IpAddr> {
+    use std::net::ToSocketAddrs as _;
+    let mut addrs: Vec<IpAddr> = (host, 0)
+        .to_socket_addrs()
+        .map(|found| found.map(|sa| sa.ip()).collect())
+        .unwrap_or_default();
+    addrs.sort();
+    addrs.dedup();
+    addrs
+}
+
+fn entries(list: &str) -> impl Iterator<Item = &str> {
+    list.split(|c: char| c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+}
+
+/// `[v6]rest` or `v4rest` → (address part, rest after it).
+fn split_addr(entry: &str) -> Result<(&str, &str), String> {
+    if let Some(inner) = entry.strip_prefix('[') {
+        let close = inner
+            .find(']')
+            .ok_or_else(|| format!("'{entry}': an unclosed '['"))?;
+        return Ok((&inner[..close], &inner[close + 1..]));
+    }
+    Ok(match entry.find(':') {
+        Some(at) => (&entry[..at], &entry[at..]),
+        None => (entry, ""),
+    })
+}
+
+fn parse_ports(raw: &str) -> Result<Vec<(u16, u16)>, String> {
+    raw.split(',')
+        .map(|item| {
+            let item = item.trim();
+            let (lo, hi) = item.split_once('-').unwrap_or((item, item));
+            let port = |p: &str| {
+                p.parse::<u16>()
+                    .ok()
+                    .filter(|p| *p > 0)
+                    .ok_or_else(|| format!("'{item}' is not a port (1-65535)"))
+            };
+            let (lo, hi) = (port(lo)?, port(hi)?);
+            if lo > hi {
+                return Err(format!("'{item}': the range runs backwards"));
+            }
+            Ok((lo, hi))
+        })
+        .collect()
+}
+
+/// Parse [`ALLOW_ENV`].
+pub fn parse_allow(list: &str) -> Result<Vec<Allow>, String> {
+    entries(list)
+        .map(|entry| {
+            let (addr, rest) = split_addr(entry)?;
+            let target = if !entry.starts_with('[') && is_host_name(addr) {
+                Target::Host(addr.to_ascii_lowercase())
+            } else {
+                Target::Cidr(Cidr::parse(addr)?)
+            };
+            let rest = rest.strip_prefix(':').unwrap_or(rest);
+            let ports = match rest.split_once(':') {
+                _ if rest == "any" => Ports::Any,
+                Some(("tcp", ports)) => Ports::Tcp(parse_ports(ports)?),
+                Some(("udp", ports)) => Ports::Udp(parse_ports(ports)?),
+                _ if rest.is_empty() => {
+                    return Err(format!(
+                        "'{entry}' names no ports: add :tcp:<ports>, :udp:<ports> or :any"
+                    ))
+                }
+                _ => {
+                    return Err(format!(
+                        "'{entry}': expected CIDR:tcp:<ports>, CIDR:udp:<ports> or CIDR:any"
+                    ))
+                }
+            };
+            Ok(Allow { target, ports })
+        })
+        .collect()
+}
+
+/// Parse [`DENY_ENV`].
+pub fn parse_deny(list: &str) -> Result<Vec<Cidr>, String> {
+    entries(list)
+        .map(|entry| {
+            let (addr, rest) = split_addr(entry)?;
+            if !rest.is_empty() {
+                return Err(format!("'{entry}': a deny entry is a CIDR only"));
+            }
+            Cidr::parse(addr)
+        })
+        .collect()
+}
+
+/// Refuse an [`ALLOW_ENV`] or [`DENY_ENV`] that does not parse, at start: a
+/// root runtime does not guess what an operator meant to open.
+pub fn check_config() -> Result<(), RigError> {
+    let allow = rig_core::core::env::var(ALLOW_ENV).unwrap_or_default();
+    parse_allow(&allow).map_err(|e| RigError::new(format!("{ALLOW_ENV}: {e}")))?;
+    let deny = rig_core::core::env::var(DENY_ENV).unwrap_or_default();
+    parse_deny(&deny).map_err(|e| RigError::new(format!("{DENY_ENV}: {e}")))?;
+    Ok(())
+}
+
+/// The pod's own networks: every interface address's network and the
+/// default gateways. A session reaches none of them (the pod network, the
+/// node's bridge, whatever the CNI attached), public or not.
+fn attached_networks() -> Vec<Cidr> {
+    let mut out = Vec::new();
+    // SAFETY: getifaddrs fills a list freed with freeifaddrs; each entry's
+    // address and netmask point at sockaddrs of the family they name.
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) == 0 {
+            let mut entry = list;
+            while !entry.is_null() {
+                let ifa = &*entry;
+                if let (Some(addr), Some(mask)) =
+                    (sockaddr_ip(ifa.ifa_addr), sockaddr_ip(ifa.ifa_netmask))
+                {
+                    let prefix = match mask {
+                        IpAddr::V4(m) => u32::from(m).count_ones() as u8,
+                        IpAddr::V6(m) => u128::from(m).count_ones() as u8,
+                    };
+                    if !addr.is_loopback() {
+                        out.push(Cidr::of(addr, prefix));
+                        out.push(Cidr::of(addr, if addr.is_ipv4() { 32 } else { 128 }));
+                    }
+                }
+                entry = ifa.ifa_next;
+            }
+            libc::freeifaddrs(list);
+        }
+    }
+    out.extend(default_gateways());
+    out.retain(|cidr| match cidr.addr {
+        // Link-local and multicast are blocked already; a default route's
+        // `::/0` would block everything.
+        IpAddr::V6(a) => cidr.prefix > 0 && (u128::from(a) >> 118) != 0x3fa,
+        IpAddr::V4(_) => cidr.prefix > 0,
+    });
+    out.sort_by_key(|c| c.to_string());
+    out.dedup();
+    out
+}
+
+unsafe fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
+    if sa.is_null() {
+        return None;
+    }
+    match i32::from((*sa).sa_family) {
+        libc::AF_INET => {
+            let sin = &*(sa as *const libc::sockaddr_in);
+            Some(IpAddr::V4(u32::from_be(sin.sin_addr.s_addr).into()))
+        }
+        libc::AF_INET6 => {
+            let sin6 = &*(sa as *const libc::sockaddr_in6);
+            Some(IpAddr::V6(sin6.sin6_addr.s6_addr.into()))
+        }
+        _ => None,
+    }
+}
+
+/// The next hops of the pod's default routes (`/proc/net/route`,
+/// `/proc/net/ipv6_route`).
+fn default_gateways() -> Vec<Cidr> {
+    let mut out = Vec::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/net/route") {
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() > 2 && cols[1] == "00000000" {
+                if let Ok(gw) = u32::from_str_radix(cols[2], 16) {
+                    if gw != 0 {
+                        out.push(Cidr::of(IpAddr::V4(u32::from_be(gw).into()), 32));
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/net/ipv6_route") {
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() > 4 && cols[0] == "0".repeat(32) && cols[1] == "00" {
+                if let Ok(gw) = u128::from_str_radix(cols[4], 16) {
+                    if gw != 0 {
+                        out.push(Cidr::of(IpAddr::V6(gw.into()), 128));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The namespace's nft ruleset. `resolv` is `/etc/resolv.conf`, `allow` and
+/// `deny` the operator's (validated: [`check_config`]), `attached` the pod's
+/// own networks.
+pub fn ruleset(resolv: &str, allow: &[Opened], deny: &[Cidr], attached: &[Cidr]) -> String {
     let set = |items: &[String]| format!("{{ {} }}", items.join(", "));
     let fixed = |items: &[&str]| set(&items.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let family = |cidr: &Cidr| if cidr.addr.is_ipv4() { "ip" } else { "ip6" };
     let (dns4, dns6) = resolvers(resolv);
-    let (allow4, allow6) = split_cidrs(allow);
     let mut rules = vec![
         "flush ruleset".to_string(),
         "table inet rig_session {".to_string(),
         "  chain output {".to_string(),
         "    type filter hook output priority filter; policy accept;".to_string(),
         "    oifname \"lo\" accept".to_string(),
+        // IPv6 finds its neighbours and router through multicast, which the
+        // blocks below drop: without these, no IPv6 packet leaves.
+        "    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit } accept"
+            .to_string(),
     ];
     if !dns4.is_empty() {
         rules.push(format!(
@@ -242,11 +578,28 @@ pub fn ruleset(resolv: &str, allow: &str) -> String {
             set(&dns6)
         ));
     }
-    if !allow4.is_empty() {
-        rules.push(format!("    ip daddr {} accept", set(&allow4)));
+    let ports = |list: &[(u16, u16)]| {
+        set(&list
+            .iter()
+            .map(|(lo, hi)| {
+                if lo == hi {
+                    lo.to_string()
+                } else {
+                    format!("{lo}-{hi}")
+                }
+            })
+            .collect::<Vec<_>>())
+    };
+    for rule in allow {
+        let target = format!("    {} daddr {}", family(&rule.cidr), rule.cidr);
+        rules.push(match &rule.ports {
+            Ports::Any => format!("{target} accept"),
+            Ports::Tcp(list) => format!("{target} tcp dport {} accept", ports(list)),
+            Ports::Udp(list) => format!("{target} udp dport {} accept", ports(list)),
+        });
     }
-    if !allow6.is_empty() {
-        rules.push(format!("    ip6 daddr {} accept", set(&allow6)));
+    for cidr in deny.iter().chain(attached) {
+        rules.push(format!("    {} daddr {cidr} reject", family(cidr)));
     }
     rules.push(format!("    ip daddr {} reject", fixed(&BLOCKED_V4)));
     rules.push(format!("    ip6 daddr {} reject", fixed(&BLOCKED_V6)));
@@ -264,8 +617,12 @@ fn load_firewall(net: NetRef) -> Result<(), RigError> {
     let helper = crate::session_ns::helper()
         .ok_or_else(|| RigError::new("a root runtime has no sandbox helper"))?;
     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    let allow = rig_core::core::env::var(ALLOW_ENV).unwrap_or_default();
-    let rules = ruleset(&resolv, &allow);
+    let allow = parse_allow(&rig_core::core::env::var(ALLOW_ENV).unwrap_or_default())
+        .map_err(|e| RigError::new(format!("{ALLOW_ENV}: {e}")))?;
+    let deny = parse_deny(&rig_core::core::env::var(DENY_ENV).unwrap_or_default())
+        .map_err(|e| RigError::new(format!("{DENY_ENV}: {e}")))?;
+    let allow = resolve_allow(&allow, &lookup_host);
+    let rules = ruleset(&resolv, &allow, &deny, &attached_networks());
     let mut child = Command::new(&helper)
         .args([
             crate::session_ns::HELPER_ARG,
@@ -407,18 +764,42 @@ mod tests {
 
     #[test]
     fn the_firewall_blocks_the_pod_and_metadata_but_not_dns() {
+        let allow = parse_allow(
+            "192.168.8.100/32:tcp:443,22 [2001:db8:1::/48]:udp:5000-5010;10.9.0.0/16:any postgresql.postgresql.svc.cluster.local:tcp:5432 nowhere.invalid:tcp:1",
+        )
+        .unwrap();
+        let allow = resolve_allow(&allow, &|host| match host {
+            "postgresql.postgresql.svc.cluster.local" => vec!["10.43.12.7".parse().unwrap()],
+            _ => vec![],
+        });
+        let deny = parse_deny("51.255.95.233;[2001:41d0:1004:25e9::/64]").unwrap();
+        let attached = [Cidr::parse("10.42.0.0/24").unwrap()];
         let rules = ruleset(
             "search svc.cluster.local\nnameserver 10.43.0.10\nnameserver fd00::a\n",
-            "10.9.0.0/16, bogus, 2001:db8:1::/48",
+            &allow,
+            &deny,
+            &attached,
         );
         assert!(rules.starts_with("flush ruleset\n"));
         assert!(
             rules.contains("ip daddr { 10.43.0.10 } meta l4proto { tcp, udp } th dport 53 accept")
         );
         assert!(rules.contains("ip6 daddr { fd00::a } meta l4proto"));
-        assert!(rules.contains("ip daddr { 10.9.0.0/16 } accept"));
-        assert!(rules.contains("ip6 daddr { 2001:db8:1::/48 } accept"));
-        assert!(!rules.contains("bogus"));
+        assert!(rules.contains("ip daddr 192.168.8.100/32 tcp dport { 443, 22 } accept"));
+        assert!(rules.contains("ip6 daddr 2001:db8:1::/48 udp dport { 5000-5010 } accept"));
+        assert!(rules.contains("ip daddr 10.9.0.0/16 accept"));
+        assert!(rules.contains("ip daddr 10.43.12.7/32 tcp dport { 5432 } accept"));
+        assert!(
+            !rules.contains("dport { 1 }"),
+            "an unresolved host opens nothing"
+        );
+        assert!(rules.contains("ip daddr 51.255.95.233/32 reject"));
+        assert!(rules.contains("ip6 daddr 2001:41d0:1004:25e9::/64 reject"));
+        assert!(rules.contains("ip daddr 10.42.0.0/24 reject"));
+        assert!(rules.contains("nd-neighbor-solicit"));
+        // The runtime image has no /etc/protocols: nft resolves no protocol
+        // names beyond its own keywords.
+        assert!(!rules.contains("ipv6-icmp"));
         for blocked in [
             "169.254.0.0/16",
             "10.0.0.0/8",
@@ -427,12 +808,50 @@ mod tests {
         ] {
             assert!(rules.contains(blocked), "{blocked}");
         }
-        // DNS and the operator's list come before the blocks.
-        let dns = rules.find("dport 53").unwrap();
-        let block = rules.find("10.0.0.0/8").unwrap();
-        assert!(dns < block);
-        let bare = ruleset("", "");
+        // Neighbour discovery, DNS and the operator's allows come before every
+        // block, and the node's addresses before the fixed ones.
+        let at = |needle: &str| rules.find(needle).unwrap();
+        assert!(at("nd-neighbor-solicit") < at("ff00::/8"));
+        assert!(at("dport 53") < at("51.255.95.233"));
+        assert!(at("192.168.8.100") < at("51.255.95.233"));
+        assert!(at("51.255.95.233") < at("10.0.0.0/8"));
+        let bare = ruleset("", &[], &[], &[]);
         assert!(!bare.contains("dport 53") && bare.contains("reject"));
+    }
+
+    #[test]
+    fn the_operator_lists_are_validated_in_full() {
+        for bad in [
+            "192.168.8.100",
+            "192.168.8.100/33:tcp:443",
+            "192.168.8.1/24:tcp:443",
+            "192.168.8.100/32:tcp:0",
+            "192.168.8.100/32:tcp:70000",
+            "192.168.8.100/32:tcp:443-80",
+            "192.168.8.100/32:icmp:1",
+            "bogus:tcp:443",
+            "gitlab.example.com",
+            "-bad-.example.com:tcp:443",
+            "1.2.3.400:tcp:443",
+            "[2001:db8::/48:tcp:443",
+        ] {
+            assert!(parse_allow(bad).is_err(), "{bad}");
+        }
+        // What deploy.nix sets for production parses.
+        assert_eq!(parse_allow("51.255.95.233/32:tcp:80,443;[2001:41d0:1004:25e9::1/128]:tcp:80,443;192.168.8.100/32:tcp:443;postgresql.postgresql.svc.cluster.local:tcp:5432").unwrap().len(), 4);
+        assert_eq!(
+            parse_deny("51.255.95.233/32;[2001:41d0:1004:25e9::/64]")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(parse_deny("10.0.0.0/8:tcp:443").is_err());
+        assert!(parse_deny("10.0.0.1/8").is_err());
+        assert_eq!(parse_deny("").unwrap(), vec![]);
+        assert_eq!(
+            Cidr::of("10.42.0.7".parse().unwrap(), 24).to_string(),
+            "10.42.0.0/24"
+        );
     }
 
     #[test]

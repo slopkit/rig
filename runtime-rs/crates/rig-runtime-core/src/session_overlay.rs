@@ -156,6 +156,7 @@ impl SessionRegistry {
             Err(err) => {
                 remove_tree(&staging);
                 let _ = fs::remove_dir_all(self.data_dir().join("workdirs").join(&id));
+                let _ = fs::remove_dir_all(self.data_dir().join("sessions").join(&id));
                 return Err(err);
             }
         };
@@ -247,7 +248,8 @@ struct Unpacked {
 }
 
 /// Read every part: the home into `<staging>/home`, the workdir into the new
-/// session's persistent workdir, store paths into the shared store.
+/// session's persistent workdir, store paths into the new session's own
+/// store overlay.
 fn unpack_fork(
     parts: &Path,
     data_dir: &Path,
@@ -260,9 +262,17 @@ fn unpack_fork(
         fs::create_dir_all(dir)
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
     }
-    let mut installer = rig_core::oci::import::StoreInstaller::new(
+    // The paths a session built are its own: they go to the fork's overlay
+    // (its upper and database), never into the shared store every session
+    // reads, and a path the shared store has is reused only with the same
+    // content ([`rig_core::registry::store_trust`]).
+    let (lower, upper, state) = crate::session_fs::seed_session_store(data_dir, id)
+        .map_err(|e| RigError::new(format!("cannot create the fork's store: {e}")))?;
+    let mut installer = rig_core::oci::import::StoreInstaller::into_overlay(
         &staging.join("store"),
-        &data_dir.join("store"),
+        &lower,
+        &upper,
+        &state,
     )?;
     let mut env = BTreeMap::new();
     let mut updates = Vec::new();

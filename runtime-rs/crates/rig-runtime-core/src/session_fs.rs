@@ -483,6 +483,34 @@ impl PendingClone {
 }
 
 /// Recursively copy the *contents* of `src` into `dest`, preserving symlinks.
+/// Create session `session_id`'s nix overlay (`sessions/<id>/nix/{upper,work,state}`)
+/// before the session exists, its database seeded from the shared store's, so
+/// a fork can install its store paths there rather than into the shared
+/// store. Returns (lower, upper, state). Session setup keeps what it finds.
+pub fn seed_session_store(
+    data_dir: &Path,
+    session_id: &str,
+) -> std::io::Result<(PathBuf, PathBuf, PathBuf)> {
+    let nix_dir = SessionFsLayout::new(data_dir, session_id)
+        .session_dir
+        .join("nix");
+    let (upper, work, state) = (
+        nix_dir.join("upper"),
+        nix_dir.join("work"),
+        nix_dir.join("state"),
+    );
+    for dir in [&upper, &work, &state] {
+        std::fs::create_dir_all(dir)?;
+    }
+    let shared = data_dir.join("store");
+    let shared_db = shared.join("nix/var/nix/db");
+    let dest_db = state.join("db");
+    if shared_db.exists() && !dest_db.exists() {
+        copy_dir_contents(&shared_db, &dest_db)?;
+    }
+    Ok((shared.join("nix/store"), upper, state))
+}
+
 fn copy_dir_contents(src: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src)? {

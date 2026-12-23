@@ -6,13 +6,23 @@
 # There is no Bun in the runtime.
 
 FROM nixos/nix:2.28.3
+# passt (pasta) and nftables carry every session's network on a root runtime,
+# so they are pinned: the nixpkgs revision of this repo's flake.lock, and the
+# versions it must yield. Bump both together and track passt's advisories
+# (https://passt.top, its git log and the distro trackers) when you do.
+ARG NETWORK_NIXPKGS=23bf3288d87fd6d46b0f2ef6e7050b770839f5d6
+ARG PASST_VERSION=2026_07_16.090d739
+ARG NFTABLES_VERSION=1.1.7
 ENV PATH="/root/.nix-profile/bin:/usr/local/bin:${PATH}"
 RUN set -eu \
  && printf '%s\n' \
       'experimental-features = nix-command flakes' \
       'filter-syscalls = false' \
       >> /etc/nix/nix.conf \
-  && nix-env -iA nixpkgs.bashInteractive nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl nixpkgs.gzip nixpkgs.passt nixpkgs.nftables
+  && nix-env -iA nixpkgs.bashInteractive nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl nixpkgs.gzip \
+  && nix-env -f "https://github.com/NixOS/nixpkgs/archive/${NETWORK_NIXPKGS}.tar.gz" -iA passt nftables \
+  && pasta --version | grep -q "^pasta ${PASST_VERSION}" \
+  && nft --version | grep -q "v${NFTABLES_VERSION} "
 
 # Built by build-runtime-linux-x64 and gzipped to fit the artifact limit. The
 # deploy job downloads it into dist/ via its `needs` before this build runs.

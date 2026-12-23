@@ -127,6 +127,12 @@ async fn serve(config: RuntimeConfig) {
         if let Err(err) = rig_runtime_core::session_ns::uid_range() {
             exit_with(format!("{SERVICE}: {}", err.message));
         }
+        if let Err(err) = rig_runtime_core::session_secrets::check_runtime_secrets_config() {
+            exit_with(format!("{SERVICE}: {}", err.message));
+        }
+        if let Err(err) = rig_runtime_core::session_net::check_config() {
+            exit_with(format!("{SERVICE}: {}", err.message));
+        }
     }
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let registry = match SessionRegistry::new(

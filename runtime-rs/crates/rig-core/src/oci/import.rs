@@ -19,6 +19,7 @@ use crate::oci::layer::HashingWriter;
 use crate::oci::manifest::{layer_store_path_info, ImageManifest, StorePathInfo};
 use crate::oci::nar::tar_to_nar;
 use crate::registry::local_images::realized_store_path;
+use crate::registry::store_trust::StoreTarget;
 
 /// What an import did.
 #[derive(Debug, Clone)]
@@ -72,6 +73,7 @@ fn import_into<R: Read>(
         .map_err(|e| RigError::new(format!("cannot create {}: {e}", nar_dir.display())))?;
     let mut copied = Vec::new();
     let mut skipped = 0;
+    let target = StoreTarget::chroot(dest_store);
     let present = |layer: &crate::oci::manifest::Descriptor| {
         partial
             && layer_store_path_info(layer)
@@ -85,7 +87,8 @@ fn import_into<R: Read>(
             let info = layer_store_path_info(layer).ok_or_else(|| {
                 RigError::new(format!("layer {} names no store path", layer.digest))
             })?;
-            if realized_store_path(dest_store, &info.store_path).exists() {
+            // A present path is reused only with this layer's content.
+            if target.reuse(&info.store_path, &info.nar_hash)? {
                 skipped += 1;
                 return Ok(());
             }
@@ -99,11 +102,19 @@ fn import_into<R: Read>(
         .map_err(|e| RigError::new(format!("the archive's card is invalid: {e}")))?;
     let config: ImageConfig = serde_json::from_slice(&archive.config)
         .map_err(|e| RigError::new(format!("the archive's image config is invalid: {e}")))?;
+    let infos = manifest_infos(&archive.manifest);
+    // The layers a partial archive left out are the receiver's: they must be
+    // what this image names too.
+    target.check_all(
+        infos
+            .iter()
+            .map(|info| (info.store_path.as_str(), info.nar_hash.as_str())),
+    )?;
 
     install(
         staging,
-        &manifest_infos(&archive.manifest),
-        dest_store,
+        &infos,
+        &format!("local?root={}", dest_store.display()),
         &copied,
     )?;
     Ok(Imported {
@@ -115,11 +126,12 @@ fn import_into<R: Read>(
     })
 }
 
-/// `nix copy` the NARs staged under `<staging>/cache/nar` into `dest_store`.
+/// `nix copy` the NARs staged under `<staging>/cache/nar` into the store at
+/// `dest_url`.
 pub(crate) fn install(
     staging: &Path,
     infos: &[StorePathInfo],
-    dest_store: &Path,
+    dest_url: &str,
     copied: &[String],
 ) -> Result<(), RigError> {
     if copied.is_empty() {
@@ -128,7 +140,7 @@ pub(crate) fn install(
     let cache = staging.join("cache");
     write_cache_metadata(&cache, infos)?;
     let url = format!("file://{}", cache.display());
-    rig_nix::cache::copy_from_cache(&url, dest_store, copied)
+    rig_nix::cache::copy_from_cache_to(&url, dest_url, copied)
         .map_err(|e| RigError::new(e.message))?;
     Ok(())
 }
@@ -148,7 +160,8 @@ pub(crate) fn manifest_infos(manifest: &ImageManifest) -> Vec<StorePathInfo> {
 /// has are not decoded.
 pub struct StoreInstaller {
     staging: PathBuf,
-    dest_store: PathBuf,
+    target: StoreTarget,
+    dest_url: String,
     infos: Vec<StorePathInfo>,
     copied: Vec<String>,
     skipped: usize,
@@ -156,11 +169,41 @@ pub struct StoreInstaller {
 
 impl StoreInstaller {
     pub fn new(staging: &Path, dest_store: &Path) -> Result<Self, RigError> {
+        Self::to_store(
+            staging,
+            StoreTarget::chroot(dest_store),
+            format!("local?root={}", dest_store.display()),
+        )
+    }
+
+    /// Install into a session's overlay store instead of a chroot: paths the
+    /// shared `lower` store has stay there (when their content matches); new
+    /// ones go to the session's `upper` and its database in `state`, never
+    /// into the store other sessions read.
+    pub fn into_overlay(
+        staging: &Path,
+        lower: &Path,
+        upper: &Path,
+        state: &Path,
+    ) -> Result<Self, RigError> {
+        Self::to_store(
+            staging,
+            StoreTarget::overlay(lower, upper, state),
+            format!(
+                "local?store=/nix/store&real={}&state={}",
+                upper.display(),
+                state.display()
+            ),
+        )
+    }
+
+    fn to_store(staging: &Path, target: StoreTarget, dest_url: String) -> Result<Self, RigError> {
         fs::create_dir_all(nar_dir(staging))
             .map_err(|e| RigError::new(format!("cannot create {}: {e}", staging.display())))?;
         Ok(Self {
             staging: staging.to_path_buf(),
-            dest_store: dest_store.to_path_buf(),
+            target,
+            dest_url,
             infos: Vec::new(),
             copied: Vec::new(),
             skipped: 0,
@@ -169,9 +212,7 @@ impl StoreInstaller {
 
     /// Decode one layer; `false` when the store already has the path.
     pub fn add(&mut self, info: StorePathInfo, layer: &mut dyn Read) -> Result<bool, RigError> {
-        if crate::registry::local_images::realized_store_path(&self.dest_store, &info.store_path)
-            .exists()
-        {
+        if self.target.reuse(&info.store_path, &info.nar_hash)? {
             self.skipped += 1;
             return Ok(false);
         }
@@ -183,7 +224,7 @@ impl StoreInstaller {
 
     /// Copy everything decoded into the store; returns (copied, skipped).
     pub fn finish(self) -> Result<(Vec<String>, usize), RigError> {
-        let result = install(&self.staging, &self.infos, &self.dest_store, &self.copied);
+        let result = install(&self.staging, &self.infos, &self.dest_url, &self.copied);
         let _ = fs::remove_dir_all(&self.staging);
         result.map(|_| (self.copied, self.skipped))
     }
@@ -307,6 +348,12 @@ mod tests {
             });
         }
         infos[0].references = vec![infos[1].store_path.clone()];
+        // Registered as nix registers them, so the store can vouch for them.
+        let registered: Vec<(&str, &str)> = infos
+            .iter()
+            .map(|info| (info.store_path.as_str(), info.nar_hash.as_str()))
+            .collect();
+        crate::registry::store_trust::tests::fake_store(&store, &registered);
         let config = ImageConfig {
             kind: "agent".into(),
             name: "demo".into(),
@@ -389,6 +436,29 @@ mod tests {
         assert!(imported.copied.is_empty());
         assert_eq!(imported.skipped, 2);
         assert_eq!(imported.config.store_path, f.config.store_path);
+    }
+
+    #[test]
+    fn a_present_path_with_other_content_fails_the_import() {
+        let f = fixture();
+        // The receiver holds the same path names, registered with other
+        // content: another upload or a fork put them there first.
+        let dest = f._dir.path().join("planted");
+        let planted: Vec<(&str, &str)> = f
+            .infos
+            .iter()
+            .map(|info| {
+                (
+                    info.store_path.as_str(),
+                    "sha256:0000000000000000000000000000000000000000000000000000",
+                )
+            })
+            .collect();
+        crate::registry::store_trust::tests::fake_store(&dest, &planted);
+        let (bytes, _) = archive(&f, &f.infos);
+        let err = import_archive(&bytes[..], "x86_64-linux", &dest, &f._dir.path().join("s"))
+            .unwrap_err();
+        assert!(err.message.contains("other content"), "{}", err.message);
     }
 
     #[test]

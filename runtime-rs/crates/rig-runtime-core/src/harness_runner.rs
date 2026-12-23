@@ -2,7 +2,8 @@
 //! Ported from `runtime/src/harness-runner.ts`.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -158,19 +159,168 @@ fn set_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
 ///
 /// `root` must be the immutable materialized root, never the session's home:
 /// the manifest decides which host variables the session gets. A host
-/// variable reaches it only when the operator lists the name for `agent`
-/// ([`crate::session_secrets::runtime_env_allowed`]).
+/// variable reaches it only when the operator lists the name for where the
+/// root came from ([`crate::session_secrets::LayerOrigin`]); `agent` counts
+/// only on a runtime that is not root.
 pub fn session_secrets_for_root(root: &Path, agent: &str) -> Vec<(String, String)> {
-    let manifest = root.join("secretspec.toml");
-    let allowed = crate::session_secrets::runtime_env_allowed(agent);
-    rig_core::session::secrets::load_declared_secret_values_with(&manifest, root, &allowed)
-        .map(|values| {
-            values
-                .into_iter()
-                .filter(|(_, value)| !value.is_empty())
-                .collect()
+    let origin = crate::session_secrets::LayerOrigin::of_root(root, agent);
+    let allowed = crate::session_secrets::runtime_env_allowed(&origin);
+    // The resolver reads by path; the layer is an image anyone may publish, so
+    // it reads a private copy taken beneath the layer, no link followed.
+    let copy = match LayerManifests::copy(root) {
+        Ok(Some(copy)) => copy,
+        Ok(None) => return Vec::new(),
+        Err(err) => {
+            runtime_log(format!(
+                "{}: no layer secrets: {}",
+                root.display(),
+                err.message
+            ));
+            return Vec::new();
+        }
+    };
+    rig_core::session::secrets::load_declared_secret_values_with(
+        &copy.dir.join("secretspec.toml"),
+        &copy.dir,
+        &allowed,
+    )
+    .map(|values| {
+        values
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// A layer's `secretspec.toml`, every manifest its `project.extends` names
+/// and its `.env`, copied into a private directory (removed on drop). Each is
+/// read beneath the layer root with no symlink followed and must be a regular
+/// file; an `extends` that leaves the layer is refused.
+struct LayerManifests {
+    dir: PathBuf,
+}
+
+impl Drop for LayerManifests {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const LAYER_FILE_LIMIT: u64 = 1 << 20;
+const LAYER_MANIFEST_LIMIT: usize = 64;
+
+impl LayerManifests {
+    /// `Ok(None)` when the layer declares no manifest.
+    fn copy(root: &Path) -> Result<Option<Self>, RigError> {
+        let layer = crate::beneath::Root::open(root)
+            .map_err(|e| RigError::new(format!("cannot open the layer: {e}")))?;
+        let read = |rel: &Path| -> std::io::Result<Vec<u8>> {
+            layer
+                .read_file(rel, LAYER_FILE_LIMIT, false)
+                .map(|(bytes, _)| bytes)
+        };
+        let first = PathBuf::from("secretspec.toml");
+        let manifest = match read(&first) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(RigError::new(format!("secretspec.toml: {e}"))),
+        };
+        let dir = std::env::temp_dir().join(format!("rig-layer-secrets-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| RigError::new(format!("cannot create {}: {e}", dir.display())))?;
+        let copy = Self { dir };
+        let mut queue = vec![(first, manifest)];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some((rel, bytes)) = queue.pop() {
+            if !seen.insert(rel.clone()) {
+                continue;
+            }
+            if seen.len() > LAYER_MANIFEST_LIMIT {
+                return Err(RigError::new("too many manifests in the extends chain"));
+            }
+            copy.write(&rel, &bytes)?;
+            for next in extends_of(&rel, &bytes)? {
+                if seen.contains(&next) {
+                    continue;
+                }
+                let bytes =
+                    read(&next).map_err(|e| RigError::new(format!("{}: {e}", next.display())))?;
+                queue.push((next, bytes));
+            }
+        }
+        match read(Path::new(".env")) {
+            Ok(bytes) => copy.write(Path::new(".env"), &bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(RigError::new(format!(".env: {e}"))),
+        }
+        Ok(Some(copy))
+    }
+
+    fn write(&self, rel: &Path, bytes: &[u8]) -> Result<(), RigError> {
+        let path = self.dir.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| RigError::new(format!("cannot create {}: {e}", parent.display())))?;
+        }
+        std::fs::write(&path, bytes)
+            .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))
+    }
+}
+
+/// The manifests `rel` extends, as paths relative to the layer root.
+fn extends_of(rel: &Path, bytes: &[u8]) -> Result<Vec<PathBuf>, RigError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| RigError::new(format!("{} is not UTF-8", rel.display())))?;
+    let value: toml::Value =
+        toml::from_str(text).map_err(|e| RigError::new(format!("{}: {e}", rel.display())))?;
+    let Some(list) = value
+        .get("project")
+        .and_then(|project| project.get("extends"))
+        .and_then(toml::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    let base = rel.parent().unwrap_or(Path::new(""));
+    list.iter()
+        .filter_map(toml::Value::as_str)
+        .map(|entry| {
+            let joined = base.join(entry);
+            let joined = if entry.ends_with(".toml") {
+                joined
+            } else {
+                joined.join("secretspec.toml")
+            };
+            within_layer(&joined).ok_or_else(|| {
+                RigError::new(format!(
+                    "{}: extends '{entry}' leaves the layer",
+                    rel.display()
+                ))
+            })
         })
-        .unwrap_or_default()
+        .collect()
+}
+
+/// `path` with `.` and `..` folded, or `None` when it is absolute or climbs
+/// out of the layer root.
+fn within_layer(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => out.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
 }
 
 /// The agent's declared context→env map from its materialized `runtime.json`
@@ -1134,6 +1284,59 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(session_secrets_for_root(&dir, "a").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_layer_cannot_point_its_secrets_outside_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = dir.path().join("layer");
+        std::fs::create_dir_all(layer.join("secrets")).unwrap();
+        std::fs::write(
+            layer.join("secretspec.toml"),
+            "[project]\nname = \"x\"\nrevision = \"1.0\"\nextends = [\"./secrets/a.toml\"]\n[profiles.default]\nA = { description = \"a\", required = false }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            layer.join("secrets/a.toml"),
+            "[project]\nname = \"a\"\nrevision = \"1.0\"\n[profiles.default]\nB = { description = \"b\", required = false }\n",
+        )
+        .unwrap();
+        std::fs::write(layer.join(".env"), "A=from-layer\nB=from-extends\n").unwrap();
+        let copy = LayerManifests::copy(&layer).unwrap().unwrap();
+        assert!(copy.dir.join("secrets/a.toml").is_file());
+        assert_eq!(
+            std::fs::read_to_string(copy.dir.join(".env")).unwrap(),
+            "A=from-layer\nB=from-extends\n"
+        );
+        let copied = copy.dir.clone();
+        drop(copy);
+        assert!(!copied.exists());
+
+        // A `.env` that links to a root-readable file is refused, not read.
+        let secret = dir.path().join("service-account-token");
+        std::fs::write(&secret, "A=stolen\n").unwrap();
+        std::fs::remove_file(layer.join(".env")).unwrap();
+        std::os::unix::fs::symlink(&secret, layer.join(".env")).unwrap();
+        assert!(LayerManifests::copy(&layer).is_err());
+        assert!(session_secrets_for_root(&layer, "a").is_empty());
+
+        // So is a linked manifest and an extends that climbs out.
+        std::fs::remove_file(layer.join(".env")).unwrap();
+        std::fs::write(
+            layer.join("secrets/a.toml"),
+            "[project]\nname = \"a\"\nextends = [\"../../outside.toml\"]\n",
+        )
+        .unwrap();
+        let err = LayerManifests::copy(&layer).err().unwrap();
+        assert!(err.message.contains("leaves the layer"), "{}", err.message);
+        std::fs::remove_file(layer.join("secretspec.toml")).unwrap();
+        std::os::unix::fs::symlink(&secret, layer.join("secretspec.toml")).unwrap();
+        assert!(LayerManifests::copy(&layer).is_err());
+        assert_eq!(
+            within_layer(Path::new("a/../b/./c")),
+            Some(PathBuf::from("b/c"))
+        );
+        assert_eq!(within_layer(Path::new("/etc/x")), None);
     }
 
     #[test]

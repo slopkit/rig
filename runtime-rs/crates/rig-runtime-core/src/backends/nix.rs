@@ -72,6 +72,32 @@ fn session_agent_source(agent: &str, workspace_root: &Path) -> AgentSource {
     }
 }
 
+/// A root runtime evaluates and builds a catalog as root, with no sandbox and
+/// no daemon: an impure flake reads any file (`path:/…` inputs land in the
+/// store every session reads) and its builders run as root. So it never
+/// builds one from under the data dir, where every tenant's sessions write
+/// (workdirs, homes, overlays), whoever asks. The routes also refuse a
+/// client workspace from any token but the administrative one.
+fn catalog_build_refusal(workspace: &Path, data_dir: &Path) -> Result<(), RigError> {
+    refuse_catalog_under(workspace, data_dir, crate::session_ns::runtime_is_root())
+}
+
+fn refuse_catalog_under(workspace: &Path, data_dir: &Path, root: bool) -> Result<(), RigError> {
+    if !root {
+        return Ok(());
+    }
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (workspace, data_dir) = (canonical(workspace), canonical(data_dir));
+    if workspace.starts_with(&data_dir) {
+        return Err(RigError::new(format!(
+            "a root runtime builds no catalog from {}: sessions write there",
+            workspace.display()
+        )));
+    }
+    Ok(())
+}
+
 /// A client-supplied workspace must be an absolute directory holding a flake;
 /// anything else is refused rather than silently building the runtime's own.
 fn workspace_dir(dir: &str) -> Result<PathBuf, RigError> {
@@ -119,7 +145,10 @@ impl NixBackend {
             };
             match source {
                 AgentSource::Image(reference) => backend.resolve_image_outputs(&reference, pull),
-                AgentSource::Catalog(name) => backend.resolve_catalog_outputs(&name),
+                AgentSource::Catalog(name) => {
+                    catalog_build_refusal(&backend.workspace_root, &backend.data_dir)?;
+                    backend.resolve_catalog_outputs(&name)
+                }
             }
         })
         .await
@@ -631,6 +660,17 @@ mod tests {
     fn a_client_workspace_must_be_an_absolute_flake_directory() {
         let dir = tempfile::tempdir().unwrap();
         assert!(workspace_dir("relative/dir").is_err());
+        // A root runtime builds nothing from where sessions write, through a
+        // link either.
+        let data = tempfile::tempdir().unwrap();
+        let tenant = data.path().join("workdirs/mine");
+        std::fs::create_dir_all(&tenant).unwrap();
+        let link = dir.path().join("looks-elsewhere");
+        std::os::unix::fs::symlink(&tenant, &link).unwrap();
+        assert!(refuse_catalog_under(&tenant, data.path(), true).is_err());
+        assert!(refuse_catalog_under(&link, data.path(), true).is_err());
+        assert!(refuse_catalog_under(dir.path(), data.path(), true).is_ok());
+        assert!(refuse_catalog_under(&tenant, data.path(), false).is_ok());
         let err = workspace_dir(&dir.path().to_string_lossy()).unwrap_err();
         assert!(err.message.contains("no flake.nix"), "{}", err.message);
         std::fs::write(dir.path().join("flake.nix"), "{}").unwrap();

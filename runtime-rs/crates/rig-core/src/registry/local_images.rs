@@ -68,7 +68,172 @@ pub fn open_rig_db(data_dir: &Path) -> Result<Connection, RigError> {
          );
          CREATE INDEX IF NOT EXISTS image_digests_digest ON image_digests(digest);",
     )?;
+    // Where a record came from: `pull` (fetched from the registry its key
+    // names) or `upload:<tenant>` (`POST /v1/images`). Rows from before the
+    // column are pulls: no upload path existed outside the administrative
+    // token.
+    let has_source: bool = db
+        .prepare("SELECT 1 FROM pragma_table_info('images') WHERE name = 'source'")?
+        .exists([])?;
+    if !has_source {
+        db.execute_batch("ALTER TABLE images ADD COLUMN source TEXT NOT NULL DEFAULT 'pull'")?;
+    }
     Ok(db)
+}
+
+/// `images.source` of a registry pull.
+pub const SOURCE_PULL: &str = "pull";
+/// `images.source` of an image file imported on this machine.
+pub const SOURCE_IMPORT: &str = "import";
+/// Key prefix of an uploaded image (`upload/<tenant>/<name>:<tag>`).
+pub const UPLOAD_PREFIX: &str = "upload/";
+
+/// The inventory key of an image `tenant` uploaded: never a registry ref, so
+/// an upload satisfies no ref but its own.
+pub fn upload_key(tenant: &str, name: &str, tag: &str) -> String {
+    let clean = |raw: &str| -> String {
+        raw.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    };
+    format!(
+        "{UPLOAD_PREFIX}{}/{}:{}",
+        clean(tenant),
+        clean(name),
+        clean(tag)
+    )
+}
+
+/// Record an image `tenant` uploaded under [`upload_key`], with only the
+/// digest the upload was verified to have (`manifest_digest`): a card may
+/// claim any digest, and a claimed one would answer another image's pin.
+pub fn record_uploaded_image(
+    db: &mut Connection,
+    pulled: &PulledImage,
+    tenant: &str,
+    manifest_digest: &str,
+) -> Result<(), RigError> {
+    let named = card_digests(&pulled.card)
+        .into_iter()
+        .any(|(_, digest)| digest == manifest_digest);
+    if !named {
+        return Err(RigError::new(format!(
+            "the image's card does not name its own digest {manifest_digest}"
+        )));
+    }
+    let mut card = pulled.card.clone();
+    card.systems.iter_mut().for_each(|systems| {
+        systems.retain(|_, closure| closure.digest.as_deref() == Some(manifest_digest))
+    });
+    if card.digest.as_deref() != Some(manifest_digest) {
+        card.digest = None;
+    }
+    let key = upload_key(tenant, &card.name, &card.tag);
+    record_image(
+        db,
+        &PulledImage {
+            image: key,
+            card,
+            ..pulled.clone()
+        },
+        &format!("upload:{tenant}"),
+    )
+}
+
+/// Record an image file imported on this machine (`rig agent import`) under
+/// `<name>:<tag>`, never the registry ref its card claims: it answers its own
+/// name but is no pull, so it matches no registry repository.
+pub fn record_imported_image(db: &mut Connection, pulled: &PulledImage) -> Result<(), RigError> {
+    let key = format!("{}:{}", pulled.card.name, pulled.card.tag);
+    if key.contains("://") || key.starts_with(UPLOAD_PREFIX) || key.contains('/') {
+        return Err(RigError::new(format!(
+            "the image's card names '{key}', not a plain name:tag"
+        )));
+    }
+    record_image(
+        db,
+        &PulledImage {
+            image: key,
+            ..pulled.clone()
+        },
+        SOURCE_IMPORT,
+    )
+}
+
+/// The registry repository a pulled record names (`host[/path]/<name>`,
+/// without scheme, kind, tag or digest), when the record is a pull.
+pub fn pulled_repository(image: &str) -> Option<String> {
+    if image.starts_with(UPLOAD_PREFIX) {
+        return None;
+    }
+    let bare = image
+        .strip_prefix("https://")
+        .or_else(|| image.strip_prefix("http://"))
+        .or_else(|| image.strip_prefix("s3://"))
+        .unwrap_or(image);
+    // `repo/<agents|layers>/<name>/<tags|digests>/<x>`.
+    let parts: Vec<&str> = bare.split('/').collect();
+    if parts.len() >= 5 {
+        let n = parts.len();
+        if matches!(parts[n - 4], "agents" | "layers") && matches!(parts[n - 2], "tags" | "digests")
+        {
+            return Some(format!("{}/{}", parts[..n - 4].join("/"), parts[n - 3]));
+        }
+    }
+    // OCI: `host/path[:tag][@digest]`.
+    let no_digest = bare.split('@').next().unwrap_or(bare);
+    let last_slash = no_digest.rfind('/')?;
+    let repo = match no_digest[last_slash..].rfind(':') {
+        Some(colon) => &no_digest[..last_slash + colon],
+        None => no_digest,
+    };
+    repo.contains('.').then(|| repo.to_string())
+}
+
+/// One registry pull that installed a materialized root: the repository its
+/// key names and every digest recorded for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PulledFrom {
+    pub repository: String,
+    pub digests: Vec<String>,
+}
+
+/// The registry pulls that installed `materialize_store_path` (one per pulled
+/// record that names it). Uploads and workspace builds name none: they are
+/// nobody's registry.
+pub fn pulls_of_materialize(
+    db: &Connection,
+    materialize_store_path: &str,
+) -> Result<Vec<PulledFrom>, RigError> {
+    let mut stmt = db.prepare(
+        "SELECT id, image FROM images WHERE source = 'pull' AND materialize_store_path = ?",
+    )?;
+    let rows = stmt
+        .query_map([materialize_store_path], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for (id, image) in rows {
+        let Some(repository) = pulled_repository(&image) else {
+            continue;
+        };
+        let mut digests = db.prepare("SELECT digest FROM image_digests WHERE image_id = ?")?;
+        let digests = digests
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        out.push(PulledFrom {
+            repository,
+            digests,
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -181,6 +346,16 @@ fn units_from_pull(pulled: &PulledImage) -> Vec<(String, String)> {
 }
 
 pub fn record_pulled_image(db: &mut Connection, pulled: &PulledImage) -> Result<(), RigError> {
+    if pulled.image.starts_with(UPLOAD_PREFIX) {
+        return Err(RigError::new(format!(
+            "{} is an upload's key, not a registry ref",
+            pulled.image
+        )));
+    }
+    record_image(db, pulled, SOURCE_PULL)
+}
+
+fn record_image(db: &mut Connection, pulled: &PulledImage, source: &str) -> Result<(), RigError> {
     let card = &pulled.card;
     // `card.tag ?? "latest"`: an absent tag was already defaulted to `latest`
     // by deserialization, so an explicit empty tag is preserved here.
@@ -190,9 +365,10 @@ pub fn record_pulled_image(db: &mut Connection, pulled: &PulledImage) -> Result<
     tx.execute(
         "INSERT INTO images (
            kind, name, tag, repo, image, card_json, store_path,
-           materialize_store_path, size_bytes, pulled_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+           materialize_store_path, size_bytes, pulled_at, source
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?)
          ON CONFLICT(image) DO UPDATE SET
+           source = excluded.source,
            kind = excluded.kind,
            name = excluded.name,
            tag = excluded.tag,
@@ -212,6 +388,7 @@ pub fn record_pulled_image(db: &mut Connection, pulled: &PulledImage) -> Result<
             pulled.store_path,
             pulled.materialize_store_path,
             card.size_bytes as i64,
+            source,
         ],
     )?;
     let image_id: i64 = tx.query_row(
@@ -309,7 +486,7 @@ pub fn find_local_pull(db: &Connection, raw: &str) -> Result<Option<LocalPull>, 
             .query_row(
                 "SELECT i.image, d.card_json FROM image_digests d
                  JOIN images i ON i.id = d.image_id WHERE d.digest = ?
-                 ORDER BY d.recorded_at DESC LIMIT 1",
+                 ORDER BY (i.source = 'pull') DESC, (i.source = 'import') DESC, d.recorded_at DESC LIMIT 1",
                 [&digest],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -469,7 +646,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
             if let Some(row) = query_local_image(
                 db,
                 "SELECT id, kind, name, tag, image, store_path FROM images
-                 WHERE kind = 'agent' AND name = ? AND tag = ?",
+                 WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?",
                 rusqlite::params![name, tag],
             )? {
                 return Ok(row);
@@ -477,11 +654,28 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
         }
     }
 
+    // A ref that names its repository is answered only by a pull recorded
+    // under that very key: an import, an upload or a pull from another
+    // registry that shares the image's name is not it.
+    if trimmed.contains('/') {
+        if let Ok(reference) = parse_image_ref(trimmed, None, ImageKind::Agent) {
+            let key = crate::core::image_ref::format_image_ref(&reference);
+            if let Some(row) = query_local_image(
+                db,
+                "SELECT id, kind, name, tag, image, store_path FROM images
+                 WHERE kind = 'agent' AND source = 'pull' AND image = ?",
+                [&key],
+            )? {
+                return Ok(row);
+            }
+        }
+        return Err(RigError::new(format!("pulled agent not found: {trimmed}")));
+    }
     if let Ok(reference) = parse_image_ref(trimmed, None, ImageKind::Agent) {
         if let Some(row) = query_local_image(
             db,
             "SELECT id, kind, name, tag, image, store_path FROM images
-             WHERE kind = 'agent' AND name = ? AND tag = ?",
+             WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? AND tag = ?",
             rusqlite::params![reference.name, reference.tag],
         )? {
             return Ok(row);
@@ -491,7 +685,7 @@ pub fn find_local_agent(db: &Connection, raw: &str) -> Result<LocalImage, RigErr
     let matches = query_local_images(
         db,
         "SELECT id, kind, name, tag, image, store_path FROM images
-         WHERE kind = 'agent' AND name = ? ORDER BY tag",
+         WHERE kind = 'agent' AND source IN ('pull', 'import') AND name = ? ORDER BY tag",
         [trimmed],
     )?;
     match matches.len() {
@@ -1503,5 +1697,127 @@ mod tests {
             realized_store_path(Path::new("/data/store"), "/nix/store/abc123/"),
             PathBuf::from("/data/store/nix/store/abc123")
         );
+    }
+
+    #[test]
+    fn an_upload_answers_no_ref_but_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open_rig_db(dir.path()).unwrap();
+        let card = |digest: &str| -> ArtifactCard {
+            serde_json::from_value(serde_json::json!({
+                "name": "agency-developer", "tag": "latest", "kind": "agent",
+                "image": "https://repo.slopkit.dev/agents/agency-developer/tags/latest",
+                "system": "x86_64-linux", "digest": digest
+            }))
+            .unwrap()
+        };
+        let upload = PulledImage {
+            image: "ignored".into(),
+            card: card("sha256:aaaa"),
+            store_path: Some("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil".into()),
+            materialize_store_path: Some(
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil-home".into(),
+            ),
+        };
+        // A card that claims a digest the upload does not have is refused.
+        assert!(record_uploaded_image(&mut db, &upload, "jwt:t", "sha256:bbbb").is_err());
+        record_uploaded_image(&mut db, &upload, "jwt:t", "sha256:aaaa").unwrap();
+        // Neither the registry ref nor the bare name finds the upload.
+        for raw in [
+            "https://repo.slopkit.dev/agents/agency-developer/tags/latest",
+            "agency-developer:latest",
+            "agency-developer",
+        ] {
+            assert!(find_local_pull(&db, raw).unwrap().is_none(), "{raw}");
+        }
+        assert!(find_agent_materialize_path(&db, "agency-developer", dir.path()).is_none());
+        // Its own key and its verified digest do.
+        let key = upload_key("jwt:t", "agency-developer", "latest");
+        assert_eq!(key, "upload/jwt_t/agency-developer:latest");
+        assert_eq!(find_local_pull(&db, &key).unwrap().unwrap().image, key);
+        assert_eq!(
+            find_local_pull(&db, "agency-developer#sha256:aaaa")
+                .unwrap()
+                .unwrap()
+                .image,
+            key
+        );
+        // It names no registry repository, and cannot pose as a pull.
+        assert!(
+            pulls_of_materialize(&db, "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil-home")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(record_pulled_image(
+            &mut db,
+            &PulledImage {
+                image: key,
+                ..upload.clone()
+            }
+        )
+        .is_err());
+        // A real pull of the same digest wins the pin.
+        let pull = PulledImage {
+            image: "https://repo.slopkit.dev/agents/agency-developer/tags/latest".into(),
+            ..upload
+        };
+        record_pulled_image(&mut db, &pull).unwrap();
+        assert_eq!(
+            find_local_pull(&db, "agency-developer#sha256:aaaa")
+                .unwrap()
+                .unwrap()
+                .image,
+            pull.image
+        );
+        assert_eq!(
+            pulled_repository(&pull.image).as_deref(),
+            Some("repo.slopkit.dev/agency-developer")
+        );
+        assert_eq!(
+            pulled_repository("registry.example.com/team/agent:v1").as_deref(),
+            Some("registry.example.com/team/agent")
+        );
+        assert_eq!(pulled_repository("upload/jwt_t/x:latest"), None);
+        // A file imported on the machine keeps its name, never its card's ref,
+        // and is no pull either.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut db2 = open_rig_db(dir2.path()).unwrap();
+        record_imported_image(&mut db2, &pull).unwrap();
+        assert_eq!(
+            find_local_pull(&db2, "agency-developer:latest")
+                .unwrap()
+                .unwrap()
+                .image,
+            "agency-developer:latest"
+        );
+        assert!(find_local_pull(&db2, &pull.image).unwrap().is_none());
+        assert!(
+            find_local_pull(&db2, "repo.slopkit.dev/agency-developer:latest")
+                .unwrap()
+                .is_none()
+        );
+        // Nor does another registry's pull of the same name.
+        let mut other = pull.clone();
+        other.image = "https://evil.example/agents/agency-developer/tags/latest".into();
+        record_pulled_image(&mut db2, &other).unwrap();
+        assert_eq!(
+            find_local_pull(&db2, "evil.example/agency-developer:latest")
+                .unwrap()
+                .unwrap()
+                .image,
+            other.image
+        );
+        assert!(
+            find_local_pull(&db2, "repo.slopkit.dev/agency-developer:latest")
+                .unwrap()
+                .is_none()
+        );
+        assert!(pulls_of_materialize(
+            &db2,
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil-home"
+        )
+        .unwrap()
+        .iter()
+        .all(|p| p.repository != "repo.slopkit.dev/agency-developer"));
     }
 }

@@ -147,6 +147,7 @@ pub async fn spawn_handler(opts: HandlerSpawnOptions) -> HandlerSpawnResult {
             env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             session_id: opts.session_id.clone(),
             new_session: true,
+            nix_store: fs.nix_store_mount(),
             ..BwrapOpts::for_session(fs, opts.argv.clone())
         })
         .map(|argv| (argv, None)),
