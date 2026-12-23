@@ -133,6 +133,8 @@ async fn serve(config: RuntimeConfig) {
         if let Err(err) = rig_runtime_core::session_net::check_config() {
             exit_with(format!("{SERVICE}: {}", err.message));
         }
+        // Resolved again now: the operator's names may have changed.
+        rig_runtime_core::session_net::refresh_public_hosts(true).await;
     }
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let registry = match SessionRegistry::new(
@@ -432,6 +434,9 @@ fn open_tokens(
     let runner_dir = data_dir.join("runner");
     let bags =
         rig_runtime_core::token_bags::TokenBags::load(registry.identity().clone(), &runner_dir)?;
+    // Which tenant a session acts for is read from this tree (secrets and
+    // scoped network rules).
+    rig_runtime_core::session_origin::install_token_tree(bags.tree());
     Ok(TokenStore::with_durable_file(
         global.to_string(),
         TokenStore::DEFAULT_SESSION_TTL_MS,

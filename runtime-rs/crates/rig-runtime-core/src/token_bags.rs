@@ -256,10 +256,47 @@ pub struct TokenBags {
     keys: RunnerKeys,
     dir: PathBuf,
     revoked_path: PathBuf,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
+}
+
+/// A read-only view of the runner's JWT tree: who a session's token acts for
+/// ([`crate::session_origin::session_tenants`]). Shares the store's state, so
+/// mints and revocations show at once.
+#[derive(Clone)]
+pub struct TokenTree(Arc<Mutex<State>>);
+
+impl TokenTree {
+    /// `jwt:<id>` for `jti` and every token above it, `label:<label>` of the
+    /// top one (a root, which only the administrative token mints), and
+    /// `operator` when `jti` itself is administrative. Empty when the token is
+    /// unknown, revoked (itself or a parent) or its chain is broken.
+    pub fn tenants_of(&self, jti: &str) -> Vec<String> {
+        let state = self.0.lock().expect("token bags");
+        let Some(chain) = state.chain(jti) else {
+            return Vec::new();
+        };
+        if chain.iter().any(|id| state.revoked.contains(id)) {
+            return Vec::new();
+        }
+        let mut tenants: Vec<String> = chain.iter().map(|id| format!("jwt:{id}")).collect();
+        if let Some(top) = chain.last().and_then(|id| state.records.get(id)) {
+            tenants.push(format!("label:{}", top.label));
+        }
+        if state.records.get(jti).is_some_and(|record| {
+            record.session_id.is_none() && record.scopes.iter().any(|s| s == scope::ALL)
+        }) {
+            tenants.push(crate::session_origin::OPERATOR_TENANT.to_string());
+        }
+        tenants
+    }
 }
 
 impl TokenBags {
+    /// The tree view [`TokenTree`] of this store.
+    pub fn tree(&self) -> TokenTree {
+        TokenTree(self.state.clone())
+    }
+
     /// Load `<runner_dir>/tokens/*.json` and `<runner_dir>/revoked.json`. An
     /// unreadable record is an error: starting without it would revoke a token
     /// silently (and every token it minted).
@@ -312,7 +349,7 @@ impl TokenBags {
             keys: RunnerKeys::new(identity)?,
             dir,
             revoked_path,
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
         })
     }
 
@@ -960,6 +997,44 @@ mod tests {
         .unwrap();
         assert!(!text.contains(&raw));
         assert!(!text.contains(&token.bag.clone().unwrap().0));
+    }
+
+    #[test]
+    fn a_token_acts_for_its_chain_and_its_roots_label() {
+        let r = runner();
+        let (_, root) = r.mint(
+            &r.admin(),
+            MintRequest {
+                label: Some("agency".into()),
+                ..request(&[scope::SESSION_CREATE, scope::TOKENS_MINT])
+            },
+        );
+        let (_, child) = r.mint(
+            &root,
+            MintRequest {
+                label: Some("agency/developer".into()),
+                ..request(&[scope::SESSION_CREATE])
+            },
+        );
+        let (root_id, child_id) = (root.jti.clone().unwrap(), child.jti.clone().unwrap());
+        let tree = r.bags().tree();
+        // A child picks its own label, never its root's: only the root's
+        // label counts.
+        assert_eq!(
+            tree.tenants_of(&child_id),
+            [
+                format!("jwt:{child_id}"),
+                format!("jwt:{root_id}"),
+                "label:agency".to_string()
+            ]
+        );
+        assert!(tree.tenants_of("unknown").is_empty());
+        let (_, admin_jwt) = r.mint(&r.admin(), request(&[scope::ALL]));
+        assert!(tree
+            .tenants_of(admin_jwt.jti.as_deref().unwrap())
+            .contains(&"operator".to_string()));
+        r.bags().revoke(&r.admin(), &root_id).unwrap();
+        assert!(tree.tenants_of(&child_id).is_empty());
     }
 
     #[test]

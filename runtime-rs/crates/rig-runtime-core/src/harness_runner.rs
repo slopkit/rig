@@ -162,8 +162,12 @@ fn set_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
 /// variable reaches it only when the operator lists the name for where the
 /// root came from ([`crate::session_secrets::LayerOrigin`]); `agent` counts
 /// only on a runtime that is not root.
-pub fn session_secrets_for_root(root: &Path, agent: &str) -> Vec<(String, String)> {
-    let origin = crate::session_secrets::LayerOrigin::of_root(root, agent);
+pub fn session_secrets_for_root(
+    root: &Path,
+    agent: &str,
+    tenants: Vec<String>,
+) -> Vec<(String, String)> {
+    let origin = crate::session_secrets::LayerOrigin::of_root(root, agent, tenants);
     let allowed = crate::session_secrets::runtime_env_allowed(&origin);
     // The resolver reads by path; the layer is an image anyone may publish, so
     // it reads a private copy taken beneath the layer, no link followed.
@@ -1282,7 +1286,7 @@ mod tests {
     fn session_secrets_are_empty_without_a_manifest() {
         let dir = std::env::temp_dir().join(format!("rig-secrets-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(session_secrets_for_root(&dir, "a").is_empty());
+        assert!(session_secrets_for_root(&dir, "a", vec![]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1318,7 +1322,7 @@ mod tests {
         std::fs::remove_file(layer.join(".env")).unwrap();
         std::os::unix::fs::symlink(&secret, layer.join(".env")).unwrap();
         assert!(LayerManifests::copy(&layer).is_err());
-        assert!(session_secrets_for_root(&layer, "a").is_empty());
+        assert!(session_secrets_for_root(&layer, "a", vec![]).is_empty());
 
         // So is a linked manifest and an extends that climbs out.
         std::fs::remove_file(layer.join(".env")).unwrap();

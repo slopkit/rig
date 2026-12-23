@@ -223,9 +223,17 @@ static DATA_OWNER: OnceLock<(u32, u32)> = OnceLock::new();
 /// Name the data dir before [`uid_range`] is first read, so the range check
 /// refuses a range that holds the data dir's (the volume's) owner.
 pub fn set_data_dir(data_dir: &Path) {
+    let _ = DATA_DIR.set(data_dir.to_path_buf());
     if let Ok(meta) = std::fs::metadata(data_dir) {
         let _ = DATA_OWNER.set((meta.uid(), meta.gid()));
     }
+}
+
+static DATA_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// The runtime's data dir, once `main` set it ([`set_data_dir`]).
+pub fn data_dir() -> Option<&'static Path> {
+    DATA_DIR.get().map(|dir| dir.as_path())
 }
 
 /// Let session processes enter through this binary's `__rig-sandbox` mode.
@@ -1071,7 +1079,12 @@ fn helper_prefix(
     argv
 }
 
-fn spawn_holder(helper: &str, bwrap: &str, identity: Option<Identity>) -> Result<Holder, RigError> {
+fn spawn_holder(
+    session_id: &str,
+    helper: &str,
+    bwrap: &str,
+    identity: Option<Identity>,
+) -> Result<Holder, RigError> {
     // The helper is the hold too: `/proc/self/exe` resolves to the runtime.
     let exe = std::fs::canonicalize(helper)
         .map_err(|e| RigError::new(format!("cannot resolve the runtime binary: {e}")))?;
@@ -1167,7 +1180,7 @@ fn spawn_holder(helper: &str, bwrap: &str, identity: Option<Identity>) -> Result
         net_ino: if own_net { net_ino } else { 0 },
     };
     let link = match ns.net_only() {
-        Some(net) => match crate::session_net::Link::attach(net) {
+        Some(net) => match crate::session_net::Link::attach(net, session_id) {
             Ok(link) => Some(link),
             Err(err) => {
                 let _ = child.kill();
@@ -1221,7 +1234,7 @@ pub fn session_namespace(
             stale.end();
         }
     }
-    match spawn_holder(&helper, bwrap, identity) {
+    match spawn_holder(session_id, &helper, bwrap, identity) {
         Ok(holder) => {
             let ns = holder.ns;
             holders.insert(session_id.to_string(), holder);
@@ -1247,6 +1260,8 @@ pub fn session_net(session_id: &str) -> Option<NetRef> {
 
 /// End the session's namespace: every process still in it is killed.
 pub fn stop_session_namespace(session_id: &str) {
+    // The next start grants them again (`session_net::grant_session_rules`).
+    crate::session_net::forget_session_rules(session_id);
     let holder = holders()
         .lock()
         .expect("session holders")

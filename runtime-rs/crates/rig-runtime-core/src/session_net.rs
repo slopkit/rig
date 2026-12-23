@@ -33,8 +33,11 @@
 //! A root runtime without `pasta` or `nft` starts no session: it fails closed.
 //! A runtime that is not root (one user's machine) keeps sharing its network.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rig_core::core::error::RigError;
@@ -44,11 +47,33 @@ use crate::session_ns::NetRef;
 /// Operator destinations a session may reach although they are blocked, by
 /// protocol and port: `CIDR:tcp:443,22;CIDR:udp:5353;CIDR:any`, entries split
 /// by `;` or whitespace, IPv6 in brackets (`[2001:db8::/48]:tcp:443`), port
-/// ranges as `8000-8099`. A host name (`postgresql.postgresql.svc.cluster.local:tcp:5432`)
-/// stands for the addresses it resolves to when a session's firewall loads;
-/// one that does not resolve opens nothing. A target alone is refused: name
-/// the ports, or `any`.
+/// ranges as `8000-8099`. A host name (`postgresql.postgresql.svc.cluster.local.:tcp:5432`)
+/// stands for the addresses it resolves to when a session's firewall loads,
+/// looked up as an absolute name (never through the resolver's search
+/// list); one that does not resolve opens nothing. A target alone is
+/// refused: name the ports, or `any`.
+///
+/// `SCOPE=TARGET:…` opens the target only for sessions `SCOPE` names: a
+/// [`crate::session_origin::OriginKey`] (`[TENANT|]REPO[@digest]`), matched
+/// against the registry pulls that installed the session's layer and the
+/// tenant that created it, as the secrets allowlist is. A scoped rule opens
+/// when the session's services start ([`grant_session_rules`]); a trigger
+/// handler's throwaway sandbox gets only the unscoped rules.
 pub const ALLOW_ENV: &str = "RIG_SESSION_NET_ALLOW";
+
+/// Host names sessions resolve through public DNS instead of the pod's
+/// resolver, comma- or `;`-separated (`gitlab.example.net,registry.example.net`).
+/// A cluster's DNS may point a public name at a private ingress that serves
+/// other hosts too: the firewall then blocks it (a private address), and a
+/// session that names such a host with `curl --resolve` reaches nothing. These
+/// names get their public addresses in the session's `/etc/hosts` instead
+/// ([`refresh_public_hosts`]). A name that does not resolve publicly is left
+/// out, so it resolves through the pod and stays blocked.
+pub const PUBLIC_DNS_ENV: &str = "RIG_SESSION_PUBLIC_DNS";
+
+/// The DNS-over-HTTPS endpoint (JSON API) [`PUBLIC_DNS_ENV`] names are
+/// resolved with; `https://cloudflare-dns.com/dns-query` by default.
+pub const PUBLIC_DNS_RESOLVER_ENV: &str = "RIG_SESSION_PUBLIC_DNS_RESOLVER";
 
 /// Operator destinations no session reaches although they are public: the
 /// node's own addresses (kubelet, API server, NodePorts), other cluster
@@ -104,8 +129,8 @@ impl Drop for Link {
 impl Link {
     /// Firewall the namespace, then start `pasta` on it and wait until the
     /// namespace has its route.
-    pub fn attach(net: NetRef) -> Result<Self, RigError> {
-        load_firewall(net)?;
+    pub fn attach(net: NetRef, session_id: &str) -> Result<Self, RigError> {
+        load_firewall(net, Some(session_id))?;
         let pasta = rig_nix::bin::which_on_path("pasta").ok_or_else(|| {
             RigError::new(
                 "pasta (passt) is not installed: a root runtime gives a session a network of its own through it and starts none without",
@@ -250,6 +275,11 @@ impl Cidr {
         Ok(cidr)
     }
 
+    /// Whether `addr` is in this network.
+    pub fn contains(&self, addr: IpAddr) -> bool {
+        addr.is_ipv4() == self.addr.is_ipv4() && Self::of(addr, self.prefix).addr == self.addr
+    }
+
     /// `addr` masked to `prefix`.
     pub fn of(addr: IpAddr, prefix: u8) -> Self {
         let cidr = Self { addr, prefix };
@@ -302,6 +332,8 @@ pub enum Target {
 pub struct Allow {
     pub target: Target,
     pub ports: Ports,
+    /// The sessions it opens for; `None` is every session.
+    pub scope: Option<crate::session_origin::OriginKey>,
 }
 
 /// An allow rule with its host resolved.
@@ -311,7 +343,9 @@ pub struct Opened {
     pub ports: Ports,
 }
 
+/// A DNS name, optionally absolute (`name.`).
 fn is_host_name(raw: &str) -> bool {
+    let raw = raw.strip_suffix('.').unwrap_or(raw);
     let labels: Vec<&str> = raw.split('.').collect();
     labels.len() >= 2
         && raw.len() <= 253
@@ -352,9 +386,13 @@ pub fn resolve_allow(rules: &[Allow], lookup: &dyn Fn(&str) -> Vec<IpAddr>) -> V
     out
 }
 
+/// `host`'s addresses, looked up as an absolute name: with the pod's
+/// `ndots:5` a relative name is tried under every search domain first, and
+/// one of those could answer instead.
 fn lookup_host(host: &str) -> Vec<IpAddr> {
     use std::net::ToSocketAddrs as _;
-    let mut addrs: Vec<IpAddr> = (host, 0)
+    let absolute = format!("{}.", host.trim_end_matches('.'));
+    let mut addrs: Vec<IpAddr> = (absolute.as_str(), 0)
         .to_socket_addrs()
         .map(|found| found.map(|sa| sa.ip()).collect())
         .unwrap_or_default();
@@ -403,10 +441,21 @@ fn parse_ports(raw: &str) -> Result<Vec<(u16, u16)>, String> {
         .collect()
 }
 
-/// Parse [`ALLOW_ENV`].
-pub fn parse_allow(list: &str) -> Result<Vec<Allow>, String> {
+/// Parse [`ALLOW_ENV`]. `root` refuses scopes a shared runtime cannot
+/// honour (bare agent names).
+pub fn parse_allow(list: &str, root: bool) -> Result<Vec<Allow>, String> {
     entries(list)
         .map(|entry| {
+            let (scope, entry) = match entry.split_once('=') {
+                Some((scope, rule)) => (
+                    Some(
+                        crate::session_origin::OriginKey::parse_scope(scope, root)
+                            .map_err(|why| format!("'{scope}': {why}"))?,
+                    ),
+                    rule,
+                ),
+                None => (None, entry),
+            };
             let (addr, rest) = split_addr(entry)?;
             let target = if !entry.starts_with('[') && is_host_name(addr) {
                 Target::Host(addr.to_ascii_lowercase())
@@ -429,7 +478,11 @@ pub fn parse_allow(list: &str) -> Result<Vec<Allow>, String> {
                     ))
                 }
             };
-            Ok(Allow { target, ports })
+            Ok(Allow {
+                target,
+                ports,
+                scope,
+            })
         })
         .collect()
 }
@@ -451,7 +504,8 @@ pub fn parse_deny(list: &str) -> Result<Vec<Cidr>, String> {
 /// root runtime does not guess what an operator meant to open.
 pub fn check_config() -> Result<(), RigError> {
     let allow = rig_core::core::env::var(ALLOW_ENV).unwrap_or_default();
-    parse_allow(&allow).map_err(|e| RigError::new(format!("{ALLOW_ENV}: {e}")))?;
+    parse_allow(&allow, true).map_err(|e| RigError::new(format!("{ALLOW_ENV}: {e}")))?;
+    public_dns_names().map_err(|e| RigError::new(format!("{PUBLIC_DNS_ENV}: {e}")))?;
     let deny = rig_core::core::env::var(DENY_ENV).unwrap_or_default();
     parse_deny(&deny).map_err(|e| RigError::new(format!("{DENY_ENV}: {e}")))?;
     Ok(())
@@ -607,7 +661,233 @@ pub fn ruleset(resolv: &str, allow: &[Opened], deny: &[Cidr], attached: &[Cidr])
     rules.join("\n")
 }
 
-fn load_firewall(net: NetRef) -> Result<(), RigError> {
+/// [`PUBLIC_DNS_ENV`]'s names, checked, lowercase, without a trailing dot.
+fn public_dns_names() -> Result<Vec<String>, String> {
+    let list = rig_core::core::env::var(PUBLIC_DNS_ENV).unwrap_or_default();
+    list.split([',', ';'])
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            if is_host_name(name) {
+                Ok(name.trim_end_matches('.').to_ascii_lowercase())
+            } else {
+                Err(format!("'{name}' is not a host name"))
+            }
+        })
+        .collect()
+}
+
+/// Where the sessions' `/etc/hosts` with public addresses lives.
+fn public_hosts_path() -> Option<PathBuf> {
+    crate::session_ns::data_dir().map(|dir| dir.join("session-hosts"))
+}
+
+/// The `/etc/hosts` sessions get instead of the pod's, when
+/// [`PUBLIC_DNS_ENV`] names hosts on a root runtime and it was written.
+pub fn public_hosts_file() -> Option<PathBuf> {
+    if !enabled() || public_dns_names().map_or(true, |names| names.is_empty()) {
+        return None;
+    }
+    public_hosts_path().filter(|path| path.is_file())
+}
+
+/// How long a written hosts file is used before it is resolved again.
+const PUBLIC_HOSTS_TTL: Duration = Duration::from_secs(600);
+
+/// Resolve [`PUBLIC_DNS_ENV`]'s names through public DNS and write the
+/// sessions' hosts file: the pod's `/etc/hosts` without lines naming them,
+/// then one line per public IPv4 address. Called before a session starts;
+/// a file younger than [`PUBLIC_HOSTS_TTL`] is kept. A name that does not
+/// resolve, or resolves only to addresses sessions may not reach, is left
+/// out: it then resolves through the pod and the firewall blocks it.
+pub async fn refresh_public_hosts(force: bool) {
+    let Some(path) = public_hosts_path() else {
+        return;
+    };
+    let names = match public_dns_names() {
+        Ok(names) if enabled() && !names.is_empty() => names,
+        _ => return,
+    };
+    let fresh = std::fs::metadata(&path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age < PUBLIC_HOSTS_TTL);
+    if fresh && !force {
+        return;
+    }
+    let resolver = rig_core::core::env::var(PUBLIC_DNS_RESOLVER_ENV)
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .unwrap_or_else(|| "https://cloudflare-dns.com/dns-query".to_string());
+    let client = match rig_core::core::http::client(Duration::from_secs(5)) {
+        Ok(client) => client,
+        Err(err) => {
+            crate::log::runtime_log(format!("{PUBLIC_DNS_ENV}: {}", err.message));
+            return;
+        }
+    };
+    let mut resolved = Vec::new();
+    for name in &names {
+        match doh_lookup(&client, &resolver, name).await {
+            Ok(addrs) if !addrs.is_empty() => resolved.push((name.clone(), addrs)),
+            Ok(_) => crate::log::runtime_log(format!(
+                "{PUBLIC_DNS_ENV}: {name} has no public IPv4 address; sessions resolve it through the pod"
+            )),
+            Err(why) => crate::log::runtime_log(format!(
+                "{PUBLIC_DNS_ENV}: cannot resolve {name}: {why}; sessions resolve it through the pod"
+            )),
+        }
+    }
+    let pod = std::fs::read_to_string("/etc/hosts").unwrap_or_default();
+    let text = public_hosts_text(&pod, &resolved);
+    if let Err(err) = write_world_readable(&path, text.as_bytes()) {
+        crate::log::runtime_log(format!(
+            "{PUBLIC_DNS_ENV}: cannot write {}: {err}",
+            path.display()
+        ));
+    }
+}
+
+/// The pod's hosts file without lines naming `resolved`'s hosts, then theirs.
+pub fn public_hosts_text(pod: &str, resolved: &[(String, Vec<std::net::Ipv4Addr>)]) -> String {
+    let named = |line: &str| {
+        line.split('#')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .skip(1)
+            .any(|host| {
+                let host = host.trim_end_matches('.').to_ascii_lowercase();
+                resolved.iter().any(|(name, _)| *name == host)
+            })
+    };
+    let mut out: Vec<String> = pod
+        .lines()
+        .filter(|line| !named(line))
+        .map(str::to_string)
+        .collect();
+    out.push(format!(
+        "# {PUBLIC_DNS_ENV}: public addresses, not the pod's DNS"
+    ));
+    for (name, addrs) in resolved {
+        for addr in addrs {
+            out.push(format!("{addr} {name}"));
+        }
+    }
+    out.push(String::new());
+    out.join("\n")
+}
+
+/// Public IPv4 addresses of `name` from a DNS-over-HTTPS JSON endpoint
+/// (CNAMEs followed by the resolver). Blocked ranges are dropped.
+async fn doh_lookup(
+    client: &reqwest::Client,
+    resolver: &str,
+    name: &str,
+) -> Result<Vec<std::net::Ipv4Addr>, String> {
+    let response = client
+        .get(resolver)
+        .query(&[("name", format!("{name}.")), ("type", "A".to_string())])
+        .header("accept", "application/dns-json")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("{resolver} answered {}", response.status()));
+    }
+    let body: serde_json::Value = response.json().await.map_err(|e| e.to_string())?;
+    Ok(doh_addresses(&body))
+}
+
+/// The `A` records of a DNS JSON answer that a session may reach.
+pub fn doh_addresses(body: &serde_json::Value) -> Vec<std::net::Ipv4Addr> {
+    if body.get("Status").and_then(|s| s.as_u64()) != Some(0) {
+        return Vec::new();
+    }
+    let blocked: Vec<Cidr> = BLOCKED_V4
+        .iter()
+        .filter_map(|c| Cidr::parse(c).ok())
+        .collect();
+    let mut out: Vec<std::net::Ipv4Addr> = body
+        .get("Answer")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|record| record.get("type").and_then(|t| t.as_u64()) == Some(1))
+        .filter_map(|record| record.get("data")?.as_str()?.parse().ok())
+        .filter(|addr: &std::net::Ipv4Addr| {
+            !blocked.iter().any(|cidr| cidr.contains(IpAddr::V4(*addr)))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn write_world_readable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Scoped allow rules each session's firewall carries, by session id: set
+/// when its services start, read whenever its namespace (re)loads.
+fn scoped_rules() -> &'static Mutex<HashMap<String, Vec<Allow>>> {
+    static RULES: OnceLock<Mutex<HashMap<String, Vec<Allow>>>> = OnceLock::new();
+    RULES.get_or_init(Default::default)
+}
+
+/// Open the scoped [`ALLOW_ENV`] rules that name `origin` for `session_id`:
+/// now, when its namespace runs, and whenever it starts again. A session
+/// whose origin no scope names keeps only the unscoped rules.
+pub fn grant_session_rules(
+    session_id: &str,
+    origin: &crate::session_origin::LayerOrigin,
+) -> Result<(), RigError> {
+    if !enabled() {
+        return Ok(());
+    }
+    let rules = parse_allow(
+        &rig_core::core::env::var(ALLOW_ENV).unwrap_or_default(),
+        true,
+    )
+    .map_err(|e| RigError::new(format!("{ALLOW_ENV}: {e}")))?;
+    let scoped: Vec<Allow> = rules
+        .into_iter()
+        .filter(|rule| {
+            rule.scope
+                .as_ref()
+                .is_some_and(|key| key.matches(origin, true))
+        })
+        .collect();
+    let changed = scoped_rules()
+        .lock()
+        .expect("scoped rules")
+        .insert(session_id.to_string(), scoped.clone())
+        .is_none_or(|before| before != scoped);
+    if changed {
+        if let Some(net) = crate::session_ns::session_net(session_id) {
+            load_firewall(net, Some(session_id))?;
+        }
+    }
+    Ok(())
+}
+
+/// Forget `session_id`'s scoped rules (it was deleted).
+pub fn forget_session_rules(session_id: &str) {
+    scoped_rules()
+        .lock()
+        .expect("scoped rules")
+        .remove(session_id);
+}
+
+/// Load (or reload, atomically: `flush ruleset` and the table are one
+/// transaction) the namespace's firewall: the unscoped rules, and
+/// `session_id`'s scoped ones.
+pub(crate) fn load_firewall(net: NetRef, session_id: Option<&str>) -> Result<(), RigError> {
     use std::io::Write as _;
     let nft = rig_nix::bin::which_on_path("nft").ok_or_else(|| {
         RigError::new(
@@ -617,8 +897,19 @@ fn load_firewall(net: NetRef) -> Result<(), RigError> {
     let helper = crate::session_ns::helper()
         .ok_or_else(|| RigError::new("a root runtime has no sandbox helper"))?;
     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    let allow = parse_allow(&rig_core::core::env::var(ALLOW_ENV).unwrap_or_default())
-        .map_err(|e| RigError::new(format!("{ALLOW_ENV}: {e}")))?;
+    let mut allow: Vec<Allow> = parse_allow(
+        &rig_core::core::env::var(ALLOW_ENV).unwrap_or_default(),
+        true,
+    )
+    .map_err(|e| RigError::new(format!("{ALLOW_ENV}: {e}")))?
+    .into_iter()
+    .filter(|rule| rule.scope.is_none())
+    .collect();
+    if let Some(id) = session_id {
+        if let Some(scoped) = scoped_rules().lock().expect("scoped rules").get(id) {
+            allow.extend(scoped.iter().cloned());
+        }
+    }
     let deny = parse_deny(&rig_core::core::env::var(DENY_ENV).unwrap_or_default())
         .map_err(|e| RigError::new(format!("{DENY_ENV}: {e}")))?;
     let allow = resolve_allow(&allow, &lookup_host);
@@ -766,6 +1057,7 @@ mod tests {
     fn the_firewall_blocks_the_pod_and_metadata_but_not_dns() {
         let allow = parse_allow(
             "192.168.8.100/32:tcp:443,22 [2001:db8:1::/48]:udp:5000-5010;10.9.0.0/16:any postgresql.postgresql.svc.cluster.local:tcp:5432 nowhere.invalid:tcp:1",
+            true,
         )
         .unwrap();
         let allow = resolve_allow(&allow, &|host| match host {
@@ -835,10 +1127,26 @@ mod tests {
             "1.2.3.400:tcp:443",
             "[2001:db8::/48:tcp:443",
         ] {
-            assert!(parse_allow(bad).is_err(), "{bad}");
+            assert!(parse_allow(bad, true).is_err(), "{bad}");
         }
-        // What deploy.nix sets for production parses.
-        assert_eq!(parse_allow("51.255.95.233/32:tcp:80,443;[2001:41d0:1004:25e9::1/128]:tcp:80,443;192.168.8.100/32:tcp:443;postgresql.postgresql.svc.cluster.local:tcp:5432").unwrap().len(), 4);
+        for bad in [
+            "echo=10.0.0.1/32:tcp:1",
+            "operator|repo.slopkit.dev/agency-x/../y=10.0.0.1/32:tcp:1",
+            "nobody|repo.slopkit.dev/x=10.0.0.1/32:tcp:1",
+            "operator|repo.slopkit.dev/x=",
+        ] {
+            assert!(parse_allow(bad, true).is_err(), "{bad}");
+        }
+        // What deploy.nix sets for production parses (`nix-instantiate --eval
+        // -E '(import ./deploy.nix { variables = {}; }).app.env.RIG_SESSION_NET_ALLOW'`).
+        let production = "operator|repo.slopkit.dev/agency-*=51.255.95.233/32:tcp:80,443;label:agency|repo.slopkit.dev/agency-*=51.255.95.233/32:tcp:80,443;operator|repo.slopkit.dev/agency-*=[2001:41d0:1004:25e9::1/128]:tcp:80,443;label:agency|repo.slopkit.dev/agency-*=[2001:41d0:1004:25e9::1/128]:tcp:80,443;operator|repo.slopkit.dev/agency-developer=postgresql.postgresql.svc.cluster.local.:tcp:5432;label:agency|repo.slopkit.dev/agency-developer=postgresql.postgresql.svc.cluster.local.:tcp:5432";
+        let rules = parse_allow(production, true).unwrap();
+        assert_eq!(rules.len(), 6);
+        assert!(rules.iter().all(|rule| rule.scope.is_some()));
+        assert_eq!(
+            rules[5].target,
+            Target::Host("postgresql.postgresql.svc.cluster.local.".into())
+        );
         assert_eq!(
             parse_deny("51.255.95.233/32;[2001:41d0:1004:25e9::/64]")
                 .unwrap()
@@ -852,6 +1160,86 @@ mod tests {
             Cidr::of("10.42.0.7".parse().unwrap(), 24).to_string(),
             "10.42.0.0/24"
         );
+    }
+
+    #[test]
+    fn a_scoped_rule_opens_only_for_the_sessions_it_names() {
+        use crate::session_origin::LayerOrigin;
+        use rig_core::registry::local_images::PulledFrom;
+        let rules = parse_allow(
+            "label:agency|repo.slopkit.dev/agency-developer=db.cluster.local.:tcp:5432;repo.slopkit.dev/agency-*=51.255.95.233/32:tcp:443;1.2.3.4/32:tcp:22",
+            true,
+        )
+        .unwrap();
+        let origin = |repo: &str, tenants: &[&str]| LayerOrigin {
+            pulls: vec![PulledFrom {
+                repository: repo.into(),
+                digests: vec![],
+            }],
+            agent: None,
+            tenants: tenants.iter().map(|t| t.to_string()).collect(),
+        };
+        let opened = |origin: &LayerOrigin| {
+            rules
+                .iter()
+                .filter(|rule| rule.scope.as_ref().is_some_and(|k| k.matches(origin, true)))
+                .count()
+        };
+        assert_eq!(
+            opened(&origin(
+                "repo.slopkit.dev/agency-developer",
+                &["label:agency"]
+            )),
+            2
+        );
+        // Another tenant on the same image: the image rule, not the tenant's.
+        assert_eq!(
+            opened(&origin("repo.slopkit.dev/agency-developer", &["jwt:b"])),
+            1
+        );
+        assert_eq!(
+            opened(&origin("repo.slopkit.dev/slack-agent", &["operator"])),
+            0
+        );
+        assert!(rules[2].scope.is_none());
+    }
+
+    #[test]
+    fn a_host_name_may_be_absolute() {
+        assert!(is_host_name("postgresql.postgresql.svc.cluster.local."));
+        assert!(is_host_name("gitlab.example.net"));
+        assert!(!is_host_name("gitlab..example.net"));
+        assert!(!is_host_name("."));
+    }
+
+    #[test]
+    fn public_names_replace_the_pods_entries() {
+        let body = serde_json::json!({
+            "Status": 0,
+            "Answer": [
+                {"name": "registry.example.net", "type": 5, "data": "fly.example.net."},
+                {"name": "fly.example.net", "type": 1, "data": "104.21.32.1"},
+                {"name": "fly.example.net", "type": 1, "data": "192.168.8.100"},
+                {"name": "fly.example.net", "type": 1, "data": "104.21.16.1"}
+            ]
+        });
+        let addrs = doh_addresses(&body);
+        // A private answer is dropped: sessions could not reach it anyway.
+        assert_eq!(
+            addrs,
+            [
+                "104.21.16.1".parse::<std::net::Ipv4Addr>().unwrap(),
+                "104.21.32.1".parse().unwrap()
+            ]
+        );
+        assert!(doh_addresses(&serde_json::json!({"Status": 3})).is_empty());
+        let text = public_hosts_text(
+            "127.0.0.1 localhost\n192.168.8.100 registry.example.net other.example.net\n",
+            &[("registry.example.net".into(), addrs)],
+        );
+        assert!(text.contains("127.0.0.1 localhost"));
+        assert!(!text.contains("192.168.8.100"));
+        assert!(text.contains("104.21.32.1 registry.example.net"));
     }
 
     #[test]

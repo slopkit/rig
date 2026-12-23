@@ -29,6 +29,7 @@ pub mod session_logs;
 pub mod session_names;
 pub mod session_net;
 pub mod session_ns;
+pub mod session_origin;
 pub mod session_overlay;
 pub mod session_part;
 pub mod session_processes;

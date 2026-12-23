@@ -48,60 +48,28 @@ fn default_mode() -> String {
 /// configuration: the runtime reads it from its own environment, which no
 /// session writes.
 ///
-/// A `KEY` names where the session's layer came from, never what the client
-/// called the agent:
-///
-/// - `repo.slopkit.dev/agency-developer`: a registry repository (host, path,
-///   image name). It matches a materialized root only when a pull from that
-///   repository installed it; an upload, a fork or a workspace build matches
-///   no repository.
-/// - `repo.slopkit.dev/agency-*`: every repository with that prefix.
-/// - `KEY@sha256:<hex>`: only the pulls that recorded that digest.
-/// - `*`: every session of every tenant. A root runtime refuses it unless
-///   [`RUNTIME_SECRETS_ALL_ENV`] is `1`.
-/// - a bare agent name: on a runtime that is not root only (one user's
-///   machine, where the name is the user's own). A root runtime refuses it.
+/// A `KEY` is `[TENANT|]REPO[@sha256:<hex>]` ([`crate::session_origin`]):
+/// who created the session and where its layer was pulled from, never what
+/// the client called the agent. `label:agency|repo.slopkit.dev/agency-*`
+/// gives the names to sessions of an `agency-…` image that a token under the
+/// `agency` root created; another tenant running the same image gets none.
+/// A root runtime needs the tenant on every key and refuses bare agent
+/// names. `*` alone gives the names to every session of every tenant: a root
+/// runtime takes it only with [`RUNTIME_SECRETS_ALL_ENV`] `=1`.
 pub const RUNTIME_SECRETS_ENV: &str = "RIG_AGENT_RUNTIME_SECRETS";
 
 /// `1` lets a root runtime honour `*=` in [`RUNTIME_SECRETS_ENV`]: the names
 /// then reach every tenant's sessions.
 pub const RUNTIME_SECRETS_ALL_ENV: &str = "RIG_AGENT_RUNTIME_SECRETS_ALL_TENANTS";
 
-/// Where a materialized root came from, as the allowlist matches it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LayerOrigin {
-    /// Registry pulls that installed the root.
-    pub pulls: Vec<rig_core::registry::local_images::PulledFrom>,
-    /// The agent name, honoured only on a runtime that is not root.
-    pub agent: Option<String>,
-}
+pub use crate::session_origin::{session_tenants, LayerOrigin};
 
-impl LayerOrigin {
-    /// Read from the runtime's image inventory: `root` is
-    /// `<data>/store/nix/store/<base>`, recorded as `/nix/store/<base>`.
-    pub fn of_root(root: &Path, agent: &str) -> Self {
-        let agent = (!crate::session_ns::runtime_is_root()).then(|| agent.to_string());
-        let pulls = data_dir_of_store_path(root)
-            .and_then(|(data_dir, logical)| {
-                let db = rig_core::registry::local_images::open_rig_db(&data_dir).ok()?;
-                rig_core::registry::local_images::pulls_of_materialize(&db, &logical).ok()
-            })
-            .unwrap_or_default();
-        Self { pulls, agent }
-    }
-}
-
-/// `<data>/store/nix/store/<base>` → (`<data>`, `/nix/store/<base>`).
-fn data_dir_of_store_path(root: &Path) -> Option<(PathBuf, String)> {
-    let base = root.file_name()?.to_str()?.to_string();
-    let store = root.parent()?;
-    let nix = store.parent()?;
-    let chroot = nix.parent()?;
-    if store.file_name()? != "store" || nix.file_name()? != "nix" || chroot.file_name()? != "store"
-    {
-        return None;
-    }
-    Some((chroot.parent()?.to_path_buf(), format!("/nix/store/{base}")))
+/// The tenants of `session` ([`session_tenants`]).
+pub fn tenants_of_session(session: &SessionRecord) -> Vec<String> {
+    session_tenants(
+        session.token_jti.as_deref(),
+        session.creator_token.as_deref(),
+    )
 }
 
 /// Whether a layer-declared name may be filled from the runtime's
@@ -124,7 +92,8 @@ pub fn runtime_env_allowed(origin: &LayerOrigin) -> impl Fn(&str) -> bool {
 }
 
 /// Refuse a [`RUNTIME_SECRETS_ENV`] a root runtime would misread: `*` without
-/// the opt-in, bare agent names, malformed keys. `main` calls it at start.
+/// the opt-in, a key without a tenant, bare agent names, malformed keys.
+/// `main` calls it at start.
 pub fn check_runtime_secrets_config() -> Result<(), RigError> {
     if !crate::session_ns::runtime_is_root() {
         return Ok(());
@@ -141,7 +110,7 @@ pub fn check_runtime_secrets_config() -> Result<(), RigError> {
 
 fn check_entries(list: &str, all: bool) -> Result<(), RigError> {
     for entry in list.split(';').map(str::trim).filter(|e| !e.is_empty()) {
-        let Some((key, _)) = entry.split_once('=') else {
+        let Some((key, names)) = entry.split_once('=') else {
             return Err(RigError::new(format!(
                 "{RUNTIME_SECRETS_ENV}: '{entry}' is not KEY=NAME,NAME"
             )));
@@ -153,19 +122,24 @@ fn check_entries(list: &str, all: bool) -> Result<(), RigError> {
                     "{RUNTIME_SECRETS_ENV}: '*' gives the names to every tenant's sessions; a root runtime takes it only with {RUNTIME_SECRETS_ALL_ENV}=1"
                 )));
             }
-            continue;
+        } else {
+            crate::session_origin::OriginKey::parse(key, true)
+                .map_err(|why| RigError::new(format!("{RUNTIME_SECRETS_ENV}: {why}")))?;
         }
-        let (repo, _) = key.split_once('@').unwrap_or((key, ""));
-        if !repo.contains('/') || !repo.split('/').next().is_some_and(|h| h.contains('.')) {
+        if let Some(bad) = names
+            .split(',')
+            .map(str::trim)
+            .find(|n| !n.is_empty() && !crate::token_bags::valid_secret_name(n))
+        {
             return Err(RigError::new(format!(
-                "{RUNTIME_SECRETS_ENV}: '{key}' names no registry repository (host/path/name); a root runtime does not match agent names, which any client can send"
+                "{RUNTIME_SECRETS_ENV}: '{bad}' is not a variable name"
             )));
         }
     }
     Ok(())
 }
 
-/// `None` admits every name.
+/// The names `list` admits for `origin`; `None` admits every name.
 fn allowed_names(
     list: Option<&str>,
     origin: &LayerOrigin,
@@ -180,7 +154,14 @@ fn allowed_names(
         let Some((key, listed)) = entry.split_once('=') else {
             continue;
         };
-        if key_matches(key.trim(), origin, root, all) {
+        let key = key.trim();
+        let matched = if key == "*" {
+            !root || all
+        } else {
+            crate::session_origin::OriginKey::parse(key, root)
+                .is_ok_and(|key| key.matches(origin, root))
+        };
+        if matched {
             names.extend(
                 listed
                     .split(',')
@@ -191,28 +172,6 @@ fn allowed_names(
         }
     }
     Some(names)
-}
-
-fn key_matches(key: &str, origin: &LayerOrigin, root: bool, all: bool) -> bool {
-    if key == "*" {
-        return !root || all;
-    }
-    let (repo, digest) = match key.split_once('@') {
-        Some((repo, digest)) => (repo, Some(digest)),
-        None => (key, None),
-    };
-    if !repo.contains('/') {
-        // A bare agent name: the client's word, so only where the client is
-        // the runtime's own user.
-        return !root && digest.is_none() && origin.agent.as_deref() == Some(repo);
-    }
-    origin.pulls.iter().any(|pull| {
-        let repo_ok = match repo.strip_suffix('*') {
-            Some(prefix) => pull.repository.starts_with(prefix),
-            None => pull.repository == repo,
-        };
-        repo_ok && digest.is_none_or(|d| pull.digests.iter().any(|have| have == d))
-    })
 }
 
 /// Where the session's layer manifest (`secretspec.toml`, `secretFiles.json`)
@@ -255,7 +214,7 @@ pub fn session_secret_env(session: &SessionRecord, home: &Path) -> Vec<(String, 
     let files = root.as_deref().map(secret_files).unwrap_or_default();
     let mut env: Vec<(String, String)> = root
         .as_deref()
-        .map(|root| session_secrets_for_root(root, &session.agent))
+        .map(|root| session_secrets_for_root(root, &session.agent, tenants_of_session(session)))
         .unwrap_or_default();
     for (key, value) in session.secret_env() {
         match env.iter_mut().find(|(k, _)| *k == key) {
@@ -278,9 +237,10 @@ pub fn write_secret_files(session: &SessionRecord, home: &Path) {
     if files.is_empty() {
         return;
     }
-    let mut values: BTreeMap<String, String> = session_secrets_for_root(&root, &session.agent)
-        .into_iter()
-        .collect();
+    let mut values: BTreeMap<String, String> =
+        session_secrets_for_root(&root, &session.agent, tenants_of_session(session))
+            .into_iter()
+            .collect();
     values.extend(session.secret_env());
     for (name, spec) in files {
         let Some(value) = values.get(&name) else {
@@ -529,22 +489,27 @@ mod tests {
         record
     }
 
+    const PIN: &str = "sha256:aaaa000000000000000000000000000000000000000000000000000000000000";
+
     #[test]
     fn only_listed_host_variables_reach_an_agent() {
         use rig_core::registry::local_images::PulledFrom;
-        let pulled = |repository: &str, digest: &str| LayerOrigin {
+        let pulled = |repository: &str, digest: &str, tenants: &[&str]| LayerOrigin {
             pulls: vec![PulledFrom {
                 repository: repository.into(),
                 digests: vec![digest.into()],
             }],
             agent: None,
+            tenants: tenants.iter().map(|t| t.to_string()).collect(),
         };
-        let list = Some(
-            "repo.slopkit.dev/agency-developer=GITLAB_TOKEN, GITLAB_HOST;repo.slopkit.dev/agency-*=SHARED;repo.slopkit.dev/pinned@sha256:aa=PINNED;*=ALL;echo=BARE",
+        let list = format!(
+            "label:agency|repo.slopkit.dev/agency-developer=GITLAB_TOKEN, GITLAB_HOST;label:agency|repo.slopkit.dev/agency-*=SHARED;operator|repo.slopkit.dev/pinned@{PIN}=PINNED;*=ALL;echo=BARE;repo.slopkit.dev/agency-*=NO_TENANT"
         );
+        let list = Some(list.as_str());
+        let agency = ["jwt:child", "jwt:root", "label:agency"];
         let dev = allowed_names(
             list,
-            &pulled("repo.slopkit.dev/agency-developer", "sha256:x"),
+            &pulled("repo.slopkit.dev/agency-developer", "sha256:x", &agency),
             true,
             false,
         )
@@ -552,29 +517,41 @@ mod tests {
         assert!(
             dev.contains("GITLAB_TOKEN") && dev.contains("GITLAB_HOST") && dev.contains("SHARED")
         );
-        assert!(!dev.contains("ALL") && !dev.contains("BARE") && !dev.contains("PINNED"));
-        // Another registry, or a repository that only shares a prefix with a
-        // listed one, gets nothing.
-        let evil = allowed_names(
+        for name in ["ALL", "BARE", "PINNED", "NO_TENANT"] {
+            assert!(!dev.contains(name), "{name}");
+        }
+        // Another tenant running the same image gets nothing: images are
+        // public, the operator's keys are not.
+        let other = allowed_names(
             list,
-            &pulled("evil.example/agency-developer", "sha256:x"),
+            &pulled("repo.slopkit.dev/agency-developer", "sha256:x", &["jwt:b"]),
             true,
             false,
         )
         .unwrap();
-        assert!(evil.is_empty(), "{evil:?}");
+        assert!(other.is_empty(), "{other:?}");
+        // Another registry, a nested path or a near name gets nothing.
+        for repo in [
+            "evil.example/agency-developer",
+            "repo.slopkit.dev/agency-x/gitlab-only",
+        ] {
+            let names =
+                allowed_names(list, &pulled(repo, "sha256:x", &agency), true, false).unwrap();
+            assert!(names.is_empty(), "{repo}: {names:?}");
+        }
         let near = allowed_names(
             list,
-            &pulled("repo.slopkit.dev/agency-developer2", "sha256:x"),
+            &pulled("repo.slopkit.dev/agency-developer2", "sha256:x", &agency),
             true,
             false,
         )
         .unwrap();
         assert!(!near.contains("GITLAB_TOKEN") && near.contains("SHARED"));
         // A pin matches only its digest.
+        let op = ["operator"];
         assert!(allowed_names(
             list,
-            &pulled("repo.slopkit.dev/pinned", "sha256:aa"),
+            &pulled("repo.slopkit.dev/pinned", PIN, &op),
             true,
             false
         )
@@ -582,7 +559,7 @@ mod tests {
         .contains("PINNED"));
         assert!(!allowed_names(
             list,
-            &pulled("repo.slopkit.dev/pinned", "sha256:bb"),
+            &pulled("repo.slopkit.dev/pinned", "sha256:bb", &op),
             true,
             false
         )
@@ -591,22 +568,31 @@ mod tests {
         // An upload or a workspace build has no pull: no name, whatever the
         // client called the agent.
         let spoofed = LayerOrigin {
-            pulls: vec![],
-            agent: None,
+            tenants: agency.iter().map(|t| t.to_string()).collect(),
+            ..LayerOrigin::default()
         };
         assert!(allowed_names(list, &spoofed, true, false)
             .unwrap()
             .is_empty());
-        // `*` needs the opt-in on root; bare names only off root.
+        // `*` needs the opt-in on root; bare names and tenant-less keys only
+        // off root.
         assert!(allowed_names(list, &spoofed, true, true)
             .unwrap()
             .contains("ALL"));
         let local = LayerOrigin {
-            pulls: vec![],
             agent: Some("echo".into()),
+            ..LayerOrigin::default()
         };
         let names = allowed_names(list, &local, false, false).unwrap();
         assert!(names.contains("BARE") && names.contains("ALL"));
+        let local_dev = allowed_names(
+            list,
+            &pulled("repo.slopkit.dev/agency-developer", "sha256:x", &[]),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(local_dev.contains("NO_TENANT") && !local_dev.contains("SHARED"));
         assert!(allowed_names(None, &spoofed, true, false)
             .unwrap()
             .is_empty());
@@ -616,16 +602,34 @@ mod tests {
     #[test]
     fn a_root_runtime_refuses_an_allowlist_any_client_could_match() {
         assert!(check_entries(
-            "repo.slopkit.dev/agency-*=A;repo.slopkit.dev/x@sha256:1=B",
+            &format!("operator|repo.slopkit.dev/agency-*=A;jwt:3f2a|repo.slopkit.dev/x@{PIN}=B"),
             false
         )
         .is_ok());
         // What deploy.nix sets for production.
-        assert!(check_entries("repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_WEBHOOK_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL;repo.slopkit.dev/agency-developer=OPENROUTER_API_KEY;repo.slopkit.dev/agency-tester=OPENROUTER_API_KEY,HUNT_TOKEN;repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_SIGNING_SECRET,SLACK_BOT_TOKEN;repo.slopkit.dev/gawk=DEEPSEEK_API_KEY,GITLAB_TOKEN,GITLAB_HOST;repo.slopkit.dev/memory-ask=DEEPSEEK_API_KEY;repo.slopkit.dev/deepwriter=DEEPSEEK_API_KEY", false).is_ok());
-        assert!(check_entries("*=A", false).is_err());
+        let production =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../deploy.nix"))
+                .unwrap();
+        let entries: Vec<&str> = production
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("\"operator|") || l.starts_with("\"label:"))
+            .map(|l| l.trim_matches(|c| c == '"' || c == ';'))
+            .filter(|l| l.contains('=') && !l.contains(":tcp:"))
+            .collect();
+        assert!(entries.len() >= 7, "{entries:?}");
+        assert!(check_entries(&entries.join(";"), false).is_ok());
+        for bad in [
+            "*=A",
+            "echo=A",
+            "garbage",
+            "repo.slopkit.dev/agency-*=A",
+            "operator|repo.slopkit.dev/agency-x/../gitlab-only=A",
+            "operator|repo.slopkit.dev/x=NOT A NAME",
+        ] {
+            assert!(check_entries(bad, false).is_err(), "{bad}");
+        }
         assert!(check_entries("*=A", true).is_ok());
-        assert!(check_entries("echo=A", false).is_err());
-        assert!(check_entries("garbage", false).is_err());
     }
 
     #[test]
@@ -657,7 +661,7 @@ mod tests {
             "jwt:a",
             "sha256:none",
         );
-        let origin = LayerOrigin::of_root(&root, "spoofed");
+        let origin = LayerOrigin::of_root(&root, "spoofed", vec!["operator".into()]);
         assert_eq!(
             origin
                 .pulls

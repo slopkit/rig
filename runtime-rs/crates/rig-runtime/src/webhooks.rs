@@ -71,9 +71,14 @@ pub async fn webhook(
     // The layer's manifest, resolved like a session's: only the host
     // variables the operator lists for the agent. Handlers get these too.
     let secrets: BTreeMap<String, String> =
-        rig_runtime_core::harness_runner::session_secrets_for_root(StdPath::new(&home), &agent)
-            .into_iter()
-            .collect();
+        rig_runtime_core::harness_runner::session_secrets_for_root(
+            StdPath::new(&home),
+            &agent,
+            // A provider's own secret: the operator configured the trigger.
+            vec![rig_runtime_core::session_origin::OPERATOR_TENANT.to_string()],
+        )
+        .into_iter()
+        .collect();
     let Some(secret) = secrets.get(&provider.auth.env) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "provider secret missing\n").into_response();
     };

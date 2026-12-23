@@ -313,9 +313,37 @@ impl NixBackend {
     }
 
     async fn start_runtime(&self, session: &SessionRecord) -> Result<(), RigError> {
+        // Its network before any of its processes: public addresses for the
+        // operator's names, and the rules scoped to its image and tenant.
+        crate::session_net::refresh_public_hosts(false).await;
+        if let Some(root) = session
+            .fs
+            .as_ref()
+            .and_then(|fs| crate::session_secrets::layer_root(session, Path::new(&fs.home_dir)))
+        {
+            let origin = crate::session_origin::LayerOrigin::of_root(
+                &root,
+                &session.agent,
+                crate::session_secrets::tenants_of_session(session),
+            );
+            let id = session.id.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::session_net::grant_session_rules(&id, &origin)
+            })
+            .await
+            .map_err(|e| {
+                RigError::new(format!("cannot open the session's network rules: {e}"))
+            })??;
+        }
         let secrets = match session.fs.as_ref() {
             Some(fs) => crate::session_secrets::layer_root(session, Path::new(&fs.home_dir))
-                .map(|root| session_secrets_for_root(&root, &session.agent))
+                .map(|root| {
+                    session_secrets_for_root(
+                        &root,
+                        &session.agent,
+                        crate::session_secrets::tenants_of_session(session),
+                    )
+                })
                 .unwrap_or_default(),
             None => Vec::new(),
         };
@@ -483,7 +511,14 @@ impl Backend for NixBackend {
         // The clone credential comes from the layer-declared secrets, resolved
         // from the runtime env via the materialized manifest — the runtime
         // names no agent-specific secret.
-        let secrets = session_secrets_for_root(Path::new(&outputs.materialize), &spec.agent);
+        let secrets = session_secrets_for_root(
+            Path::new(&outputs.materialize),
+            &spec.agent,
+            crate::session_origin::session_tenants(
+                spec.bag.as_ref().map(|bag| bag.jti.as_str()),
+                spec.creator_token.as_deref(),
+            ),
+        );
         let clone_token = secrets
             .iter()
             .find(|(key, _)| key == "GITLAB_TOKEN")

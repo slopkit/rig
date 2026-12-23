@@ -179,21 +179,50 @@ pub fn pulled_repository(image: &str) -> Option<String> {
         .unwrap_or(image);
     // `repo/<agents|layers>/<name>/<tags|digests>/<x>`.
     let parts: Vec<&str> = bare.split('/').collect();
-    if parts.len() >= 5 {
-        let n = parts.len();
-        if matches!(parts[n - 4], "agents" | "layers") && matches!(parts[n - 2], "tags" | "digests")
-        {
-            return Some(format!("{}/{}", parts[..n - 4].join("/"), parts[n - 3]));
+    let repository = 'found: {
+        if parts.len() >= 5 {
+            let n = parts.len();
+            if matches!(parts[n - 4], "agents" | "layers")
+                && matches!(parts[n - 2], "tags" | "digests")
+            {
+                break 'found format!("{}/{}", parts[..n - 4].join("/"), parts[n - 3]);
+            }
         }
-    }
-    // OCI: `host/path[:tag][@digest]`.
-    let no_digest = bare.split('@').next().unwrap_or(bare);
-    let last_slash = no_digest.rfind('/')?;
-    let repo = match no_digest[last_slash..].rfind(':') {
-        Some(colon) => &no_digest[..last_slash + colon],
-        None => no_digest,
+        // OCI: `host/path[:tag][@digest]`.
+        let no_digest = bare.split('@').next().unwrap_or(bare);
+        let last_slash = no_digest.rfind('/')?;
+        let repo = match no_digest[last_slash..].rfind(':') {
+            Some(colon) => &no_digest[..last_slash + colon],
+            None => no_digest,
+        };
+        repo.to_string()
     };
-    repo.contains('.').then(|| repo.to_string())
+    plain_repository(&repository)
+}
+
+/// `host/path/name` with a dotted host (lowercased, no trailing dot) and only
+/// plain segments, or `None`. A record from before refs were checked could
+/// carry `..` or an escape: it then names no repository, so it matches no
+/// allowlist entry.
+fn plain_repository(repository: &str) -> Option<String> {
+    let (host, path) = repository.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    let host_ok = host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b));
+    let path_ok = path.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    });
+    (host_ok && path_ok).then(|| format!("{host}/{path}"))
 }
 
 /// One registry pull that installed a materialized root: the repository its
@@ -1696,6 +1725,23 @@ mod tests {
         assert_eq!(
             realized_store_path(Path::new("/data/store"), "/nix/store/abc123/"),
             PathBuf::from("/data/store/nix/store/abc123")
+        );
+    }
+
+    #[test]
+    fn a_recorded_ref_with_dot_segments_names_no_repository() {
+        for bad in [
+            "https://repo.slopkit.dev/agency-x/../agents/gitlab-only/tags/latest",
+            "https://repo.slopkit.dev/agents/agency-x/../gitlab-only/tags/latest",
+            "https://repo.slopkit.dev/agency-%2e%2e/agents/x/tags/latest",
+            "https://repo.slopkit.dev./agents/agency-x/tags/latest",
+            "repo.slopkit.dev/agency-x/../gitlab-only:latest",
+        ] {
+            assert_eq!(pulled_repository(bad), None, "{bad}");
+        }
+        assert_eq!(
+            pulled_repository("https://REPO.slopkit.dev/agents/agency-x/tags/latest").as_deref(),
+            Some("repo.slopkit.dev/agency-x")
         );
     }
 

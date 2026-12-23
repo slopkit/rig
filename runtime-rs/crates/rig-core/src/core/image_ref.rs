@@ -108,6 +108,11 @@ fn re_pinned_bare() -> &'static Regex {
     })
 }
 
+fn re_label() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]+$").unwrap())
+}
+
 fn re_segment_ok() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| Regex::new(&format!(r"^{SEG}$")).unwrap())
@@ -229,6 +234,14 @@ pub fn parse_image_ref(
     if segments.iter().any(|s| s.is_empty()) {
         return Err(expected(raw));
     }
+    // The ref is the URL that is fetched and the key it is recorded and
+    // matched under, so no segment may be one a URL normalizes away or
+    // decodes into another: `.`, `..`, percent escapes, a host with a
+    // trailing dot. `repo/agency-x/../agents/y` fetched `agents/y` but was
+    // recorded, and matched, as a repository under `agency-x`.
+    if segments.len() > 1 || has_scheme {
+        assert_plain_ref(raw, &segments, &normalized[..path_start])?;
+    }
 
     // `…/{agents|layers}/name/tags/tag` and `…/digests/sha256-hex`: the card path.
     if segments.len() >= 4 {
@@ -308,6 +321,46 @@ pub fn parse_image_ref(
         tag,
         digest,
     })
+}
+
+/// Every segment of a path ref is plain: the host a dotted name (with an
+/// optional port), or a bucket for `s3://`, and every other segment
+/// [`SEG`] without `.` or `..`. The leaf's `:tag` and `#digest` are checked
+/// with the name.
+fn assert_plain_ref(raw: &str, segments: &[&str], scheme: &str) -> Result<(), RigError> {
+    let host = segments[0];
+    let host_ok = if scheme.is_empty() {
+        re_host_only().is_match(host)
+    } else {
+        // A URL may name a single-label host (`https://cache`) or a bucket.
+        let (name, port) = host.split_once(':').unwrap_or((host, ""));
+        !name.is_empty()
+            && name
+                .split('.')
+                .all(|label| !label.is_empty() && re_label().is_match(label))
+            && port.bytes().all(|b| b.is_ascii_digit())
+            && (port.is_empty() || !host.ends_with(':'))
+    };
+    if !host_ok {
+        return Err(expected(raw));
+    }
+    let n = segments.len();
+    for (i, segment) in segments.iter().enumerate().skip(1) {
+        let path_part = if i + 1 == n {
+            // `name[:tag][#sha256:…]`: the name before any `:` or `#`.
+            segment.split([':', '#']).next().unwrap_or("")
+        } else {
+            segment
+        };
+        if path_part.is_empty()
+            || path_part == "."
+            || path_part == ".."
+            || !re_segment_ok().is_match(path_part)
+        {
+            return Err(expected(raw));
+        }
+    }
+    Ok(())
 }
 
 fn repo_base(scheme: &str, rest: &str, raw: &str) -> Result<String, RigError> {
@@ -598,6 +651,45 @@ mod tests {
         assert_eq!(short_image_ref(&r, def), "layer:base:latest");
         let r = parse_image_ref("ghcr.io/acme/x:1", None, ImageKind::Agent).unwrap();
         assert_eq!(short_image_ref(&r, def), "ghcr.io/acme/x:1");
+    }
+
+    #[test]
+    fn a_ref_names_exactly_the_url_it_fetches() {
+        // Each of these fetches, or is recorded as, a path other than the one
+        // it spells; `..` reached `agents/gitlab-only` while it was matched
+        // as a repository under `agency-x`.
+        for bad in [
+            "repo.slopkit.dev/agency-x/../agents/gitlab-only:latest",
+            "repo.slopkit.dev/agency-x/./gitlab-only",
+            "https://repo.slopkit.dev/agency-x/../agents/gitlab-only",
+            "https://repo.slopkit.dev/agents/agency-x/../gitlab-only/tags/latest",
+            "repo.slopkit.dev/agency-x/%2e%2e/agents/gitlab-only",
+            "repo.slopkit.dev/agency-%78/gitlab-only",
+            "https://repo.slopkit.dev/agents/agency-%2E%2E/tags/latest",
+            "repo.slopkit.dev//agency-x",
+            "repo.slopkit.dev./agency-x",
+            "https://repo.slopkit.dev./agents/agency-x",
+            "repo.slopkit.dev/agency-x/..",
+            "repo.slopkit.dev/agency-x/..:latest",
+            "repo.slopkit.dev/agents/agency-x/tags/..",
+            "repo.slopkit.dev\\agency-x/y",
+            "s3://bucket./agents/x",
+        ] {
+            assert!(
+                parse_image_ref(bad, Some("https://repo.slopkit.dev"), ImageKind::Agent).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        for ok in [
+            "repo.slopkit.dev/agency-x",
+            "repo.slopkit.dev/agents/agency-x:1.2",
+            "https://repo.slopkit.dev/agents/agency-x/tags/latest",
+            "localhost:5000/team/x:dev",
+            "s3://bucket/agents/x",
+        ] {
+            parse_image_ref(ok, Some("https://repo.slopkit.dev"), ImageKind::Agent)
+                .unwrap_or_else(|e| panic!("{ok}: {}", e.message));
+        }
     }
 
     #[test]

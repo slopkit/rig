@@ -73,7 +73,11 @@ impl OciRef {
         let valid = |s: &str| {
             !s.is_empty()
                 && s.split('/').all(|part| {
+                    // `.`/`..` would name another repository once the URL is
+                    // normalized than the one recorded and matched.
                     !part.is_empty()
+                        && part != "."
+                        && part != ".."
                         && part.bytes().all(|b| {
                             b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b)
                         })
@@ -166,6 +170,9 @@ impl std::fmt::Display for OciRef {
 pub fn is_registry_host(segment: &str) -> bool {
     let host = segment.split(':').next().unwrap_or(segment);
     !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
         && (host.contains('.') || host == "localhost" || segment.contains(':'))
         && segment
             .bytes()
@@ -710,6 +717,20 @@ fn auth_from_file(path: &Path, registry: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ref_with_dot_segments_is_refused() {
+        for bad in [
+            "oci://ghcr.io/acme/../other:1",
+            "oci://ghcr.io/acme/./x",
+            "oci://ghcr.io./acme/x",
+            "oci://ghcr.io/acme/%2e%2e/x",
+            "oci://ghcr.io/acme//x",
+        ] {
+            assert!(OciRef::parse(bad).is_err(), "{bad} must be refused");
+        }
+        assert!(OciRef::parse("oci://ghcr.io/acme/x.y:1").is_ok());
+    }
 
     #[test]
     fn refs_parse_into_registry_repository_tag_and_digest() {
