@@ -11,12 +11,19 @@
 # compose packages plus session plumbing (bash, coreutils, bwrap, util-linux).
 # A package-less layer is not a bwrap root.
 #
+# A package that must land outside those trees names the extra top-level dirs
+# in `passthru.sessionRootLinks` (layers/fhs-loader: `[ "/lib64" ]` for the
+# x86_64 FHS loader). Only then is the dir linked, so a root whose packages
+# ask for nothing is the same derivation as before.
+#
 {
   pkgs,
   name,
   packages,
 }:
 let
+  inherit (pkgs) lib;
+  extraLinks = lib.unique (lib.concatMap (p: p.sessionRootLinks or [ ]) packages);
   rootEnv = pkgs.buildEnv {
     name = "${name}-env";
     paths = packages;
@@ -25,7 +32,8 @@ let
       "/usr"
       "/lib"
       "/etc"
-    ];
+    ]
+    ++ extraLinks;
   };
 in
 pkgs.runCommand name { } ''
