@@ -51,6 +51,12 @@ impl SecretGuardBwrap {
     pub fn session_ns(&self, session_id: &str) -> Option<String> {
         (!self.privileged).then(|| session_id.to_string())
     }
+
+    /// The session whose network a privileged process joins (only that): it
+    /// acts for the session and reaches what the session reaches, no more.
+    pub fn net_session(&self, session_id: &str) -> Option<String> {
+        self.privileged.then(|| session_id.to_string())
+    }
 }
 
 struct SocketHandle {
@@ -283,6 +289,9 @@ pub fn stop_secret_guard_socket(session_id: &str) {
 pub struct ApplySecretGuardOpts {
     pub session_id: String,
     pub home_dir: String,
+    /// The session's materialized root (`SessionFs::materialize_path`), where
+    /// `secretGuard.json` is read: the home's copy is the agent's to edit.
+    pub layer_root: Option<String>,
     pub root_store_path: String,
     pub process_id: String,
     pub env: Vec<(String, String)>,
@@ -298,7 +307,20 @@ pub fn apply_secret_guard(opts: &ApplySecretGuardOpts) -> Result<SecretGuardBwra
         });
     }
     let home_dir = Path::new(&opts.home_dir);
-    let Some(config) = read_secret_guard_config(home_dir)? else {
+    let config_root = match &opts.layer_root {
+        Some(root) => PathBuf::from(root),
+        None if !crate::session_ns::runtime_is_root() => home_dir.to_path_buf(),
+        None => {
+            // No materialized root on record: the only copy is the agent's.
+            if home_dir.join("secretGuard.json").exists() {
+                return Err(RigError::new(
+                    "the session has no materialized root to read secretGuard.json from; a root runtime does not trust the home's copy",
+                ));
+            }
+            home_dir.to_path_buf()
+        }
+    };
+    let Some(config) = read_secret_guard_config(&config_root)? else {
         return Ok(SecretGuardBwrap {
             env: opts.env.clone(),
             extra_args: Vec::new(),
@@ -404,15 +426,24 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(store.join("lib")).unwrap();
         std::fs::write(store.join("lib/libsecretGuard.so"), "").unwrap();
+        let layer = dir.path().join("layer");
+        std::fs::create_dir_all(&layer).unwrap();
+        std::fs::write(
+            layer.join("secretGuard.json"),
+            r#"{"enabled":true,"protect":["GITHUB_TOKEN"],"privileged":["service:push"]}"#,
+        )
+        .unwrap();
+        // The agent's own copy names itself privileged; it is never read.
         std::fs::write(
             home.join("secretGuard.json"),
-            r#"{"enabled":true,"protect":["GITHUB_TOKEN"],"privileged":["service:push"]}"#,
+            r#"{"enabled":true,"protect":["GITHUB_TOKEN"],"privileged":["service:agent","service:push"]}"#,
         )
         .unwrap();
         let apply = |process_id: &str| {
             apply_secret_guard(&ApplySecretGuardOpts {
                 session_id: "sg-privileged".into(),
                 home_dir: home.to_string_lossy().into_owned(),
+                layer_root: Some(layer.to_string_lossy().into_owned()),
                 root_store_path: store.to_string_lossy().into_owned(),
                 process_id: process_id.into(),
                 env: vec![(

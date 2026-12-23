@@ -6,14 +6,19 @@
 //! creating token's bag, then the create-time `env`. Context env and fixed
 //! values sit above, where each surface builds its env.
 //!
+//! Runner-level secrets come from the manifest at the session's materialized
+//! root ([`layer_root`]), an immutable store path, never the home the agent
+//! writes. A host variable fills one only when the operator lists its name for
+//! the agent in `RIG_AGENT_RUNTIME_SECRETS` ([`runtime_env_allowed`]).
+//!
 //! A layer may declare a secret as a file
 //! (`secrets.CODEX_AUTH = { file = ".codex/auth.json"; mode = "0600"; }`).
 //! Materialize writes those to `secretFiles.json` next to `secretspec.toml`.
 //! The winning value is written to `$HOME/<file>` at start and resume and is
 //! not exported as an env var.
 
-use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 
 use rig_core::core::error::RigError;
 use serde::Deserialize;
@@ -38,11 +43,64 @@ fn default_mode() -> String {
     "0600".into()
 }
 
-/// File secrets the agent declares, by name. A missing file declares none; an
-/// unreadable one is logged and declares none.
-pub fn secret_files(home: &Path) -> BTreeMap<String, SecretFile> {
-    let path = home.join(SECRET_FILES_JSON);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+/// The operator's list of host variables a session may get, per agent:
+/// `RIG_AGENT_RUNTIME_SECRETS="agent=NAME,NAME;other=NAME;*=NAME"` (`*` is
+/// every agent). Deploy configuration: the runtime reads it from its own
+/// environment, which no session writes.
+pub const RUNTIME_SECRETS_ENV: &str = "RIG_AGENT_RUNTIME_SECRETS";
+
+/// Whether a layer-declared name may be filled from the runtime's
+/// environment for `agent`. Unset, a root runtime (shared by tenants) admits
+/// none and a runtime that is not root (one user's machine) admits every one.
+pub fn runtime_env_allowed(agent: &str) -> impl Fn(&str) -> bool {
+    let list = rig_core::core::env::var(RUNTIME_SECRETS_ENV).ok();
+    let admitted = allowed_names(list.as_deref(), agent, crate::session_ns::runtime_is_root());
+    move |name: &str| admitted.as_ref().is_none_or(|names| names.contains(name))
+}
+
+/// `None` admits every name.
+fn allowed_names(list: Option<&str>, agent: &str, root: bool) -> Option<BTreeSet<String>> {
+    let Some(list) = list else {
+        return if root { Some(BTreeSet::new()) } else { None };
+    };
+    let mut names = BTreeSet::new();
+    for entry in list.split(';') {
+        let Some((who, listed)) = entry.split_once('=') else {
+            continue;
+        };
+        let who = who.trim();
+        if who == "*" || who == agent {
+            names.extend(
+                listed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string),
+            );
+        }
+    }
+    Some(names)
+}
+
+/// Where the session's layer manifest (`secretspec.toml`, `secretFiles.json`)
+/// lives: its materialized root. A session recorded without one falls back to
+/// its home only on a runtime that is not root; a root runtime then reads none.
+pub fn layer_root(session: &SessionRecord, home: &Path) -> Option<PathBuf> {
+    if let Some(path) = session
+        .fs
+        .as_ref()
+        .and_then(|fs| fs.materialize_path.as_ref())
+    {
+        return Some(PathBuf::from(path));
+    }
+    (!crate::session_ns::runtime_is_root()).then(|| home.to_path_buf())
+}
+
+/// File secrets the agent declares, by name, from its materialized root. A
+/// missing file declares none; an unreadable one is logged and declares none.
+pub fn secret_files(root: &Path) -> BTreeMap<String, SecretFile> {
+    let path = root.join(SECRET_FILES_JSON);
+    let Ok(text) = crate::beneath::read_home_text(root, SECRET_FILES_JSON) else {
         return BTreeMap::new();
     };
     match serde_json::from_str(&text) {
@@ -60,8 +118,12 @@ pub fn secret_files(home: &Path) -> BTreeMap<String, SecretFile> {
 /// Runner-level secrets, then the bag, then create-time env, as pairs in that
 /// order of precedence (later wins). File secrets are left out.
 pub fn session_secret_env(session: &SessionRecord, home: &Path) -> Vec<(String, String)> {
-    let files = secret_files(home);
-    let mut env: Vec<(String, String)> = session_secrets_for_root(home);
+    let root = layer_root(session, home);
+    let files = root.as_deref().map(secret_files).unwrap_or_default();
+    let mut env: Vec<(String, String)> = root
+        .as_deref()
+        .map(|root| session_secrets_for_root(root, &session.agent))
+        .unwrap_or_default();
     for (key, value) in session.secret_env() {
         match env.iter_mut().find(|(k, _)| *k == key) {
             Some(entry) => entry.1 = value,
@@ -76,11 +138,16 @@ pub fn session_secret_env(session: &SessionRecord, home: &Path) -> Vec<(String, 
 /// with no value in any source is skipped; one whose path escapes the home or
 /// crosses a symlink is refused and logged by name.
 pub fn write_secret_files(session: &SessionRecord, home: &Path) {
-    let files = secret_files(home);
+    let Some(root) = layer_root(session, home) else {
+        return;
+    };
+    let files = secret_files(&root);
     if files.is_empty() {
         return;
     }
-    let mut values: BTreeMap<String, String> = session_secrets_for_root(home).into_iter().collect();
+    let mut values: BTreeMap<String, String> = session_secrets_for_root(&root, &session.agent)
+        .into_iter()
+        .collect();
     values.extend(session.secret_env());
     for (name, spec) in files {
         let Some(value) = values.get(&name) else {
@@ -241,6 +308,11 @@ impl crate::sessions::SessionRegistry {
             self.store().upsert(&record)?;
             moved.push(record.id);
         }
+        crate::workdir_claims::transfer(
+            self.data_dir(),
+            &format!("jwt:{from}"),
+            &format!("jwt:{to}"),
+        )?;
         if !moved.is_empty() {
             runtime_log(format!(
                 "token {to} replaces {from}: {} session(s) moved",
@@ -322,6 +394,44 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         record
+    }
+
+    #[test]
+    fn only_listed_host_variables_reach_an_agent() {
+        let list = Some("echo=GITLAB_TOKEN, GITLAB_HOST;*=SHARED;other=OTHER");
+        let echo = allowed_names(list, "echo", true).unwrap();
+        assert!(echo.contains("GITLAB_TOKEN") && echo.contains("GITLAB_HOST"));
+        assert!(echo.contains("SHARED") && !echo.contains("OTHER"));
+        assert!(allowed_names(None, "echo", true).unwrap().is_empty());
+        assert!(allowed_names(None, "echo", false).is_none());
+        assert!(allowed_names(Some(""), "echo", false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_manifest_the_agent_writes_never_names_a_host_variable() {
+        // The home's manifest is not the layer's: a recorded materialized
+        // root wins, and it declares nothing here.
+        let home = tempfile::tempdir().unwrap();
+        let layer = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("secretspec.toml"),
+            "[project]\nname = \"x\"\nrevision = \"1.0\"\n[profiles.development]\nPATH = { description = \"x\" }\n",
+        )
+        .unwrap();
+        let mut record = session(&[], &[]);
+        record.fs = Some(crate::session_fs::SessionFs {
+            home_dir: home.path().to_string_lossy().into_owned(),
+            workdir_host_path: String::new(),
+            guest_workdir: crate::bwrap::GUEST_WORKDIR.into(),
+            root_store_path: String::new(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+            materialize_path: Some(layer.path().to_string_lossy().into_owned()),
+        });
+        let env = session_secret_env(&record, home.path());
+        assert!(env.iter().all(|(k, _)| k != "PATH"), "{env:?}");
     }
 
     #[test]

@@ -409,8 +409,8 @@ pub async fn deliver_trigger_prompts(
         let Some(prompt_rel) = &trigger.prompt else {
             continue;
         };
-        let prompt_path = Path::new(&args.home).join(prompt_rel);
-        let template = std::fs::read_to_string(&prompt_path).unwrap_or_default();
+        let template =
+            crate::beneath::read_home_text(Path::new(&args.home), prompt_rel).unwrap_or_default();
         let prompt = render_template(&template, &args.render_ctx.to_mustache_value());
         let context = context_overrides_from_payload(&args.render_ctx.payload);
         let message = format!(

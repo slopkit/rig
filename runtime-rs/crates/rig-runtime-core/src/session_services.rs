@@ -363,6 +363,16 @@ fn with_port(raw_url: &str, port: u16) -> String {
 }
 
 pub async fn wait_tcp_ready(host_port: &str, timeout_ms: u64) -> Result<(), RigError> {
+    wait_tcp_ready_in(None, host_port, timeout_ms).await
+}
+
+/// [`wait_tcp_ready`] inside `session_id`'s network, where its services
+/// listen.
+pub async fn wait_tcp_ready_in(
+    session_id: Option<&str>,
+    host_port: &str,
+    timeout_ms: u64,
+) -> Result<(), RigError> {
     let Some((host, port)) = host_port.rsplit_once(':') else {
         return Err(RigError::new(format!("invalid ready.tcp: {host_port}")));
     };
@@ -372,11 +382,24 @@ pub async fn wait_tcp_ready(host_port: &str, timeout_ms: u64) -> Result<(), RigE
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     while std::time::Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if tokio::time::timeout(remaining, tokio::net::TcpStream::connect((host, port)))
-            .await
-            .map(|result| result.is_ok())
-            .unwrap_or(false)
-        {
+        let connected = match crate::session_net::socket_addr(host, port) {
+            Some(addr) => crate::session_net::connect(session_id, addr, remaining)
+                .await
+                .is_ok(),
+            // A name: resolved here, so only outside a session's network.
+            None if session_id.is_none() || !crate::session_net::enabled() => {
+                tokio::time::timeout(remaining, tokio::net::TcpStream::connect((host, port)))
+                    .await
+                    .map(|result| result.is_ok())
+                    .unwrap_or(false)
+            }
+            None => {
+                return Err(RigError::new(format!(
+                    "ready.tcp must name an address or localhost: {host_port}"
+                )))
+            }
+        };
+        if connected {
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -517,16 +540,21 @@ async fn start_each(
         let guard = apply_secret_guard(&ApplySecretGuardOpts {
             session_id: session.id.clone(),
             home_dir: fs.home_dir.clone(),
+            layer_root: fs.materialize_path.clone(),
             root_store_path: fs.root_store_path.clone(),
             process_id: format!("service:{name}"),
             env: env.into_iter().collect(),
             raw: false,
         })?;
         let session_ns = guard.session_ns(&session.id);
+        let net_session = guard.net_session(&session.id);
+        let no_workspace_env = guard.privileged;
         let argv = bwrap_enter_args(&BwrapOpts {
             clear_env: Some(true),
             env: guard.env,
             session_id: session_ns,
+            no_workspace_env,
+            net_session,
             unshare_pid: true,
             unshare_ipc: false,
             new_session: true,
@@ -612,7 +640,7 @@ async fn start_each(
             let tcp = ready.tcp.clone();
             let outcome = tokio::select! {
                 status = child.wait() => Ok(Some(status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1))),
-                result = wait_tcp_ready(&tcp, timeout_ms) => result.map(|_| None),
+                result = wait_tcp_ready_in(Some(&session.id), &tcp, timeout_ms) => result.map(|_| None),
             };
             match outcome {
                 Err(err) => return Err(err),

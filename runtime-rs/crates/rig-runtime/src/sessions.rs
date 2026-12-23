@@ -144,6 +144,15 @@ async fn create_session(
         bag,
         creator_token: caller.as_ref().and_then(Token::creator_token),
     };
+    // A persistent workdir is its first opener's ([`workdir_claims`]).
+    let claimant = caller.as_ref().and_then(Token::tenant);
+    if let Err(err) =
+        state
+            .registry
+            .claim_workdir(spec.workdir.as_ref(), &spec.id, claimant.as_deref())
+    {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": err.message }))).into_response();
+    }
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
         Err(err) => return conflict_or_internal(err),

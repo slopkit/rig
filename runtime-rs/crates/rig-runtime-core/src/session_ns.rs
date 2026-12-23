@@ -8,7 +8,7 @@
 //! gid (and clears supplementary groups) before it executes bwrap, so bwrap runs
 //! unprivileged, puts the process in a user namespace it owns, and drops every
 //! capability. Every session gets a uid of its own, gid the same, from
-//! `RIG_SESSION_UID_BASE` (default 100000) on, `RIG_SESSION_UID_COUNT` of them
+//! `RIG_SESSION_UID_BASE` (default 2^31) on, `RIG_SESSION_UID_COUNT` of them
 //! (default 65536). The allocation is kept in `<data>/session-uids.json`, keyed
 //! by the session dir relative to the data dir (`sessions/<id>`,
 //! `trigger-homes/<uuid>`), or by the workdir when it is a persistent one under
@@ -67,8 +67,12 @@ use crate::session_fs::SessionFs;
 
 /// First argument that turns the runtime binary into the sandbox helper.
 pub const HELPER_ARG: &str = "__rig-sandbox";
-/// First session uid when `RIG_SESSION_UID_BASE` is unset.
-pub const DEFAULT_UID_BASE: u32 = 100_000;
+/// First session uid when `RIG_SESSION_UID_BASE` is unset: 2^31, far above
+/// the ranges a node hands out on its own (rootless podman's `/etc/subuid`
+/// blocks from 100000, the kubelet's user-namespace ranges below 2^31), so a
+/// session uid never names a container user of the node. A runtime whose user
+/// namespace maps less (rootless podman, a `hostUsers: false` pod) sets it.
+pub const DEFAULT_UID_BASE: u32 = 1 << 31;
 /// Session uids when `RIG_SESSION_UID_COUNT` is unset.
 pub const DEFAULT_UID_COUNT: u32 = 65_536;
 /// The uid allocation, in the data dir.
@@ -79,6 +83,40 @@ const HOLD_READY: &str = "rig-sandbox: holding";
 const OWNER_MARKER: &str = ".rig-owner";
 /// How deep the ownership walk goes; deeper entries keep their owner.
 const MAX_WALK_DEPTH: usize = 256;
+/// Entries one session start's ownership walk visits at most, all roots
+/// together; the rest keep their owner (the runtime's), which the session can
+/// read but not change. A session cannot stall every start with a tree of
+/// millions of files.
+const MAX_WALK_ENTRIES: usize = 1_000_000;
+/// And the time it spends.
+const MAX_WALK_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What is left of one start's ownership walk.
+struct WalkBudget {
+    entries: usize,
+    deadline: std::time::Instant,
+    spent: bool,
+}
+
+impl WalkBudget {
+    fn new(entries: usize, time: std::time::Duration) -> Self {
+        Self {
+            entries,
+            deadline: std::time::Instant::now() + time,
+            spent: false,
+        }
+    }
+
+    /// Take one entry; `false` once the budget is gone.
+    fn take(&mut self) -> bool {
+        if self.spent || self.entries == 0 || std::time::Instant::now() >= self.deadline {
+            self.spent = true;
+            return false;
+        }
+        self.entries -= 1;
+        true
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
@@ -94,13 +132,16 @@ pub struct NsRef {
     pub user_ino: u64,
     pub pid_ino: u64,
     pub ipc_ino: u64,
+    /// The session's network namespace, `0` when it shares the runtime's (a
+    /// runtime that is not root).
+    pub net_ino: u64,
 }
 
 impl NsRef {
     fn arg(&self) -> String {
         format!(
-            "{}:{}:{}:{}",
-            self.pid, self.user_ino, self.pid_ino, self.ipc_ino
+            "{}:{}:{}:{}:{}",
+            self.pid, self.user_ino, self.pid_ino, self.ipc_ino, self.net_ino
         )
     }
 
@@ -109,7 +150,7 @@ impl NsRef {
             .split(':')
             .map(|p| p.parse::<u64>().ok())
             .collect::<Option<_>>()?;
-        let [pid, user_ino, pid_ino, ipc_ino] = parts[..] else {
+        let [pid, user_ino, pid_ino, ipc_ino, net_ino] = parts[..] else {
             return None;
         };
         Some(Self {
@@ -117,11 +158,75 @@ impl NsRef {
             user_ino,
             pid_ino,
             ipc_ino,
+            net_ino,
+        })
+    }
+
+    /// Only the network namespace: what a process joins that must not see
+    /// the session's other processes (secretGuard's privileged ones).
+    pub fn net_only(&self) -> Option<NetRef> {
+        (self.net_ino != 0).then_some(NetRef {
+            pid: self.pid,
+            ino: self.net_ino,
         })
     }
 }
 
+/// A session's network namespace: the holder's PID and the namespace inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetRef {
+    pub pid: u32,
+    pub ino: u64,
+}
+
+impl NetRef {
+    fn arg(&self) -> String {
+        format!("{}:{}", self.pid, self.ino)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let (pid, ino) = text.split_once(':')?;
+        Some(Self {
+            pid: pid.parse().ok()?,
+            ino: ino.parse().ok()?,
+        })
+    }
+
+    /// `/proc/<pid>/ns/net`, opened and checked to still be the session's.
+    pub fn open(&self) -> std::io::Result<std::fs::File> {
+        let path = format!("/proc/{}/ns/net", self.pid);
+        let file = std::fs::File::open(&path)?;
+        if file.metadata()?.ino() != self.ino {
+            return Err(std::io::Error::other(format!(
+                "{path} is not the session's network namespace any more"
+            )));
+        }
+        Ok(file)
+    }
+
+    /// Move the calling thread into the namespace (`CAP_SYS_ADMIN` needed).
+    pub fn enter(&self) -> std::io::Result<()> {
+        let file = self.open()?;
+        // SAFETY: setns on a namespace descriptor this thread holds open.
+        if unsafe { libc::setns(file.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 static HELPER: OnceLock<String> = OnceLock::new();
+/// The data dir's owner, when the runtime named its data dir
+/// ([`set_data_dir`]): no session may get that uid or gid.
+static DATA_OWNER: OnceLock<(u32, u32)> = OnceLock::new();
+
+/// Name the data dir before [`uid_range`] is first read, so the range check
+/// refuses a range that holds the data dir's (the volume's) owner.
+pub fn set_data_dir(data_dir: &Path) {
+    if let Ok(meta) = std::fs::metadata(data_dir) {
+        let _ = DATA_OWNER.set((meta.uid(), meta.gid()));
+    }
+}
 
 /// Let session processes enter through this binary's `__rig-sandbox` mode.
 /// Only a binary whose `main` calls [`helper_main`] first may call this.
@@ -182,13 +287,28 @@ pub fn uid_range() -> Result<UidRange, RigError> {
                     .map(|text| id_column(&text))
                     .unwrap_or_default()
             };
+            let (mut users, mut groups) = (taken("/etc/passwd"), taken("/etc/group"));
+            if let Some((uid, gid)) = DATA_OWNER.get() {
+                users.push(*uid);
+                groups.push(*gid);
+            }
             check_uid_range(
                 range,
                 &id_map("/proc/self/uid_map"),
                 &id_map("/proc/self/gid_map"),
-                &taken("/etc/passwd"),
-                &taken("/etc/group"),
-            )?;
+                &users,
+                &groups,
+            )
+            .map_err(|e| {
+                if DATA_OWNER
+                    .get()
+                    .is_some_and(|(uid, gid)| range.contains(*uid) || range.contains(*gid))
+                {
+                    format!("{e} (the data dir's owner)")
+                } else {
+                    e
+                }
+            })?;
             Ok(range)
         })
         .clone()
@@ -496,12 +616,20 @@ pub fn own_session_files_as(fs: &SessionFs, identity: Identity) -> Result<(), Ri
             roots.push(workdir.to_path_buf());
         }
     }
+    let mut budget = WalkBudget::new(MAX_WALK_ENTRIES, MAX_WALK_TIME);
     for root in &roots {
-        match chown_tree(&data, root, identity) {
+        match chown_tree_within(&data, root, identity, &mut budget) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(err(root, e)),
         }
+    }
+    if budget.spent {
+        runtime_log(format!(
+            "{}: the ownership walk stopped after {MAX_WALK_ENTRIES} entries or {}s; the rest keep the runtime as owner",
+            session_dir.display(),
+            MAX_WALK_TIME.as_secs()
+        ));
     }
     let sock = crate::secret_guard::secret_guard_socket_path(home);
     // The nix overlay's parent holds upper and work, which must share it.
@@ -655,7 +783,25 @@ fn list_dir(dir: &OwnedFd) -> std::io::Result<Vec<CString>> {
 /// directory is entered through it. A symlink is chowned, never followed; a
 /// rename meanwhile moves what the walk holds, not where it acts; the walk
 /// never leaves `root`'s filesystem, nor goes deeper than [`MAX_WALK_DEPTH`].
+#[cfg(test)]
 fn chown_tree(base: &Path, root: &Path, identity: Identity) -> std::io::Result<()> {
+    chown_tree_within(
+        base,
+        root,
+        identity,
+        &mut WalkBudget::new(MAX_WALK_ENTRIES, MAX_WALK_TIME),
+    )
+}
+
+fn chown_tree_within(
+    base: &Path,
+    root: &Path,
+    identity: Identity,
+    budget: &mut WalkBudget,
+) -> std::io::Result<()> {
+    if !budget.take() {
+        return Ok(());
+    }
     let top = open_beneath(base, root)?;
     let stat = fstat(&top)?;
     chown_fd(&top, &stat, identity)?;
@@ -672,6 +818,9 @@ fn chown_tree(base: &Path, root: &Path, identity: Identity) -> std::io::Result<(
             stack.pop();
             continue;
         };
+        if !budget.take() {
+            break;
+        }
         let entry = match open_at(Some(dir), &name, libc::O_PATH | libc::O_NOFOLLOW) {
             Ok(fd) => fd,
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
@@ -756,6 +905,8 @@ struct Holder {
     lifeline: Option<std::process::ChildStdin>,
     ns: NsRef,
     identity: Option<Identity>,
+    /// What connects the session's network namespace to the outside.
+    link: Option<crate::session_net::Link>,
 }
 
 impl Holder {
@@ -764,9 +915,11 @@ impl Holder {
             && ns_inode(self.ns.pid, "user") == Some(self.ns.user_ino)
             && ns_inode(self.ns.pid, "pid") == Some(self.ns.pid_ino)
             && ns_inode(self.ns.pid, "ipc") == Some(self.ns.ipc_ino)
+            && (self.ns.net_ino == 0 || ns_inode(self.ns.pid, "net") == Some(self.ns.net_ino))
     }
 
     fn end(mut self) {
+        drop(self.link.take());
         drop(self.lifeline.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -843,9 +996,15 @@ pub fn holder_argv(
     bwrap: &str,
     exe: &Path,
     identity: Option<Identity>,
+    own_net: bool,
 ) -> Vec<String> {
-    let mut argv = helper_prefix(helper, identity, None);
+    let mut argv = helper_prefix(helper, identity, None, None);
     argv.push(bwrap.to_string());
+    if own_net {
+        // The session's own network: loopback only until the runtime links
+        // it to the outside (`session_net`).
+        argv.push("--unshare-net".to_string());
+    }
     for flag in [
         "--unshare-user",
         "--unshare-pid",
@@ -883,7 +1042,12 @@ pub fn holder_argv(
     argv
 }
 
-fn helper_prefix(helper: &str, identity: Option<Identity>, ns: Option<NsRef>) -> Vec<String> {
+fn helper_prefix(
+    helper: &str,
+    identity: Option<Identity>,
+    ns: Option<NsRef>,
+    net: Option<NetRef>,
+) -> Vec<String> {
     let mut argv = vec![
         helper.to_string(),
         HELPER_ARG.to_string(),
@@ -900,6 +1064,9 @@ fn helper_prefix(helper: &str, identity: Option<Identity>, ns: Option<NsRef>) ->
     if let Some(ns) = ns {
         argv.extend(["--ns".into(), ns.arg()]);
     }
+    if let Some(net) = net {
+        argv.extend(["--net".into(), net.arg()]);
+    }
     argv.push("--".to_string());
     argv
 }
@@ -908,7 +1075,8 @@ fn spawn_holder(helper: &str, bwrap: &str, identity: Option<Identity>) -> Result
     // The helper is the hold too: `/proc/self/exe` resolves to the runtime.
     let exe = std::fs::canonicalize(helper)
         .map_err(|e| RigError::new(format!("cannot resolve the runtime binary: {e}")))?;
-    let argv = holder_argv(helper, bwrap, &exe, identity);
+    let own_net = crate::session_net::enabled();
+    let argv = holder_argv(helper, bwrap, &exe, identity, own_net);
     let mut child = std::process::Command::new(&argv[0])
         .args(&argv[1..])
         .env_clear()
@@ -981,45 +1149,73 @@ fn spawn_holder(helper: &str, bwrap: &str, identity: Option<Identity>) -> Result
             stderr.trim()
         )));
     }
-    let (Some(user_ino), Some(pid_ino), Some(ipc_ino)) = (
+    let (Some(user_ino), Some(pid_ino), Some(ipc_ino), Some(net_ino)) = (
         ns_inode(pid, "user"),
         ns_inode(pid, "pid"),
         ns_inode(pid, "ipc"),
+        ns_inode(pid, "net"),
     ) else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(RigError::new("the session namespace exited at once"));
     };
+    let ns = NsRef {
+        pid,
+        user_ino,
+        pid_ino,
+        ipc_ino,
+        net_ino: if own_net { net_ino } else { 0 },
+    };
+    let link = match ns.net_only() {
+        Some(net) => match crate::session_net::Link::attach(net) {
+            Ok(link) => Some(link),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+        },
+        None => None,
+    };
     let lifeline = child.stdin.take();
     Ok(Holder {
         child,
         lifeline,
-        ns: NsRef {
-            pid,
-            user_ino,
-            pid_ino,
-            ipc_ino,
-        },
+        ns,
         identity,
+        link,
     })
 }
 
 /// The session's namespaces, starting its holder when it has none. `None` when
 /// processes cannot join one here (no helper, an old bwrap, or a failed start,
-/// which is logged): they then get their own PID namespace each.
+/// which is logged): they then get their own PID namespace each. A root
+/// runtime errs instead: its sessions never run outside their namespaces,
+/// whose network is theirs alone.
 pub fn session_namespace(
     session_id: &str,
     bwrap: &str,
     identity: Option<Identity>,
-) -> Option<NsRef> {
-    let helper = helper()?;
+) -> Result<Option<NsRef>, RigError> {
+    let required = crate::session_net::enabled();
+    let Some(helper) = helper() else {
+        if required {
+            return Err(RigError::new("a root runtime has no sandbox helper"));
+        }
+        return Ok(None);
+    };
     if !bwrap_can_join(bwrap) {
-        return None;
+        if required {
+            return Err(RigError::new(
+                "this bwrap cannot join a session's namespaces (--userns/--pidns), which a root runtime needs",
+            ));
+        }
+        return Ok(None);
     }
     let mut holders = holders().lock().expect("session holders");
     if let Some(holder) = holders.get_mut(session_id) {
         if holder.alive() && holder.identity == identity {
-            return Some(holder.ns);
+            return Ok(Some(holder.ns));
         }
         if let Some(stale) = holders.remove(session_id) {
             stale.end();
@@ -1029,13 +1225,24 @@ pub fn session_namespace(
         Ok(holder) => {
             let ns = holder.ns;
             holders.insert(session_id.to_string(), holder);
-            Some(ns)
+            Ok(Some(ns))
         }
+        Err(err) if required => Err(err),
         Err(err) => {
             runtime_log(format!("session {session_id}: {}", err.message));
-            None
+            Ok(None)
         }
     }
+}
+
+/// The network namespace of `session_id`'s live holder, if it has one of its
+/// own. The runtime connects into it ([`crate::session_net::connect`]).
+pub fn session_net(session_id: &str) -> Option<NetRef> {
+    holders()
+        .lock()
+        .expect("session holders")
+        .get_mut(session_id)
+        .and_then(|holder| holder.alive().then(|| holder.ns.net_only()).flatten())
 }
 
 /// End the session's namespace: every process still in it is killed.
@@ -1067,6 +1274,17 @@ pub fn wrap(
     identity: Option<Identity>,
     ns: Option<NsRef>,
 ) -> Result<Vec<String>, RigError> {
+    wrap_net(bwrap_argv, identity, ns, None)
+}
+
+/// [`wrap`], joining the network namespace `net` only (a process that must
+/// reach the session's network without seeing its processes).
+pub fn wrap_net(
+    bwrap_argv: Vec<String>,
+    identity: Option<Identity>,
+    ns: Option<NsRef>,
+    net: Option<NetRef>,
+) -> Result<Vec<String>, RigError> {
     let Some(helper) = helper() else {
         if identity.is_some() || runtime_is_root() {
             return Err(RigError::new(
@@ -1075,10 +1293,10 @@ pub fn wrap(
         }
         return Ok(bwrap_argv);
     };
-    if identity.is_none() && ns.is_none() {
+    if identity.is_none() && ns.is_none() && net.is_none() {
         return Ok(bwrap_argv);
     }
-    let mut argv = helper_prefix(&helper, identity, ns);
+    let mut argv = helper_prefix(&helper, identity, ns, net);
     argv.extend(bwrap_argv);
     Ok(argv)
 }
@@ -1096,6 +1314,13 @@ pub fn helper_main() {
     }
     let code = match args.get(2).map(String::as_str) {
         Some("hold") => hold(),
+        Some("net-exec") => match net_exec(&args[3..]) {
+            Ok(never) => match never {},
+            Err(message) => {
+                eprintln!("rig-sandbox: {message}");
+                126
+            }
+        },
         Some("enter") => match enter(&args[3..]) {
             Ok(never) => match never {},
             Err(message) => {
@@ -1178,10 +1403,31 @@ fn hold() -> i32 {
 
 enum Never {}
 
+/// `net-exec PID:INO -- argv`: run `argv` (the firewall loader) in the
+/// session's network namespace, as the runtime. Only the runtime starts it.
+fn net_exec(args: &[String]) -> Result<Never, String> {
+    use std::os::unix::process::CommandExt as _;
+    let (Some(target), Some("--")) = (args.first(), args.get(1).map(String::as_str)) else {
+        return Err("net-exec PID:INO -- argv".into());
+    };
+    let net = NetRef::parse(target).ok_or("bad net-exec target")?;
+    let command = &args[2..];
+    if command.is_empty() {
+        return Err("no command".into());
+    }
+    net.enter()
+        .map_err(|e| format!("cannot enter the session's network: {e}"))?;
+    let err = std::process::Command::new(&command[0])
+        .args(&command[1..])
+        .exec();
+    Err(format!("cannot run {}: {err}", command[0]))
+}
+
 fn enter(args: &[String]) -> Result<Never, String> {
     use std::os::unix::process::CommandExt as _;
     let mut identity: Option<Identity> = None;
     let mut ns: Option<NsRef> = None;
+    let mut net: Option<NetRef> = None;
     let mut uid: Option<u32> = None;
     let mut gid: Option<u32> = None;
     let mut i = 0;
@@ -1194,6 +1440,7 @@ fn enter(args: &[String]) -> Result<Never, String> {
             "--uid" => uid = Some(value()?.parse().map_err(|_| "bad --uid")?),
             "--gid" => gid = Some(value()?.parse().map_err(|_| "bad --gid")?),
             "--ns" => ns = Some(NsRef::parse(value()?).ok_or("bad --ns")?),
+            "--net" => net = Some(NetRef::parse(value()?).ok_or("bad --net")?),
             "--" => {
                 i += 1;
                 break;
@@ -1253,6 +1500,12 @@ fn enter(args: &[String]) -> Result<Never, String> {
         if !(runtime_is_root() && join_ipc(ns).is_ok()) {
             command.insert(1, "--unshare-ipc".to_string());
         }
+    }
+    // The session's network, joined before root is dropped (it needs
+    // CAP_SYS_ADMIN). Never the runtime's in its place: a failure ends here.
+    if let Some(net) = net.or_else(|| ns.and_then(|ns| ns.net_only())) {
+        net.enter()
+            .map_err(|e| format!("cannot join the session's network: {e}"))?;
     }
     if let Some(id) = identity {
         drop_to(id)?;
@@ -1388,11 +1641,29 @@ mod tests {
             user_ino: 4026531837,
             pid_ino: 4026531836,
             ipc_ino: 4026531839,
+            net_ino: 4026531840,
         };
         assert_eq!(NsRef::parse(&ns.arg()), Some(ns));
-        for bad in ["", "1:2:3", "a:b:c:d", "1:2:3:4x", "99999999999:1:1:1"] {
+        for bad in [
+            "",
+            "1:2:3:4",
+            "a:b:c:d:e",
+            "1:2:3:4:5x",
+            "99999999999:1:1:1:1",
+        ] {
             assert_eq!(NsRef::parse(bad), None, "{bad}");
         }
+        assert_eq!(
+            ns.net_only(),
+            Some(NetRef {
+                pid: 42,
+                ino: 4026531840
+            })
+        );
+        assert_eq!(NsRef { net_ino: 0, ..ns }.net_only(), None);
+        let net = NetRef { pid: 7, ino: 9 };
+        assert_eq!(NetRef::parse(&net.arg()), Some(net));
+        assert_eq!(NetRef::parse("7"), None);
     }
 
     #[test]
@@ -1436,6 +1707,9 @@ mod tests {
             check_uid_range(default, &small, &small, &[], &[]).is_err(),
             "unmapped"
         );
+        // The data dir's owner counts as a taken id.
+        assert!(check_uid_range(range(20000, 1000), &full, &full, &[20500], &[]).is_err());
+        assert_eq!(DEFAULT_UID_BASE, 2_147_483_648);
         assert_eq!(
             id_column("root:x:0:0::/root:/bin/sh\nnixbld1:x:30001:30000::/:/x\n"),
             vec![0, 30001]
@@ -1550,6 +1824,7 @@ mod tests {
             "/bin/bwrap",
             &exe,
             Some(Identity { uid: 7, gid: 8 }),
+            false,
         );
         let joined = argv.join(" ");
         assert!(
@@ -1561,6 +1836,18 @@ mod tests {
             "--dev /dev --ro-bind {} /rig-hold /rig-hold __rig-sandbox hold",
             exe.display()
         )));
+        let own = holder_argv("/proc/self/exe", "/bin/bwrap", &exe, None, true).join(" ");
+        assert!(
+            own.contains("/bin/bwrap --unshare-net --unshare-user"),
+            "{own}"
+        );
+        // A privileged process joins the network only.
+        let net = NetRef { pid: 5, ino: 6 };
+        let prefix = helper_prefix("/h", Some(Identity { uid: 7, gid: 8 }), None, Some(net));
+        assert_eq!(
+            prefix.join(" "),
+            "/h __rig-sandbox enter --uid 7 --gid 8 --net 5:6 --"
+        );
         // The test binary itself is dynamic on every dev host.
         assert!(is_dynamic(
             &std::fs::canonicalize("/proc/self/exe").unwrap()
@@ -1611,6 +1898,31 @@ mod tests {
         // SAFETY: getegid has no preconditions.
         let primary = unsafe { libc::getegid() };
         groups.into_iter().find(|g| *g != primary && *g != 0)
+    }
+
+    #[test]
+    fn the_ownership_walk_stops_at_its_budget() {
+        let Some(gid) = other_group() else { return };
+        // SAFETY: geteuid has no preconditions.
+        let id = Identity {
+            uid: unsafe { libc::geteuid() },
+            gid,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        for i in 0..50 {
+            std::fs::write(home.join(format!("f{i}")), "x").unwrap();
+        }
+        let mut budget = WalkBudget::new(10, std::time::Duration::from_secs(60));
+        chown_tree_within(dir.path(), &home, id, &mut budget).unwrap();
+        assert!(budget.spent);
+        let owned = (0..50)
+            .filter(|i| std::fs::metadata(home.join(format!("f{i}"))).unwrap().gid() == gid)
+            .count();
+        assert_eq!(owned, 9, "the root and nine entries");
+        let mut late = WalkBudget::new(10, std::time::Duration::ZERO);
+        assert!(!late.take() && late.spent);
     }
 
     #[test]

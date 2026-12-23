@@ -49,10 +49,14 @@ fn handler_env(secrets: &[(String, String)]) -> BTreeMap<String, String> {
 /// owned by the session user. Removed on drop.
 struct TempHome {
     dir: std::path::PathBuf,
+    /// The handler's own holder: its namespaces and, on a root runtime, its
+    /// firewalled network (the pod's is the runtime's).
+    holder: String,
 }
 
 impl Drop for TempHome {
     fn drop(&mut self) {
+        crate::session_ns::stop_session_namespace(&self.holder);
         let _ = std::fs::remove_dir_all(&self.dir);
         crate::session_ns::release_identity(&self.dir);
     }
@@ -74,10 +78,12 @@ fn throwaway_sandbox(
     // `<data>/trigger-homes/<uuid>/home`: the session layout's depth, so the
     // handler gets a session uid of its own, handed back on drop, and
     // traversal is granted the same way.
-    let dir = data_dir
-        .join(TRIGGER_HOMES_DIR)
-        .join(uuid::Uuid::new_v4().to_string());
-    let temp = TempHome { dir: dir.clone() };
+    let id = uuid::Uuid::new_v4().to_string();
+    let dir = data_dir.join(TRIGGER_HOMES_DIR).join(&id);
+    let temp = TempHome {
+        dir: dir.clone(),
+        holder: format!("trigger-{id}"),
+    };
     let home = dir.join("home");
     let workdir = dir.join("workdir");
     for path in [&home, &workdir] {
@@ -107,8 +113,10 @@ fn throwaway_sandbox(
             format!("{}/triggers", crate::bwrap::GUEST_HOME),
         ]);
     }
-    // No session id: no holder to join, so a PID namespace of its own.
+    // A holder of its own, ended with the home: its own PID namespace and
+    // network.
     let argv = bwrap_enter_args(&BwrapOpts {
+        session_id: Some(temp.holder.clone()),
         root_store_path: fs.root_store_path.clone(),
         home_dir: fs.home_dir.clone(),
         workdir_host_path: fs.workdir_host_path.clone(),
@@ -116,7 +124,6 @@ fn throwaway_sandbox(
         command: opts.argv.clone(),
         clear_env: Some(true),
         env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        unshare_pid: true,
         new_session: true,
         extra_args,
         ..Default::default()

@@ -113,14 +113,14 @@ fn normalize_providers(value: &Value) -> Option<Vec<TriggerProvider>> {
 }
 
 pub fn read_trigger_providers(home: &str) -> Option<TriggerProvidersFile> {
-    let raw = std::fs::read_to_string(Path::new(home).join("trigger-providers.json")).ok()?;
+    let raw = crate::beneath::read_home_text(Path::new(home), "trigger-providers.json").ok()?;
     let parsed: Value = serde_json::from_str(&raw).ok()?;
     let providers = normalize_providers(parsed.get("providers")?)?;
     Some(TriggerProvidersFile { providers })
 }
 
 pub fn read_triggers(home: &str) -> Option<TriggersFile> {
-    let raw = std::fs::read_to_string(Path::new(home).join("triggers.json")).ok()?;
+    let raw = crate::beneath::read_home_text(Path::new(home), "triggers.json").ok()?;
     let parsed: TriggersFile = serde_json::from_str(&raw).ok()?;
     Some(parsed)
 }
@@ -157,6 +157,39 @@ pub fn match_route<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_fifo_in_the_home_neither_blocks_nor_is_read() {
+        let home = tempfile::tempdir().unwrap();
+        for name in [
+            "triggers.json",
+            "trigger-providers.json",
+            "secretFiles.json",
+            "flake.nix",
+        ] {
+            let path =
+                std::ffi::CString::new(home.path().join(name).to_string_lossy().into_owned())
+                    .unwrap();
+            // SAFETY: mkfifo on a NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+        }
+        let dir = home.path().to_string_lossy().into_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let triggers = super::read_triggers(&dir).is_none();
+            let providers = super::read_trigger_providers(&dir).is_none();
+            let files = crate::session_secrets::secret_files(std::path::Path::new(&dir)).is_empty();
+            let _ = crate::dev_env::fingerprint(
+                std::path::Path::new(&dir),
+                crate::dev_env::Kind::Flake,
+            );
+            let _ = tx.send(triggers && providers && files);
+        });
+        let read = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a FIFO blocked the runtime");
+        assert!(read);
+    }
+
     use super::*;
     use serde_json::json;
 

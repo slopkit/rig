@@ -155,9 +155,15 @@ fn set_pair(pairs: &mut Vec<(String, String)>, key: &str, value: &str) {
 /// Secrets the agent's own layers declare, resolved from the manifest at the
 /// root they were materialized into (`<root>/secretspec.toml`). The layer names
 /// every secret; the runtime names none, so this is agent/harness-agnostic.
-pub fn session_secrets_for_root(root: &Path) -> Vec<(String, String)> {
+///
+/// `root` must be the immutable materialized root, never the session's home:
+/// the manifest decides which host variables the session gets. A host
+/// variable reaches it only when the operator lists the name for `agent`
+/// ([`crate::session_secrets::runtime_env_allowed`]).
+pub fn session_secrets_for_root(root: &Path, agent: &str) -> Vec<(String, String)> {
     let manifest = root.join("secretspec.toml");
-    rig_core::session::secrets::load_declared_secret_values(&manifest, root)
+    let allowed = crate::session_secrets::runtime_env_allowed(agent);
+    rig_core::session::secrets::load_declared_secret_values_with(&manifest, root, &allowed)
         .map(|values| {
             values
                 .into_iter()
@@ -437,6 +443,43 @@ impl WorkTimeouts {
     }
 }
 
+/// Where to send work for `url`: unchanged when the session shares the
+/// runtime's network, else to a relay into the session's, with the original
+/// `Host`.
+async fn relayed(
+    session_id: Option<&str>,
+    url: &str,
+) -> std::io::Result<(
+    reqwest::Url,
+    Option<String>,
+    Option<crate::session_net::Relay>,
+)> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    if session_id.is_none() || !crate::session_net::enabled() {
+        return Ok((parsed, None, None));
+    }
+    let host = parsed.host_str().unwrap_or_default().to_string();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addr = crate::session_net::socket_addr(&host, port).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a session's work service is reached by address or localhost",
+        )
+    })?;
+    let Some(relay) = crate::session_net::Relay::open(session_id, addr).await? else {
+        return Ok((parsed, None, None));
+    };
+    let host_header = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    let mut target = parsed;
+    let _ = target.set_ip_host(relay.addr.ip());
+    let _ = target.set_port(Some(relay.addr.port()));
+    Ok((target, Some(host_header), Some(relay)))
+}
+
 pub async fn deliver_http_work(
     url: &str,
     body: Value,
@@ -444,7 +487,31 @@ pub async fn deliver_http_work(
     on_cursor: Option<CursorCallback>,
     timeouts: Option<WorkTimeouts>,
 ) -> HarnessRunResult {
+    deliver_http_work_in(None, url, body, on_update, on_cursor, timeouts).await
+}
+
+/// [`deliver_http_work`] to a service inside `session_id`'s network: through
+/// a [`crate::session_net::Relay`] when it has one of its own.
+pub async fn deliver_http_work_in(
+    session_id: Option<&str>,
+    url: &str,
+    body: Value,
+    on_update: Option<UpdateCallback>,
+    on_cursor: Option<CursorCallback>,
+    timeouts: Option<WorkTimeouts>,
+) -> HarnessRunResult {
     let timeouts = timeouts.unwrap_or_else(WorkTimeouts::from_env);
+    let failed = |output: String| HarnessRunResult {
+        code: 1,
+        stop_reason: "error".into(),
+        output,
+        transient: true,
+        ..Default::default()
+    };
+    let (target, host_header, _relay) = match relayed(session_id, url).await {
+        Ok(routed) => routed,
+        Err(err) => return failed(format!("work POST to {url} failed: {err}")),
+    };
     rig_core::core::tls::ensure_crypto_provider();
     let client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_millis(timeouts.start_ms))
@@ -461,8 +528,11 @@ pub async fn deliver_http_work(
             }
         }
     };
-    let send = client
-        .post(url)
+    let mut request = client.post(target.as_str());
+    if let Some(host) = host_header {
+        request = request.header("host", host);
+    }
+    let send = request
         .header("content-type", "application/json")
         .header("accept", "application/x-ndjson, application/json")
         .body(body.to_string())
@@ -859,7 +929,15 @@ pub async fn run_session_harness(
                     prompt.len()
                 ));
                 let on_cursor = turn.and_then(|turn| turn.on_cursor);
-                return Ok(deliver_http_work(url, body, on_update, on_cursor, None).await);
+                return Ok(deliver_http_work_in(
+                    Some(&session.id),
+                    url,
+                    body,
+                    on_update,
+                    on_cursor,
+                    None,
+                )
+                .await);
             }
             None => {
                 return Err(RigError::new(
@@ -906,18 +984,23 @@ pub async fn run_session_harness(
     let guard = apply_secret_guard(&ApplySecretGuardOpts {
         session_id: session.id.clone(),
         home_dir: fs.home_dir.clone(),
+        layer_root: fs.materialize_path.clone(),
         root_store_path: fs.root_store_path.clone(),
         process_id,
         env,
         raw: false,
     })?;
     let session_ns = guard.session_ns(&session.id);
+    let net_session = guard.net_session(&session.id);
+    let no_workspace_env = guard.privileged;
     let argv = bwrap_enter_args(&BwrapOpts {
         clear_env: Some(true),
         env: guard.env,
         extra_args: guard.extra_args,
         nix_store: fs.nix_store_mount(),
         session_id: session_ns,
+        no_workspace_env,
+        net_session,
         new_session: true,
         ..BwrapOpts::for_session(fs, command)
     })?;
@@ -1049,7 +1132,7 @@ mod tests {
     fn session_secrets_are_empty_without_a_manifest() {
         let dir = std::env::temp_dir().join(format!("rig-secrets-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(session_secrets_for_root(&dir).is_empty());
+        assert!(session_secrets_for_root(&dir, "a").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -144,6 +144,24 @@ impl SessionRegistry {
         &self.data_dir
     }
 
+    /// Let `claimant` (`None`: the operator) open the persistent workdir a
+    /// new session `id` with `workdir` would get: the named one, or the
+    /// default one named after the session. Other kinds claim nothing.
+    pub fn claim_workdir(
+        &self,
+        workdir: Option<&crate::schemas::WorkdirSpec>,
+        id: &str,
+        claimant: Option<&str>,
+    ) -> Result<(), RigError> {
+        let name = match workdir {
+            Some(crate::schemas::WorkdirSpec::Persistent { name }) => name.as_str(),
+            None => id,
+            Some(_) => return Ok(()),
+        };
+        crate::session_fs::validate_workdir_name(name)?;
+        crate::workdir_claims::claim(&self.data_dir, name, claimant)
+    }
+
     pub fn lifecycle_defaults(&self) -> LifecycleDefaults {
         self.lifecycle_defaults
     }
@@ -1540,17 +1558,28 @@ impl SessionRegistry {
             let Some(rel) = normalize_keep(&raw) else {
                 continue;
             };
-            let src = home.join(&rel);
-            if !src.exists() {
-                continue;
-            }
             let dst = state_dir.join(&rel);
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     RigError::new(format!("cannot create {}: {e}", parent.display()))
                 })?;
             }
-            copy_tree(&src, &dst)?;
+            // The home is the session's: copy beneath it, never through a link
+            // it planted on the way (a kept `a/b` under a linked `a` would
+            // otherwise copy another session's files).
+            let open = |path: &Path| {
+                crate::beneath::Root::open(path)
+                    .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))
+            };
+            let (from, into) = (open(home)?, open(&state_dir)?);
+            match crate::beneath::copy_tree(&from, Path::new(&rel), &into, Path::new(&rel)) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(e) => {
+                    runtime_log(format!("recycle: {rel} not kept: {e}"));
+                    continue;
+                }
+            }
         }
         Ok(())
     }
@@ -2256,39 +2285,6 @@ pub fn normalize_keep(raw: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
-}
-
-/// Copy `src` to `dst` without following symlinks: a link is recreated as a
-/// link, so a kept path cannot smuggle host files in or recurse forever.
-fn copy_tree(src: &Path, dst: &Path) -> Result<(), RigError> {
-    let meta = std::fs::symlink_metadata(src)
-        .map_err(|e| RigError::new(format!("cannot stat {}: {e}", src.display())))?;
-    let file_type = meta.file_type();
-    if file_type.is_symlink() {
-        let target = std::fs::read_link(src)
-            .map_err(|e| RigError::new(format!("cannot read link {}: {e}", src.display())))?;
-        let _ = std::fs::remove_file(dst);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, dst)
-            .map_err(|e| RigError::new(format!("cannot link {}: {e}", dst.display())))?;
-        #[cfg(not(unix))]
-        {
-            let _ = target;
-        }
-    } else if file_type.is_dir() {
-        std::fs::create_dir_all(dst)
-            .map_err(|e| RigError::new(format!("cannot create {}: {e}", dst.display())))?;
-        for entry in std::fs::read_dir(src)
-            .map_err(|e| RigError::new(format!("cannot read {}: {e}", src.display())))?
-            .flatten()
-        {
-            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-    } else {
-        std::fs::copy(src, dst)
-            .map_err(|e| RigError::new(format!("cannot copy {}: {e}", src.display())))?;
-    }
-    Ok(())
 }
 
 fn touch_last_active(db: &SessionStore, id: &str) {
@@ -3466,33 +3462,39 @@ mod tests {
     }
 
     #[test]
-    fn copy_tree_does_not_follow_symlinks_or_escape() {
+    fn a_kept_path_under_a_linked_directory_copies_nothing_from_outside() {
         let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        let dst = dir.path().join("dst");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(dir.path().join("secret.txt"), "SECRET").unwrap();
-        std::fs::write(src.join("regular.txt"), "ok").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(dir.path().join("secret.txt"), src.join("link")).unwrap();
-
-        copy_tree(&src, &dst).unwrap();
-
+        let home = dir.path().join("home");
+        let state = dir.path().join("state");
+        let other = dir.path().join("other-session-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(other.join(".codex")).unwrap();
+        std::fs::write(other.join(".codex/auth.json"), "OTHER-SECRET").unwrap();
+        std::fs::write(home.join("regular.txt"), "ok").unwrap();
+        // `~/a` -> another session's home; keep `a/.codex`.
+        std::os::unix::fs::symlink(&other, home.join("a")).unwrap();
+        let from = crate::beneath::Root::open(&home).unwrap();
+        let into = crate::beneath::Root::open(&state).unwrap();
+        let rel = Path::new("a/.codex");
+        assert!(crate::beneath::copy_tree(&from, rel, &into, rel).is_err());
+        // The link itself is kept as a link, never as what it points at.
+        crate::beneath::copy_tree(&from, Path::new("a"), &into, Path::new("a")).unwrap();
+        assert!(std::fs::symlink_metadata(state.join("a"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        crate::beneath::copy_tree(
+            &from,
+            Path::new("regular.txt"),
+            &into,
+            Path::new("regular.txt"),
+        )
+        .unwrap();
         assert_eq!(
-            std::fs::read_to_string(dst.join("regular.txt")).unwrap(),
+            std::fs::read_to_string(state.join("regular.txt")).unwrap(),
             "ok"
         );
-        #[cfg(unix)]
-        {
-            let meta = std::fs::symlink_metadata(dst.join("link")).unwrap();
-            assert!(meta.file_type().is_symlink());
-            assert_eq!(
-                std::fs::read_link(dst.join("link")).unwrap(),
-                dir.path().join("secret.txt")
-            );
-        }
-        // The outside secret is not copied in as a regular file.
-        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 2);
     }
 
     #[tokio::test]

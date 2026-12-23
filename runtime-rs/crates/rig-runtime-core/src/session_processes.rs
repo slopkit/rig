@@ -82,12 +82,15 @@ pub fn start_session_processes(
         let guard = apply_secret_guard(&ApplySecretGuardOpts {
             session_id: session.id.clone(),
             home_dir: fs.home_dir.clone(),
+            layer_root: fs.materialize_path.clone(),
             root_store_path: fs.root_store_path.clone(),
             process_id: format!("mcp:{name}"),
             env: merged.into_iter().collect(),
             raw: false,
         })?;
         let session_ns = guard.session_ns(&session.id);
+        let net_session = guard.net_session(&session.id);
+        let no_workspace_env = guard.privileged;
         let mut command = vec![server.command.clone()];
         command.extend(server.args.clone().unwrap_or_default());
         let argv = bwrap_enter_args(&BwrapOpts {
@@ -96,6 +99,8 @@ pub fn start_session_processes(
             extra_args: guard.extra_args,
             nix_store: fs.nix_store_mount(),
             session_id: session_ns,
+            no_workspace_env,
+            net_session,
             new_session: true,
             ..BwrapOpts::for_session(fs, command)
         })?;

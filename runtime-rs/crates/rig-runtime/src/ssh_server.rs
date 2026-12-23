@@ -426,8 +426,25 @@ impl Handler for Connection {
             );
             return Ok(false);
         }
-        let Ok(mut stream) = tokio::net::TcpStream::connect((ip, port)).await else {
+        // The forward lands in the addressed session's network: its loopback
+        // is the session's, not the runtime's. Only an operator token that
+        // names no session reaches the runtime's own.
+        let session = addressed(&self.state, &self.user).ok().flatten();
+        if session.is_none() && !token.is_administrative() {
             return Ok(false);
+        }
+        let stream = rig_runtime_core::session_net::connect(
+            session.as_ref().map(|session| session.id.as_str()),
+            std::net::SocketAddr::new(ip, port),
+            Duration::from_secs(10),
+        )
+        .await;
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::info!("ssh: forward to {host_to_connect}:{port_to_connect} failed: {err}");
+                return Ok(false);
+            }
         };
         tokio::spawn(async move {
             let mut channel = channel.into_stream();

@@ -123,6 +123,7 @@ async fn serve(config: RuntimeConfig) {
         exit_with(format!("{SERVICE}: {err}"));
     }
     if rig_runtime_core::session_ns::runtime_is_root() {
+        rig_runtime_core::session_ns::set_data_dir(&config.data_dir);
         if let Err(err) = rig_runtime_core::session_ns::uid_range() {
             exit_with(format!("{SERVICE}: {}", err.message));
         }

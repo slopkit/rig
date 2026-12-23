@@ -497,6 +497,8 @@ pub fn remove_tree(path: &Path) -> io::Result<()> {
 /// other kinds are skipped. An existing directory at the destination is
 /// merged into; an existing file is replaced.
 pub fn copy_tree(src: &Root, src_rel: &Path, dst: &Root, dst_rel: &Path) -> io::Result<()> {
+    // The source first: a refused one leaves nothing behind at the destination.
+    let entry = src.open_at(src_rel, libc::O_PATH | libc::O_NOFOLLOW, false)?;
     let names = parts(dst_rel)?;
     let (dst_dir, dst_name) = match names.split_last() {
         Some((name, parents)) => (
@@ -505,7 +507,6 @@ pub fn copy_tree(src: &Root, src_rel: &Path, dst: &Root, dst_rel: &Path) -> io::
         ),
         None => (dst.create_dirs(Path::new(""))?, c".".to_owned()),
     };
-    let entry = src.open_at(src_rel, libc::O_PATH | libc::O_NOFOLLOW, false)?;
     copy_entry(&entry, &dst_dir, &dst_name, 0)
 }
 

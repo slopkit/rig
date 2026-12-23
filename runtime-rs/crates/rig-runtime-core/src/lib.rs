@@ -17,7 +17,6 @@ pub mod harness_runner;
 pub mod jwt;
 pub mod lifecycle;
 pub mod log;
-pub mod nix_daemon;
 pub mod sandbox;
 pub mod schemas;
 pub mod secret_guard;
@@ -28,6 +27,7 @@ pub mod session_fs;
 pub mod session_git;
 pub mod session_logs;
 pub mod session_names;
+pub mod session_net;
 pub mod session_ns;
 pub mod session_overlay;
 pub mod session_part;
@@ -44,6 +44,7 @@ pub mod triggers;
 pub mod tty;
 pub mod version;
 pub mod web;
+pub mod workdir_claims;
 
 /// Test-only support shared across this crate's modules.
 ///

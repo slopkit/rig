@@ -695,6 +695,13 @@ fn build_agent(
                         )));
                     }
                 }
+                registry
+                    .claim_workdir(
+                        workdir.as_ref(),
+                        &id,
+                        caller.as_ref().and_then(Token::tenant).as_deref(),
+                    )
+                    .map_err(|err| invalid_params(err.message))?;
                 let bag = caller_bag(&new_tokens, caller.as_ref())?;
                 let Some(agent) = rig.agent.clone() else {
                     // No agent: the client picks one from the `model` option.
@@ -2820,7 +2827,7 @@ mod tests {
                     "mcpServers": [],
                     "_meta": {"rig": {
                         "agent": "deepwriter",
-                        "workdir": {"kind": "persistent", "name": "project"},
+                        "workdir": {"kind": "persistent", "name": "jwt-project"},
                     }},
                 }),
             )
@@ -2836,7 +2843,7 @@ mod tests {
                 json!({
                     "cwd": "/home/dev/project",
                     "mcpServers": [],
-                    "_meta": {"rig": {"workdir": {"kind": "persistent", "name": "project"}}},
+                    "_meta": {"rig": {"workdir": {"kind": "persistent", "name": "jwt-project"}}},
                 }),
             )
             .await;
@@ -2915,7 +2922,7 @@ mod tests {
             "_meta": {"rig": {
                 "agent": "echo",
                 "name": "memory-ask-shared",
-                "workdir": {"kind": "persistent", "name": "project"},
+                "workdir": {"kind": "persistent", "name": "jwt-project"},
             }},
         });
         let named = wire.call("session/new", named_new.clone()).await;

@@ -303,6 +303,18 @@ pub struct BwrapOpts {
     pub extra_args: Vec<String>,
     /// When set, `/nix/store` is a writable per-session overlay.
     pub nix_store: Option<NixStoreMount>,
+    /// Leave the workspace's dev environment (variables, `PATH`, shellHook)
+    /// out: secretGuard's privileged processes hold real secrets, and the
+    /// workspace is the agent's to write (`NODE_OPTIONS`, `BASH_ENV`,
+    /// `LD_LIBRARY_PATH`, … would run its code inside them). The dev-env
+    /// evaluation itself takes none either.
+    pub no_workspace_env: bool,
+    /// Join this session's network namespace only (not its users or
+    /// processes): secretGuard's privileged processes, which act for the
+    /// session but must not be visible to it.
+    pub net_session: Option<String>,
+    /// `--unshare-net`: no network at all but its own loopback.
+    pub unshare_net: bool,
 }
 
 impl BwrapOpts {
@@ -342,26 +354,41 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
     // A root runtime never runs a session process as root: the helper drops
     // to the session's identity, and bwrap then runs unprivileged.
     let identity = crate::session_ns::identity_at(&opts.home_dir, &opts.workdir_host_path)?;
-    let ns = opts
-        .session_id
-        .as_deref()
-        .and_then(|id| crate::session_ns::session_namespace(id, &bwrap, identity));
+    let ns = match opts.session_id.as_deref() {
+        Some(id) => crate::session_ns::session_namespace(id, &bwrap, identity)?,
+        None => None,
+    };
+    // A process acting for a session outside its namespaces still reaches
+    // only the session's network.
+    let net =
+        match (&ns, opts.net_session.as_deref()) {
+            (None, Some(id)) if crate::session_net::enabled() => {
+                crate::session_ns::session_namespace(id, &bwrap, identity)?;
+                Some(crate::session_ns::session_net(id).ok_or_else(|| {
+                    RigError::new(format!("session {id} has no network of its own"))
+                })?)
+            }
+            _ => None,
+        };
     let argv = if ns.is_some() {
         build_argv(&bwrap, bwrap_keep_host_env(), opts)
     } else {
         // No session namespace to join: a namespace of its own, so it still
-        // sees neither the runtime nor other sessions.
+        // sees neither the runtime nor other sessions. On a root runtime it
+        // gets no network either, unless it joins a session's: the pod's is
+        // the runtime's own.
         build_argv(
             &bwrap,
             bwrap_keep_host_env(),
             &BwrapOpts {
                 unshare_pid: true,
                 unshare_ipc: true,
+                unshare_net: opts.unshare_net || (crate::session_net::enabled() && net.is_none()),
                 ..opts.clone()
             },
         )
     };
-    crate::session_ns::wrap(argv, identity, ns)
+    crate::session_ns::wrap_net(argv, identity, ns, net)
 }
 
 /// Point `$HOME/workdir` at the guest path for a session whose workdir is bound
@@ -422,7 +449,11 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
         }
     }
     // The workspace's dev environment (`dev_env`), recorded beside the home.
-    let dev_env = crate::dev_env::load(&opts.home_dir);
+    let dev_env = if opts.no_workspace_env {
+        None
+    } else {
+        crate::dev_env::load(&opts.home_dir)
+    };
     // Its `PATH` comes first, so a bare agent command could resolve to a
     // devshell's binary of the same name: name the root's own instead.
     if dev_env.is_some() {
@@ -469,6 +500,9 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
     }
     if opts.unshare_pid {
         argv.push("--unshare-pid".to_string());
+    }
+    if opts.unshare_net {
+        argv.push("--unshare-net".to_string());
     }
     if opts.new_session {
         argv.push("--new-session".to_string());
@@ -696,6 +730,22 @@ mod tests {
         };
         // `build_argv`, not `bwrap_enter_args`: the argv is what matters, and CI
         // has no bwrap on PATH.
+        // A privileged process gets none of it: no variable, no PATH, no hook.
+        let privileged = build_argv(
+            "/bwrap",
+            false,
+            &BwrapOpts {
+                no_workspace_env: true,
+                ..opts.clone()
+            },
+        )
+        .join(" ");
+        assert!(!privileged.contains("x-cargo"), "{privileged}");
+        assert!(
+            !privileged.contains("--setenv RUST_SRC /src"),
+            "{privileged}"
+        );
+        assert!(!privileged.contains("dev-env-hook"), "{privileged}");
         let argv = build_argv("/bwrap", false, &opts);
         let joined = argv.join(" ");
         assert!(
@@ -1092,6 +1142,29 @@ mod tests {
         expected.push(ov[1].clone());
         expected.push("-i".into());
         assert_eq!(build_argv("/custom/bin/bwrap", false, &opts), expected);
+    }
+
+    #[test]
+    fn a_process_without_a_network_gets_its_own() {
+        let argv = build_argv(
+            "/b",
+            false,
+            &BwrapOpts {
+                clear_env: Some(false),
+                unshare_net: true,
+                ..session()
+            },
+        );
+        assert_eq!(argv[..2], ["/b".to_string(), "--unshare-net".to_string()]);
+        let shared = build_argv(
+            "/b",
+            false,
+            &BwrapOpts {
+                clear_env: Some(false),
+                ..session()
+            },
+        );
+        assert!(!shared.iter().any(|a| a == "--unshare-net"));
     }
 
     #[test]

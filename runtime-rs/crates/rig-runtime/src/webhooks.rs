@@ -68,12 +68,12 @@ pub async fn webhook(
     };
     let triggers = read_triggers(&home).map(|t| t.triggers).unwrap_or_default();
 
-    let secrets = rig_core::session::secrets::load_secrets_from_manifest(
-        &StdPath::new(&home).join("secretspec.toml"),
-        StdPath::new(&home),
-    )
-    .map(|s| s.values)
-    .unwrap_or_default();
+    // The layer's manifest, resolved like a session's: only the host
+    // variables the operator lists for the agent. Handlers get these too.
+    let secrets: BTreeMap<String, String> =
+        rig_runtime_core::harness_runner::session_secrets_for_root(StdPath::new(&home), &agent)
+            .into_iter()
+            .collect();
     let Some(secret) = secrets.get(&provider.auth.env) else {
         return (StatusCode::SERVICE_UNAVAILABLE, "provider secret missing\n").into_response();
     };
@@ -204,6 +204,21 @@ pub async fn webhook(
                     crate::token_routes::refresh_session_bag(&state, &raw, &name)
                 })
                 .await;
+            }
+        }
+        // A named persistent workdir is its first opener's: the bearer's
+        // tenant, else whoever holds the agent's webhook secret.
+        if let Some(rig_runtime_core::schemas::WorkdirSpec::Persistent { name }) = &target.workdir {
+            let claimant = match &caller {
+                Some((_, token)) => token.tenant(),
+                None => Some(format!("agent:{agent}")),
+            };
+            if let Err(err) =
+                state
+                    .registry
+                    .claim_workdir(target.workdir.as_ref(), name, claimant.as_deref())
+            {
+                return (StatusCode::FORBIDDEN, format!("{}\n", err.message)).into_response();
             }
         }
         Some(

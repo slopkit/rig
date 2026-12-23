@@ -1,5 +1,6 @@
 # Run the prebuilt static musl `rig-runtime` on the nix image (which provides
-# nix for agent builds, bubblewrap for the session sandbox, and git/cacert for
+# nix for agent builds, bubblewrap for the session sandbox, passt and nftables
+# for each session's own firewalled network, and git/cacert for
 # clones). The binary is compiled by the `build-runtime-*` CI jobs (or
 # `scripts/build-runtime-musl.sh` locally); this image never compiles it.
 # There is no Bun in the runtime.
@@ -11,7 +12,7 @@ RUN set -eu \
       'experimental-features = nix-command flakes' \
       'filter-syscalls = false' \
       >> /etc/nix/nix.conf \
-  && nix-env -iA nixpkgs.bashInteractive nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl nixpkgs.gzip
+  && nix-env -iA nixpkgs.bashInteractive nixpkgs.bubblewrap nixpkgs.git nixpkgs.cacert nixpkgs.curl nixpkgs.gzip nixpkgs.passt nixpkgs.nftables
 
 # Built by build-runtime-linux-x64 and gzipped to fit the artifact limit. The
 # deploy job downloads it into dist/ via its `needs` before this build runs.

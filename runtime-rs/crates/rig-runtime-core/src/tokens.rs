@@ -180,6 +180,26 @@ impl Token {
     /// What a session this token creates records as its creator: the id of
     /// an opaque, non-administrative token bound to no session. A JWT owns
     /// what it creates through its bag ([`TokenStore::creation_bag`]).
+    /// Who this token creates sessions for, as a persistent workdir claim
+    /// records it ([`crate::workdir_claims`]): `None` for the administrative
+    /// token (the operator), else the bound session, the JWT or the opaque
+    /// token.
+    pub fn tenant(&self) -> Option<String> {
+        if self.is_administrative() {
+            return None;
+        }
+        if let Some(session) = &self.session_id {
+            return Some(format!("session:{session}"));
+        }
+        if let Some(jti) = &self.jti {
+            return Some(format!("jwt:{jti}"));
+        }
+        Some(match &self.opaque_id {
+            Some(id) => format!("token:{id}"),
+            None => "token:unknown".to_string(),
+        })
+    }
+
     pub fn creator_token(&self) -> Option<String> {
         if self.is_administrative() || self.session_id.is_some() || self.jti.is_some() {
             return None;
