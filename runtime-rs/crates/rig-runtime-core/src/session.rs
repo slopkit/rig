@@ -100,6 +100,16 @@ pub struct PendingTurn {
     /// Opaque receipt the work service streamed early, when seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Value>,
+    /// The turn ran and its prompt is in the transcript, so a re-delivery
+    /// does not record it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started: bool,
+    /// The work service's `cursor` of the last update the transcript holds; a
+    /// re-delivery sends it as `after`. It is saved at most once a second
+    /// while the turn streams, and exactly when the turn breaks off, so after
+    /// a crash the transcript can repeat at most that last second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<Value>,
 }
 
 /// Applied sandbox policy summary attached to a session.
@@ -396,6 +406,8 @@ mod tests {
                     context: Some(serde_json::json!({"conversationId": "c1"})),
                 },
                 receipt: Some(serde_json::json!({"submissionId": "sub_ik_1"})),
+                started: true,
+                cursor: Some(serde_json::json!({"batch": 7, "index": 2})),
             }),
             ..Default::default()
         };
@@ -403,10 +415,23 @@ mod tests {
         assert_eq!(json["pendingTurn"]["key"], "turn-1");
         assert_eq!(json["pendingTurn"]["work"]["prompt"], "hello");
         assert_eq!(json["pendingTurn"]["receipt"]["submissionId"], "sub_ik_1");
+        assert_eq!(json["pendingTurn"]["cursor"]["batch"], 7);
         let back: SessionRecord = serde_json::from_value(json).unwrap();
         let pending = back.pending_turn.unwrap();
         assert_eq!(pending.key, "turn-1");
         assert_eq!(pending.work.prompt.as_deref(), Some("hello"));
+        assert!(pending.started);
+        assert_eq!(
+            pending.cursor,
+            Some(serde_json::json!({"batch": 7, "index": 2}))
+        );
+        // A pending turn written before these fields reads as not started.
+        let old: PendingTurn = serde_json::from_value(serde_json::json!({
+            "key": "turn-0", "work": {"prompt": "hi"}
+        }))
+        .unwrap();
+        assert!(!old.started);
+        assert_eq!(old.cursor, None);
     }
 
     #[test]

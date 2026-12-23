@@ -1,5 +1,5 @@
 /**
- * Keep only the chunks of one submission's response.
+ * Keep only the chunks of one submission's response, each once.
  *
  * Flue's `agent.read()` observes the conversation stream from its origin
  * (offset `-1`), so `onEvent` gets every chunk the conversation ever produced,
@@ -13,14 +13,22 @@
  * did. Anything else (other submissions, `conversation-reset` snapshots,
  * settlements) is dropped; none of it maps onto an ACP update.
  *
+ * Every chunk carries a `position` (`{ batch, index }`), unique and increasing
+ * across the conversation; Flue documents it as the identity to dedupe on when
+ * a read delivers a chunk again. A chunk at or before the last one forwarded is
+ * dropped, and so is one at or before `after`: the position of the last chunk
+ * the runtime recorded before its connection to this submission broke, which
+ * it sends back when it re-delivers the turn. Chunks before `after` still
+ * register their response and tool calls, so what follows them is recognised.
+ *
  * A submission that joined another's busy response has no `message-started`
  * of its own, so it streams nothing; its reply text still comes from `read()`.
  */
-export function createSubmissionChunkFilter(submissionId) {
+export function createSubmissionChunkFilter(submissionId, options = {}) {
   const messageIds = new Set();
   const toolCallIds = new Set();
-  return (chunk) => {
-    if (!chunk || typeof chunk !== "object") return false;
+  let last = isPosition(options.after) ? options.after : undefined;
+  const own = (chunk) => {
     switch (chunk.type) {
       case "message-started":
         if (chunk.submissionId !== submissionId) return false;
@@ -40,4 +48,27 @@ export function createSubmissionChunkFilter(submissionId) {
         return false;
     }
   };
+  return (chunk) => {
+    if (!chunk || typeof chunk !== "object" || !own(chunk)) return false;
+    const position = chunk.position;
+    if (!isPosition(position)) return true;
+    if (last !== undefined && comparePositions(position, last) <= 0) {
+      return false;
+    }
+    last = position;
+    return true;
+  };
+}
+
+function isPosition(value) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    Number.isInteger(value.batch) &&
+    Number.isInteger(value.index)
+  );
+}
+
+function comparePositions(a, b) {
+  return a.batch - b.batch || a.index - b.index;
 }

@@ -56,6 +56,24 @@ pub struct HarnessRunResult {
     /// Opaque receipt the work service streamed before settling (e.g. a
     /// submission id), when the protocol carries one.
     pub receipt: Option<Value>,
+    /// The `cursor` of the last streamed update, already handed to
+    /// `on_update`. A re-delivery sends it back as `after`, so the service
+    /// skips what the transcript already holds.
+    pub cursor: Option<Value>,
+}
+
+/// Called with each streamed update's `cursor`, after the update itself went
+/// to `on_update`, so a persisted cursor never runs ahead of the transcript.
+pub type CursorCallback = Arc<dyn Fn(&Value) + Send + Sync>;
+
+/// How a resumable work turn is delivered: the idempotency key that makes a
+/// re-delivery attach to the original submission, the cursor to resume after,
+/// and where to report new cursors.
+#[derive(Clone, Default)]
+pub struct TurnDelivery {
+    pub key: String,
+    pub after: Option<Value>,
+    pub on_cursor: Option<CursorCallback>,
 }
 
 pub fn read_harness_json(home_dir: &str) -> Result<HarnessJson, RigError> {
@@ -420,6 +438,7 @@ pub async fn deliver_http_work(
     url: &str,
     body: Value,
     on_update: Option<UpdateCallback>,
+    on_cursor: Option<CursorCallback>,
     timeouts: Option<WorkTimeouts>,
 ) -> HarnessRunResult {
     let timeouts = timeouts.unwrap_or_else(WorkTimeouts::from_env);
@@ -486,6 +505,7 @@ pub async fn deliver_http_work(
             status.as_u16(),
             ok,
             on_update,
+            on_cursor,
             timeouts.idle_ms,
         )
         .await;
@@ -521,8 +541,8 @@ pub async fn deliver_http_work(
 
 /// One NDJSON frame from a work service.
 enum NdjsonRecord {
-    /// A streamed ACP update.
-    Update(Value),
+    /// A streamed ACP update, with the service's resume cursor when it sent one.
+    Update(Value, Option<Value>),
     /// The early receipt the service emits before the turn settles.
     Receipt(Value),
     /// The final settlement record.
@@ -540,7 +560,13 @@ fn classify_ndjson_record(record: &Value) -> NdjsonRecord {
         return if update.is_null() {
             NdjsonRecord::Ignore
         } else {
-            NdjsonRecord::Update(update.clone())
+            NdjsonRecord::Update(
+                update.clone(),
+                record
+                    .get("cursor")
+                    .filter(|cursor| !cursor.is_null())
+                    .cloned(),
+            )
         };
     }
     let is_result = ["ok", "stopReason", "output", "code"]
@@ -564,11 +590,13 @@ async fn read_ndjson_work(
     status: u16,
     ok: bool,
     on_update: Option<UpdateCallback>,
+    on_cursor: Option<CursorCallback>,
     idle_ms: u64,
 ) -> HarnessRunResult {
     use futures_util::StreamExt;
     let mut collected: Vec<Value> = Vec::new();
     let mut receipt: Option<Value> = None;
+    let mut cursor: Option<Value> = None;
     let mut final_record = Value::Null;
     let mut buffer = String::new();
     let mut chunks: u64 = 0;
@@ -587,6 +615,7 @@ async fn read_ndjson_work(
                     ),
                     transient: true,
                     receipt,
+                    cursor,
                     ..Default::default()
                 }
             }
@@ -600,6 +629,7 @@ async fn read_ndjson_work(
                     ),
                     transient: true,
                     receipt,
+                    cursor,
                     ..Default::default()
                 }
             }
@@ -618,11 +648,17 @@ async fn read_ndjson_work(
                 continue;
             };
             match classify_ndjson_record(&record) {
-                NdjsonRecord::Update(update) => {
+                NdjsonRecord::Update(update, update_cursor) => {
                     if let Some(callback) = &on_update {
                         callback(&update);
                     }
                     collected.push(update);
+                    if let Some(update_cursor) = update_cursor {
+                        if let Some(callback) = &on_cursor {
+                            callback(&update_cursor);
+                        }
+                        cursor = Some(update_cursor);
+                    }
                 }
                 NdjsonRecord::Receipt(value) => receipt = Some(value),
                 NdjsonRecord::Result(record) => {
@@ -662,6 +698,7 @@ async fn read_ndjson_work(
     if result.receipt.is_none() {
         result.receipt = receipt;
     }
+    result.cursor = cursor;
     result
 }
 
@@ -743,7 +780,7 @@ pub async fn run_session_harness(
     session: &SessionRecord,
     work: Option<&crate::session::SessionWork>,
     on_update: Option<UpdateCallback>,
-    turn_key: Option<&str>,
+    turn: Option<TurnDelivery>,
 ) -> Result<HarnessRunResult, RigError> {
     let fs = session
         .fs
@@ -805,15 +842,21 @@ pub async fn run_session_harness(
                     body["context"] = context.clone();
                 }
                 // A stable key makes a re-delivery after a restart an exact
-                // idempotent replay rather than a duplicate submission.
-                if let Some(key) = turn_key {
-                    body["idempotencyKey"] = Value::String(key.to_string());
+                // idempotent replay rather than a duplicate submission, and
+                // `after` skips what the transcript recorded before the break.
+                let turn = turn.filter(|turn| !turn.key.is_empty());
+                if let Some(turn) = &turn {
+                    body["idempotencyKey"] = Value::String(turn.key.clone());
+                    if let Some(after) = &turn.after {
+                        body["after"] = after.clone();
+                    }
                 }
                 runtime_log(format!(
                     "session {label} service work start url={url} promptBytes={}",
                     prompt.len()
                 ));
-                return Ok(deliver_http_work(url, body, on_update, None).await);
+                let on_cursor = turn.and_then(|turn| turn.on_cursor);
+                return Ok(deliver_http_work(url, body, on_update, on_cursor, None).await);
             }
             None => {
                 return Err(RigError::new(
@@ -983,8 +1026,19 @@ mod tests {
         match classify_ndjson_record(
             &serde_json::json!({"update": {"sessionUpdate": "agent_message_chunk"}}),
         ) {
-            NdjsonRecord::Update(update) => {
-                assert_eq!(update["sessionUpdate"], "agent_message_chunk")
+            NdjsonRecord::Update(update, cursor) => {
+                assert_eq!(update["sessionUpdate"], "agent_message_chunk");
+                assert_eq!(cursor, None);
+            }
+            _ => panic!("an update frame must classify as an update"),
+        }
+        // An update frame may carry the service's resume cursor.
+        match classify_ndjson_record(&serde_json::json!({
+            "update": {"sessionUpdate": "agent_message_chunk"},
+            "cursor": {"batch": 7, "index": 2}
+        })) {
+            NdjsonRecord::Update(_, cursor) => {
+                assert_eq!(cursor, Some(serde_json::json!({"batch": 7, "index": 2})))
             }
             _ => panic!("an update frame must classify as an update"),
         }
@@ -1058,6 +1112,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_broken_stream_keeps_the_cursor_of_the_last_update_it_recorded() {
+        let port = ndjson_stub(|socket| {
+            write_frame(socket, json!({"receipt": {"submissionId": "sub_ik_1"}}));
+            for batch in 1..=2 {
+                write_frame(
+                    socket,
+                    json!({
+                        "update": {"sessionUpdate": "agent_message_chunk", "n": batch},
+                        "cursor": {"batch": batch, "index": 0}
+                    }),
+                );
+            }
+            // A usage frame carries no cursor and must not reset it.
+            write_frame(socket, json!({"update": {"sessionUpdate": "usage_update"}}));
+        });
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let on_update: UpdateCallback = {
+            let seen = seen.clone();
+            Arc::new(move |update: &Value| {
+                seen.lock().unwrap().push(format!("update {}", update["n"]));
+            })
+        };
+        let on_cursor: CursorCallback = {
+            let seen = seen.clone();
+            Arc::new(move |cursor: &Value| {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("cursor {}", cursor["batch"]));
+            })
+        };
+        let result = deliver_http_work(
+            &format!("http://127.0.0.1:{port}/v1/prompt"),
+            json!({"prompt": "hi"}),
+            Some(on_update),
+            Some(on_cursor),
+            Some(WorkTimeouts {
+                start_ms: 5_000,
+                idle_ms: 5_000,
+            }),
+        )
+        .await;
+        assert!(result.transient, "{}", result.output);
+        assert_eq!(result.cursor, Some(json!({"batch": 2, "index": 0})));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "update 1",
+                "cursor 1",
+                "update 2",
+                "cursor 2",
+                "update null"
+            ],
+            "a cursor is reported only after its update was recorded"
+        );
+    }
+
+    #[tokio::test]
     async fn a_streaming_turn_outlives_the_start_budget() {
         // 20 frames, 40ms apart: ~800ms of streaming against a 300ms start
         // budget. While `ClientBuilder::timeout` was one deadline over the
@@ -1077,6 +1188,7 @@ mod tests {
         let result = deliver_http_work(
             &format!("http://127.0.0.1:{port}/v1/prompt"),
             json!({"prompt": "hi"}),
+            None,
             None,
             Some(WorkTimeouts {
                 start_ms: 300,
@@ -1103,6 +1215,7 @@ mod tests {
         let result = deliver_http_work(
             &format!("http://127.0.0.1:{port}/v1/prompt"),
             json!({"prompt": "hi"}),
+            None,
             None,
             Some(WorkTimeouts {
                 start_ms: 5_000,
@@ -1137,6 +1250,7 @@ mod tests {
         let result = deliver_http_work(
             &format!("http://127.0.0.1:{port}/v1/prompt"),
             json!({"prompt": "hi"}),
+            None,
             None,
             Some(WorkTimeouts {
                 start_ms: 5_000,

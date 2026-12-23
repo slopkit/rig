@@ -11,7 +11,11 @@ stack this layer ship their role modules only; they must not vendor `@flue`.
 ACP `usage_update` (`{ used, size }`) for the chat's context window meter.
 Only the prompt's own submission is mapped: Flue's `read()` replays the whole
 conversation from its origin, so `src/submission-chunks.mjs` drops the earlier
-turns' chunks instead of sending them to the runtime again.
+turns' chunks instead of sending them to the runtime again, and each chunk is
+sent once (Flue may deliver one again within a read; its `position` is the
+identity). A streamed `update` frame carries that `position` as `cursor`. When
+the runtime re-delivers an interrupted turn it sends the last cursor it
+recorded as `after`, and the service skips every chunk up to it.
 
 ## Context-window usage
 
