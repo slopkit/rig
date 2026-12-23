@@ -99,7 +99,7 @@ pub enum Command {
         #[command(subcommand)]
         cmd: RunnerCmd,
     },
-    /// Remove a published artifact from a registry.
+    /// Remove published artifacts or dead tags from a registry.
     Repo {
         #[command(subcommand)]
         cmd: RepoCmd,
@@ -629,6 +629,13 @@ pub enum RepoCmd {
     /// Delete a published artifact from a registry.
     Remove {
         target: String,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+    /// Drop catalog tags whose card is missing from the repo home and cards.
+    Prune {
         #[arg(long)]
         repo: Option<String>,
         #[arg(long = "dry-run")]
