@@ -1,7 +1,7 @@
 //! Per-session ring buffers for ACP (session) and process stdout/stderr.
 //! Ported from `runtime/src/session-logs.ts`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rig_core::core::time::now_rfc3339_millis;
@@ -91,9 +91,14 @@ impl LogAppend {
 
 const DEFAULT_MAX_BYTES: usize = 1_500_000;
 
+/// Most frames one ring keeps, whatever their size. The byte budget counts
+/// only `text`, so token-sized ACP chunks and tool frames with no text would
+/// otherwise pile up without bound.
+const MAX_FRAMES: usize = 20_000;
+
 #[derive(Default)]
 struct Bucket {
-    frames: Vec<LogFrame>,
+    frames: VecDeque<LogFrame>,
     bytes: usize,
 }
 
@@ -136,12 +141,20 @@ impl SessionLogStore {
     }
 
     /// Append a frame to a session's ring, dropping the oldest frames past the
-    /// byte budget.
+    /// byte budget or the frame cap.
+    ///
+    /// Every session's ring sits behind the one `inner` lock, so this must stay
+    /// cheap: the ring is a `VecDeque` because evicting from the front of a
+    /// `Vec` moved every remaining frame, and a large chunk landing in a full
+    /// ring of tiny frames held the lock for seconds while every tokio worker
+    /// that logged (and `/healthz` behind them) waited.
     fn push_trimmed(bucket: &mut Bucket, max_bytes: usize, frame: LogFrame) {
         bucket.bytes += frame.text.len();
-        bucket.frames.push(frame);
-        while bucket.bytes > max_bytes && !bucket.frames.is_empty() {
-            let dropped = bucket.frames.remove(0);
+        bucket.frames.push_back(frame);
+        while bucket.bytes > max_bytes || bucket.frames.len() > MAX_FRAMES {
+            let Some(dropped) = bucket.frames.pop_front() else {
+                break;
+            };
             bucket.bytes = bucket.bytes.saturating_sub(dropped.text.len());
         }
     }
@@ -220,19 +233,15 @@ impl SessionLogStore {
     pub fn backlog(&self, session_id: &str, stream: Option<LogStream>) -> Vec<LogFrame> {
         let mut inner = self.inner.lock().expect("session log store");
         Self::ensure_loaded(&mut inner, session_id);
-        let frames = inner
-            .buckets
-            .get(session_id)
-            .map(|bucket| bucket.frames.as_slice())
-            .unwrap_or(&[]);
-        match stream {
-            Some(stream) => frames
-                .iter()
-                .filter(|f| f.stream == stream)
-                .cloned()
-                .collect(),
-            None => frames.to_vec(),
-        }
+        let Some(bucket) = inner.buckets.get(session_id) else {
+            return Vec::new();
+        };
+        bucket
+            .frames
+            .iter()
+            .filter(|f| stream.is_none_or(|stream| f.stream == stream))
+            .cloned()
+            .collect()
     }
 
     pub fn subscribe(&self, session_id: &str) -> broadcast::Receiver<LogFrame> {
@@ -281,6 +290,49 @@ mod tests {
         let frames = store.backlog("s1", None);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].text, "abcde");
+    }
+
+    #[test]
+    fn caps_frames_without_text_and_keeps_the_newest_in_order() {
+        let store = SessionLogStore::new(1_000_000);
+        for i in 0..MAX_FRAMES + 10 {
+            let mut frame = LogAppend::process(ProcessChannel::Stdout, "");
+            frame.at = Some(i.to_string());
+            store.append("s1", frame);
+        }
+        let frames = store.backlog("s1", None);
+        assert_eq!(frames.len(), MAX_FRAMES);
+        assert_eq!(frames[0].at, "10");
+        assert_eq!(frames[MAX_FRAMES - 1].at, (MAX_FRAMES + 9).to_string());
+    }
+
+    #[test]
+    fn a_large_frame_into_a_full_ring_of_tiny_frames_trims_fast() {
+        // Token-sized frames under a large byte budget; each 1 kB frame then
+        // evicts 1000 of them. With no frame cap and a `Vec` shifted per
+        // eviction, this took seconds under the lock every session shares.
+        let store = SessionLogStore::new(5 * MAX_FRAMES);
+        for _ in 0..5 * MAX_FRAMES {
+            store.append("s1", LogAppend::process(ProcessChannel::Stdout, "x"));
+        }
+        let big = "y".repeat(1000);
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            store.append(
+                "s1",
+                LogAppend::process(ProcessChannel::Stdout, big.clone()),
+            );
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "trimming took {:?}",
+            started.elapsed()
+        );
+        let frames = store.backlog("s1", None);
+        let bytes: usize = frames.iter().map(|f| f.text.len()).sum();
+        assert!(bytes <= 5 * MAX_FRAMES);
+        assert!(frames.len() <= MAX_FRAMES);
+        assert_eq!(frames.last().unwrap().text, big);
     }
 
     #[test]
