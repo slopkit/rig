@@ -69,6 +69,7 @@ pub fn tenants_of_session(session: &SessionRecord) -> Vec<String> {
     session_tenants(
         session.token_jti.as_deref(),
         session.creator_token.as_deref(),
+        session.trigger_key.as_deref(),
     )
 }
 
@@ -820,7 +821,7 @@ mod tests {
                     .collect(),
             }),
             creator_token: None,
-            trigger_agent: None,
+            trigger_key: None,
         }
     }
 

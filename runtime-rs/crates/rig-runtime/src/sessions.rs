@@ -140,6 +140,18 @@ async fn create_session(
         )
             .into_response();
     }
+    if let Some(key) = body.env.as_ref().and_then(|env| {
+        rig_runtime_core::harness_runner::refused_session_env(env, |value| {
+            state.tokens.is_administrative_secret(value)
+        })
+    }) {
+        tracing::warn!("session create: env {key} refused (a runtime or provider secret)");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("env {key} is refused: a session never holds a runtime token or a trigger provider secret") })),
+        )
+            .into_response();
+    }
     let backend = body.backend.unwrap_or_else(|| "nix".to_string());
     let mut spec = SessionSpec {
         id: uuid::Uuid::new_v4().to_string(),
@@ -155,7 +167,7 @@ async fn create_session(
         home_seed: None,
         bag,
         creator_token: caller.as_ref().and_then(Token::creator_token),
-        trigger_agent: None,
+        trigger_key: None,
     };
     // A persistent workdir is its first opener's ([`workdir_claims`]).
     let claimant = caller.as_ref().and_then(Token::tenant);
@@ -190,9 +202,9 @@ async fn list_sessions(
             let sessions: Vec<SessionRecord> = sessions
                 .into_iter()
                 .filter(|session| {
-                    caller
-                        .as_ref()
-                        .is_none_or(|token| ws::may_enter(token, session))
+                    caller.as_ref().is_none_or(|token| {
+                        ws::may_enter(token, session) || token.manages_session(session)
+                    })
                 })
                 .collect();
             let sessions =
@@ -892,7 +904,7 @@ mod tests {
             home_seed: None,
             bag: None,
             creator_token: None,
-            trigger_agent: None,
+            trigger_key: None,
         };
         let record = state.registry.begin_create(&mut spec).expect("create");
         let stored = state.registry.get(&record.id).unwrap().unwrap();

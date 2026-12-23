@@ -549,15 +549,22 @@ impl Backend for NixBackend {
         let tenants = crate::session_origin::session_tenants(
             spec.bag.as_ref().map(|bag| bag.jti.as_str()),
             spec.creator_token.as_deref(),
+            spec.trigger_key.as_deref(),
         );
-        let outputs = self
-            .resolve_outputs(
+        // The pull installs into the shared store and records the image: no
+        // GC pass runs in between. Only that: the clone and the start that
+        // follow take as long as they take, and a path just registered is
+        // kept by its registration time until the record names it.
+        let outputs = {
+            let _store = crate::gc::store_lock().read().await;
+            self.resolve_outputs(
                 &spec.agent,
                 spec.workspace.as_deref(),
                 spec.pull,
                 Registries::for_tenants(&tenants),
             )
-            .await?;
+            .await?
+        };
         runtime_log(format!(
             "session {label} roots materialize={} root={}",
             outputs.materialize, outputs.root
@@ -574,14 +581,22 @@ impl Backend for NixBackend {
         // names no agent-specific secret.
         let secrets =
             session_secrets_for_root(Path::new(&outputs.materialize), &spec.agent, tenants);
-        let clone_token = secrets
-            .iter()
-            .find(|(key, _)| key == "GITLAB_TOKEN")
-            .map(|(_, value)| value.clone());
-        let gitlab_host = secrets
-            .iter()
-            .find(|(key, _)| key == "GITLAB_HOST")
-            .map(|(_, value)| value.clone());
+        // The clone's credential goes only to the clone URL's host
+        // (`clone_credential`): the caller's own token (create or trigger env,
+        // then its bag) to whatever it names, the operator's only to the
+        // operator's GitLab.
+        let (clone_token, gitlab_host) = match &workdir {
+            WorkdirSpec::Clone { url, .. } => {
+                let mut caller = spec
+                    .bag
+                    .as_ref()
+                    .map(|bag| bag.values.clone())
+                    .unwrap_or_default();
+                caller.extend(spec.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+                crate::session_fs::clone_credential(url, &caller, &secrets)
+            }
+            _ => (None, None),
+        };
 
         // A clone workdir keeps cloning while the home is copied and the agent
         // server boots; it is joined below, before the session is returned.
@@ -638,7 +653,10 @@ impl Backend for NixBackend {
         record.status = SessionStatus::Idle;
         record.work = spec.work.clone();
         record.env = spec.env.clone();
-        record.set_bag(spec.bag.as_ref());
+        // Who created it, before its first start: `start_runtime` resolves the
+        // layer secrets for the record's tenants, and a record without its
+        // creator reads as the operator's.
+        record.own_as(spec);
         record.workdir = Some(workdir);
         record.fs = Some(fs);
         record.attach_url = Some(record.attach_url());

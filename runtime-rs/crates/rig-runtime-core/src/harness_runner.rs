@@ -173,8 +173,40 @@ pub fn session_secrets_for_root(
     let provider_secrets = provider_auth_names(root);
     layer_secrets(root, agent, tenants)
         .into_iter()
-        .filter(|(name, _)| !provider_secrets.contains(name))
+        .filter(|(name, value)| {
+            let refused = provider_secrets.contains(name) || never_session_secret(name, value);
+            if refused {
+                runtime_log(format!(
+                    "{agent}: layer secret {name} withheld from the session"
+                ));
+            }
+            !refused
+        })
         .collect()
+}
+
+/// A secret no session holds, whichever layer declares it and whatever the
+/// allowlist grants: any trigger provider's secret by name (an agent whose
+/// own layer has no provider may still declare one, as Agency's operator
+/// declares `GITLAB_WEBHOOK_TOKEN`), a runtime token by name, or a value
+/// equal to the administrative token or to a provider secret.
+pub fn never_session_secret(name: &str, value: &str) -> bool {
+    if known_provider_names()
+        .lock()
+        .expect("provider names")
+        .contains(name)
+    {
+        return true;
+    }
+    let admin = rig_core::core::env::var("RIG_RUNTIME_TOKEN").ok();
+    let pair = [(name.to_string(), value.to_string())];
+    refused_session_env(pair.iter().map(|(k, v)| (k, v)), |v| {
+        admin
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|token| !token.is_empty() && crate::constant_time::eq(token, v))
+    })
+    .is_some()
 }
 
 /// The host variable a trigger provider of the layer at `root` authenticates
@@ -195,9 +227,76 @@ pub fn provider_auth_secret(root: &Path, agent: &str, name: &str) -> Option<Stri
 }
 
 fn provider_auth_names(root: &Path) -> Vec<String> {
-    crate::triggers::catalog::read_trigger_providers(&root.to_string_lossy())
-        .map(|file| file.providers.into_iter().map(|p| p.auth.env).collect())
-        .unwrap_or_default()
+    let names: Vec<String> =
+        crate::triggers::catalog::read_trigger_providers(&root.to_string_lossy())
+            .map(|file| file.providers.into_iter().map(|p| p.auth.env).collect())
+            .unwrap_or_default();
+    known_provider_names()
+        .lock()
+        .expect("provider names")
+        .extend(names.iter().filter(|n| !n.is_empty()).cloned());
+    names
+}
+
+/// Every trigger provider secret name this runtime has seen in a layer, and
+/// the ones rig's own provider layers use.
+fn known_provider_names() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
+    static NAMES: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        std::sync::Mutex::new(
+            [
+                "GITLAB_WEBHOOK_TOKEN",
+                "KIT_WEBHOOK_TOKEN",
+                "SLACK_SIGNING_SECRET",
+                "GITHUB_WEBHOOK_SECRET",
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect(),
+        )
+    })
+}
+
+/// Whether `value` is a trigger provider secret of this runtime: the value
+/// of a provider secret name in its environment.
+pub fn is_provider_secret(value: &str) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    let names: Vec<String> = known_provider_names()
+        .lock()
+        .expect("provider names")
+        .iter()
+        .cloned()
+        .collect();
+    names.iter().any(|name| {
+        rig_core::core::env::var(name)
+            .ok()
+            .filter(|secret| !secret.trim().is_empty())
+            .is_some_and(|secret| crate::constant_time::eq(secret.trim(), value.trim()))
+    })
+}
+
+/// The first key of a session `env` (create API or `x-kit-session-env`)
+/// the runtime refuses to hand a session: a runtime-token name
+/// (`RIG_RUNTIME_TOKEN`, `RIG_TOKEN_*`, `*RUNTIME_TOKEN*`), or a value that is
+/// the administrative token (`is_admin`) or a trigger provider secret. A
+/// session holding one would hold the runtime, or forge its webhooks. Only
+/// the key is ever reported.
+pub fn refused_session_env<'a>(
+    env: impl IntoIterator<Item = (&'a String, &'a String)>,
+    is_admin: impl Fn(&str) -> bool,
+) -> Option<String> {
+    env.into_iter()
+        .find(|(key, value)| {
+            let upper = key.to_ascii_uppercase();
+            upper.contains("RUNTIME_TOKEN")
+                || upper.starts_with("RIG_TOKEN")
+                || (!value.trim().is_empty()
+                    && (is_admin(value.trim()) || is_provider_secret(value)))
+        })
+        .map(|(key, _)| key.clone())
 }
 
 fn layer_secrets(root: &Path, agent: &str, tenants: Vec<String>) -> Vec<(String, String)> {
@@ -1209,6 +1308,51 @@ pub async fn run_session_harness(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_env_never_carries_a_runtime_token() {
+        let env = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let admin = |value: &str| value == "the-admin-token";
+        for refused in [
+            env(&[("RIG_RUNTIME_TOKEN", "x")]),
+            env(&[("rig_token_operator", "x")]),
+            env(&[("KIT_RUNTIME_TOKEN", "x")]),
+            env(&[("ANY_NAME", "the-admin-token")]),
+        ] {
+            assert!(
+                refused_session_env(&refused, admin).is_some(),
+                "{:?}",
+                refused.keys()
+            );
+        }
+        assert_eq!(
+            refused_session_env(
+                &env(&[("GITLAB_TOKEN", "pat"), ("RIG_RUNTIME_URL", "https://r")]),
+                admin
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_layer_never_hands_a_session_a_provider_or_runtime_secret() {
+        // By name, whether or not the agent's own layer has a provider.
+        for name in [
+            "GITLAB_WEBHOOK_TOKEN",
+            "SLACK_SIGNING_SECRET",
+            "RIG_TOKEN_X",
+            "MY_RUNTIME_TOKEN",
+        ] {
+            assert!(never_session_secret(name, "v"), "{name}");
+        }
+        assert!(!never_session_secret("GITLAB_TOKEN", "pat"));
+        assert!(!never_session_secret("DEEPSEEK_API_KEY", "sk"));
+    }
+
     use super::*;
     use crate::session::SessionWork;
 

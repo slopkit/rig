@@ -72,7 +72,7 @@ pub(crate) fn seed_session_as(state: &AppState, agent: &str, name: Option<&str>)
         home_seed: None,
         bag: None,
         creator_token: None,
-        trigger_agent: None,
+        trigger_key: None,
     };
     state.registry.begin_create(&mut spec).expect("create").id
 }
@@ -99,7 +99,7 @@ pub(crate) fn seed_session_with_fs(
         home_seed: None,
         bag: None,
         creator_token: None,
-        trigger_agent: None,
+        trigger_key: None,
     };
     let id = state.registry.begin_create(&mut spec).expect("create").id;
     let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
@@ -389,7 +389,7 @@ pub(crate) fn seed_owned(
         home_seed: None,
         bag,
         creator_token,
-        trigger_agent: None,
+        trigger_key: None,
     };
     let id = state.registry.begin_create(&mut spec).expect("create").id;
     let store = rig_runtime_core::store::SessionStore::open(dir).expect("store");

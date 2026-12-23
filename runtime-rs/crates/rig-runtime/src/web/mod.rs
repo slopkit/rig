@@ -471,7 +471,7 @@ async fn create_from_form(
         home_seed: None,
         bag,
         creator_token: creator.creator_token(),
-        trigger_agent: None,
+        trigger_key: None,
     };
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,

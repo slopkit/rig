@@ -33,6 +33,10 @@ use crate::token_bags::TokenTree;
 /// created.
 pub const OPERATOR_TENANT: &str = "operator";
 
+/// The tenant of a session a tokenless trigger created: `trigger:` and the
+/// trigger's key (`agency-operator:gitlab-agency:webhooks/gitlab-agency/work`).
+pub const TRIGGER_TENANT_PREFIX: &str = "trigger:";
+
 static TOKEN_TREE: OnceLock<TokenTree> = OnceLock::new();
 
 /// Let tenant lookups walk the runner's JWT tree (`main`, once).
@@ -42,10 +46,16 @@ pub fn install_token_tree(tree: TokenTree) {
 
 /// Who a session created by these credentials acts for. A JWT counts as
 /// itself, every token above it and its root's label (none when it is
-/// revoked or unknown); an opaque token as itself; neither as the operator.
+/// revoked or unknown); an opaque token as itself; a tokenless trigger
+/// (`trigger`, [`crate::triggers::prompt::trigger_key`]) as
+/// `trigger:<key>`; none of them as the operator.
 /// Only a session-unbound token creates sessions, so a session token never
 /// reaches the last case.
-pub fn session_tenants(token_jti: Option<&str>, creator_token: Option<&str>) -> Vec<String> {
+pub fn session_tenants(
+    token_jti: Option<&str>,
+    creator_token: Option<&str>,
+    trigger: Option<&str>,
+) -> Vec<String> {
     if let Some(jti) = token_jti {
         return match TOKEN_TREE.get() {
             Some(tree) => tree.tenants_of(jti),
@@ -54,6 +64,11 @@ pub fn session_tenants(token_jti: Option<&str>, creator_token: Option<&str>) -> 
     }
     if let Some(id) = creator_token {
         return vec![format!("token:{id}")];
+    }
+    // A trigger with only its provider secret acts for nobody but itself:
+    // the provider secret is not the operator's token.
+    if let Some(key) = trigger {
+        return vec![format!("{TRIGGER_TENANT_PREFIX}{key}")];
     }
     vec![OPERATOR_TENANT.to_string()]
 }
@@ -144,7 +159,7 @@ impl OriginKey {
         if let Some(tenant) = tenant {
             if !valid_tenant(tenant) {
                 return Err(format!(
-                    "'{tenant}' is not a tenant (operator, jwt:<id>, label:<label> or token:<id>)"
+                    "'{tenant}' is not a tenant (operator, jwt:<id>, label:<label>, token:<id> or trigger:<agent>:<provider>:<route>)"
                 ));
             }
         }
@@ -277,6 +292,13 @@ fn valid_tenant(tenant: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
         }
+        "trigger" => {
+            !id.trim().is_empty()
+                && id.len() <= 250
+                && !id
+                    .chars()
+                    .any(|c| "|=;,@".contains(c) || c.is_control() || c.is_whitespace())
+        }
         "label" => {
             !id.trim().is_empty()
                 && id.len() <= 120
@@ -367,8 +389,16 @@ mod tests {
 
     #[test]
     fn a_session_without_a_token_is_the_operators() {
-        assert_eq!(session_tenants(None, None), ["operator"]);
-        assert_eq!(session_tenants(None, Some("t1")), ["token:t1"]);
-        assert_eq!(session_tenants(Some("j1"), None), ["jwt:j1"]);
+        assert_eq!(session_tenants(None, None, None), ["operator"]);
+        assert_eq!(session_tenants(None, Some("t1"), None), ["token:t1"]);
+        assert_eq!(session_tenants(Some("j1"), None, None), ["jwt:j1"]);
+        assert_eq!(
+            session_tenants(
+                None,
+                None,
+                Some("agency-operator:gitlab-agency:webhooks/gitlab-agency/work")
+            ),
+            ["trigger:agency-operator:gitlab-agency:webhooks/gitlab-agency/work"]
+        );
     }
 }

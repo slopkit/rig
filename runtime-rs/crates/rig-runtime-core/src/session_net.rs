@@ -81,7 +81,7 @@ pub const PUBLIC_DNS_RESOLVER_ENV: &str = "RIG_SESSION_PUBLIC_DNS_RESOLVER";
 pub const DENY_ENV: &str = "RIG_SESSION_NET_DENY";
 
 /// Destinations no session reaches (IPv4).
-const BLOCKED_V4: [&str; 13] = [
+const BLOCKED_V4: [&str; 15] = [
     "0.0.0.0/8",
     "10.0.0.0/8",
     "100.64.0.0/10",
@@ -93,6 +93,8 @@ const BLOCKED_V4: [&str; 13] = [
     "192.168.0.0/16",
     "198.18.0.0/15",
     "198.51.100.0/24",
+    "203.0.113.0/24",
+    "192.88.99.0/24",
     "224.0.0.0/4",
     "240.0.0.0/4",
 ];
@@ -358,7 +360,7 @@ pub struct Opened {
 /// (`10.0.0.0/8`, `172.16.0.0/12`, `fc00::/7`). So the LAN (`192.168.0.0/16`,
 /// where the node's ingress is), loopback, link-local (the metadata service),
 /// CGNAT and reserved space stay shut even if a name's DNS points there.
-const HOST_NEVER_V4: [&str; 11] = [
+const HOST_NEVER_V4: [&str; 13] = [
     "0.0.0.0/8",
     "100.64.0.0/10",
     "127.0.0.0/8",
@@ -368,6 +370,8 @@ const HOST_NEVER_V4: [&str; 11] = [
     "192.168.0.0/16",
     "198.18.0.0/15",
     "198.51.100.0/24",
+    "203.0.113.0/24",
+    "192.88.99.0/24",
     "224.0.0.0/4",
     "240.0.0.0/4",
 ];
@@ -467,26 +471,43 @@ pub fn resolve_allow(rules: &[Allow], lookup: &dyn Fn(&str) -> Vec<IpAddr>) -> V
     out
 }
 
-/// The host names the allow rules that apply to `session_id` name, lowercase
-/// without the trailing dot: the session's resolver answers these even when
-/// they are cluster names ([`crate::session_dns`]).
-pub fn allowed_host_names(session_id: &str) -> std::collections::HashSet<String> {
-    let mut rules: Vec<Allow> = parse_allow(
-        &rig_core::core::env::var(ALLOW_ENV).unwrap_or_default(),
-        true,
-    )
-    .unwrap_or_default()
-    .into_iter()
-    .filter(|rule| rule.scope.is_none())
-    .collect();
-    if let Some(scoped) = scoped_rules().lock().expect("scoped rules").get(session_id) {
-        rules.extend(scoped.iter().cloned());
-    }
+/// The host names the allow rules of `session_id`'s firewall name
+/// (lowercase, no trailing dot), each with the addresses its rules opened
+/// when the firewall last loaded: the session's resolver answers these even
+/// when they are cluster names, and only with those addresses
+/// ([`crate::session_dns`]).
+pub fn allowed_host_names(session_id: &str) -> OpenedHosts {
+    opened_hosts()
+        .lock()
+        .expect("opened hosts")
+        .get(session_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Each host name of a firewall's rules, with the addresses they opened.
+pub type OpenedHosts = HashMap<String, std::collections::HashSet<IpAddr>>;
+
+/// What each namespace's host rules resolved to at its last firewall load.
+fn opened_hosts() -> &'static Mutex<HashMap<String, OpenedHosts>> {
+    static HOSTS: OnceLock<Mutex<HashMap<String, OpenedHosts>>> = OnceLock::new();
+    HOSTS.get_or_init(Default::default)
+}
+
+/// Resolve `rules`' host names once, for the firewall and the resolver alike.
+fn resolve_hosts(rules: &[Allow]) -> OpenedHosts {
     rules
         .iter()
         .filter_map(|rule| match &rule.target {
-            Target::Host(host) => Some(host.trim_end_matches('.').to_ascii_lowercase()),
+            Target::Host(host) => Some(host),
             Target::Cidr(_) => None,
+        })
+        .map(|host| {
+            let addrs = lookup_host(host)
+                .into_iter()
+                .filter(|addr| host_may_open(host, *addr))
+                .collect();
+            (host.trim_end_matches('.').to_ascii_lowercase(), addrs)
         })
         .collect()
 }
@@ -1024,6 +1045,10 @@ pub fn forget_session_rules(session_id: &str) {
         .lock()
         .expect("scoped rules")
         .remove(session_id);
+    opened_hosts()
+        .lock()
+        .expect("opened hosts")
+        .remove(session_id);
 }
 
 /// Load (or reload, atomically: `flush ruleset` and the table are one
@@ -1053,7 +1078,17 @@ pub(crate) fn load_firewall(net: NetRef, session_id: Option<&str>) -> Result<(),
     }
     let deny = parse_deny(&rig_core::core::env::var(DENY_ENV).unwrap_or_default())
         .map_err(|e| RigError::new(format!("{DENY_ENV}: {e}")))?;
-    let allow = resolve_allow(&allow, &lookup_host);
+    let hosts = resolve_hosts(&allow);
+    let allow = resolve_allow(&allow, &|host| {
+        hosts
+            .get(&host.trim_end_matches('.').to_ascii_lowercase())
+            .map(|addrs| addrs.iter().copied().collect())
+            .unwrap_or_default()
+    });
+    opened_hosts()
+        .lock()
+        .expect("opened hosts")
+        .insert(session_id.unwrap_or_default().to_string(), hosts);
     let rules = ruleset(&allow, &deny, &attached_networks());
     let mut child = Command::new(&helper)
         .args([

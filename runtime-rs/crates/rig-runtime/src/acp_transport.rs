@@ -1426,7 +1426,7 @@ fn new_session_spec(
         home_seed: None,
         bag: None,
         creator_token: None,
-        trigger_agent: None,
+        trigger_key: None,
     }
 }
 

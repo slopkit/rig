@@ -462,7 +462,7 @@ impl SessionRegistry {
             home_seed: None,
             bag: record.session_bag(),
             creator_token: record.creator_token.clone(),
-            trigger_agent: None,
+            trigger_key: None,
         };
         let this = self.clone();
         tokio::spawn(async move {
@@ -634,9 +634,6 @@ impl SessionRegistry {
         let Some(backend) = self.backends.get(spec.backend.as_str()) else {
             return self.fail_create(&spec.id, format!("unknown backend '{}'", spec.backend));
         };
-        // The create pulls into the shared store and roots a path there that
-        // only the record below names: no GC pass runs until it is stored.
-        let store = crate::gc::store_lock().read().await;
         let created = backend.create(&spec).await;
         match created {
             Ok(mut record) => {
@@ -651,7 +648,7 @@ impl SessionRegistry {
                 // Who created the session is the spec's, whatever the
                 // backend copied.
                 record.creator_token = spec.creator_token.clone();
-                record.trigger_agent = spec.trigger_agent.clone();
+                record.trigger_key = spec.trigger_key.clone();
                 if record.token_jti.is_none() {
                     record.set_bag(spec.bag.as_ref());
                 }
@@ -680,7 +677,6 @@ impl SessionRegistry {
                     }
                     written
                 };
-                drop(store);
                 match written {
                     Ok(true) => {}
                     Ok(false) => return record,
@@ -1423,32 +1419,53 @@ impl SessionRegistry {
         // (by its registration time; Nix sets every mtime to 1) is a root
         // with its whole closure, so an install that just finished keeps its
         // dependencies.
-        let _store = crate::gc::store_lock().blocking_write();
-        let (entries, registered) = store_entry_ages(&self.data_dir);
-        let stale: HashSet<String> = stale_entries(&entries, now, grace).into_iter().collect();
-        let fresh: HashSet<String> = entries
-            .iter()
-            .map(|(name, _)| name.clone())
-            .filter(|name| !stale.contains(name))
-            .collect();
-        let mut roots = referenced_store.clone();
-        roots.extend(fresh.intersection(&registered).cloned());
-        match self.referenced_store_keep(&roots, &closure_of) {
-            Some(keep) => {
-                let mut doomed: Vec<String> = stale
-                    .into_iter()
-                    .filter(|name| !keep.contains(name))
-                    .collect();
-                doomed.sort();
-                report.store_paths += rig_core::registry::local_images::delete_store_paths(
-                    &self.data_dir.join("store"),
-                    &doomed,
-                );
+        // Never queue behind a reader: a queued writer stalls every new reader
+        // (tokio's lock is fair), so one slow pull would stall every create.
+        // Try for a while, then skip the store part of this pass.
+        let deadline = std::time::Instant::now() + STORE_LOCK_WAIT;
+        let store_guard = loop {
+            if let Ok(guard) = crate::gc::store_lock().try_write() {
+                break Some(guard);
             }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        match store_guard {
             None => runtime_log(
-                "gc: store GC skipped: cannot compute the store closure of referenced roots; \
-                 keeping every store path (fail closed)",
+                "gc: store GC skipped: a pull or import held the store too long; the next pass tries again",
             ),
+            Some(_store) => {
+                let (entries, registered) = store_entry_ages(&self.data_dir);
+                let stale: HashSet<String> =
+                    stale_entries(&entries, now, grace).into_iter().collect();
+                let fresh: HashSet<String> = entries
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .filter(|name| !stale.contains(name))
+                    .collect();
+                let mut roots = referenced_store.clone();
+                roots.extend(fresh.intersection(&registered).cloned());
+                match self.referenced_store_keep(&roots, &closure_of) {
+                    Some(keep) => {
+                        let mut doomed: Vec<String> = stale
+                            .into_iter()
+                            .filter(|name| !keep.contains(name))
+                            .collect();
+                        doomed.sort();
+                        report.store_paths +=
+                            rig_core::registry::local_images::delete_store_paths(
+                                &self.data_dir.join("store"),
+                                &doomed,
+                            );
+                    }
+                    None => runtime_log(
+                        "gc: store GC skipped: cannot compute the store closure of referenced roots; \
+                         keeping every store path (fail closed)",
+                    ),
+                }
+            }
         }
 
         // A recycled session's Nix overlay (`nix/upper`: nixpkgs sources,
@@ -2118,7 +2135,7 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         home_seed: None,
         bag: record.session_bag(),
         creator_token: record.creator_token.clone(),
-        trigger_agent: None,
+        trigger_key: None,
     })
 }
 
@@ -2346,6 +2363,9 @@ fn session_pin_secs(record: &SessionRecord) -> i64 {
     .max()
     .unwrap_or(i64::MAX)
 }
+
+/// How long a GC pass waits for the store lock before it skips the store.
+const STORE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Largest session overlay database GC copies to read.
 const SESSION_DB_LIMIT: u64 = 256 << 20;
@@ -2904,7 +2924,7 @@ mod tests {
             home_seed: None,
             bag: None,
             creator_token: None,
-            trigger_agent: None,
+            trigger_key: None,
         }
     }
 

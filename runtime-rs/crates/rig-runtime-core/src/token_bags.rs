@@ -75,6 +75,9 @@ pub struct TokenRecord {
     /// revocation. See the ADR's threat model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_bag_key: Option<String>,
+    /// Tenants whose sessions the token manages ([`Token::manages_session`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manages: Vec<String>,
 }
 
 impl std::fmt::Debug for TokenRecord {
@@ -102,6 +105,7 @@ impl TokenRecord {
             agents: self.agents.clone(),
             bag: None,
             opaque_id: None,
+            manages: self.manages.clone(),
         }
     }
 
@@ -126,6 +130,8 @@ pub struct TokenView {
     pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub manages: Vec<String>,
     pub secrets: Vec<String>,
     pub revoked: bool,
 }
@@ -188,6 +194,12 @@ pub struct MintRequest {
     /// not issue (another key, a wiped record) replaces nothing.
     #[serde(default)]
     pub replaces: Option<ReplacedToken>,
+    /// Tenants whose sessions the token may list, read, stop and delete
+    /// (administrative minter only; `label:<root label>` keys only): what a
+    /// session that stops other sessions holds instead of the
+    /// administrative token.
+    #[serde(default)]
+    pub manages: Option<Vec<String>>,
 }
 
 /// The token string a mint replaces. Never printed.
@@ -398,6 +410,7 @@ impl TokenBags {
             agents: claims.agents,
             bag: Some(BagKey(claims.bag_identity)),
             opaque_id: None,
+            manages: record.manages.clone(),
         })
     }
 
@@ -409,6 +422,22 @@ impl TokenBags {
             return Err(TokenError::Forbidden(
                 "minting a token takes the administrative token or tokens:mint".into(),
             ));
+        }
+        let manages = request.manages.clone().unwrap_or_default();
+        if !manages.is_empty() {
+            if !admin {
+                return Err(TokenError::Forbidden(
+                    "only the administrative token mints a token that manages sessions".into(),
+                ));
+            }
+            if let Some(bad) = manages.iter().find(|key| {
+                key.strip_prefix("label:")
+                    .is_none_or(|label| label.trim().is_empty() || label != label.trim())
+            }) {
+                return Err(TokenError::Invalid(format!(
+                    "manages takes label:<root label> keys only, not {bad:?}"
+                )));
+            }
         }
         if !admin && minter.jti.is_none() {
             return Err(TokenError::Forbidden(
@@ -426,6 +455,11 @@ impl TokenBags {
                 .cloned()
                 .collect(),
         };
+        if !manages.is_empty() && !scopes.is_empty() {
+            return Err(TokenError::Invalid(
+                "a token that manages sessions holds no scope: it only lists, reads, stops and deletes them".into(),
+            ));
+        }
         for wanted in &scopes {
             if wanted != scope::ALL && !scope::KNOWN.contains(&wanted.as_str()) {
                 return Err(TokenError::Invalid(format!("unknown scope {wanted}")));
@@ -539,6 +573,7 @@ impl TokenBags {
             secrets,
             ssh_keys: Vec::new(),
             ssh_bag_key: None,
+            manages,
         };
         let mut record = record;
         {
@@ -762,6 +797,7 @@ impl TokenBags {
             parent: record.parent.clone(),
             session_id: record.session_id.clone(),
             agents: record.agents.clone(),
+            manages: record.manages.clone(),
             secrets: record.secret_names(),
             revoked: state.is_revoked(jti),
         }
@@ -997,6 +1033,62 @@ mod tests {
         .unwrap();
         assert!(!text.contains(&raw));
         assert!(!text.contains(&token.bag.clone().unwrap().0));
+    }
+
+    #[test]
+    fn only_the_administrator_mints_a_token_that_manages_sessions() {
+        let r = runner();
+        let manages = |scopes: &[&str], keys: &[&str]| MintRequest {
+            manages: Some(keys.iter().map(|k| k.to_string()).collect()),
+            ..request(scopes)
+        };
+        let (_, control) = r.mint(&r.admin(), manages(&[], &["label:agency"]));
+        assert_eq!(control.manages, vec!["label:agency".to_string()]);
+        assert!(control.scopes.is_empty() && !control.is_administrative());
+        // It holds no scope, names label: keys only, and no other token mints it.
+        assert!(matches!(
+            r.bags()
+                .mint(&r.admin(), manages(&[scope::ACP], &["label:agency"])),
+            Err(TokenError::Invalid(_))
+        ));
+        assert!(matches!(
+            r.bags().mint(&r.admin(), manages(&[], &["operator"])),
+            Err(TokenError::Invalid(_))
+        ));
+        let (_, minter) = r.mint(&r.admin(), request(&[scope::TOKENS_MINT, scope::ACP]));
+        assert!(matches!(
+            r.bags().mint(&minter, manages(&[], &["label:agency"])),
+            Err(TokenError::Forbidden(_))
+        ));
+    }
+
+    #[test]
+    fn a_managing_token_reaches_only_its_tenants_sessions() {
+        let control = Token {
+            manages: vec!["token:abc".into()],
+            ..Token::default()
+        };
+        let theirs = crate::session::SessionRecord {
+            creator_token: Some("abc".into()),
+            ..Default::default()
+        };
+        let other = crate::session::SessionRecord {
+            creator_token: Some("def".into()),
+            ..Default::default()
+        };
+        let operator = crate::session::SessionRecord::default();
+        assert!(control.manages_session(&theirs));
+        assert!(!control.manages_session(&other));
+        assert!(!control.manages_session(&operator));
+        assert!(
+            !control.reaches_session(&theirs),
+            "it manages, it never enters"
+        );
+        let bound = Token {
+            session_id: Some("s".into()),
+            ..control.clone()
+        };
+        assert!(!bound.manages_session(&theirs));
     }
 
     #[test]

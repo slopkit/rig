@@ -410,27 +410,102 @@ pub fn assert_safe_clone_ref(git_ref: &str) -> Result<(), RigError> {
     Ok(())
 }
 
-/// Git env for private clones: Basic auth header, never a token on argv.
+/// Git env for private clones: Basic auth header, never a token on argv,
+/// sent only to `host` (`https://<host>/`, [`clone_credential`]). No host, no
+/// credential.
 pub fn clone_git_env(token: Option<&str>, host: Option<&str>) -> Vec<(String, String)> {
-    let Some(token) = token else {
+    let (Some(token), Some(host)) = (token, host) else {
         return Vec::new();
     };
-    let gitlab_host = host
-        .map(str::to_string)
-        .or_else(|| rig_core::core::env::var("GITLAB_HOST").ok())
-        .unwrap_or_else(|| "gitlab.techtailors.net".to_string());
-    let basic = base64_encode(format!("oauth2:{token}").as_bytes());
+    // GitHub takes an installation or personal token as the password of any
+    // user; GitLab's documented user for a token is `oauth2`.
+    let user = if host_without_port(host) == "github.com" {
+        "x-access-token"
+    } else {
+        "oauth2"
+    };
+    let basic = base64_encode(format!("{user}:{token}").as_bytes());
     vec![
         ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
         (
             "GIT_CONFIG_KEY_0".to_string(),
-            format!("http.https://{gitlab_host}/.extraHeader"),
+            format!("http.https://{host}/.extraHeader"),
         ),
         (
             "GIT_CONFIG_VALUE_0".to_string(),
             format!("Authorization: Basic {basic}"),
         ),
     ]
+}
+
+/// The `host[:port]` of an `https://` clone URL, lowercase; `None` for any
+/// other URL or one with user info.
+pub fn clone_url_host(url: &str) -> Option<String> {
+    let head = url.get(..8)?;
+    if !head.eq_ignore_ascii_case("https://") {
+        return None;
+    }
+    let rest = &url[8..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = &rest[..end];
+    if host.is_empty() || host.contains('@') || host.contains('\\') {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn host_without_port(host: &str) -> &str {
+    host.rsplit_once(':')
+        .filter(|(_, port)| port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host, |(name, _)| name)
+}
+
+/// Which credential a clone of `url` sends, and to which host: always the
+/// URL's own host, and only a credential meant for it.
+///
+/// - `github.com`: `GITHUB_TOKEN` from the caller (`caller`: the create or
+///   trigger env, then the creating token's bag), else the layer's.
+/// - Any other host: the caller's `GITLAB_TOKEN`, whose sender chose the URL
+///   too; else the layer's `GITLAB_TOKEN` (`layer`: the operator's grant) only
+///   when the host is the layer's `GITLAB_HOST` (else the runtime's, else
+///   `gitlab.techtailors.net`), so a URL a client names never receives the
+///   operator's token.
+pub fn clone_credential(
+    url: &str,
+    caller: &std::collections::BTreeMap<String, String>,
+    layer: &[(String, String)],
+) -> (Option<String>, Option<String>) {
+    let Some(host) = clone_url_host(url) else {
+        return (None, None);
+    };
+    let from_caller = |name: &str| {
+        caller
+            .get(name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let from_layer = |name: &str| {
+        layer
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let token = if host_without_port(&host) == "github.com" {
+        from_caller("GITHUB_TOKEN").or_else(|| from_layer("GITHUB_TOKEN"))
+    } else if let Some(token) = from_caller("GITLAB_TOKEN") {
+        Some(token)
+    } else {
+        let operator_host = from_layer("GITLAB_HOST")
+            .or_else(|| rig_core::core::env::var("GITLAB_HOST").ok())
+            .unwrap_or_else(|| "gitlab.techtailors.net".to_string())
+            .to_ascii_lowercase();
+        from_layer("GITLAB_TOKEN").filter(|_| operator_host == host)
+    };
+    match token {
+        Some(token) => (Some(token), Some(host)),
+        None => (None, None),
+    }
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -613,14 +688,58 @@ pub struct PendingClone {
 }
 
 impl PendingClone {
-    /// Block until the clone exits; an error carries git's stderr.
-    pub fn wait(self) -> Result<(), RigError> {
-        let output = self
-            .child
-            .wait_with_output()
-            .map_err(|e| RigError::new(format!("git clone failed: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+    /// Block until the clone exits; an error carries git's stderr. A clone
+    /// that runs past `RIG_CLONE_TIMEOUT_MS` (default 10 minutes) or grows
+    /// the workdir past `RIG_CLONE_MAX_BYTES` (default 10 GiB) is killed, so
+    /// a slow or endless server cannot hold a create (and its session slot)
+    /// forever.
+    pub fn wait(mut self) -> Result<(), RigError> {
+        let timeout = std::time::Duration::from_millis(env_limit("RIG_CLONE_TIMEOUT_MS", 600_000));
+        let max_bytes = env_limit("RIG_CLONE_MAX_BYTES", 10 << 30);
+        let mut next_size_check = std::time::Instant::now();
+        // Drain both pipes while waiting, so a chatty git never blocks on a
+        // full pipe.
+        let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+                }
+                buf
+            })
+        };
+        let stdout = drain(self.child.stdout.take().map(|p| Box::new(p) as _));
+        let stderr = drain(self.child.stderr.take().map(|p| Box::new(p) as _));
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(e) => return Err(RigError::new(format!("git clone failed: {e}"))),
+            }
+            let why = if self.started.elapsed() >= timeout {
+                Some(format!("it ran past {} s", timeout.as_secs()))
+            } else if std::time::Instant::now() >= next_size_check {
+                next_size_check = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                (tree_bytes(&self.workdir, max_bytes) > max_bytes)
+                    .then(|| format!("it grew past {max_bytes} bytes"))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                runtime_log(format!(
+                    "git clone killed ms={}: {why}",
+                    self.started.elapsed().as_millis()
+                ));
+                return Err(RigError::new(format!("git clone stopped: {why}")));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        let _ = stdout.join();
+        let stderr = stderr.join().unwrap_or_default();
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr);
             runtime_log(format!(
                 "git clone failed ms={} stderr={}",
                 self.started.elapsed().as_millis(),
@@ -644,6 +763,40 @@ impl PendingClone {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// A positive integer setting, else `default`.
+fn env_limit(name: &str, default: u64) -> u64 {
+    rig_core::core::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
+}
+
+/// Bytes under `dir` (no link followed), counting stops once past `cap`.
+fn tree_bytes(dir: &Path, cap: u64) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+            }
+            if total > cap {
+                return total;
+            }
+        }
+    }
+    total
 }
 
 /// Recursively copy the *contents* of `src` into `dest`, preserving symlinks.
@@ -891,6 +1044,56 @@ impl Drop for CloneGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn a_clone_credential_goes_only_to_the_clone_urls_host() {
+        let layer = vec![
+            ("GITLAB_TOKEN".to_string(), "operator-pat".to_string()),
+            ("GITLAB_HOST".to_string(), "gitlab.example.net".to_string()),
+        ];
+        let none = BTreeMap::new();
+        // The operator's token reaches only the operator's GitLab.
+        assert_eq!(
+            clone_credential("https://gitlab.example.net/g/p.git", &none, &layer),
+            (
+                Some("operator-pat".into()),
+                Some("gitlab.example.net".into())
+            )
+        );
+        assert_eq!(
+            clone_credential("https://evil.example/g/p.git", &none, &layer),
+            (None, None)
+        );
+        assert_eq!(
+            clone_credential(
+                "https://gitlab.example.net@evil.example/p.git",
+                &none,
+                &layer
+            ),
+            (None, None)
+        );
+        // A caller's GitHub token goes to github.com, whatever GITLAB_HOST says.
+        let caller: BTreeMap<String, String> = [
+            ("GITHUB_TOKEN".to_string(), "gh-pat".to_string()),
+            ("GITLAB_TOKEN".to_string(), "caller-pat".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            clone_credential("https://github.com/acme/private.git", &caller, &layer),
+            (Some("gh-pat".into()), Some("github.com".into()))
+        );
+        // The caller's own GitLab token goes where the caller points it.
+        assert_eq!(
+            clone_credential("https://gitlab.com/acme/p.git", &caller, &layer),
+            (Some("caller-pat".into()), Some("gitlab.com".into()))
+        );
+        let env = clone_git_env(Some("gh-pat"), Some("github.com"));
+        assert_eq!(env[1].1, "http.https://github.com/.extraHeader");
+        assert!(clone_git_env(Some("pat"), None).is_empty());
+    }
+
     use super::*;
 
     #[test]

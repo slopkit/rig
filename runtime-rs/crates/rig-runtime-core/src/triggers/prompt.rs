@@ -70,6 +70,9 @@ pub struct PromptSessionTarget {
     /// any. It decides which existing sessions the trigger may reach
     /// ([`trigger_may_reuse`]) and whether its `env` applies.
     pub caller: Option<crate::tokens::Token>,
+    /// The trigger's key ([`trigger_key`]): what a tokenless trigger's
+    /// sessions are keyed and tenanted by.
+    pub trigger: Option<String>,
 }
 
 /// Whether a trigger's `x-kit-session-env` may set `key`. Names that make a
@@ -129,27 +132,39 @@ fn agent_base(agent: &str) -> String {
     image_name_base(agent).unwrap_or_else(|_| agent.to_string())
 }
 
+/// A trigger's identity: `<agent>:<provider>:<route>` (the agent's image
+/// name, the provider id, the route path without slashes at either end).
+pub fn trigger_key(agent: &str, provider: &str, route: &str) -> String {
+    format!(
+        "{}:{provider}:{}",
+        agent_base(agent),
+        route.trim_matches('/')
+    )
+}
+
 /// Whether a trigger for `agent` may deliver to (and refresh the env of) an
 /// existing `session`. The session must run the same agent: the provider
 /// secret is that agent's, never another's. A trigger with a runtime token
 /// reaches what that token reaches ([`crate::tokens::Token::reaches_session`]:
 /// the administrative token every session, any other the sessions it
 /// created). A trigger with only the provider secret reaches only sessions a
-/// tokenless trigger of the same agent created
-/// ([`SessionRecord::trigger_agent`]), never one a token created.
+/// tokenless trigger with the same key (`key`, [`trigger_key`]: agent,
+/// provider and route) created ([`SessionRecord::trigger_key`]), never one a
+/// token created.
 pub fn trigger_may_reuse(
     session: &SessionRecord,
     agent: &str,
     caller: Option<&crate::tokens::Token>,
+    key: Option<&str>,
 ) -> bool {
-    let base = agent_base(agent);
-    if agent_base(&session.agent) != base {
+    if agent_base(&session.agent) != agent_base(agent) {
         return false;
     }
     match caller {
         Some(token) => token.reaches_session(session),
         None => {
-            session.trigger_agent.as_deref() == Some(base.as_str())
+            key.is_some()
+                && session.trigger_key.as_deref() == key
                 && session.token_jti.is_none()
                 && session.creator_token.is_none()
         }
@@ -203,6 +218,7 @@ pub fn prompt_session_target(
         bag: None,
         creator_token: None,
         caller: None,
+        trigger: None,
     }
 }
 
@@ -296,7 +312,9 @@ pub async fn resolve_trigger_session(
 ) -> ResolvedTriggerSession {
     let canonical = &target.session_name;
     let caller = target.caller.as_ref();
-    let may_reuse = |session: &SessionRecord| trigger_may_reuse(session, agent, caller);
+    let key = target.trigger.clone().unwrap_or_else(|| agent_base(agent));
+    let may_reuse =
+        |session: &SessionRecord| trigger_may_reuse(session, agent, caller, Some(key.as_str()));
 
     if target.pinned {
         if let Ok(Some(existing)) = registry.get_by_name(canonical) {
@@ -427,7 +445,10 @@ async fn create_trigger_session(
         home_seed: None,
         bag: target.bag.clone(),
         creator_token: target.creator_token.clone(),
-        trigger_agent: target.caller.is_none().then(|| agent_base(agent)),
+        trigger_key: target
+            .caller
+            .is_none()
+            .then(|| target.trigger.clone().unwrap_or_else(|| agent_base(agent))),
     };
     match registry.create(&mut spec).await {
         Ok(session) if session.status == SessionStatus::Failed => {
@@ -596,33 +617,72 @@ mod tests {
         }));
     }
 
-    fn session(agent: &str, trigger_agent: Option<&str>) -> SessionRecord {
+    fn session(agent: &str, trigger_key: Option<&str>) -> SessionRecord {
         SessionRecord {
             id: "s1".into(),
             agent: agent.into(),
-            trigger_agent: trigger_agent.map(str::to_string),
+            trigger_key: trigger_key.map(str::to_string),
             ..Default::default()
         }
     }
 
     #[test]
-    fn a_tokenless_trigger_reuses_only_what_its_agent_created() {
-        let own = session(
+    fn a_tokenless_trigger_reuses_only_what_the_same_trigger_created() {
+        let work = trigger_key(
             "repo.slopkit.dev/agency-developer:latest",
-            Some("agency-developer"),
+            "gitlab-agency",
+            "/webhooks/gitlab-agency/work/",
         );
-        assert!(trigger_may_reuse(&own, "agency-developer", None));
+        assert_eq!(
+            work,
+            "agency-developer:gitlab-agency:webhooks/gitlab-agency/work"
+        );
+        let own = session("repo.slopkit.dev/agency-developer:latest", Some(&work));
+        assert!(trigger_may_reuse(
+            &own,
+            "agency-developer",
+            None,
+            Some(&work)
+        ));
+        // Another route or provider of the same agent is another trigger.
+        let other_route = trigger_key(
+            "agency-developer",
+            "gitlab-agency",
+            "webhooks/gitlab-agency/review",
+        );
+        assert!(!trigger_may_reuse(
+            &own,
+            "agency-developer",
+            None,
+            Some(&other_route)
+        ));
+        assert!(!trigger_may_reuse(&own, "agency-developer", None, None));
         // An operator session of another agent, by name or not.
         let other = session("slack-agent", None);
-        assert!(!trigger_may_reuse(&other, "agency-developer", None));
-        assert!(!trigger_may_reuse(&other, "slack-agent", None));
-        // Same agent, but a token created it.
-        let mut tenant = session("agency-developer", Some("agency-developer"));
+        assert!(!trigger_may_reuse(
+            &other,
+            "agency-developer",
+            None,
+            Some(&work)
+        ));
+        assert!(!trigger_may_reuse(&other, "slack-agent", None, Some(&work)));
+        // Same trigger, but a token created it.
+        let mut tenant = session("agency-developer", Some(&work));
         tenant.creator_token = Some("abcd".into());
-        assert!(!trigger_may_reuse(&tenant, "agency-developer", None));
+        assert!(!trigger_may_reuse(
+            &tenant,
+            "agency-developer",
+            None,
+            Some(&work)
+        ));
         tenant.creator_token = None;
         tenant.token_jti = Some("j1".into());
-        assert!(!trigger_may_reuse(&tenant, "agency-developer", None));
+        assert!(!trigger_may_reuse(
+            &tenant,
+            "agency-developer",
+            None,
+            Some(&work)
+        ));
     }
 
     #[test]
@@ -634,17 +694,33 @@ mod tests {
             scopes: vec!["session:create".into()],
             ..Default::default()
         };
-        assert!(trigger_may_reuse(&mine, "agency-developer", Some(&token)));
+        assert!(trigger_may_reuse(
+            &mine,
+            "agency-developer",
+            Some(&token),
+            None
+        ));
         let theirs = session("agency-developer", None);
         assert!(!trigger_may_reuse(
             &theirs,
             "agency-developer",
-            Some(&token)
+            Some(&token),
+            None
         ));
         let admin = crate::tokens::Token::administrative();
-        assert!(trigger_may_reuse(&theirs, "agency-developer", Some(&admin)));
+        assert!(trigger_may_reuse(
+            &theirs,
+            "agency-developer",
+            Some(&admin),
+            None
+        ));
         // Never across agents, even for the administrative token.
-        assert!(!trigger_may_reuse(&theirs, "slack-agent", Some(&admin)));
+        assert!(!trigger_may_reuse(
+            &theirs,
+            "slack-agent",
+            Some(&admin),
+            None
+        ));
     }
 
     #[test]

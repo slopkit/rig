@@ -20,7 +20,7 @@
 //! The firewall lets no DNS out of the namespace, so this is the only
 //! resolver a session reaches.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
@@ -94,7 +94,7 @@ struct Policy {
 }
 
 impl Policy {
-    fn allowed(&self) -> HashSet<String> {
+    fn allowed(&self) -> HashMap<String, HashSet<IpAddr>> {
         crate::session_net::allowed_host_names(&self.session_id)
     }
 }
@@ -253,12 +253,19 @@ fn answer(query: &[u8], policy: &Policy, forward: fn(&[u8]) -> Option<Vec<u8>>) 
 fn decide(
     query: &[u8],
     question: &Question,
-    allowed: &HashSet<String>,
+    allowed: &HashMap<String, HashSet<IpAddr>>,
     forward: impl Fn(&[u8]) -> Option<Vec<u8>>,
 ) -> Option<Vec<u8>> {
     const NXDOMAIN: u8 = 3;
-    if allowed.contains(&question.name) {
-        return forward(query);
+    if let Some(opened) = allowed.get(&question.name) {
+        // A name an allow rule names may resolve to what that rule opened,
+        // and nothing else: the resolver never tells the session an address
+        // its firewall did not open for the name.
+        let reply = forward(query)?;
+        return match answer_addresses(&reply) {
+            Some(addrs) if addrs.iter().all(|addr| opened.contains(addr)) => Some(reply),
+            _ => Some(refusal(query, question, NXDOMAIN)),
+        };
     }
     if is_internal_name(&question.name) {
         return Some(refusal(query, question, NXDOMAIN));
@@ -421,10 +428,18 @@ mod tests {
         msg[3] & 0x0F
     }
 
-    fn run(name: &str, upstream: [u8; 4], allowed: &[&str]) -> (Vec<u8>, bool) {
+    fn run(name: &str, upstream: [u8; 4], allowed: &[(&str, [u8; 4])]) -> (Vec<u8>, bool) {
         let q = query(name);
         let question = parse_question(&q).unwrap();
-        let allowed: HashSet<String> = allowed.iter().map(|s| s.to_string()).collect();
+        let allowed: HashMap<String, HashSet<IpAddr>> = allowed
+            .iter()
+            .map(|(name, addr)| {
+                (
+                    name.to_string(),
+                    [IpAddr::from(*addr)].into_iter().collect(),
+                )
+            })
+            .collect();
         let asked = std::cell::Cell::new(false);
         let reply = decide(&q, &question, &allowed, |q| {
             asked.set(true);
@@ -451,7 +466,7 @@ mod tests {
         let (reply, asked) = run(
             "postgresql.postgresql.svc.cluster.local",
             [10, 43, 12, 7],
-            &["postgresql.postgresql.svc.cluster.local"],
+            &[("postgresql.postgresql.svc.cluster.local", [10, 43, 12, 7])],
         );
         assert!(asked);
         assert_eq!(rcode(&reply), 0);
@@ -459,6 +474,17 @@ mod tests {
             answer_addresses(&reply).unwrap(),
             vec![IpAddr::from([10, 43, 12, 7])]
         );
+    }
+
+    #[test]
+    fn an_allowed_name_answers_only_what_its_rule_opened() {
+        let (reply, asked) = run(
+            "postgresql.postgresql.svc.cluster.local",
+            [10, 43, 99, 1],
+            &[("postgresql.postgresql.svc.cluster.local", [10, 43, 12, 7])],
+        );
+        assert!(asked);
+        assert_eq!(rcode(&reply), 3);
     }
 
     #[test]

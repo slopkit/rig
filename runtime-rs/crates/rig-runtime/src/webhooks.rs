@@ -91,14 +91,28 @@ pub async fn webhook(
     };
     let triggers = read_triggers(&home).map(|t| t.triggers).unwrap_or_default();
 
-    // The layer's manifest, resolved like a session's: only the host
-    // variables the operator lists for the agent. Handlers get these too.
+    // Who this request acts for: the caller's token, else the trigger itself
+    // (`trigger:<agent>:<provider>:<route>`), never the operator, since the
+    // provider secret is not the operator's token.
+    let trigger = rig_runtime_core::triggers::prompt::trigger_key(&agent, &provider.id, &route);
+    let tenants = match &caller {
+        Some((_, token)) if token.is_administrative() => {
+            vec![rig_runtime_core::session_origin::OPERATOR_TENANT.to_string()]
+        }
+        Some((_, token)) => rig_runtime_core::session_origin::session_tenants(
+            token.jti.as_deref(),
+            token.creator_token().as_deref(),
+            None,
+        ),
+        None => rig_runtime_core::session_origin::session_tenants(None, None, Some(&trigger)),
+    };
+    // The layer's manifest, resolved like a session's of those tenants: only
+    // the host variables the operator lists for them. Handlers get these.
     let secrets: BTreeMap<String, String> =
         rig_runtime_core::harness_runner::session_secrets_for_root(
             StdPath::new(&home),
             &agent,
-            // A provider's own secret: the operator configured the trigger.
-            vec![rig_runtime_core::session_origin::OPERATOR_TENANT.to_string()],
+            tenants,
         )
         .into_iter()
         .collect();
@@ -204,6 +218,18 @@ pub async fn webhook(
     let resolved = if needs_session {
         let template = session_template_of(&triggers);
         let mut target = prompt_session_target(&agent, &render_ctx, template.as_deref());
+        if let Some(key) =
+            rig_runtime_core::harness_runner::refused_session_env(&requested_env, |value| {
+                state.tokens.is_administrative_secret(value)
+            })
+        {
+            tracing::warn!("trigger for {agent}: x-kit-session-env {key} refused (a runtime or provider secret)");
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("x-kit-session-env {key} is refused: a session never holds a runtime token or a trigger provider secret\n"),
+            )
+                .into_response();
+        }
         target.env = requested_env
             .into_iter()
             .filter(|(key, _)| {
@@ -215,6 +241,7 @@ pub async fn webhook(
             })
             .collect();
         target.caller = caller.as_ref().map(|(_, token)| token.clone());
+        target.trigger = Some(trigger.clone());
         if let Some((raw, token)) = &caller {
             target.bag = match state.tokens.creation_bag(token) {
                 Ok(bag) => bag,
@@ -420,6 +447,7 @@ fn webhook_fetch(caller: Option<&Token>) -> rig_runtime_core::backends::Fetch {
         Some(token) => Fetch::for_tenants(&rig_runtime_core::session_origin::session_tenants(
             token.jti.as_deref(),
             token.creator_token().as_deref(),
+            None,
         )),
     }
 }

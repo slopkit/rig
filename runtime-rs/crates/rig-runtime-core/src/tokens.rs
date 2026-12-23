@@ -80,6 +80,10 @@ pub struct Token {
     ///
     /// [`SessionRecord::creator_token`]: crate::session::SessionRecord::creator_token
     pub opaque_id: Option<String>,
+    /// Tenants whose sessions this token may list, read, stop and delete,
+    /// and nothing more (`label:agency`): the administrative token mints it
+    /// for a session that manages other sessions ([`Token::manages_session`]).
+    pub manages: Vec<String>,
 }
 
 /// The private half of a token's bag key (an age X25519 identity). It comes
@@ -177,9 +181,26 @@ impl Token {
         }
     }
 
-    /// What a session this token creates records as its creator: the id of
-    /// an opaque, non-administrative token bound to no session. A JWT owns
-    /// what it creates through its bag ([`TokenStore::creation_bag`]).
+    /// Whether this token manages `session`: lists, reads, stops or deletes
+    /// it without entering it. The administrative token manages every
+    /// session; a token minted with `manages` those of the listed tenants
+    /// ([`crate::session_origin::session_tenants`]); any other token none.
+    pub fn manages_session(&self, session: &crate::session::SessionRecord) -> bool {
+        if self.is_administrative() {
+            return true;
+        }
+        if self.manages.is_empty() || self.session_id.is_some() {
+            return false;
+        }
+        crate::session_origin::session_tenants(
+            session.token_jti.as_deref(),
+            session.creator_token.as_deref(),
+            session.trigger_key.as_deref(),
+        )
+        .iter()
+        .any(|tenant| self.manages.contains(tenant))
+    }
+
     /// Who this token creates sessions for, as a persistent workdir claim
     /// records it ([`crate::workdir_claims`]): `None` for the administrative
     /// token (the operator), else the bound session, the JWT or the opaque
@@ -200,6 +221,9 @@ impl Token {
         })
     }
 
+    /// What a session this token creates records as its creator: the id of
+    /// an opaque, non-administrative token bound to no session. A JWT owns
+    /// what it creates through its bag ([`TokenStore::creation_bag`]).
     pub fn creator_token(&self) -> Option<String> {
         if self.is_administrative() || self.session_id.is_some() || self.jti.is_some() {
             return None;
@@ -383,6 +407,7 @@ impl TokenStore {
                 now_millis() + spec.ttl_ms
             },
             opaque_id: Some(token_id(&token)),
+            manages: Vec::new(),
             ..Token::default()
         };
         let id = durable_id(&token);
@@ -555,6 +580,7 @@ impl TokenStore {
                 now_millis() + spec.ttl_ms
             },
             opaque_id: Some(token_id(&token)),
+            manages: Vec::new(),
             ..Token::default()
         };
         self.entries.lock().expect("token store").insert(
@@ -572,6 +598,11 @@ impl TokenStore {
     /// entries are not returned here because they must be [`redeem`]ed.
     ///
     /// [`redeem`]: TokenStore::redeem
+    /// Whether `value` is the administrative token from configuration.
+    pub fn is_administrative_secret(&self, value: &str) -> bool {
+        !self.global.is_empty() && constant_time::eq(&self.global, value)
+    }
+
     pub fn validate(&self, presented: &str) -> Option<Token> {
         if constant_time::eq(&self.global, presented) {
             return Some(Token::administrative());
@@ -684,6 +715,7 @@ impl DurableEntry {
             scopes: self.scopes.clone(),
             expires_at: self.expires_at,
             opaque_id: Some(id.chars().take(16).collect()),
+            manages: Vec::new(),
             ..Token::default()
         }
     }

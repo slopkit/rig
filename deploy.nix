@@ -61,7 +61,12 @@ in
         # in its token's bag or the session env, still wins over GITLAB_TOKEN.
         # GITLAB_WEBHOOK_TOKEN and SLACK_SIGNING_SECRET are trigger provider
         # secrets: the runtime resolves them (as the operator) to check a
-        # webhook and never hands them to a session or a handler.
+        # webhook and never hands them to a session or a handler. A webhook
+        # with no runtime token acts as `trigger:<agent>:<provider>:<route>`,
+        # never as the operator, so it gets only what a `trigger:` line below
+        # grants: Slack mentions reach slack-agent without a token. Agency's
+        # relays send each role's child token (label:agency); a tokenless
+        # agency-* webhook gets nothing.
         RIG_AGENT_RUNTIME_SECRETS = builtins.concatStringsSep ";" [
           "operator|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_WEBHOOK_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
           "label:agency|repo.slopkit.dev/agency-*=GITLAB_TOKEN,GITLAB_HOST,DEEPSEEK_API_KEY,FLUE_DATABASE_URL"
@@ -70,6 +75,7 @@ in
           "operator|repo.slopkit.dev/agency-tester=OPENROUTER_API_KEY,HUNT_TOKEN"
           "label:agency|repo.slopkit.dev/agency-tester=OPENROUTER_API_KEY,HUNT_TOKEN"
           "operator|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_SIGNING_SECRET,SLACK_BOT_TOKEN"
+          "trigger:slack-agent:slack:webhooks/slack|repo.slopkit.dev/slack-agent=DEEPSEEK_API_KEY,SLACK_BOT_TOKEN"
           "operator|repo.slopkit.dev/gawk=DEEPSEEK_API_KEY,GITLAB_TOKEN,GITLAB_HOST"
           "operator|repo.slopkit.dev/memory-ask=DEEPSEEK_API_KEY"
           "operator|repo.slopkit.dev/deepwriter=DEEPSEEK_API_KEY"

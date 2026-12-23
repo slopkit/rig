@@ -31,6 +31,22 @@ pub(crate) async fn require_bearer(
     if token.is_administrative() {
         return next.run(request).await;
     }
+    // A token minted with `manages` lists, reads, stops and deletes the
+    // sessions of its tenants, and enters none of them.
+    if !token.manages.is_empty() {
+        return match manage_route(request.method(), request.uri().path()) {
+            Some(ManageRoute::List) => next.run(request).await,
+            Some(ManageRoute::Session(target)) => match state.registry.resolve(&target) {
+                Ok(Some(session)) if token.manages_session(&session) => next.run(request).await,
+                _ => not_found("session", &target),
+            },
+            Some(ManageRoute::ByName(name)) => match state.registry.get_by_name(&name) {
+                Ok(Some(session)) if token.manages_session(&session) => next.run(request).await,
+                _ => not_found("session", &name),
+            },
+            None => reject::unauthorized(),
+        };
+    }
     // What `rig shell <session>` and `rig shell .` call, for a token that may
     // enter the session (`ws::may_enter`). One it may not enter reads as
     // missing, as on the ACP transport.
@@ -62,6 +78,39 @@ enum EnterRoute {
     Session(String),
     /// `GET /v1/sessions/by-name/{name}`.
     ByName(String),
+}
+
+/// A route a token minted with `manages` reaches.
+#[derive(Debug, PartialEq)]
+enum ManageRoute {
+    /// `GET /v1/sessions`, answered with the sessions it manages.
+    List,
+    /// `GET` or `DELETE /v1/sessions/{id}`, `POST /v1/sessions/{id}/stop`.
+    Session(String),
+    /// `GET /v1/sessions/by-name/{name}`.
+    ByName(String),
+}
+
+fn manage_route(method: &axum::http::Method, path: &str) -> Option<ManageRoute> {
+    use axum::http::Method;
+    let path = path.strip_prefix("/v1").unwrap_or(path);
+    let rest = path.strip_prefix("/sessions")?;
+    let segments: Vec<String> = rest
+        .split('/')
+        .skip(1)
+        .map(rig_core::core::url::percent_decode)
+        .collect();
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match (method, segments.as_slice()) {
+        (&Method::GET, []) | (&Method::GET, [""]) => Some(ManageRoute::List),
+        (&Method::GET, ["by-name", name]) => Some(ManageRoute::ByName(name.to_string())),
+        (&Method::GET, [id]) | (&Method::DELETE, [id]) | (&Method::POST, [id, "stop"])
+            if !id.is_empty() && *id != "by-name" && *id != "import" =>
+        {
+            Some(ManageRoute::Session(id.to_string()))
+        }
+        _ => None,
+    }
 }
 
 fn enter_route(method: &axum::http::Method, path: &str) -> Option<EnterRoute> {
@@ -202,6 +251,40 @@ mod tests {
             (Method::GET, "/tokens"),
         ] {
             assert_eq!(enter_route(&method, path), None, "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_managing_token_reaches_reads_stops_and_deletes_only() {
+        use axum::http::Method;
+        assert_eq!(
+            manage_route(&Method::GET, "/v1/sessions"),
+            Some(ManageRoute::List)
+        );
+        for (method, path) in [
+            (Method::GET, "/v1/sessions/s1"),
+            (Method::DELETE, "/v1/sessions/s1"),
+            (Method::POST, "/v1/sessions/s1/stop"),
+        ] {
+            assert_eq!(
+                manage_route(&method, path),
+                Some(ManageRoute::Session("s1".to_string())),
+                "{method} {path}"
+            );
+        }
+        assert_eq!(
+            manage_route(&Method::GET, "/v1/sessions/by-name/a%20b"),
+            Some(ManageRoute::ByName("a b".to_string()))
+        );
+        for (method, path) in [
+            (Method::POST, "/v1/sessions"),
+            (Method::POST, "/v1/sessions/s1/resume"),
+            (Method::POST, "/v1/sessions/s1/acp"),
+            (Method::GET, "/v1/sessions/s1/shell"),
+            (Method::POST, "/v1/sessions/import"),
+            (Method::GET, "/v1/tokens"),
+        ] {
+            assert_eq!(manage_route(&method, path), None, "{method} {path}");
         }
     }
 
