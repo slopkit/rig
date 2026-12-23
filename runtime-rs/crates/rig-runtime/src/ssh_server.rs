@@ -1130,7 +1130,7 @@ mod tests {
     /// A server whose only catalog agent is `echo`.
     async fn runner() -> Runner {
         let dir = tempfile::tempdir().unwrap();
-        let state = crate::tests::test_state(dir.path());
+        let state = crate::test_support::test_state(dir.path());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let options = Options {
@@ -2145,7 +2145,7 @@ mod tests {
     #[test]
     fn an_unbound_session_is_not_an_address() {
         let dir = tempfile::tempdir().unwrap();
-        let state = crate::tests::test_state(dir.path());
+        let state = crate::test_support::test_state(dir.path());
         let record = state
             .registry
             .begin_unbound("u1", "nix", None, None)

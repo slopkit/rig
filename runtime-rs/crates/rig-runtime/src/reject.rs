@@ -22,6 +22,40 @@ pub(crate) fn session_not_found() -> Response {
     (StatusCode::NOT_FOUND, "session not found\n").into_response()
 }
 
+/// `404` — the route names a kind of resource and an id that does not exist.
+pub(crate) fn not_found(kind: &str, id: &str) -> Response {
+    (StatusCode::NOT_FOUND, format!("{kind} '{id}' not found\n")).into_response()
+}
+
+/// `409` when the error says the resource already exists, else `500`.
+pub(crate) fn conflict_or_internal(err: rig_core::core::error::RigError) -> Response {
+    if err.message.contains("already exists") {
+        (StatusCode::CONFLICT, format!("{}\n", err.message)).into_response()
+    } else {
+        internal(err)
+    }
+}
+
+/// `400` with a plain-text reason line.
+pub(crate) fn bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, format!("{message}\n")).into_response()
+}
+
+/// `404` when the error says "not found", else `400`.
+pub(crate) fn bad_request_or_not_found(err: rig_core::core::error::RigError) -> Response {
+    if err.message.contains("not found") {
+        (StatusCode::NOT_FOUND, format!("{}\n", err.message)).into_response()
+    } else {
+        (StatusCode::BAD_REQUEST, format!("{}\n", err.message)).into_response()
+    }
+}
+
+/// `500` — an internal failure, logged and answered as plain text.
+pub(crate) fn internal(err: rig_core::core::error::RigError) -> Response {
+    tracing::error!("{err}");
+    (StatusCode::INTERNAL_SERVER_ERROR, format!("{err}\n")).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

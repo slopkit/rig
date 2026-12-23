@@ -185,7 +185,7 @@ pub async fn acp_auth(State(state): State<AppState>, request: Request, next: Nex
     // the offered one and set it on the `101` response (see
     // `select_subprotocol`).
     let protocol = negotiated_subprotocol(request.headers());
-    if crate::authorized_admin(&state, request.headers()) {
+    if crate::auth::authorized_admin(&state, request.headers()) {
         return select_subprotocol(next.run(request).await, protocol.as_deref());
     }
     if !wants_upgrade(request.headers()) {
@@ -274,8 +274,8 @@ impl HttpRouters {
 /// that token's router ([`HttpRouters`]) under the scope a WebSocket upgrade
 /// with the same token gets ([`token_scope`]).
 async fn http_scoped(state: &AppState, request: Request) -> Response {
-    let presented = crate::presented_credential(request.headers()).or_else(|| {
-        crate::query_credential(request.uri().query().unwrap_or("")).map(str::to_string)
+    let presented = crate::auth::presented_credential(request.headers()).or_else(|| {
+        crate::auth::query_credential(request.uri().query().unwrap_or("")).map(str::to_string)
     });
     let Some(presented) = presented else {
         return crate::reject::unauthorized();
@@ -353,7 +353,7 @@ fn ws_scope(tokens: &TokenStore, headers: &HeaderMap, query: &str) -> Option<Acp
     }
     // A non-administrative bearer (`rig acp` sends the runner's token as the
     // header) or cookie. One that cannot reach ACP leaves the query to decide.
-    if let Some(scope) = crate::presented_credential(headers)
+    if let Some(scope) = crate::auth::presented_credential(headers)
         .as_deref()
         .and_then(|token| session_scope(tokens, token))
     {
@@ -361,7 +361,7 @@ fn ws_scope(tokens: &TokenStore, headers: &HeaderMap, query: &str) -> Option<Acp
     }
     // The `?access_token=`/`?token=` scan is `query_credential`'s job; this
     // surface only decides what an offered token has to carry.
-    crate::query_credential(query).and_then(|token| session_scope(tokens, token))
+    crate::auth::query_credential(query).and_then(|token| session_scope(tokens, token))
 }
 
 fn session_scope(tokens: &TokenStore, token: &str) -> Option<AcpScope> {
@@ -1770,14 +1770,22 @@ async fn run_prompt_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::router;
+    use crate::test_support::{acp_answer, acp_post, call, delete, mint_jwt, put, test_state};
     use agent_client_protocol::{Channel, JsonRpcMessage, RawJsonRpcMessage, TransportFrame};
+    use axum::body::Body;
+    use axum::http::header;
     use axum::http::header::HeaderValue;
+    use axum::http::Request;
+    use axum::http::StatusCode;
     use futures_util::StreamExt as _;
     use rig_runtime_core::acp::AcpBridge;
     use rig_runtime_core::session::SessionWork;
     use rig_runtime_core::session_logs::SessionLogStore;
     use rig_runtime_core::session_turn::enqueue_session_turn;
     use rig_runtime_core::store::SessionStore;
+    use serde_json::json;
+    use tower::ServiceExt;
 
     /// Run two prompts through the real turn machinery, the way the prompt
     /// handler does, each one streaming its chunks as it produces them.
@@ -3006,5 +3014,116 @@ mod tests {
             "a prompt still queued behind it stops too, instead of running after the editor moved on"
         );
         assert!(!*other.borrow(), "another session is untouched");
+    }
+
+    /// The HTTP transport of `/v1/acp` takes the tokens the WebSocket takes,
+    /// under the same rules, and keeps a token's connections to that token.
+    #[tokio::test]
+    async fn a_jwt_drives_acp_over_http_under_the_websocket_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (token, jti) = mint_jwt(
+            &state,
+            json!({"label": "editor", "scopes": ["acp", "session:create"], "agents": ["echo"]}),
+        )
+        .await;
+        let initialize = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1}});
+
+        // No credential, or one without `acp`: refused.
+        let anonymous = Request::builder()
+            .method("POST")
+            .uri("/v1/acp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(initialize.to_string()))
+            .unwrap();
+        let (status, _) = call(state.clone(), anonymous).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (no_acp, _) = mint_jwt(&state, json!({"scopes": ["session:create"]})).await;
+        let (status, _) = call(state.clone(), acp_post(&no_acp, None, initialize.clone())).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let response = router(state.clone())
+            .oneshot(acp_post(&token, None, initialize.clone()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let connection = response.headers()["acp-connection-id"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(state.acp_http.len(), 1, "one router for the token");
+
+        // The token's `agents` claim holds at `session/new`, as on a WebSocket.
+        let new = |id: u64, agent: &str| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "session/new", "params": {
+                "cwd": "/home/dev/project", "mcpServers": [],
+                "_meta": {"rig": {"agent": agent,
+                    "workdir": {"kind": "persistent", "name": "project"}}}}})
+        };
+        let (status, _) = call(
+            state.clone(),
+            acp_post(&token, Some(&connection), new(2, "deepwriter")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let refused = acp_answer(&state, &token, &connection, 2).await;
+        assert_eq!(
+            refused["error"]["message"],
+            json!("this token cannot create deepwriter sessions"),
+            "{refused}"
+        );
+
+        // A session it creates is its own and carries its bag; one created
+        // without an agent waits unbound with the bag on the row.
+        let (status, _) = call(
+            state.clone(),
+            put(
+                &format!("/v1/tokens/{jti}/secrets/GITLAB_TOKEN"),
+                "global-token",
+                r#"{"value":"glpat-http"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let unbound = json!({"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {
+            "cwd": "/home/dev/project", "mcpServers": [],
+            "_meta": {"rig": {"workdir": {"kind": "persistent", "name": "project"}}}}});
+        call(state.clone(), acp_post(&token, Some(&connection), unbound)).await;
+        let created = acp_answer(&state, &token, &connection, 3).await;
+        let id = created["result"]["sessionId"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let record = state.registry.get(&id).unwrap().unwrap();
+        assert_eq!(record.token_jti.as_deref(), Some(jti.as_str()));
+        assert_eq!(record.secret_env()["GITLAB_TOKEN"], "glpat-http");
+
+        // Another token cannot use this token's connection.
+        let (other, _) = mint_jwt(&state, json!({"scopes": ["acp"]})).await;
+        let (status, _) = call(
+            state.clone(),
+            acp_post(&other, Some(&connection), new(4, "echo")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Revoked, it reaches nothing, and its sessions are retired.
+        let (status, _) = call(
+            state.clone(),
+            delete(&format!("/v1/tokens/{jti}"), Some("global-token")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            state.clone(),
+            acp_post(&token, Some(&connection), new(5, "echo")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(
+            state.registry.get(&id).unwrap().is_none(),
+            "unbound: deleted"
+        );
     }
 }

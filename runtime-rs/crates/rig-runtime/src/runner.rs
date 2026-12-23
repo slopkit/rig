@@ -197,7 +197,7 @@ pub(crate) async fn add_ssh_key(
     headers: HeaderMap,
     Json(body): Json<SshKeyBody>,
 ) -> Response {
-    let Some(secret) = crate::presented_credential(&headers) else {
+    let Some(secret) = crate::auth::presented_credential(&headers) else {
         return crate::reject::unauthorized();
     };
     let label = body.label.as_deref().unwrap_or("ssh key");
@@ -215,5 +215,169 @@ pub(crate) async fn add_ssh_key(
             Json(json!({ "error": err.message })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router;
+    use crate::test_support::{call, get, post, test_state};
+    use axum::body::Body;
+    use axum::http::header;
+    use axum::http::Request;
+    use axum::http::StatusCode;
+    use rig_runtime_core::tokens::TokenSpec;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn the_runner_names_itself_at_the_well_known_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, body) = call(state.clone(), get("/.well-known/rig", None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["v"], "rig1");
+        let did = body["did"].as_str().unwrap();
+        assert!(did.starts_with("did:key:z6Mk"));
+        assert_eq!(
+            rig_core::runner::did_ssh_public_key(did).unwrap(),
+            body["sshPublicKey"].as_str().unwrap()
+        );
+        // The same key across restarts of the same data directory.
+        let again = test_state(dir.path());
+        let (_, body) = call(again, get("/.well-known/rig", None)).await;
+        assert_eq!(body["did"].as_str().unwrap(), did);
+    }
+
+    #[tokio::test]
+    async fn only_a_durable_token_binds_an_ssh_key_to_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample me@laptop";
+        let body = serde_json::json!({ "key": key, "label": "laptop" }).to_string();
+        let durable = state
+            .tokens
+            .mint_durable(TokenSpec::session("s1", &[scope::ACP], 0), "rig on laptop")
+            .unwrap();
+        let session = state
+            .tokens
+            .mint(TokenSpec::session("s1", &[scope::ACP], 60_000));
+
+        let (status, _) = call(state.clone(), post("/v1/ssh-keys", None, &body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&session.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&durable.token), r#"{"key":"hello"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/ssh-keys", Some(&durable.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let token = state.tokens.ssh_key_token(key).unwrap();
+        assert_eq!(token.session_id.as_deref(), Some("s1"));
+        assert_eq!(token.scopes, vec![scope::ACP.to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_device_login_yields_a_durable_token_once_an_administrator_approves() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let (status, started) = call(
+            state.clone(),
+            post(
+                "/v1/device/authorize",
+                None,
+                r#"{"client":"rig on laptop"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let device_code = started["deviceCode"].as_str().unwrap().to_string();
+        let user_code = started["userCode"].as_str().unwrap().to_string();
+        assert!(started["verificationUri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/device"));
+        let poll = format!(r#"{{"deviceCode":"{device_code}"}}"#);
+        let (status, pending) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(pending["error"], "authorization_pending");
+
+        // Without the administrative cookie nothing is approved.
+        let form = format!("code={user_code}&decision=approve");
+        let approve = |cookie: Option<&str>, origin: &str| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri("/device")
+                .header(header::HOST, "rig.test")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+            if let Some(cookie) = cookie {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            builder.body(Body::from(form.clone())).unwrap()
+        };
+        let response = router(state.clone())
+            .oneshot(approve(None, "https://rig.test"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let cookie = format!("{}=global-token", rig_runtime_core::web::TOKEN_COOKIE);
+        let response = router(state.clone())
+            .oneshot(approve(Some(&cookie), "https://evil.example"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = router(state.clone())
+            .oneshot(approve(Some(&cookie), "https://rig.test"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let (status, granted) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(status, StatusCode::OK, "{granted}");
+        let token = granted["token"].as_str().unwrap().to_string();
+        assert_eq!(
+            granted["runner"]["did"],
+            call(state.clone(), get("/.well-known/rig", None)).await.1["did"]
+        );
+        let (status, _) = call(state.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        // One use of the device code.
+        let (_, again) = call(state.clone(), post("/v1/device/token", None, &poll)).await;
+        assert_eq!(again["error"], "expired_token");
+
+        // It survives a restart, and revoking it ends it.
+        let restarted = test_state(dir.path());
+        let (status, _) = call(restarted.clone(), get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = call(restarted.clone(), get("/v1/tokens", Some("global-token"))).await;
+        assert_eq!(listed["tokens"][0]["label"], "rig on laptop");
+        let id = listed["tokens"][0]["id"].as_str().unwrap();
+        let response = router(restarted.clone())
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/tokens/{id}"))
+                    .header(header::AUTHORIZATION, "Bearer global-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let (status, _) = call(restarted, get("/v1/sessions", Some(&token))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

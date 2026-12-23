@@ -24,10 +24,8 @@ use crate::AppState;
 const MAX_PATHS: usize = 20_000;
 
 fn allowed(state: &AppState, headers: &HeaderMap) -> bool {
-    crate::authenticate(state, headers).is_some_and(|token| {
-        token.is_administrative()
-            || (token.session_id.is_none() && token.allows(scope::STORE_WRITE))
-    })
+    crate::auth::authenticate(state, headers)
+        .is_some_and(|token| crate::auth::allows_unbound_scope(&token, scope::STORE_WRITE))
 }
 
 #[derive(Deserialize)]
@@ -90,33 +88,20 @@ pub(crate) async fn import(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    use futures_util::StreamExt;
-    use tokio::io::AsyncWriteExt;
     if !allowed(&state, &headers) {
         return crate::reject::unauthorized();
     }
-    let spool = match state.registry.import_spool() {
+    let spool = match crate::spool::spool(&state.registry, body).await {
         Ok(path) => path,
-        Err(err) => return crate::internal(err),
-    };
-    let written = async {
-        let mut file = tokio::fs::File::create(&spool).await?;
-        let mut stream = body.into_data_stream();
-        while let Some(chunk) = stream.next().await {
-            file.write_all(&chunk.map_err(std::io::Error::other)?)
-                .await?;
+        Err(crate::spool::SpoolError::Unavailable(err)) => return crate::reject::internal(err),
+        Err(crate::spool::SpoolError::Broken(e)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("the image upload broke: {e}") })),
+            )
+                .into_response();
         }
-        file.flush().await
-    }
-    .await;
-    if let Err(e) = written {
-        let _ = tokio::fs::remove_file(&spool).await;
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("the image upload broke: {e}") })),
-        )
-            .into_response();
-    }
+    };
     let data_dir = state.data_dir.clone();
     let from = spool.clone();
     let imported = tokio::task::spawn_blocking(move || install(&data_dir, &from))
@@ -180,7 +165,9 @@ fn install(
 
 #[cfg(test)]
 mod tests {
-    use super::is_store_path;
+    use super::*;
+    use crate::test_support::{call, post, test_state};
+    use rig_runtime_core::tokens::TokenSpec;
 
     #[test]
     fn only_plain_store_paths_are_asked_about() {
@@ -193,5 +180,57 @@ mod tests {
         ));
         assert!(!is_store_path("/etc/0123456789abcdfghijklmnpqrsvwxyz-x"));
         assert!(!is_store_path("/nix/store/short-x"));
+    }
+
+    #[tokio::test]
+    async fn the_store_answers_what_it_lacks_to_store_writers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let have = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-have";
+        let lack = "/nix/store/zyxwvsrqpnmlkjihgfdcba9876543210-lack";
+        std::fs::create_dir_all(rig_core::registry::local_images::realized_store_path(
+            &dir.path().join("store"),
+            have,
+        ))
+        .unwrap();
+        let body = serde_json::json!({ "paths": [have, lack] }).to_string();
+        let session = state
+            .tokens
+            .mint(TokenSpec::session("s1", &[scope::STORE_WRITE], 60_000));
+        let (status, _) = call(
+            state.clone(),
+            post("/v1/store/missing", Some(&session.token), &body),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a session-bound token pushes nothing"
+        );
+        let writer = state.tokens.mint(TokenSpec {
+            session_id: None,
+            scopes: vec![scope::STORE_WRITE.into()],
+            ttl_ms: 60_000,
+            one_time: false,
+        });
+        let (status, answer) = call(
+            state.clone(),
+            post("/v1/store/missing", Some(&writer.token), &body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["missing"], serde_json::json!([lack]));
+        let (status, _) = call(
+            state.clone(),
+            post(
+                "/v1/store/missing",
+                Some("global-token"),
+                r#"{"paths":["/nix/store/../../etc/passwd"]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(state, post("/v1/images", Some(&session.token), "")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

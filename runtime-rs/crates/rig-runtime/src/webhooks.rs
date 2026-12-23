@@ -87,7 +87,7 @@ pub async fn webhook(
     if !verify_provider_auth(provider, secret, &auth_ctx) {
         return crate::reject::unauthorized();
     }
-    let caller = match crate::bearer_credential(&headers) {
+    let caller = match crate::auth::bearer_credential(&headers) {
         None => None,
         Some(raw) => match state.tokens.validate(&raw) {
             Some(token) => match admit_trigger_caller(&token, &agent) {
