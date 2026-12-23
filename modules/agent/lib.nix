@@ -409,7 +409,7 @@ rec {
           compose
           ++ cfg.lifecycle.keepPaths);
         lifecycle = {
-          inherit (cfg.lifecycle) idleTimeoutMs recycleAfterMs;
+          inherit (cfg.lifecycle) idleTimeoutMs recycleAfterMs persistentHome;
           inherit keepPaths;
         };
         generatedLayers = lib.genAttrs compose

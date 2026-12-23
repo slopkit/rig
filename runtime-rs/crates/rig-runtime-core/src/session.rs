@@ -132,6 +132,10 @@ pub struct SessionLifecycle {
     pub recycle_after_ms: u64,
     #[serde(default)]
     pub keep_paths: Vec<String>,
+    /// Recycle keeps the home (`lifecycle.persistentHome`): a session whose
+    /// home is the user's workspace, such as `t3-env`'s.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent_home: bool,
 }
 
 /// How an ACP client picks a session's agent: the `model` config option.
@@ -592,6 +596,7 @@ mod tests {
                 idle_timeout_ms: 900000,
                 recycle_after_ms: 82800000,
                 keep_paths: vec!["~/.local/share/opencode".into()],
+                persistent_home: false,
             }),
             ..Default::default()
         };

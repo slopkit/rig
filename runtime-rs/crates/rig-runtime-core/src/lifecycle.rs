@@ -39,6 +39,10 @@ pub fn due_unbound(records: &[SessionRecord], now: DateTime<Utc>, ttl_ms: u64) -
 /// `stopped_archive_after_ms` is runtime-wide (`RIG_SESSION_STOPPED_ARCHIVE_AFTER_MS`):
 /// an editor's `session/close` stops a session, and nothing else would ever
 /// move it on. Once archived it takes the session's own recycle timer.
+///
+/// A timer of `0` never fires: `t3-env` declares `idleTimeoutMs = 0` and
+/// `recycleAfterMs = 0` so the T3 server it runs between logins is never
+/// parked under it.
 pub fn due_actions(
     records: &[SessionRecord],
     now: DateTime<Utc>,
@@ -56,7 +60,9 @@ pub fn due_actions(
                     .as_ref()
                     .map(|l| l.idle_timeout_ms)
                     .unwrap_or(idle_default_ms);
-                if now - anchor >= Duration::milliseconds(saturating_millis(timeout)) {
+                if timeout != 0
+                    && now - anchor >= Duration::milliseconds(saturating_millis(timeout))
+                {
                     actions.push(LifecycleAction::Archive(record.id.clone()));
                 }
             }
@@ -80,7 +86,8 @@ pub fn due_actions(
                     .as_ref()
                     .map(|l| l.recycle_after_ms)
                     .unwrap_or(recycle_default_ms);
-                if now - anchor >= Duration::milliseconds(saturating_millis(after)) {
+                if after != 0 && now - anchor >= Duration::milliseconds(saturating_millis(after))
+                {
                     actions.push(LifecycleAction::Recycle(record.id.clone()));
                 }
             }
@@ -129,6 +136,7 @@ mod tests {
                 idle_timeout_ms: 900000,
                 recycle_after_ms: 82800000,
                 keep_paths: vec![],
+                persistent_home: false,
             }),
             ..Default::default()
         }
@@ -298,5 +306,24 @@ mod tests {
             due_actions(&records, a_week_later, 900000, 82800000, HOUR),
             vec![LifecycleAction::Recycle("s1".into())]
         );
+    }
+
+    /// `0` is "never" for both timers: a `t3-env` home keeps its T3 server.
+    #[test]
+    fn a_zero_timer_never_fires() {
+        let mut idle = record(SessionStatus::Idle, Some("2026-01-01T00:00:00.000Z"), None);
+        let mut archived = record(
+            SessionStatus::Archived,
+            None,
+            Some("2026-01-01T00:00:00.000Z"),
+        );
+        archived.id = "s2".into();
+        for record in [&mut idle, &mut archived] {
+            let lifecycle = record.lifecycle.as_mut().unwrap();
+            lifecycle.idle_timeout_ms = 0;
+            lifecycle.recycle_after_ms = 0;
+        }
+        let much_later = parse_time("2027-01-01T00:00:00.000Z").unwrap();
+        assert!(due_actions(&[idle, archived], much_later, 1, 1, HOUR).is_empty());
     }
 }
