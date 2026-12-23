@@ -297,6 +297,20 @@ impl SessionRecord {
         self.trigger_key = spec.trigger_key.clone();
     }
 
+    /// The record as a caller that only manages the session sees it
+    /// ([`crate::tokens::Token::manages_session`]): what it needs to list,
+    /// stop and delete it, and none of the conversation. A managing token sits
+    /// in a session that reads untrusted text, so another session's prompt,
+    /// context, in-flight turn and progress line never reach it; nor do the
+    /// unknown fields `extra` round-trips, which may carry the same.
+    pub fn redacted_for_manager(mut self) -> Self {
+        self.work = None;
+        self.pending_turn = None;
+        self.progress = None;
+        self.extra = Map::new();
+        self
+    }
+
     /// The bag a re-created session (resume, replay) carries.
     pub fn session_bag(&self) -> Option<SessionBag> {
         self.token_jti.as_ref().map(|jti| SessionBag {

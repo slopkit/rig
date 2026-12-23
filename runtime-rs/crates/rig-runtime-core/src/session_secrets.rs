@@ -224,7 +224,7 @@ pub fn session_secret_env(session: &SessionRecord, home: &Path) -> Vec<(String, 
         }
     }
     env.retain(|(key, _)| !files.contains_key(key));
-    env
+    crate::harness_runner::withhold_runtime_secrets(&session.id, env)
 }
 
 /// Write every declared file secret that has a value into `home`. A secret
@@ -242,7 +242,10 @@ pub fn write_secret_files(session: &SessionRecord, home: &Path) {
         session_secrets_for_root(&root, &session.agent, tenants_of_session(session))
             .into_iter()
             .collect();
-    values.extend(session.secret_env());
+    values.extend(crate::harness_runner::withhold_runtime_secrets(
+        &session.id,
+        session.secret_env(),
+    ));
     for (name, spec) in files {
         let Some(value) = values.get(&name) else {
             continue;

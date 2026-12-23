@@ -462,7 +462,9 @@ impl SessionRegistry {
             home_seed: None,
             bag: record.session_bag(),
             creator_token: record.creator_token.clone(),
-            trigger_key: None,
+            // The tenant a tokenless trigger created it for: a rebind keeps it,
+            // or the session would start as the runtime's operator.
+            trigger_key: record.trigger_key.clone(),
         };
         let this = self.clone();
         tokio::spawn(async move {
@@ -630,6 +632,10 @@ impl SessionRegistry {
 
     /// [`Self::run_create`] for a caller that holds the session's create lock.
     async fn run_create_locked(&self, spec: SessionSpec) -> SessionRecord {
+        // The roots the backend holds while it creates (`gc::hold_roots`) are
+        // released once the record that names them is written, or the create
+        // failed: on every return below.
+        let _held = crate::gc::HeldRoots(spec.id.clone());
         let label = spec.name.clone().unwrap_or_else(|| spec.id.clone());
         let Some(backend) = self.backends.get(spec.backend.as_str()) else {
             return self.fail_create(&spec.id, format!("unknown backend '{}'", spec.backend));
@@ -1375,9 +1381,20 @@ impl SessionRegistry {
             records.iter().map(|r| r.id.clone()).collect();
         // Session roots contribute their basename; the store closure below adds
         // every dependency those roots need.
+        // And the roots a create holds before its record names them
+        // (`gc::hold_roots`).
+        let in_flight = crate::gc::in_flight_roots();
+        if !in_flight.is_empty() {
+            runtime_log(format!(
+                "gc: keeping {} roots of creates in flight: {}",
+                in_flight.len(),
+                in_flight.join(" ")
+            ));
+        }
         let referenced_store: HashSet<String> = records
             .iter()
             .filter_map(|r| r.fs.as_ref().map(|fs| store_basename(&fs.root_store_path)))
+            .chain(in_flight.iter().map(|root| store_basename(root)))
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .collect();
@@ -2135,7 +2152,9 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         home_seed: None,
         bag: record.session_bag(),
         creator_token: record.creator_token.clone(),
-        trigger_key: None,
+        // Every tenant identity the record holds, so a recreate (recovery,
+        // renewal after recycling) starts it as the same tenant.
+        trigger_key: record.trigger_key.clone(),
     })
 }
 
@@ -4202,6 +4221,128 @@ mod tests {
         assert!(
             registry.renew_recycled(&old.id).await.is_err(),
             "only a recycled session starts over"
+        );
+    }
+
+    /// The tenant identities a record holds: a token's bag (jti), an opaque
+    /// creator token, a tokenless trigger's key.
+    fn owned(record: &mut SessionRecord, trigger: Option<&str>, creator: Option<&str>) {
+        record.trigger_key = trigger.map(str::to_string);
+        record.creator_token = creator.map(str::to_string);
+    }
+
+    fn tenants(record: &SessionRecord) -> Vec<String> {
+        crate::session_secrets::tenants_of_session(record)
+    }
+
+    /// Recovery (`recover_one`) and every recreate build the spec here.
+    #[test]
+    fn a_spec_rebuilt_from_a_record_keeps_every_tenant_identity() {
+        let mut record = SessionRecord::new(
+            "s".into(),
+            Some("n".into()),
+            "a".into(),
+            "nix".into(),
+            "t".into(),
+        );
+        owned(
+            &mut record,
+            Some("slack-agent:slack:webhooks/slack"),
+            Some("tok-1"),
+        );
+        record.set_bag(Some(&crate::session::SessionBag {
+            jti: "j1".into(),
+            values: Default::default(),
+        }));
+        let spec = spec_from_record(&record).unwrap();
+        assert_eq!(
+            spec.trigger_key.as_deref(),
+            Some("slack-agent:slack:webhooks/slack")
+        );
+        assert_eq!(spec.creator_token.as_deref(), Some("tok-1"));
+        assert_eq!(spec.bag.map(|bag| bag.jti).as_deref(), Some("j1"));
+    }
+
+    /// A tokenless trigger's session that a restart cut short mid-create is
+    /// created again as the same trigger tenant, not as the operator.
+    #[tokio::test]
+    async fn a_recovered_trigger_session_keeps_its_trigger_tenant() {
+        let (_dir, registry, fake) =
+            fake_registry(Duration::from_secs(3600), "nix", Fake::default());
+        let mut record = live_session(&registry, "nix", SessionStatus::Creating);
+        owned(&mut record, Some("slack-agent:slack:webhooks/slack"), None);
+        record.fs = None;
+        registry.db.upsert(&record).unwrap();
+        fake.start.release.notify_one();
+        registry.recover_one(record.clone()).await;
+        let settled = registry.when_settled(&record.id, 5_000).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+        assert_eq!(
+            settled.trigger_key.as_deref(),
+            Some("slack-agent:slack:webhooks/slack")
+        );
+        assert_eq!(
+            tenants(&settled),
+            ["trigger:slack-agent:slack:webhooks/slack"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renewed_recycled_session_keeps_its_trigger_tenant_and_creator() {
+        let (_dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        for (trigger, creator) in [
+            (Some("slack-agent:slack:webhooks/slack"), None),
+            (None, Some("tok-1")),
+        ] {
+            let mut old = live_session(&registry, "fake", SessionStatus::Recycled);
+            old.name = Some(uuid::Uuid::new_v4().to_string());
+            owned(&mut old, trigger, creator);
+            registry.db.upsert(&old).unwrap();
+            let (record, spec) = registry.renew_recycled(&old.id).await.unwrap();
+            assert_eq!(record.trigger_key.as_deref(), trigger);
+            assert_eq!(record.creator_token.as_deref(), creator);
+            fake.start.release.notify_one();
+            let settled = registry.run_create(spec).await;
+            assert_eq!(settled.status, SessionStatus::Idle);
+            let stored = registry.get(&old.id).unwrap().unwrap();
+            assert_eq!(stored.trigger_key.as_deref(), trigger);
+            assert_eq!(stored.creator_token.as_deref(), creator);
+            assert_ne!(
+                tenants(&stored),
+                ["operator"],
+                "never the runtime's operator"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebound_session_keeps_its_trigger_tenant() {
+        let (_dir, registry, fake) =
+            fake_registry(Duration::from_secs(3600), "fake", Fake::default());
+        let mut record = unbound(&registry);
+        owned(&mut record, Some("slack-agent:slack:webhooks/slack"), None);
+        registry.db.upsert(&record).unwrap();
+        fake.start.release.notify_one();
+        registry
+            .bind_agent(&record.id, "echo", None)
+            .await
+            .expect("bind");
+        let settled = registry.when_settled(&record.id, 5_000).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+        assert_eq!(
+            settled.trigger_key.as_deref(),
+            Some("slack-agent:slack:webhooks/slack")
+        );
+        fake.start.release.notify_one();
+        registry
+            .bind_agent(&record.id, "deepwriter", None)
+            .await
+            .expect("rebind");
+        let settled = registry.when_settled(&record.id, 5_000).await;
+        assert_eq!(settled.agent, "deepwriter");
+        assert_eq!(
+            tenants(&settled),
+            ["trigger:slack-agent:slack:webhooks/slack"]
         );
     }
 

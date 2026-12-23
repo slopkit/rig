@@ -188,8 +188,8 @@ pub fn session_secrets_for_root(
 /// A secret no session holds, whichever layer declares it and whatever the
 /// allowlist grants: any trigger provider's secret by name (an agent whose
 /// own layer has no provider may still declare one, as Agency's operator
-/// declares `GITLAB_WEBHOOK_TOKEN`), a runtime token by name, or a value
-/// equal to the administrative token or to a provider secret.
+/// declares `GITLAB_WEBHOOK_TOKEN`), a runtime token by name, or a value that
+/// carries the administrative token or a provider secret ([`carries_secret`]).
 pub fn never_session_secret(name: &str, value: &str) -> bool {
     if known_provider_names()
         .lock()
@@ -198,15 +198,131 @@ pub fn never_session_secret(name: &str, value: &str) -> bool {
     {
         return true;
     }
-    let admin = rig_core::core::env::var("RIG_RUNTIME_TOKEN").ok();
     let pair = [(name.to_string(), value.to_string())];
-    refused_session_env(pair.iter().map(|(k, v)| (k, v)), |v| {
-        admin
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|token| !token.is_empty() && crate::constant_time::eq(token, v))
-    })
-    .is_some()
+    refused_session_env(pair.iter().map(|(k, v)| (k, v)), |_| false).is_some()
+}
+
+/// `env` without what [`never_session_secret`] refuses, each withheld key
+/// logged for session `id` (the key only, never the value). Applied at every
+/// start and resume to what the session has stored (create env, bag): a
+/// session created before a value became a runtime secret, or before the
+/// administrative token was rotated to a value its env already held, starts
+/// without it instead of with it.
+pub fn withhold_runtime_secrets(
+    id: &str,
+    env: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, String)> {
+    env.into_iter()
+        .filter(|(name, value)| {
+            let refused = never_session_secret(name, value);
+            if refused {
+                runtime_log(format!(
+                    "session {id}: stored env {name} withheld (a runtime token or provider secret)"
+                ));
+            }
+            !refused
+        })
+        .collect()
+}
+
+/// The administrative token the runtime serves with, installed when its
+/// token store opens ([`install_admin_secret`]), else `RIG_RUNTIME_TOKEN`.
+fn admin_secret() -> Option<String> {
+    let installed = installed_admin_secret()
+        .lock()
+        .expect("admin secret")
+        .clone();
+    installed
+        .or_else(|| rig_core::core::env::var("RIG_RUNTIME_TOKEN").ok())
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+fn installed_admin_secret() -> &'static std::sync::Mutex<Option<String>> {
+    static SECRET: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+        std::sync::OnceLock::new();
+    SECRET.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Tell the secret checks which administrative token this runtime serves
+/// with: it may come from a file or a flag rather than `RIG_RUNTIME_TOKEN`.
+pub fn install_admin_secret(secret: &str) {
+    let secret = secret.trim();
+    *installed_admin_secret().lock().expect("admin secret") =
+        (!secret.is_empty()).then(|| secret.to_string());
+}
+
+/// The runtime's own secrets: the administrative token and the value of every
+/// trigger provider secret name it knows.
+fn runtime_secrets() -> Vec<String> {
+    let names: Vec<String> = known_provider_names()
+        .lock()
+        .expect("provider names")
+        .iter()
+        .cloned()
+        .collect();
+    admin_secret()
+        .into_iter()
+        .chain(names.iter().filter_map(|name| {
+            rig_core::core::env::var(name)
+                .ok()
+                .map(|secret| secret.trim().to_string())
+                .filter(|secret| !secret.is_empty())
+        }))
+        .collect()
+}
+
+/// A secret shorter than this is matched only as the whole value, never inside
+/// one or encoded: a short one would match ordinary text.
+const MIN_EMBEDDED_SECRET: usize = 8;
+
+/// Whether `value` carries `secret`: is it, or holds it, its base64 (standard
+/// or URL-safe, padded or not) or its percent-encoding (upper- or lower-case
+/// hex) anywhere. A few substring searches per value, so it stays cheap.
+///
+/// It catches a secret copied whole, by mistake or by a careless caller. A
+/// value split across two keys, or encoded any other way (hex, reversed,
+/// base64 at an offset inside a longer encoded string), still gets past it.
+pub fn carries_secret(value: &str, secret: &str) -> bool {
+    let (value, secret) = (value.trim(), secret.trim());
+    if value.is_empty() || secret.is_empty() {
+        return false;
+    }
+    if crate::constant_time::eq(value, secret) {
+        return true;
+    }
+    if secret.len() < MIN_EMBEDDED_SECRET {
+        return false;
+    }
+    use base64::Engine as _;
+    let engines = [
+        base64::engine::general_purpose::STANDARD,
+        base64::engine::general_purpose::STANDARD_NO_PAD,
+        base64::engine::general_purpose::URL_SAFE,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ];
+    value.contains(secret)
+        || engines
+            .iter()
+            .any(|engine| value.contains(&engine.encode(secret.as_bytes())))
+        || [false, true]
+            .into_iter()
+            .any(|lower| value.contains(&percent_encoded(secret, lower)))
+}
+
+/// `secret` with every byte outside RFC 3986's unreserved set as `%XX`.
+fn percent_encoded(secret: &str, lower: bool) -> String {
+    let mut out = String::with_capacity(secret.len() * 3);
+    for byte in secret.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else if lower {
+            out.push_str(&format!("%{byte:02x}"));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// The host variable a trigger provider of the layer at `root` authenticates
@@ -258,43 +374,34 @@ fn known_provider_names() -> &'static std::sync::Mutex<std::collections::BTreeSe
     })
 }
 
-/// Whether `value` is a trigger provider secret of this runtime: the value
-/// of a provider secret name in its environment.
+/// Whether `value` carries a runtime secret ([`carries_secret`]): the
+/// administrative token or a trigger provider secret of this runtime.
 pub fn is_provider_secret(value: &str) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    let names: Vec<String> = known_provider_names()
-        .lock()
-        .expect("provider names")
+    runtime_secrets()
         .iter()
-        .cloned()
-        .collect();
-    names.iter().any(|name| {
-        rig_core::core::env::var(name)
-            .ok()
-            .filter(|secret| !secret.trim().is_empty())
-            .is_some_and(|secret| crate::constant_time::eq(secret.trim(), value.trim()))
-    })
+        .any(|secret| carries_secret(value, secret))
 }
 
 /// The first key of a session `env` (create API or `x-kit-session-env`)
 /// the runtime refuses to hand a session: a runtime-token name
-/// (`RIG_RUNTIME_TOKEN`, `RIG_TOKEN_*`, `*RUNTIME_TOKEN*`), or a value that is
-/// the administrative token (`is_admin`) or a trigger provider secret. A
-/// session holding one would hold the runtime, or forge its webhooks. Only
-/// the key is ever reported.
+/// (`RIG_RUNTIME_TOKEN`, `RIG_TOKEN_*`, `*RUNTIME_TOKEN*`), or any value that
+/// is the administrative token (`is_admin`) or carries a runtime secret
+/// ([`carries_secret`]: the administrative token or a trigger provider
+/// secret, whole, embedded or encoded). A session holding one would hold the
+/// runtime, or forge its webhooks. Only the key is ever reported.
 pub fn refused_session_env<'a>(
     env: impl IntoIterator<Item = (&'a String, &'a String)>,
     is_admin: impl Fn(&str) -> bool,
 ) -> Option<String> {
+    let secrets = runtime_secrets();
     env.into_iter()
         .find(|(key, value)| {
             let upper = key.to_ascii_uppercase();
             upper.contains("RUNTIME_TOKEN")
                 || upper.starts_with("RIG_TOKEN")
                 || (!value.trim().is_empty()
-                    && (is_admin(value.trim()) || is_provider_secret(value)))
+                    && (is_admin(value.trim())
+                        || secrets.iter().any(|secret| carries_secret(value, secret))))
         })
         .map(|(key, _)| key.clone())
 }
@@ -1351,6 +1458,71 @@ mod tests {
         }
         assert!(!never_session_secret("GITLAB_TOKEN", "pat"));
         assert!(!never_session_secret("DEEPSEEK_API_KEY", "sk"));
+    }
+
+    #[test]
+    fn a_secret_is_found_whole_embedded_or_encoded() {
+        use base64::Engine as _;
+        let secret = "s3cret/value+with=signs";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+        let url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
+        for value in [
+            secret.to_string(),
+            format!("  {secret}\n"),
+            format!("Bearer {secret}"),
+            format!("https://x.test/?token={secret}&a=1"),
+            format!("Basic {b64}"),
+            format!("x{url}x"),
+            "q=s3cret%2Fvalue%2Bwith%3Dsigns".to_string(),
+            "q=s3cret%2fvalue%2bwith%3dsigns".to_string(),
+        ] {
+            assert!(carries_secret(&value, secret), "{value}");
+        }
+        assert!(!carries_secret("an ordinary value", secret));
+        assert!(!carries_secret("", secret));
+        // A short secret is matched only whole: inside text it is noise.
+        assert!(carries_secret("abc", "abc"));
+        assert!(!carries_secret("xabcx", "abc"));
+    }
+
+    #[test]
+    fn a_stored_env_holding_the_admin_token_is_withheld_at_start() {
+        // Unique to this test: the installed secret is process-wide.
+        let admin = "adm-withheld-4f1c9e2b7d";
+        install_admin_secret(admin);
+        let stored: Vec<(String, String)> = [
+            ("OLD_TOKEN", admin.to_string()),
+            ("AUTH", format!("Bearer {admin}")),
+            ("RIG_TOKEN_X", "child".to_string()),
+            ("GITLAB_TOKEN", "pat".to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        assert_eq!(
+            withhold_runtime_secrets("s1", stored.clone()),
+            [("GITLAB_TOKEN".to_string(), "pat".to_string())]
+        );
+        // What a start or resume composes: the bag and the create env.
+        let mut record = crate::session::SessionRecord::new(
+            "s1".into(),
+            None,
+            "a".into(),
+            "nix".into(),
+            "t".into(),
+        );
+        record.env = stored.into_iter().collect();
+        record.set_bag(Some(&crate::session::SessionBag {
+            jti: "j".into(),
+            values: [("BAGGED".to_string(), admin.to_string())].into(),
+        }));
+        let home = tempfile::tempdir().unwrap();
+        let env = crate::session_secrets::session_secret_env(&record, home.path());
+        assert_eq!(env, [("GITLAB_TOKEN".to_string(), "pat".to_string())]);
+        // The create checks refuse it embedded too.
+        let pair: std::collections::BTreeMap<String, String> =
+            [("X".to_string(), format!("k={admin}"))].into();
+        assert_eq!(refused_session_env(&pair, |_| false).as_deref(), Some("X"));
     }
 
     use super::*;

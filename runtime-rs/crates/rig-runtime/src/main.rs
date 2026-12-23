@@ -437,6 +437,8 @@ fn open_tokens(
     // Which tenant a session acts for is read from this tree (secrets and
     // scoped network rules).
     rig_runtime_core::session_origin::install_token_tree(bags.tree());
+    // The secret checks refuse it in any session env, whatever it came from.
+    rig_runtime_core::harness_runner::install_admin_secret(global);
     Ok(TokenStore::with_durable_file(
         global.to_string(),
         TokenStore::DEFAULT_SESSION_TTL_MS,

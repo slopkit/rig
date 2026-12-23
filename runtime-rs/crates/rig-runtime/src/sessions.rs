@@ -206,6 +206,7 @@ async fn list_sessions(
                         ws::may_enter(token, session) || token.manages_session(session)
                     })
                 })
+                .map(|session| view_for(caller.as_ref(), session))
                 .collect();
             let sessions =
                 rig_runtime_core::session::filter_sessions_for_include(sessions, include);
@@ -215,17 +216,39 @@ async fn list_sessions(
     }
 }
 
-async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+/// A session as `caller` reads it: whole for the administrative token and a
+/// token that may enter it, without the conversation for one that only
+/// manages it ([`SessionRecord::redacted_for_manager`]).
+fn view_for(caller: Option<&Token>, session: SessionRecord) -> SessionRecord {
+    match caller {
+        Some(token) if !token.is_administrative() && !ws::may_enter(token, &session) => {
+            session.redacted_for_manager()
+        }
+        _ => session,
+    }
+}
+
+async fn get_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let caller = authenticate(&state, &headers);
     match state.registry.get(&id) {
-        Ok(Some(record)) => Json(record).into_response(),
+        Ok(Some(record)) => Json(view_for(caller.as_ref(), record)).into_response(),
         Ok(None) => not_found("session", &id),
         Err(err) => internal(err),
     }
 }
 
-async fn get_by_name(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+async fn get_by_name(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let caller = authenticate(&state, &headers);
     match state.registry.get_by_name(&name) {
-        Ok(Some(record)) => Json(record).into_response(),
+        Ok(Some(record)) => Json(view_for(caller.as_ref(), record)).into_response(),
         Ok(None) => not_found("session", &name),
         Err(err) => internal(err),
     }
@@ -482,6 +505,59 @@ pub(crate) fn routes(state: AppState) -> Router<AppState> {
             require_transcript_read,
         ));
     admin.merge(scoped).merge(transcripts)
+}
+
+#[cfg(test)]
+mod manager_view_tests {
+    use super::view_for;
+    use rig_runtime_core::session::{SessionRecord, SessionWork};
+    use rig_runtime_core::tokens::Token;
+    use serde_json::json;
+
+    /// A token that only manages a tenant's sessions lists, reads and stops
+    /// them without their conversation: it sits in a session that reads
+    /// untrusted text. (Through the routes: the live probe. A route test
+    /// here would depend on the process-wide token tree another test may
+    /// have installed first.)
+    #[test]
+    fn a_managing_caller_sees_no_prompt_context_or_turn() {
+        let mut record = SessionRecord::new(
+            "s1".into(),
+            Some("acme".into()),
+            "a".into(),
+            "nix".into(),
+            "t".into(),
+        );
+        record.creator_token = Some("abc".into());
+        record.work = Some(SessionWork {
+            prompt: Some("the private prompt".into()),
+            context: Some(json!({ "mr": "secret context" })),
+        });
+        record.progress = Some("reading the private diff".into());
+        record.extra.insert("title".into(), json!("private title"));
+        let manager = Token {
+            manages: vec!["token:abc".into()],
+            ..Token::default()
+        };
+        assert!(manager.manages_session(&record));
+        let seen = serde_json::to_string(&view_for(Some(&manager), record.clone())).unwrap();
+        assert!(seen.contains("\"s1\""), "{seen}");
+        for private in [
+            "the private prompt",
+            "secret context",
+            "private diff",
+            "private title",
+        ] {
+            assert!(!seen.contains(private), "leaks {private}: {seen}");
+        }
+        let admin =
+            serde_json::to_string(&view_for(Some(&Token::administrative()), record.clone()))
+                .unwrap();
+        assert!(admin.contains("the private prompt"));
+        assert!(serde_json::to_string(&view_for(None, record))
+            .unwrap()
+            .contains("the private prompt"));
+    }
 }
 
 #[cfg(test)]

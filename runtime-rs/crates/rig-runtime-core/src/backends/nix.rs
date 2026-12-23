@@ -407,7 +407,11 @@ impl NixBackend {
                     .into_iter()
                     .collect()
             }
-            None => session.secret_env(),
+            None => {
+                crate::harness_runner::withhold_runtime_secrets(&session.id, session.secret_env())
+                    .into_iter()
+                    .collect()
+            }
         };
         // Hand the session its files (secret files were just written as the
         // runtime) before any of its processes starts as the session user.
@@ -552,18 +556,24 @@ impl Backend for NixBackend {
             spec.trigger_key.as_deref(),
         );
         // The pull installs into the shared store and records the image: no
-        // GC pass runs in between. Only that: the clone and the start that
-        // follow take as long as they take, and a path just registered is
-        // kept by its registration time until the record names it.
+        // GC pass runs in between. The clone and the start that follow take
+        // as long as they take, so the roots are held (`gc::hold_roots`)
+        // until the record names them.
         let outputs = {
             let _store = crate::gc::store_lock().read().await;
-            self.resolve_outputs(
-                &spec.agent,
-                spec.workspace.as_deref(),
-                spec.pull,
-                Registries::for_tenants(&tenants),
-            )
-            .await?
+            let outputs = self
+                .resolve_outputs(
+                    &spec.agent,
+                    spec.workspace.as_deref(),
+                    spec.pull,
+                    Registries::for_tenants(&tenants),
+                )
+                .await?;
+            // Live until the registry writes the record that names them
+            // (`SessionRegistry::run_create_locked` releases them), however
+            // old they are.
+            crate::gc::hold_roots(&spec.id, &[&outputs.materialize, &outputs.root]);
+            outputs
         };
         runtime_log(format!(
             "session {label} roots materialize={} root={}",
@@ -593,6 +603,9 @@ impl Backend for NixBackend {
                     .map(|bag| bag.values.clone())
                     .unwrap_or_default();
                 caller.extend(spec.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+                let caller = crate::harness_runner::withhold_runtime_secrets(&spec.id, caller)
+                    .into_iter()
+                    .collect();
                 crate::session_fs::clone_credential(url, &caller, &secrets)
             }
             _ => (None, None),

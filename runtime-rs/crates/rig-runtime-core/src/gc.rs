@@ -51,6 +51,58 @@ pub fn store_lock() -> &'static tokio::sync::RwLock<()> {
     LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
 }
 
+fn in_flight() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<String>>> {
+    static ROOTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
+    > = std::sync::OnceLock::new();
+    ROOTS.get_or_init(Default::default)
+}
+
+/// Keep `roots` (store paths) live for session `id` until
+/// [`release_roots`]: a create resolves them under [`store_lock`] but names
+/// them in its record only when it writes it, after the clone and the start.
+/// Until then no record references them, and a root older than GC's grace (a
+/// reused image) would be deleted under the starting session. Call it with
+/// the store lock still held.
+pub fn hold_roots(id: &str, roots: &[&str]) {
+    let roots = roots
+        .iter()
+        .filter(|root| !root.is_empty())
+        .map(|root| root.to_string())
+        .collect();
+    in_flight()
+        .lock()
+        .expect("in-flight roots")
+        .insert(id.to_string(), roots);
+}
+
+/// Drop what [`hold_roots`] held for `id`: its record is written (or the
+/// create failed).
+pub fn release_roots(id: &str) {
+    in_flight().lock().expect("in-flight roots").remove(id);
+}
+
+/// Every root a create in flight holds ([`hold_roots`]).
+pub fn in_flight_roots() -> Vec<String> {
+    in_flight()
+        .lock()
+        .expect("in-flight roots")
+        .values()
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// Releases a session's held roots when dropped: the create path holds one
+/// from start to the record write, whichever way it returns.
+pub struct HeldRoots(pub String);
+
+impl Drop for HeldRoots {
+    fn drop(&mut self) {
+        release_roots(&self.0);
+    }
+}
+
 pub fn mtime(path: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
@@ -211,6 +263,39 @@ mod tests {
             "an unreferenced store path must be removed"
         );
         assert_eq!(report.store_paths, 1);
+    }
+
+    /// A create holds its roots from resolve to the record write; GC keeps
+    /// them however old they are, and drops them once released.
+    #[test]
+    fn gc_pass_skips_the_roots_of_a_create_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        let store_dir = dir.path().join("store/nix/store");
+        // Unique to this test: the in-flight set is process-wide.
+        let root = store_dir.join("inflight-root-7c1d");
+        let home = store_dir.join("inflight-home-7c1d");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        super::hold_roots(
+            "creating-7c1d",
+            &[
+                "/nix/store/inflight-home-7c1d",
+                "/nix/store/inflight-root-7c1d",
+            ],
+        );
+        reg.gc_pass_with(Duration::ZERO, Duration::ZERO, |roots| Some(roots.clone()));
+        assert!(
+            root.exists() && home.exists(),
+            "an in-flight create's roots are kept"
+        );
+
+        drop(super::HeldRoots("creating-7c1d".into()));
+        reg.gc_pass_with(Duration::ZERO, Duration::ZERO, |roots| Some(roots.clone()));
+        assert!(
+            !root.exists() && !home.exists(),
+            "released, nothing names them"
+        );
     }
 
     #[test]
