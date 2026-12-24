@@ -389,7 +389,8 @@ pub(crate) fn routes(state: AppState) -> Router<AppState> {
 mod tests {
     use super::*;
     use crate::test_support::{
-        call, get, git_available, init_repo, post, seed_session_with_fs, test_state, upload_request,
+        call, get, git_available, init_repo, post, sandboxed_git_available, seed_session_with_fs,
+        test_state, upload_request,
     };
     use axum::http::StatusCode;
     use rig_runtime_core::tokens::TokenSpec;
@@ -559,7 +560,7 @@ mod tests {
 
     #[tokio::test]
     async fn git_routes_read_the_workdir() {
-        if !git_available() {
+        if !sandboxed_git_available() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

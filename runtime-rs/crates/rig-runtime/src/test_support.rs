@@ -299,6 +299,22 @@ pub(crate) fn git_available() -> bool {
         .is_ok()
 }
 
+/// Whether git runs in the session sandbox here. Git always runs in a bwrap
+/// ([`rig_runtime_core::session_git::git_output`]), which a CI runner without
+/// unprivileged user namespaces or bwrap cannot start; tests that read git
+/// output skip there, as they do without git.
+pub(crate) fn sandboxed_git_available() -> bool {
+    if !git_available() {
+        return false;
+    }
+    let Ok(dir) = tempfile::tempdir() else {
+        return false;
+    };
+    rig_runtime_core::session_git::git_output(dir.path(), None, &["--version"])
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 pub(crate) fn init_repo(dir: &std::path::Path) {
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")

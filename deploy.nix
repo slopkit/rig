@@ -125,8 +125,7 @@ in
                 [ ]
               else
                 builtins.concatMap (
-                  role:
-                  scoped "repo.slopkit.dev/agency-${role}" "postgresql.postgresql.svc.cluster.local.:tcp:5432"
+                  role: scoped "repo.slopkit.dev/agency-${role}" "postgresql.postgresql.svc.cluster.local.:tcp:5432"
                 ) flueRoles
             )
           );
