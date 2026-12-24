@@ -134,16 +134,21 @@ runtime admin token at `secret/platform/runtime/shared`:
 
 ```sh
 cat > "$work/migrate.env" <<'EOF'
-KIT_GITHUB_APP_ID=bao://platform/github-app#app_id
-KIT_GITHUB_APP_SLUG=bao://platform/github-app#slug
-KIT_GITHUB_APP_KEY_REF=bao://platform/github-app#private_key
-KIT_GITHUB_APP_WEBHOOK_SECRET_REF=bao://platform/github-app#webhook_secret
-KIT_HOSTED_RUNTIMES=[{"name":"shared","label":"SlopKit shared","url":"https://rig-runtime.slopkit.dev","tokenRef":"bao://platform/runtime/shared#token","triggerTokenRef":"bao://platform/runtime/shared#trigger"}]
+KIT_GITHUB_APP_ID='bao://platform/github-app#app_id'
+KIT_GITHUB_APP_SLUG='bao://platform/github-app#slug'
+KIT_GITHUB_APP_KEY_REF='bao://platform/github-app#private_key'
+KIT_GITHUB_APP_WEBHOOK_SECRET_REF='bao://platform/github-app#webhook_secret'
+KIT_HOSTED_RUNTIMES='[{"name":"shared","label":"SlopKit shared","url":"https://rig-runtime.slopkit.dev","tokenRef":"bao://platform/runtime/shared#token","triggerTokenRef":"bao://platform/runtime/shared#trigger"}]'
 EOF
 # compare KIT_HOSTED_RUNTIMES with deploy-cloud.nix; then
 set -a; . "$work/migrate.env"; set +a
+node -e 'JSON.parse(process.env.KIT_HOSTED_RUNTIMES)' && echo runtimes-ok   # throws if a value lost its quotes
 export FLUE_DATABASE_URL="$(cat "$work/dsn")"; unset BAO_K8S_ROLE
 ```
+
+Every value is single-quoted: the file is sourced, and an unquoted value
+loses its double quotes (the JSON), and a word after a space or a `#` that
+starts a word.
 
 **Run it** from the agency checkout (`npm ci` first), with Node 26
 (`nix shell nixpkgs#nodejs_26`):
@@ -178,6 +183,45 @@ without an id are not filled in**: a login typed long ago may belong to
 someone else now. Uninvite each one the script lists and invite it again in
 the console after the deploy, which records the id.
 
+**One sign of a rename turns auto-mapping off.** When a legacy tenant's
+login has no installation, or an installation off the waitlist matches no
+tenant, the dry run prints `doubt` lines and maps nothing by login: a rename
+shows up as both, and an account admitted under its own login that renamed
+into another's old login passes every per-tenant check (and console sign-in
+rows are gone at logout). Then give every tenant a `--map`, each checked on
+GitHub.
+
+**A journaled move.** Each move is journaled in `agency_hosted_migration`
+before it writes anything, and a rerun finishes it: a later `--map` that
+names another installation is a skip, and so is a `gh-<id>` that exists but
+that run did not write. To start such a move over, forget it:
+
+```sh
+node scripts/migrate-hosted-tenants.ts --forget gh-<login> --map gh-<login>=<installation id>           # dry run
+node scripts/migrate-hosted-tenants.ts --forget gh-<login> --map gh-<login>=<installation id> --write
+```
+
+`--forget` runs `delete from agency_hosted_migration where legacy_id =
+'gh-<login>'`. What the forgotten run wrote to its `gh-<id>` stays: check
+that tenant, and remove it (`node scripts/tenants.ts rm-tenant gh-<id>`) if
+it is not the account's.
+
+**The legacy sessions.** The moved tenants' sessions on the runtime are named
+`gh-<login>.…`; the migration revoked their tokens, which archived them, and
+nothing reaches them any more. Delete them (§ 3 step 4 deletes every hosted
+session again):
+
+```sh
+curl -sf -H @"$work/admin.h" https://rig-runtime.slopkit.dev/v1/sessions \
+  | jq -r '.sessions[] | select((.name // "") | test("^gh-[a-z0-9-]*[a-z-][a-z0-9-]*\\.")) | .id' > "$work/legacy-sessions"
+while read -r id; do
+  curl -sf -X DELETE -H @"$work/admin.h" "https://rig-runtime.slopkit.dev/v1/sessions/$id"
+done < "$work/legacy-sessions"
+```
+
+The pattern takes a namespace with a letter or a dash in it (`gh-acme.`),
+never an account id (`gh-123.`).
+
 Then run `deploy-cloud` and `wait-cloud` (§ 1).
 
 ## 1. Deploy order
@@ -203,7 +247,7 @@ set the new value where it is read, and revoke the old one.
 | Secret | Source | Where it is set |
 |---|---|---|
 | `RIG_RUNTIME_TOKEN` (administrative) | `$work/admin` | CI variable on slopkit/rig. The runtime reads `RIG_RUNTIME_TOKEN`, else `KIT_RUNTIME_TOKEN`. A rig box reads it from `~/.config/rig/box-admin-token`. |
-| `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN` | Slack app → Basic Information → *Regenerate*; OAuth → *Reinstall* | CI variables on slopkit/rig |
+| `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN` | Slack app → Basic Information → *Regenerate*; OAuth → *Reinstall*. Last, as below | CI variables on slopkit/rig |
 | `GITLAB_TOKEN` (CI `GITLAB_GROUP_ACCESS_TOKEN`) | GitLab group → Access tokens: create a new one, revoke the old | CI variable on slopkit/rig; kit-relay's `GITLAB_TOKEN` too |
 | `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY` | Each provider's console: new key, delete the old | CI variables (rig; DeepSeek on agency too) |
 | `HUNT_TOKEN` (CI `HUNT_SERVER_TOKEN`) | hunt-server's write token (slopkit/hunt `deploy/hunt-server`) | Group CI variable |
@@ -231,8 +275,11 @@ k -n slopkit-rig patch secret slopkit-rig-env --type=json -p '[
 (`src/runtime/*-env.ts`), and the runtime stored it in `/data`. Rotate, as
 agency CI variables:
 
-- `KIT_TOKEN_<ROLE>` for every role (developer, documenter, guardian,
-  janitor, operator, planner, reviewer, scaffolder, steward, tester).
+- `KIT_TOKEN_<ROLE>` for all 11 roles: developer, documenter, guardian,
+  indexer, janitor, operator, planner, reviewer, scaffolder, steward,
+  tester. Each is a slopkit group CI variable. `kit-relay-env` holds 10:
+  `deploy.nix` does not pass `KIT_TOKEN_INDEXER`, which only the CI indexer
+  jobs read, but their indexer sessions ran on this runtime with it.
 - `BRAVE_API_KEY`, `MOB_API_KEY`, `GAWK_PUSH_TOKEN`, and `MEM_ASK_TOKEN` (§ 3).
 - `RIG_TOKEN_<ROLE>` and `RIG_RUNTIME_TOKEN` follow from § 3 and this table.
 
@@ -256,8 +303,27 @@ Where else the administrative token lives:
 - Previews generate their own token (`scripts/ci/generate-runtime-token.sh`):
   nothing to do.
 
-Set every CI variable, then run the deploy pipeline on `main` of rig and
-agency (kit-relay, then `deploy-cloud`).
+Set every CI variable except Slack's, then run the deploy pipeline on `main`
+of rig and agency (kit-relay, then `deploy-cloud`).
+
+**Slack, last.** Slack signs each request with the signing secret, and
+*Regenerate* ends the old one at once: every Slack event and command fails
+until the pod has the new value. A pipeline takes minutes; patching the
+Secret takes one pod restart. So, with nothing in between:
+
+```sh
+# 1. Slack app → Basic Information → Regenerate; paste the secret into "$work/slack" with an editor. Then at once:
+k -n slopkit-rig get secret slopkit-rig-env -o json \
+  | jq --rawfile v "$work/slack" '.data.SLACK_SIGNING_SECRET = ($v | rtrimstr("\n") | @base64)' \
+  | k apply -f -
+k -n slopkit-rig rollout restart deploy relay && k -n slopkit-rig rollout status deploy relay
+# 2. Then set the CI variable SLACK_SIGNING_SECRET on slopkit/rig from "$work/slack", so the next deploy keeps it.
+```
+
+Slack retries a failed event a few times over the next minutes, so most of
+the gap is redelivered; a slash command in it fails for whoever typed it.
+Reinstalling for a new `SLACK_BOT_TOKEN` goes the same way; that token is
+only used for outbound posts, so its gap loses no inbound request.
 
 ## 3. The runner identity key and the durable tokens
 
@@ -313,14 +379,15 @@ Procedure, in one maintenance window:
    Keep the archive offline, and destroy it after § 6.
 3. Scale back up (`--replicas=1`). The runtime writes a fresh identity and an
    empty `tokens.json`.
-4. Delete the Agency sessions (`agency-*`, `*.agency-*`). Their stored env
-   and bags are sealed to the old key and their tenants are gone: they would
-   start empty-handed and unreachable. Keep rig's own operator sessions
+4. Delete the Agency sessions (`agency-*`) and every hosted tenant's
+   (`gh-<id>.…`, and any `gh-<login>.…` the migration left). Their stored env
+   and bags are sealed to the old key and their token chains are gone: they
+   would start empty-handed and unreachable. Keep rig's own operator sessions
    (memory-ask, deepwriter), but check their env against § 2.
 
    ```sh
    curl -sf -H @"$work/admin.h" https://rig-runtime.slopkit.dev/v1/sessions \
-     | jq -r '.sessions[] | select((.name // "") | test("^agency-|\\.agency-")) | .id' > "$work/agency-sessions"
+     | jq -r '.sessions[] | select((.name // "") | test("^agency-|^gh-[a-z0-9-]+\\.|\\.agency-")) | .id' > "$work/agency-sessions"
    while read -r id; do
      curl -sf -X DELETE -H @"$work/admin.h" "https://rig-runtime.slopkit.dev/v1/sessions/$id"
    done < "$work/agency-sessions"
@@ -333,18 +400,54 @@ Procedure, in one maintenance window:
    export RIG_RUNTIME_URL=https://rig-runtime.slopkit.dev
    RIG_RUNTIME_TOKEN="$(cat "$work/admin")" node scripts/rig-child-tokens.ts root > "$work/root.env"   # RIG_AGENCY_TOKEN=…
    set -a; . "$work/root.env"; set +a
-   node scripts/rig-child-tokens.ts mint > "$work/roles.env"   # RIG_TOKEN_<ROLE>=… per role; needs KIT_TOKEN_<ROLE>
+   # $work/pat/<role>: each role's NEW PAT from § 2, one file per role, written with an editor.
+   for role in developer documenter guardian indexer janitor operator planner reviewer scaffolder steward tester; do
+     [ -s "$work/pat/$role" ] || { echo "missing $work/pat/$role"; break; }
+     export "KIT_TOKEN_$(printf %s "$role" | tr a-z A-Z)=$(cat "$work/pat/$role")"   # export is a builtin: no argv
+   done
+   node scripts/rig-child-tokens.ts mint > "$work/roles.env"   # RIG_TOKEN_<ROLE>=… for all 11 roles
    ```
+
+   `mint` with no role mints every role and refuses if one PAT is unset
+   (`no PAT for indexer` when only `kit-relay-env` was sourced: the
+   indexer's PAT is the group CI variable `KIT_TOKEN_INDEXER`). The indexer's
+   `RIG_TOKEN_INDEXER` is minted like the others; its bag gets that PAT.
 
    Put each line of `$work/root.env` and `$work/roles.env` in the agency CI
    variable of the same name (masked, protected), then redeploy kit-relay.
    Mint `MEM_ASK_TOKEN` again the way it was made (`rig token mint`) and set
    it on slopkit/agency.
 6. Hosted tenants: delete every `secret/tenant/<id>/runtime/<runtime>/{session,manage}`
-   path in OpenBao (`bao kv metadata delete …`, as admin). kit-relay-cloud
-   mints new ones at the next delivery.
+   path in OpenBao, as admin. kit-relay-cloud mints new ones at the next
+   delivery. List, then delete (an own runtime's `token` path stays):
+
+   ```sh
+   bao kv list -format=json secret/tenant/ | jq -r '.[]' | while read -r tenant; do      # gh-123/
+     bao kv list -format=json "secret/tenant/${tenant}runtime/" 2>/dev/null | jq -r '.[]' | while read -r rt; do   # slopkit-shared/
+       for leaf in session manage; do
+         echo "secret/tenant/${tenant}runtime/${rt}${leaf}"
+       done
+     done
+   done > "$work/tenant-paths"
+   cat "$work/tenant-paths"                                          # check the list
+   while read -r path; do bao kv metadata delete "$path"; done < "$work/tenant-paths"
+   ```
+
+   A path that is not there answers fine; `metadata delete` removes every
+   version.
 7. Operator control tokens need nothing: kit-relay mints one at each wake and
-   each subscription prompt.
+   each subscription prompt that finds less than 12 hours left.
+
+**Token record buckets.** The runtime caps records at 5,000 per bucket: a
+root's descendants, or the top-level tokens of one label family (the label
+up to its last `/`). Every hosted tenant's session token is top-level and
+labelled `hosted/gh-<id>`, so all of them share the one `hosted` bucket
+(manage tokens are `hosted/gh-<id>/manage`, a family per tenant). A renewal
+revokes the old token, which stays a record until it expires, up to 30 days
+later and an hour more, so a tenant holds about two. That fits about 2,500
+tenants; split the bucket before 2,000 (label each tenant's session token
+`hosted/gh-<id>/session`, its own family, or mint them under a per-tenant
+root). The count: `curl -sf -H @"$work/admin.h" https://rig-runtime.slopkit.dev/v1/tokens | jq '[.tokens[] | select(.label | test("^hosted/gh-[0-9]+$"))] | length'`.
 
 ## 4. The webhook secret and the GitLab hooks
 
