@@ -263,7 +263,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_wildcard_scope_cannot_be_minted() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let id = seed_session(&state);
         let (status, _) = call(
@@ -280,7 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_connect_ticket_redeems_into_a_scoped_token_once() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
 
         let (status, body) = call(
@@ -343,7 +343,7 @@ mod tests {
 
     #[tokio::test]
     async fn mint_endpoints_require_bearer_auth() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let id = seed_session(&state);
 
@@ -359,7 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn login_ticket_is_one_time_at_the_http_layer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, body) = call(
             state.clone(),
@@ -374,7 +374,7 @@ mod tests {
 
     #[tokio::test]
     async fn mint_returns_a_token_scoped_to_the_session() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let id = seed_session(&state);
 
@@ -402,7 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn mint_rejects_an_unknown_session() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, _) = call(
             state,
@@ -418,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn mint_honors_requested_ttl_and_scopes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let id = seed_session(&state);
         let (status, body) = call(

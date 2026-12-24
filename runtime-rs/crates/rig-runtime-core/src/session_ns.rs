@@ -8,7 +8,7 @@
 //! gid (and clears supplementary groups) before it executes bwrap, so bwrap runs
 //! unprivileged, puts the process in a user namespace it owns, and drops every
 //! capability. Every session gets a uid of its own, gid the same, from
-//! `RIG_SESSION_UID_BASE` (default 2^31) on, `RIG_SESSION_UID_COUNT` of them
+//! `RIG_SESSION_UID_BASE` (default 2^30) on, `RIG_SESSION_UID_COUNT` of them
 //! (default 65536). The allocation is kept in `<data>/session-uids.json`, keyed
 //! by the session dir relative to the data dir (`sessions/<id>`,
 //! `trigger-homes/<uuid>`), or by the workdir when it is a persistent one under
@@ -67,12 +67,21 @@ use crate::session_fs::SessionFs;
 
 /// First argument that turns the runtime binary into the sandbox helper.
 pub const HELPER_ARG: &str = "__rig-sandbox";
-/// First session uid when `RIG_SESSION_UID_BASE` is unset: 2^31, far above
+/// First session uid when `RIG_SESSION_UID_BASE` is unset: 2^30, far above
 /// the ranges a node hands out on its own (rootless podman's `/etc/subuid`
-/// blocks from 100000, the kubelet's user-namespace ranges below 2^31), so a
-/// session uid never names a container user of the node. A runtime whose user
-/// namespace maps less (rootless podman, a `hostUsers: false` pod) sets it.
-pub const DEFAULT_UID_BASE: u32 = 1 << 31;
+/// blocks from 100000, the kubelet's user-namespace ranges, 65536-aligned
+/// blocks from 65536 up), and itself a multiple of 65536, so a session uid
+/// never names a container user of the node. A runtime whose user namespace
+/// maps less (rootless podman, a `hostUsers: false` pod) sets it.
+///
+/// Not 2^31: bwrap writes the uid map with the id as a signed int, and the
+/// kernel refuses `setting up uid map: Invalid argument` for any id from 2^31
+/// on, so every session failed to start. [`MAX_SESSION_UID_END`] keeps a set
+/// range below it too.
+pub const DEFAULT_UID_BASE: u32 = 1 << 30;
+/// Where a session uid range must end at the latest: `base + count` never
+/// passes `i32::MAX`, the largest id bwrap can map.
+pub const MAX_SESSION_UID_END: u32 = i32::MAX as u32;
 /// Session uids when `RIG_SESSION_UID_COUNT` is unset.
 pub const DEFAULT_UID_COUNT: u32 = 65_536;
 /// The uid allocation, in the data dir.
@@ -339,10 +348,10 @@ fn read_uid_range(base: Option<&str>, count: Option<&str>) -> Result<UidRange, S
     let base = read("RIG_SESSION_UID_BASE", base, DEFAULT_UID_BASE)?;
     let count = read("RIG_SESSION_UID_COUNT", count, DEFAULT_UID_COUNT)?;
     match base.checked_add(count) {
-        Some(end) if end < u32::MAX => Ok(UidRange { base, count }),
+        Some(end) if end <= MAX_SESSION_UID_END => Ok(UidRange { base, count }),
         _ => Err(format!(
-            "RIG_SESSION_UID_BASE {base} + RIG_SESSION_UID_COUNT {count} passes {}",
-            u32::MAX - 1
+            "RIG_SESSION_UID_BASE {base} + RIG_SESSION_UID_COUNT {count} passes {MAX_SESSION_UID_END}: \
+             bwrap cannot map a uid from 2^31 on"
         )),
     }
 }
@@ -1192,7 +1201,7 @@ fn spawn_holder(
         net_ino: if own_net { net_ino } else { 0 },
     };
     let link = match ns.net_only() {
-        Some(net) => match crate::session_net::Link::attach(net, session_id) {
+        Some(net) => match crate::session_net::Link::attach(net, identity, session_id) {
             Ok(link) => Some(link),
             Err(err) => {
                 let _ = child.kill();
@@ -1268,6 +1277,21 @@ pub fn session_net(session_id: &str) -> Option<NetRef> {
         .expect("session holders")
         .get_mut(session_id)
         .and_then(|holder| holder.alive().then(|| holder.ns.net_only()).flatten())
+}
+
+/// [`session_net`], with the user the session's holder runs as: the owner of
+/// its network, as whom `pasta` and the firewall loader run.
+pub fn session_net_owner(session_id: &str) -> Option<(NetRef, Option<Identity>)> {
+    holders()
+        .lock()
+        .expect("session holders")
+        .get_mut(session_id)
+        .and_then(|holder| {
+            holder
+                .alive()
+                .then(|| holder.ns.net_only().map(|net| (net, holder.identity)))
+                .flatten()
+        })
 }
 
 /// End the session's namespace: every process still in it is killed.
@@ -1430,24 +1454,152 @@ fn hold() -> i32 {
 
 enum Never {}
 
-/// `net-exec PID:INO -- argv`: run `argv` (the firewall loader) in the
-/// session's network namespace, as the runtime. Only the runtime starts it.
+/// `net-exec PID:INO [--uid U --gid G] [--join-net] -- argv`: run `argv`
+/// (the session's `pasta`, or its firewall loader) as the root of the
+/// namespaces the session's holder made: the user namespace that owns its
+/// network. The helper drops to the session user, which owns that namespace,
+/// and joins it, so `argv` holds every capability over the session's network
+/// and none over the pod's. A real root `pasta` would drop to `nobody`, which
+/// may not open the namespace; and nothing here stays root in the pod.
+/// `--join-net` enters the session's network too (the firewall loader);
+/// without it `argv` stays in the pod's (`pasta`, which carries the traffic
+/// through sockets there). Only the runtime starts it.
 fn net_exec(args: &[String]) -> Result<Never, String> {
     use std::os::unix::process::CommandExt as _;
-    let (Some(target), Some("--")) = (args.first(), args.get(1).map(String::as_str)) else {
-        return Err("net-exec PID:INO -- argv".into());
-    };
-    let net = NetRef::parse(target).ok_or("bad net-exec target")?;
-    let command = &args[2..];
-    if command.is_empty() {
-        return Err("no command".into());
+    let parsed = parse_net_exec(args)?;
+    let netns = parsed
+        .net
+        .open()
+        .map_err(|e| format!("cannot open the session's network: {e}"))?;
+    let owner = ns_ioctl(netns.as_raw_fd(), NS_GET_USERNS)?;
+    set_cloexec(owner);
+    let mut owner_uid: libc::uid_t = 0;
+    // SAFETY: NS_GET_OWNER_UID writes one uid_t through the pointer.
+    if unsafe { libc::ioctl(owner, NS_GET_OWNER_UID as _, &mut owner_uid) } != 0 {
+        return Err(format!(
+            "cannot read the owner of the session's network: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    net.enter()
-        .map_err(|e| format!("cannot enter the session's network: {e}"))?;
+    // SAFETY: plain getter.
+    let want = parsed
+        .identity
+        .map_or_else(|| unsafe { libc::geteuid() }, |id| id.uid);
+    if owner_uid != want {
+        return Err(format!(
+            "the session's network belongs to uid {owner_uid}, not {want}"
+        ));
+    }
+    if let Some(id) = parsed.identity {
+        drop_to(id)?;
+    }
+    // The owner rule: a process whose user owns a namespace, in its parent,
+    // has every capability in it. Joining needs exactly that.
+    // SAFETY: setns on namespace descriptors this process owns.
+    if unsafe { libc::setns(owner, libc::CLONE_NEWUSER) } != 0 {
+        return Err(format!(
+            "cannot join the session's user namespace: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if parsed.join_net && unsafe { libc::setns(netns.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+        return Err(format!(
+            "cannot enter the session's network: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `owner` is owned here and not used again.
+    unsafe {
+        libc::close(owner);
+    }
+    drop(netns);
+    let command = &parsed.command;
     let err = std::process::Command::new(&command[0])
         .args(&command[1..])
         .exec();
     Err(format!("cannot run {}: {err}", command[0]))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NetExec {
+    net: NetRef,
+    identity: Option<Identity>,
+    join_net: bool,
+    command: Vec<String>,
+}
+
+fn parse_net_exec(args: &[String]) -> Result<NetExec, String> {
+    const USAGE: &str = "net-exec PID:INO [--uid U --gid G] [--join-net] -- argv";
+    let net = args
+        .first()
+        .and_then(|target| NetRef::parse(target))
+        .ok_or(USAGE)?;
+    let (mut uid, mut gid, mut join_net) = (None, None, false);
+    let mut i = 1;
+    loop {
+        let value = |i: usize| -> Result<u32, String> {
+            args.get(i + 1)
+                .and_then(|v| v.parse().ok())
+                .ok_or_else(|| format!("{} needs a number", args[i]))
+        };
+        match args.get(i).map(String::as_str) {
+            Some("--uid") => uid = Some(value(i)?),
+            Some("--gid") => gid = Some(value(i)?),
+            Some("--join-net") => {
+                join_net = true;
+                i += 1;
+                continue;
+            }
+            Some("--") => break,
+            Some(other) => return Err(format!("unknown option {other}")),
+            None => return Err(USAGE.into()),
+        }
+        i += 2;
+    }
+    let identity = match (uid, gid) {
+        (Some(uid), Some(gid)) => Some(Identity { uid, gid }),
+        (None, None) => None,
+        _ => return Err("--uid and --gid go together".into()),
+    };
+    let command = args[i + 1..].to_vec();
+    if command.is_empty() {
+        return Err("no command".into());
+    }
+    Ok(NetExec {
+        net,
+        identity,
+        join_net,
+        command,
+    })
+}
+
+/// The helper's argv that runs `command` as the root of the session's network
+/// (`net-exec`): `identity` is the session user the holder runs as.
+pub fn net_exec_argv(
+    helper: &str,
+    net: NetRef,
+    identity: Option<Identity>,
+    join_net: bool,
+) -> Vec<String> {
+    let mut argv = vec![
+        helper.to_string(),
+        HELPER_ARG.to_string(),
+        "net-exec".to_string(),
+        net.arg(),
+    ];
+    if let Some(id) = identity {
+        argv.extend([
+            "--uid".into(),
+            id.uid.to_string(),
+            "--gid".into(),
+            id.gid.to_string(),
+        ]);
+    }
+    if join_net {
+        argv.push("--join-net".into());
+    }
+    argv.push("--".into());
+    argv
 }
 
 fn enter(args: &[String]) -> Result<Never, String> {
@@ -1595,6 +1747,16 @@ fn join_ipc(ns: NsRef) -> Result<(), String> {
 const NS_GET_USERNS: libc::c_ulong = 0xb701;
 /// `NS_GET_PARENT`: a user namespace's parent.
 const NS_GET_PARENT: libc::c_ulong = 0xb702;
+/// `NS_GET_OWNER_UID`: the user that owns a user namespace, as seen here.
+const NS_GET_OWNER_UID: libc::c_ulong = 0xb704;
+
+fn set_cloexec(fd: i32) {
+    // SAFETY: fcntl on a descriptor this process owns.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+    }
+}
 
 /// A namespace ioctl that answers a new descriptor, inherited across exec.
 fn ns_ioctl(fd: i32, request: libc::c_ulong) -> Result<i32, String> {
@@ -1662,6 +1824,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn net_exec_argv_round_trips() {
+        let net = NetRef { pid: 42, ino: 7 };
+        let id = Identity {
+            uid: 1_073_741_900,
+            gid: 1_073_741_900,
+        };
+        for (identity, join_net) in [(Some(id), true), (Some(id), false), (None, false)] {
+            let mut argv = net_exec_argv("/rig", net, identity, join_net);
+            assert_eq!(argv[1..3], [HELPER_ARG.to_string(), "net-exec".into()]);
+            argv.extend(["/bin/nft".into(), "-f".into(), "-".into()]);
+            assert_eq!(
+                parse_net_exec(&argv[3..]),
+                Ok(NetExec {
+                    net,
+                    identity,
+                    join_net,
+                    command: vec!["/bin/nft".into(), "-f".into(), "-".into()],
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn net_exec_refuses_half_an_identity_and_no_command() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert!(parse_net_exec(&args(&["42:7", "--uid", "5", "--", "nft"])).is_err());
+        assert!(parse_net_exec(&args(&["42:7", "--gid", "5", "--", "nft"])).is_err());
+        assert!(parse_net_exec(&args(&["42:7", "--uid", "x", "--gid", "5", "--", "nft"])).is_err());
+        assert!(parse_net_exec(&args(&["42:7", "--"])).is_err());
+        assert!(parse_net_exec(&args(&["42:7", "nft"])).is_err());
+        assert!(parse_net_exec(&args(&["42", "--", "nft"])).is_err());
+        assert!(parse_net_exec(&args(&["42:7", "--bogus", "--", "nft"])).is_err());
+    }
+
+    #[test]
     fn ns_refs_round_trip_and_reject_garbage() {
         let ns = NsRef {
             pid: 42,
@@ -1706,8 +1903,12 @@ mod tests {
             read_uid_range(Some("4294967000"), None).is_err(),
             "overflow"
         );
-        assert!(read_uid_range(Some("4294900000"), Some("67295")).is_err());
-        assert!(read_uid_range(Some("4294900000"), Some("67294")).is_ok());
+        // bwrap maps no uid from 2^31 on: the old default, and any range
+        // that ends past i32::MAX, are refused.
+        assert!(read_uid_range(Some("2147483648"), None).is_err());
+        assert!(read_uid_range(Some("2147418112"), Some("65536")).is_err());
+        assert!(read_uid_range(Some("2147418111"), Some("65536")).is_ok());
+        assert!(read_uid_range(Some("1073741824"), None).is_ok());
 
         let full = [(0, u32::MAX)];
         let range = |base, count| UidRange { base, count };
@@ -1736,7 +1937,12 @@ mod tests {
         );
         // The data dir's owner counts as a taken id.
         assert!(check_uid_range(range(20000, 1000), &full, &full, &[20500], &[]).is_err());
-        assert_eq!(DEFAULT_UID_BASE, 2_147_483_648);
+        assert_eq!(DEFAULT_UID_BASE, 1_073_741_824);
+        assert_eq!(DEFAULT_UID_BASE % 65_536, 0);
+        assert!(
+            u64::from(DEFAULT_UID_BASE) + u64::from(DEFAULT_UID_COUNT)
+                <= u64::from(MAX_SESSION_UID_END)
+        );
         assert_eq!(
             id_column("root:x:0:0::/root:/bin/sh\nnixbld1:x:30001:30000::/:/x\n"),
             vec![0, 30001]

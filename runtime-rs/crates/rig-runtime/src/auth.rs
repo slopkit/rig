@@ -292,7 +292,7 @@ mod tests {
     /// the session: its info, the session, the listing, the WebSocket.
     #[tokio::test]
     async fn a_token_that_may_enter_a_session_opens_its_shell() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();

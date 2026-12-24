@@ -601,7 +601,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_deleted_session_is_gone_from_every_lookup_while_its_transcript_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         state
             .registry
@@ -659,7 +659,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_transcript_route_serves_what_mem_evaluate_reads() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         state
             .registry
@@ -748,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_transcript_route_answers_404_for_unknown_and_purged_sessions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, _) = call(
             state.clone(),
@@ -785,7 +785,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_transcript_route_takes_a_reader_token_or_the_admin_token_only() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let id = seed_session_as(&state, MEM_AGENT, Some("guarded"));
         let uri = format!("/v1/transcripts/{id}");
@@ -815,7 +815,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_token_counts_only_as_a_bearer_on_the_transcript_route() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let id = seed_session_as(&state, MEM_AGENT, Some("bearer-only"));
         let uri = format!("/v1/transcripts/{id}");
@@ -840,7 +840,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_token_opens_no_surface_that_checks_its_own_credential() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let id = seed_session_as(&state, MEM_AGENT, Some("self-checked"));
         let upgrade = |uri: &str, bearer: Option<&str>| {
@@ -913,7 +913,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_token_opens_no_other_route() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -954,7 +954,7 @@ mod tests {
 
     #[tokio::test]
     async fn reading_a_transcript_never_wakes_the_session() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let id = seed_session_as(&state, MEM_AGENT, Some("parked"));
         let store = rig_runtime_core::store::SessionStore::open(dir.path()).expect("store");
@@ -986,7 +986,7 @@ mod tests {
 
     #[test]
     fn a_create_records_the_workspace_it_builds_from() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let mut spec = SessionSpec {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1011,7 +1011,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_token_cannot_create_sessions_even_with_the_scope() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let id = seed_session(&state);
         let minted = state.tokens.mint(TokenSpec::session(
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_jwt_token_carries_its_bag_into_the_sessions_it_creates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, minted) = call(
             state.clone(),
@@ -1171,7 +1171,7 @@ mod tests {
     /// surface; the administrator keeps reaching all of them.
     #[tokio::test]
     async fn a_connect_token_reaches_only_the_sessions_it_created() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         let workdir = dir.path().join("workdir");

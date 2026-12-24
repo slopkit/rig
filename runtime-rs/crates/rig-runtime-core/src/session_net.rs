@@ -9,12 +9,16 @@
 //! (`--unshare-net`), and every process of the session joins it, secretGuard's
 //! privileged ones included (they join the network only).
 //!
-//! [`Link::attach`] connects it to the outside, as the runtime, before any
-//! session process runs:
+//! [`Link::attach`] connects it to the outside before any session process
+//! runs. Both programs it starts run through the helper's `net-exec`: as the
+//! session user, joined to the holder's outer user namespace (the one that
+//! owns the network namespace), so they hold every capability over the
+//! session's network and none over the pod's. Never as real root: a root
+//! `pasta` drops to `nobody`, which may not open the namespace.
 //!
-//! 1. a firewall in the namespace (`nft`, loaded through the helper's
-//!    `net-exec`), which the session cannot change: it holds no capability
-//!    there. Outbound traffic may go anywhere public. It may not go to
+//! 1. a firewall in the namespace (`nft`), which the session cannot change:
+//!    its processes are in the nested user namespace and hold no capability
+//!    over the outer one. Outbound traffic may go anywhere public. It may not go to
 //!    loopback-of-the-pod addresses, private, shared, link-local (the
 //!    metadata service at 169.254.169.254), multicast or reserved ranges, or
 //!    the IPv6 equivalents (ULA, link-local, mapped). DNS to the pod's
@@ -42,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use rig_core::core::error::RigError;
 
-use crate::session_ns::NetRef;
+use crate::session_ns::{Identity, NetRef};
 
 /// Operator destinations a session may reach although they are blocked, by
 /// protocol and port: `CIDR:tcp:443,22;CIDR:udp:5353;CIDR:any`, entries split
@@ -133,8 +137,12 @@ impl Drop for Link {
 impl Link {
     /// Firewall the namespace, then start `pasta` on it and wait until the
     /// namespace has its route.
-    pub fn attach(net: NetRef, session_id: &str) -> Result<Self, RigError> {
-        load_firewall(net, Some(session_id))?;
+    pub fn attach(
+        net: NetRef,
+        identity: Option<Identity>,
+        session_id: &str,
+    ) -> Result<Self, RigError> {
+        load_firewall(net, identity, Some(session_id))?;
         let dns = crate::session_dns::Stub::start(net, session_id)
             .map_err(|e| RigError::new(format!("cannot start the session's resolver: {e}")))?;
         let pasta = rig_nix::bin::which_on_path("pasta").ok_or_else(|| {
@@ -142,7 +150,14 @@ impl Link {
                 "pasta (passt) is not installed: a root runtime gives a session a network of its own through it and starts none without",
             )
         })?;
-        let mut child = Command::new(&pasta)
+        let helper = crate::session_ns::helper()
+            .ok_or_else(|| RigError::new("a root runtime has no sandbox helper"))?;
+        // As the root of the session's own user namespace, never the pod's:
+        // see the helper's `net-exec`.
+        let argv = crate::session_ns::net_exec_argv(&helper, net, identity, false);
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .arg(&pasta)
             .args(pasta_args(net))
             .env_clear()
             .stdin(Stdio::null())
@@ -196,6 +211,10 @@ pub fn pasta_args(net: NetRef) -> Vec<String> {
         // It cannot watch `/proc/<pid>/ns` once it drops its privileges; the
         // runtime kills it with the holder instead.
         "--no-netns-quit",
+        // The helper starts it as uid 0 of the session's user namespace,
+        // which is the session user: it stays that, and never turns `nobody`.
+        "--runas",
+        "0:0",
         "--no-map-gw",
         "-t",
         "none",
@@ -1032,8 +1051,8 @@ pub fn grant_session_rules(
         .insert(session_id.to_string(), scoped.clone())
         .is_none_or(|before| before != scoped);
     if changed {
-        if let Some(net) = crate::session_ns::session_net(session_id) {
-            load_firewall(net, Some(session_id))?;
+        if let Some((net, identity)) = crate::session_ns::session_net_owner(session_id) {
+            load_firewall(net, identity, Some(session_id))?;
         }
     }
     Ok(())
@@ -1054,7 +1073,11 @@ pub fn forget_session_rules(session_id: &str) {
 /// Load (or reload, atomically: `flush ruleset` and the table are one
 /// transaction) the namespace's firewall: the unscoped rules, and
 /// `session_id`'s scoped ones.
-pub(crate) fn load_firewall(net: NetRef, session_id: Option<&str>) -> Result<(), RigError> {
+pub(crate) fn load_firewall(
+    net: NetRef,
+    identity: Option<Identity>,
+    session_id: Option<&str>,
+) -> Result<(), RigError> {
     use std::io::Write as _;
     let nft = rig_nix::bin::which_on_path("nft").ok_or_else(|| {
         RigError::new(
@@ -1090,13 +1113,11 @@ pub(crate) fn load_firewall(net: NetRef, session_id: Option<&str>) -> Result<(),
         .expect("opened hosts")
         .insert(session_id.unwrap_or_default().to_string(), hosts);
     let rules = ruleset(&allow, &deny, &attached_networks());
-    let mut child = Command::new(&helper)
-        .args([
-            crate::session_ns::HELPER_ARG,
-            "net-exec",
-            &format!("{}:{}", net.pid, net.ino),
-            "--",
-        ])
+    // As the root of the session's user namespace, inside its network: the
+    // session's processes, in the nested namespace, hold no capability there.
+    let argv = crate::session_ns::net_exec_argv(&helper, net, identity, true);
+    let mut child = Command::new(&argv[0])
+        .args(&argv[1..])
         .arg(&nft)
         .args(["-f", "-"])
         .env_clear()
@@ -1447,9 +1468,13 @@ mod tests {
             "-U none",
             "--no-map-gw",
             "--config-net",
+            "--runas 0:0",
         ] {
             assert!(args.contains(flag), "{flag}: {args}");
         }
+        // Only the network: the helper already put it in the session's user
+        // namespace, whose `/proc` link would be the nested one.
+        assert!(!args.contains("--userns"), "{args}");
         assert!(args.ends_with("--netns /proc/42/ns/net"));
     }
 

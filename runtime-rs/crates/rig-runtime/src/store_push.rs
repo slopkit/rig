@@ -199,7 +199,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_store_answers_what_it_lacks_to_store_writers_only() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let have = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-have";
         let lack = "/nix/store/zyxwvsrqpnmlkjihgfdcba9876543210-lack";

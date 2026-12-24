@@ -279,6 +279,8 @@ test:
     - !reference [.mbx, before_script]
   script:
     - bash scripts/ci/rust-checks.sh
+  after_script:
+    - bash scripts/ci/rust-checks.sh --clean
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *rig_code_changes
