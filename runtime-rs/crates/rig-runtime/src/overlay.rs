@@ -51,11 +51,10 @@ async fn export_session(
             }
         }
     };
-    // The overlay leaves out any env value that is a token of this runtime.
+    // The overlay leaves out any env value shaped like a token of this
+    // runtime, whether it still validates or has expired or been revoked.
     let tokens = state.tokens.clone();
-    let credential = move |value: &str| {
-        tokens.is_administrative_secret(value) || tokens.validate(value).is_some()
-    };
+    let credential = move |value: &str| tokens.looks_issued_here(value);
     let export = match state
         .registry
         .export_overlay(&id, body.now, credential)

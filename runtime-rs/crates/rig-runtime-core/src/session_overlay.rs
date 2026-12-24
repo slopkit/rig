@@ -1019,16 +1019,59 @@ mod tests {
 
     #[test]
     fn an_export_leaves_out_runtime_tokens_and_secrets() {
+        use crate::token_bags::{MintRequest, TokenBags};
+        use crate::tokens::{TokenSpec, TokenStore};
+        let dir = tempfile::tempdir().unwrap();
+        let runner = dir.path().join("runner");
+        let identity =
+            std::sync::Arc::new(rig_core::runner::RunnerIdentity::load_or_create(&runner).unwrap());
+        let tokens =
+            TokenStore::with_durable_file("admin-secret", 60_000, &runner.join("tokens.json"))
+                .unwrap()
+                .with_jwt(TokenBags::load(identity, &runner).unwrap());
+        let admin = tokens.validate("admin-secret").unwrap();
+        let bags = tokens.jwt().unwrap();
+        let mint = |ttl_ms: i64| {
+            bags.mint(
+                &admin,
+                MintRequest {
+                    label: Some("t".into()),
+                    scopes: Some(vec!["acp".into()]),
+                    ttl_ms: Some(ttl_ms),
+                    ..MintRequest::default()
+                },
+            )
+            .unwrap()
+        };
+        let live = mint(60_000);
+        let expiring = mint(1_000);
+        let revoked = mint(60_000);
+        bags.revoke(&admin, &revoked.jti).unwrap();
+        let opaque = tokens.mint(TokenSpec {
+            session_id: None,
+            scopes: vec!["acp".into()],
+            ttl_ms: 60_000,
+            one_time: false,
+        });
+        tokens.revoke(&opaque.token);
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        assert!(tokens.validate(&expiring.token).is_none());
+        assert!(tokens.validate(&revoked.token).is_none());
+        assert!(tokens.validate(&opaque.token).is_none());
         let env: BTreeMap<String, String> = [
             ("RIG_RUNTIME_TOKEN", "anything"),
             ("RIG_TOKEN_DEVELOPER", "eyJ.old"),
-            ("KIT_SESSION_CONTROL_TOKEN", "eyJ.live-managing-jwt"),
+            ("KIT_SESSION_CONTROL_TOKEN", live.token.as_str()),
+            ("OLD_CONTROL_TOKEN", expiring.token.as_str()),
+            ("REVOKED_CONTROL_TOKEN", revoked.token.as_str()),
+            ("REVOKED_OPAQUE", opaque.token.as_str()),
+            ("PASTED_ADMIN", " admin-secret "),
             ("GIT_AUTHOR_NAME", "kit"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let credential = |value: &str| value == "eyJ.live-managing-jwt";
+        let credential = |value: &str| tokens.looks_issued_here(value);
         let kept = exported_env("s1", &env, &credential);
         assert_eq!(
             kept.into_iter().collect::<Vec<_>>(),

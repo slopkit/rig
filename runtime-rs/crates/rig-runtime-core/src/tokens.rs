@@ -603,6 +603,17 @@ impl TokenStore {
         !self.global.is_empty() && constant_time::eq(&self.global, value)
     }
 
+    /// Whether `value` has the shape of a token of this runtime, valid or
+    /// not: the administrative token, any runtime JWT (`rigjwt1.`, expired,
+    /// revoked or pruned alike) or an opaque token (64 lowercase hex, which
+    /// a revoked or forgotten one keeps). What leaves the runtime in a file,
+    /// such as an overlay's env, drops these.
+    pub fn looks_issued_here(&self, value: &str) -> bool {
+        self.is_administrative_secret(value)
+            || crate::jwt::looks_like_jwt(value)
+            || looks_like_opaque_token(value)
+    }
+
     pub fn validate(&self, presented: &str) -> Option<Token> {
         if constant_time::eq(&self.global, presented) {
             return Some(Token::administrative());
@@ -945,6 +956,14 @@ fn normalize_user_code(raw: &str) -> Option<String> {
         .map(|c| c.to_ascii_uppercase())
         .collect();
     (chars.len() == 8).then(|| format!("{}-{}", &chars[..4], &chars[4..]))
+}
+
+/// The shape [`random_token`] mints: 64 lowercase hex digits.
+pub fn looks_like_opaque_token(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Opaque bearer token. UUID v4 draws 122 bits from the OS CSPRNG; two of them

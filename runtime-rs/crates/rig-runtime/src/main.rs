@@ -89,6 +89,31 @@ pub(crate) fn use_built_sandbox_helper() -> bool {
     true
 }
 
+/// What the token upkeep keeps: the sessions whose tokens stay (live or
+/// archived, which stay resumable) and the token jtis sessions hold.
+#[derive(Debug, Default, PartialEq)]
+struct TokenUpkeepSets {
+    live: std::collections::HashSet<String>,
+    held: std::collections::BTreeSet<String>,
+}
+
+/// The upkeep sets from the session list, or its error: a failed list must
+/// never read as "no sessions".
+fn token_upkeep_sets(
+    sessions: Result<Vec<rig_runtime_core::session::SessionRecord>, RigError>,
+) -> Result<TokenUpkeepSets, RigError> {
+    let mut sets = TokenUpkeepSets::default();
+    for session in sessions? {
+        if session.status.is_live() || matches!(session.status, SessionStatus::Archived) {
+            sets.live.insert(session.id.clone());
+        }
+        if let Some(jti) = session.token_jti {
+            sets.held.insert(jti);
+        }
+    }
+    Ok(sets)
+}
+
 fn main() {
     // `__rig-sandbox …`: this binary as the session sandbox helper. It must run
     // before any thread exists, so before the tokio runtime.
@@ -227,27 +252,21 @@ async fn serve(config: RuntimeConfig) {
                 Err(err) => tracing::warn!("lifecycle pass failed: {}", err.message),
             }
             // A session that ended (or vanished) must not leave live tokens
-            // behind. Archived sessions stay resumable, so their tokens survive.
-            let live: std::collections::HashSet<String> = reaper
-                .list()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|session| {
-                    session.status.is_live() || matches!(session.status, SessionStatus::Archived)
-                })
-                .map(|session| session.id)
-                .collect();
-            reaper_tokens.retain_sessions(|id| live.contains(id));
-            // Expired token records go too, once no session needs their chain
-            // (the first tick runs at start).
-            let held: std::collections::BTreeSet<String> = reaper
-                .list()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|session| session.token_jti)
-                .collect();
-            if let Err(err) = reaper_tokens.prune_expired(&held) {
-                tracing::warn!("token prune failed: {}", err.message);
+            // behind, and expired token records go once no session needs
+            // their chain (the first tick runs at start). Both need the
+            // session list: when it cannot be read, an empty one would drop
+            // every live session's tokens and chains, so skip this tick.
+            match token_upkeep_sets(reaper.list()) {
+                Ok(sets) => {
+                    reaper_tokens.retain_sessions(|id| sets.live.contains(id));
+                    if let Err(err) = reaper_tokens.prune_expired(&sets.held) {
+                        tracing::warn!("token prune failed: {}", err.message);
+                    }
+                }
+                Err(err) => tracing::warn!(
+                    "token upkeep skipped: the session list failed: {}",
+                    err.message
+                ),
             }
             let permit = permits.clone().acquire_owned().await;
             let registry = reaper.clone();
@@ -524,4 +543,44 @@ fn router(state: AppState) -> Router {
 
 async fn healthz() -> impl IntoResponse {
     Json(json!({ "ok": true, "service": SERVICE, "version": runtime_version() }))
+}
+
+#[cfg(test)]
+mod token_upkeep_tests {
+    use super::*;
+    use rig_runtime_core::session::SessionRecord;
+
+    fn session(id: &str, status: SessionStatus, jti: Option<&str>) -> SessionRecord {
+        SessionRecord {
+            id: id.into(),
+            status,
+            token_jti: jti.map(str::to_string),
+            ..SessionRecord::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_session_list_skips_the_token_upkeep() {
+        // An empty set here would revoke every session's tokens and prune
+        // the chains they need.
+        assert!(token_upkeep_sets(Err(RigError::new("disk gone"))).is_err());
+    }
+
+    #[test]
+    fn the_upkeep_keeps_live_and_archived_sessions_and_every_held_chain() {
+        let sets = token_upkeep_sets(Ok(vec![
+            session("run", SessionStatus::Running, Some("j1")),
+            session("arch", SessionStatus::Archived, Some("j2")),
+            session("done", SessionStatus::Stopped, Some("j3")),
+            session("bare", SessionStatus::Idle, None),
+        ]))
+        .unwrap();
+        let mut live: Vec<_> = sets.live.iter().cloned().collect();
+        live.sort();
+        assert_eq!(live, ["arch", "bare", "run"]);
+        assert_eq!(
+            sets.held.into_iter().collect::<Vec<_>>(),
+            ["j1", "j2", "j3"]
+        );
+    }
 }

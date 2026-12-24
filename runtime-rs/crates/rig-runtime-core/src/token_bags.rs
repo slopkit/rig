@@ -35,11 +35,22 @@ use crate::tokens::{durable_id, scope, write_private, BagKey, Token};
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 /// Longest parent chain validation walks; deeper is refused.
 const MAX_DEPTH: usize = 32;
-/// Most token records a runner keeps: a mint past it is refused until
-/// [`TokenBags::prune_expired`] (each lifecycle tick) or a revocation makes room.
-pub const MAX_TOKEN_RECORDS: usize = 20_000;
+/// Most token records one bucket keeps: a mint into a full bucket is refused
+/// until [`TokenBags::prune_expired`] (each lifecycle tick) or a revocation
+/// makes room there. A bucket is one root's descendants, or the top-level
+/// records (minted by an administrative token) of one label family, so a
+/// burst under one root or one label (an operator's control tokens) never
+/// blocks another root's children (Agency's role tokens) or another
+/// family's top-level mints. Only an administrative token starts a bucket.
+pub const MAX_RECORDS_PER_BUCKET: usize = 5_000;
 /// How long an expired record stays listed before it is pruned.
 pub const EXPIRED_RECORD_GRACE_MS: i64 = 60 * 60 * 1000;
+
+/// A label's family: the label up to its last `/` (`agency/operator-control/x`
+/// → `agency/operator-control`), or the whole label without one.
+fn label_family(label: &str) -> &str {
+    label.rsplit_once('/').map_or(label, |(family, _)| family)
+}
 
 /// A fresh token id: 128 random bits, hex.
 pub fn new_jti() -> String {
@@ -252,6 +263,29 @@ impl State {
             current = self.records.get(parent)?;
         }
         Some(chain)
+    }
+
+    /// The cap bucket a record with this `parent` and `label` counts in: its
+    /// root's descendants, or its label family when it is top-level.
+    fn bucket(&self, parent: Option<&str>, label: &str) -> String {
+        let Some(mut top) = parent.map(str::to_string) else {
+            return format!("family:{}", label_family(label));
+        };
+        for _ in 0..MAX_DEPTH {
+            match self.records.get(&top).and_then(|r| r.parent.clone()) {
+                Some(next) => top = next,
+                None => break,
+            }
+        }
+        format!("root:{top}")
+    }
+
+    /// How many records count in `bucket`.
+    fn bucket_len(&self, bucket: &str) -> usize {
+        self.records
+            .values()
+            .filter(|r| self.bucket(r.parent.as_deref(), &r.label) == bucket)
+            .count()
     }
 
     fn is_revoked(&self, jti: &str) -> bool {
@@ -670,10 +704,17 @@ impl TokenBags {
                     return Err(TokenError::Forbidden("the minting token is revoked".into()));
                 }
             }
-            if state.records.len() >= MAX_TOKEN_RECORDS {
+            let bucket = state.bucket(minter.jti.as_deref(), &record.label);
+            if state.bucket_len(&bucket) >= MAX_RECORDS_PER_BUCKET {
+                let what = match minter.jti {
+                    Some(_) => "this token's root holds".to_string(),
+                    None => format!(
+                        "top-level tokens in label family {:?} hold",
+                        label_family(&record.label)
+                    ),
+                };
                 return Err(TokenError::Forbidden(format!(
-                    "the runner holds {} token records, its limit; revoke unused tokens (expired ones are pruned an hour after they expire)",
-                    state.records.len()
+                    "{what} {MAX_RECORDS_PER_BUCKET} token records, the limit; revoke unused tokens (expired ones are pruned an hour after they expire)"
                 )));
             }
             self.persist_record(&jti, &record)?;
@@ -1084,16 +1125,18 @@ mod tests {
     #[test]
     fn expired_records_are_pruned_unless_a_session_needs_their_chain() {
         let r = runner();
+        // A claim's `exp` is rounded down to the second, so a TTL of a few
+        // seconds still validates right after the mint on a loaded machine.
         let short = |label: &str| MintRequest {
             label: Some(label.into()),
-            ttl_ms: Some(1_000),
+            ttl_ms: Some(5_000),
             ..request(&[scope::SESSION_CREATE])
         };
         let (_, gone) = r.mint(&r.admin(), short("gone"));
         let (_, root) = r.mint(
             &r.admin(),
             MintRequest {
-                ttl_ms: Some(5_000),
+                ttl_ms: Some(10_000),
                 ..request(&[scope::SESSION_CREATE, scope::TOKENS_MINT])
             },
         );
@@ -1106,7 +1149,7 @@ mod tests {
             forever.jti.unwrap(),
         );
         r.bags().revoke(&r.admin(), &gone).unwrap();
-        let later = now_millis() + 5_000 + EXPIRED_RECORD_GRACE_MS + 1;
+        let later = now_millis() + 10_000 + EXPIRED_RECORD_GRACE_MS + 1;
         // Not yet past the grace: nothing goes.
         assert!(r
             .bags()
@@ -1145,35 +1188,60 @@ mod tests {
     }
 
     #[test]
-    fn a_runner_at_its_record_limit_refuses_to_mint() {
+    fn a_full_bucket_refuses_to_mint_without_blocking_other_roots() {
         let r = runner();
+        let labelled = |label: &str, scopes: &[&str]| MintRequest {
+            label: Some(label.into()),
+            ..request(scopes)
+        };
+        let (_, agency) = r.mint(
+            &r.admin(),
+            labelled("agency", &[scope::TOKENS_MINT, scope::ACP]),
+        );
+        let (_, other) = r.mint(
+            &r.admin(),
+            labelled("other", &[scope::TOKENS_MINT, scope::ACP]),
+        );
+        let (_, control) = r.mint(&r.admin(), labelled("agency/operator-control/s1", &[]));
+        // Fill the operator-control family and the other root to the limit.
         {
             let mut state = r.bags().lock();
-            let template = state.records.values().next().cloned();
-            let filler = template.unwrap_or_else(|| TokenRecord {
-                hash: String::new(),
-                parent: None,
-                label: "filler".into(),
-                created_at: 0,
-                expires_at: 0,
-                scopes: Vec::new(),
-                session_id: None,
-                agents: None,
-                bag_recipient: String::new(),
-                secrets: BTreeMap::new(),
-                ssh_keys: Vec::new(),
-                ssh_bag_key: None,
-                manages: Vec::new(),
-            });
-            for i in 0..MAX_TOKEN_RECORDS {
-                state.records.insert(format!("filler-{i}"), filler.clone());
+            let mut filler = state.records[control.jti.as_ref().unwrap()].clone();
+            for i in 1..MAX_RECORDS_PER_BUCKET {
+                filler.label = format!("agency/operator-control/s{i}x");
+                state.records.insert(format!("control-{i}"), filler.clone());
+            }
+            let mut child = state.records[other.jti.as_ref().unwrap()].clone();
+            child.parent = other.jti.clone();
+            for i in 0..MAX_RECORDS_PER_BUCKET {
+                child.label = format!("child-{i}");
+                // Grandchildren count toward the same root.
+                if i % 2 == 1 {
+                    child.parent = Some(format!("other-child-{}", i - 1));
+                } else {
+                    child.parent = other.jti.clone();
+                }
+                state
+                    .records
+                    .insert(format!("other-child-{i}"), child.clone());
             }
         }
-        let err = r
-            .bags()
-            .mint(&r.admin(), request(&[scope::SESSION_CREATE]))
-            .unwrap_err();
-        assert!(err.message().contains("limit"), "{}", err.message());
+        let refused = |result: Result<MintedJwt, TokenError>| {
+            let Err(err) = result else {
+                panic!("the mint is refused")
+            };
+            assert!(err.message().contains("limit"), "{}", err.message());
+        };
+        refused(
+            r.bags()
+                .mint(&r.admin(), labelled("agency/operator-control/s2", &[])),
+        );
+        refused(r.bags().mint(&other, labelled("more", &[scope::ACP])));
+        // Agency's role tokens (children of its root) and the administrator's
+        // other top-level tokens still mint.
+        r.mint(&agency, labelled("agency/reviewer", &[scope::ACP]));
+        r.mint(&r.admin(), labelled("hosted/gh-1", &[scope::ACP]));
+        r.mint(&r.admin(), labelled("agency2", &[scope::TOKENS_MINT]));
     }
 
     #[test]
