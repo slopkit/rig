@@ -27,9 +27,7 @@ use crate::oci::manifest::{
     layer_store_path_info, Descriptor, ImageIndex, ImageManifest, Platform, AGENT_ARTIFACT_TYPE,
     INDEX_MEDIA_TYPE, LAYER_ARTIFACT_TYPE,
 };
-use crate::registry::local_images::{
-    open_rig_db, realized_store_path, record_pulled_image, PulledImage,
-};
+use crate::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
 use crate::registry::pull::{realized_if_present, PullResult, RealizedImage};
 
 /// Index annotation naming the card blob.
@@ -486,7 +484,10 @@ fn pull_into(
         if !seen.insert(info.store_path.clone()) {
             continue;
         }
-        if realized_store_path(dest_store, &info.store_path).exists() {
+        // A present path is reused only with the content this image names.
+        if crate::registry::store_trust::StoreTarget::chroot(dest_store)
+            .reuse(&info.store_path, &info.nar_hash)?
+        {
             skipped += 1;
         } else {
             wanted.push((layer.clone(), info));
@@ -543,8 +544,14 @@ fn pull_into(
     install(
         staging,
         &crate::oci::import::manifest_infos(&manifest),
-        dest_store,
+        &format!("local?root={}", dest_store.display()),
         &copied,
+    )?;
+    // An OCI registry is nobody's to vouch for: its paths never evict.
+    crate::registry::store_trust::StoreTarget::chroot(dest_store).record(
+        copied.iter().map(String::as_str),
+        crate::registry::store_trust::PathSource::Untrusted,
+        "oci",
     )?;
 
     let mut card = card.unwrap_or_else(|| ArtifactCard {

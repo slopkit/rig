@@ -18,7 +18,7 @@ pub fn runtime_version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION
         .get_or_init(|| {
-            std::env::var("RIG_RELEASE_VERSION")
+            rig_core::core::env::var("RIG_RELEASE_VERSION")
                 .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())

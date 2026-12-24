@@ -51,7 +51,15 @@ async fn export_session(
             }
         }
     };
-    let export = match state.registry.export_overlay(&id, body.now).await {
+    // The overlay leaves out any env value shaped like a token of this
+    // runtime, whether it still validates or has expired or been revoked.
+    let tokens = state.tokens.clone();
+    let credential = move |value: &str| tokens.looks_issued_here(value);
+    let export = match state
+        .registry
+        .export_overlay(&id, body.now, credential)
+        .await
+    {
         Ok(export) => export,
         Err(err) => return bad_request_or_not_found(err),
     };

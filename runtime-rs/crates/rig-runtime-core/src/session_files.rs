@@ -6,7 +6,6 @@
 //! at `/` and reads previews from the same roots. Paths outside those roots,
 //! including symlink escapes, are rejected.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use rig_core::core::error::RigError;
@@ -28,9 +27,9 @@ pub struct FilePreview {
 /// merged where bwrap mounts it, which is the session's guest workdir.
 pub fn root_files(home: &Path, workdir: &Path, guest_workdir: &str, limit: usize) -> Vec<String> {
     let mut files = Vec::new();
-    walk(home, home, "home/agent", limit, &mut files);
+    walk(home, "home/agent", limit, &mut files);
     let workdir_prefix = guest_workdir.trim_start_matches('/');
-    walk(workdir, workdir, workdir_prefix, limit, &mut files);
+    walk(workdir, workdir_prefix, limit, &mut files);
     files.sort();
     files.dedup();
     files.truncate(limit);
@@ -59,35 +58,36 @@ pub fn read_file(
     } else {
         return Err(RigError::new("path is outside the agent filesystem"));
     };
-    let root = root
-        .canonicalize()
+    // One descriptor from the root down: a link may point elsewhere inside
+    // it, never out, and swapping a component meanwhile changes nothing.
+    let root = crate::beneath::Root::open(root)
         .map_err(|e| RigError::new(format!("agent root is unavailable: {e}")))?;
-    let target = root
-        .join(rest)
-        .canonicalize()
-        .map_err(|e| RigError::new(format!("cannot read {virtual_path}: {e}")))?;
-    if !target.starts_with(&root) {
-        return Err(RigError::new("path escapes the agent filesystem"));
-    }
-    if target
-        .strip_prefix(&root)
-        .ok()
-        .is_some_and(|rel| is_sensitive(&rel.to_string_lossy()))
+    let fd = root
+        .open_at(
+            Path::new(rest),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+            true,
+        )
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::EXDEV) | Some(libc::ELOOP) => {
+                RigError::new("path escapes the agent filesystem")
+            }
+            _ => RigError::new(format!("cannot read {virtual_path}: {e}")),
+        })?;
+    if root
+        .relative(&fd)
+        .is_none_or(|rel| is_sensitive(&rel.to_string_lossy()))
     {
         return Err(RigError::new("file is not previewable"));
     }
-    let meta =
-        std::fs::metadata(&target).map_err(|e| RigError::new(format!("{virtual_path}: {e}")))?;
-    if !meta.is_file() {
-        return Err(RigError::new("path is not a file"));
-    }
-    let size = meta.len() as usize;
-    let mut bytes = Vec::new();
-    std::fs::File::open(&target)
-        .map_err(|e| RigError::new(format!("{virtual_path}: {e}")))?
-        .take(MAX_PREVIEW_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| RigError::new(format!("{virtual_path}: {e}")))?;
+    let (bytes, size) =
+        crate::beneath::read_regular(fd, MAX_PREVIEW_BYTES as u64 + 1).map_err(|e| {
+            match e.kind() {
+                std::io::ErrorKind::InvalidInput => RigError::new("path is not a file"),
+                _ => RigError::new(format!("{virtual_path}: {e}")),
+            }
+        })?;
+    let size = size as usize;
     let truncated = bytes.len() > MAX_PREVIEW_BYTES;
     let slice = if truncated {
         &bytes[..MAX_PREVIEW_BYTES]
@@ -109,43 +109,15 @@ pub fn read_file(
     })
 }
 
-fn walk(root: &Path, dir: &Path, prefix: &str, limit: usize, out: &mut Vec<String>) {
-    if out.len() >= limit {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// Regular files under `root`, by descriptor (links are not followed), with
+/// VCS metadata and sensitive paths left out.
+fn walk(root: &Path, prefix: &str, limit: usize, out: &mut Vec<String>) {
+    let Ok(dir) = crate::beneath::Root::open(root) else {
         return;
     };
-    for entry in entries.flatten() {
-        if out.len() >= limit {
-            return;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == ".git" {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let relative = match path.strip_prefix(root) {
-            Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
-        if is_sensitive(&relative) {
-            continue;
-        }
-        if meta.is_dir() {
-            walk(root, &path, prefix, limit, out);
-        } else if meta.is_file() {
-            out.push(format!("{prefix}/{relative}"));
-        }
+    let skip = |rel: &str| rel.split('/').any(|part| part == ".git") || is_sensitive(rel);
+    for rel in dir.files(limit.saturating_sub(out.len()), &skip) {
+        out.push(format!("{prefix}/{rel}"));
     }
 }
 
@@ -167,6 +139,21 @@ pub fn is_sensitive(relative: &str) -> bool {
             ".ssh" | ".gnupg" | ".aws" | ".netrc" | ".git-credentials"
         )
     })
+}
+
+/// Write an upload to `$HOME/uploads/<relative>` ([`upload_path`] checks the
+/// name) by descriptor, never through a link the session planted, and answer
+/// the guest path.
+pub fn write_upload(home: &Path, relative: &str, bytes: &[u8]) -> Result<String, RigError> {
+    let (host, guest) = upload_path(home, relative)?;
+    let rel = host
+        .strip_prefix(home)
+        .map_err(|_| RigError::new("invalid upload path"))?;
+    let root = crate::beneath::Root::open(home)
+        .map_err(|e| RigError::new(format!("the session home is unavailable: {e}")))?;
+    root.write_file(rel, bytes, 0o644)
+        .map_err(|e| RigError::new(format!("cannot write upload: {e}")))?;
+    Ok(guest)
 }
 
 /// Where an upload lands: `$HOME/uploads/<relative>`. Returns the host path and
@@ -236,6 +223,56 @@ mod tests {
         std::fs::create_dir_all(home.join(".ssh")).unwrap();
         std::fs::write(home.join(".ssh/id_ed25519"), "secret\n").unwrap();
         (dir, home, workdir)
+    }
+
+    #[test]
+    fn a_link_swapped_in_during_a_read_never_reads_outside() {
+        let (dir, home, workdir) = fixture();
+        let secret = dir.path().join("outside-secret");
+        std::fs::write(&secret, "OUTSIDE-SECRET\n").unwrap();
+        let target = home.join("notes.txt");
+        std::fs::write(&target, "inside\n").unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let swapper = {
+            let (stop, target, secret) = (stop.clone(), target.clone(), secret.clone());
+            let staged = home.join(".swap");
+            let home = home.clone();
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&staged);
+                    let _ = std::os::unix::fs::symlink(&secret, &staged);
+                    let _ = std::fs::rename(&staged, &target);
+                    let _ = std::fs::write(&staged, "inside\n");
+                    let _ = std::fs::rename(&staged, &target);
+                    // A parent directory swapped for a link, too.
+                    let _ = std::fs::remove_dir_all(home.join("d"));
+                    let _ = std::os::unix::fs::symlink(secret.parent().unwrap(), home.join("d"));
+                    let _ = std::fs::remove_file(home.join("d"));
+                }
+            })
+        };
+        for _ in 0..3000 {
+            for path in ["/home/agent/notes.txt", "/home/agent/d/outside-secret"] {
+                if let Ok(preview) = read_file(&home, &workdir, crate::bwrap::GUEST_WORKDIR, path) {
+                    assert!(!preview.content.contains("OUTSIDE-SECRET"), "{path}");
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        swapper.join().unwrap();
+    }
+
+    #[test]
+    fn an_upload_never_writes_through_a_planted_link() {
+        let (dir, home, _workdir) = fixture();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, home.join("uploads-link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("victim"), home.join("file-link")).unwrap();
+        let _ = write_upload(&home, "uploads-link/x.txt", b"pwned");
+        let _ = write_upload(&home, "file-link", b"pwned");
+        assert!(!outside.join("x.txt").exists());
+        assert!(!outside.join("victim").exists());
     }
 
     #[test]

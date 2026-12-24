@@ -515,7 +515,48 @@ pub fn realize_pulled_image(
             .collect()
     };
     if !paths.is_empty() {
+        // `nix copy` reuses every path of the closure the store has; each must
+        // be what this cache names for it, or another party chose its content.
+        // A trusted registry's pull evicts what an untrusted install planted.
+        let target = crate::registry::store_trust::StoreTarget::chroot(dest_store);
+        let trusted = crate::registry::store_trust::is_trusted_pull(&pulled.image);
+        // Any present path of the closure, not only the roots, is reused. An
+        // empty store reuses nothing, so it needs no closure query.
+        let closure = if target.holds_any()? {
+            rig_nix::cache::closure_nar_hashes(&pulled.cache_url, &paths)
+                .map_err(|e| RigError::new(e.message))?
+        } else {
+            Vec::new()
+        };
+        let infos = || {
+            closure
+                .iter()
+                .map(|(path, hash)| (path.as_str(), hash.as_str()))
+        };
+        let evict = target.plan(infos(), trusted)?;
+        if !evict.is_empty() {
+            let deleted = target.evict(dest_store, &evict)?;
+            eprintln!(
+                "rig: {} pulled from a trusted registry: evicted {} store path(s) an untrusted install put there with other content: {}",
+                pulled.image,
+                deleted.len(),
+                deleted.join(" ")
+            );
+            // Nothing else may stand in for the image now.
+            target.plan(infos(), false)?;
+        }
         copy_from_cache(&pulled.cache_url, dest_store, &paths)?;
+        let source = if trusted {
+            crate::registry::store_trust::PathSource::Trusted
+        } else {
+            crate::registry::store_trust::PathSource::Untrusted
+        };
+        let recorded: Vec<&str> = if closure.is_empty() {
+            paths.iter().map(String::as_str).collect()
+        } else {
+            closure.iter().map(|(path, _)| path.as_str()).collect()
+        };
+        target.record(recorded, source, &pulled.image)?;
     }
 
     let Some(root_path) = &pulled.store_path else {

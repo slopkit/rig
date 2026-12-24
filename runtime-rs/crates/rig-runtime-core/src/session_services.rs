@@ -137,8 +137,7 @@ pub async fn write_agent_stdin(session_id: &str, data: &[u8]) -> bool {
 }
 
 pub fn read_services_json(home_dir: &str) -> Result<Option<ServicesFile>, RigError> {
-    let path = Path::new(home_dir).join("services.json");
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::beneath::read_home_text(Path::new(home_dir), "services.json") else {
         return Ok(None);
     };
     let parsed: ServicesFile =
@@ -147,11 +146,9 @@ pub fn read_services_json(home_dir: &str) -> Result<Option<ServicesFile>, RigErr
 }
 
 pub fn write_services_json(home_dir: &str, file: &ServicesFile) -> Result<(), RigError> {
-    let path = Path::new(home_dir).join("services.json");
     let json = serde_json::to_string_pretty(file)
         .map_err(|e| RigError::new(format!("services.json: {e}")))?;
-    rig_core::core::atomic::write(&path, format!("{json}\n"))
-        .map_err(|e| RigError::new(format!("services.json: {e}")))
+    write_home_file(home_dir, "services.json", format!("{json}\n").as_bytes())
 }
 
 /// File the runtime keeps in the session home with the ACP conversation its
@@ -173,16 +170,22 @@ pub struct AcpSessionFile {
 }
 
 pub fn read_acp_session(home_dir: &str) -> Option<AcpSessionFile> {
-    let text = std::fs::read_to_string(Path::new(home_dir).join(ACP_SESSION_FILE)).ok()?;
+    let text = crate::beneath::read_home_text(Path::new(home_dir), ACP_SESSION_FILE).ok()?;
     serde_json::from_str(&text).ok()
 }
 
 pub fn write_acp_session(home_dir: &str, file: &AcpSessionFile) -> Result<(), RigError> {
-    let path = Path::new(home_dir).join(ACP_SESSION_FILE);
     let json = serde_json::to_string_pretty(file)
         .map_err(|e| RigError::new(format!("{ACP_SESSION_FILE}: {e}")))?;
-    rig_core::core::atomic::write(&path, format!("{json}\n"))
-        .map_err(|e| RigError::new(format!("{ACP_SESSION_FILE}: {e}")))
+    write_home_file(home_dir, ACP_SESSION_FILE, format!("{json}\n").as_bytes())
+}
+
+/// Replace `name` in the session home by descriptor: never through a link the
+/// session planted there.
+fn write_home_file(home_dir: &str, name: &str, bytes: &[u8]) -> Result<(), RigError> {
+    crate::beneath::Root::open(Path::new(home_dir))
+        .and_then(|home| home.write_file(Path::new(name), bytes, 0o644))
+        .map_err(|e| RigError::new(format!("{name}: {e}")))
 }
 
 pub fn primary_work_service(services: &ServicesFile) -> Option<&SessionService> {
@@ -360,6 +363,16 @@ fn with_port(raw_url: &str, port: u16) -> String {
 }
 
 pub async fn wait_tcp_ready(host_port: &str, timeout_ms: u64) -> Result<(), RigError> {
+    wait_tcp_ready_in(None, host_port, timeout_ms).await
+}
+
+/// [`wait_tcp_ready`] inside `session_id`'s network, where its services
+/// listen.
+pub async fn wait_tcp_ready_in(
+    session_id: Option<&str>,
+    host_port: &str,
+    timeout_ms: u64,
+) -> Result<(), RigError> {
     let Some((host, port)) = host_port.rsplit_once(':') else {
         return Err(RigError::new(format!("invalid ready.tcp: {host_port}")));
     };
@@ -369,11 +382,24 @@ pub async fn wait_tcp_ready(host_port: &str, timeout_ms: u64) -> Result<(), RigE
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     while std::time::Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if tokio::time::timeout(remaining, tokio::net::TcpStream::connect((host, port)))
-            .await
-            .map(|result| result.is_ok())
-            .unwrap_or(false)
-        {
+        let connected = match crate::session_net::socket_addr(host, port) {
+            Some(addr) => crate::session_net::connect(session_id, addr, remaining)
+                .await
+                .is_ok(),
+            // A name: resolved here, so only outside a session's network.
+            None if session_id.is_none() || !crate::session_net::enabled() => {
+                tokio::time::timeout(remaining, tokio::net::TcpStream::connect((host, port)))
+                    .await
+                    .map(|result| result.is_ok())
+                    .unwrap_or(false)
+            }
+            None => {
+                return Err(RigError::new(format!(
+                    "ready.tcp must name an address or localhost: {host_port}"
+                )))
+            }
+        };
+        if connected {
             return Ok(());
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -514,15 +540,24 @@ async fn start_each(
         let guard = apply_secret_guard(&ApplySecretGuardOpts {
             session_id: session.id.clone(),
             home_dir: fs.home_dir.clone(),
+            layer_root: fs.materialize_path.clone(),
             root_store_path: fs.root_store_path.clone(),
             process_id: format!("service:{name}"),
             env: env.into_iter().collect(),
             raw: false,
         })?;
+        let session_ns = guard.session_ns(&session.id);
+        let net_session = guard.net_session(&session.id);
+        let no_workspace_env = guard.privileged;
         let argv = bwrap_enter_args(&BwrapOpts {
             clear_env: Some(true),
             env: guard.env,
+            session_id: session_ns,
+            no_workspace_env,
+            net_session,
             unshare_pid: true,
+            unshare_ipc: false,
+            new_session: true,
             die_with_parent: true,
             extra_args: guard.extra_args,
             nix_store: fs.nix_store_mount(),
@@ -545,7 +580,11 @@ async fn start_each(
             .category(LogCategory::Service),
         );
 
-        let mut child = Command::new(&argv[0])
+        let mut command = Command::new(&argv[0]);
+        if crate::bwrap::spawn_clears_env() {
+            command.env_clear();
+        }
+        let mut child = command
             .args(&argv[1..])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -601,7 +640,7 @@ async fn start_each(
             let tcp = ready.tcp.clone();
             let outcome = tokio::select! {
                 status = child.wait() => Ok(Some(status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1))),
-                result = wait_tcp_ready(&tcp, timeout_ms) => result.map(|_| None),
+                result = wait_tcp_ready_in(Some(&session.id), &tcp, timeout_ms) => result.map(|_| None),
             };
             match outcome {
                 Err(err) => return Err(err),

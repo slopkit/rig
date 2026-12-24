@@ -27,7 +27,7 @@ use crate::core::output::Output;
 use crate::core::paths::Paths;
 use crate::core::root::workspace_root;
 use crate::registry::local_images::{
-    find_local_pull, open_rig_db, record_pulled_image, PulledImage,
+    find_local_pull, open_rig_db, record_imported_image, PulledImage,
 };
 use crate::registry::pull::{local_pull_result, realize_pulled_image};
 
@@ -627,16 +627,13 @@ pub fn import_file(out: &Output, file: &Path) -> Result<ImportedFile, RigError> 
     let imported = import_archive(BufReader::new(input), system.as_str(), &store, &staging)?;
     let digest = imported.archive.manifest_digest();
     let card = imported.card.clone();
-    let image = if card.image.is_empty() {
-        format!("{}:{}", card.name, card.tag)
-    } else {
-        card.image.clone()
-    };
+    // A file is nobody's registry: it is recorded under its name and tag, not
+    // the ref its card claims (`record_imported_image`).
     let mut db = open_rig_db(paths.data_dir())?;
-    record_pulled_image(
+    record_imported_image(
         &mut db,
         &PulledImage {
-            image,
+            image: String::new(),
             card: card.clone(),
             store_path: imported.config.store_path.clone(),
             materialize_store_path: imported.config.materialize_store_path.clone(),

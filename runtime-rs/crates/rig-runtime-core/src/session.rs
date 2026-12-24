@@ -202,6 +202,14 @@ pub struct SessionRecord {
     /// this session as well as the ones it creates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handed_to: Vec<String>,
+    /// The trigger that created this session with no token (a webhook
+    /// carrying only the provider secret): `<agent>:<provider>:<route>`
+    /// ([`crate::triggers::prompt::trigger_key`]). Only that trigger reaches
+    /// it again ([`crate::triggers::prompt::trigger_may_reuse`]), and the
+    /// session's tenant is `trigger:<key>`, never the operator
+    /// ([`crate::session_origin::session_tenants`]). Not a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workdir: Option<WorkdirSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -286,6 +294,21 @@ impl SessionRecord {
     pub fn own_as(&mut self, spec: &SessionSpec) {
         self.set_bag(spec.bag.as_ref());
         self.creator_token = spec.creator_token.clone();
+        self.trigger_key = spec.trigger_key.clone();
+    }
+
+    /// The record as a caller that only manages the session sees it
+    /// ([`crate::tokens::Token::manages_session`]): what it needs to list,
+    /// stop and delete it, and none of the conversation. A managing token sits
+    /// in a session that reads untrusted text, so another session's prompt,
+    /// context, in-flight turn and progress line never reach it; nor do the
+    /// unknown fields `extra` round-trips, which may carry the same.
+    pub fn redacted_for_manager(mut self) -> Self {
+        self.work = None;
+        self.pending_turn = None;
+        self.progress = None;
+        self.extra = Map::new();
+        self
     }
 
     /// The bag a re-created session (resume, replay) carries.
@@ -364,6 +387,9 @@ pub struct SessionSpec {
     pub bag: Option<SessionBag>,
     /// The creating opaque token's id ([`crate::tokens::Token::creator_token`]).
     pub creator_token: Option<String>,
+    /// Set when a trigger with no token creates the session
+    /// ([`SessionRecord::trigger_key`]).
+    pub trigger_key: Option<String>,
 }
 
 /// A JWT token's secret bag as a session holds it.
@@ -394,6 +420,45 @@ pub struct HomeSeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a backend's create does before the session's first start, whose
+    /// layer secrets resolve for the record's tenants.
+    #[test]
+    fn a_created_record_carries_its_creator_into_the_first_start() {
+        let spec = |creator: Option<&str>, trigger: Option<&str>| SessionSpec {
+            id: "s1".into(),
+            name: None,
+            agent: "repo.slopkit.dev/agency-reviewer".into(),
+            backend: "nix".into(),
+            work: None,
+            workdir: None,
+            guest_workdir: None,
+            env: Default::default(),
+            workspace: None,
+            pull: Default::default(),
+            home_seed: None,
+            bag: None,
+            creator_token: creator.map(str::to_string),
+            trigger_key: trigger.map(str::to_string),
+        };
+        let tenants = |spec: &SessionSpec| {
+            let mut record = SessionRecord::new(
+                spec.id.clone(),
+                None,
+                spec.agent.clone(),
+                "nix".into(),
+                "now".into(),
+            );
+            record.own_as(spec);
+            crate::session_secrets::tenants_of_session(&record)
+        };
+        assert_eq!(
+            tenants(&spec(None, Some("agency-reviewer:gitlab-agency:w"))),
+            ["trigger:agency-reviewer:gitlab-agency:w"]
+        );
+        assert_eq!(tenants(&spec(Some("t1"), None)), ["token:t1"]);
+        assert_eq!(tenants(&spec(None, None)), ["operator"]);
+    }
 
     #[test]
     fn pending_turn_round_trips_camel_case() {

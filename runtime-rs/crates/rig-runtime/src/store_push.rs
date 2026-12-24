@@ -24,8 +24,17 @@ use crate::AppState;
 const MAX_PATHS: usize = 20_000;
 
 fn allowed(state: &AppState, headers: &HeaderMap) -> bool {
+    uploader(state, headers).is_some()
+}
+
+/// Who may push: `Some(tenant)` (`operator` for the administrative token),
+/// the name an upload is recorded under ([`upload_key`]).
+///
+/// [`upload_key`]: rig_core::registry::local_images::upload_key
+fn uploader(state: &AppState, headers: &HeaderMap) -> Option<String> {
     crate::auth::authenticate(state, headers)
-        .is_some_and(|token| crate::auth::allows_unbound_scope(&token, scope::STORE_WRITE))
+        .filter(|token| crate::auth::allows_unbound_scope(token, scope::STORE_WRITE))
+        .map(|token| token.tenant().unwrap_or_else(|| "operator".to_string()))
 }
 
 #[derive(Deserialize)]
@@ -88,9 +97,9 @@ pub(crate) async fn import(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    if !allowed(&state, &headers) {
+    let Some(tenant) = uploader(&state, &headers) else {
         return crate::reject::unauthorized();
-    }
+    };
     let spool = match crate::spool::spool(&state.registry, body).await {
         Ok(path) => path,
         Err(crate::spool::SpoolError::Unavailable(err)) => return crate::reject::internal(err),
@@ -104,7 +113,10 @@ pub(crate) async fn import(
     };
     let data_dir = state.data_dir.clone();
     let from = spool.clone();
-    let imported = tokio::task::spawn_blocking(move || install(&data_dir, &from))
+    // The import installs into the shared store and records the image after:
+    // no GC pass runs in between.
+    let _store = rig_runtime_core::gc::store_lock().read().await;
+    let imported = tokio::task::spawn_blocking(move || install(&data_dir, &from, &tenant))
         .await
         .map_err(|e| rig_core::core::error::RigError::new(format!("the import task failed: {e}")))
         .and_then(|r| r);
@@ -119,12 +131,17 @@ pub(crate) async fn import(
     }
 }
 
+/// Unpack the upload into the shared store (every present path must hold
+/// what the upload names: [`rig_core::registry::store_trust`]) and record it
+/// under `tenant`'s own key, so it never answers a registry ref, and gets no
+/// operator-listed host variables ([`rig_runtime_core::session_secrets`]).
 fn install(
     data_dir: &std::path::Path,
     file: &PathBuf,
+    tenant: &str,
 ) -> Result<serde_json::Value, rig_core::core::error::RigError> {
     use rig_core::core::error::RigError;
-    use rig_core::registry::local_images::{open_rig_db, record_pulled_image, PulledImage};
+    use rig_core::registry::local_images::{open_rig_db, record_uploaded_image, PulledImage};
     let system = rig_nix::system::host_nix_system().map_err(|e| RigError::new(e.message))?;
     let input = std::fs::File::open(file)
         .map_err(|e| RigError::new(format!("cannot read the upload: {e}")))?;
@@ -139,13 +156,9 @@ fn install(
     )?;
     let digest = imported.archive.manifest_digest();
     let card = imported.card.clone();
-    let image = if card.image.is_empty() {
-        format!("{}:{}", card.name, card.tag)
-    } else {
-        card.image.clone()
-    };
+    let image = rig_core::registry::local_images::upload_key(tenant, &card.name, &card.tag);
     let mut db = open_rig_db(data_dir)?;
-    record_pulled_image(
+    record_uploaded_image(
         &mut db,
         &PulledImage {
             image: image.clone(),
@@ -153,6 +166,8 @@ fn install(
             store_path: imported.config.store_path.clone(),
             materialize_store_path: imported.config.materialize_store_path.clone(),
         },
+        tenant,
+        &digest,
     )?;
     Ok(json!({
         "image": image,

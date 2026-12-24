@@ -37,7 +37,7 @@ pub(crate) async fn well_known(State(state): State<AppState>) -> Response {
 }
 
 fn public_url() -> Option<String> {
-    std::env::var("RIG_PUBLIC_URL")
+    rig_core::core::env::var("RIG_PUBLIC_URL")
         .ok()
         .map(|url| url.trim_end_matches('/').to_string())
         .filter(|url| !url.is_empty())

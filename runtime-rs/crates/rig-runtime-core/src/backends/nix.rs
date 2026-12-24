@@ -16,14 +16,15 @@ use rig_core::registry::local_images::{
 };
 use rig_core::registry::pull::{
     load_user_repositories, local_pull_result, pull_image, realize_pulled_image,
-    realized_if_present, verify_pinned_digest, KitConfig, PullPlan, PullPolicy, PullResult,
-    RealizedImage,
+    realized_if_present, resolve_image_name, verify_pinned_digest, KitConfig, PullPlan, PullPolicy,
+    PullResult, RealizedImage,
 };
+use rig_core::registry::store_trust::{is_trusted_pull, TRUSTED_REGISTRIES_ENV};
 use rig_nix::build::build_out_path;
 use rig_nix::eval::eval_catalog;
 use rig_nix::system::host_nix_system;
 
-use crate::backends::{Backend, Capabilities};
+use crate::backends::{Backend, Capabilities, Fetch};
 use crate::harness_runner::{context_env_from_context, session_secrets_for_root};
 use crate::log::runtime_log;
 use crate::sandbox::apply_sandbox_policy;
@@ -58,6 +59,34 @@ enum AgentSource {
     Catalog(String),
 }
 
+use crate::backends::Fetch as Registries;
+
+/// A root runtime fetches an image as itself, on the pod network: a tenant's
+/// ref naming any host would reach LAN, cluster and metadata addresses and
+/// read the answer back in the error. So a tenant names only a registry the
+/// operator trusts ([`TRUSTED_REGISTRIES_ENV`]); every candidate a bare name
+/// expands to must be one, and an OCI ref never is. An image already in the
+/// store still runs (the pull plans fall back to it).
+fn untrusted_pull_refusal(reference: &str) -> Result<(), RigError> {
+    let refused = || {
+        RigError::new(format!(
+            "{reference}: only the administrative token pulls from a registry outside {TRUSTED_REGISTRIES_ENV}"
+        ))
+    };
+    if rig_core::oci::registry::is_oci_ref(reference) {
+        return Err(refused());
+    }
+    let cfg = KitConfig {
+        registries: BTreeMap::new(),
+        repositories: load_user_repositories(),
+    };
+    let candidates = resolve_image_name(reference, &cfg, None)?;
+    if candidates.is_empty() || candidates.iter().any(|c| !is_trusted_pull(&c.repo)) {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 fn session_agent_source(agent: &str, workspace_root: &Path) -> AgentSource {
     let trimmed = agent.trim();
     if is_session_image_ref(trimmed) {
@@ -70,6 +99,32 @@ fn session_agent_source(agent: &str, workspace_root: &Path) -> AgentSource {
     } else {
         AgentSource::Image(format!("{trimmed}:latest"))
     }
+}
+
+/// A root runtime evaluates and builds a catalog as root, with no sandbox and
+/// no daemon: an impure flake reads any file (`path:/…` inputs land in the
+/// store every session reads) and its builders run as root. So it never
+/// builds one from under the data dir, where every tenant's sessions write
+/// (workdirs, homes, overlays), whoever asks. The routes also refuse a
+/// client workspace from any token but the administrative one.
+fn catalog_build_refusal(workspace: &Path, data_dir: &Path) -> Result<(), RigError> {
+    refuse_catalog_under(workspace, data_dir, crate::session_ns::runtime_is_root())
+}
+
+fn refuse_catalog_under(workspace: &Path, data_dir: &Path, root: bool) -> Result<(), RigError> {
+    if !root {
+        return Ok(());
+    }
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (workspace, data_dir) = (canonical(workspace), canonical(data_dir));
+    if workspace.starts_with(&data_dir) {
+        return Err(RigError::new(format!(
+            "a root runtime builds no catalog from {}: sessions write there",
+            workspace.display()
+        )));
+    }
+    Ok(())
 }
 
 /// A client-supplied workspace must be an absolute directory holding a flake;
@@ -99,6 +154,7 @@ impl NixBackend {
         agent: &str,
         workspace: Option<&str>,
         pull: Option<PullPolicy>,
+        registries: Registries,
     ) -> Result<ResolvedOutputs, RigError> {
         let backend = NixBackend {
             workspace_root: match workspace {
@@ -118,8 +174,19 @@ impl NixBackend {
                 session_agent_source(&agent, &backend.workspace_root)
             };
             match source {
-                AgentSource::Image(reference) => backend.resolve_image_outputs(&reference, pull),
-                AgentSource::Catalog(name) => backend.resolve_catalog_outputs(&name),
+                AgentSource::Image(reference) if registries == Registries::StoreOnly => {
+                    backend.resolve_image_outputs(&reference, Some(PullPolicy::Never), registries)
+                }
+                AgentSource::Image(reference) => {
+                    backend.resolve_image_outputs(&reference, pull, registries)
+                }
+                AgentSource::Catalog(_) if registries == Registries::StoreOnly => Err(
+                    RigError::new("an unauthenticated request builds no catalog agent"),
+                ),
+                AgentSource::Catalog(name) => {
+                    catalog_build_refusal(&backend.workspace_root, &backend.data_dir)?;
+                    backend.resolve_catalog_outputs(&name)
+                }
             }
         })
         .await
@@ -130,6 +197,7 @@ impl NixBackend {
         &self,
         reference: &str,
         pull: Option<PullPolicy>,
+        registries: Registries,
     ) -> Result<ResolvedOutputs, RigError> {
         if !is_session_image_ref(reference) {
             return Err(RigError::new(format!("not an image ref: {reference}")));
@@ -156,10 +224,10 @@ impl NixBackend {
             })?,
             PullPlan::LocalFirst => match local()? {
                 Some(hit) => hit,
-                None => self.pull_and_record(reference, system)?,
+                None => self.pull_and_record(reference, system, registries)?,
             },
-            PullPlan::RemoteOnly => self.pull_and_record(reference, system)?,
-            PullPlan::RemoteFirst => match self.pull_and_record(reference, system) {
+            PullPlan::RemoteOnly => self.pull_and_record(reference, system, registries)?,
+            PullPlan::RemoteFirst => match self.pull_and_record(reference, system, registries) {
                 Ok(hit) => hit,
                 Err(err) => match local()? {
                     Some(hit) => {
@@ -186,7 +254,17 @@ impl NixBackend {
         &self,
         reference: &str,
         system: rig_nix::system::NixSystem,
+        registries: Registries,
     ) -> Result<(PullResult, RealizedImage), RigError> {
+        match registries {
+            Registries::Any => {}
+            Registries::Trusted => untrusted_pull_refusal(reference)?,
+            Registries::StoreOnly => {
+                return Err(RigError::new(format!(
+                    "{reference} is not in this runtime's store"
+                )))
+            }
+        }
         let started = std::time::Instant::now();
         if rig_core::oci::registry::is_oci_ref(reference) {
             let (pulled, realized, oci) = rig_core::oci::registry::pull_oci_and_record(
@@ -284,11 +362,38 @@ impl NixBackend {
     }
 
     async fn start_runtime(&self, session: &SessionRecord) -> Result<(), RigError> {
-        if let Some(fs) = session.fs.as_ref() {
-            prepare_dev_env(&self.data_dir, &session.id, fs).await;
+        // Its network before any of its processes: public addresses for the
+        // operator's names, and the rules scoped to its image and tenant.
+        crate::session_net::refresh_public_hosts(false).await;
+        if let Some(root) = session
+            .fs
+            .as_ref()
+            .and_then(|fs| crate::session_secrets::layer_root(session, Path::new(&fs.home_dir)))
+        {
+            let origin = crate::session_origin::LayerOrigin::of_root(
+                &root,
+                &session.agent,
+                crate::session_secrets::tenants_of_session(session),
+            );
+            let id = session.id.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::session_net::grant_session_rules(&id, &origin)
+            })
+            .await
+            .map_err(|e| {
+                RigError::new(format!("cannot open the session's network rules: {e}"))
+            })??;
         }
         let secrets = match session.fs.as_ref() {
-            Some(fs) => session_secrets_for_root(Path::new(&fs.home_dir)),
+            Some(fs) => crate::session_secrets::layer_root(session, Path::new(&fs.home_dir))
+                .map(|root| {
+                    session_secrets_for_root(
+                        &root,
+                        &session.agent,
+                        crate::session_secrets::tenants_of_session(session),
+                    )
+                })
+                .unwrap_or_default(),
             None => Vec::new(),
         };
         // Layer secrets < token bag < create-time env (per-session secrets the
@@ -302,8 +407,24 @@ impl NixBackend {
                     .into_iter()
                     .collect()
             }
-            None => session.secret_env(),
+            None => {
+                crate::harness_runner::withhold_runtime_secrets(&session.id, session.secret_env())
+                    .into_iter()
+                    .collect()
+            }
         };
+        // Hand the session its files (secret files were just written as the
+        // runtime) before any of its processes starts as the session user.
+        if let Some(fs) = session.fs.clone() {
+            tokio::task::spawn_blocking(move || crate::session_ns::own_session_files(&fs))
+                .await
+                .map_err(|e| RigError::new(format!("cannot hand the session its files: {e}")))??;
+        }
+        // The evaluation runs as the session's user on a root runtime, so it
+        // comes after the session holds its files.
+        if let Some(fs) = session.fs.as_ref() {
+            prepare_dev_env(&self.data_dir, &session.id, fs).await;
+        }
         let process_env = layered.clone();
         let mut service_env = layered;
         if let Some(fs) = session.fs.as_ref() {
@@ -352,16 +473,18 @@ impl NixBackend {
 async fn prepare_dev_env(data_dir: &Path, session_id: &str, fs: &crate::session_fs::SessionFs) {
     let data_dir = data_dir.to_path_buf();
     let workdir = PathBuf::from(&fs.workdir_host_path);
-    let home = PathBuf::from(&fs.home_dir);
+    let session_id_owned = session_id.to_string();
+    let fs_owned = fs.clone();
     let Some(kind) = crate::dev_env::detect(&workdir) else {
         // A workdir that dropped its environment drops the old record too.
-        let _ = crate::dev_env::prepare(&data_dir, &workdir, &home);
+        let _ = crate::dev_env::prepare_session(&data_dir, &session_id_owned, &fs_owned);
         return;
     };
     let started = std::time::Instant::now();
-    let result =
-        tokio::task::spawn_blocking(move || crate::dev_env::prepare(&data_dir, &workdir, &home))
-            .await;
+    let result = tokio::task::spawn_blocking(move || {
+        crate::dev_env::prepare_session(&data_dir, &session_id_owned, &fs_owned)
+    })
+    .await;
     match result {
         Ok(Ok(Some(env))) => note_process(
             session_id,
@@ -406,8 +529,15 @@ impl Backend for NixBackend {
         Capabilities::nix()
     }
 
-    async fn resolve_materialize(&self, agent: &str) -> Result<String, RigError> {
-        Ok(self.resolve_outputs(agent, None, None).await?.materialize)
+    async fn resolve_materialize(&self, agent: &str, fetch: Fetch) -> Result<String, RigError> {
+        Ok(self
+            .resolve_outputs(agent, None, None, fetch)
+            .await?
+            .materialize)
+    }
+
+    async fn resolve_root(&self, agent: &str, fetch: Fetch) -> Result<String, RigError> {
+        Ok(self.resolve_outputs(agent, None, None, fetch).await?.root)
     }
 
     async fn create(&self, spec: &SessionSpec) -> Result<SessionRecord, RigError> {
@@ -420,9 +550,31 @@ impl Backend for NixBackend {
             spec.agent,
             workdir_kind(&workdir)
         ));
-        let outputs = self
-            .resolve_outputs(&spec.agent, spec.workspace.as_deref(), spec.pull)
-            .await?;
+        let tenants = crate::session_origin::session_tenants(
+            spec.bag.as_ref().map(|bag| bag.jti.as_str()),
+            spec.creator_token.as_deref(),
+            spec.trigger_key.as_deref(),
+        );
+        // The pull installs into the shared store and records the image: no
+        // GC pass runs in between. The clone and the start that follow take
+        // as long as they take, so the roots are held (`gc::hold_roots`)
+        // until the record names them.
+        let outputs = {
+            let _store = crate::gc::store_lock().read().await;
+            let outputs = self
+                .resolve_outputs(
+                    &spec.agent,
+                    spec.workspace.as_deref(),
+                    spec.pull,
+                    Registries::for_tenants(&tenants),
+                )
+                .await?;
+            // Live until the registry writes the record that names them
+            // (`SessionRegistry::run_create_locked` releases them), however
+            // old they are.
+            crate::gc::hold_roots(&spec.id, &[&outputs.materialize, &outputs.root]);
+            outputs
+        };
         runtime_log(format!(
             "session {label} roots materialize={} root={}",
             outputs.materialize, outputs.root
@@ -437,15 +589,27 @@ impl Backend for NixBackend {
         // The clone credential comes from the layer-declared secrets, resolved
         // from the runtime env via the materialized manifest — the runtime
         // names no agent-specific secret.
-        let secrets = session_secrets_for_root(Path::new(&outputs.materialize));
-        let clone_token = secrets
-            .iter()
-            .find(|(key, _)| key == "GITLAB_TOKEN")
-            .map(|(_, value)| value.clone());
-        let gitlab_host = secrets
-            .iter()
-            .find(|(key, _)| key == "GITLAB_HOST")
-            .map(|(_, value)| value.clone());
+        let secrets =
+            session_secrets_for_root(Path::new(&outputs.materialize), &spec.agent, tenants);
+        // The clone's credential goes only to the clone URL's host
+        // (`clone_credential`): the caller's own token (create or trigger env,
+        // then its bag) to whatever it names, the operator's only to the
+        // operator's GitLab.
+        let (clone_token, gitlab_host) = match &workdir {
+            WorkdirSpec::Clone { url, .. } => {
+                let mut caller = spec
+                    .bag
+                    .as_ref()
+                    .map(|bag| bag.values.clone())
+                    .unwrap_or_default();
+                caller.extend(spec.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+                let caller = crate::harness_runner::withhold_runtime_secrets(&spec.id, caller)
+                    .into_iter()
+                    .collect();
+                crate::session_fs::clone_credential(url, &caller, &secrets)
+            }
+            _ => (None, None),
+        };
 
         // A clone workdir keeps cloning while the home is copied and the agent
         // server boots; it is joined below, before the session is returned.
@@ -464,10 +628,20 @@ impl Backend for NixBackend {
             gitlab_host,
             home_seed: spec.home_seed.clone(),
         };
-        let (fs, clone): (SessionFs, _) =
+        // A root runtime's clone starts the session's holder (its network
+        // namespace) early; a failed setup must not leave it running.
+        let prepared =
             tokio::task::spawn_blocking(move || prepare_session_fs_deferred(&data_dir, &input))
                 .await
-                .map_err(|e| RigError::new(format!("session fs task failed: {e}")))??;
+                .map_err(|e| RigError::new(format!("session fs task failed: {e}")))
+                .and_then(|result| result);
+        let (fs, clone): (SessionFs, _) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                crate::session_ns::stop_session_namespace(&spec.id);
+                return Err(err);
+            }
+        };
         runtime_log(format!(
             "session {label} fs ready home={} workdir={}",
             fs.home_dir, fs.workdir_host_path
@@ -492,7 +666,10 @@ impl Backend for NixBackend {
         record.status = SessionStatus::Idle;
         record.work = spec.work.clone();
         record.env = spec.env.clone();
-        record.set_bag(spec.bag.as_ref());
+        // Who created it, before its first start: `start_runtime` resolves the
+        // layer secrets for the record's tenants, and a record without its
+        // creator reads as the operator's.
+        record.own_as(spec);
         record.workdir = Some(workdir);
         record.fs = Some(fs);
         record.attach_url = Some(record.attach_url());
@@ -506,6 +683,7 @@ impl Backend for NixBackend {
             if let Some(clone) = clone {
                 clone.abort();
             }
+            crate::session_ns::stop_session_namespace(&record.id);
             return Err(err);
         }
         if let Some(clone) = clone {
@@ -518,6 +696,7 @@ impl Backend for NixBackend {
                 stop_session_processes(&record);
                 stop_session_services(&record).await;
                 stop_secret_guard_socket(&record.id);
+                crate::session_ns::stop_session_namespace(&record.id);
                 return Err(err);
             }
         }
@@ -569,6 +748,7 @@ impl Backend for NixBackend {
         stop_session_processes(record);
         stop_session_services(record).await;
         stop_secret_guard_socket(&record.id);
+        crate::session_ns::stop_session_namespace(&record.id);
         record.status = SessionStatus::Stopped;
         Ok(())
     }
@@ -577,6 +757,7 @@ impl Backend for NixBackend {
         stop_session_processes(record);
         stop_session_services(record).await;
         stop_secret_guard_socket(&record.id);
+        crate::session_ns::stop_session_namespace(&record.id);
         Ok(())
     }
 }
@@ -608,9 +789,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_tenant_names_only_a_trusted_registry() {
+        assert!(untrusted_pull_refusal("https://repo.slopkit.dev/agents/echo/tags/latest").is_ok());
+        for bad in [
+            "https://hister.local.wito.dev/agents/x/tags/latest",
+            "http://169.254.169.254/agents/x/tags/latest",
+            "https://kubernetes.default.svc/agents/x/tags/latest",
+            "oci://ghcr.io/acme/agent:1",
+        ] {
+            let err = untrusted_pull_refusal(bad).expect_err(bad);
+            assert!(
+                err.message.contains("administrative token"),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
     fn a_client_workspace_must_be_an_absolute_flake_directory() {
         let dir = tempfile::tempdir().unwrap();
         assert!(workspace_dir("relative/dir").is_err());
+        // A root runtime builds nothing from where sessions write, through a
+        // link either.
+        let data = tempfile::tempdir().unwrap();
+        let tenant = data.path().join("workdirs/mine");
+        std::fs::create_dir_all(&tenant).unwrap();
+        let link = dir.path().join("looks-elsewhere");
+        std::os::unix::fs::symlink(&tenant, &link).unwrap();
+        assert!(refuse_catalog_under(&tenant, data.path(), true).is_err());
+        assert!(refuse_catalog_under(&link, data.path(), true).is_err());
+        assert!(refuse_catalog_under(dir.path(), data.path(), true).is_ok());
+        assert!(refuse_catalog_under(&tenant, data.path(), false).is_ok());
         let err = workspace_dir(&dir.path().to_string_lossy()).unwrap_err();
         assert!(err.message.contains("no flake.nix"), "{}", err.message);
         std::fs::write(dir.path().join("flake.nix"), "{}").unwrap();
@@ -722,20 +932,21 @@ mod tests {
         let _env = EnvVarGuard::set_config(&cfg);
 
         let reference = format!("{repo}/agents/operator/tags/latest");
-        let never = backend.resolve_image_outputs(&reference, Some(PullPolicy::Never));
+        let never =
+            backend.resolve_image_outputs(&reference, Some(PullPolicy::Never), Registries::Any);
         assert!(
             never.is_err_and(|e| e.message.contains("--pull never")),
             "never refuses an image that was never pulled"
         );
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         let outputs = backend
-            .resolve_image_outputs(&reference, None)
+            .resolve_image_outputs(&reference, None, Registries::Any)
             .expect("a reachable repo with a realized store path resolves");
         let fetched = hits.load(std::sync::atomic::Ordering::SeqCst);
         assert!(fetched > 0, "a moving tag asks the registry first");
         for policy in [PullPolicy::Missing, PullPolicy::Never] {
             let again = backend
-                .resolve_image_outputs(&reference, Some(policy))
+                .resolve_image_outputs(&reference, Some(policy), Registries::Any)
                 .expect("a pulled image resolves from the inventory");
             assert_eq!(again.root, outputs.root);
         }
@@ -745,7 +956,7 @@ mod tests {
             "missing and never resolve a pulled image offline"
         );
         backend
-            .resolve_image_outputs(&reference, Some(PullPolicy::Always))
+            .resolve_image_outputs(&reference, Some(PullPolicy::Always), Registries::Any)
             .expect("always pulls again");
         assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > fetched);
         assert_eq!(

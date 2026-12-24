@@ -471,8 +471,12 @@ fn check_scope(
     let Some(allowed) = allowed else {
         return Ok(());
     };
-    let own =
-        resolved.is_some_and(|record| record.id == allowed) || requested.to_string() == allowed;
+    // The record the request resolves to decides: a session named like the
+    // bound id is still another session.
+    let own = match resolved {
+        Some(record) => record.id == allowed,
+        None => requested.to_string() == allowed,
+    };
     if own {
         Ok(())
     } else {
@@ -678,6 +682,14 @@ fn build_agent(
                 let registry = new_registry.clone();
                 let rig = rig_meta(&req.meta)?;
                 let (workdir, cwd) = session_target(&req, &rig)?;
+                if matches!(workdir, Some(WorkdirSpec::Host { .. })) {
+                    let administrative = caller.as_ref().is_none_or(Token::is_administrative);
+                    if let Some(reason) =
+                        rig_runtime_core::session_ns::host_workdir_refusal(administrative)
+                    {
+                        return Err(invalid_params(reason));
+                    }
+                }
                 let backend = rig.backend.clone().unwrap_or_else(|| "nix".to_string());
                 let id = uuid::Uuid::new_v4().to_string();
                 if let (Some(token), Some(agent)) = (caller.as_ref(), rig.agent.as_deref()) {
@@ -687,6 +699,13 @@ fn build_agent(
                         )));
                     }
                 }
+                registry
+                    .claim_workdir(
+                        workdir.as_ref(),
+                        &id,
+                        caller.as_ref().and_then(Token::tenant).as_deref(),
+                    )
+                    .map_err(|err| invalid_params(err.message))?;
                 let bag = caller_bag(&new_tokens, caller.as_ref())?;
                 let Some(agent) = rig.agent.clone() else {
                     // No agent: the client picks one from the `model` option.
@@ -936,11 +955,15 @@ fn build_agent(
                     .cwd
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned());
+                // A session token lists its own session only, and a connection
+                // that has not authorized yet lists nothing.
+                let allowed = allowed_session(&list_scope)?;
                 let caller = caller_of(&list_scope);
                 let sessions: Vec<SessionRecord> = list_registry
                     .list()
                     .map_err(|err| internal_error(err.message))?
                     .into_iter()
+                    .filter(|record| allowed.as_ref().is_none_or(|id| record.id == *id))
                     .filter(|record| caller.as_ref().is_none_or(|token| reaches(token, record)))
                     .collect();
                 responder.respond(ListSessionsResponse::new(list_infos(
@@ -1403,6 +1426,7 @@ fn new_session_spec(
         home_seed: None,
         bag: None,
         creator_token: None,
+        trigger_key: None,
     }
 }
 
@@ -1631,14 +1655,17 @@ fn send_rig_notifications(cx: &ConnectionTo<Client>, session: &SessionRecord) {
         }),
     );
     let workdir = std::path::Path::new(&fs.workdir_host_path);
-    if let Ok(status) = session_git::git_status(workdir) {
+    let user = rig_runtime_core::session_ns::session_identity(fs)
+        .ok()
+        .flatten();
+    if let Ok(status) = session_git::git_status(workdir, user) {
         send_ext(
             cx,
             "_rig/git_status",
             json!({"sessionId": session.id, "status": status}),
         );
     }
-    if let Ok(diff) = session_git::git_diff(workdir, None) {
+    if let Ok(diff) = session_git::git_diff(workdir, user, None) {
         send_ext(
             cx,
             "_rig/file_diff",
@@ -1904,7 +1931,7 @@ mod tests {
     fn session_new_maps_cwd_to_the_guest_workdir() {
         // Not `tempfile`: /tmp is reserved inside the sandbox (it is a tmpfs),
         // so a project there is refused by design.
-        let home = std::env::var("HOME").expect("HOME");
+        let home = rig_core::core::env::var("HOME").expect("HOME");
         let cwd =
             std::path::Path::new(&home).join(format!("rig-acp-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&cwd).expect("project dir");
@@ -2809,7 +2836,7 @@ mod tests {
                     "mcpServers": [],
                     "_meta": {"rig": {
                         "agent": "deepwriter",
-                        "workdir": {"kind": "persistent", "name": "project"},
+                        "workdir": {"kind": "persistent", "name": "jwt-project"},
                     }},
                 }),
             )
@@ -2825,7 +2852,7 @@ mod tests {
                 json!({
                     "cwd": "/home/dev/project",
                     "mcpServers": [],
-                    "_meta": {"rig": {"workdir": {"kind": "persistent", "name": "project"}}},
+                    "_meta": {"rig": {"workdir": {"kind": "persistent", "name": "jwt-project"}}},
                 }),
             )
             .await;
@@ -2904,7 +2931,7 @@ mod tests {
             "_meta": {"rig": {
                 "agent": "echo",
                 "name": "memory-ask-shared",
-                "workdir": {"kind": "persistent", "name": "project"},
+                "workdir": {"kind": "persistent", "name": "jwt-project"},
             }},
         });
         let named = wire.call("session/new", named_new.clone()).await;

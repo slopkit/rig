@@ -114,13 +114,45 @@ pub fn bwrap_keep_host_env() -> bool {
     )
 }
 
-/// Overlay host resolver files onto session-root placeholders.
+/// Whether a sandbox spawn starts from an empty environment: always, unless
+/// `RIG_BWRAP_KEEP_ENV=1` asks for the host's. `--clearenv` only cleans the
+/// command: bwrap itself keeps what it was started with, and with
+/// `--unshare-pid` it stays in the sandbox as PID 1, readable through
+/// `/proc/1/environ` by the session user.
+pub fn spawn_clears_env() -> bool {
+    !bwrap_keep_host_env()
+}
+
+/// `RIG_BWRAP_KEEP_ENV=1` on a root runtime: refused, since it would hand the
+/// runtime's environment to bwrap's PID 1, which the session can read.
+fn refuse_kept_env_as_root() -> Result<(), RigError> {
+    if bwrap_keep_host_env() && crate::session_ns::runtime_is_root() {
+        return Err(RigError::new(
+            "RIG_BWRAP_KEEP_ENV=1 is refused on a root runtime: it would give sessions the runtime's environment",
+        ));
+    }
+    Ok(())
+}
+
+/// Overlay host resolver files onto session-root placeholders. `/etc/hosts`
+/// is the runtime's public-address one when the operator names hosts for it
+/// ([`crate::session_net::public_hosts_file`]); on a root runtime
+/// `/etc/resolv.conf` names the session's own resolver
+/// ([`crate::session_net::session_resolv_file`]).
 pub fn host_resolver_binds() -> Vec<String> {
     let mut out = Vec::new();
+    let hosts = crate::session_net::public_hosts_file();
+    let resolv = crate::session_net::session_resolv_file();
     for path in ["/etc/resolv.conf", "/etc/hosts"] {
-        if Path::new(path).exists() {
+        let source = match (&hosts, &resolv, path) {
+            (Some(file), _, "/etc/hosts") | (_, Some(file), "/etc/resolv.conf") => {
+                file.to_string_lossy().into_owned()
+            }
+            _ => path.to_string(),
+        };
+        if Path::new(&source).exists() {
             out.push("--ro-bind".to_string());
-            out.push(path.to_string());
+            out.push(source);
             out.push(path.to_string());
         }
     }
@@ -203,7 +235,7 @@ pub fn resolve_bwrap() -> Result<String, RigError> {
     if let Some(found) = which_on_path("bwrap") {
         return Ok(found.to_string_lossy().into_owned());
     }
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = rig_core::core::env::var("HOME").unwrap_or_default();
     let np_root = env_first(&["NP_LOCATION"])
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| home.clone());
@@ -265,12 +297,36 @@ pub struct BwrapOpts {
     pub clear_env: Option<bool>,
     /// Extra variables to set inside the sandbox (values are literal), in order.
     pub env: Vec<(String, String)>,
+    /// The session this process belongs to. Set, it joins the session's user
+    /// and PID namespaces ([`crate::session_ns`]), so it sees the session's
+    /// other processes and nothing else.
+    pub session_id: Option<String>,
+    /// A PID namespace of its own: a child of the session's when it joins one
+    /// (services, so stopping one kills its whole tree).
     pub unshare_pid: bool,
+    /// A SysV IPC namespace of its own. Set when the process joins no
+    /// session namespace; a session's entries otherwise share the holder's.
+    pub unshare_ipc: bool,
+    /// `--new-session`: no controlling terminal to inject keystrokes into.
+    /// Every process with pipes; a PTY needs its terminal for job control.
+    pub new_session: bool,
     pub die_with_parent: bool,
     /// Extra bwrap args inserted before the command (secretGuard socket bind).
     pub extra_args: Vec<String>,
     /// When set, `/nix/store` is a writable per-session overlay.
     pub nix_store: Option<NixStoreMount>,
+    /// Leave the workspace's dev environment (variables, `PATH`, shellHook)
+    /// out: secretGuard's privileged processes hold real secrets, and the
+    /// workspace is the agent's to write (`NODE_OPTIONS`, `BASH_ENV`,
+    /// `LD_LIBRARY_PATH`, … would run its code inside them). The dev-env
+    /// evaluation itself takes none either.
+    pub no_workspace_env: bool,
+    /// Join this session's network namespace only (not its users or
+    /// processes): secretGuard's privileged processes, which act for the
+    /// session but must not be visible to it.
+    pub net_session: Option<String>,
+    /// `--unshare-net`: no network at all but its own loopback.
+    pub unshare_net: bool,
 }
 
 impl BwrapOpts {
@@ -305,8 +361,46 @@ pub fn bwrap_enter_args(opts: &BwrapOpts) -> Result<Vec<String>, RigError> {
             ensure_workdir_link(home, guest)?;
         }
     }
+    refuse_kept_env_as_root()?;
     let bwrap = resolve_bwrap()?;
-    Ok(build_argv(&bwrap, bwrap_keep_host_env(), opts))
+    // A root runtime never runs a session process as root: the helper drops
+    // to the session's identity, and bwrap then runs unprivileged.
+    let identity = crate::session_ns::identity_at(&opts.home_dir, &opts.workdir_host_path)?;
+    let ns = match opts.session_id.as_deref() {
+        Some(id) => crate::session_ns::session_namespace(id, &bwrap, identity)?,
+        None => None,
+    };
+    // A process acting for a session outside its namespaces still reaches
+    // only the session's network.
+    let net =
+        match (&ns, opts.net_session.as_deref()) {
+            (None, Some(id)) if crate::session_net::enabled() => {
+                crate::session_ns::session_namespace(id, &bwrap, identity)?;
+                Some(crate::session_ns::session_net(id).ok_or_else(|| {
+                    RigError::new(format!("session {id} has no network of its own"))
+                })?)
+            }
+            _ => None,
+        };
+    let argv = if ns.is_some() {
+        build_argv(&bwrap, bwrap_keep_host_env(), opts)
+    } else {
+        // No session namespace to join: a namespace of its own, so it still
+        // sees neither the runtime nor other sessions. On a root runtime it
+        // gets no network either, unless it joins a session's: the pod's is
+        // the runtime's own.
+        build_argv(
+            &bwrap,
+            bwrap_keep_host_env(),
+            &BwrapOpts {
+                unshare_pid: true,
+                unshare_ipc: true,
+                unshare_net: opts.unshare_net || (crate::session_net::enabled() && net.is_none()),
+                ..opts.clone()
+            },
+        )
+    };
+    crate::session_ns::wrap_net(argv, identity, ns, net)
 }
 
 /// Point `$HOME/workdir` at the guest path for a session whose workdir is bound
@@ -367,7 +461,11 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
         }
     }
     // The workspace's dev environment (`dev_env`), recorded beside the home.
-    let dev_env = crate::dev_env::load(&opts.home_dir);
+    let dev_env = if opts.no_workspace_env {
+        None
+    } else {
+        crate::dev_env::load(&opts.home_dir)
+    };
     // Its `PATH` comes first, so a bare agent command could resolve to a
     // devshell's binary of the same name: name the root's own instead.
     if dev_env.is_some() {
@@ -409,12 +507,24 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
     if clear_env {
         argv.push("--clearenv".to_string());
     }
+    if opts.unshare_ipc {
+        argv.push("--unshare-ipc".to_string());
+    }
     if opts.unshare_pid {
         argv.push("--unshare-pid".to_string());
+    }
+    if opts.unshare_net {
+        argv.push("--unshare-net".to_string());
+    }
+    if opts.new_session {
+        argv.push("--new-session".to_string());
     }
     if opts.die_with_parent {
         argv.push("--die-with-parent".to_string());
     }
+    // No capability, not even in the sandbox's own user namespace.
+    argv.push("--cap-drop".to_string());
+    argv.push("ALL".to_string());
     argv.push("--ro-bind".to_string());
     argv.push(opts.root_store_path.clone());
     argv.push("/".to_string());
@@ -517,7 +627,8 @@ fn build_argv(bwrap: &str, keep_host_env: bool, opts: &BwrapOpts) -> Vec<String>
         setenv(key, value);
     }
     if clear_env {
-        let term = std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
+        let term =
+            rig_core::core::env::var("TERM").unwrap_or_else(|_| "xterm-256color".to_string());
         setenv("TERM", &term);
     }
     for (key, value) in &opts.env {
@@ -631,6 +742,22 @@ mod tests {
         };
         // `build_argv`, not `bwrap_enter_args`: the argv is what matters, and CI
         // has no bwrap on PATH.
+        // A privileged process gets none of it: no variable, no PATH, no hook.
+        let privileged = build_argv(
+            "/bwrap",
+            false,
+            &BwrapOpts {
+                no_workspace_env: true,
+                ..opts.clone()
+            },
+        )
+        .join(" ");
+        assert!(!privileged.contains("x-cargo"), "{privileged}");
+        assert!(
+            !privileged.contains("--setenv RUST_SRC /src"),
+            "{privileged}"
+        );
+        assert!(!privileged.contains("dev-env-hook"), "{privileged}");
         let argv = build_argv("/bwrap", false, &opts);
         let joined = argv.join(" ");
         assert!(
@@ -679,6 +806,8 @@ mod tests {
     /// Mirrors the TS `BINDS` fixture (without the leading binary/clearenv).
     fn binds() -> Vec<String> {
         let mut expected = vec![
+            "--cap-drop".to_string(),
+            "ALL".to_string(),
             "--ro-bind".to_string(),
             "/nix/store/abc-root".to_string(),
             "/".to_string(),
@@ -1025,6 +1154,29 @@ mod tests {
         expected.push(ov[1].clone());
         expected.push("-i".into());
         assert_eq!(build_argv("/custom/bin/bwrap", false, &opts), expected);
+    }
+
+    #[test]
+    fn a_process_without_a_network_gets_its_own() {
+        let argv = build_argv(
+            "/b",
+            false,
+            &BwrapOpts {
+                clear_env: Some(false),
+                unshare_net: true,
+                ..session()
+            },
+        );
+        assert_eq!(argv[..2], ["/b".to_string(), "--unshare-net".to_string()]);
+        let shared = build_argv(
+            "/b",
+            false,
+            &BwrapOpts {
+                clear_env: Some(false),
+                ..session()
+            },
+        );
+        assert!(!shared.iter().any(|a| a == "--unshare-net"));
     }
 
     #[test]

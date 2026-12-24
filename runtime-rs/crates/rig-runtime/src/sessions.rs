@@ -118,6 +118,40 @@ async fn create_session(
         },
         None => None,
     };
+    let workdir = body.workdir.as_ref().and_then(parse_workdir_spec);
+    if matches!(
+        workdir,
+        Some(rig_runtime_core::schemas::WorkdirSpec::Host { .. })
+    ) {
+        let administrative = caller.as_ref().is_none_or(Token::is_administrative);
+        if let Some(reason) = rig_runtime_core::session_ns::host_workdir_refusal(administrative) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response();
+        }
+    }
+    // A workspace is a flake the runtime evaluates and builds itself, as
+    // root on a root runtime: only the operator names one there.
+    if body.workspace.is_some()
+        && rig_runtime_core::session_ns::runtime_is_root()
+        && !caller.as_ref().is_none_or(Token::is_administrative)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "this runtime builds no client workspace for this token: publish the agent and run its image" })),
+        )
+            .into_response();
+    }
+    if let Some(key) = body.env.as_ref().and_then(|env| {
+        rig_runtime_core::harness_runner::refused_session_env(env, |value| {
+            state.tokens.is_administrative_secret(value)
+        })
+    }) {
+        tracing::warn!("session create: env {key} refused (a runtime or provider secret)");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("env {key} is refused: a session never holds a runtime token or a trigger provider secret") })),
+        )
+            .into_response();
+    }
     let backend = body.backend.unwrap_or_else(|| "nix".to_string());
     let mut spec = SessionSpec {
         id: uuid::Uuid::new_v4().to_string(),
@@ -125,7 +159,7 @@ async fn create_session(
         agent: body.agent,
         backend,
         work: body.work,
-        workdir: body.workdir.as_ref().and_then(parse_workdir_spec),
+        workdir,
         guest_workdir: body.guest_workdir,
         env: body.env.unwrap_or_default(),
         workspace: body.workspace,
@@ -133,7 +167,17 @@ async fn create_session(
         home_seed: None,
         bag,
         creator_token: caller.as_ref().and_then(Token::creator_token),
+        trigger_key: None,
     };
+    // A persistent workdir is its first opener's ([`workdir_claims`]).
+    let claimant = caller.as_ref().and_then(Token::tenant);
+    if let Err(err) =
+        state
+            .registry
+            .claim_workdir(spec.workdir.as_ref(), &spec.id, claimant.as_deref())
+    {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": err.message }))).into_response();
+    }
     let record = match state.registry.begin_create(&mut spec) {
         Ok(record) => record,
         Err(err) => return conflict_or_internal(err),
@@ -158,10 +202,11 @@ async fn list_sessions(
             let sessions: Vec<SessionRecord> = sessions
                 .into_iter()
                 .filter(|session| {
-                    caller
-                        .as_ref()
-                        .is_none_or(|token| ws::may_enter(token, session))
+                    caller.as_ref().is_none_or(|token| {
+                        ws::may_enter(token, session) || token.manages_session(session)
+                    })
                 })
+                .map(|session| view_for(caller.as_ref(), session))
                 .collect();
             let sessions =
                 rig_runtime_core::session::filter_sessions_for_include(sessions, include);
@@ -171,17 +216,39 @@ async fn list_sessions(
     }
 }
 
-async fn get_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+/// A session as `caller` reads it: whole for the administrative token and a
+/// token that may enter it, without the conversation for one that only
+/// manages it ([`SessionRecord::redacted_for_manager`]).
+fn view_for(caller: Option<&Token>, session: SessionRecord) -> SessionRecord {
+    match caller {
+        Some(token) if !token.is_administrative() && !ws::may_enter(token, &session) => {
+            session.redacted_for_manager()
+        }
+        _ => session,
+    }
+}
+
+async fn get_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let caller = authenticate(&state, &headers);
     match state.registry.get(&id) {
-        Ok(Some(record)) => Json(record).into_response(),
+        Ok(Some(record)) => Json(view_for(caller.as_ref(), record)).into_response(),
         Ok(None) => not_found("session", &id),
         Err(err) => internal(err),
     }
 }
 
-async fn get_by_name(State(state): State<AppState>, Path(name): Path<String>) -> Response {
+async fn get_by_name(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let caller = authenticate(&state, &headers);
     match state.registry.get_by_name(&name) {
-        Ok(Some(record)) => Json(record).into_response(),
+        Ok(Some(record)) => Json(view_for(caller.as_ref(), record)).into_response(),
         Ok(None) => not_found("session", &name),
         Err(err) => internal(err),
     }
@@ -215,26 +282,48 @@ async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -
     }
 }
 
-async fn suspend_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+// Every route a non-administrative token reaches answers with [`view_for`]:
+// a managing token gets `GET`/`DELETE /sessions/{id}`, `/stop`, by-name and
+// the list (`auth::manage_route`), a token that may enter gets the reads and
+// resume (`auth::enter_route`). `DELETE` answers no body, and a refusal names
+// the session's id or name only.
+
+async fn suspend_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let caller = authenticate(&state, &headers);
     match state.registry.suspend(&id).await {
-        Ok(record) => Json(record).into_response(),
+        Ok(record) => Json(view_for(caller.as_ref(), record)).into_response(),
         Err(err) => bad_request_or_not_found(err),
     }
 }
 
-async fn resume_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn resume_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let caller = authenticate(&state, &headers);
     match state.registry.resume(&id).await {
-        Ok(record) => Json(record).into_response(),
+        Ok(record) => Json(view_for(caller.as_ref(), record)).into_response(),
         Err(err) => bad_request_or_not_found(err),
     }
 }
 
-async fn stop_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn stop_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let caller = authenticate(&state, &headers);
     match state.registry.stop(&id).await {
         Ok(record) => {
             // A stopped session is over: its tokens must not outlive it.
             state.tokens.revoke_session(&record.id);
-            Json(record).into_response()
+            // A managing token stops it without reading its conversation.
+            Json(view_for(caller.as_ref(), record)).into_response()
         }
         Err(err) => bad_request_or_not_found(err),
     }
@@ -438,6 +527,59 @@ pub(crate) fn routes(state: AppState) -> Router<AppState> {
             require_transcript_read,
         ));
     admin.merge(scoped).merge(transcripts)
+}
+
+#[cfg(test)]
+mod manager_view_tests {
+    use super::view_for;
+    use rig_runtime_core::session::{SessionRecord, SessionWork};
+    use rig_runtime_core::tokens::Token;
+    use serde_json::json;
+
+    /// A token that only manages a tenant's sessions lists, reads and stops
+    /// them without their conversation: it sits in a session that reads
+    /// untrusted text. (Through the routes: the live probe. A route test
+    /// here would depend on the process-wide token tree another test may
+    /// have installed first.)
+    #[test]
+    fn a_managing_caller_sees_no_prompt_context_or_turn() {
+        let mut record = SessionRecord::new(
+            "s1".into(),
+            Some("acme".into()),
+            "a".into(),
+            "nix".into(),
+            "t".into(),
+        );
+        record.creator_token = Some("abc".into());
+        record.work = Some(SessionWork {
+            prompt: Some("the private prompt".into()),
+            context: Some(json!({ "mr": "secret context" })),
+        });
+        record.progress = Some("reading the private diff".into());
+        record.extra.insert("title".into(), json!("private title"));
+        let manager = Token {
+            manages: vec!["token:abc".into()],
+            ..Token::default()
+        };
+        assert!(manager.manages_session(&record));
+        let seen = serde_json::to_string(&view_for(Some(&manager), record.clone())).unwrap();
+        assert!(seen.contains("\"s1\""), "{seen}");
+        for private in [
+            "the private prompt",
+            "secret context",
+            "private diff",
+            "private title",
+        ] {
+            assert!(!seen.contains(private), "leaks {private}: {seen}");
+        }
+        let admin =
+            serde_json::to_string(&view_for(Some(&Token::administrative()), record.clone()))
+                .unwrap();
+        assert!(admin.contains("the private prompt"));
+        assert!(serde_json::to_string(&view_for(None, record))
+            .unwrap()
+            .contains("the private prompt"));
+    }
 }
 
 #[cfg(test)]
@@ -860,6 +1002,7 @@ mod tests {
             home_seed: None,
             bag: None,
             creator_token: None,
+            trigger_key: None,
         };
         let record = state.registry.begin_create(&mut spec).expect("create");
         let stored = state.registry.get(&record.id).unwrap().unwrap();

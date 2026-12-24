@@ -324,17 +324,22 @@ fn spawn_exec(
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
+        false,
     )?;
     spawn_piped(&argv)
 }
 
 /// The bwrap argv that runs `command` inside the session root with a cleared
 /// environment plus `env`, and the guest workdir it starts in. Every way into
-/// a session (the shell and exec WebSockets, the SSH server) enters here.
+/// a session (the shell and exec WebSockets, the SSH server) enters here, as
+/// the session's user and in the session's PID namespace, so a process one
+/// entry leaves running is there for the next. `tty` keeps the PTY as the
+/// controlling terminal; without one the command gets a session of its own.
 pub(crate) fn enter_session(
     session: &SessionRecord,
     command: Vec<String>,
     env: Vec<(String, String)>,
+    tty: bool,
 ) -> Result<(Vec<String>, String), rig_core::core::error::RigError> {
     let fs = session
         .fs
@@ -344,6 +349,11 @@ pub(crate) fn enter_session(
     let argv = bwrap_enter_args(&BwrapOpts {
         clear_env: Some(true),
         env,
+        session_id: Some(session.id.clone()),
+        new_session: !tty,
+        // The session's own store, as its services see it: what it (or the
+        // fork it came from) installed lives in its overlay only.
+        nix_store: fs.nix_store_mount(),
         ..BwrapOpts::for_session(fs, command)
     })?;
     Ok((argv, guest_workdir))
@@ -353,7 +363,11 @@ pub(crate) fn enter_session(
 pub(crate) fn spawn_piped(
     argv: &[String],
 ) -> Result<tokio::process::Child, rig_core::core::error::RigError> {
-    tokio::process::Command::new(&argv[0])
+    let mut command = tokio::process::Command::new(&argv[0]);
+    if rig_runtime_core::bwrap::spawn_clears_env() {
+        command.env_clear();
+    }
+    command
         .args(&argv[1..])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -365,7 +379,7 @@ pub(crate) fn spawn_piped(
 /// The shell `rig shell` runs in a session: `RIG_ATTACH_SHELL`, else
 /// `/bin/bash` inside the session root.
 pub(crate) fn session_shell() -> String {
-    std::env::var("RIG_ATTACH_SHELL")
+    rig_core::core::env::var("RIG_ATTACH_SHELL")
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "/bin/bash".to_string())
@@ -544,7 +558,7 @@ async fn shell_loop(socket: WebSocket, session: SessionRecord, _raw_secrets: boo
     let shell = session_shell();
     let env = shell_env(&session, &shell);
     let command = vec![shell, "--noprofile".into(), "--norc".into(), "-i".into()];
-    let Ok((argv, guest_workdir)) = enter_session(&session, command, env) else {
+    let Ok((argv, guest_workdir)) = enter_session(&session, command, env, true) else {
         return;
     };
     pty_loop(socket, argv, guest_workdir).await;
@@ -618,6 +632,9 @@ impl PtyProcess {
             })
             .map_err(|e| e.to_string())?;
         let mut command = portable_pty::CommandBuilder::new(&argv[0]);
+        if rig_runtime_core::bwrap::spawn_clears_env() {
+            command.env_clear();
+        }
         command.args(&argv[1..]);
         command.cwd(cwd);
         let child = pty

@@ -27,8 +27,7 @@ fn lock_for(home: &Path) -> Arc<std::sync::Mutex<()>> {
 
 /// Read the persisted context, defaulting to `{}` when absent or malformed.
 pub fn read_session_context(home: &Path) -> Value {
-    let path = home.join(CONTEXT_FILE);
-    match std::fs::read_to_string(&path) {
+    match crate::beneath::read_home_text(home, CONTEXT_FILE) {
         Ok(text) => serde_json::from_str(&text).unwrap_or(Value::Object(serde_json::Map::new())),
         Err(_) => Value::Object(serde_json::Map::new()),
     }
@@ -56,13 +55,12 @@ pub fn merge_session_context(home: &Path, overrides: Option<&Value>) -> Value {
 }
 
 fn write_session_context(home: &Path, context: &Value) {
-    let path = home.join(CONTEXT_FILE);
-    let tmp = home.join(format!("{CONTEXT_FILE}.tmp"));
     let text = serde_json::to_string(context).unwrap_or_else(|_| "{}".to_string());
-    // Write to a temp file then rename so a concurrent reader never observes
-    // a partial write.
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    // A new file renamed over the old one, by descriptor: a concurrent reader
+    // never sees half, and a link the session put there is replaced, never
+    // written through.
+    if let Ok(root) = crate::beneath::Root::open(home) {
+        let _ = root.write_file(std::path::Path::new(CONTEXT_FILE), text.as_bytes(), 0o644);
     }
 }
 

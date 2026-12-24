@@ -34,7 +34,7 @@ const MISSING_MESSAGE: &str =
 /// secret (`AWS_SESSION_TOKEN`) would fall through to a keyring with no store,
 /// and that keyring error would fail the whole resolution.
 fn provider_for() -> &'static str {
-    let present = |name: &str| std::env::var(name).is_ok_and(|value| !value.is_empty());
+    let present = |name: &str| crate::core::env::var(name).is_ok_and(|value| !value.is_empty());
     if present("AWS_ACCESS_KEY_ID") || present("AWS_SECRET_ACCESS_KEY") {
         "env"
     } else {
@@ -50,26 +50,31 @@ pub fn load_s3_credentials(root: &Path) -> Result<S3Credentials, RigError> {
     spec.set_profile("default");
     spec.set_scope("s3");
     let spec = spec.with_reason("rig publish NAR to S3");
+    let from_env = provider_for() == "env";
+    // A process that cleared its environment at startup keeps the copy.
+    let resolve = |name: &str| -> Result<Option<String>, RigError> {
+        Ok(secretspec_util::resolve_named_text(&spec, name)?
+            .or_else(|| from_env.then(|| crate::core::env::var(name).ok()).flatten()))
+    };
 
     let (Some(access_key_id), Some(secret_access_key)) = (
-        secretspec_util::resolve_named_text(&spec, "AWS_ACCESS_KEY_ID")?,
-        secretspec_util::resolve_named_text(&spec, "AWS_SECRET_ACCESS_KEY")?,
+        resolve("AWS_ACCESS_KEY_ID")?,
+        resolve("AWS_SECRET_ACCESS_KEY")?,
     ) else {
         return Err(RigError::new(MISSING_MESSAGE));
     };
 
-    let region = match secretspec_util::resolve_named_text(&spec, "AWS_REGION")? {
+    let region = match resolve("AWS_REGION")? {
         Some(region) => region,
-        None => secretspec_util::resolve_named_text(&spec, "AWS_DEFAULT_REGION")?
-            .unwrap_or_else(|| DEFAULT_REGION.to_string()),
+        None => resolve("AWS_DEFAULT_REGION")?.unwrap_or_else(|| DEFAULT_REGION.to_string()),
     };
 
     Ok(S3Credentials {
         access_key_id,
         secret_access_key,
-        session_token: secretspec_util::resolve_named_text(&spec, "AWS_SESSION_TOKEN")?,
+        session_token: resolve("AWS_SESSION_TOKEN")?,
         region: Some(region),
-        endpoint: secretspec_util::resolve_named_text(&spec, "AWS_ENDPOINT_URL")?,
+        endpoint: resolve("AWS_ENDPOINT_URL")?,
     })
 }
 

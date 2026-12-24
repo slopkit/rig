@@ -12,6 +12,18 @@
 //! paths the variables name are then copied into `$RIG_DATA_DIR/store`, which
 //! every session root mounts as `/nix/store`.
 //!
+//! A root runtime evaluates differently ([`prepare_session`]): the
+//! evaluation is one more process of the session. It runs in the session's
+//! sandbox, as its user, with no capability, in its PID namespace and network,
+//! and writes the session's own store overlay (`/nix/store` over the shared
+//! store, its own database) with the session's own `nix`. It reads nothing the
+//! agent could not read itself, and what it fetches or builds (a flake's
+//! source tree included) lands in that session's overlay, never in a store
+//! another session sees. The record is reused while the fingerprint holds; no
+//! evaluation is shared between sessions. A session without a store overlay
+//! of its own, or a `devenv` workspace (no `devenv` in the session's store),
+//! gets no workspace environment on a root runtime, and its log says why.
+//!
 //! The result lives beside the session, never in its home (the agent can write
 //! there): `sessions/<id>/dev-env.json` and `sessions/<id>/dev-env-hook.sh`.
 //! [`crate::bwrap::bwrap_enter_args`] reads them for every process, so the
@@ -123,8 +135,14 @@ pub fn detect(workdir: &Path) -> Option<Kind> {
 pub fn fingerprint(workdir: &Path, kind: Kind) -> String {
     let mut hasher = Sha256::new();
     hasher.update(format!("{kind:?}\0"));
+    // The workdir is the session's: read beneath it, regular files only, so
+    // a link or a FIFO it plants neither leads out nor blocks the runtime.
+    let root = crate::beneath::Root::open(workdir).ok();
     for name in INPUTS {
-        if let Ok(bytes) = std::fs::read(workdir.join(name)) {
+        let read = root
+            .as_ref()
+            .and_then(|root| root.read_file(Path::new(name), 16 << 20, true).ok());
+        if let Some((bytes, _)) = read {
             hasher.update(name.as_bytes());
             hasher.update([0]);
             hasher.update((bytes.len() as u64).to_le_bytes());
@@ -262,6 +280,90 @@ pub fn prepare(
     Ok(Some(env))
 }
 
+/// Evaluate (or reuse) the session's workspace environment and record it. A
+/// root runtime evaluates inside the session ([`evaluate_in_session`]); a
+/// runtime that is not root keeps [`prepare`].
+pub fn prepare_session(
+    data_dir: &Path,
+    session_id: &str,
+    fs: &crate::session_fs::SessionFs,
+) -> Result<Option<DevEnv>, RigError> {
+    let workdir = Path::new(&fs.workdir_host_path);
+    let home_dir = Path::new(&fs.home_dir);
+    if !crate::session_ns::runtime_is_root() {
+        return prepare(data_dir, workdir, home_dir);
+    }
+    let (Some(env_path), Some(hook_path)) = (env_file(home_dir), hook_file(home_dir)) else {
+        return Ok(None);
+    };
+    let Some(kind) = detect(workdir) else {
+        let _ = std::fs::remove_file(&env_path);
+        let _ = std::fs::remove_file(&hook_path);
+        return Ok(None);
+    };
+    let fingerprint = fingerprint(workdir, kind);
+    // The record beside the home is the runtime's, and only this session's.
+    let recorded = std::fs::read(&env_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<DevEnv>(&bytes).ok())
+        .filter(|env| env.fingerprint == fingerprint && env.kind == Some(kind));
+    let env = match recorded {
+        Some(env) => env,
+        None => {
+            let json = evaluate_in_session(session_id, fs, kind)?;
+            from_print_dev_env(&json, kind, &fingerprint)?
+        }
+    };
+    write(&env_path, &serde_json::to_vec_pretty(&env).expect("json"))?;
+    match &env.shell_hook {
+        Some(hook) => write(&hook_path, hook.as_bytes())?,
+        None => {
+            let _ = std::fs::remove_file(&hook_path);
+        }
+    }
+    Ok(Some(env))
+}
+
+/// The argv of an evaluation run as a process of the session: its sandbox,
+/// its store overlay and its `nix`, and none of its workspace environment.
+pub fn session_eval_argv(
+    session_id: &str,
+    fs: &crate::session_fs::SessionFs,
+    kind: Kind,
+) -> Result<Vec<String>, RigError> {
+    let mount = fs.nix_store_mount().ok_or_else(|| {
+        RigError::new("the session has no store of its own to evaluate its workspace in")
+    })?;
+    let nix_bin = mount
+        .nix_bin
+        .clone()
+        .ok_or_else(|| RigError::new("the session's store has no nix to evaluate with"))?;
+    if kind == Kind::Devenv {
+        return Err(RigError::new(
+            "a devenv workspace needs devenv in the session's store; a root runtime evaluates flake.nix, shell.nix and default.nix workspaces",
+        ));
+    }
+    let nix = Path::new(&nix_bin).join("nix");
+    let inner = eval_argv(&nix, None, Path::new(fs.guest_workdir()), kind)?;
+    crate::bwrap::bwrap_enter_args(&crate::bwrap::BwrapOpts {
+        clear_env: Some(true),
+        nix_store: Some(mount),
+        session_id: Some(session_id.to_string()),
+        new_session: true,
+        no_workspace_env: true,
+        ..crate::bwrap::BwrapOpts::for_session(fs, inner)
+    })
+}
+
+fn evaluate_in_session(
+    session_id: &str,
+    fs: &crate::session_fs::SessionFs,
+    kind: Kind,
+) -> Result<Vec<u8>, RigError> {
+    let argv = session_eval_argv(session_id, fs, kind)?;
+    run_eval(&argv)
+}
+
 fn write(path: &Path, bytes: &[u8]) -> Result<(), RigError> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)
@@ -341,7 +443,7 @@ pub fn sandbox_argv(bwrap: &str, data_dir: &Path, workdir: &Path, inner: &[Strin
         "--tmpfs".into(),
         "/root".into(),
     ];
-    if let Ok(home) = std::env::var("HOME") {
+    if let Ok(home) = rig_core::core::env::var("HOME") {
         if !home.is_empty() && home != "/" {
             argv.extend(["--tmpfs".into(), home]);
         }
@@ -359,7 +461,7 @@ pub fn sandbox_argv(bwrap: &str, data_dir: &Path, workdir: &Path, inner: &[Strin
         "--chdir".into(),
         work,
     ]);
-    let path = std::env::var("PATH").unwrap_or_default();
+    let path = rig_core::core::env::var("PATH").unwrap_or_default();
     for (key, value) in [
         ("HOME", "/tmp"),
         ("PATH", path.as_str()),
@@ -374,7 +476,7 @@ pub fn sandbox_argv(bwrap: &str, data_dir: &Path, workdir: &Path, inner: &[Strin
         "NIX_SSL_CERT_FILE",
         "SSL_CERT_FILE",
     ] {
-        if let Ok(value) = std::env::var(key) {
+        if let Ok(value) = rig_core::core::env::var(key) {
             argv.extend(["--setenv".into(), key.into(), value]);
         }
     }
@@ -385,14 +487,21 @@ pub fn sandbox_argv(bwrap: &str, data_dir: &Path, workdir: &Path, inner: &[Strin
 fn evaluate(data_dir: &Path, workdir: &Path, kind: Kind) -> Result<Vec<u8>, RigError> {
     let nix = rig_nix::bin::resolve_nix().map_err(|e| RigError::new(e.message))?;
     let devenv = rig_nix::bin::which_on_path("devenv");
+    let bwrap = crate::bwrap::resolve_bwrap()?;
     let inner = eval_argv(&nix, devenv.as_deref(), workdir, kind)?;
-    let bwrap = std::env::var("RIG_BWRAP").unwrap_or_else(|_| "bwrap".into());
     let argv = sandbox_argv(&bwrap, data_dir, workdir, &inner);
+    run_eval(&argv)
+}
+
+fn run_eval(argv: &[String]) -> Result<Vec<u8>, RigError> {
+    // `--clearenv` cleans only the evaluation; bwrap, PID 1 of its namespace,
+    // would still hold the runtime's environment.
     let output = std::process::Command::new(&argv[0])
+        .env_clear()
         .args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|e| RigError::new(format!("cannot start the eval sandbox ({bwrap}): {e}")))?;
+        .map_err(|e| RigError::new(format!("cannot start the eval sandbox ({}): {e}", argv[0])))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
@@ -514,6 +623,49 @@ mod tests {
         let shown = joined.find("--ro-bind /data/workdirs/w1").unwrap();
         assert!(hidden < shown);
         assert!(joined.ends_with("nix print-dev-env"));
+    }
+
+    #[test]
+    fn a_session_evaluation_runs_in_the_session_store_without_its_workspace_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let fs = crate::session_fs::SessionFs {
+            home_dir: dir.path().join("home").to_string_lossy().into_owned(),
+            workdir_host_path: dir.path().join("work").to_string_lossy().into_owned(),
+            guest_workdir: crate::bwrap::GUEST_WORKDIR.into(),
+            root_store_path: dir.path().join("root").to_string_lossy().into_owned(),
+            nix_upper: None,
+            nix_work: None,
+            nix_state: None,
+            nix_bin: None,
+            materialize_path: None,
+        };
+        // No store of its own: nothing is evaluated.
+        let err = session_eval_argv("s1", &fs, Kind::Flake).unwrap_err();
+        assert!(
+            err.message.contains("no store of its own"),
+            "{}",
+            err.message
+        );
+        let with_store = crate::session_fs::SessionFs {
+            nix_upper: Some("/u".into()),
+            nix_work: Some("/w".into()),
+            nix_state: Some("/s".into()),
+            nix_bin: Some("/nix/store/abc-nix/bin".into()),
+            ..fs
+        };
+        let err = session_eval_argv("s1", &with_store, Kind::Devenv).unwrap_err();
+        assert!(err.message.contains("devenv"), "{}", err.message);
+        let inner = eval_argv(
+            &Path::new("/nix/store/abc-nix/bin").join("nix"),
+            None,
+            Path::new(with_store.guest_workdir()),
+            Kind::ShellNix,
+        )
+        .unwrap();
+        assert_eq!(inner[0], "/nix/store/abc-nix/bin/nix");
+        assert!(inner
+            .join(" ")
+            .contains("--file /home/agent/workdir/shell.nix"));
     }
 
     #[test]

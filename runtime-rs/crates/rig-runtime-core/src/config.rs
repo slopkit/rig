@@ -177,10 +177,10 @@ pub fn data_dir() -> PathBuf {
     if let Some(dir) = env_first(&["RIG_DATA_DIR", "KIT_DATA_DIR"]) {
         return PathBuf::from(dir);
     }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+    if let Some(xdg) = rig_core::core::env::var_os("XDG_DATA_HOME") {
         return PathBuf::from(xdg).join("rig");
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = rig_core::core::env::var_os("HOME") {
         return PathBuf::from(home).join(".local/share/rig");
     }
     PathBuf::from(".local/share/rig")

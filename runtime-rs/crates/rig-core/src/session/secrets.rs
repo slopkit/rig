@@ -114,6 +114,19 @@ fn resolve_manifest(
     names: &[String],
     reason: &str,
 ) -> Result<BTreeMap<String, String>, RigError> {
+    resolve_manifest_with(root, manifest, names, reason, &|_| true)
+}
+
+/// [`resolve_manifest`], reading the process environment (and the runtime's
+/// startup copy of it) only for the names `from_env` admits. The `.env` next
+/// to `root` is read for every name.
+fn resolve_manifest_with(
+    root: &Path,
+    manifest: &Path,
+    names: &[String],
+    reason: &str,
+    from_env: &dyn Fn(&str) -> bool,
+) -> Result<BTreeMap<String, String>, RigError> {
     let mut values = BTreeMap::new();
     if !manifest.exists() {
         return Ok(values);
@@ -124,7 +137,11 @@ fn resolve_manifest(
     for name in names {
         let value = match secretspec_util::resolve_named_text(&dotenv_spec, name)? {
             Some(value) => Some(value),
-            None => secretspec_util::resolve_named_text(&env_spec, name)?,
+            None if from_env(name) => secretspec_util::resolve_named_text(&env_spec, name)?
+                // The runtime clears secrets from its process environment at
+                // startup and keeps the startup copy: read it there.
+                .or_else(|| crate::core::env::var(name).ok()),
+            None => None,
         };
         if let Some(value) = value.filter(|value| !value.is_empty()) {
             values.insert(name.clone(), value);
@@ -141,17 +158,15 @@ fn load_spec(manifest: &Path, provider: &str, reason: &str) -> Result<Secrets, R
     Ok(spec.with_reason(reason))
 }
 
-/// The dotenv provider URI: `<root>/.env` then the process cwd's `.env`, else a
-/// bare `dotenv` (mirrors `dotenvProvider` in the TypeScript).
+/// The dotenv provider URI: `<root>/.env`, never one found elsewhere (the
+/// process's working directory is not the agent's). Without one, a path that
+/// does not exist, so the provider reads nothing.
 fn dotenv_provider(root: &Path) -> String {
-    let cwd = std::env::current_dir().ok().map(|dir| dir.join(".env"));
-    let found = [Some(root.join(".env")), cwd]
-        .into_iter()
-        .flatten()
-        .find(|path| path.exists());
-    match found {
-        Some(path) => format!("dotenv://{}", path.display()),
-        None => "dotenv".to_string(),
+    let path = root.join(".env");
+    if path.is_file() {
+        format!("dotenv://{}", path.display())
+    } else {
+        format!("dotenv://{}", root.join(".env.absent").display())
     }
 }
 
@@ -198,8 +213,28 @@ pub fn load_declared_secret_values(
     if !manifest.exists() {
         return Ok(BTreeMap::new());
     }
+    load_declared_secret_values_with(manifest, root, &|_| true)
+}
+
+/// [`load_declared_secret_values`] that reads the environment only for the
+/// names `from_env` admits: a runtime gives a session only the host variables
+/// its operator listed for the agent.
+pub fn load_declared_secret_values_with(
+    manifest: &Path,
+    root: &Path,
+    from_env: &dyn Fn(&str) -> bool,
+) -> Result<BTreeMap<String, String>, RigError> {
+    if !manifest.exists() {
+        return Ok(BTreeMap::new());
+    }
     let names = declared_secret_names(manifest)?;
-    resolve_manifest(root, manifest, &names, "rig session declared secrets")
+    resolve_manifest_with(
+        root,
+        manifest,
+        &names,
+        "rig session declared secrets",
+        from_env,
+    )
 }
 
 /// Resolve an `extends` entry relative to the manifest that declares it.

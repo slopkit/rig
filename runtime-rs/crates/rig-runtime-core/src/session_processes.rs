@@ -66,8 +66,8 @@ pub fn start_session_processes(
             session.id
         )));
     };
-    let manifest = std::path::Path::new(&fs.home_dir).join("mcp.json");
-    let Ok(text) = std::fs::read_to_string(&manifest) else {
+    let Ok(text) = crate::beneath::read_home_text(std::path::Path::new(&fs.home_dir), "mcp.json")
+    else {
         return Ok(());
     };
     let file: McpFile =
@@ -82,11 +82,15 @@ pub fn start_session_processes(
         let guard = apply_secret_guard(&ApplySecretGuardOpts {
             session_id: session.id.clone(),
             home_dir: fs.home_dir.clone(),
+            layer_root: fs.materialize_path.clone(),
             root_store_path: fs.root_store_path.clone(),
             process_id: format!("mcp:{name}"),
             env: merged.into_iter().collect(),
             raw: false,
         })?;
+        let session_ns = guard.session_ns(&session.id);
+        let net_session = guard.net_session(&session.id);
+        let no_workspace_env = guard.privileged;
         let mut command = vec![server.command.clone()];
         command.extend(server.args.clone().unwrap_or_default());
         let argv = bwrap_enter_args(&BwrapOpts {
@@ -94,9 +98,17 @@ pub fn start_session_processes(
             env: guard.env,
             extra_args: guard.extra_args,
             nix_store: fs.nix_store_mount(),
+            session_id: session_ns,
+            no_workspace_env,
+            net_session,
+            new_session: true,
             ..BwrapOpts::for_session(fs, command)
         })?;
-        let mut child = Command::new(&argv[0])
+        let mut command = Command::new(&argv[0]);
+        if crate::bwrap::spawn_clears_env() {
+            command.env_clear();
+        }
+        let mut child = command
             .args(&argv[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

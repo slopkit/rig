@@ -933,7 +933,7 @@ pub mod keys {
     /// `~/.ssh/id_ed25519` and `~/.ssh/id_rsa`. A passphrase-protected SSH
     /// key asks for its passphrase only when it is the one that matches.
     pub fn identities() -> Result<Vec<Box<dyn age::Identity + Send + Sync>>, RigError> {
-        let mut paths: Vec<PathBuf> = std::env::var("RIG_AGE_IDENTITY")
+        let mut paths: Vec<PathBuf> = crate::core::env::var("RIG_AGE_IDENTITY")
             .unwrap_or_default()
             .split(':')
             .filter(|p| !p.is_empty())
@@ -988,7 +988,7 @@ pub mod keys {
     }
 
     fn ssh_dir() -> Option<PathBuf> {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".ssh"))
+        crate::core::env::var_os("HOME").map(|h| PathBuf::from(h).join(".ssh"))
     }
 
     /// Asks for an SSH key's passphrase on the terminal.

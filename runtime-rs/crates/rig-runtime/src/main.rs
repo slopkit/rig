@@ -73,8 +73,66 @@ pub(crate) struct AppState {
     pub(crate) acp_http: Arc<acp_transport::HttpRouters>,
 }
 
+/// Tests run in the test harness, which is not the helper: point the sandbox
+/// at the `rig-runtime` binary cargo built beside it. Returns whether it
+/// exists (cargo builds it for `cargo test -p rig-runtime`).
+#[cfg(test)]
+pub(crate) fn use_built_sandbox_helper() -> bool {
+    let Some(bin) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.join("rig-runtime")))
+        .filter(|bin| bin.is_file())
+    else {
+        return false;
+    };
+    rig_runtime_core::session_ns::enable_helper_at(bin.to_string_lossy().into_owned());
+    true
+}
+
+/// What the token upkeep keeps: the sessions whose tokens stay (live or
+/// archived, which stay resumable) and the token jtis sessions hold.
+#[derive(Debug, Default, PartialEq)]
+struct TokenUpkeepSets {
+    live: std::collections::HashSet<String>,
+    held: std::collections::BTreeSet<String>,
+}
+
+/// The upkeep sets from the session list, or its error: a failed list must
+/// never read as "no sessions".
+fn token_upkeep_sets(
+    sessions: Result<Vec<rig_runtime_core::session::SessionRecord>, RigError>,
+) -> Result<TokenUpkeepSets, RigError> {
+    let mut sets = TokenUpkeepSets::default();
+    for session in sessions? {
+        if session.status.is_live() || matches!(session.status, SessionStatus::Archived) {
+            sets.live.insert(session.id.clone());
+        }
+        if let Some(jti) = session.token_jti {
+            sets.held.insert(jti);
+        }
+    }
+    Ok(sets)
+}
+
+fn main() {
+    // `__rig-sandbox …`: this binary as the session sandbox helper. It must run
+    // before any thread exists, so before the tokio runtime.
+    rig_runtime_core::session_ns::helper_main();
+    rig_runtime_core::session_ns::enable_helper();
+    let config = match RuntimeConfig::from_env() {
+        Ok(config) => config,
+        Err(err) => exit_with(format!("{SERVICE}: {err}")),
+    };
+    // What the runtime needs is in `config` or in the startup copy of the
+    // environment now. Clear the rest from the process environment while it
+    // is still single-threaded, so no child inherits a secret and
+    // `/proc/<pid>/environ` shows none.
+    rig_runtime_core::session_ns::scrub_process_env(rig_core::core::env::kept_in_process);
+    serve(config);
+}
+
 #[tokio::main]
-async fn main() {
+async fn serve(config: RuntimeConfig) {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -86,12 +144,22 @@ async fn main() {
     // link no crypto provider; install ring before any TLS setup.
     rig_core::core::tls::ensure_crypto_provider();
 
-    let config = match RuntimeConfig::from_env() {
-        Ok(config) => config,
-        Err(err) => exit_with(format!("{SERVICE}: {err}")),
-    };
     if let Err(err) = config.validate() {
         exit_with(format!("{SERVICE}: {err}"));
+    }
+    if rig_runtime_core::session_ns::runtime_is_root() {
+        rig_runtime_core::session_ns::set_data_dir(&config.data_dir);
+        if let Err(err) = rig_runtime_core::session_ns::uid_range() {
+            exit_with(format!("{SERVICE}: {}", err.message));
+        }
+        if let Err(err) = rig_runtime_core::session_secrets::check_runtime_secrets_config() {
+            exit_with(format!("{SERVICE}: {}", err.message));
+        }
+        if let Err(err) = rig_runtime_core::session_net::check_config() {
+            exit_with(format!("{SERVICE}: {}", err.message));
+        }
+        // Resolved again now: the operator's names may have changed.
+        rig_runtime_core::session_net::refresh_public_hosts(true).await;
     }
     let workspace_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let registry = match SessionRegistry::new(
@@ -131,7 +199,7 @@ async fn main() {
     let recover = registry.clone();
     tokio::spawn(async move { recover.recover().await });
 
-    let transcript_dist = std::env::var("RIG_TRANSCRIPT_DIST")
+    let transcript_dist = rig_core::core::env::var("RIG_TRANSCRIPT_DIST")
         .ok()
         .map(PathBuf::from)
         .or_else(|| {
@@ -184,17 +252,22 @@ async fn main() {
                 Err(err) => tracing::warn!("lifecycle pass failed: {}", err.message),
             }
             // A session that ended (or vanished) must not leave live tokens
-            // behind. Archived sessions stay resumable, so their tokens survive.
-            let live: std::collections::HashSet<String> = reaper
-                .list()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|session| {
-                    session.status.is_live() || matches!(session.status, SessionStatus::Archived)
-                })
-                .map(|session| session.id)
-                .collect();
-            reaper_tokens.retain_sessions(|id| live.contains(id));
+            // behind, and expired token records go once no session needs
+            // their chain (the first tick runs at start). Both need the
+            // session list: when it cannot be read, an empty one would drop
+            // every live session's tokens and chains, so skip this tick.
+            match token_upkeep_sets(reaper.list()) {
+                Ok(sets) => {
+                    reaper_tokens.retain_sessions(|id| sets.live.contains(id));
+                    if let Err(err) = reaper_tokens.prune_expired(&sets.held) {
+                        tracing::warn!("token prune failed: {}", err.message);
+                    }
+                }
+                Err(err) => tracing::warn!(
+                    "token upkeep skipped: the session list failed: {}",
+                    err.message
+                ),
+            }
             let permit = permits.clone().acquire_owned().await;
             let registry = reaper.clone();
             let grace = std::time::Duration::from_millis(gc_grace_ms);
@@ -219,7 +292,7 @@ async fn main() {
             }
         });
     }
-    if let Some(addr) = std::env::var("RIG_SSH_LISTEN")
+    if let Some(addr) = rig_core::core::env::var("RIG_SSH_LISTEN")
         .ok()
         .filter(|v| !v.is_empty())
     {
@@ -273,7 +346,7 @@ async fn main() {
 /// services are stopped. A turn that outlives it is replayed after the restart
 /// (HTTP `pendingTurn`) or resumes its harness conversation (`session/load`).
 fn shutdown_turn_grace() -> std::time::Duration {
-    let ms = std::env::var("RIG_SHUTDOWN_TURN_GRACE_MS")
+    let ms = rig_core::core::env::var("RIG_SHUTDOWN_TURN_GRACE_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .filter(|value| *value > 0)
@@ -285,7 +358,7 @@ fn shutdown_turn_grace() -> std::time::Duration {
 /// must stay below the pod's `terminationGracePeriodSeconds`, or k8s SIGKILLs
 /// the runtime before it finishes draining.
 fn shutdown_grace() -> std::time::Duration {
-    let ms = std::env::var("RIG_SHUTDOWN_GRACE_MS")
+    let ms = rig_core::core::env::var("RIG_SHUTDOWN_GRACE_MS")
         .ok()
         .and_then(|raw| raw.parse::<u64>().ok())
         .filter(|value| *value > 0)
@@ -391,6 +464,11 @@ fn open_tokens(
     let runner_dir = data_dir.join("runner");
     let bags =
         rig_runtime_core::token_bags::TokenBags::load(registry.identity().clone(), &runner_dir)?;
+    // Which tenant a session acts for is read from this tree (secrets and
+    // scoped network rules).
+    rig_runtime_core::session_origin::install_token_tree(bags.tree());
+    // The secret checks refuse it in any session env, whatever it came from.
+    rig_runtime_core::harness_runner::install_admin_secret(global);
     Ok(TokenStore::with_durable_file(
         global.to_string(),
         TokenStore::DEFAULT_SESSION_TTL_MS,
@@ -465,4 +543,44 @@ fn router(state: AppState) -> Router {
 
 async fn healthz() -> impl IntoResponse {
     Json(json!({ "ok": true, "service": SERVICE, "version": runtime_version() }))
+}
+
+#[cfg(test)]
+mod token_upkeep_tests {
+    use super::*;
+    use rig_runtime_core::session::SessionRecord;
+
+    fn session(id: &str, status: SessionStatus, jti: Option<&str>) -> SessionRecord {
+        SessionRecord {
+            id: id.into(),
+            status,
+            token_jti: jti.map(str::to_string),
+            ..SessionRecord::default()
+        }
+    }
+
+    #[test]
+    fn a_failed_session_list_skips_the_token_upkeep() {
+        // An empty set here would revoke every session's tokens and prune
+        // the chains they need.
+        assert!(token_upkeep_sets(Err(RigError::new("disk gone"))).is_err());
+    }
+
+    #[test]
+    fn the_upkeep_keeps_live_and_archived_sessions_and_every_held_chain() {
+        let sets = token_upkeep_sets(Ok(vec![
+            session("run", SessionStatus::Running, Some("j1")),
+            session("arch", SessionStatus::Archived, Some("j2")),
+            session("done", SessionStatus::Stopped, Some("j3")),
+            session("bare", SessionStatus::Idle, None),
+        ]))
+        .unwrap();
+        let mut live: Vec<_> = sets.live.iter().cloned().collect();
+        live.sort();
+        assert_eq!(live, ["arch", "bare", "run"]);
+        assert_eq!(
+            sets.held.into_iter().collect::<Vec<_>>(),
+            ["j1", "j2", "j3"]
+        );
+    }
 }

@@ -72,6 +72,7 @@ pub(crate) fn seed_session_as(state: &AppState, agent: &str, name: Option<&str>)
         home_seed: None,
         bag: None,
         creator_token: None,
+        trigger_key: None,
     };
     state.registry.begin_create(&mut spec).expect("create").id
 }
@@ -98,6 +99,7 @@ pub(crate) fn seed_session_with_fs(
         home_seed: None,
         bag: None,
         creator_token: None,
+        trigger_key: None,
     };
     let id = state.registry.begin_create(&mut spec).expect("create").id;
     let store = rig_runtime_core::store::SessionStore::open(data_dir).expect("store");
@@ -297,6 +299,22 @@ pub(crate) fn git_available() -> bool {
         .is_ok()
 }
 
+/// Whether git runs in the session sandbox here. Git always runs in a bwrap
+/// ([`rig_runtime_core::session_git::git_output`]), which a CI runner without
+/// unprivileged user namespaces or bwrap cannot start; tests that read git
+/// output skip there, as they do without git.
+pub(crate) fn sandboxed_git_available() -> bool {
+    if !git_available() {
+        return false;
+    }
+    let Ok(dir) = tempfile::tempdir() else {
+        return false;
+    };
+    rig_runtime_core::session_git::git_output(dir.path(), None, &["--version"])
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 pub(crate) fn init_repo(dir: &std::path::Path) {
     let git = |args: &[&str]| {
         let output = std::process::Command::new("git")
@@ -387,6 +405,7 @@ pub(crate) fn seed_owned(
         home_seed: None,
         bag,
         creator_token,
+        trigger_key: None,
     };
     let id = state.registry.begin_create(&mut spec).expect("create").id;
     let store = rig_runtime_core::store::SessionStore::open(dir).expect("store");

@@ -144,6 +144,24 @@ impl SessionRegistry {
         &self.data_dir
     }
 
+    /// Let `claimant` (`None`: the operator) open the persistent workdir a
+    /// new session `id` with `workdir` would get: the named one, or the
+    /// default one named after the session. Other kinds claim nothing.
+    pub fn claim_workdir(
+        &self,
+        workdir: Option<&crate::schemas::WorkdirSpec>,
+        id: &str,
+        claimant: Option<&str>,
+    ) -> Result<(), RigError> {
+        let name = match workdir {
+            Some(crate::schemas::WorkdirSpec::Persistent { name }) => name.as_str(),
+            None => id,
+            Some(_) => return Ok(()),
+        };
+        crate::session_fs::validate_workdir_name(name)?;
+        crate::workdir_claims::claim(&self.data_dir, name, claimant)
+    }
+
     pub fn lifecycle_defaults(&self) -> LifecycleDefaults {
         self.lifecycle_defaults
     }
@@ -242,12 +260,35 @@ impl SessionRegistry {
 
     /// Resolve (pull if needed) an agent image ref and return its materialized
     /// store path. Used by webhook/trigger ingress to fetch an agent on demand.
-    pub async fn resolve_agent_materialize(&self, agent: &str) -> Result<String, RigError> {
+    pub async fn resolve_agent_materialize(
+        &self,
+        agent: &str,
+        fetch: crate::backends::Fetch,
+    ) -> Result<String, RigError> {
         let backend = self
             .backends
             .get("nix")
             .ok_or_else(|| RigError::new("nix backend missing"))?;
-        backend.resolve_materialize(agent).await
+        // A pull installs into the shared store: keep a GC pass out until
+        // the image index records it.
+        let _store = crate::gc::store_lock().read().await;
+        backend.resolve_materialize(agent, fetch).await
+    }
+
+    /// The session root of an agent (see [`crate::backends::Backend::resolve_root`]).
+    pub async fn resolve_agent_root(
+        &self,
+        agent: &str,
+        fetch: crate::backends::Fetch,
+    ) -> Result<String, RigError> {
+        let backend = self
+            .backends
+            .get("nix")
+            .ok_or_else(|| RigError::new("nix backend missing"))?;
+        // A pull installs into the shared store: keep a GC pass out until
+        // the image index records it.
+        let _store = crate::gc::store_lock().read().await;
+        backend.resolve_root(agent, fetch).await
     }
 
     fn take_names(&self) -> Result<HashSet<String>, RigError> {
@@ -421,6 +462,9 @@ impl SessionRegistry {
             home_seed: None,
             bag: record.session_bag(),
             creator_token: record.creator_token.clone(),
+            // The tenant a tokenless trigger created it for: a rebind keeps it,
+            // or the session would start as the runtime's operator.
+            trigger_key: record.trigger_key.clone(),
         };
         let this = self.clone();
         tokio::spawn(async move {
@@ -588,11 +632,16 @@ impl SessionRegistry {
 
     /// [`Self::run_create`] for a caller that holds the session's create lock.
     async fn run_create_locked(&self, spec: SessionSpec) -> SessionRecord {
+        // The roots the backend holds while it creates (`gc::hold_roots`) are
+        // released once the record that names them is written, or the create
+        // failed: on every return below.
+        let _held = crate::gc::HeldRoots(spec.id.clone());
         let label = spec.name.clone().unwrap_or_else(|| spec.id.clone());
         let Some(backend) = self.backends.get(spec.backend.as_str()) else {
             return self.fail_create(&spec.id, format!("unknown backend '{}'", spec.backend));
         };
-        match backend.create(&spec).await {
+        let created = backend.create(&spec).await;
+        match created {
             Ok(mut record) => {
                 if let Some(fs) = &record.fs {
                     let lc = read_lifecycle(Path::new(&fs.home_dir), self.lifecycle_defaults);
@@ -605,6 +654,7 @@ impl SessionRegistry {
                 // Who created the session is the spec's, whatever the
                 // backend copied.
                 record.creator_token = spec.creator_token.clone();
+                record.trigger_key = spec.trigger_key.clone();
                 if record.token_jti.is_none() {
                     record.set_bag(spec.bag.as_ref());
                 }
@@ -1285,9 +1335,19 @@ impl SessionRegistry {
         grace: std::time::Duration,
         retention: std::time::Duration,
     ) -> crate::gc::GcReport {
-        let dest_store_root = self.data_dir.join("store");
+        let data_dir = self.data_dir.clone();
+        // The last time each session was seen working: when GC cannot read a
+        // session's overlay database, it keeps every shared path registered
+        // by then (`closure_basenames`).
+        let pins: HashMap<String, i64> = self
+            .db
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| (r.id.clone(), session_pin_secs(&r)))
+            .collect();
         self.gc_pass_with(grace, retention, move |roots| {
-            closure_basenames(&dest_store_root, roots)
+            closure_basenames(&data_dir, roots, &pins)
         })
     }
 
@@ -1321,9 +1381,20 @@ impl SessionRegistry {
             records.iter().map(|r| r.id.clone()).collect();
         // Session roots contribute their basename; the store closure below adds
         // every dependency those roots need.
+        // And the roots a create holds before its record names them
+        // (`gc::hold_roots`).
+        let in_flight = crate::gc::in_flight_roots();
+        if !in_flight.is_empty() {
+            runtime_log(format!(
+                "gc: keeping {} roots of creates in flight: {}",
+                in_flight.len(),
+                in_flight.join(" ")
+            ));
+        }
         let referenced_store: HashSet<String> = records
             .iter()
             .filter_map(|r| r.fs.as_ref().map(|fs| store_basename(&fs.root_store_path)))
+            .chain(in_flight.iter().map(|root| store_basename(root)))
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .collect();
@@ -1360,25 +1431,58 @@ impl SessionRegistry {
             }
         }
 
-        let store_dir = self.data_dir.join("store/nix/store");
-        match self.referenced_store_keep(&referenced_store, &closure_of) {
-            Some(keep) => {
-                let store_entries: Vec<(String, std::time::SystemTime)> = list_dir(&store_dir)
-                    .into_iter()
-                    .filter(|(name, _)| !keep.contains(name))
-                    .filter_map(|(name, path)| mtime(&path).map(|m| (name, m)))
+        // No pull or create installs into the shared store while this runs
+        // (`crate::gc::store_lock`), and a path installed within `grace`
+        // (by its registration time; Nix sets every mtime to 1) is a root
+        // with its whole closure, so an install that just finished keeps its
+        // dependencies.
+        // Never queue behind a reader: a queued writer stalls every new reader
+        // (tokio's lock is fair), so one slow pull would stall every create.
+        // Try for a while, then skip the store part of this pass.
+        let deadline = std::time::Instant::now() + STORE_LOCK_WAIT;
+        let store_guard = loop {
+            if let Ok(guard) = crate::gc::store_lock().try_write() {
+                break Some(guard);
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        };
+        match store_guard {
+            None => runtime_log(
+                "gc: store GC skipped: a pull or import held the store too long; the next pass tries again",
+            ),
+            Some(_store) => {
+                let (entries, registered) = store_entry_ages(&self.data_dir);
+                let stale: HashSet<String> =
+                    stale_entries(&entries, now, grace).into_iter().collect();
+                let fresh: HashSet<String> = entries
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .filter(|name| !stale.contains(name))
                     .collect();
-                for name in stale_entries(&store_entries, now, grace) {
-                    // Count only successful removals, not attempts.
-                    if rig_core::registry::local_images::remove_store_path(&store_dir.join(&name)) {
-                        report.store_paths += 1;
+                let mut roots = referenced_store.clone();
+                roots.extend(fresh.intersection(&registered).cloned());
+                match self.referenced_store_keep(&roots, &closure_of) {
+                    Some(keep) => {
+                        let mut doomed: Vec<String> = stale
+                            .into_iter()
+                            .filter(|name| !keep.contains(name))
+                            .collect();
+                        doomed.sort();
+                        report.store_paths +=
+                            rig_core::registry::local_images::delete_store_paths(
+                                &self.data_dir.join("store"),
+                                &doomed,
+                            );
                     }
+                    None => runtime_log(
+                        "gc: store GC skipped: cannot compute the store closure of referenced roots; \
+                         keeping every store path (fail closed)",
+                    ),
                 }
             }
-            None => runtime_log(
-                "gc: store GC skipped: cannot compute the store closure of referenced roots; \
-                 keeping every store path (fail closed)",
-            ),
         }
 
         // A recycled session's Nix overlay (`nix/upper`: nixpkgs sources,
@@ -1531,17 +1635,28 @@ impl SessionRegistry {
             let Some(rel) = normalize_keep(&raw) else {
                 continue;
             };
-            let src = home.join(&rel);
-            if !src.exists() {
-                continue;
-            }
             let dst = state_dir.join(&rel);
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     RigError::new(format!("cannot create {}: {e}", parent.display()))
                 })?;
             }
-            copy_tree(&src, &dst)?;
+            // The home is the session's: copy beneath it, never through a link
+            // it planted on the way (a kept `a/b` under a linked `a` would
+            // otherwise copy another session's files).
+            let open = |path: &Path| {
+                crate::beneath::Root::open(path)
+                    .map_err(|e| RigError::new(format!("cannot open {}: {e}", path.display())))
+            };
+            let (from, into) = (open(home)?, open(&state_dir)?);
+            match crate::beneath::copy_tree(&from, Path::new(&rel), &into, Path::new(&rel)) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(e) => {
+                    runtime_log(format!("recycle: {rel} not kept: {e}"));
+                    continue;
+                }
+            }
         }
         Ok(())
     }
@@ -1594,6 +1709,22 @@ impl SessionRegistry {
             Ok(records) => records,
             Err(_) => return,
         };
+        // A root runtime runs session processes as the session user: hand
+        // every session's files to it once (sessions an older runtime created
+        // are root's), so a stopped one resumes, and a live one restarts,
+        // with a home it can write.
+        let owned: Vec<_> = records.iter().filter_map(|r| r.fs.clone()).collect();
+        let _ = tokio::task::spawn_blocking(move || {
+            for fs in owned {
+                if !Path::new(&fs.home_dir).exists() {
+                    continue;
+                }
+                if let Err(err) = crate::session_ns::own_session_files(&fs) {
+                    runtime_log(err.message);
+                }
+            }
+        })
+        .await;
         for record in records {
             if !matches!(
                 record.status,
@@ -2021,6 +2152,9 @@ fn spec_from_record(record: &SessionRecord) -> Option<SessionSpec> {
         home_seed: None,
         bag: record.session_bag(),
         creator_token: record.creator_token.clone(),
+        // Every tenant identity the record holds, so a recreate (recovery,
+        // renewal after recycling) starts it as the same tenant.
+        trigger_key: record.trigger_key.clone(),
     })
 }
 
@@ -2110,7 +2244,7 @@ pub fn read_lifecycle(home: &Path, defaults: LifecycleDefaults) -> SessionLifecy
         recycle_after_ms: defaults.recycle_after_ms,
         keep_paths: Vec::new(),
     };
-    let Ok(text) = std::fs::read_to_string(home.join("runtime.json")) else {
+    let Ok(text) = crate::beneath::read_home_text(home, "runtime.json") else {
         return lc;
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
@@ -2150,51 +2284,389 @@ fn image_store_references(data_dir: &Path) -> Result<Vec<String>, RigError> {
     all_referenced_store_paths(&db)
 }
 
-/// Closure basenames of `roots` in the destination store rooted at
-/// `dest_store_root`. Returns `None` when the closure cannot be computed (no
-/// store Nix DB, nix unavailable, or the query fails) so the caller keeps every
-/// store path instead of deleting a live root's dependency.
-fn closure_basenames(dest_store_root: &Path, roots: &HashSet<String>) -> Option<HashSet<String>> {
-    if roots.is_empty() {
-        return Some(HashSet::new());
+/// Each entry of the shared store (`store/nix/store`) with the time it was
+/// installed, and the set the shared database registers. The time is the
+/// path's `registrationTime` (Nix gives every store file an mtime of 1), or
+/// its inode change time when no row registers it.
+fn store_entry_ages(data_dir: &Path) -> (Vec<(String, std::time::SystemTime)>, HashSet<String>) {
+    use std::os::unix::fs::MetadataExt;
+    let store_dir = data_dir.join("store/nix/store");
+    let db = data_dir.join("store/nix/var/nix/db/db.sqlite");
+    let conn = db
+        .is_file()
+        .then(|| {
+            rusqlite::Connection::open_with_flags(
+                &db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .and_then(|conn| {
+                conn.busy_timeout(std::time::Duration::from_secs(10))?;
+                Ok(conn)
+            })
+            .ok()
+        })
+        .flatten();
+    let registration = |name: &str| -> Option<i64> {
+        let conn = conn.as_ref()?;
+        let path = format!("/nix/store/{name}");
+        conn.query_row(
+            "SELECT registrationTime FROM ValidPaths WHERE path = ?1",
+            [&path],
+            |row| row.get::<_, i64>(0),
+        )
+        .ok()
+    };
+    let mut entries = Vec::new();
+    let mut registered = HashSet::new();
+    for (name, path) in crate::gc::list_dir(&store_dir) {
+        // Only store paths: never `.links` (Nix's hard-link pool) or the
+        // `<path>.lock` an install holds.
+        if !is_store_name(&name) {
+            continue;
+        }
+        let time = match registration(&name) {
+            Some(secs) => {
+                registered.insert(name.clone());
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)
+            }
+            None => match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    std::time::UNIX_EPOCH
+                        + std::time::Duration::from_secs(meta.ctime().max(0) as u64)
+                }
+                Err(_) => continue,
+            },
+        };
+        entries.push((name, time));
     }
-    // `nix copy --to local?root=<dest>` creates the store's own Nix DB; without
-    // it we cannot know a root's dependencies.
-    if !dest_store_root.join("nix/var/nix/db/db.sqlite").exists() {
-        return None;
+    (entries, registered)
+}
+
+/// Whether a store directory entry is a store path GC may consider: not a
+/// dot entry (`.links`, Nix's hard-link pool) and not the `<path>.lock` an
+/// install holds.
+fn is_store_name(name: &str) -> bool {
+    !name.starts_with('.') && !name.ends_with(".lock")
+}
+
+/// Seconds since the epoch of an RFC 3339 timestamp.
+fn rfc3339_secs(text: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|time| time.timestamp())
+}
+
+/// The latest time the record shows the session working: created, last
+/// active or stopped; now for one that is running.
+fn session_pin_secs(record: &SessionRecord) -> i64 {
+    let stopped = matches!(
+        record.status,
+        SessionStatus::Stopped
+            | SessionStatus::Failed
+            | SessionStatus::Archived
+            | SessionStatus::Recycled
+            | SessionStatus::Unbound
+    ) || record.recycled_at.is_some();
+    if !stopped {
+        return chrono::Utc::now().timestamp();
     }
-    let nix = rig_nix::bin::resolve_nix().ok()?;
-    let argv = path_info_argv(&nix, dest_store_root, roots);
-    let output = rig_nix::command::run(&argv, &rig_nix::command::cache_dir(), None).ok()?;
-    if !output.status.success() {
-        return None;
+    [
+        Some(record.created_at.as_str()),
+        record.last_active_at.as_deref(),
+        record.stopped_at.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(rfc3339_secs)
+    .max()
+    .unwrap_or(i64::MAX)
+}
+
+/// How long a GC pass waits for the store lock before it skips the store.
+const STORE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Largest session overlay database GC copies to read.
+const SESSION_DB_LIMIT: u64 = 256 << 20;
+
+/// Copy `rel` beneath the session directory `session` to `dest`, refusing a
+/// symlink anywhere on the way, anything but a regular file with one link,
+/// and a file over [`SESSION_DB_LIMIT`]. A FIFO or a device never blocks:
+/// it opens non-blocking and is refused by its type. `Ok(false)` when the
+/// file is absent.
+fn copy_session_file(session: &Path, rel: &str, dest: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let root = crate::beneath::Root::open(session)?;
+    let fd = match root.open_at(
+        Path::new(rel),
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY,
+        false,
+    ) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.len() > SESSION_DB_LIMIT {
+        return Err(std::io::Error::other(
+            "not a regular file with one link under the size limit",
+        ));
     }
-    let stdout = String::from_utf8(output.stdout).ok()?;
+    let mut out = std::fs::File::create(dest)?;
+    let copied = std::io::copy(&mut file.take(SESSION_DB_LIMIT + 1), &mut out)?;
+    if copied > SESSION_DB_LIMIT {
+        return Err(std::io::Error::other("grew past the size limit"));
+    }
+    Ok(true)
+}
+
+/// A readable copy of session `id`'s overlay database in `scratch`, `Ok(None)`
+/// when the session has none. The copy has its write-ahead log folded in and
+/// answers the queries [`store_closure`] makes.
+fn session_db_copy(sessions: &Path, id: &str, scratch: &Path) -> Result<Option<PathBuf>, String> {
+    let session = sessions.join(id);
+    let dest = scratch.join(format!("{id}.sqlite"));
+    let rel = "nix/state/db/db.sqlite";
+    if !copy_session_file(&session, rel, &dest).map_err(|err| err.to_string())? {
+        return Ok(None);
+    }
+    let wal = scratch.join(format!("{id}.sqlite-wal"));
+    copy_session_file(&session, &format!("{rel}-wal"), &wal).map_err(|err| err.to_string())?;
+    let conn = rusqlite::Connection::open(&dest).map_err(|err| err.to_string())?;
+    conn.query_row("PRAGMA journal_mode=DELETE", [], |_| Ok(()))
+        .map_err(|err| err.to_string())?;
+    conn.query_row("SELECT count(*) FROM ValidPaths", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map_err(|err| err.to_string())?;
+    conn.prepare(STORE_REFS).map_err(|err| err.to_string())?;
+    Ok(Some(dest))
+}
+
+/// Closure basenames of `roots`, read from every Nix database that can
+/// register a path the shared store holds: the shared store's
+/// (`store/nix/var/nix/db`) and each session overlay's
+/// (`sessions/<id>/nix/state/db`), whose paths (a fork's, a session's own
+/// builds) may reference the shared lower store. A session database is read
+/// from a copy taken without following links, so a session cannot stall or
+/// redirect the pass. One that cannot be copied or read keeps, instead, every
+/// shared path registered by the session's `pins` time (with its closure):
+/// only paths installed after that session last ran can then go, which can
+/// break nothing but that session's own builds. `None` (keep everything)
+/// when the shared database is missing or unreadable, or when a root sits in
+/// the shared store registered nowhere, so its references are unknown. A
+/// root no store holds at all (an index entry for a path that was never
+/// realized here, such as a card's layer root) needs nothing: it is skipped
+/// and logged instead of stopping the pass.
+fn closure_basenames(
+    data_dir: &Path,
+    roots: &HashSet<String>,
+    pins: &HashMap<String, i64>,
+) -> Option<HashSet<String>> {
+    let shared = data_dir.join("store/nix/var/nix/db/db.sqlite");
+    let sessions_dir = data_dir.join("sessions");
+    let scratch = match GcScratch::new(data_dir) {
+        Ok(dir) => dir,
+        Err(err) => {
+            runtime_log(format!("gc: cannot make a scratch directory: {err}"));
+            return None;
+        }
+    };
+    let mut ids: Vec<String> = std::fs::read_dir(&sessions_dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    let mut dbs = vec![shared.clone()];
+    let mut pin_until: Option<i64> = None;
+    for id in ids {
+        match session_db_copy(&sessions_dir, &id, &scratch.0) {
+            Ok(Some(copy)) => dbs.push(copy),
+            Ok(None) => {}
+            Err(err) => {
+                let pin = pins.get(&id).copied().unwrap_or(i64::MAX);
+                runtime_log(format!(
+                    "gc: cannot read session {id}'s store database ({err}); \
+                     keeping the shared paths registered by its last run"
+                ));
+                pin_until = Some(pin_until.map_or(pin, |p| p.max(pin)));
+            }
+        }
+    }
+    let mut roots = roots.clone();
+    if let Some(until) = pin_until {
+        roots.extend(registered_until(&shared, until)?);
+    }
+    store_closure(&dbs, &data_dir.join("store/nix/store"), &roots)
+}
+
+/// `<data dir>/.gc-scratch`, made fresh (mode 0700) for one pass and removed
+/// with it. Only the GC pass, which holds the store lock, uses it.
+struct GcScratch(PathBuf);
+
+impl GcScratch {
+    fn new(data_dir: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = data_dir.join(".gc-scratch");
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for GcScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Basenames of the shared paths registered at or before `until` (seconds).
+fn registered_until(shared: &Path, until: i64) -> Option<Vec<String>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        shared,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    conn.busy_timeout(std::time::Duration::from_secs(10)).ok()?;
+    let mut stmt = conn
+        .prepare("SELECT path FROM ValidPaths WHERE registrationTime <= ?1")
+        .ok()?;
+    let rows = stmt
+        .query_map([until], |row| row.get::<_, String>(0))
+        .ok()?
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
     Some(
-        stdout
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .map(|line| store_basename(line).to_string())
+        rows.iter()
+            .map(|path| store_basename(path).to_string())
+            .filter(|name| !name.is_empty())
             .collect(),
     )
 }
 
-/// The exact `nix path-info --store local?root=<dest> --recursive` argv.
-///
-/// A local-only query, so it asks for `nix-command` alone: it reads a store on
-/// this host and never touches a flake. `roots` is a set, so the order is the
-/// set's; the paths are a closure query, not an argument a caller depends on.
-pub fn path_info_argv(nix: &Path, dest_store_root: &Path, roots: &HashSet<String>) -> Vec<String> {
-    let mut argv = rig_nix::command::local_prefix(nix);
-    argv.push("path-info".to_string());
-    argv.push("--store".to_string());
-    argv.push(format!("local?root={}", dest_store_root.display()));
-    argv.push("--recursive".to_string());
-    for root in roots {
-        argv.push(format!("/nix/store/{root}"));
+const STORE_REFS: &str = "SELECT target.path FROM ValidPaths source \
+    JOIN Refs ON Refs.referrer = source.id \
+    JOIN ValidPaths target ON target.id = Refs.reference \
+    WHERE source.path = ?1";
+
+/// [`closure_basenames`] over explicit databases; `dbs[0]` is the shared
+/// store's and must exist.
+fn store_closure(
+    dbs: &[PathBuf],
+    shared_dir: &Path,
+    roots: &HashSet<String>,
+) -> Option<HashSet<String>> {
+    if roots.is_empty() {
+        return Some(HashSet::new());
     }
-    argv
+    if !dbs.first().is_some_and(|db| db.is_file()) {
+        return None;
+    }
+    let mut conns = Vec::with_capacity(dbs.len());
+    for db in dbs {
+        let opened = rusqlite::Connection::open_with_flags(
+            db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .and_then(|conn| {
+            conn.busy_timeout(std::time::Duration::from_secs(10))?;
+            Ok(conn)
+        });
+        match opened {
+            Ok(conn) => conns.push(conn),
+            Err(err) => {
+                runtime_log(format!("gc: cannot read {}: {err}", db.display()));
+                return None;
+            }
+        }
+    }
+    let registered = |base: &str| -> Option<bool> {
+        let path = format!("/nix/store/{base}");
+        for conn in &conns {
+            let found = conn
+                .query_row("SELECT 1 FROM ValidPaths WHERE path = ?1", [&path], |_| {
+                    Ok(())
+                })
+                .map(|_| true)
+                .or_else(|err| match err {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(false),
+                    err => Err(err),
+                });
+            match found {
+                Ok(true) => return Some(true),
+                Ok(false) => {}
+                Err(err) => {
+                    runtime_log(format!("gc: cannot query a store database: {err}"));
+                    return None;
+                }
+            }
+        }
+        Some(false)
+    };
+    let mut keep = HashSet::new();
+    let mut queue = Vec::new();
+    let mut missing = Vec::new();
+    for root in roots {
+        if registered(root)? {
+            keep.insert(root.clone());
+            queue.push(root.clone());
+        } else if std::fs::symlink_metadata(shared_dir.join(root)).is_ok() {
+            runtime_log(format!(
+                "gc: store GC skipped: /nix/store/{root} is in the store but registered in no database"
+            ));
+            return None;
+        } else {
+            missing.push(root.clone());
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort();
+        runtime_log(format!(
+            "gc: {} referenced store path(s) are in no store, skipped: {}",
+            missing.len(),
+            missing
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    while let Some(base) = queue.pop() {
+        let path = format!("/nix/store/{base}");
+        for conn in &conns {
+            let refs: Result<Vec<String>, rusqlite::Error> =
+                conn.prepare_cached(STORE_REFS).and_then(|mut stmt| {
+                    stmt.query_map([&path], |row| row.get::<_, String>(0))?
+                        .collect()
+                });
+            let refs = match refs {
+                Ok(refs) => refs,
+                Err(err) => {
+                    runtime_log(format!("gc: cannot query a store database: {err}"));
+                    return None;
+                }
+            };
+            for reference in refs {
+                let name = store_basename(&reference).to_string();
+                if !name.is_empty() && keep.insert(name.clone()) {
+                    queue.push(name);
+                }
+            }
+        }
+    }
+    Some(keep)
 }
 
 /// Home-relative path for a keep entry, or `None` if it escapes `$HOME`.
@@ -2233,39 +2705,6 @@ pub fn normalize_keep(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-/// Copy `src` to `dst` without following symlinks: a link is recreated as a
-/// link, so a kept path cannot smuggle host files in or recurse forever.
-fn copy_tree(src: &Path, dst: &Path) -> Result<(), RigError> {
-    let meta = std::fs::symlink_metadata(src)
-        .map_err(|e| RigError::new(format!("cannot stat {}: {e}", src.display())))?;
-    let file_type = meta.file_type();
-    if file_type.is_symlink() {
-        let target = std::fs::read_link(src)
-            .map_err(|e| RigError::new(format!("cannot read link {}: {e}", src.display())))?;
-        let _ = std::fs::remove_file(dst);
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&target, dst)
-            .map_err(|e| RigError::new(format!("cannot link {}: {e}", dst.display())))?;
-        #[cfg(not(unix))]
-        {
-            let _ = target;
-        }
-    } else if file_type.is_dir() {
-        std::fs::create_dir_all(dst)
-            .map_err(|e| RigError::new(format!("cannot create {}: {e}", dst.display())))?;
-        for entry in std::fs::read_dir(src)
-            .map_err(|e| RigError::new(format!("cannot read {}: {e}", src.display())))?
-            .flatten()
-        {
-            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
-        }
-    } else {
-        std::fs::copy(src, dst)
-            .map_err(|e| RigError::new(format!("cannot copy {}: {e}", src.display())))?;
-    }
-    Ok(())
-}
-
 fn touch_last_active(db: &SessionStore, id: &str) {
     if let Ok(Some(mut record)) = db.get(id) {
         record.last_active_at = Some(now_rfc3339_millis());
@@ -2287,29 +2726,6 @@ fn transcript_cutoff(now: std::time::SystemTime, retention: Duration) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn path_info_argv_asks_for_nix_command_only() {
-        let roots: HashSet<String> = ["aaaa".to_string()].into_iter().collect();
-        assert_eq!(
-            path_info_argv(Path::new("/nix/bin/nix"), Path::new("/data/store"), &roots),
-            {
-                let mut expected = rig_nix::command::local_prefix(Path::new("/nix/bin/nix"));
-                expected.extend(
-                    [
-                        "path-info",
-                        "--store",
-                        "local?root=/data/store",
-                        "--recursive",
-                        "/nix/store/aaaa",
-                    ]
-                    .into_iter()
-                    .map(String::from),
-                );
-                expected
-            }
-        );
-    }
 
     /// A work service on a std thread that answers one POST per script, in
     /// order, with a chunked NDJSON body, and hands back each request body.
@@ -2527,6 +2943,7 @@ mod tests {
             home_seed: None,
             bag: None,
             creator_token: None,
+            trigger_key: None,
         }
     }
 
@@ -3441,33 +3858,39 @@ mod tests {
     }
 
     #[test]
-    fn copy_tree_does_not_follow_symlinks_or_escape() {
+    fn a_kept_path_under_a_linked_directory_copies_nothing_from_outside() {
         let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        let dst = dir.path().join("dst");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(dir.path().join("secret.txt"), "SECRET").unwrap();
-        std::fs::write(src.join("regular.txt"), "ok").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(dir.path().join("secret.txt"), src.join("link")).unwrap();
-
-        copy_tree(&src, &dst).unwrap();
-
+        let home = dir.path().join("home");
+        let state = dir.path().join("state");
+        let other = dir.path().join("other-session-home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(other.join(".codex")).unwrap();
+        std::fs::write(other.join(".codex/auth.json"), "OTHER-SECRET").unwrap();
+        std::fs::write(home.join("regular.txt"), "ok").unwrap();
+        // `~/a` -> another session's home; keep `a/.codex`.
+        std::os::unix::fs::symlink(&other, home.join("a")).unwrap();
+        let from = crate::beneath::Root::open(&home).unwrap();
+        let into = crate::beneath::Root::open(&state).unwrap();
+        let rel = Path::new("a/.codex");
+        assert!(crate::beneath::copy_tree(&from, rel, &into, rel).is_err());
+        // The link itself is kept as a link, never as what it points at.
+        crate::beneath::copy_tree(&from, Path::new("a"), &into, Path::new("a")).unwrap();
+        assert!(std::fs::symlink_metadata(state.join("a"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        crate::beneath::copy_tree(
+            &from,
+            Path::new("regular.txt"),
+            &into,
+            Path::new("regular.txt"),
+        )
+        .unwrap();
         assert_eq!(
-            std::fs::read_to_string(dst.join("regular.txt")).unwrap(),
+            std::fs::read_to_string(state.join("regular.txt")).unwrap(),
             "ok"
         );
-        #[cfg(unix)]
-        {
-            let meta = std::fs::symlink_metadata(dst.join("link")).unwrap();
-            assert!(meta.file_type().is_symlink());
-            assert_eq!(
-                std::fs::read_link(dst.join("link")).unwrap(),
-                dir.path().join("secret.txt")
-            );
-        }
-        // The outside secret is not copied in as a regular file.
-        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 2);
     }
 
     #[tokio::test]
@@ -3798,6 +4221,128 @@ mod tests {
         assert!(
             registry.renew_recycled(&old.id).await.is_err(),
             "only a recycled session starts over"
+        );
+    }
+
+    /// The tenant identities a record holds: a token's bag (jti), an opaque
+    /// creator token, a tokenless trigger's key.
+    fn owned(record: &mut SessionRecord, trigger: Option<&str>, creator: Option<&str>) {
+        record.trigger_key = trigger.map(str::to_string);
+        record.creator_token = creator.map(str::to_string);
+    }
+
+    fn tenants(record: &SessionRecord) -> Vec<String> {
+        crate::session_secrets::tenants_of_session(record)
+    }
+
+    /// Recovery (`recover_one`) and every recreate build the spec here.
+    #[test]
+    fn a_spec_rebuilt_from_a_record_keeps_every_tenant_identity() {
+        let mut record = SessionRecord::new(
+            "s".into(),
+            Some("n".into()),
+            "a".into(),
+            "nix".into(),
+            "t".into(),
+        );
+        owned(
+            &mut record,
+            Some("slack-agent:slack:webhooks/slack"),
+            Some("tok-1"),
+        );
+        record.set_bag(Some(&crate::session::SessionBag {
+            jti: "j1".into(),
+            values: Default::default(),
+        }));
+        let spec = spec_from_record(&record).unwrap();
+        assert_eq!(
+            spec.trigger_key.as_deref(),
+            Some("slack-agent:slack:webhooks/slack")
+        );
+        assert_eq!(spec.creator_token.as_deref(), Some("tok-1"));
+        assert_eq!(spec.bag.map(|bag| bag.jti).as_deref(), Some("j1"));
+    }
+
+    /// A tokenless trigger's session that a restart cut short mid-create is
+    /// created again as the same trigger tenant, not as the operator.
+    #[tokio::test]
+    async fn a_recovered_trigger_session_keeps_its_trigger_tenant() {
+        let (_dir, registry, fake) =
+            fake_registry(Duration::from_secs(3600), "nix", Fake::default());
+        let mut record = live_session(&registry, "nix", SessionStatus::Creating);
+        owned(&mut record, Some("slack-agent:slack:webhooks/slack"), None);
+        record.fs = None;
+        registry.db.upsert(&record).unwrap();
+        fake.start.release.notify_one();
+        registry.recover_one(record.clone()).await;
+        let settled = registry.when_settled(&record.id, 5_000).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+        assert_eq!(
+            settled.trigger_key.as_deref(),
+            Some("slack-agent:slack:webhooks/slack")
+        );
+        assert_eq!(
+            tenants(&settled),
+            ["trigger:slack-agent:slack:webhooks/slack"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renewed_recycled_session_keeps_its_trigger_tenant_and_creator() {
+        let (_dir, registry, fake) = fake_registry(Duration::ZERO, "fake", Fake::default());
+        for (trigger, creator) in [
+            (Some("slack-agent:slack:webhooks/slack"), None),
+            (None, Some("tok-1")),
+        ] {
+            let mut old = live_session(&registry, "fake", SessionStatus::Recycled);
+            old.name = Some(uuid::Uuid::new_v4().to_string());
+            owned(&mut old, trigger, creator);
+            registry.db.upsert(&old).unwrap();
+            let (record, spec) = registry.renew_recycled(&old.id).await.unwrap();
+            assert_eq!(record.trigger_key.as_deref(), trigger);
+            assert_eq!(record.creator_token.as_deref(), creator);
+            fake.start.release.notify_one();
+            let settled = registry.run_create(spec).await;
+            assert_eq!(settled.status, SessionStatus::Idle);
+            let stored = registry.get(&old.id).unwrap().unwrap();
+            assert_eq!(stored.trigger_key.as_deref(), trigger);
+            assert_eq!(stored.creator_token.as_deref(), creator);
+            assert_ne!(
+                tenants(&stored),
+                ["operator"],
+                "never the runtime's operator"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rebound_session_keeps_its_trigger_tenant() {
+        let (_dir, registry, fake) =
+            fake_registry(Duration::from_secs(3600), "fake", Fake::default());
+        let mut record = unbound(&registry);
+        owned(&mut record, Some("slack-agent:slack:webhooks/slack"), None);
+        registry.db.upsert(&record).unwrap();
+        fake.start.release.notify_one();
+        registry
+            .bind_agent(&record.id, "echo", None)
+            .await
+            .expect("bind");
+        let settled = registry.when_settled(&record.id, 5_000).await;
+        assert_eq!(settled.status, SessionStatus::Idle);
+        assert_eq!(
+            settled.trigger_key.as_deref(),
+            Some("slack-agent:slack:webhooks/slack")
+        );
+        fake.start.release.notify_one();
+        registry
+            .bind_agent(&record.id, "deepwriter", None)
+            .await
+            .expect("rebind");
+        let settled = registry.when_settled(&record.id, 5_000).await;
+        assert_eq!(settled.agent, "deepwriter");
+        assert_eq!(
+            tenants(&settled),
+            ["trigger:slack-agent:slack:webhooks/slack"]
         );
     }
 

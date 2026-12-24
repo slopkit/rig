@@ -86,7 +86,7 @@ pub fn record_run_pull(image: &str, kind: ImageKind, bytes: Option<u64>, duratio
 }
 
 fn skip_analytics() -> bool {
-    std::env::var("RIG_ANALYTICS_DISABLED").as_deref() == Ok("1")
+    rig_core::core::env::var("RIG_ANALYTICS_DISABLED").as_deref() == Ok("1")
 }
 
 fn anonymous_id() -> String {
@@ -94,9 +94,9 @@ fn anonymous_id() -> String {
 }
 
 fn runtime_location() -> String {
-    let url = std::env::var("RIG_RUNTIME_URL")
+    let url = rig_core::core::env::var("RIG_RUNTIME_URL")
         .ok()
-        .or_else(|| std::env::var("RIG_PUBLIC_URL").ok())
+        .or_else(|| rig_core::core::env::var("RIG_PUBLIC_URL").ok())
         .filter(|value| !value.is_empty());
     let Some(url) = url else {
         return "local".to_string();

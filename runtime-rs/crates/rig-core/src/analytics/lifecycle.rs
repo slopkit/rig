@@ -81,8 +81,8 @@ pub fn should_skip(args: &[String]) -> bool {
 /// every SlopKit CLI.
 pub fn config_enabled() -> bool {
     if env_opts_out(
-        std::env::var("DO_NOT_TRACK").ok().as_deref(),
-        std::env::var("SLOPKIT_ANALYTICS").ok().as_deref(),
+        crate::core::env::var("DO_NOT_TRACK").ok().as_deref(),
+        crate::core::env::var("SLOPKIT_ANALYTICS").ok().as_deref(),
     ) {
         return false;
     }

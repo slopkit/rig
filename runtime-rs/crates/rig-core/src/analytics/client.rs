@@ -35,12 +35,12 @@ pub fn analytics_host(url: &str) -> String {
 pub fn resolve_options() -> DispatchOptions {
     let cfg = config::load().unwrap_or_default();
 
-    let host_source = std::env::var("COLLECTOR_ANALYTICS_INGEST_URL")
+    let host_source = crate::core::env::var("COLLECTOR_ANALYTICS_INGEST_URL")
         .ok()
         .filter(|value| !value.is_empty())
         .or(cfg.ingest_url)
         .unwrap_or_else(|| DEFAULT_ANALYTICS_HOST.to_string());
-    let write_key = std::env::var("COLLECTOR_ANALYTICS_WRITE_KEY")
+    let write_key = crate::core::env::var("COLLECTOR_ANALYTICS_WRITE_KEY")
         .ok()
         .filter(|value| !value.is_empty())
         .or(cfg.write_key)
