@@ -1126,6 +1126,9 @@ mod tests {
 
     #[test]
     fn a_git_workdir_travels_without_what_git_ignores() {
+        if !crate::session_git::sandboxed_git_available() {
+            return;
+        }
         let dir = tmp("git");
         let work = dir.join("work");
         fs::create_dir_all(work.join("target/debug")).unwrap();

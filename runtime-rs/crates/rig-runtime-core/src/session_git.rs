@@ -135,6 +135,19 @@ fn git_argv(
     crate::session_ns::wrap(argv, user, None)
 }
 
+/// Whether git runs in the session sandbox here: tests that read git output
+/// skip on a host without git, bwrap or unprivileged user namespaces (a CI
+/// runner), as [`git_output`] always runs git in a bwrap.
+#[cfg(test)]
+pub(crate) fn sandboxed_git_available() -> bool {
+    let Ok(dir) = tempfile::tempdir() else {
+        return false;
+    };
+    git_output(dir.path(), None, &["--version"])
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
+
 /// The host's git, resolved to its real path so the sandbox finds it in the
 /// store or the system dirs it binds.
 pub(crate) fn git_binary() -> Result<String, RigError> {
@@ -300,7 +313,7 @@ mod tests {
     }
 
     fn git_available() -> bool {
-        Command::new("git").arg("--version").output().is_ok()
+        super::sandboxed_git_available()
     }
 
     #[test]
