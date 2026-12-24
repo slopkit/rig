@@ -665,6 +665,32 @@ impl TokenStore {
         before - entries.len()
     }
 
+    /// Forget expired credentials: in-memory ones at once, JWT records an hour
+    /// after they expire unless a session in `held` (by its token's jti)
+    /// still needs them ([`crate::token_bags::TokenBags::prune_expired`]).
+    /// Returns how many went.
+    pub fn prune_expired(
+        &self,
+        held: &std::collections::BTreeSet<String>,
+    ) -> Result<usize, RigError> {
+        let now = now_millis();
+        let mut gone = {
+            let mut entries = self.entries.lock().expect("token store");
+            let before = entries.len();
+            entries.retain(|_, entry| !entry.record.is_expired(now));
+            before - entries.len()
+        };
+        if let Some(jwt) = &self.jwt {
+            let pruned =
+                jwt.prune_expired(now, crate::token_bags::EXPIRED_RECORD_GRACE_MS, held)?;
+            if !pruned.is_empty() {
+                crate::log::runtime_log(format!("pruned {} expired token record(s)", pruned.len()));
+            }
+            gone += pruned.len();
+        }
+        Ok(gone)
+    }
+
     /// Number of live credentials, for tests and diagnostics.
     pub fn len(&self) -> usize {
         self.entries.lock().expect("token store").len()

@@ -46,10 +46,15 @@ impl SessionRegistry {
     /// Cut an overlay from a session. Without `now`, wait for the running
     /// turn (and any queued before this call) to settle first; with it,
     /// snapshot at once and carry an interrupted turn as `pendingTurn`.
+    ///
+    /// `credential` says whether a value is a token of this runtime: the
+    /// overlay's env leaves those out, with every runtime secret
+    /// ([`exported_env`]).
     pub async fn export_overlay(
         &self,
         id_or_name: &str,
         now: bool,
+        credential: impl Fn(&str) -> bool + Send + 'static,
     ) -> Result<OverlayExport, RigError> {
         let record = self
             .resolve(id_or_name)?
@@ -84,9 +89,11 @@ impl SessionRegistry {
         let store = self.store().clone();
         let built = {
             let dir = dir.clone();
-            tokio::task::spawn_blocking(move || build_parts(&store, &record, &fs_info, &dir))
-                .await
-                .map_err(|e| RigError::new(format!("the export task failed: {e}")))??
+            tokio::task::spawn_blocking(move || {
+                build_parts(&store, &record, &fs_info, &dir, &credential)
+            })
+            .await
+            .map_err(|e| RigError::new(format!("the export task failed: {e}")))??
         };
         std::mem::forget(guard);
         Ok(OverlayExport {
@@ -326,6 +333,11 @@ fn unpack_fork(
             Ok(())
         })?;
     installer.finish()?;
+    // An overlay from elsewhere (or from before the export stripped them)
+    // may carry this runtime's secrets: the fork never stores them.
+    let env = crate::harness_runner::withhold_runtime_secrets(&record.session_id, env)
+        .into_iter()
+        .collect();
     Ok(Unpacked {
         record,
         env,
@@ -560,6 +572,7 @@ fn build_parts(
     record: &SessionRecord,
     fs_info: &SessionFs,
     dir: &Path,
+    credential: &dyn Fn(&str) -> bool,
 ) -> Result<(PathBuf, OverlayRecord), RigError> {
     let parts = dir.join("parts");
     fs::create_dir_all(&parts)
@@ -649,7 +662,8 @@ fn build_parts(
         rig_version: crate::version::runtime_version().to_string(),
         exported_at: rig_core::core::time::now_rfc3339_secs(),
     };
-    let secrets = serde_json::to_vec(&serde_json::json!({ "env": record.env }))
+    let env = exported_env(&record.id, &record.env, credential);
+    let secrets = serde_json::to_vec(&serde_json::json!({ "env": env }))
         .map_err(|e| RigError::new(format!("cannot encode secrets: {e}")))?;
 
     let path = dir.join("overlay.tar");
@@ -669,6 +683,33 @@ fn build_parts(
         .flush()
         .map_err(|e| RigError::new(format!("cannot write {}: {e}", path.display())))?;
     Ok((path, overlay))
+}
+
+/// The create-time env an overlay carries: without a runtime secret
+/// ([`crate::harness_runner::withhold_runtime_secrets`], as at every start)
+/// and without a token of this runtime (`credential`), such as the control
+/// token a session was created with. An overlay is a file that outlives the
+/// session and leaves the runtime; a fork gets fresh tokens from its creator.
+pub fn exported_env(
+    id: &str,
+    env: &BTreeMap<String, String>,
+    credential: &dyn Fn(&str) -> bool,
+) -> BTreeMap<String, String> {
+    crate::harness_runner::withhold_runtime_secrets(
+        id,
+        env.iter().map(|(k, v)| (k.clone(), v.clone())),
+    )
+    .into_iter()
+    .filter(|(key, value)| {
+        let token = credential(value.trim());
+        if token {
+            crate::log::runtime_log(format!(
+                "session {id}: export leaves env {key} out (a token of this runtime)"
+            ));
+        }
+        !token
+    })
+    .collect()
 }
 
 fn io_error(e: io::Error) -> RigError {
@@ -975,6 +1016,25 @@ fn upper_store_paths(upper: &Path, db: &Path) -> Result<Vec<OverlayStorePath>, R
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn an_export_leaves_out_runtime_tokens_and_secrets() {
+        let env: BTreeMap<String, String> = [
+            ("RIG_RUNTIME_TOKEN", "anything"),
+            ("RIG_TOKEN_DEVELOPER", "eyJ.old"),
+            ("KIT_SESSION_CONTROL_TOKEN", "eyJ.live-managing-jwt"),
+            ("GIT_AUTHOR_NAME", "kit"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let credential = |value: &str| value == "eyJ.live-managing-jwt";
+        let kept = exported_env("s1", &env, &credential);
+        assert_eq!(
+            kept.into_iter().collect::<Vec<_>>(),
+            vec![("GIT_AUTHOR_NAME".to_string(), "kit".to_string())]
+        );
+    }
 
     #[test]
     fn a_fork_continues_its_image_series() {

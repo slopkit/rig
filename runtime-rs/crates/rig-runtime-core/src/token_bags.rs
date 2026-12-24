@@ -35,6 +35,11 @@ use crate::tokens::{durable_id, scope, write_private, BagKey, Token};
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 /// Longest parent chain validation walks; deeper is refused.
 const MAX_DEPTH: usize = 32;
+/// Most token records a runner keeps: a mint past it is refused until
+/// [`TokenBags::prune_expired`] (each lifecycle tick) or a revocation makes room.
+pub const MAX_TOKEN_RECORDS: usize = 20_000;
+/// How long an expired record stays listed before it is pruned.
+pub const EXPIRED_RECORD_GRACE_MS: i64 = 60 * 60 * 1000;
 
 /// A fresh token id: 128 random bits, hex.
 pub fn new_jti() -> String {
@@ -369,6 +374,72 @@ impl TokenBags {
         self.state.lock().expect("token bags")
     }
 
+    /// Forget every record that expired more than `grace_ms` before `now`
+    /// and that nothing still needs: no session in `held` was created with it
+    /// or with a token below it (a session's tenants are its token's chain,
+    /// [`TokenTree::tenants_of`]), and no SSH key logs in as it. Removed from
+    /// memory, from disk and from the denylist; returns their ids. A child
+    /// never outlives its parent (`mint` caps its expiry), so no kept record
+    /// loses an ancestor. Each wake mints a day-long operator control token,
+    /// so without this the store would only grow.
+    pub fn prune_expired(
+        &self,
+        now: i64,
+        grace_ms: i64,
+        held: &BTreeSet<String>,
+    ) -> Result<Vec<String>, RigError> {
+        let mut state = self.lock();
+        let mut needed = BTreeSet::new();
+        for jti in held {
+            if let Some(chain) = state.chain(jti) {
+                needed.extend(chain);
+            } else {
+                needed.insert(jti.clone());
+            }
+        }
+        let gone: Vec<String> = state
+            .records
+            .iter()
+            .filter(|(jti, record)| {
+                record.expires_at != 0
+                    && record.expires_at.saturating_add(grace_ms) <= now
+                    && record.ssh_keys.is_empty()
+                    && !needed.contains(*jti)
+            })
+            .map(|(jti, _)| jti.clone())
+            .collect();
+        if gone.is_empty() {
+            return Ok(gone);
+        }
+        for jti in &gone {
+            let path = self.dir.join(format!("{jti}.json"));
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(RigError::new(format!(
+                        "cannot remove {}: {e}",
+                        path.display()
+                    )))
+                }
+            }
+            state.records.remove(jti);
+        }
+        let before = state.revoked.len();
+        let records = &state.records;
+        let revoked: BTreeSet<String> = state
+            .revoked
+            .iter()
+            .filter(|jti| records.contains_key(*jti))
+            .cloned()
+            .collect();
+        if revoked.len() != before {
+            self.persist_revoked(&revoked)?;
+            state.revoked = revoked;
+        }
+        Ok(gone)
+    }
+
     fn persist_record(&self, jti: &str, record: &TokenRecord) -> Result<(), RigError> {
         let path = self.dir.join(format!("{jti}.json"));
         let bytes = serde_json::to_vec_pretty(record).expect("json");
@@ -598,6 +669,12 @@ impl TokenBags {
                 if state.is_revoked(parent) {
                     return Err(TokenError::Forbidden("the minting token is revoked".into()));
                 }
+            }
+            if state.records.len() >= MAX_TOKEN_RECORDS {
+                return Err(TokenError::Forbidden(format!(
+                    "the runner holds {} token records, its limit; revoke unused tokens (expired ones are pruned an hour after they expire)",
+                    state.records.len()
+                )));
             }
             self.persist_record(&jti, &record)?;
             state.records.insert(jti.clone(), record.clone());
@@ -1002,6 +1079,101 @@ mod tests {
             scopes: Some(scopes.iter().map(|s| s.to_string()).collect()),
             ..MintRequest::default()
         }
+    }
+
+    #[test]
+    fn expired_records_are_pruned_unless_a_session_needs_their_chain() {
+        let r = runner();
+        let short = |label: &str| MintRequest {
+            label: Some(label.into()),
+            ttl_ms: Some(1_000),
+            ..request(&[scope::SESSION_CREATE])
+        };
+        let (_, gone) = r.mint(&r.admin(), short("gone"));
+        let (_, root) = r.mint(
+            &r.admin(),
+            MintRequest {
+                ttl_ms: Some(5_000),
+                ..request(&[scope::SESSION_CREATE, scope::TOKENS_MINT])
+            },
+        );
+        let (_, child) = r.mint(&root, short("child"));
+        let (_, forever) = r.mint(&r.admin(), request(&[scope::SESSION_CREATE]));
+        let (gone, root, child, forever) = (
+            gone.jti.unwrap(),
+            root.jti.unwrap(),
+            child.jti.unwrap(),
+            forever.jti.unwrap(),
+        );
+        r.bags().revoke(&r.admin(), &gone).unwrap();
+        let later = now_millis() + 5_000 + EXPIRED_RECORD_GRACE_MS + 1;
+        // Not yet past the grace: nothing goes.
+        assert!(r
+            .bags()
+            .prune_expired(now_millis(), EXPIRED_RECORD_GRACE_MS, &BTreeSet::new())
+            .unwrap()
+            .is_empty());
+        // A session made with the child holds the child and its root.
+        let held = BTreeSet::from([child.clone()]);
+        let pruned = r
+            .bags()
+            .prune_expired(later, EXPIRED_RECORD_GRACE_MS, &held)
+            .unwrap();
+        assert_eq!(pruned, vec![gone.clone()]);
+        for kept in [&root, &child, &forever] {
+            assert!(r.bags().contains(kept), "{kept} kept");
+        }
+        let tokens = r.dir.path().join("runner/tokens");
+        assert!(!tokens.join(format!("{gone}.json")).exists());
+        let revoked = std::fs::read_to_string(r.dir.path().join("runner/revoked.json")).unwrap();
+        assert!(!revoked.contains(&gone), "the denylist forgets a pruned id");
+        // Once no session needs them, the child and its root go too; a token
+        // that never expires stays.
+        let mut pruned = r
+            .bags()
+            .prune_expired(later, EXPIRED_RECORD_GRACE_MS, &BTreeSet::new())
+            .unwrap();
+        pruned.sort();
+        let mut want = vec![root, child];
+        want.sort();
+        assert_eq!(pruned, want);
+        assert!(r.bags().contains(&forever));
+        // And a restart reads what is left.
+        drop(r.store);
+        let reopened = open(r.dir.path());
+        assert!(reopened.jwt().unwrap().contains(&forever));
+    }
+
+    #[test]
+    fn a_runner_at_its_record_limit_refuses_to_mint() {
+        let r = runner();
+        {
+            let mut state = r.bags().lock();
+            let template = state.records.values().next().cloned();
+            let filler = template.unwrap_or_else(|| TokenRecord {
+                hash: String::new(),
+                parent: None,
+                label: "filler".into(),
+                created_at: 0,
+                expires_at: 0,
+                scopes: Vec::new(),
+                session_id: None,
+                agents: None,
+                bag_recipient: String::new(),
+                secrets: BTreeMap::new(),
+                ssh_keys: Vec::new(),
+                ssh_bag_key: None,
+                manages: Vec::new(),
+            });
+            for i in 0..MAX_TOKEN_RECORDS {
+                state.records.insert(format!("filler-{i}"), filler.clone());
+            }
+        }
+        let err = r
+            .bags()
+            .mint(&r.admin(), request(&[scope::SESSION_CREATE]))
+            .unwrap_err();
+        assert!(err.message().contains("limit"), "{}", err.message());
     }
 
     #[test]

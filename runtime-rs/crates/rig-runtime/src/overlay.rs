@@ -51,7 +51,16 @@ async fn export_session(
             }
         }
     };
-    let export = match state.registry.export_overlay(&id, body.now).await {
+    // The overlay leaves out any env value that is a token of this runtime.
+    let tokens = state.tokens.clone();
+    let credential = move |value: &str| {
+        tokens.is_administrative_secret(value) || tokens.validate(value).is_some()
+    };
+    let export = match state
+        .registry
+        .export_overlay(&id, body.now, credential)
+        .await
+    {
         Ok(export) => export,
         Err(err) => return bad_request_or_not_found(err),
     };

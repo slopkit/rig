@@ -282,26 +282,48 @@ async fn delete_session(State(state): State<AppState>, Path(id): Path<String>) -
     }
 }
 
-async fn suspend_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+// Every route a non-administrative token reaches answers with [`view_for`]:
+// a managing token gets `GET`/`DELETE /sessions/{id}`, `/stop`, by-name and
+// the list (`auth::manage_route`), a token that may enter gets the reads and
+// resume (`auth::enter_route`). `DELETE` answers no body, and a refusal names
+// the session's id or name only.
+
+async fn suspend_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let caller = authenticate(&state, &headers);
     match state.registry.suspend(&id).await {
-        Ok(record) => Json(record).into_response(),
+        Ok(record) => Json(view_for(caller.as_ref(), record)).into_response(),
         Err(err) => bad_request_or_not_found(err),
     }
 }
 
-async fn resume_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn resume_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let caller = authenticate(&state, &headers);
     match state.registry.resume(&id).await {
-        Ok(record) => Json(record).into_response(),
+        Ok(record) => Json(view_for(caller.as_ref(), record)).into_response(),
         Err(err) => bad_request_or_not_found(err),
     }
 }
 
-async fn stop_session(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+async fn stop_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let caller = authenticate(&state, &headers);
     match state.registry.stop(&id).await {
         Ok(record) => {
             // A stopped session is over: its tokens must not outlive it.
             state.tokens.revoke_session(&record.id);
-            Json(record).into_response()
+            // A managing token stops it without reading its conversation.
+            Json(view_for(caller.as_ref(), record)).into_response()
         }
         Err(err) => bad_request_or_not_found(err),
     }

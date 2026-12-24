@@ -238,6 +238,17 @@ async fn serve(config: RuntimeConfig) {
                 .map(|session| session.id)
                 .collect();
             reaper_tokens.retain_sessions(|id| live.contains(id));
+            // Expired token records go too, once no session needs their chain
+            // (the first tick runs at start).
+            let held: std::collections::BTreeSet<String> = reaper
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|session| session.token_jti)
+                .collect();
+            if let Err(err) = reaper_tokens.prune_expired(&held) {
+                tracing::warn!("token prune failed: {}", err.message);
+            }
             let permit = permits.clone().acquire_owned().await;
             let registry = reaper.clone();
             let grace = std::time::Duration::from_millis(gc_grace_ms);
