@@ -179,7 +179,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_prompt_stream_refuses_unknown_and_stopped_sessions() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, _) = call(
             state.clone(),

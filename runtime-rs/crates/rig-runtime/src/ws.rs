@@ -826,7 +826,7 @@ mod tests {
         if !bwrap_works() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let session = test_session(dir.path());
 
         let request = ExecRequest {
@@ -873,7 +873,7 @@ mod tests {
 
     #[test]
     fn exec_refuses_an_empty_command() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let session = test_session(dir.path());
         let request = ExecRequest {
             command: Vec::new(),

@@ -477,7 +477,7 @@ mod tests {
     /// keep running. The same holds for an opaque token.
     #[tokio::test]
     async fn revoking_a_token_retires_the_sessions_it_created() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (token, jti) =
             mint_jwt(&state, json!({"scopes": ["session:create", "tokens:mint"]})).await;
@@ -562,7 +562,7 @@ mod tests {
     /// JWT or an opaque token revokes itself that way, and no other token.
     #[tokio::test]
     async fn a_token_revokes_itself_by_its_own_id() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (jwt, jti) = mint_jwt(&state, json!({"scopes": ["acp"]})).await;
         let own = rig_runtime_core::tokens::token_id(&jwt);
@@ -604,7 +604,7 @@ mod tests {
     /// revoked with it, and their sessions retired as on any revocation.
     #[tokio::test]
     async fn a_replacement_keeps_the_old_tokens_sessions_and_retires_its_childrens() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (old, jti) = mint_jwt(
             &state,
@@ -659,7 +659,7 @@ mod tests {
     /// owns the sessions the old one created, so the editor's threads load.
     #[tokio::test]
     async fn a_replacement_token_owns_the_sessions_of_the_one_it_replaces() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let mint = |body: serde_json::Value, bearer: &'static str| {
             post("/v1/tokens", Some(bearer), &body.to_string())

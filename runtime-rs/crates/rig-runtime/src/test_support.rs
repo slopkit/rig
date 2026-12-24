@@ -18,6 +18,86 @@ use crate::open_tokens;
 use crate::router;
 use crate::AppState;
 
+/// A test's temp dir. Use it, not `crate::test_support::tempdir()`: a session the test
+/// creates fills `store/` with store paths, whose directories are read-only,
+/// and `TempDir` cannot remove those and says nothing. Each test run on CI
+/// left 300M to 770M of agent closures in `/tmp` that way. A session create
+/// also goes on copying in the background after its test returned, and puts
+/// the directory back: every one is removed again when the process exits.
+pub(crate) struct TestDir(Option<tempfile::TempDir>);
+
+pub(crate) fn tempdir() -> std::io::Result<TestDir> {
+    unsafe extern "C" {
+        fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+    }
+    static AT_EXIT: std::sync::Once = std::sync::Once::new();
+    let dir = tempfile::tempdir()?;
+    AT_EXIT.call_once(|| {
+        // SAFETY: registers a plain `extern "C"` function with no arguments.
+        unsafe {
+            atexit(remove_test_dirs);
+        }
+    });
+    if let Ok(mut dirs) = test_dirs().lock() {
+        dirs.push(dir.path().to_path_buf());
+    }
+    Ok(TestDir(Some(dir)))
+}
+
+fn test_dirs() -> &'static std::sync::Mutex<Vec<std::path::PathBuf>> {
+    static DIRS: std::sync::OnceLock<std::sync::Mutex<Vec<std::path::PathBuf>>> =
+        std::sync::OnceLock::new();
+    DIRS.get_or_init(Default::default)
+}
+
+extern "C" fn remove_test_dirs() {
+    let Ok(dirs) = test_dirs().try_lock() else {
+        return;
+    };
+    for dir in dirs.iter() {
+        make_writable(dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+impl TestDir {
+    pub(crate) fn path(&self) -> &std::path::Path {
+        self.0.as_ref().expect("live temp dir").path()
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            make_writable(dir.path());
+            if let Err(err) = dir.close() {
+                eprintln!("test dir left behind: {err}");
+            }
+        }
+    }
+}
+
+/// Give the owner write and search on every directory under `path`, so
+/// everything in it can be removed. Symlinks are not followed.
+fn make_writable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700));
+    }
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            make_writable(&entry.path());
+        }
+    }
+}
+
 /// The one `RIG_TRANSCRIPT_TOKENS` entry `test_state` configures.
 pub(crate) const READER_TOKEN: &str = "transcript-reader-0123456789abcdef";
 
@@ -307,7 +387,7 @@ pub(crate) fn sandboxed_git_available() -> bool {
     if !git_available() {
         return false;
     }
-    let Ok(dir) = tempfile::tempdir() else {
+    let Ok(dir) = crate::test_support::tempdir() else {
         return false;
     };
     rig_runtime_core::session_git::git_output(dir.path(), None, &["--version"])
@@ -470,4 +550,22 @@ pub(crate) async fn acp_answer(
             }
         }
     }
+}
+
+#[test]
+fn a_test_dir_removes_read_only_store_paths() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let store = path.join("store/nix/store/abc-root/bin");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join("tool"), "x").unwrap();
+    for dir in [store.as_path(), store.parent().unwrap()] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let work = path.join("sessions/s/nix/work/work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o000)).unwrap();
+    drop(dir);
+    assert!(!path.exists(), "{} was left behind", path.display());
 }

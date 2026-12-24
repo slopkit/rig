@@ -8,18 +8,46 @@
 # (scripts/install-mbx.sh) and, in CI, the env scripts/ci/mbx-env.sh sets.
 # The cargo target dir is per job (CARGO_TARGET_DIR); the registry is shared.
 #
-# Reads: HOME, CARGO_TARGET_DIR.
+# The tests get a TMPDIR of their own, removed when the job ends. Tests that
+# create sessions copy agent closures (300M to 770M, read-only) into temp
+# dirs; a test process that is killed cannot remove them, and they filled
+# the runner's /tmp. `--clean` (the job's after_script, which runs on a
+# timeout or cancel too) removes this job's; every run removes ones older
+# than six hours, which a killed runner left.
+#
+# Reads: HOME, CARGO_TARGET_DIR, CI_JOB_ID.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 export CARGO_HOME="$HOME/.cache/rig-cargo/home"
 
+tmp_root="/tmp/rig-test-tmp-$(id -u)"
+job_tmp="$tmp_root/${CI_JOB_ID:-local-$$}"
+remove_tree() {
+  # Store paths are read-only: make every directory writable first.
+  chmod -R u+rwx "$1" 2>/dev/null || true
+  rm -rf "$1"
+}
+if [[ "${1:-}" == "--clean" ]]; then
+  remove_tree "$job_tmp"
+  exit 0
+fi
+mkdir -p "$tmp_root"
+chmod 700 "$tmp_root"
+while IFS= read -r -d '' stale; do
+  remove_tree "$stale"
+done < <(find "$tmp_root" -mindepth 1 -maxdepth 1 -mmin +360 -print0)
+mkdir -p "$job_tmp"
+export TMPDIR="$job_tmp"
+trap 'remove_tree "$job_tmp"' EXIT
+
 # shellcheck disable=SC1091
 source "$root/scripts/lib/rust-toolchain.sh"
 # The command is for the inner shell: nothing in it expands here.
 # shellcheck disable=SC2016
-rust_shell "" "pkgs.gcc" bash -c '
+# A subshell: rust_shell execs nix, which would drop the EXIT trap.
+(rust_shell "" "pkgs.gcc" bash -c '
   set -euo pipefail
   rustc -V
   cargo -V
@@ -38,4 +66,4 @@ rust_shell "" "pkgs.gcc" bash -c '
     echo "test: $manifest"
     mbx test --manifest-path "$manifest"
   done
-'
+')

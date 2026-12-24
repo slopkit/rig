@@ -398,7 +398,7 @@ mod tests {
 
     #[tokio::test]
     async fn context_route_is_token_scoped_and_redacts_secrets() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -461,7 +461,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_data_route_rejects_a_cross_session_token() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -486,7 +486,7 @@ mod tests {
 
     #[tokio::test]
     async fn scope_matrix_against_routes() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -563,7 +563,7 @@ mod tests {
         if !sandboxed_git_available() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -618,7 +618,7 @@ mod tests {
         if !git_available() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -658,7 +658,7 @@ mod tests {
         if !git_available() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(home.join(".config/app")).unwrap();
@@ -713,7 +713,7 @@ mod tests {
         if !git_available() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -760,7 +760,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_lands_in_the_home_and_is_listed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -806,7 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_needs_the_upload_scope() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
@@ -856,7 +856,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_refuses_escapes_and_oversized_bodies() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();

@@ -2081,7 +2081,7 @@ mod tests {
 
     #[tokio::test]
     async fn load_replays_the_same_sequence_from_the_store() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::tempdir().expect("tempdir");
         let store = SessionStore::open(dir.path()).expect("store");
         let bridge = AcpBridge::new(SessionLogStore::new(1024));
         bridge.set_store(store.clone());
@@ -2382,7 +2382,7 @@ mod tests {
     /// prompt exactly like the id, because the client keeps speaking the name.
     #[test]
     fn a_session_name_resolves_like_an_id() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::tempdir().expect("tempdir");
         let registry = SessionRegistry::new(
             dir.path(),
             dir.path(),
@@ -2644,7 +2644,7 @@ mod tests {
     #[tokio::test]
     async fn an_editor_opens_an_unbound_session_and_cannot_prompt_it() {
         // The only test in this crate that sets `RIG_USER_CONFIG`.
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = crate::test_support::tempdir().expect("tempdir");
         let config = dir.path().join("config.toml");
         std::fs::write(&config, "[acp]\nagents = [\"echo\", \"deepwriter\"]\n").unwrap();
         std::env::set_var("RIG_USER_CONFIG", &config);
@@ -3047,7 +3047,7 @@ mod tests {
     /// under the same rules, and keeps a token's connections to that token.
     #[tokio::test]
     async fn a_jwt_drives_acp_over_http_under_the_websocket_rules() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (token, jti) = mint_jwt(
             &state,

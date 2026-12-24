@@ -1970,7 +1970,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     /// An unknown agent gets the runtime's own error page, not a bare body.
     #[tokio::test]
     async fn an_unknown_agent_renders_an_error_page() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, body) = call_raw(state, get("/agents/ghost", None)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -2003,7 +2003,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
                 let _ = socket.flush();
             }
         });
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let mut state = test_state(dir.path());
         state.repositories = Arc::new(vec![format!("http://127.0.0.1:{port}")]);
         let (status, html) = call_raw(state, get("/", None)).await;
@@ -2017,7 +2017,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     /// A repository the runtime cannot reach must not take the page down.
     #[tokio::test]
     async fn an_unreachable_repository_still_serves_the_homepage() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let mut state = test_state(dir.path());
         // Port 1 has nothing listening on it in the test container.
         state.repositories = Arc::new(vec!["http://127.0.0.1:1".to_string()]);
@@ -2031,7 +2031,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     /// it — the point is that it is submitted, not rejected.
     #[tokio::test]
     async fn a_pasted_ref_outside_every_catalog_still_creates() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, _) = call_raw(
             state.clone(),
@@ -2059,7 +2059,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     /// An unauthenticated form post is still refused.
     #[tokio::test]
     async fn the_start_form_requires_the_token_cookie() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, _) = call_raw(
             state,
@@ -2072,7 +2072,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     /// A bad environment line keeps the chrome and a way back.
     #[tokio::test]
     async fn a_bad_environment_line_renders_an_html_page() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, body) = call_raw(
             state,
@@ -2092,7 +2092,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     /// An unknown session renders a page instead of a bare string.
     #[tokio::test]
     async fn an_unknown_session_renders_an_html_page() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, body) = call_raw(state, get("/sessions/does-not-exist", None)).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
@@ -2103,7 +2103,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     /// A deployed page must not be reused from the browser cache.
     #[tokio::test]
     async fn html_pages_are_not_cached() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let response = router(state).oneshot(get("/", None)).await.expect("router");
         assert_eq!(response.status(), StatusCode::OK);
@@ -2119,7 +2119,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     /// Saving the token on a session page returns to that page.
     #[tokio::test]
     async fn saving_the_token_returns_to_the_session_referer() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let request = Request::builder()
             .method("POST")
@@ -2142,7 +2142,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     /// A stale one-time login link is a page, not bare text.
     #[tokio::test]
     async fn an_expired_login_ticket_renders_a_page() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, body) = call_raw(state, get("/?login=bogus", None)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -2154,7 +2154,7 @@ GITLAB_HOST=gitlab.techtailors.net\n",
     /// `session:create`: its `agents` list holds and its bag goes in.
     #[tokio::test]
     async fn a_jwt_cookie_starts_sessions_from_the_form() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (token, jti) = mint_jwt(
             &state,

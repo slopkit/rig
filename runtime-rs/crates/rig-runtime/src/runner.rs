@@ -232,7 +232,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_runner_names_itself_at_the_well_known_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, body) = call(state.clone(), get("/.well-known/rig", None)).await;
         assert_eq!(status, StatusCode::OK);
@@ -251,7 +251,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_a_durable_token_binds_an_ssh_key_to_itself() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExample me@laptop";
         let body = serde_json::json!({ "key": key, "label": "laptop" }).to_string();
@@ -290,7 +290,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_device_login_yields_a_durable_token_once_an_administrator_approves() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir().unwrap();
         let state = test_state(dir.path());
         let (status, started) = call(
             state.clone(),
