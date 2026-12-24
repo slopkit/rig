@@ -82,10 +82,11 @@ for every later copy task.
 - **Packages.**
   - `pkgs.ffmpeg` (9.0.2): `frames.mjs` calls `ffmpeg` and `ffprobe` for
     previews, strips, loudness and motion checks.
-  - `pkgs.python3.withPackages (ps: [ ps.numpy ps.opencv4 ps.uharfbuzz ])` for
-    the `cinetic-studio` scripts. `fx.py`, `fx_preview.py` and `study.py` import
-    `cv2`; nine scripts import `numpy`; `lettering.py` imports `uharfbuzz`. Do
-    not compose `layers.python`: its plain `python3` cannot import these.
+  - `pkgs.python3.withPackages (ps: [ ps.numpy ps.opencv4 ])` for the
+    `cinetic-studio` scripts. `fx.py`, `fx_preview.py` and `study.py` import
+    `cv2`; ten scripts import `numpy`. Only `lettering.py` imports `uharfbuzz`,
+    and it also needs `skia` (see Out of Scope), so `uharfbuzz` does not ship.
+    Do not compose `layers.python`: its plain `python3` cannot import these.
 - **Env defaults.** Declare `CINETIC_BROWSER` and `CINETIC_NODE_MODULES` the
   way `layers/hunt` declares `HUNT_SDK`: a non-required `secrets` entry with a
   `default`.
@@ -174,7 +175,7 @@ and completion price `0`, `tools` in `supported_parameters`, and a
 - A materialized agent composing `cinetic` has `skills/cinetic/SKILL.md`,
   `skills/cinetic/kit/scripts/frames.mjs` and `skills/cinetic-studio/SKILL.md`.
   In its environment `ffmpeg -version`, `ffprobe -version` and
-  `python3 -c 'import numpy, cv2, uharfbuzz'` exit 0, and
+  `python3 -c 'import numpy, cv2'` exit 0, and
   `"$CINETIC_BROWSER" --version` prints a version.
 - A materialized agent composing `marketing-skills` has `SKILL.md` for all
   eight skills and `skills/ai-seo/scripts/check-ai-crawlers.mjs`.
@@ -237,7 +238,6 @@ from `prefetch-npm-deps` (rig's nixpkgs) on
 | `python3` | 3.14.10 |
 | `python3Packages.numpy` | 2.5.4 |
 | `python3Packages.opencv4` | 4.13.0 |
-| `python3Packages.uharfbuzz` | 0.56.2 |
 | `playwright-driver.browsers` (headless shell only) | builds; contains `chromium_headless_shell-1255` |
 | `autoPatchelfHook` | present |
 | `opencode` | 2.5.1 |
@@ -286,7 +286,8 @@ and that the scripts run offline. Do not assert upstream skill text.
     cache) and fails on the read-only store path, copy the tree
     (`cp -rL "$CINETIC_NODE_MODULES" <folder>/node_modules`) in the
     `AGENTS.md` line and this check instead of linking it.
-  - runs `python3 skills/cinetic-studio/scripts/fx.py --help` (exit 0).
+  - runs `python3 skills/cinetic-studio/scripts/fx_preview.py --help` (exit 0;
+    it uses argparse and imports `cv2` and `numpy`).
 - Same file, a `marketing-skills-layer` check: the eight `SKILL.md` files exist,
   and `node skills/ai-seo/scripts/check-ai-crawlers.mjs --help` (or, if it has no
   help flag, a run against a local `robots.txt` fixture) exits 0.
@@ -296,7 +297,8 @@ and that the scripts run offline. Do not assert upstream skill text.
 ## Out of Scope
 
 - `cinetic-studio/scripts/lettering.py` and `kinetic.py`: they import
-  `skia` (skia-python), which nixpkgs does not package. The skill does not
+  `skia` (skia-python), which nixpkgs does not package (`lettering.py` also
+  imports `uharfbuzz`, which nixpkgs has at 0.56.2). The skill does not
   require them for a film: the Remotion kit renders type itself. Packaging
   skia-python is a separate task if a run shows the agent needs them.
 - The 45 other marketingskills skills. Most need an ad, CRM, email or analytics
